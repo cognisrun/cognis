@@ -118,7 +118,15 @@ jobs:
           if [ "$SKIP_UNIT_TESTS" != true ]; then
             env -u COGNIS_PACKAGE_FLAVOR python3 -m unittest discover -s apps/apple/tests
           fi
-          brew install cairo
+          if ! brew install cairo; then
+            # Intel images ship python.org files in /usr/local/bin. Homebrew has no
+            # Intel bottles, so it builds its Python dependency, whose link step
+            # then fails on those files although cairo itself installed.
+            for python in $(brew list --formula | grep '^python@'); do
+              brew link --overwrite "$python"
+            done
+            test -e "$(brew --prefix cairo)/lib/libcairo.2.dylib"
+          fi
           DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix cairo)/lib"
           export DYLD_FALLBACK_LIBRARY_PATH
           # Signed mode builds ad-hoc first; credentials enter only after validation.
