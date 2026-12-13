@@ -172,7 +172,8 @@ final class BundleWebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
             + "connect-src \(profile.origin.absoluteString) \(ws) cognisbundle: blob:; "
             + "img-src https: http: data: blob: cognisbundle:; font-src cognisbundle: data: blob:; "
             + "media-src \(profile.origin.absoluteString) blob: data:; worker-src cognisbundle: blob:; "
-            + "frame-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'"
+            + "frame-src blob: \(RichFramePolicy.frameSources(profile: profile)); "
+            + "object-src 'none'; base-uri 'none'; form-action 'none'"
         // The inline graph can contain literal HTML inside executable strings.
         // Add policy to the actual head once, never rewrite those strings.
         guard let head = html.range(of: "<head>") else { return }
@@ -292,7 +293,17 @@ final class BundleWebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
         }
         if mainSource, action.targetFrame?.isMainFrame == false,
            action.navigationType == .other, !action.shouldPerformDownload,
-           let url = action.request.url, isHTMLPreviewBlob(url, profile: profile) {
+           let url = action.request.url,
+           isHTMLPreviewBlob(url, profile: profile) || RichFramePolicy.allows(url, profile: profile) {
+            decisionHandler(.allow)
+            return
+        }
+        // The custom view shell renders the view into a nested srcdoc frame, and video
+        // players create blank helper frames. Such a document inherits its creator's origin
+        // and policy, so it adds no authority.
+        if trusted, webView === web, action.targetFrame?.isMainFrame == false,
+           action.navigationType == .other, !action.shouldPerformDownload,
+           ["about:srcdoc", "about:blank"].contains(action.request.url?.absoluteString) {
             decisionHandler(.allow)
             return
         }
@@ -318,7 +329,7 @@ final class BundleWebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
         let allowed = trusted && webView === web && response.canShowMIMEType
             && (response.isForMainFrame || response.response.url.map {
-                isHTMLPreviewBlob($0, profile: profile)
+                isHTMLPreviewBlob($0, profile: profile) || RichFramePolicy.allows($0, profile: profile)
             } == true)
         decisionHandler(allowed ? .allow : .cancel)
     }
