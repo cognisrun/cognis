@@ -18,6 +18,10 @@ describe('custom frame protocol', () => {
     expect(parseFrameMessage(message({ type: 'navigated' }), instance)).toEqual({ type: 'navigated' });
     expect(parseFrameMessage(message({ type: 'open_link', request: 3, url: 'https://kofio.cz/kava', activated: true }), instance))
       .toEqual({ type: 'open_link', request: 3, url: 'https://kofio.cz/kava', activated: true });
+    expect(parseFrameMessage(message({ type: 'keep_awake', request: 5, on: false, activated: false }), instance))
+      .toEqual({ type: 'keep_awake', request: 5, on: false, activated: false });
+    const names = Array.from({ length: 300 }, (_, index) => `day_${index}`);
+    expect(parseFrameMessage(message({ type: 'assets', request: 4, names }), instance)).toEqual({ type: 'assets', request: 4, names });
   });
 
   it('opens only http(s) links to a declared host or its subdomains', () => {
@@ -49,6 +53,11 @@ describe('custom frame protocol', () => {
     ['a link that is not a string', message({ type: 'open_link', request: 1, url: { href: 'https://kofio.cz' }, activated: true })],
     ['an oversized link', message({ type: 'open_link', request: 1, url: 'https://kofio.cz/' + 'x'.repeat(2048), activated: true })],
     ['a link without the shell activation stamp', message({ type: 'open_link', request: 1, url: 'https://kofio.cz/' })],
+    ['keep-awake without the shell activation stamp', message({ type: 'keep_awake', request: 1, on: true })],
+    ['keep-awake that is not a boolean', message({ type: 'keep_awake', request: 1, on: 1, activated: true })],
+    ['an empty asset request', message({ type: 'assets', request: 1, names: [] })],
+    ['an asset name that is no identifier', message({ type: 'assets', request: 1, names: ['../logo'] })],
+    ['an asset name that is not a string', message({ type: 'assets', request: 1, names: [7] })],
     ['an invalid input name', message({ type: 'run_action', request: 1, name: 'log', inputs: { 'a b': 1 }, activated: true })],
     ['an array of params', message({ type: 'set_params', request: 1, params: ['process'] })],
     ['an oversized message', message({ type: 'set_params', request: 1, params: { notes: 'x'.repeat(MAX_MESSAGE_CHARS) } })],

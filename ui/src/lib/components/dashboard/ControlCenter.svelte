@@ -66,6 +66,7 @@
     AttentionActionSummary,
     Conversation,
     DashboardIssuesResponse,
+    PackageConfigurationSummary,
     Project,
     Schedule,
     Skill,
@@ -153,6 +154,8 @@
   let searchQuery = $state('');
   let selectedProjectId = $state('');
   let projects = $state<Project[]>([]);
+  let apps = $state<PackageConfigurationSummary[]>([]);
+  let appLoadGeneration = 0;
   let projectLoadGeneration = 0;
   let searchDebounce: ReturnType<typeof setTimeout> | null = null;
   let pendingSearchReset = false;
@@ -796,12 +799,23 @@
     }
   }
 
+  async function loadApps(): Promise<void> {
+    const generation = ++appLoadGeneration;
+    try {
+      const items = await api.packages.configurations();
+      if (generation === appLoadGeneration) apps = items;
+    } catch {
+      // Preserve the last list on transient failure; later refreshes retry.
+    }
+  }
+
   async function refreshAll(): Promise<void> {
     await Promise.allSettled([
       loadIssues(),
       loadDiagnostics(),
       loadAgents(),
       loadProjects(),
+      loadApps(),
       loadBoard(),
       loadSchedules(),
       loadConversations(),
@@ -1252,6 +1266,7 @@
   <div class="shrink-0">
     <DashboardHealthStrip
       {projects}
+      {apps}
       issues={displayedIssues}
       loading={issuesLoading || waiting(issuesError)}
       error={shown(issuesError)}

@@ -37,12 +37,14 @@
   export let mediaUrlFor: RichMediaUrlFor = () => '';
 
   $: type = blockType(block);
+  // A gallery authored with data items (marked by `applyEvaluation`); figures stay a gallery.
+  $: queryGallery = type === 'gallery' && block.__gallery_rows === true;
   $: analyticsComponent = type === 'metric' ? import('./blocks/MetricBlock.svelte')
     : type === 'data_table' ? import('./blocks/DataTableBlock.svelte')
     : ['select', 'date_range', 'toggle', 'search', 'segmented'].includes(type) ? import('./blocks/FilterBlock.svelte') : null;
   // Image-heavy blocks load on demand to keep the standalone entry small.
   $: mediaComponent = type === 'product_comparison' ? import('./blocks/ProductComparisonBlock.svelte')
-    : type === 'gallery' ? import('./blocks/GalleryBlock.svelte') : null;
+    : type === 'gallery' && !queryGallery ? import('./blocks/GalleryBlock.svelte') : null;
   // Genealogy blocks render their own loading and empty states; the profile is an overlay.
   $: genealogyComponent = viewer?.exportMode ? null
     : type === 'family_tree' ? import('./genealogy/FamilyTreeBlock.svelte')
@@ -50,7 +52,8 @@
     : type === 'person_grid' ? import('./genealogy/PersonGridBlock.svelte')
     : type === 'photo_grid' ? import('./genealogy/PhotoGridBlock.svelte')
     : type === 'map' ? import('./map/MapBlock.svelte')
-    : type === 'calendar' ? import('./calendar/CalendarBlock.svelte') : null;
+    : type === 'calendar' ? import('./calendar/CalendarBlock.svelte')
+    : queryGallery ? import('./blocks/QueryGalleryBlock.svelte') : null;
   // Live-only blocks: their rows never reach exports, which print the block's fallback instead.
   const GENEALOGY_TYPES = ['family_tree', 'person_profile', 'person_grid', 'photo_grid', 'map', 'calendar'];
   // Research, decision, agenda and checklist renderers are bundled with the app viewer. The
@@ -76,7 +79,7 @@
   {:catch}
     <CustomFallback {block} {mediaUrlFor} notice="The interactive view could not be loaded." />
   {/await}
-{:else if GENEALOGY_TYPES.includes(type)}
+{:else if GENEALOGY_TYPES.includes(type) || queryGallery}
   {#if genealogyComponent}
     {#await genealogyComponent}
       {#if type !== 'person_profile'}<div class="rich-data-placeholder" data-loading-type={type} role="status" aria-label="Loading"><span>Loading…</span></div>{/if}
@@ -96,14 +99,14 @@
 {#if block.__data_status === 'stale'}
   <p role="status">Data is stale · {String(block.__data_error ?? 'Evaluation failed')} · {String(block.__source_time ?? '')}</p>
 {/if}
-{#if block.__data_status === 'loading' && !['metric', 'dashboard'].includes(type)}
+{#if block.__data_status === 'loading' && !['metric', 'dashboard', 'step_timer', 'hero'].includes(type)}
   <div class="rich-data-placeholder" data-loading-type={type} role="status" aria-label="Loading data"
     style:--rich-loading-rows={Array.isArray(block.items) ? Math.max(1, block.items.length) : 1}>
     <span>Loading data…</span>
   </div>
 {:else if block.__data_status === 'empty' && type === 'markdown'}
   <!-- Bound text with nothing to say for this selection renders nothing. -->
-{:else if block.__data_status === 'unavailable' || block.__data_status === 'failed' || block.__data_status === 'empty'}
+{:else if type !== 'hero' && (block.__data_status === 'unavailable' || block.__data_status === 'failed' || (block.__data_status === 'empty' && type !== 'data_table'))}
   <p role="status">{block.__data_status === 'empty' ? 'No data for this selection.' : block.__data_status === 'unavailable' ? 'Source unavailable.' : 'Data evaluation failed.'}</p>
 {:else if analyticsComponent}
   {#await analyticsComponent}
@@ -179,6 +182,14 @@
     <div class="rich-data-placeholder" data-loading-type={type} role="status" aria-label="Loading video"><span>Loading video…</span></div>
   {:then module}
     <svelte:component this={module.default} {block} {mediaUrlFor} {viewer} />
+  {:catch}
+    <p role="status" data-rich-block-error>This block could not be loaded. Reload the page to try again.</p>
+  {/await}
+{:else if type === 'step_timer'}
+  {#await import('./blocks/StepTimerBlock.svelte')}
+    <div class="rich-data-placeholder" data-loading-type={type} role="status" aria-label="Loading timer"><span>Loading timer…</span></div>
+  {:then module}
+    <svelte:component this={module.default} {block} {viewer} />
   {:catch}
     <p role="status" data-rich-block-error>This block could not be loaded. Reload the page to try again.</p>
   {/await}

@@ -161,4 +161,10 @@ UNION ALL
 SELECT 'source rule ' || source || ' ' || key || ': unknown policy ' || policy FROM source_rules
 WHERE policy NOT IN ('exclude', 'mentions', 'include')
 UNION ALL
+-- A gmail exclude rule becomes one Gmail search term: -from:<address> or -list:<list-id>.
+SELECT 'source rule gmail ' || key || ': a gmail exclude key is from:<address> or list:<list-id>'
+FROM source_rules
+WHERE source = 'gmail' AND policy = 'exclude'
+  AND NOT regexp_full_match(key, '(from|list):[^\s"(){}]+')
+UNION ALL
 SELECT 'meta ' || key || ': duplicate key' FROM meta GROUP BY key HAVING count(*) > 1;

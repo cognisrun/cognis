@@ -143,7 +143,7 @@ def create_journal(
     allowed_tools: list[str] | None = None,
     meta: dict[str, str] | None = None,
 ) -> JournalStore:
-    """Create a v2 journal with its views in one batch, as journal_setup does."""
+    """Create a v2 journal with its views in one batch, as the Journal package does."""
     values = {
         "schema_version": "2",
         "timezone": "Europe/Prague",

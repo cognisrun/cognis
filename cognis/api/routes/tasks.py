@@ -1370,9 +1370,10 @@ async def task_create(request: Request, payload: TaskCreateRequest) -> TaskRespo
         try:
             source = await get_attached_skill_workflow_source(
                 session_factory=request.app.state.session_factory,
-                owner_email=agent.owner_email,
+                owner_email=user.email,
                 agent=agent,
                 skill_id=payload.skill_id,
+                project_id=project_id,
             )
             created_workflow = await materialize_skill_workflow(
                 session_factory=request.app.state.session_factory,
@@ -2080,9 +2081,12 @@ async def task_update(request: Request, task_id: str, payload: TaskUpdateRequest
         try:
             source = await get_attached_skill_workflow_source(
                 session_factory=request.app.state.session_factory,
-                owner_email=agent.owner_email,
+                owner_email=existing_row.created_by,
                 agent=agent,
                 skill_id=payload.skill_id,
+                project_id=payload.project_id
+                if "project_id" in payload.model_fields_set
+                else existing_row.project_id,
             )
             created_workflow = await materialize_skill_workflow(
                 session_factory=request.app.state.session_factory,

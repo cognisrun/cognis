@@ -136,6 +136,25 @@ def test_describe_tool_without_operation_preserves_full_descriptor_shape() -> No
     }
 
 
+def test_describe_tool_without_operation_fits_an_intaris_event_for_huge_descriptors() -> None:
+    # Intaris rejects event data above 1 MiB; the full write_deliverable union
+    # used to exceed it and blocked the task that described it.
+    result = describe_available_tool([WRITE_DELIVERABLE_TOOL], "write_deliverable")
+
+    assert len(json.dumps({"result": json.dumps(result)})) < 1_048_576
+    assert result["valid"] is True
+    assert result["operation_required"] is True
+    assert {item["operation"] for item in result["operations"]} == {
+        "write_deliverable",
+        "rich",
+        "rich:dashboard",
+        "rich:pulse",
+    }
+    assert "rich:pulse" in result["descriptor"]["extensions"]["presentation_contracts"]
+    pulse = describe_available_tool([WRITE_DELIVERABLE_TOOL], "write_deliverable", "rich:pulse")
+    assert pulse["descriptor"]["operation"]["operation"] == "rich:pulse"
+
+
 @pytest.mark.parametrize("tool", [MANAGE_AGENTS_TOOL, MANAGE_SCHEDULES_TOOL])
 def test_describe_tool_operation_returns_one_materially_smaller_schema(
     tool: ToolDefinition,
@@ -683,15 +702,19 @@ def test_write_deliverable_operation_projection_excludes_tool_wide_extensions(
     assert "input_schema" not in projected["descriptor"]
     assert "extensions" not in projected["descriptor"]
     assert full["descriptor"]["extensions"] == WRITE_DELIVERABLE_TOOL.descriptor.extensions
-    assert len(json.dumps(projected)) < len(json.dumps(full)) * 0.75
+    assert len(json.dumps(projected)) < (
+        len(json.dumps(WRITE_DELIVERABLE_TOOL.descriptor.model_dump(mode="json"))) * 0.75
+    )
 
 
 @pytest.mark.asyncio
 async def test_write_deliverable_generic_block_types_match_runtime_validation() -> None:
-    described = describe_available_tool([WRITE_DELIVERABLE_TOOL], "write_deliverable")
-    operations = described["descriptor"]["operations"]
-    generic = next(item for item in operations if item["operation"] == "rich")
-    pulse = next(item for item in operations if item["operation"] == "rich:pulse")
+    generic, pulse = (
+        describe_available_tool([WRITE_DELIVERABLE_TOOL], "write_deliverable", operation)[
+            "descriptor"
+        ]["operation"]
+        for operation in ("rich", "rich:pulse")
+    )
     generic_type = generic["input_schema"]["definitions"]["genericRichBlock"]["properties"]["type"]
     pulse_type = pulse["input_schema"]["properties"]["payload"]["properties"]["blocks"]["items"][
         "properties"
@@ -778,7 +801,7 @@ async def test_agent_loop_dynamic_options_use_restricted_effective_inventory(
     monkeypatch.setattr("cognis.store.queries.list_knowledgebases", empty)
     monkeypatch.setattr("cognis.store.queries.list_executors", empty)
     monkeypatch.setattr("cognis.store.queries.list_llm_providers", empty)
-    monkeypatch.setattr("cognis.store.queries.list_skills", empty)
+    monkeypatch.setattr("cognis.core.skill_access.list_readable_skills", empty)
     monkeypatch.setattr("cognis.core.agent_management_catalog.list_workflows", empty)
     monkeypatch.setattr("cognis.core.agent_management_catalog.list_knowledgebases", empty)
     monkeypatch.setattr(

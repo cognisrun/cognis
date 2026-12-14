@@ -57,6 +57,7 @@ from cognis.core.turn_timing import turn_stage
 from cognis.logging import get_logger
 from cognis.mcp_runtime import disambiguate_mcp_tool_name_collisions
 from cognis.models.agent import AgentDefinition
+from cognis.models.skill import ResolvedSkillSet
 from cognis.models.tool import (
     MCP_SERVER_IDS_KEY,
     ExecutorConfig,
@@ -1000,11 +1001,33 @@ def static_tool_definitions(*, knowledgebase_enabled: bool = False) -> list[Tool
     all_web = web_tool_definitions(["direct", "tavily", "brave"], default_backend="direct")
     from cognis.tools.builtin.schedule import schedule_tools
     from cognis.tools.builtin.speech import speech_tools
-    from cognis.tools.builtin.workflow import QUERY_USAGE_TOOL
+    from cognis.tools.builtin.workflow import (
+        PACKAGE_APPLY_TOOL,
+        PACKAGE_DISCARD_TOOL,
+        PACKAGE_EXPORT_TOOL,
+        PACKAGE_GET_TOOL,
+        PACKAGE_INSTALL_TOOL,
+        PACKAGE_LIST_TOOL,
+        PACKAGE_PLAN_TOOL,
+        PACKAGE_PUBLISH_TOOL,
+        PACKAGE_UNINSTALL_TOOL,
+        PACKAGE_UPDATE_TOOL,
+        QUERY_USAGE_TOOL,
+    )
     from cognis.tools.executor.definitions import OFFICE_EXECUTOR_TOOLS
 
     return [
         QUERY_USAGE_TOOL,
+        PACKAGE_LIST_TOOL,
+        PACKAGE_GET_TOOL,
+        PACKAGE_PLAN_TOOL,
+        PACKAGE_APPLY_TOOL,
+        PACKAGE_DISCARD_TOOL,
+        PACKAGE_PUBLISH_TOOL,
+        PACKAGE_EXPORT_TOOL,
+        PACKAGE_INSTALL_TOOL,
+        PACKAGE_UPDATE_TOOL,
+        PACKAGE_UNINSTALL_TOOL,
         *system_tools(),
         *artifact_tools(),
         *datetime_tools(),
@@ -1352,12 +1375,17 @@ def _build_handler_map(
     project_management_service: Any | None = None,
     usage_query_service: Any | None = None,
     usage_access_context: RuntimeAccessContext | None = None,
+    package_service_ref: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Build a combined handler map for all tool sources."""
     handlers: dict[str, Any] = {}
     from cognis.core.usage.tool_handler import build_usage_tool_handlers
 
     handlers.update(build_usage_tool_handlers(usage_query_service, usage_access_context))
+    if package_service_ref is not None:
+        from cognis.core.packages.tool_handler import build_package_tool_handlers
+
+        handlers.update(build_package_tool_handlers(package_service_ref, usage_access_context))
     handlers.update(build_system_tool_handlers(session_factory, status_provider))
     if guardrails_provider is not None:
         handlers.update(
@@ -1368,7 +1396,11 @@ def _build_handler_map(
             )
         )
     handlers.update(
-        build_project_tool_handlers(session_factory, management_service=project_management_service)
+        build_project_tool_handlers(
+            session_factory,
+            management_service=project_management_service,
+            package_service_ref=package_service_ref,
+        )
     )
     if channel_target_ref_secret:
         handlers.update(
@@ -1613,6 +1645,97 @@ def _controller_tool_runtime(
     )
 
 
+_RUNTIME_SKILL_PLAN_KEYS = (
+    "_available_skills_metadata",
+    "_attached_skill_tool_ids",
+    "_attached_skill_tool_ids_by_skill",
+    "_auto_loaded_skill_contexts",
+    "_auto_loaded_skill_ids",
+    "_auto_loaded_skill_tool_ids",
+    "_runtime_skill_summaries",
+)
+
+
+def apply_runtime_skill_plan(agent: AgentDefinition, resolved_skills: ResolvedSkillSet) -> None:
+    """Record the turn's planned skills on ``agent.skills`` for context and tool exposure.
+
+    Replaces any earlier plan, so a delegated child's continuation turn can
+    re-apply a narrower set after a share was revoked.
+    """
+    if not isinstance(agent.skills, dict):
+        agent.skills = {}
+    for key in _RUNTIME_SKILL_PLAN_KEYS:
+        agent.skills.pop(key, None)
+    if not resolved_skills.skills:
+        agent.skills["_runtime_skill_summaries"] = []
+        return
+    auto_loaded_skill_contexts: list[str] = []
+    auto_loaded_skill_tool_ids: set[str] = set()
+    auto_loaded_skill_ids: list[str] = []
+    for skill in resolved_skills.skills:
+        if not skill.auto_load_instructions:
+            continue
+        _, load_metadata = materialize_loaded_skill_context(
+            skill_id=skill.skill_id,
+            name=skill.name,
+            description=skill.description,
+            instructions=skill.instructions,
+            tools=[tool.model_dump(mode="json") for tool in skill.tools],
+            templates=skill.prompt_templates,
+            asset_refs=skill.asset_manifest,
+            steps=skill.steps,
+            tags=skill.tags,
+            linked_tool_ids=skill.linked_tool_ids,
+            attach_to_all_agents=skill.auto_load,
+            version_id=skill.version_id,
+            version_number=skill.version_number,
+            content_hash=skill.content_hash,
+        )
+        protected_context = load_metadata.get("protected_context")
+        if isinstance(protected_context, str) and protected_context.strip():
+            auto_loaded_skill_contexts.append(protected_context)
+            auto_loaded_skill_ids.append(skill.skill_id)
+        discovered_ids = load_metadata.get("discovered_tool_ids")
+        if isinstance(discovered_ids, list):
+            auto_loaded_skill_tool_ids.update(
+                str(tool_id)
+                for tool_id in discovered_ids
+                if isinstance(tool_id, str) and tool_id.strip()
+            )
+    # Compact metadata for the immutable prompt prefix.
+    agent.skills["_available_skills_metadata"] = build_available_skills_metadata(resolved_skills)
+    agent.skills["_attached_skill_tool_ids"] = sorted(attached_skill_tool_ids(resolved_skills))
+    agent.skills["_attached_skill_tool_ids_by_skill"] = attached_skill_tool_ids_by_skill(
+        resolved_skills
+    )
+    if auto_loaded_skill_contexts:
+        agent.skills["_auto_loaded_skill_contexts"] = auto_loaded_skill_contexts
+        agent.skills["_auto_loaded_skill_ids"] = auto_loaded_skill_ids
+    if auto_loaded_skill_tool_ids:
+        agent.skills["_auto_loaded_skill_tool_ids"] = sorted(auto_loaded_skill_tool_ids)
+    agent.skills["_runtime_skill_summaries"] = [
+        {
+            "skill_id": skill.skill_id,
+            "name": skill.name,
+            "description": skill.description,
+            "attached": skill.attached,
+            "auto_load": skill.auto_load,
+            "auto_load_instructions": skill.auto_load_instructions,
+            "version_id": skill.version_id,
+            "version_number": skill.version_number,
+            "content_hash": skill.content_hash,
+            "contract_version": daily_brief_contract_version(
+                name=skill.name,
+                prompt_templates=skill.prompt_templates,
+                instructions=skill.instructions,
+            ),
+            "tags": list(getattr(skill, "tags", []) or []),
+            "linked_tool_ids": list(getattr(skill, "linked_tool_ids", []) or []),
+        }
+        for skill in resolved_skills.skills
+    ]
+
+
 def build_step_runtime_factory(
     *,
     providers: Any,
@@ -1624,6 +1747,7 @@ def build_step_runtime_factory(
     project_management_service: Any | None = None,
     usage_query_service: Any | None = None,
     executor_catalog_cache: ExecutorCatalogCache | None = None,
+    package_service_ref: Callable[[], Any] | None = None,
 ) -> RuntimeFactory:
     """Create a per-step runtime factory.
 
@@ -1633,6 +1757,8 @@ def build_step_runtime_factory(
     ``session_factory`` is passed explicitly to avoid monkey-patching it
     onto the providers container. ``executor_catalog_cache`` lets deterministic
     single-tool steps reuse the catalog of an executor connection.
+    ``package_service_ref`` returns the controller's configured package service
+    (created later in startup than this factory), which the package tools use.
     """
 
     async def build_once(
@@ -1938,14 +2064,15 @@ def build_step_runtime_factory(
         # 3. Initially attached skill tool ids for deferred exposure defaults
         try:
             if executor_bound:
-                from cognis.models.skill import ResolvedSkillSet
-
                 resolved_skills = ResolvedSkillSet()
             else:
                 with turn_stage("runtime.skills_resolve"):
                     async with session_factory() as db_session:
                         resolved_skills = await resolve_skills_for_agent(
-                            db_session, tool_agent, owner_email=user_email
+                            db_session,
+                            tool_agent,
+                            owner_email=user_email,
+                            access_context=selection_context,
                         )
             if not _management_tools_allowed(tool_agent, selection_context, "manage_agents"):
                 resolved_skills.skills = [
@@ -1967,87 +2094,21 @@ def build_step_runtime_factory(
                     for skill in resolved_skills.skills
                     if skill.asset_manifest or skill.tools
                 ]
-                # Build compact metadata for the immutable prompt prefix
-                metadata = build_available_skills_metadata(resolved_skills)
-                if not isinstance(tool_agent.skills, dict):
-                    tool_agent.skills = {}
-                attached_tool_ids_by_skill = attached_skill_tool_ids_by_skill(resolved_skills)
-                auto_loaded_skill_contexts: list[str] = []
-                auto_loaded_skill_tool_ids: set[str] = set()
-                auto_loaded_skill_ids: list[str] = []
-                for skill in resolved_skills.skills:
-                    if not skill.auto_load_instructions:
-                        continue
-                    _, load_metadata = materialize_loaded_skill_context(
-                        skill_id=skill.skill_id,
-                        name=skill.name,
-                        description=skill.description,
-                        instructions=skill.instructions,
-                        tools=[tool.model_dump(mode="json") for tool in skill.tools],
-                        templates=skill.prompt_templates,
-                        asset_refs=skill.asset_manifest,
-                        steps=skill.steps,
-                        tags=skill.tags,
-                        linked_tool_ids=skill.linked_tool_ids,
-                        attach_to_all_agents=skill.auto_load,
-                        version_id=skill.version_id,
-                        version_number=skill.version_number,
-                        content_hash=skill.content_hash,
-                    )
-                    protected_context = load_metadata.get("protected_context")
-                    if isinstance(protected_context, str) and protected_context.strip():
-                        auto_loaded_skill_contexts.append(protected_context)
-                        auto_loaded_skill_ids.append(skill.skill_id)
-                    discovered_ids = load_metadata.get("discovered_tool_ids")
-                    if isinstance(discovered_ids, list):
-                        auto_loaded_skill_tool_ids.update(
-                            str(tool_id)
-                            for tool_id in discovered_ids
-                            if isinstance(tool_id, str) and tool_id.strip()
-                        )
-                tool_agent.skills["_available_skills_metadata"] = metadata
-                tool_agent.skills["_attached_skill_tool_ids"] = sorted(
-                    attached_skill_tool_ids(resolved_skills)
-                )
-                tool_agent.skills["_attached_skill_tool_ids_by_skill"] = attached_tool_ids_by_skill
-                if auto_loaded_skill_contexts:
-                    tool_agent.skills["_auto_loaded_skill_contexts"] = auto_loaded_skill_contexts
-                    tool_agent.skills["_auto_loaded_skill_ids"] = auto_loaded_skill_ids
-                if auto_loaded_skill_tool_ids:
-                    tool_agent.skills["_auto_loaded_skill_tool_ids"] = sorted(
-                        auto_loaded_skill_tool_ids
-                    )
-                tool_agent.skills["_runtime_skill_summaries"] = [
-                    {
-                        "skill_id": skill.skill_id,
-                        "name": skill.name,
-                        "description": skill.description,
-                        "attached": skill.attached,
-                        "auto_load": skill.auto_load,
-                        "auto_load_instructions": skill.auto_load_instructions,
-                        "version_id": skill.version_id,
-                        "version_number": skill.version_number,
-                        "content_hash": skill.content_hash,
-                        "contract_version": daily_brief_contract_version(
-                            name=skill.name,
-                            prompt_templates=skill.prompt_templates,
-                            instructions=skill.instructions,
-                        ),
-                        "tags": list(getattr(skill, "tags", []) or []),
-                        "linked_tool_ids": list(getattr(skill, "linked_tool_ids", []) or []),
-                    }
-                    for skill in resolved_skills.skills
-                ]
 
                 # Add executable skill tools to the agent tool set
                 skill_tool_defs = discoverable_skill_tools_to_definitions(resolved_skills)
                 agent_tools.extend(skill_tool_defs)
+            if not executor_bound:
+                # Recorded even when empty: tools a skill activated earlier in the
+                # session stay eligible only while this plan still includes it.
+                apply_runtime_skill_plan(tool_agent, resolved_skills)
         except Exception:
             logger.warning(
                 "Failed to resolve DB-backed skills for agent",
                 extra={"extra_data": {"agent_id": tool_agent.agent_id}},
                 exc_info=True,
             )
+            apply_runtime_skill_plan(tool_agent, ResolvedSkillSet())
 
         # Only include executor-native tools that are enabled on this executor.
         # Controller-side tools (builtin) are always available regardless.
@@ -2186,6 +2247,7 @@ def build_step_runtime_factory(
                 project_management_service=project_management_service,
                 usage_query_service=usage_query_service,
                 usage_access_context=access_context,
+                package_service_ref=package_service_ref,
             )
             handle = await providers.executor.spawn(
                 ExecutorConfig(
@@ -2366,6 +2428,7 @@ def build_step_runtime_factory(
                             project_management_service=project_management_service,
                             usage_query_service=usage_query_service,
                             usage_access_context=access_context,
+                            package_service_ref=package_service_ref,
                         )
                     )
                     with turn_stage("runtime.registry_build"):
@@ -3146,11 +3209,19 @@ async def _merge_remote_runtime_inventory(
     )
     reserved_controller_names = set(DEFAULT_OFF_BUILTIN_TOOLS)
 
+    # An executor advertises the skills its owner could see when it was last
+    # configured. Only skills in this plan count: a revoked share or deleted
+    # skill must not come back through a catalog that predates it.
+    planned_skill_ids = {
+        tool.source.skill_id for tool in agent_tools if tool.source.type == "skill"
+    }
     remote_defs: list[ToolDefinition] = []
     binding_access: dict[str, bool] = {}
     for tool_data in remote_tools_data:
         tool_def = ToolDefinition.model_validate(tool_data)
         if only_tool is not None and tool_def.name != only_tool:
+            continue
+        if tool_def.source.type == "skill" and tool_def.source.skill_id not in planned_skill_ids:
             continue
         if tool_def.source.type == "local_mcp" and tool_def.source.server_id:
             from cognis.core.mcp_credentials import resolve_mcp_credential

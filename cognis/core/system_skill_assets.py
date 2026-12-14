@@ -10,11 +10,11 @@ from pathlib import PurePosixPath
 from typing import Any
 
 # Each bundled system skill with assets ships one packaged directory. Every file in
-# it, nested paths included, becomes an asset of the skill's seeded version, so a
-# changed file changes the version's content hash and bootstrap publishes it.
+# it, except the top-level Store media directory, becomes a seeded skill asset.
 SYSTEM_SKILL_ASSET_DIRECTORIES: dict[str, Traversable] = {
     "cognis-rich-deliverable": files("cognis.core").joinpath("rich_assets"),
     "cognis-journal": files("cognis.system_skills").joinpath("journal"),
+    "cognis-packages": files("cognis.system_skills").joinpath("packages"),
 }
 # Fixed here, not guessed from the host: the type is part of the version's content hash.
 _CONTENT_TYPES = {
@@ -22,6 +22,9 @@ _CONTENT_TYPES = {
     ".md": "text/markdown",
     ".py": "text/x-python",
     ".sql": "text/x-sql",
+    ".svg": "image/svg+xml",
+    ".txt": "text/plain",
+    ".yaml": "application/yaml",
 }
 
 
@@ -35,7 +38,8 @@ def _content_type(filename: str) -> str:
 def _walk(directory: Traversable, prefix: str = "") -> Iterator[tuple[str, Traversable]]:
     for entry in sorted(directory.iterdir(), key=lambda item: item.name):
         if entry.is_dir():
-            yield from _walk(entry, f"{prefix}{entry.name}/")
+            if prefix or entry.name != "media":
+                yield from _walk(entry, f"{prefix}{entry.name}/")
         else:
             yield f"{prefix}{entry.name}", entry
 

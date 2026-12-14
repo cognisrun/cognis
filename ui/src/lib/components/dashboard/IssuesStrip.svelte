@@ -90,11 +90,12 @@
   }
 
   async function dismiss(issue: DashboardIssue): Promise<void> {
-    if (issue.resource.type !== 'schedule' || !issue.dismiss_token) return;
+    if ((issue.resource.type !== 'schedule' && issue.resource.type !== 'app') || !issue.dismiss_token) return;
     dismissing = issue.id;
     dismissError = null;
     try {
-      await api.dashboard.dismissScheduleIssue(issue.resource.id, issue.dismiss_token);
+      if (issue.resource.type === 'app') await api.dashboard.dismissAppIssue(issue.resource.id, issue.dismiss_token);
+      else await api.dashboard.dismissScheduleIssue(issue.resource.id, issue.dismiss_token);
       leavingIssue = issue.id;
       if (!(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false)) {
         await new Promise((resolve) => window.setTimeout(resolve, 140));
@@ -113,7 +114,17 @@
       }
       await onDismiss();
     } catch (caught) {
-      dismissError = asApiError(caught).message || 'Could not dismiss the issue.';
+      const failure = asApiError(caught);
+      if (issue.resource.type === 'app' && (failure.code === 'stale_incident' || failure.code === 'not_found')) {
+        // The list is older than the app's current state: read it again and show what is current, without a message.
+        await onDismiss();
+      } else if (failure.code === 'stale_incident') {
+        // The incident changed since this list was read: show what is current.
+        dismissError = 'The issue changed since you last looked. The list is refreshed.';
+        await onDismiss();
+      } else {
+        dismissError = failure.message || 'Could not dismiss the issue.';
+      }
     } finally {
       dismissing = null;
       leavingIssue = null;
@@ -185,7 +196,7 @@
                     {expandedIssues.includes(issue.id) ? 'Hide details' : 'Show details'}
                   </Button>
                 {/if}
-                {#if issue.dismiss_token && issue.resource.type === 'schedule'}
+                {#if issue.dismiss_token && (issue.resource.type === 'schedule' || issue.resource.type === 'app')}
                   <Button
                     size="sm"
                     variant="ghost"

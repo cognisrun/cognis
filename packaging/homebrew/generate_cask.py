@@ -35,9 +35,9 @@ def metadata(
         expected = f"cognis-{version}-macos-{arch}.dmg"
         adhoc = value.get("signing") == "adhoc"
         if adhoc and (not allow_adhoc or release_tag is None):
-            raise ValueError("Ad-hoc cask requires explicit opt-in and Mac release tag")
+            raise ValueError("Ad-hoc cask requires explicit opt-in and the release tag")
         if release_tag is not None and (
-            release_tag != f"macos-v{version}"
+            release_tag != f"v{version}"
             or value.get("releaseTag") != release_tag
             or value.get("appleTrusted") is not (not adhoc)
             or any(
@@ -86,7 +86,7 @@ def metadata(
 
 def asset_url(record: dict) -> str:
     tag = record.get("releaseTag", f"v{record['identity']['version']}")
-    if tag not in {f"v{record['identity']['version']}", f"macos-v{record['identity']['version']}"}:
+    if tag != f"v{record['identity']['version']}":
         raise ValueError("Invalid release tag")
     return f"https://github.com/{REPOSITORY}/releases/download/{tag}/{record['asset']}"
 
@@ -101,7 +101,6 @@ def verify_downloads(records: dict[str, dict]) -> None:
 
 def render(records: dict[str, dict]) -> str:
     version = records["arm64"]["identity"]["version"]
-    prefix = "macos-v" if records["arm64"].get("releaseTag") else "v"
     caveats = (
         """
   caveats <<~EOS
@@ -121,7 +120,7 @@ def render(records: dict[str, dict]) -> str:
   sha256 arm:   "{records["arm64"]["sha256"]}",
          intel: "{records["x86_64"]["sha256"]}"
 
-  url "https://github.com/{REPOSITORY}/releases/download/{prefix}#{{version}}/cognis-#{{version}}-macos-#{{arch}}.dmg"
+  url "https://github.com/{REPOSITORY}/releases/download/v#{{version}}/cognis-#{{version}}-macos-#{{arch}}.dmg"
   name "Cognis"
   desc "Desktop companion for Cognis"
   homepage "https://github.com/{REPOSITORY}"

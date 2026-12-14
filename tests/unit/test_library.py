@@ -41,6 +41,7 @@ from cognis.store.queries import (
     create_user,
     delete_conversation,
 )
+from tests.unit.no_apps import NoApps
 
 OWNER = "author@library.test"
 READER = "reader@library.test"
@@ -122,6 +123,7 @@ async def library_app(tmp_path: Path):
     app = FastAPI()
     app.state.session_factory = factory
     app.state.artifact_store = store
+    app.state.package_service = NoApps()
     app.state.ids = ids
     app.include_router(router)
     app.include_router(deliverables_router)

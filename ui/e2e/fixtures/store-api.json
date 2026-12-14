@@ -1,0 +1,1578 @@
+{
+  "catalog": {
+    "categories": [
+      {
+        "id": "productivity",
+        "label": "Productivity"
+      },
+      {
+        "id": "home",
+        "label": "Home"
+      },
+      {
+        "id": "family",
+        "label": "Family"
+      },
+      {
+        "id": "money",
+        "label": "Money"
+      },
+      {
+        "id": "health",
+        "label": "Health"
+      },
+      {
+        "id": "work",
+        "label": "Work"
+      },
+      {
+        "id": "developer",
+        "label": "Developer"
+      },
+      {
+        "id": "fun",
+        "label": "Fun"
+      }
+    ],
+    "featured": {
+      "package_id": "cognis.journal",
+      "name": "Journal",
+      "tagline": "Keep track of commitments, reminders, and decisions with your agents.",
+      "category": "productivity",
+      "keywords": [
+        "journal",
+        "commitments",
+        "reminders",
+        "decisions"
+      ],
+      "kind": "app",
+      "publisher": {
+        "id": "cognis",
+        "name": "Cognis",
+        "verified": true,
+        "avatar_url": null,
+        "github_url": null,
+        "bio": null
+      },
+      "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/icon.svg",
+      "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/banner.webp",
+      "accent": "amber",
+      "source": "bundled",
+      "latest_version": "1.2.1",
+      "installed_version": "1.2.1",
+      "update_available": false,
+      "configuration_count": 2,
+      "health_status": "error",
+      "available_for": [],
+      "install_blocked": null,
+      "requires_cognis": null,
+      "comes_with": null
+    },
+    "listings": [
+      {
+        "package_id": "cognis.journal",
+        "name": "Journal",
+        "tagline": "Keep track of commitments, reminders, and decisions with your agents.",
+        "category": "productivity",
+        "keywords": [
+          "journal",
+          "commitments",
+          "reminders",
+          "decisions"
+        ],
+        "kind": "app",
+        "publisher": {
+          "id": "cognis",
+          "name": "Cognis",
+          "verified": true,
+          "avatar_url": null,
+          "github_url": null,
+          "bio": null
+        },
+        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/icon.svg",
+        "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/banner.webp",
+        "accent": "amber",
+        "source": "bundled",
+        "latest_version": "1.2.1",
+        "installed_version": "1.2.1",
+        "update_available": false,
+        "configuration_count": 2,
+        "health_status": "error",
+        "available_for": [],
+        "install_blocked": null,
+        "requires_cognis": null,
+        "comes_with": null
+      }
+    ],
+    "store_status": "disabled",
+    "new_on_store": [],
+    "heroes": []
+  },
+  "product": {
+    "package_id": "cognis.journal",
+    "name": "Journal",
+    "tagline": "Keep track of commitments, reminders, and decisions with your agents.",
+    "category": "productivity",
+    "keywords": [
+      "journal",
+      "commitments",
+      "reminders",
+      "decisions"
+    ],
+    "kind": "app",
+    "publisher": {
+      "id": "cognis",
+      "name": "Cognis",
+      "verified": true,
+      "avatar_url": null,
+      "github_url": null,
+      "bio": null
+    },
+    "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/icon.svg",
+    "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/banner.webp",
+    "accent": "amber",
+    "source": "bundled",
+    "latest_version": "1.2.1",
+    "installed_version": "1.2.1",
+    "update_available": false,
+    "configuration_count": 2,
+    "health_status": "error",
+    "available_for": [],
+    "install_blocked": null,
+    "requires_cognis": null,
+    "comes_with": null,
+    "description_md": "# Journal\n\nThe journal keeps your open loops in one place: commitments, things you wait\nfor, reminders, deadlines, watches and decisions. Your agents add items from\nchats, mail, calendars and checks, handle them when they are due, and ask you\nonly when something needs you.\n\nSetting it up creates:\n\n- the journal itself (a data artifact you own),\n- write access to it for the agents that handle items,\n- the handler, collect and optional export and review workflows,\n- one schedule per handler agent, a collect schedule and the optional ones,\n- a dashboard with what waits for you, what you wait for and what is coming,\n  plus a Garden where finished items from the past year bloom as flowers.\n\nAn existing journal set up earlier with the cognis-journal skill can be adopted\nas it is: its schedules keep their times, working days and on/off state, and\nits dashboard stays as you know it.\n\nRemoving the setup deletes its schedules and workflows. The journal and the\ndashboard stay in your Library.\n",
+    "screenshots": [
+      {
+        "url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/screenshot-1.webp",
+        "caption": "Dashboard overview"
+      },
+      {
+        "url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/screenshot-2.webp",
+        "caption": "What was added and closed"
+      },
+      {
+        "url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/screenshot-3.webp",
+        "caption": "What your agents carry"
+      },
+      {
+        "url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/screenshot-garden.webp",
+        "caption": "Finished items bloom in the Garden"
+      }
+    ],
+    "versions": [
+      {
+        "version": "1.2.1",
+        "released_at": "2026-12-13",
+        "notes_md": "### Fixed\n\n- Garden counts only finished work, not mail and chat triage; pick a week, month or year; a list shows what bloomed.",
+        "capabilities": [
+          {
+            "code": "creates_schedules",
+            "label": "Runs on a schedule",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_agents",
+            "label": "Lets your agents work on it",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "writes_data",
+            "label": "Keeps its own data in your Cognis",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "creates_documents",
+            "label": "Adds documents to your Library",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "grants_access",
+            "label": "Gives the agents you choose access to its data",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_program_tools",
+            "label": "Runs its own small programs",
+            "detail": [
+              "Add check",
+              "Export",
+              "Migrate"
+            ],
+            "technical": [
+              "journal_add_check",
+              "journal_export",
+              "journal_migrate"
+            ]
+          },
+          {
+            "code": "uses_tools",
+            "label": "Can change things in your Cognis",
+            "detail": [
+              "Documents and files",
+              "Its data tables",
+              "Schedules",
+              "Workflows"
+            ],
+            "technical": [
+              "builtin:artifact_get_content",
+              "builtin:artifact_write",
+              "builtin:data_sql",
+              "builtin:get_workflow",
+              "builtin:manage_schedules",
+              "builtin:update_workflow",
+              "data_sql"
+            ]
+          }
+        ],
+        "capabilities_grew": false,
+        "withdrawn": false,
+        "executable": false,
+        "release_digest": null,
+        "install_blocked": null,
+        "requires_cognis": null
+      },
+      {
+        "version": "1.2.0",
+        "released_at": "2026-12-13",
+        "notes_md": "### Added\n\n- Garden: your finished items bloom into a garden.",
+        "capabilities": [
+          {
+            "code": "creates_schedules",
+            "label": "Runs on a schedule",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_agents",
+            "label": "Lets your agents work on it",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "writes_data",
+            "label": "Keeps its own data in your Cognis",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "creates_documents",
+            "label": "Adds documents to your Library",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "grants_access",
+            "label": "Gives the agents you choose access to its data",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_program_tools",
+            "label": "Runs its own small programs",
+            "detail": [
+              "Add check",
+              "Export",
+              "Migrate"
+            ],
+            "technical": [
+              "journal_add_check",
+              "journal_export",
+              "journal_migrate"
+            ]
+          },
+          {
+            "code": "uses_tools",
+            "label": "Can change things in your Cognis",
+            "detail": [
+              "Documents and files",
+              "Its data tables",
+              "Schedules",
+              "Workflows"
+            ],
+            "technical": [
+              "builtin:artifact_get_content",
+              "builtin:artifact_write",
+              "builtin:data_sql",
+              "builtin:get_workflow",
+              "builtin:manage_schedules",
+              "builtin:update_workflow",
+              "data_sql"
+            ]
+          }
+        ],
+        "capabilities_grew": false,
+        "withdrawn": false,
+        "executable": false,
+        "release_digest": null,
+        "install_blocked": null,
+        "requires_cognis": null
+      },
+      {
+        "version": "1.1.0",
+        "released_at": "2026-12-13",
+        "notes_md": "### Added\n\n- Exclude mail from chosen senders or mailing lists from triage. A mail triage check added before this version needs to be added again (recipe version 2) to use the rules.\n- See weekly agent activity on the dashboard: runs, runs with nothing for you, dropped items, duplicates and snoozes.\n- See when each check last ran.\n\n### Changed\n\n- New mail, chats, tasks and calendar events wake your agents at most once per hour by default; reminders and your decisions are still handled right away.\n- Events with someone from outside, travel, a payment or a document to bring get a short preparation notice two days before.",
+        "capabilities": [
+          {
+            "code": "creates_schedules",
+            "label": "Runs on a schedule",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_agents",
+            "label": "Lets your agents work on it",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "writes_data",
+            "label": "Keeps its own data in your Cognis",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "creates_documents",
+            "label": "Adds documents to your Library",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "grants_access",
+            "label": "Gives the agents you choose access to its data",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_program_tools",
+            "label": "Runs its own small programs",
+            "detail": [
+              "Add check",
+              "Export",
+              "Migrate"
+            ],
+            "technical": [
+              "journal_add_check",
+              "journal_export",
+              "journal_migrate"
+            ]
+          },
+          {
+            "code": "uses_tools",
+            "label": "Can change things in your Cognis",
+            "detail": [
+              "Documents and files",
+              "Its data tables",
+              "Schedules",
+              "Workflows"
+            ],
+            "technical": [
+              "builtin:artifact_get_content",
+              "builtin:artifact_write",
+              "builtin:data_sql",
+              "builtin:get_workflow",
+              "builtin:manage_schedules",
+              "builtin:update_workflow",
+              "data_sql"
+            ]
+          }
+        ],
+        "capabilities_grew": false,
+        "withdrawn": false,
+        "executable": false,
+        "release_digest": null,
+        "install_blocked": null,
+        "requires_cognis": null
+      },
+      {
+        "version": "1.0.0",
+        "released_at": "2026-12-11",
+        "notes_md": "### Added\n\n- Track commitments, reminders, decisions, and items you are waiting for in a shared dashboard.\n- Schedule agents to check the journal and follow up on due items.",
+        "capabilities": [
+          {
+            "code": "creates_schedules",
+            "label": "Runs on a schedule",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_agents",
+            "label": "Lets your agents work on it",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "writes_data",
+            "label": "Keeps its own data in your Cognis",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "creates_documents",
+            "label": "Adds documents to your Library",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "grants_access",
+            "label": "Gives the agents you choose access to its data",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_program_tools",
+            "label": "Runs its own small programs",
+            "detail": [
+              "Add check",
+              "Export",
+              "Migrate"
+            ],
+            "technical": [
+              "journal_add_check",
+              "journal_export",
+              "journal_migrate"
+            ]
+          },
+          {
+            "code": "uses_tools",
+            "label": "Can change things in your Cognis",
+            "detail": [
+              "Documents and files",
+              "Its data tables",
+              "Schedules",
+              "Workflows"
+            ],
+            "technical": [
+              "builtin:artifact_get_content",
+              "builtin:artifact_write",
+              "builtin:data_sql",
+              "builtin:get_workflow",
+              "builtin:manage_schedules",
+              "builtin:update_workflow",
+              "data_sql"
+            ]
+          }
+        ],
+        "capabilities_grew": false,
+        "withdrawn": false,
+        "executable": false,
+        "release_digest": null,
+        "install_blocked": null,
+        "requires_cognis": null
+      }
+    ],
+    "capabilities": [
+      {
+        "code": "creates_schedules",
+        "label": "Runs on a schedule",
+        "detail": [],
+        "technical": []
+      },
+      {
+        "code": "runs_agents",
+        "label": "Lets your agents work on it",
+        "detail": [],
+        "technical": []
+      },
+      {
+        "code": "writes_data",
+        "label": "Keeps its own data in your Cognis",
+        "detail": [],
+        "technical": []
+      },
+      {
+        "code": "creates_documents",
+        "label": "Adds documents to your Library",
+        "detail": [],
+        "technical": []
+      },
+      {
+        "code": "grants_access",
+        "label": "Gives the agents you choose access to its data",
+        "detail": [],
+        "technical": []
+      },
+      {
+        "code": "runs_program_tools",
+        "label": "Runs its own small programs",
+        "detail": [
+          "Add check",
+          "Export",
+          "Migrate"
+        ],
+        "technical": [
+          "journal_add_check",
+          "journal_export",
+          "journal_migrate"
+        ]
+      },
+      {
+        "code": "uses_tools",
+        "label": "Can change things in your Cognis",
+        "detail": [
+          "Documents and files",
+          "Its data tables",
+          "Schedules",
+          "Workflows"
+        ],
+        "technical": [
+          "builtin:artifact_get_content",
+          "builtin:artifact_write",
+          "builtin:data_sql",
+          "builtin:get_workflow",
+          "builtin:manage_schedules",
+          "builtin:update_workflow",
+          "data_sql"
+        ]
+      }
+    ],
+    "information": {
+      "size_bytes": null,
+      "license": "BSL-1.1",
+      "requires_cognis": null,
+      "homepage": null,
+      "support": null,
+      "publisher_name": "Cognis",
+      "source_label": "Included with Cognis",
+      "languages": [
+        "en",
+        "cs"
+      ]
+    },
+    "resources": [
+      {
+        "key": "journal",
+        "kind": "duckdb_artifact",
+        "title": "Journal data"
+      },
+      {
+        "key": "grant",
+        "kind": "artifact_grant",
+        "title": "grant"
+      },
+      {
+        "key": "workflow.handler",
+        "kind": "workflow",
+        "title": "workflow.handler"
+      },
+      {
+        "key": "workflow.collect",
+        "kind": "workflow",
+        "title": "workflow.collect"
+      },
+      {
+        "key": "workflow.export",
+        "kind": "workflow",
+        "title": "workflow.export"
+      },
+      {
+        "key": "workflow.review",
+        "kind": "workflow",
+        "title": "workflow.review"
+      },
+      {
+        "key": "dashboard",
+        "kind": "rich_document",
+        "title": "dashboard"
+      },
+      {
+        "key": "settings",
+        "kind": "duckdb_rows",
+        "title": "settings"
+      },
+      {
+        "key": "schedule.collect",
+        "kind": "schedule",
+        "title": "schedule.collect"
+      },
+      {
+        "key": "schedule.handler",
+        "kind": "schedule",
+        "title": "schedule.handler"
+      },
+      {
+        "key": "schedule.export",
+        "kind": "schedule",
+        "title": "schedule.export"
+      },
+      {
+        "key": "schedule.review",
+        "kind": "schedule",
+        "title": "schedule.review"
+      }
+    ],
+    "configurations": [
+      {
+        "id": "pcfg_followup",
+        "package_id": "cognis.journal",
+        "package_name": "Journal",
+        "package_version": "1.0.0",
+        "title": "Follow-up Journal",
+        "status": "needs_attention",
+        "status_detail": "Setup did not finish.",
+        "app": {
+          "icon": {
+            "name": "check",
+            "asset": null
+          },
+          "accent": "amber",
+          "category": "work",
+          "entry": "dashboard"
+        },
+        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/icon.svg",
+        "entry": null,
+        "badge": null,
+        "updated_at": "2026-12-11T12:01:00",
+        "health_status": "error",
+        "health_issue_count": 1,
+        "project_id": null,
+        "owner_email": "alice@example.org",
+        "owner_name": "Alice",
+        "can_manage": true
+      },
+      {
+        "id": "pcfg_personal",
+        "package_id": "cognis.journal",
+        "package_name": "Journal",
+        "package_version": "1.0.0",
+        "title": "Personal Journal",
+        "status": "active",
+        "status_detail": null,
+        "app": {
+          "icon": {
+            "name": "check",
+            "asset": null
+          },
+          "accent": "amber",
+          "category": "work",
+          "entry": "dashboard"
+        },
+        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/icon.svg",
+        "entry": null,
+        "badge": null,
+        "updated_at": "2026-12-11T12:00:00",
+        "health_status": "ok",
+        "health_issue_count": 0,
+        "project_id": null,
+        "owner_email": "alice@example.org",
+        "owner_name": "Alice",
+        "can_manage": true
+      }
+    ],
+    "executable": false,
+    "got": null,
+    "audiences": [],
+    "can_install": [],
+    "publisher_can_manage": false,
+    "publisher_visibility": null
+  },
+  "instance_catalog": {
+    "categories": [
+      {
+        "id": "productivity",
+        "label": "Productivity"
+      },
+      {
+        "id": "home",
+        "label": "Home"
+      },
+      {
+        "id": "family",
+        "label": "Family"
+      },
+      {
+        "id": "money",
+        "label": "Money"
+      },
+      {
+        "id": "health",
+        "label": "Health"
+      },
+      {
+        "id": "work",
+        "label": "Work"
+      },
+      {
+        "id": "developer",
+        "label": "Developer"
+      },
+      {
+        "id": "fun",
+        "label": "Fun"
+      }
+    ],
+    "featured": {
+      "package_id": "cognis.journal",
+      "name": "Journal",
+      "tagline": "Keep track of commitments, reminders, and decisions with your agents.",
+      "category": "productivity",
+      "keywords": [
+        "journal",
+        "commitments",
+        "reminders",
+        "decisions"
+      ],
+      "kind": "app",
+      "publisher": {
+        "id": "cognis",
+        "name": "Cognis",
+        "verified": true,
+        "avatar_url": null,
+        "github_url": null,
+        "bio": null
+      },
+      "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/icon.svg",
+      "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/banner.webp",
+      "accent": "amber",
+      "source": "bundled",
+      "latest_version": "1.2.1",
+      "installed_version": "1.2.1",
+      "update_available": false,
+      "configuration_count": 0,
+      "health_status": null,
+      "available_for": [],
+      "install_blocked": null,
+      "requires_cognis": null,
+      "comes_with": null
+    },
+    "listings": [
+      {
+        "package_id": "cognis.journal",
+        "name": "Journal",
+        "tagline": "Keep track of commitments, reminders, and decisions with your agents.",
+        "category": "productivity",
+        "keywords": [
+          "journal",
+          "commitments",
+          "reminders",
+          "decisions"
+        ],
+        "kind": "app",
+        "publisher": {
+          "id": "cognis",
+          "name": "Cognis",
+          "verified": true,
+          "avatar_url": null,
+          "github_url": null,
+          "bio": null
+        },
+        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/icon.svg",
+        "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/banner.webp",
+        "accent": "amber",
+        "source": "bundled",
+        "latest_version": "1.2.1",
+        "installed_version": "1.2.1",
+        "update_available": false,
+        "configuration_count": 0,
+        "health_status": null,
+        "available_for": [],
+        "install_blocked": null,
+        "requires_cognis": null,
+        "comes_with": null
+      },
+      {
+        "package_id": "local.alice.checklist",
+        "name": "Notes",
+        "tagline": "Take a note",
+        "category": "productivity",
+        "keywords": [],
+        "kind": "skill",
+        "publisher": {
+          "id": "local.alice",
+          "name": "Alice",
+          "verified": false,
+          "avatar_url": null,
+          "github_url": null,
+          "bio": null
+        },
+        "icon_url": "/api/v1/store/packages/local.alice.checklist/versions/1.0.0/media/media/icon.svg",
+        "banner_url": null,
+        "accent": null,
+        "source": "instance",
+        "latest_version": "1.0.0",
+        "installed_version": "1.0.0",
+        "update_available": false,
+        "configuration_count": 0,
+        "health_status": null,
+        "available_for": [],
+        "install_blocked": null,
+        "requires_cognis": null,
+        "comes_with": null
+      },
+      {
+        "package_id": "local.alice.notes",
+        "name": "Notes",
+        "tagline": "Take a note",
+        "category": "productivity",
+        "keywords": [],
+        "kind": "skill",
+        "publisher": {
+          "id": "local.alice",
+          "name": "Alice",
+          "verified": false,
+          "avatar_url": null,
+          "github_url": null,
+          "bio": null
+        },
+        "icon_url": "/api/v1/store/packages/local.alice.notes/versions/1.0.0/media/media/icon.svg",
+        "banner_url": null,
+        "accent": null,
+        "source": "instance",
+        "latest_version": "1.0.0",
+        "installed_version": null,
+        "update_available": false,
+        "configuration_count": 0,
+        "health_status": null,
+        "available_for": [],
+        "install_blocked": null,
+        "requires_cognis": null,
+        "comes_with": null
+      }
+    ],
+    "store_status": "disabled",
+    "new_on_store": [],
+    "heroes": []
+  },
+  "instance_products": [
+    {
+      "package_id": "local.alice.notes",
+      "name": "Notes",
+      "tagline": "Take a note",
+      "category": "productivity",
+      "keywords": [],
+      "kind": "skill",
+      "publisher": {
+        "id": "local.alice",
+        "name": "Alice",
+        "verified": false,
+        "avatar_url": null,
+        "github_url": null,
+        "bio": null
+      },
+      "icon_url": "/api/v1/store/packages/local.alice.notes/versions/1.0.0/media/media/icon.svg",
+      "banner_url": null,
+      "accent": null,
+      "source": "instance",
+      "latest_version": "1.0.0",
+      "installed_version": null,
+      "update_available": false,
+      "configuration_count": 0,
+      "health_status": null,
+      "available_for": [],
+      "install_blocked": null,
+      "requires_cognis": null,
+      "comes_with": null,
+      "description_md": "Notes",
+      "screenshots": [],
+      "versions": [
+        {
+          "version": "1.0.0",
+          "released_at": "2026-12-01",
+          "notes_md": "Notes 1.0.0.",
+          "capabilities": [
+            {
+              "code": "creates_schedules",
+              "label": "Runs on a schedule",
+              "detail": [],
+              "technical": []
+            },
+            {
+              "code": "runs_agents",
+              "label": "Lets your agents work on it",
+              "detail": [],
+              "technical": []
+            },
+            {
+              "code": "runs_program_tools",
+              "label": "Runs its own small programs",
+              "detail": [
+                "Record"
+              ],
+              "technical": [
+                "notes_record"
+              ]
+            },
+            {
+              "code": "network",
+              "label": "Connects to the internet",
+              "detail": [
+                "api.example.org"
+              ],
+              "technical": [
+                "api.example.org"
+              ]
+            }
+          ],
+          "capabilities_grew": false,
+          "withdrawn": false,
+          "executable": true,
+          "release_digest": "8271d89671f04dc7d2a5b3380c6ff5fd0702b562eea5af48b234f418882aefd8",
+          "install_blocked": null,
+          "requires_cognis": null
+        }
+      ],
+      "capabilities": [
+        {
+          "code": "creates_schedules",
+          "label": "Runs on a schedule",
+          "detail": [],
+          "technical": []
+        },
+        {
+          "code": "runs_agents",
+          "label": "Lets your agents work on it",
+          "detail": [],
+          "technical": []
+        },
+        {
+          "code": "runs_program_tools",
+          "label": "Runs its own small programs",
+          "detail": [
+            "Record"
+          ],
+          "technical": [
+            "notes_record"
+          ]
+        },
+        {
+          "code": "network",
+          "label": "Connects to the internet",
+          "detail": [
+            "api.example.org"
+          ],
+          "technical": [
+            "api.example.org"
+          ]
+        }
+      ],
+      "information": {
+        "size_bytes": 4096,
+        "license": "MIT",
+        "requires_cognis": null,
+        "homepage": null,
+        "support": null,
+        "publisher_name": "Alice",
+        "source_label": "Shared in this Cognis",
+        "languages": []
+      },
+      "resources": [
+        {
+          "key": "workflow.notes",
+          "kind": "workflow",
+          "title": "workflow.notes"
+        },
+        {
+          "key": "schedule.notes",
+          "kind": "schedule",
+          "title": "schedule.notes"
+        }
+      ],
+      "configurations": [],
+      "executable": true,
+      "got": null,
+      "audiences": [],
+      "can_install": [
+        {
+          "type": "user",
+          "id": null
+        }
+      ],
+      "publisher_can_manage": true,
+      "publisher_visibility": {
+        "visibility": "everyone",
+        "targets": []
+      }
+    },
+    {
+      "package_id": "local.alice.checklist",
+      "name": "Notes",
+      "tagline": "Take a note",
+      "category": "productivity",
+      "keywords": [],
+      "kind": "skill",
+      "publisher": {
+        "id": "local.alice",
+        "name": "Alice",
+        "verified": false,
+        "avatar_url": null,
+        "github_url": null,
+        "bio": null
+      },
+      "icon_url": "/api/v1/store/packages/local.alice.checklist/versions/1.0.0/media/media/icon.svg",
+      "banner_url": null,
+      "accent": null,
+      "source": "instance",
+      "latest_version": "1.0.0",
+      "installed_version": "1.0.0",
+      "update_available": false,
+      "configuration_count": 0,
+      "health_status": null,
+      "available_for": [],
+      "install_blocked": null,
+      "requires_cognis": null,
+      "comes_with": null,
+      "description_md": "Notes",
+      "screenshots": [],
+      "versions": [
+        {
+          "version": "1.0.0",
+          "released_at": "2026-12-01",
+          "notes_md": "Notes 1.0.0.",
+          "capabilities": [
+            {
+              "code": "creates_schedules",
+              "label": "Runs on a schedule",
+              "detail": [],
+              "technical": []
+            },
+            {
+              "code": "runs_agents",
+              "label": "Lets your agents work on it",
+              "detail": [],
+              "technical": []
+            }
+          ],
+          "capabilities_grew": false,
+          "withdrawn": false,
+          "executable": false,
+          "release_digest": "5f2c5c05ec3d2253dc0dd2054ed287ef456a09544d0910feaeb5c558cd4a9c2a",
+          "install_blocked": null,
+          "requires_cognis": null
+        }
+      ],
+      "capabilities": [
+        {
+          "code": "creates_schedules",
+          "label": "Runs on a schedule",
+          "detail": [],
+          "technical": []
+        },
+        {
+          "code": "runs_agents",
+          "label": "Lets your agents work on it",
+          "detail": [],
+          "technical": []
+        }
+      ],
+      "information": {
+        "size_bytes": 4096,
+        "license": "MIT",
+        "requires_cognis": null,
+        "homepage": null,
+        "support": null,
+        "publisher_name": "Alice",
+        "source_label": "Shared in this Cognis",
+        "languages": []
+      },
+      "resources": [
+        {
+          "key": "workflow.notes",
+          "kind": "workflow",
+          "title": "workflow.notes"
+        },
+        {
+          "key": "schedule.notes",
+          "kind": "schedule",
+          "title": "schedule.notes"
+        }
+      ],
+      "configurations": [],
+      "executable": false,
+      "got": {
+        "version": "1.0.0",
+        "pending_version": null
+      },
+      "audiences": [
+        {
+          "audience": {
+            "type": "user",
+            "id": null
+          },
+          "label": "You",
+          "version": "1.0.0",
+          "pending_version": null,
+          "can_manage": true,
+          "update": null
+        }
+      ],
+      "can_install": [],
+      "publisher_can_manage": true,
+      "publisher_visibility": {
+        "visibility": "everyone",
+        "targets": []
+      }
+    }
+  ],
+  "official_catalog": {
+    "categories": [
+      {
+        "id": "productivity",
+        "label": "Productivity"
+      },
+      {
+        "id": "home",
+        "label": "Home"
+      },
+      {
+        "id": "family",
+        "label": "Family"
+      },
+      {
+        "id": "money",
+        "label": "Money"
+      },
+      {
+        "id": "health",
+        "label": "Health"
+      },
+      {
+        "id": "work",
+        "label": "Work"
+      },
+      {
+        "id": "developer",
+        "label": "Developer"
+      },
+      {
+        "id": "fun",
+        "label": "Fun"
+      }
+    ],
+    "featured": {
+      "package_id": "acme.ledger",
+      "name": "Ledger",
+      "tagline": "Keep your accounts",
+      "category": "productivity",
+      "keywords": [],
+      "kind": "app",
+      "publisher": {
+        "id": "acme",
+        "name": "Acme",
+        "verified": true,
+        "avatar_url": "/api/v1/store/media/publisher/acme",
+        "github_url": "https://github.com/acme-dev",
+        "bio": "Makes small, careful apps."
+      },
+      "icon_url": "/api/v1/store/media/store/acme.ledger/2.0.0/icon.svg",
+      "banner_url": null,
+      "accent": null,
+      "source": "store",
+      "latest_version": "2.0.0",
+      "installed_version": null,
+      "update_available": false,
+      "configuration_count": 0,
+      "health_status": null,
+      "available_for": [],
+      "install_blocked": "requires_cognis",
+      "requires_cognis": "99.0.0",
+      "comes_with": null
+    },
+    "listings": [
+      {
+        "package_id": "cognis.journal",
+        "name": "Journal",
+        "tagline": "Keep track of commitments, reminders, and decisions with your agents.",
+        "category": "productivity",
+        "keywords": [
+          "journal",
+          "commitments",
+          "reminders",
+          "decisions"
+        ],
+        "kind": "app",
+        "publisher": {
+          "id": "cognis",
+          "name": "Cognis",
+          "verified": true,
+          "avatar_url": null,
+          "github_url": null,
+          "bio": null
+        },
+        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/icon.svg",
+        "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/banner.webp",
+        "accent": "amber",
+        "source": "bundled",
+        "latest_version": "1.2.1",
+        "installed_version": "1.2.1",
+        "update_available": false,
+        "configuration_count": 0,
+        "health_status": null,
+        "available_for": [],
+        "install_blocked": null,
+        "requires_cognis": null,
+        "comes_with": {
+          "version": "9.0.0",
+          "requires_cognis": "99.0.0"
+        }
+      },
+      {
+        "package_id": "acme.notes",
+        "name": "Notes",
+        "tagline": "Take a note",
+        "category": "productivity",
+        "keywords": [],
+        "kind": "skill",
+        "publisher": {
+          "id": "acme",
+          "name": "Acme",
+          "verified": true,
+          "avatar_url": "/api/v1/store/media/publisher/acme",
+          "github_url": "https://github.com/acme-dev",
+          "bio": "Makes small, careful apps."
+        },
+        "icon_url": "/api/v1/store/media/store/acme.notes/1.0.0/icon.svg",
+        "banner_url": null,
+        "accent": null,
+        "source": "store",
+        "latest_version": "1.0.0",
+        "installed_version": null,
+        "update_available": false,
+        "configuration_count": 0,
+        "health_status": null,
+        "available_for": [],
+        "install_blocked": null,
+        "requires_cognis": null,
+        "comes_with": null
+      },
+      {
+        "package_id": "acme.ledger",
+        "name": "Ledger",
+        "tagline": "Keep your accounts",
+        "category": "productivity",
+        "keywords": [],
+        "kind": "app",
+        "publisher": {
+          "id": "acme",
+          "name": "Acme",
+          "verified": true,
+          "avatar_url": "/api/v1/store/media/publisher/acme",
+          "github_url": "https://github.com/acme-dev",
+          "bio": "Makes small, careful apps."
+        },
+        "icon_url": "/api/v1/store/media/store/acme.ledger/2.0.0/icon.svg",
+        "banner_url": null,
+        "accent": null,
+        "source": "store",
+        "latest_version": "2.0.0",
+        "installed_version": null,
+        "update_available": false,
+        "configuration_count": 0,
+        "health_status": null,
+        "available_for": [],
+        "install_blocked": "requires_cognis",
+        "requires_cognis": "99.0.0",
+        "comes_with": null
+      }
+    ],
+    "store_status": "ok",
+    "new_on_store": [
+      "acme.ledger",
+      "acme.notes"
+    ],
+    "heroes": [
+      "acme.ledger",
+      "acme.notes"
+    ]
+  },
+  "official_products": [
+    {
+      "package_id": "acme.notes",
+      "name": "Notes",
+      "tagline": "Take a note",
+      "category": "productivity",
+      "keywords": [],
+      "kind": "skill",
+      "publisher": {
+        "id": "acme",
+        "name": "Acme",
+        "verified": true,
+        "avatar_url": "/api/v1/store/media/publisher/acme",
+        "github_url": "https://github.com/acme-dev",
+        "bio": "Makes small, careful apps."
+      },
+      "icon_url": "/api/v1/store/media/store/acme.notes/1.0.0/icon.svg",
+      "banner_url": null,
+      "accent": null,
+      "source": "store",
+      "latest_version": "1.0.0",
+      "installed_version": null,
+      "update_available": false,
+      "configuration_count": 0,
+      "health_status": null,
+      "available_for": [],
+      "install_blocked": null,
+      "requires_cognis": null,
+      "comes_with": null,
+      "description_md": "Notes",
+      "screenshots": [],
+      "versions": [
+        {
+          "version": "1.0.0",
+          "released_at": "2026-12-18",
+          "notes_md": "Notes 1.0.0.",
+          "capabilities": [
+            {
+              "code": "creates_schedules",
+              "label": "Runs on a schedule",
+              "detail": [],
+              "technical": []
+            },
+            {
+              "code": "runs_agents",
+              "label": "Lets your agents work on it",
+              "detail": [],
+              "technical": []
+            }
+          ],
+          "capabilities_grew": false,
+          "withdrawn": false,
+          "executable": false,
+          "release_digest": "347466d19735f74a3892ecf7e4585e0ac1a4b624bcc21168c8d444f529c614b2",
+          "install_blocked": null,
+          "requires_cognis": null
+        }
+      ],
+      "capabilities": [
+        {
+          "code": "creates_schedules",
+          "label": "Runs on a schedule",
+          "detail": [],
+          "technical": []
+        },
+        {
+          "code": "runs_agents",
+          "label": "Lets your agents work on it",
+          "detail": [],
+          "technical": []
+        }
+      ],
+      "information": {
+        "size_bytes": 1653,
+        "license": "MIT",
+        "requires_cognis": null,
+        "homepage": null,
+        "support": null,
+        "publisher_name": "Acme",
+        "source_label": "Cognis Store",
+        "languages": []
+      },
+      "resources": [],
+      "configurations": [],
+      "executable": false,
+      "got": null,
+      "audiences": [],
+      "can_install": [
+        {
+          "type": "user",
+          "id": null
+        }
+      ],
+      "publisher_can_manage": false,
+      "publisher_visibility": null
+    },
+    {
+      "package_id": "acme.ledger",
+      "name": "Ledger",
+      "tagline": "Keep your accounts",
+      "category": "productivity",
+      "keywords": [],
+      "kind": "app",
+      "publisher": {
+        "id": "acme",
+        "name": "Acme",
+        "verified": true,
+        "avatar_url": "/api/v1/store/media/publisher/acme",
+        "github_url": "https://github.com/acme-dev",
+        "bio": "Makes small, careful apps."
+      },
+      "icon_url": "/api/v1/store/media/store/acme.ledger/2.0.0/icon.svg",
+      "banner_url": null,
+      "accent": null,
+      "source": "store",
+      "latest_version": "2.0.0",
+      "installed_version": null,
+      "update_available": false,
+      "configuration_count": 0,
+      "health_status": null,
+      "available_for": [],
+      "install_blocked": "requires_cognis",
+      "requires_cognis": "99.0.0",
+      "comes_with": null,
+      "description_md": "Ledger",
+      "screenshots": [],
+      "versions": [
+        {
+          "version": "2.0.0",
+          "released_at": "2026-12-19",
+          "notes_md": "Ledger 2.0.0.",
+          "capabilities": [
+            {
+              "code": "creates_schedules",
+              "label": "Runs on a schedule",
+              "detail": [],
+              "technical": []
+            },
+            {
+              "code": "runs_agents",
+              "label": "Lets your agents work on it",
+              "detail": [],
+              "technical": []
+            }
+          ],
+          "capabilities_grew": false,
+          "withdrawn": false,
+          "executable": false,
+          "release_digest": "347466d19735f74a3892ecf7e4585e0ac1a4b624bcc21168c8d444f529c614b2",
+          "install_blocked": "requires_cognis",
+          "requires_cognis": "99.0.0"
+        }
+      ],
+      "capabilities": [
+        {
+          "code": "creates_schedules",
+          "label": "Runs on a schedule",
+          "detail": [],
+          "technical": []
+        },
+        {
+          "code": "runs_agents",
+          "label": "Lets your agents work on it",
+          "detail": [],
+          "technical": []
+        }
+      ],
+      "information": {
+        "size_bytes": 1653,
+        "license": "MIT",
+        "requires_cognis": "99.0.0",
+        "homepage": null,
+        "support": null,
+        "publisher_name": "Acme",
+        "source_label": "Cognis Store",
+        "languages": []
+      },
+      "resources": [],
+      "configurations": [],
+      "executable": false,
+      "got": null,
+      "audiences": [],
+      "can_install": [],
+      "publisher_can_manage": false,
+      "publisher_visibility": null
+    }
+  ],
+  "official_unreachable_catalog": {
+    "categories": [
+      {
+        "id": "productivity",
+        "label": "Productivity"
+      },
+      {
+        "id": "home",
+        "label": "Home"
+      },
+      {
+        "id": "family",
+        "label": "Family"
+      },
+      {
+        "id": "money",
+        "label": "Money"
+      },
+      {
+        "id": "health",
+        "label": "Health"
+      },
+      {
+        "id": "work",
+        "label": "Work"
+      },
+      {
+        "id": "developer",
+        "label": "Developer"
+      },
+      {
+        "id": "fun",
+        "label": "Fun"
+      }
+    ],
+    "featured": {
+      "package_id": "cognis.journal",
+      "name": "Journal",
+      "tagline": "Keep track of commitments, reminders, and decisions with your agents.",
+      "category": "productivity",
+      "keywords": [
+        "journal",
+        "commitments",
+        "reminders",
+        "decisions"
+      ],
+      "kind": "app",
+      "publisher": {
+        "id": "cognis",
+        "name": "Cognis",
+        "verified": true,
+        "avatar_url": null,
+        "github_url": null,
+        "bio": null
+      },
+      "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/icon.svg",
+      "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/banner.webp",
+      "accent": "amber",
+      "source": "bundled",
+      "latest_version": "1.2.1",
+      "installed_version": "1.2.1",
+      "update_available": false,
+      "configuration_count": 0,
+      "health_status": null,
+      "available_for": [],
+      "install_blocked": null,
+      "requires_cognis": null,
+      "comes_with": null
+    },
+    "listings": [
+      {
+        "package_id": "cognis.journal",
+        "name": "Journal",
+        "tagline": "Keep track of commitments, reminders, and decisions with your agents.",
+        "category": "productivity",
+        "keywords": [
+          "journal",
+          "commitments",
+          "reminders",
+          "decisions"
+        ],
+        "kind": "app",
+        "publisher": {
+          "id": "cognis",
+          "name": "Cognis",
+          "verified": true,
+          "avatar_url": null,
+          "github_url": null,
+          "bio": null
+        },
+        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/icon.svg",
+        "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.2.1/media/media/banner.webp",
+        "accent": "amber",
+        "source": "bundled",
+        "latest_version": "1.2.1",
+        "installed_version": "1.2.1",
+        "update_available": false,
+        "configuration_count": 0,
+        "health_status": null,
+        "available_for": [],
+        "install_blocked": null,
+        "requires_cognis": null,
+        "comes_with": null
+      }
+    ],
+    "store_status": "unreachable",
+    "new_on_store": [],
+    "heroes": []
+  }
+}

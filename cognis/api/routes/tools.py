@@ -62,6 +62,7 @@ from cognis.core.program_config import (
     program_runtime_executor_enabled,
     program_tool_allowed,
 )
+from cognis.core.skill_access import list_readable_skills
 from cognis.mcp_runtime import (
     MCPClient,
     build_mcp_client,
@@ -93,7 +94,6 @@ from cognis.store.queries import (
     get_tool_classification_override_rows,
     list_agents,
     list_executors,
-    list_skills,
     mcp_server_referenced_by_executors,
     update_mcp_server,
     upsert_tool_classification_override,
@@ -325,7 +325,7 @@ async def list_tool_catalog(request: Request) -> list[ToolResponse]:
     user = require_current_user(request)
     async with request.app.state.session_factory() as session:
         skill_tools: list[ToolDefinition] = []
-        for row in await list_skills(session, owner_email=user.email):
+        for row in await list_readable_skills(session, actor_email=user.email):
             version = await resolve_current_skill_version(session, row)
             skill_tools.extend(
                 raw_skill_tools_to_definitions(
@@ -353,12 +353,15 @@ async def list_tool_catalog(request: Request) -> list[ToolResponse]:
 
 
 @router.get("/api/v1/agents/{agent_id}/effective-tools", response_model=EffectiveToolsResponse)
-async def get_agent_effective_tools(request: Request, agent_id: str) -> EffectiveToolsResponse:
+async def get_agent_effective_tools(
+    request: Request, agent_id: str, project_id: str | None = None
+) -> EffectiveToolsResponse:
     async with request.app.state.session_factory() as session:
         row = await get_agent(session, agent_id)
     if row is None:
         raise api_exception(404, "not_found", "Agent not found")
-    access = await check_agent_access(request, row, required="view")
+    # Agent access, its executor grant and skills all resolve in one project.
+    access = await check_agent_access(request, row, required="view", project_id=project_id)
     agent = AgentDefinition.model_validate(agent_to_response(row).model_dump())
     executor_owner_email = (
         access.user.email if access.executor_scope == "grantee_executor" else agent.owner_email
@@ -375,6 +378,7 @@ async def get_agent_effective_tools(request: Request, agent_id: str) -> Effectiv
         acting_user_email=access.user.email,
         executor_owner_email=executor_owner_email,
         require_default_executor=require_default_executor,
+        project_id=project_id,
         access_context=RuntimeAccessContext(
             user_email=access.user.email,
             agent_id=agent.agent_id,
@@ -386,7 +390,7 @@ async def get_agent_effective_tools(request: Request, agent_id: str) -> Effectiv
 
 @router.post("/api/v1/agents/effective-tools/preview", response_model=EffectiveToolsResponse)
 async def preview_effective_tools(
-    request: Request, payload: EffectiveToolsPreviewRequest
+    request: Request, payload: EffectiveToolsPreviewRequest, project_id: str | None = None
 ) -> EffectiveToolsResponse:
     user = require_current_user(request)
     agent = AgentDefinition(
@@ -400,7 +404,7 @@ async def preview_effective_tools(
         agent_type=payload.agent_type,
     )
     gate = request.app.state.effective_tools_preview_gate
-    key = (user.email, json.dumps(payload.model_dump(mode="json"), sort_keys=True))
+    key = (user.email, project_id, json.dumps(payload.model_dump(mode="json"), sort_keys=True))
     response: EffectiveToolsResponse = await gate.run(
         key,
         lambda: _resolve_effective_tools_response(
@@ -408,6 +412,7 @@ async def preview_effective_tools(
             agent,
             acting_user_email=user.email,
             executor_owner_email=user.email,
+            project_id=project_id,
             access_context=RuntimeAccessContext(
                 user_email=user.email,
                 agent_id=agent.agent_id,
@@ -539,12 +544,12 @@ async def _resolve_effective_tools_response(
     acting_user_email: str,
     executor_owner_email: str,
     require_default_executor: bool = False,
+    project_id: str | None = None,
     access_context: RuntimeAccessContext | None = None,
 ) -> EffectiveToolsResponse:
     session_factory = request.app.state.session_factory
     policy = await load_executor_policy(session_factory)
     warnings: list[str] = []
-    _ = acting_user_email
 
     async with session_factory() as session:
         executors = await list_executors(
@@ -632,13 +637,21 @@ async def _resolve_effective_tools_response(
             configured_tools.append(tool)
 
     # Resolve DB-backed skills and add executable skill tools to preview
+    visible_skill_ids: set[str] = set()
     try:
         from cognis.tools.skills import resolve_skills_for_agent, skill_tools_to_definitions
 
         async with session_factory() as db_session:
             resolved_skills = await resolve_skills_for_agent(
-                db_session, agent, owner_email=agent.owner_email
+                db_session,
+                agent,
+                owner_email=acting_user_email,
+                access_context=access_context,
+                # The project the previewed work runs in; skills shared with it
+                # count only when the person may view the project.
+                project_id=project_id,
             )
+        visible_skill_ids = {skill.skill_id for skill in resolved_skills.skills}
         if resolved_skills.skills:
             skill_tool_defs = skill_tools_to_definitions(resolved_skills)
             configured_tools.extend(skill_tool_defs)
@@ -693,8 +706,13 @@ async def _resolve_effective_tools_response(
             selected.observed_tools
             and selected.desired_config_version == selected.applied_config_version
         ):
+            # The observed catalog predates any later revocation: keep only
+            # skill tools of skills this person can still see.
+            observed = [ToolDefinition.model_validate(item) for item in selected.observed_tools]
             configured_tools.extend(
-                [ToolDefinition.model_validate(item) for item in selected.observed_tools]
+                tool
+                for tool in observed
+                if tool.source.type != "skill" or tool.source.skill_id in visible_skill_ids
             )
         else:
             warnings.append("Executor has assigned MCP servers but no observed manifest yet.")

@@ -1,4 +1,4 @@
-"""Document roots shared by Rich validation, evaluation and rendering."""
+"""Document roots and section links shared by Rich validation, evaluation and rendering."""
 
 from __future__ import annotations
 
@@ -15,11 +15,19 @@ LIVE_BLOCK_STATIC_NOTES = {
     "family_tree": "Interactive family tree. Open the live document to use it.",
     "person_grid": "People of the family tree. Open the live document to browse them.",
     "photo_grid": "Family photos. Open the live document to view them.",
+    # Only a gallery of data rows: renderers export authored galleries' figures first.
+    "gallery": "Picture gallery. Open the live document to view it.",
 }
 _CZECH_NOTES = {
     "map": "Interaktivní mapa je k dispozici v živém dokumentu.",
     "calendar": "Interaktivní kalendář je k dispozici v živém dokumentu.",
+    "gallery": "Galerie obrázků je k dispozici v živém dokumentu.",
 }
+
+
+def is_query_gallery(block: dict[str, Any]) -> bool:
+    """A gallery whose items are data rows (bind or query), not authored figures."""
+    return block.get("type") == "gallery" and isinstance(block.get("items"), dict)
 
 
 def live_block_static_note(block_type: str, language: str | None) -> str:
@@ -27,6 +35,29 @@ def live_block_static_note(block_type: str, language: str | None) -> str:
     if language == "cs" and block_type in _CZECH_NOTES:
         return _CZECH_NOTES[block_type]
     return LIVE_BLOCK_STATIC_NOTES[block_type]
+
+
+_SECTION_LINK_SCHEMES = ("https://", "mailto:", "tel:")
+
+
+def section_link_href(href: Any) -> str | None:
+    """The usable ``href`` of a section's action link, or ``None``.
+
+    An ``https:``, ``mailto:`` or ``tel:`` address, or a non-empty ``#fragment`` naming a
+    heading of this document. Mirrors ``sectionLinkHref`` in ``ui/src/lib/rich-deliverable.ts``.
+    """
+    # Control characters are refused and only ASCII spaces are trimmed: Python and JS trim
+    # different Unicode whitespace, so anything wider would validate here and vanish there.
+    if not isinstance(href, str) or any(
+        ord(character) < 32 or 127 <= ord(character) <= 159 for character in href
+    ):
+        return None
+    candidate = href.strip(" ")
+    if candidate.startswith("#"):
+        return candidate if len(candidate) > 1 else None
+    lowered = candidate.lower()
+    scheme = next((prefix for prefix in _SECTION_LINK_SCHEMES if lowered.startswith(prefix)), None)
+    return candidate if scheme and len(candidate) > len(scheme) else None
 
 
 def rich_block_roots(payload: dict[str, Any]) -> Iterator[tuple[list[Any], str]]:

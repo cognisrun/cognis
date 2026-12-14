@@ -243,6 +243,15 @@ The bookmark outline appears only for the currently open conversation. Starred
 conversations keep their filled star. A single tap opens an inactive conversation
 without first revealing a hover-only bookmark control.
 
+The **Apps** tab lists the apps set up in the project with their health. Members
+and above can set one up from there; everyone in the project can read an app, and
+only the person who set it up can change it.
+
+The **Skills** tab lists the skills shared with the project. Agents working in the
+project can use them there; only the person who owns a skill can change it. Project
+managers and owners can remove a skill from the project; sharing a skill into a
+project starts from the skill itself, under **Tools & Skills**.
+
 The **Knowledge** tab lets a project manager share knowledgebases they own.
 Project members receive read/query access, not content-management permissions.
 Open a knowledgebase to browse documents and search without leaving the project.

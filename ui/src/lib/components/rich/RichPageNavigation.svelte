@@ -12,10 +12,10 @@
   export let sticky = false;
 </script>
 
-<div class="rich-page-navigation" class:sticky>
+<div class="rich-page-navigation rich-pill-tabs" class:sticky>
   <AccessibleTabs tabs={pages.map(page => ({ id: page.id, label: page.title }))}
     activeId={selected} idPrefix={prefix} ariaLabel="Document pages"
-    {onChange} {onReselect} edgeFade={false}>
+    {onChange} {onReselect} edgeFade={false} divider={false}>
     {#snippet tabLabel(tab)}
       {#if pages.find(page => page.id === tab.id)?.icon}
         <RichIcon icon={pages.find(page => page.id === tab.id)?.icon} />
@@ -34,6 +34,8 @@
     min-width: 0;
     max-width: 100%;
     border: 1px solid transparent; border-top: 0;
+    /* The tabs have no rule under them, so the first block needs its own space. */
+    margin-bottom: 1.25rem;
   }
   .rich-page-navigation.sticky {
     position: sticky;
@@ -45,8 +47,7 @@
   @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
     .rich-page-navigation.sticky { background: color-mix(in srgb, var(--rich-page-bar-surface, var(--rich-surface)) 97%, transparent); }
   }
-  .rich-page-navigation :global(.tabs-track) { gap: .25rem; }
-  .rich-page-navigation :global(button) { display: flex; align-items: center; gap: .25rem; }
+  /* The pill look is shared with authored tabs: .rich-pill-tabs in rich-blocks.css. */
   .rich-page-navigation :global(.rich-icon) { width: 1.25rem; height: 1.25rem; background: none; }
   @media print { .rich-page-navigation { display: none; } }
 </style>

@@ -594,7 +594,8 @@ def _convert_messages(
             continue
         if role not in {"user", "assistant"}:
             continue
-        blocks = _content_to_blocks(message.get("content"))
+        # Assistant turns get their breakpoint on the final block below.
+        blocks = _content_to_blocks(message.get("content"), media_markers=role == "user")
         if role == "assistant":
             native_blocks = message.get("_anthropic_native_blocks")
             if isinstance(native_blocks, list) and all(
@@ -713,7 +714,9 @@ def _append_anthropic_message(
     messages.append({"role": role, "content": blocks})
 
 
-def _content_to_blocks(content: Any) -> list[dict[str, Any]]:
+def _content_to_blocks(content: Any, *, media_markers: bool = False) -> list[dict[str, Any]]:
+    """Convert message parts; ``media_markers`` keeps breakpoints on image and file parts."""
+
     if content is None:
         return []
     if isinstance(content, str):
@@ -734,9 +737,14 @@ def _content_to_blocks(content: Any) -> list[dict[str, Any]]:
                 elif block_type == "image_url":
                     image_block = _image_url_to_anthropic_block(item.get("image_url"))
                     if image_block is not None:
+                        if media_markers:
+                            _copy_cache_control(item, image_block)
                         blocks.append(image_block)
                 elif block_type == "file":
-                    blocks.append(_file_to_anthropic_block(item.get("file")))
+                    file_block = _file_to_anthropic_block(item.get("file"))
+                    if media_markers:
+                        _copy_cache_control(item, file_block)
+                    blocks.append(file_block)
                 elif block_type in {"thinking", "redacted_thinking"}:
                     blocks.extend(_content_to_anthropic_thinking_blocks([item]))
                 else:

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { blockChildren, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
   import RichBlockList from '../RichBlockList.svelte';
+  import RichEmptyState from '../RichEmptyState.svelte';
 
   export let block: RichBlock;
   export let sources: Record<string, unknown>[] = [];
@@ -10,6 +11,11 @@
   const GRID_LAYOUTS = new Set(['auto', 'equal', 'split-2-1', 'split-1-2']);
 
   $: children = blockChildren(block);
+  // A row of metrics that all have nothing to show reads as one empty state, not N notices.
+  // A layout container with no content stays blank unless the author wrote `empty`.
+  $: allEmpty = children.length > 0
+    ? children.every(child => child.type === 'metric' && child.__data_status === 'empty')
+    : block.empty !== undefined;
   // Legacy object-shaped `layout: { columns }` authoring, kept alongside
   // the newer `layout` string enum (`auto`/`equal`/`split-2-1`/
   // `split-1-2`) below for the `grid` block type.
@@ -33,6 +39,9 @@
       : 0;
 </script>
 
+{#if allEmpty}
+  <RichEmptyState empty={block.empty} />
+{:else}
 <div
   class:rich-columns={type === 'columns'}
   class:rich-grid={type !== 'columns'}
@@ -43,3 +52,4 @@
 >
   <RichBlockList blocks={children} {sources} {mediaUrlFor} />
 </div>
+{/if}

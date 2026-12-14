@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 from cognis import json_codec as json
 from cognis.models.tool import ToolResult
 from cognis.tools.executor.browser import humanizer
-from cognis.tools.executor.browser.install import default_browser_channel
+from cognis.tools.executor.browser.install import RUNTIME_PATCHRIGHT, default_browser_channel
 from cognis.tools.executor.browser.manager import (
     BROWSER_DEFAULT_ENGINE,
     BROWSER_DEFAULT_IDLE_TIMEOUT_SECONDS,
@@ -1436,7 +1436,14 @@ async def handle_browser_eval(
     script = arguments.get("script")
     if not isinstance(script, str) or not script.strip():
         raise ValueError("browser_eval requires a script")
-    args = arguments.get("args")
+    args = arguments.get("args") if isinstance(arguments.get("args"), list) else []
+    # Patchright evaluates in an isolated world by default, which shares the DOM but not
+    # the page's globals (e.g. `window.__cognisPreview`). A script without args runs in
+    # the page's own world so it can read them. With args it stays isolated: the args
+    # may carry resolved credentials, which page scripts must not be able to intercept.
+    world = (
+        {"isolated_context": False} if manager.runtime == RUNTIME_PATCHRIGHT and not args else {}
+    )
     result = await session.page.evaluate(
         """
         ({ script, args }) => {
@@ -1447,7 +1454,8 @@ async def handle_browser_eval(
           return fn(...(Array.isArray(args) ? args : []));
         }
         """,
-        {"script": script, "args": args if isinstance(args, list) else []},
+        {"script": script, "args": args},
+        **world,
     )
     return ToolResult(output=json.dumps({"result": result}, ensure_ascii=False))
 

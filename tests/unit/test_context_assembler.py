@@ -63,6 +63,7 @@ from cognis.core.step_profiles import (
     step_profile_allows_tool,
     step_profile_selects_tool,
 )
+from cognis.core.turn_scheduler import classify_turn_error
 from cognis.core.untrusted_content import unwrap_untrusted
 from cognis.models.agent import (
     AgentCapabilities,
@@ -3527,6 +3528,83 @@ async def test_reasoning_only_profile_switch_preserves_immutable_prefix() -> Non
 
 
 @pytest.mark.asyncio
+async def test_profile_switch_reentry_shows_a_recorded_transcript_and_notice_once() -> None:
+    """The user event already carries the attachment context and the notice is
+    in history; reassembly under the new profile must not add either again."""
+
+    assembler = ContextAssembler(
+        memory=_Memory(),
+        guardrails=_Guardrails(),
+        llm=_LLM(),
+        session_cache=_SessionCache(),
+        session_manager=_SessionManager(),
+    )
+    transcript = "Transcript of voice.m4a: ship on Friday."
+    notice = "The current model cannot read some attachments natively: voice.m4a"
+    assembler.session_cache.history_events = [
+        {
+            "seq": 11,
+            "type": "user_message",
+            "data": {
+                "role": "user",
+                "content": "Here is my note.",
+                "turn_id": "voice-turn",
+                "context_messages": [
+                    {"content": transcript, "message_metadata": None, "attachment_context": True}
+                ],
+            },
+        },
+        {
+            "seq": 12,
+            "type": "developer_message",
+            "data": {
+                "content": notice,
+                "source": "attachment_notice",
+                "role": "developer",
+                "turn_id": "voice-turn",
+                "context_injection": True,
+                "replayable": True,
+                "replay_scope": "same_session",
+                "visibility": "agent_context",
+                "model_role": "system",
+            },
+        },
+        *(
+            {
+                "seq": seq,
+                "type": kind,
+                "data": {
+                    "turn_id": "voice-turn",
+                    "call_id": "profile-call",
+                    "kind": "agent_profile_changed",
+                    "name": "switch_agent_profile",
+                    "result": "switched",
+                },
+            }
+            for seq, kind in enumerate(("tool_call", "tool_result", "lifecycle"), 13)
+        ),
+    ]
+
+    assembled = await assembler.assemble(
+        session=_session(),
+        conversation=_conversation(),
+        agent=_agent(),
+        user_message="Here is my note.",
+        tool_definitions=[],
+        skip_memory=True,
+        skip_user_message=True,
+        required_turn_id="voice-turn",
+        require_user_event=True,
+        attachment_notice=notice,
+        attachment_context=transcript,
+    )
+
+    rendered = [json.dumps(message.get("content")) for message in assembled.messages]
+    assert sum(transcript in content for content in rendered) == 1, rendered
+    assert sum(notice in content for content in rendered) == 1, rendered
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("oversized", [False, True])
 async def test_assembly_keeps_presentation_references_with_oversized_history(
     oversized: bool,
@@ -3699,6 +3777,46 @@ async def test_context_assembler_fails_before_search_when_bootstrap_identity_lac
 
     assert memory.call_order == ["identity"]
     assert memory.recall_calls == []
+
+
+@pytest.mark.asyncio
+async def test_failed_prefix_repair_without_core_retries_after_the_repair_cooldown() -> None:
+    class _MissingCoreMemory(_Memory):
+        async def load_session_identity(self, **kwargs: object) -> dict[str, object]:
+            self.identity_calls.append(dict(kwargs))
+            return {"session_id": "mem-1", "instructions": "Use memory.", "core_memories": None}
+
+    cache = _SessionCache()
+    cache.prefix_repair_needed = True
+    assembler = ContextAssembler(
+        memory=_MissingCoreMemory(),
+        guardrails=_Guardrails(),
+        llm=_LLM(),
+        session_cache=cache,
+        session_manager=_SessionManager(),
+        max_context_tokens=4096,
+        immutable_prefix_repair_cooldown_seconds=120,
+    )
+
+    async def _assemble() -> None:
+        await assembler.assemble(
+            session=_session(),
+            conversation=_conversation(),
+            agent=_agent(),
+            user_message="resume",
+            tool_definitions=[],
+        )
+
+    with pytest.raises(ImmutablePrefixUnavailable) as failure:
+        await _assemble()
+    error = await classify_turn_error(SimpleNamespace(), failure.value)
+
+    assert error.transient
+    assert error.detail is not None and error.detail["retry_after_seconds"] == 120
+    # A retry before the cooldown ends cannot reach Mnemory and is not retried.
+    with pytest.raises(ImmutablePrefixUnavailable) as early:
+        await _assemble()
+    assert (await classify_turn_error(SimpleNamespace(), early.value)).transient is False
 
 
 @pytest.mark.asyncio
@@ -4620,9 +4738,8 @@ def test_follow_up_prompt_guidance_is_suffix_only() -> None:
 
 
 @pytest.mark.asyncio
-async def test_context_assembler_injects_routing_reminder_before_attachment_notice_and_user_message() -> (
-    None
-):
+async def test_routing_reminder_precedes_the_user_message_and_its_attachment_notice() -> None:
+    """The notice is recorded after the user message, so it follows it live too."""
     assembler = ContextAssembler(
         memory=_Memory(),
         guardrails=_Guardrails(),
@@ -4652,7 +4769,7 @@ async def test_context_assembler_injects_routing_reminder_before_attachment_noti
         if content.endswith(">Implement auth</message>")
     )
 
-    assert reminder_index < attachment_index < user_index
+    assert reminder_index < user_index < attachment_index
 
 
 @pytest.mark.asyncio

@@ -55,7 +55,16 @@ const LIVE_BLOCKS: Record<string, Record<string, string>> = {
   person_profile: { people: 'photo', person: 'photo', relatives: 'photo', photos: 'photo' },
   person_grid: { people: 'photo', person: 'photo', relatives: 'photo', photos: 'photo' },
   photo_grid: { people: 'photo', person: 'photo', relatives: 'photo', photos: 'photo' },
+  // Only a gallery whose items are data rows; see `isLive`.
+  gallery: { items: 'image' },
 };
+
+/** `is_live_block`: a block whose rows stay in the live viewer. */
+function isLive(block: Block): boolean {
+  const type = String(block.type ?? '');
+  if (type === 'gallery') return !!block.items && typeof block.items === 'object' && !Array.isArray(block.items);
+  return type in LIVE_BLOCKS;
+}
 const MAX_ROWS = 20_000;
 const LAST_DAYS = /^last_([1-9][0-9]{0,3})_days$/;
 
@@ -207,8 +216,10 @@ export function canonicalParameters(
         const choices = snapshot.options[name] ?? [];
         if (value === null) value = definition.multiple ? [] : choices[0] ?? null;
         const selected = definition.multiple ? value : [value];
-        if (!Array.isArray(selected) || selected.length > 2000 || !selected.every(isScalar)) throw new InvalidParameters();
-        if (selected.some(item => !choices.includes(item))) invalid.push(name);
+        // Nothing to choose from yet (an empty source) leaves a param unset, not invalid.
+        const unset = value === null;
+        if (!unset && (!Array.isArray(selected) || selected.length > 2000 || !selected.every(isScalar))) throw new InvalidParameters();
+        if (snapshot.option_errors?.[name] || (!unset && (selected as unknown[]).some(item => !choices.includes(item)))) invalid.push(name);
         break;
       }
       case 'date_range': {
@@ -329,6 +340,26 @@ async function executeQuery(
 }
 
 function mapped(rows: Record<string, unknown>[], kind: string, key: string): unknown {
+  if (kind === 'step_timer' && key === 'scale') {
+    if (!rows.length) return null;
+    const { base, value } = rows[0];
+    if (rows.length !== 1 || typeof base !== 'number' || typeof value !== 'number'
+      || !(base > 0 && base <= 1_000_000 && value > 0 && value <= 1_000_000)) {
+      throw new Error('step_timer scale query requires one row with positive base and value');
+    }
+    return { base, value };
+  }
+  if (kind === 'step_timer' && key === 'summary') {
+    if (rows.length > 8) throw new Error('step_timer summary allows up to eight pills');
+    return rows.map(({ label, value }) => {
+      if (typeof label !== 'string' || !label.trim() || Array.from(label).length > 60
+        || !(typeof value === 'string' ? value.length > 0 && Array.from(value).length <= 60
+          : typeof value === 'number' && Number.isFinite(value))) {
+        throw new Error('step_timer summary query requires label and value columns');
+      }
+      return { label, value };
+    });
+  }
   if (kind === 'metric' && key === 'sparkline') {
     if (rows.some(row => !('x' in row) || !('y' in row))) throw new Error('metric sparkline query requires x and y columns');
     return rows.filter(row => row.y !== null).map(row => ({ x: row.x, y: row.y }));
@@ -371,7 +402,7 @@ async function evaluateBlock(
     if (!snapshot || !Object.hasOwn(snapshot.fields, key)) throw new Error('bound field unavailable');
     return structuredClone(snapshot.fields[key]);
   };
-  if (type in LIVE_BLOCKS) {
+  if (isLive(block)) {
     for (const key of Object.keys(block)) {
       if (plan.binds.includes(key)) fields[key] = bound(key);
       else if (plan.queries[key]) {
@@ -406,6 +437,7 @@ async function evaluateBlock(
   }
   const companions = new Set(['delta', 'tone', 'delta_detail', 'sparkline']);
   const emptyKeys = new Set(Object.entries(fields).filter(([key, value]) => !(type === 'metric' && companions.has(key))
+    && !(type === 'step_timer' && key !== 'steps')
     && (value === null || value === '' || (Array.isArray(value) && value.length === 0))).map(([key]) => key));
   if (type === 'metric' && Object.entries(fields).some(([key, value]) => key !== 'sparkline' && !emptyKeys.has(key) && value !== null && !isScalar(value))) {
     throw new Error('metric fields must be scalar');
@@ -461,7 +493,7 @@ export function applyMedia(payload: Record<string, unknown>, blocks: Record<stri
       const address = `${path}[${index}]`;
       const type = String(block.type ?? '');
       const evaluated = blocks[address];
-      if (type in LIVE_BLOCKS) {
+      if (isLive(block)) {
         if (evaluated) {
           for (const [name, column] of Object.entries(LIVE_BLOCKS[type])) {
             const rows = evaluated.fields[name];
@@ -558,6 +590,7 @@ export async function evaluateLive(
     deliverable_id: manifest.snapshot.deliverable_id,
     source_vector: manifest.snapshot.source_vector,
     params: canonical, options: manifest.snapshot.options, invalid_params: invalid, default_params: defaults,
+    option_labels: manifest.snapshot.option_labels ?? {}, option_errors: manifest.snapshot.option_errors ?? {},
     blocks, media_manifest: media, series_colors: evaluatedSeriesColors(payload, evaluated),
     evaluated_at: new Date(now).toISOString(), evaluator_version: manifest.snapshot.evaluator_version,
     action_choices: {}, action_choice_sets: [],

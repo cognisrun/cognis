@@ -98,3 +98,31 @@ export function stepShowsDuration(stepStatus: string, taskStatus: string): boole
   if (!OPEN_STEP_STATUSES.includes(stepStatus)) return stepStatus !== 'pending';
   return taskStatus === 'running' || taskStatus === 'evaluating';
 }
+
+/** Health of an app or listing; no health is unknown, never healthy. */
+export function packageHealthPresentation(status: string | null | undefined): StatusPresentation {
+  switch (status) {
+    case 'ok': return presentation('Healthy', '✓', 'success');
+    case 'warning': return presentation('Warning', '!', 'warning');
+    case 'error': return presentation('Error', '×', 'danger');
+    default: return presentation('Unknown', '?', 'unknown');
+  }
+}
+
+/** Package configurations and the plans that change them. */
+export function packageStatusPresentation(status: string): StatusPresentation {
+  switch (status) {
+    case 'active': return presentation('Active', '✓', 'success');
+    case 'needs_attention': return presentation('Needs attention', '!', 'warning');
+    case 'removed': return presentation('Removed', '–', 'unknown');
+    case 'pending': return presentation('Awaiting review', '·', 'info');
+    case 'applying': return presentation('Applying', '↻', 'info');
+    case 'applied': return presentation('Applied', '✓', 'success');
+    case 'failed': return presentation('Failed', '×', 'danger');
+    case 'interrupted': return presentation('Interrupted', '!', 'warning');
+    case 'stale': return presentation('Out of date', '–', 'unknown');
+    case 'discarded': return presentation('Discarded', '–', 'unknown');
+    case 'expired': return presentation('Expired', '–', 'unknown');
+    default: return presentation('Unknown', '?', 'unknown');
+  }
+}

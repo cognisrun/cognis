@@ -65,3 +65,18 @@ it('keeps a project the user chose for an own agent', async () => {
   });
   expect(screen.getAllByRole('combobox')[2]).toHaveValue('proj_work');
 });
+
+it('shows a locked project as text, keeps the chat in it and ignores an agent shared through another project', async () => {
+  render(NewChatModal, {
+    agents: [agent('own', 'Own agent'), agent('elsewhere', 'Other agent', ['proj_work'])],
+    selectedAgentId: 'elsewhere',
+    selectedProjectId: '',
+    projects: [project('proj_family', 'Family'), project('proj_work', 'Work')],
+    lockedProject: { project_id: 'proj_family', name: 'Family' },
+    oncancel: () => {},
+    onconfirm: () => {},
+  });
+  expect(screen.getByTestId('new-chat-project')).toHaveTextContent('Family');
+  // Only the agent and the profile can be chosen: no project select.
+  expect(screen.getAllByRole('combobox')).toHaveLength(2);
+});

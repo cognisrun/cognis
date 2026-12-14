@@ -471,6 +471,7 @@ In the UI you can:
 - attach a skill to all agents by default
 - bind linked runtime tools that should become available when the skill is attached or explicitly loaded
 - review or save workflow decomposition on the skill itself
+- share a skill you own: open it and use **Share** in its **Sharing** section to choose **People** (a Cognis user's email), **Project** (a project you manage or own) or, for admins, **Everyone**. **Remove** next to a share takes it back. People you share with can use the skill with their agents; they cannot change it
 
 ### How skills work at runtime
 

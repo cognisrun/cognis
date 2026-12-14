@@ -30,7 +30,7 @@ ENV = {
     "COGNIS_SIGNING_MODE": "adhoc",
     "COGNIS_RELEASE_BUILD": "1",
     "COGNIS_PACKAGE_FLAVOR": "standard",
-    "COGNIS_MACOS_RELEASE_TAG": "macos-v0.17.1",
+    "COGNIS_MACOS_RELEASE_TAG": "v0.17.1",
 }
 IDENTITY = {
     "version": "0.17.1",
@@ -67,7 +67,7 @@ def fixtures(root: Path) -> list[Path]:
             "infoPlistBound": True,
             "resourcesSealed": True,
             "mountedVerified": True,
-            "releaseTag": "macos-v0.17.1",
+            "releaseTag": "v0.17.1",
         }
         path = root / name.replace(".dmg", ".manifest.json")
         path.write_text(json.dumps(record))
@@ -221,13 +221,13 @@ class AdhocSigningTests(unittest.TestCase):
                 self.assertRaises(ValueError),
             ):
                 package_dmg.package(
-                    app, app / "dist", "arm64", ENV | {"COGNIS_MACOS_RELEASE_TAG": "v0.17.1"}
+                    app, app / "dist", "arm64", ENV | {"COGNIS_MACOS_RELEASE_TAG": "macos-v0.17.1"}
                 )
 
 
 class AdhocCaskTests(unittest.TestCase):
     def read(self, root: Path):
-        return cask.metadata(root, allow_adhoc=True, release_tag="macos-v0.17.1")
+        return cask.metadata(root, allow_adhoc=True, release_tag="v0.17.1")
 
     def test_independent_web_version_must_match_tagged_source(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -239,7 +239,7 @@ class AdhocCaskTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.read(root)
             records = cask.metadata(
-                root, allow_adhoc=True, release_tag="macos-v0.17.1", web_version="0.17.0"
+                root, allow_adhoc=True, release_tag="v0.17.1", web_version="0.17.0"
             )
             self.assertEqual(set(records), {"arm64", "x86_64"})
 
@@ -253,12 +253,12 @@ class AdhocCaskTests(unittest.TestCase):
                 cask.metadata(root, allow_adhoc=True)
             records = self.read(root)
             rendered = cask.render(records)
-            self.assertIn("macos-v#{version}", rendered)
+            self.assertIn("/releases/download/v#{version}/", rendered)
             self.assertIn("Open Anyway", rendered)
             self.assertIn("not Apple Developer ID signed or notarized", rendered)
             for record in records.values():
                 self.assertIn(record["sha256"], rendered)
-                self.assertIn("/macos-v0.17.1/", cask.asset_url(record))
+                self.assertIn("/releases/download/v0.17.1/", cask.asset_url(record))
 
             def download(url, timeout):
                 self.assertEqual(timeout, 120)
@@ -281,7 +281,7 @@ class AdhocCaskTests(unittest.TestCase):
             ("resourcesSealed", False),
             ("infoPlistBound", False),
             ("signatureVerified", False),
-            ("releaseTag", "v0.17.1"),
+            ("releaseTag", "macos-v0.17.1"),
             ("architecture", "aarch64"),
             ("asset", "../outside.dmg"),
             ("sha256", "0" * 64),

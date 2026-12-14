@@ -14,7 +14,7 @@
   import { browserTimeRangeLocale } from '$lib/time-range';
   import { blockTitle, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
   import { getActionsContext, rowActionValues, type TableRowAction } from '../actions';
-  import { getLiveContext } from '../live-data';
+  import { getLiveContext, linkTarget } from '../live-data';
   import { getRichViewerContext } from '../viewer-context';
   import ProfileAction from '../genealogy/ProfileAction.svelte';
   import ActionControl from '../ActionControl.svelte';
@@ -122,8 +122,6 @@
     selectedKey = '';
     selectedDay = '';
   }
-  const linkable = (value: unknown): value is string | number =>
-    (typeof value === 'string' && value.trim() !== '') || (typeof value === 'number' && Number.isFinite(value));
   function keydown(event: KeyboardEvent) {
     if (event.key !== 'Escape' || get(overlayStack).length > overlaysBelow) return;
     if (addMode) { event.preventDefault(); addMode = false; }
@@ -293,9 +291,9 @@
     {#if item.event.detail}<p class="cal-details-text">{item.event.detail}</p>{/if}
     <div class="cal-details-actions">
       {#if link?.param && link.value}
-        {@const target = item.event.row[link.value]}
-        {#if linkable(target)}
-          <Button variant="primary" size="sm" onclick={() => live?.change(link.param ?? '', String(target))}>{link.label || copy.open}</Button>
+        {@const target = linkTarget($liveState, link.param, item.event.row[link.value])}
+        {#if target !== null}
+          <Button variant="primary" size="sm" onclick={() => live?.change(link.param ?? '', target)}>{link.label || copy.open}</Button>
         {/if}
       {/if}
       {#each eventActions as action, index (index)}

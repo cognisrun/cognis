@@ -186,7 +186,6 @@
     color: var(--rich-muted);
     font-size: 0.75rem;
     font-style: normal;
-    text-transform: uppercase;
   }
 
   .rich-incident-timeline :is(.tone-danger, .tone-p0, .tone-p1, .tone-critical) {

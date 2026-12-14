@@ -11,6 +11,7 @@
   } from '$lib/rich-deliverable';
   import RichBlockList from '../RichBlockList.svelte';
   import RichMedia from '../RichMedia.svelte';
+  import RichSectionLink from '../RichSectionLink.svelte';
   import { allocateRichInstanceNamespace } from '../instance-namespace';
   import { getRichViewerContext } from '../viewer-context';
   import { richIdentity } from '$lib/feedback/annotations/rich';
@@ -36,9 +37,11 @@
 <div class="rich-disclosure-group" data-rich-block-type={type}>
   {#if type === 'tabs'}
     {#if !viewer?.exportMode}
-      {#await import('../../ui/AccessibleTabs.svelte') then module}
-        <svelte:component this={module.default} {tabs} activeId={selected} idPrefix={prefix} ariaLabel={blockTitle(block) || 'Section alternatives'} onChange={select} edgeFade={false} />
-      {/await}
+      <div class="rich-pill-tabs">
+        {#await import('../../ui/AccessibleTabs.svelte') then module}
+          <svelte:component this={module.default} {tabs} activeId={selected} idPrefix={prefix} ariaLabel={blockTitle(block) || 'Section alternatives'} onChange={select} edgeFade={false} divider={false} />
+        {/await}
+      </div>
     {/if}
     {#each children as child, index}
       <div class="rich-tab-panel rich-panel" hidden={!viewer?.exportMode && selected !== String(index)}
@@ -68,6 +71,10 @@
 
 {#snippet panel(child: RichBlock)}
       <div class="rich-panel-context">
+        <!-- The child's title moved to the tab or summary, which cannot hold a link: its section link leads the panel. -->
+        {#if (child.type === 'section' || child.type === 'section_header') && blockTitle(child)}
+          <div class="rich-section-link-row"><RichSectionLink link={child.link} /></div>
+        {/if}
         <RichMedia
           media={blockMedia(child)}
           fallbackAlt={blockTitle(child)}

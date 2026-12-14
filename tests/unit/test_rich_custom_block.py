@@ -4,16 +4,26 @@ from __future__ import annotations
 
 import copy
 import json
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
+import httpx
 import pytest
+from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from cognis.artifacts.store import ArtifactStore
 from cognis.core.artifact_revisions import ContentActor, write_artifact_document
-from cognis.core.deliverable_authoring import resolve_deliverable_authoring
+from cognis.core.deliverable_authoring import (
+    ResolvedDeliverableAuthoring,
+    resolve_deliverable_authoring,
+)
 from cognis.core.evaluation_runtime import EvaluationRuntime
 from cognis.core.rich_composition import composition_hints
 from cognis.models.deliverable import RichPayloadValidationError, normalize_required_rich_payload
+from cognis.store.models import DeliverableRow
 from cognis.store.queries import create_conversation
 
 SOURCE = "<!doctype html><p id='out'></p><script>cognis.on('data', d => out.textContent = d.total)</script>"
@@ -55,7 +65,7 @@ def test_declared_custom_block_normalizes_to_its_canonical_definition() -> None:
         params=["process"],
         actions=["log"],
         links=["kofio.cz", "youtube.com"],
-        libraries=["chartjs"],
+        libraries=["chartjs", "d3", "three"],
         fallback="Brew ratio calculator. Open the live document to use it.",
     )
     payload, _ = normalize_required_rich_payload(document(block))
@@ -69,7 +79,7 @@ def test_declared_custom_block_normalizes_to_its_canonical_definition() -> None:
         "params": ["process"],
         "actions": ["log"],
         "links": ["kofio.cz", "youtube.com"],
-        "libraries": ["chartjs"],
+        "libraries": ["chartjs", "d3", "three"],
         "fallback": "Brew ratio calculator. Open the live document to use it.",
     }
 
@@ -154,7 +164,7 @@ def test_custom_data_and_params_require_data_sources() -> None:
 
 
 def test_fill_owns_a_whole_page_and_frames_are_bounded() -> None:
-    pages = {
+    pages: dict[str, Any] = {
         "title": "Lab",
         "pages": [
             {
@@ -203,8 +213,8 @@ def test_composition_hints_ask_for_a_fallback_and_a_size() -> None:
     complete, _ = normalize_required_rich_payload(
         {"title": "x", "blocks": [custom(height=300, fallback="A calculator.")]}
     )
-    codes = {item["code"] for item in composition_hints(complete)}
-    assert not codes & {"custom_without_fallback", "custom_without_size"}
+    complete_codes = {item["code"] for item in composition_hints(complete)}
+    assert not complete_codes & {"custom_without_fallback", "custom_without_size"}
 
 
 def test_static_exports_show_the_fallback_and_never_the_source() -> None:
@@ -247,7 +257,7 @@ def test_static_exports_show_the_fallback_and_never_the_source() -> None:
 
 
 @pytest.fixture
-async def runtime():
+async def runtime() -> AsyncIterator[EvaluationRuntime]:
     runtime = EvaluationRuntime(workers=1, timeout=10)
     try:
         yield runtime
@@ -255,7 +265,9 @@ async def runtime():
         await runtime.close()
 
 
-async def test_custom_data_evaluates_named_bindings_and_queries(runtime, tmp_path: Path) -> None:
+async def test_custom_data_evaluates_named_bindings_and_queries(
+    runtime: EvaluationRuntime, tmp_path: Path
+) -> None:
     history = tmp_path / "history.json"
     history.write_text(
         json.dumps([{"process": "Washed", "grams": 250}, {"process": "Natural", "grams": 500}])
@@ -294,7 +306,9 @@ async def test_custom_data_evaluates_named_bindings_and_queries(runtime, tmp_pat
     assert result["blocks"]["$.blocks[0]"]["error"] == "no_data_for_selection"
 
 
-async def test_custom_data_over_its_cap_fails_only_that_block(runtime, tmp_path: Path) -> None:
+async def test_custom_data_over_its_cap_fails_only_that_block(
+    runtime: EvaluationRuntime, tmp_path: Path
+) -> None:
     history = tmp_path / "history.json"
     history.write_text(json.dumps([{"note": "x" * 1000} for _ in range(1100)]))
     result = await runtime.evaluate(
@@ -315,24 +329,36 @@ async def test_custom_data_over_its_cap_fails_only_that_block(runtime, tmp_path:
     assert result["blocks"]["$.blocks[1]"]["fields"]["value"] == 1100
 
 
+class _AuthorWrite(Protocol):
+    def __call__(
+        self, payload: dict[str, Any], *, conversation_id: str = ...
+    ) -> Awaitable[ResolvedDeliverableAuthoring]: ...
+
+
+type AuthorFixture = tuple[Callable[[bytes, str, str], Awaitable[str]], _AuthorWrite]
+
+
 @pytest.fixture
-async def author(task_continuation_db):
+async def author(task_continuation_db: async_sessionmaker[AsyncSession]) -> AuthorFixture:
     factory = task_continuation_db
-    actor = ContentActor("owner@example.com", "agent-owner", "conv-custom", None)
+    store = vars(factory)["artifact_store"]
+    assert isinstance(store, ArtifactStore)
+    agent_id, default_conversation_id = "agent-owner", "conv-custom"
+    actor = ContentActor("owner@example.com", agent_id, default_conversation_id, None)
     async with factory() as session:
         await create_conversation(
             session,
             actor.user_email,
-            actor.agent_id,
+            agent_id,
             "agent_direct",
-            conversation_id=actor.conversation_id,
+            conversation_id=default_conversation_id,
         )
         await session.commit()
 
     async def publish(content: bytes, filename: str, mime_type: str) -> str:
         row, _ = await write_artifact_document(
             session_factory=factory,
-            artifact_store=factory.artifact_store,
+            artifact_store=store,
             actor=actor,
             content=content,
             filename=filename,
@@ -342,11 +368,13 @@ async def author(task_continuation_db):
         )
         return row.artifact_id
 
-    async def write(payload: dict[str, Any], *, conversation_id: str = actor.conversation_id):
+    async def write(
+        payload: dict[str, Any], *, conversation_id: str = default_conversation_id
+    ) -> ResolvedDeliverableAuthoring:
         return await resolve_deliverable_authoring(
             {"action": "rich", "payload": payload},
             session_factory=factory,
-            artifact_store=factory.artifact_store,
+            artifact_store=store,
             owner_email=actor.user_email,
             conversation_id=conversation_id,
             agent_id=actor.agent_id,
@@ -355,7 +383,7 @@ async def author(task_continuation_db):
     return publish, write
 
 
-async def test_source_artifact_must_be_html_the_author_can_publish(author) -> None:
+async def test_source_artifact_must_be_html_the_author_can_publish(author: AuthorFixture) -> None:
     publish, write = author
     html = await publish(b"<p>bundle</p>", "planner.html", "text/html")
     resolved = await write(
@@ -364,7 +392,7 @@ async def test_source_artifact_must_be_html_the_author_can_publish(author) -> No
             "blocks": [{"type": "custom", "title": "Planner", "source_artifact": html}],
         }
     )
-    assert resolved.rich["blocks"][0]["source_artifact"] == html
+    assert resolved.rich is not None and resolved.rich["blocks"][0]["source_artifact"] == html
 
     script = await publish(b"alert(1)", "planner.js", "text/javascript")
     with pytest.raises(RichPayloadValidationError) as caught:
@@ -392,9 +420,8 @@ _PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
 _WOFF2 = b"wOF2" + b"\x00" * 44
 
 
-async def test_assets_must_be_images_or_fonts_the_author_can_publish(author) -> None:
+async def test_assets_must_be_images_or_fonts_the_author_can_publish(author: AuthorFixture) -> None:
     from cognis.core.content_references import CUSTOM_ASSET, extract_references
-    from cognis.models.rich_custom import CUSTOM_ASSET_MAX_BYTES
 
     publish, write = author
     # The type comes from the bytes: a font stored as octet-stream is still a font.
@@ -410,11 +437,13 @@ async def test_assets_must_be_images_or_fonts_the_author_can_publish(author) -> 
         }
 
     resolved = await write(block({"logo": logo, "brand": font, "mark": svg}))
+    assert resolved.rich is not None
     assert resolved.rich["blocks"][0]["assets"] == {"logo": logo, "brand": font, "mark": svg}
     kinds = {(ref.ref_kind, ref.target_id) for ref in extract_references(resolved.rich, None)}
     assert {(CUSTOM_ASSET, logo), (CUSTOM_ASSET, font), (CUSTOM_ASSET, svg)} <= kinds
 
-    script = await publish(b"alert(1)", "logo.png", "image/png")
+    # An unsupported stored type is judged by the bytes.
+    script = await publish(b"alert(1)", "logo.bin", "application/octet-stream")
     with pytest.raises(RichPayloadValidationError) as caught:
         await write(block({"logo": script}))
     assert (caught.value.reason, caught.value.path) == (
@@ -425,19 +454,20 @@ async def test_assets_must_be_images_or_fonts_the_author_can_publish(author) -> 
         await write(block({"logo": logo}), conversation_id="conv-unrelated")
     assert caught.value.reason == "custom_asset_unavailable"
 
-    big = _PNG + b"\x00" * (CUSTOM_ASSET_MAX_BYTES - len(_PNG))
-    parts = [await publish(big, f"p{index}.png", "image/png") for index in range(5)]
+    # No count or size limit: one image per day of a long calendar, a large photo, aliases.
+    days = {
+        f"day_{index}": await publish(_PNG + bytes([index]), f"d{index}.png", "image/png")
+        for index in range(120)
+    }
+    photo = await publish(_PNG + b"\x00" * (6 * 1024 * 1024), "photo.png", "image/png")
+    assets = {**days, "photo": photo, "cover": photo}
+    resolved = await write(block(assets))
+    assert resolved.rich is not None
+    assert resolved.rich["blocks"][0]["assets"] == assets
+    # A refusal in a large block still names the asset.
     with pytest.raises(RichPayloadValidationError) as caught:
-        await write(block({f"p{index}": ref for index, ref in enumerate(parts)}))
-    assert caught.value.reason == "custom_assets_too_large"
-    # The viewer delivers every name, so aliases of one artifact count each time.
-    with pytest.raises(RichPayloadValidationError) as caught:
-        await write(block({f"alias{index}": parts[0] for index in range(5)}))
-    assert caught.value.reason == "custom_assets_too_large"
-    too_big = await publish(big + b"\x00", "huge.png", "image/png")
-    with pytest.raises(RichPayloadValidationError) as caught:
-        await write(block({"huge": too_big}))
-    assert caught.value.reason == "custom_asset_unavailable"
+        await write(block({**days, "broken": script}))
+    assert caught.value.path == "$.blocks[0].assets.broken"
 
 
 def _csp(header: str) -> dict[str, list[str]]:
@@ -449,9 +479,6 @@ def _csp(header: str) -> dict[str, list[str]]:
 
 
 async def test_frame_shell_is_public_static_opaque_and_without_network() -> None:
-    import httpx
-    from fastapi import FastAPI
-
     from cognis.api.middleware import PUBLIC_ROUTES
     from cognis.api.routes import deliverables
 
@@ -478,7 +505,7 @@ async def test_frame_shell_is_public_static_opaque_and_without_network() -> None
     # Inline and eval only: agent code is untrusted either way; no script source is a URL.
     assert policy["script-src"] == ["'unsafe-inline'", "'unsafe-eval'"]
     assert policy["img-src"] == ["data:", "blob:"]
-    assert policy["font-src"] == ["data:"]
+    assert policy["font-src"] == ["data:", "blob:"]
     assert policy["media-src"] == ["data:", "blob:"]
     for directive in ("frame-src", "child-src", "worker-src", "form-action", "object-src"):
         assert policy[directive] == ["'none'"]
@@ -489,33 +516,40 @@ async def test_frame_shell_is_public_static_opaque_and_without_network() -> None
     body = response.text
     assert "cognis-custom/1" in body
     assert "<script src" not in body
-    assert "http" not in body.split("<script>", 1)[1]
+    assert not re.search(r"https?:", body.split("<script>", 1)[1])
+
+
+type CustomDocumentFixture = tuple[
+    httpx.AsyncClient, FastAPI, DeliverableRow, str, str, tuple[str, str, str]
+]
 
 
 @pytest.fixture
-async def custom_document(task_continuation_db, monkeypatch):
-    import httpx
-    from fastapi import FastAPI
-
+async def custom_document(
+    task_continuation_db: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[CustomDocumentFixture]:
     from cognis.api.routes import deliverables
     from cognis.core.deliverable_writes import write_deliverable_document
 
     factory = task_continuation_db
-    actor = ContentActor("owner@example.com", "agent-owner", "conv-custom-routes", None)
+    store = vars(factory)["artifact_store"]
+    assert isinstance(store, ArtifactStore)
+    agent_id, conversation_id = "agent-owner", "conv-custom-routes"
+    actor = ContentActor("owner@example.com", agent_id, conversation_id, None)
     async with factory() as session:
         await create_conversation(
             session,
             actor.user_email,
-            actor.agent_id,
+            agent_id,
             "agent_direct",
-            conversation_id=actor.conversation_id,
+            conversation_id=conversation_id,
         )
         await session.commit()
 
     async def publish(content: bytes, filename: str, mime_type: str = "text/html") -> str:
         row, _ = await write_artifact_document(
             session_factory=factory,
-            artifact_store=factory.artifact_store,
+            artifact_store=store,
             actor=actor,
             content=content,
             filename=filename,
@@ -529,6 +563,8 @@ async def custom_document(task_continuation_db, monkeypatch):
     undeclared = await publish(b"<p>Private draft</p>", "draft.html")
     logo = await publish(_PNG, "logo.png", "image/png")
     private_image = await publish(_PNG + b"private", "private.png", "image/png")
+    # Stored as an image, so the write accepts it; serving checks the bytes.
+    disguised = await publish(b"<script>alert(1)</script>", "disguised.png", "image/png")
     authoring = await resolve_deliverable_authoring(
         {
             "action": "rich",
@@ -539,20 +575,20 @@ async def custom_document(task_continuation_db, monkeypatch):
                         "type": "custom",
                         "title": "Planner",
                         "source_artifact": declared,
-                        "assets": {"logo": logo},
+                        "assets": {"logo": logo, "disguised": disguised},
                     },
                 ],
             },
         },
         session_factory=factory,
-        artifact_store=factory.artifact_store,
+        artifact_store=store,
         owner_email=actor.user_email,
         conversation_id=actor.conversation_id,
         agent_id=actor.agent_id,
     )
     row = await write_deliverable_document(
         session_factory=factory,
-        artifact_store=factory.artifact_store,
+        artifact_store=store,
         actor=actor,
         turn_id="custom",
         step_run_id=None,
@@ -561,7 +597,7 @@ async def custom_document(task_continuation_db, monkeypatch):
     app = FastAPI()
     app.include_router(deliverables.router)
     app.state.session_factory = factory
-    app.state.artifact_store = factory.artifact_store
+    app.state.artifact_store = store
     app.state.current_user = type("User", (), {"email": actor.user_email, "role": "user"})()
     monkeypatch.setattr(
         deliverables, "require_current_user", lambda request: request.app.state.current_user
@@ -569,16 +605,17 @@ async def custom_document(task_continuation_db, monkeypatch):
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://testserver"
     ) as client:
-        client.assets = (logo, private_image)
-        yield client, row, declared, undeclared
+        yield client, app, row, declared, undeclared, (logo, private_image, disguised)
 
 
-async def test_custom_sources_serve_only_declared_html_as_json(custom_document) -> None:
+async def test_custom_sources_serve_only_declared_html_as_json(
+    custom_document: CustomDocumentFixture,
+) -> None:
     import time
 
     from cognis.core.deliverable_links import _sign_share_token
 
-    client, row, declared, undeclared = custom_document
+    client, app, row, declared, undeclared, _assets = custom_document
     base = f"/api/v1/deliverables/{row.deliverable_id}/custom-sources"
     response = await client.get(f"{base}/{declared}")
     assert response.status_code == 200, response.text
@@ -594,34 +631,39 @@ async def test_custom_sources_serve_only_declared_html_as_json(custom_document) 
     hidden = await client.get(f"/api/v1/deliverables/share/{token}/custom-sources/{undeclared}")
     assert hidden.status_code == 404
 
-    client._transport.app.state.current_user.email = "unrelated@example.com"
+    app.state.current_user.email = "unrelated@example.com"
     assert (await client.get(f"{base}/{declared}")).status_code == 404
 
 
-async def test_custom_assets_serve_only_declared_bytes_as_base64_json(custom_document) -> None:
-    import base64
+async def test_custom_assets_serve_only_declared_inert_bytes(
+    custom_document: CustomDocumentFixture,
+) -> None:
     import time
 
     from cognis.core.deliverable_links import _sign_share_token
 
-    client, row, _declared, _undeclared = custom_document
-    logo, private_image = client.assets
+    client, app, row, _declared, _undeclared, assets = custom_document
+    logo, private_image, disguised = assets
     base = f"/api/v1/deliverables/{row.deliverable_id}/custom-assets"
     response = await client.get(f"{base}/{logo}")
     assert response.status_code == 200, response.text
-    assert response.headers["content-type"] == "application/json"
-    expected = {
-        "artifact_id": logo,
-        "mime_type": "image/png",
-        "data": base64.b64encode(_PNG).decode(),
+    assert response.content == _PNG
+    assert response.headers["content-type"] == "image/png"
+    # Opened directly on the API origin, the bytes cannot run or be sniffed as a page.
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert _csp(response.headers["content-security-policy"]) == {
+        "default-src": ["'none'"],
+        "sandbox": [],
     }
-    assert response.json() == expected
+    assert response.headers["content-disposition"] == "attachment"
     assert (await client.get(f"{base}/{private_image}")).status_code == 404
+    # The served type comes from the bytes: a script stored as an image is not served.
+    assert (await client.get(f"{base}/{disguised}")).status_code == 404
 
     token = _sign_share_token("test-secret", row.deliverable_id, int(time.time()) + 60)
     shared = f"/api/v1/deliverables/share/{token}/custom-assets"
-    assert (await client.get(f"{shared}/{logo}")).json() == expected
+    assert (await client.get(f"{shared}/{logo}")).content == _PNG
     assert (await client.get(f"{shared}/{private_image}")).status_code == 404
 
-    client._transport.app.state.current_user.email = "unrelated@example.com"
+    app.state.current_user.email = "unrelated@example.com"
     assert (await client.get(f"{base}/{logo}")).status_code == 404

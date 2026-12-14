@@ -104,6 +104,8 @@ export interface NormalizedChartData {
   xAxis: NormalizedChartAxis;
   yAxis: NormalizedChartAxis;
   stack: boolean;
+  /** `last`: bars before the last category are drawn in an accent tint, the last one solid. */
+  highlight: 'last' | null;
   legendPosition: ChartLegendPosition;
   paletteToken: ChartPaletteToken;
   sourceIds: string[];
@@ -311,6 +313,7 @@ function emptyChartData(): NormalizedChartData {
     xAxis: { type: 'category', label: null, unit: null, min: null, max: null, decimals: null },
     yAxis: { type: 'linear', label: null, unit: null, min: null, max: null, decimals: null },
     stack: false,
+    highlight: null,
     legendPosition: 'bottom',
     paletteToken: 'default',
     sourceIds: [],
@@ -684,6 +687,7 @@ export function normalizeChartData(
     xAxis,
     yAxis,
     stack: block.stack === true,
+    highlight: block.highlight === 'last' ? 'last' : null,
     legendPosition,
     paletteToken,
     sourceIds: Array.isArray(block.source_ids)
@@ -1175,6 +1179,7 @@ export function neutralChartConfig(
     : [];
   const separator = theme.surfaceColor ?? DEFAULT_CHART_THEME.surfaceColor;
   const denseBars = chartType === 'bar' && normalized.labels.length > 12;
+  const highlightLast = chartType === 'bar' && !isProgress && normalized.highlight === 'last';
   const axisFloor = chartType === 'bar' && !isProgress && normalized.yAxis.min === null
     ? barAxisFloor(normalized, stacked, hiddenSeries)
     : undefined;
@@ -1213,7 +1218,9 @@ export function neutralChartConfig(
           backgroundColor: isDonut
             ? sliceColorList
             : chartType === 'bar'
-              ? color
+              ? highlightLast
+                ? data.map((_, position) => (position === data.length - 1 ? color : colorWithAlpha(color, 0.38)))
+                : color
               : (context: CanvasGradientContext) => canvasGradient(context, color, 0.32),
           // A stacked segment's separator stroke would draw a hairline for a zero
           // value, so zero and empty points get no border.

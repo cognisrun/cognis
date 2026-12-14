@@ -12,6 +12,7 @@
     decodeWorkflowSourceValue
   } from '$lib/workflow-sources';
   import AgentSelect from '$lib/components/AgentSelect.svelte';
+  import { localTimezone, timezoneOptions } from '$lib/timezones';
   import TaskFinishInstructions from '$lib/components/tasks/TaskFinishInstructions.svelte';
   import AgentProfileSelect from '$lib/components/AgentProfileSelect.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
@@ -85,30 +86,6 @@ import Zap from 'lucide-svelte/icons/zap';
   let conversationsError = $state('');
   let creating = $state(false);
   let lastAutoProjectWorkflow = $state('');
-
-  // Detect local IANA timezone
-  const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-
-  const timezoneOptions = [
-    localTimezone,
-    'UTC',
-    'Europe/London',
-    'Europe/Berlin',
-    'Europe/Paris',
-    'Europe/Prague',
-    'Europe/Moscow',
-    'America/New_York',
-    'America/Chicago',
-    'America/Denver',
-    'America/Los_Angeles',
-    'America/Sao_Paulo',
-    'Asia/Tokyo',
-    'Asia/Shanghai',
-    'Asia/Kolkata',
-    'Asia/Dubai',
-    'Australia/Sydney',
-    'Pacific/Auckland'
-  ].filter((tz, i, arr) => arr.indexOf(tz) === i); // deduplicate if local matches one
 
   // Create form state
   let form = $state({

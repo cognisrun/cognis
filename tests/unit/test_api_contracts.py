@@ -89,6 +89,20 @@ from cognis.api.models import (
     WebSocketExecutorMonitorUpdate,
     WorkflowResponse,
 )
+from cognis.api.package_models import (
+    StoreCapability,
+    StoreCatalog,
+    StoreComesWith,
+    StoreExportResult,
+    StoreInstallRequest,
+    StoreListing,
+    StoreProduct,
+    StorePublisher,
+    StorePublishResult,
+    StoreUpdateResult,
+    StoreVersion,
+    ValidationReport,
+)
 from cognis.api.routes.profiling import ProfilingResponse, StartProfilingRequest
 from cognis.api.routes.push import PushSubscriptionStatusResponse
 from cognis.api.serializers import llm_provider_to_response, step_run_to_response
@@ -124,6 +138,126 @@ from cognis.models.search import (
 from cognis.models.task import TaskDelivery
 from cognis.models.usage import UsageServiceTierApplicability, UsageUntieredTariffDeclaration
 from cognis.store.direct_turns import DirectTurnStatus
+
+
+def test_store_catalog_and_product_wire_contract() -> None:
+    from fastapi import FastAPI
+
+    from cognis.api.routes.store import router
+
+    app = FastAPI()
+    app.include_router(router)
+    paths = app.openapi()["paths"]
+    for path, model in (
+        ("/api/v1/store/catalog", StoreCatalog),
+        ("/api/v1/store/packages/{package_id}", StoreProduct),
+    ):
+        response = paths[path]["get"]["responses"]["200"]["content"]["application/json"]
+        assert response["schema"] == {"$ref": f"#/components/schemas/{model.__name__}"}
+    for path, method, model in (
+        ("/api/v1/store/publish", "post", StorePublishResult),
+        ("/api/v1/store/packages/{package_id}/visibility", "patch", StoreListing),
+        (
+            "/api/v1/store/packages/{package_id}/versions/{version}/export",
+            "post",
+            StoreExportResult,
+        ),
+        ("/api/v1/store/packages/{package_id}/install", "post", StoreProduct),
+        ("/api/v1/store/packages/{package_id}/update", "post", StoreUpdateResult),
+    ):
+        response = paths[path][method]["responses"]["200"]["content"]["application/json"]
+        assert response["schema"] == {"$ref": f"#/components/schemas/{model.__name__}"}
+    for path in (
+        "/api/v1/store/packages/{package_id}/remove",
+        "/api/v1/store/packages/{package_id}/versions/{version}/withdraw",
+    ):
+        assert "204" in paths[path]["post"]["responses"]
+    assert set(StoreVersion.model_fields) == {
+        "version",
+        "released_at",
+        "notes_md",
+        "capabilities",
+        "capabilities_grew",
+        "withdrawn",
+        "executable",
+        "release_digest",
+        "install_blocked",
+        "requires_cognis",
+    }
+    assert set(ValidationReport.model_fields) == {
+        "ok",
+        "errors",
+        "warnings",
+        "package_id",
+        "version",
+        "release_digest",
+        "executable",
+        "capabilities",
+    }
+    assert set(StoreCatalog.model_fields) == {
+        "categories",
+        "featured",
+        "listings",
+        "store_status",
+        "new_on_store",
+        "heroes",
+    }
+    assert set(StoreInstallRequest.model_fields) == {"version", "audience", "release_digest"}
+    assert set(StoreComesWith.model_fields) == {"version", "requires_cognis"}
+    media = paths["/api/v1/store/media/store/{package_id}/{version}/{name}"]["get"]
+    assert "200" in media["responses"]
+    avatar = paths["/api/v1/store/media/publisher/{publisher_id}"]["get"]
+    assert "200" in avatar["responses"]
+    assert set(StorePublisher.model_fields) == {
+        "id",
+        "name",
+        "verified",
+        "avatar_url",
+        "github_url",
+        "bio",
+    }
+    assert set(StoreListing.model_fields) == {
+        "package_id",
+        "name",
+        "tagline",
+        "category",
+        "keywords",
+        "kind",
+        "publisher",
+        "icon_url",
+        "banner_url",
+        "accent",
+        "source",
+        "latest_version",
+        "installed_version",
+        "update_available",
+        "configuration_count",
+        "health_status",
+        "available_for",
+        "install_blocked",
+        "requires_cognis",
+        "comes_with",
+    }
+    assert StoreProduct.model_fields.keys() - StoreListing.model_fields.keys() == {
+        "description_md",
+        "screenshots",
+        "versions",
+        "capabilities",
+        "information",
+        "resources",
+        "configurations",
+        "executable",
+        "got",
+        "audiences",
+        "can_install",
+        "publisher_can_manage",
+        "publisher_visibility",
+    }
+    assert StoreCapability.model_json_schema()["properties"]["detail"] == {
+        "items": {"type": "string"},
+        "title": "Detail",
+        "type": "array",
+    }
 
 
 def test_rich_details_read_contracts() -> None:
@@ -189,6 +323,40 @@ def test_document_chat_contracts_match_ui_types() -> None:
     assert ui_fields("DocumentChatState") == set(DocumentChatState.model_fields)
     assert ui_fields("DocumentChatItem") == set(DocumentChatItem.model_fields)
     assert ui_fields("DocumentChatMessage") == set(DocumentChatMessageRequest.model_fields)
+
+
+def test_skill_share_contracts_match_ui_types() -> None:
+    from fastapi import FastAPI
+
+    from cognis.api.models import ProjectResponse
+    from cognis.api.routes import projects, skills
+    from cognis.models.skill import ProjectSkill, SkillShare
+
+    app = FastAPI()
+    app.include_router(skills.router)
+    app.include_router(projects.router)
+    paths = app.openapi()["paths"]
+
+    def response_schema(path: str, method: str) -> dict:
+        return paths[path][method]["responses"]["200"]["content"]["application/json"]["schema"]
+
+    share_ref = {"$ref": "#/components/schemas/SkillShare"}
+    assert response_schema("/api/v1/skills/{skill_id}/shares", "get")["items"] == share_ref
+    assert response_schema("/api/v1/skills/{skill_id}/shares", "post") == share_ref
+    assert response_schema("/api/v1/projects/{project_id}/skills", "get")["items"] == {
+        "$ref": "#/components/schemas/ProjectSkill"
+    }
+    assert "204" in paths["/api/v1/skills/{skill_id}/shares/{share_id}"]["delete"]["responses"]
+    source = Path("ui/src/lib/types/api.ts").read_text()
+
+    def ui_fields(name: str) -> set[str]:
+        body = re.search(rf"export interface {name} \{{(.*?)\n\}}", source, re.S)
+        assert body is not None, name
+        return set(re.findall(r"^\s+(\w+)\??:", body.group(1), re.M))
+
+    assert ui_fields("SkillShare") == set(SkillShare.model_fields)
+    assert ui_fields("ProjectSkill") == set(ProjectSkill.model_fields)
+    assert "skills" in ui_fields("Project") and "skills" in ProjectResponse.model_fields
 
 
 def test_action_run_ui_type_reads_only_response_fields() -> None:
@@ -298,6 +466,34 @@ def test_rich_data_response_contract() -> None:
         "error": None,
         "source_time": None,
     }
+    # Options from a query carry their labels; a failed options query only its state.
+    dumped = response.model_dump()
+    assert {
+        key: dumped[key]
+        for key in (
+            "option_labels",
+            "option_errors",
+            "action_choice_labels",
+            "action_option_errors",
+        )
+    } == {
+        "option_labels": {},
+        "option_errors": {},
+        "action_choice_labels": [],
+        "action_option_errors": {},
+    }
+    labelled = DeliverableDataResponse.model_validate(
+        {
+            **dumped,
+            "options": {"car": ["c1", "c2"]},
+            "option_labels": {"car": ["Fabia", None]},
+            "option_errors": {"owner": "options_failed"},
+            "action_choice_labels": [["Fabia", None], None],
+            "action_option_errors": {"log": {"car": "options_failed"}},
+        }
+    )
+    assert labelled.option_labels == {"car": ["Fabia", None]}
+    assert labelled.action_choice_labels == [["Fabia", None], None]
 
 
 @pytest.mark.parametrize(
@@ -3085,3 +3281,219 @@ def test_lifecycle_rule_route_requests_round_trip() -> None:
     assert order.model_dump() == {"level": "instance", "rule_ids": ["lcr_1"]}
     with pytest.raises(ValidationError):
         LifecycleRuleUpdateRequest.model_validate({"rule": rule, "expected_revision": 0})
+
+
+def test_package_routes_return_the_contract_models() -> None:
+    """Packages API paths, methods and models as docs/specs/packages.md fixes them."""
+    from fastapi import FastAPI
+
+    from cognis.api import package_models
+    from cognis.api.routes import packages as package_routes
+
+    app = FastAPI()
+    app.include_router(package_routes.router)
+    paths = app.openapi()["paths"]
+    routes = {
+        ("/api/v1/packages", "get"): "PackageSummary[]",
+        ("/api/v1/packages/{package_id}", "get"): "PackageDetail",
+        ("/api/v1/package-configurations", "get"): "PackageConfigurationSummary[]",
+        ("/api/v1/package-configurations/{configuration_id}", "get"): "PackageConfigurationDetail",
+        ("/api/v1/package-plans", "post"): "PackagePlan",
+        ("/api/v1/package-plans/{plan_id}", "get"): "PackagePlan",
+        ("/api/v1/package-plans/{plan_id}/apply", "post"): "PackagePlanResult",
+        ("/api/v1/package-plans/{plan_id}/discard", "post"): "PackagePlan",
+    }
+    assert {(path, method) for path, item in paths.items() for method in item} == set(routes)
+    for (path, method), model in routes.items():
+        schema = paths[path][method]["responses"]["200"]["content"]["application/json"]["schema"]
+        ref = {"$ref": f"#/components/schemas/{model.removesuffix('[]')}"}
+        if model.endswith("[]"):
+            assert (schema["type"], schema["items"]) == ("array", ref), path
+        else:
+            assert schema == ref, path
+    assert set(package_models.PackagePlan.model_fields) == {
+        "plan_id",
+        "package_id",
+        "package_version",
+        "configuration_id",
+        "project_id",
+        "action",
+        "config",
+        "operations",
+        "plan_hash",
+        "status",
+        "created_by_agent_id",
+        "applied_by_agent_id",
+        "created_at",
+        "expires_at",
+        "warnings",
+        "operation_results",
+    }
+    assert set(package_models.PackageOperation.model_fields) >= {
+        "index",
+        "resource_key",
+        "kind",
+        "action",
+        "resource_id",
+        "title",
+        "summary",
+        "payload",
+        "diff",
+        "risk",
+    }
+    assert set(package_models.PackagePlanRequest.model_fields) == {
+        "package_id",
+        "configuration_id",
+        "project_id",
+        "action",
+        "config",
+        "adopt",
+    }
+    assert set(package_models.PackagePlanApplyRequest.model_fields) == {"plan_hash"}
+    assert {"status", "configuration_id", "applied_by_agent_id", "operation_results"} <= set(
+        package_models.PackagePlanResult.model_fields
+    )
+    assert {"id", "name", "summary", "version", "app", "skills", "configuration_count"} <= set(
+        package_models.PackageSummary.model_fields
+    )
+    assert {
+        "description",
+        "config_schema",
+        "adopt_inputs",
+        "resources",
+        "permissions",
+        "configurations",
+    } <= set(package_models.PackageDetail.model_fields)
+    assert {
+        "id",
+        "package_id",
+        "package_name",
+        "package_version",
+        "title",
+        "status",
+        "app",
+        "icon_url",
+        "entry",
+        "badge",
+        "updated_at",
+        "health_status",
+        "health_issue_count",
+        "project_id",
+        "owner_email",
+        "owner_name",
+        "can_manage",
+    } <= set(package_models.PackageConfigurationSummary.model_fields)
+    assert {"config", "resources", "health"} <= set(
+        package_models.PackageConfigurationDetail.model_fields
+    )
+    assert set(package_models.PackageHealth.model_fields) == {"status", "issues"}
+    assert set(package_models.PackageHealthIssue.model_fields) == {
+        "severity",
+        "code",
+        "title",
+        "message",
+        "resource_key",
+        "schedule_id",
+        "task_id",
+    }
+    assert set(package_models.PackageLedgerResource.model_fields) == {
+        "key",
+        "kind",
+        "resource_id",
+        "title",
+    }
+    # Adopt inputs keep the manifest's widget keys on the wire.
+    adopt_input = package_models.PackageAdoptInput(
+        title="Existing journal", widget="artifact", filter={"mime_type": "application/x-duckdb"}
+    )
+    assert adopt_input.model_dump(mode="json") == {
+        "title": "Existing journal",
+        "x-cognis": "artifact",
+        "x-cognis-filter": {"mime_type": "application/x-duckdb"},
+    }
+
+
+def test_package_plan_represents_every_operation_the_planner_produces() -> None:
+    """Every action and risk, nested typed placeholders and adopt requests survive the models."""
+    from cognis.api.package_models import (
+        PackageOperation,
+        PackageOperationResult,
+        PackagePlan,
+        PackagePlanRequest,
+    )
+
+    placeholder = {
+        "$new": "journal",
+        "slice": [4, 16],
+        "prefix": "Run journal-collect-",
+        "suffix": {"$new": "journal", "slice": None, "prefix": " for ", "suffix": "."},
+    }
+    cases = [
+        ("create", "runs_code", None),
+        ("update", "grants_access", "repair_provenance"),
+        ("delete", "deletes", None),
+        ("adopt", None, None),
+        ("kept", None, "unselected"),
+        ("noop", None, None),
+    ]
+    operations = [
+        {
+            "index": index,
+            "resource_key": f"schedule.{action}",
+            "kind": "schedule",
+            "action": action,
+            "resource_id": None if action == "create" else "sched_1",
+            "title": "Schedule “Journal collect”",
+            "summary": "",
+            "payload": {"task_description": placeholder, "tags": ["<computed at apply>"]},
+            "diff": (
+                [{"path": "/cron_expr", "from": "0 7 * * *", "to": "0 8 * * *"}]
+                if action == "update"
+                else None
+            ),
+            "risk": risk,
+            "detail": detail,
+            "expect": {"ledger_version": 0},
+        }
+        for index, (action, risk, detail) in enumerate(cases)
+    ]
+    plan = PackagePlan.model_validate(
+        {
+            "plan_id": "pplan_1",
+            "package_id": "cognis.journal",
+            "package_version": "1.0.0",
+            "configuration_id": None,
+            "action": "adopt",
+            "config": {"handlers": []},
+            "operations": operations,
+            "plan_hash": "0" * 64,
+            "status": "pending",
+            "created_by_agent_id": None,
+            "created_at": datetime(2026, 12, 1, tzinfo=UTC),
+            "expires_at": datetime(2026, 12, 2, tzinfo=UTC),
+            "warnings": [],
+        }
+    )
+
+    dumped = plan.model_dump(mode="json", by_alias=True)
+
+    assert [op["action"] for op in dumped["operations"]] == [case[0] for case in cases]
+    assert dumped["operations"][1]["diff"] == [
+        {"path": "/cron_expr", "from": "0 7 * * *", "to": "0 8 * * *"}
+    ]
+    assert dumped["operations"][0]["payload"]["task_description"] == placeholder
+    assert PackageOperation.model_validate(dumped["operations"][1]).diff is not None
+    request = PackagePlanRequest.model_validate(
+        {
+            "package_id": "cognis.journal",
+            "action": "adopt",
+            "adopt": {"journal": "art_1", "select": {"collect": "sched_2"}},
+        }
+    )
+    assert request.adopt is not None
+    assert request.adopt.inputs() == {"journal": "art_1"}
+    assert request.adopt.select == {"collect": "sched_2"}
+    for status in ("running", "done", "failed"):
+        assert (
+            PackageOperationResult.model_validate({"index": 0, "status": status}).status == status
+        )

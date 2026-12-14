@@ -148,6 +148,7 @@ _SEED_DEFERRED_ADMIN_TOOLS = (
     "skill_delete",
     "skill_import_url",
     "skill_restore_version",
+    "skill_share",
 )
 _SEED_DEFERRED_BUILTINS = (
     "artifact_list_recent",
@@ -193,6 +194,18 @@ _SEED_DEFERRED_BUILTINS = (
     "deliverable_action_run",
     "deliverable_action_get",
     "deliverable_custom_preview",
+    # Setting up or changing a package is rare.
+    "package_list",
+    "package_get",
+    "package_plan",
+    "package_apply",
+    "package_discard",
+    # Publishing and installing packages is rarer still.
+    "package_publish",
+    "package_export",
+    "package_install",
+    "package_update",
+    "package_uninstall",
 )
 SEED_DEFAULT_DEFERRED: tuple[str, ...] = (
     "source:local_mcp",

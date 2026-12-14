@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from cognis.core.evaluation_runtime import EvaluationError
 from cognis.core.rich_data import for_viewer
 from cognis.core.rich_evaluation import evaluate_job
+from cognis.models.deliverable import RichPayloadValidationError
 from cognis.models.rich_actions import ACTION_ADAPTER
 from cognis.models.rich_data import DeliverableDataResponse
 from cognis.tools.builtin.workflow import _GENERIC_RICH_PAYLOAD_SCHEMA
@@ -427,6 +428,89 @@ async def test_require_any_rejects_submission_without_photo_or_name(actions):  #
     assert response.json()["detail"]["message"] == "Provide at least one of: Fotka etikety, Název."
 
 
+@pytest.mark.asyncio
+async def test_an_input_select_from_a_query_admits_only_what_the_query_returns(
+    actions,  # noqa: F811
+    tmp_path,
+) -> None:
+    import duckdb
+
+    h, _, client = actions
+    path = tmp_path / "garage.duckdb"
+    with duckdb.connect(str(path)) as connection:
+        connection.execute(
+            "CREATE TABLE cars AS SELECT * FROM (VALUES ('c1', 'Fabia'), ('c2', 'Octavia')) "
+            "t(id, name)"
+        )
+    source = await h.source(path.read_bytes(), "application/octet-stream", "garage.duckdb")
+    document = await publish(
+        h,
+        body={
+            "type": "report",
+            "title": "Garage",
+            "data_sources": {"garage": {"artifact": source.source.content_ref}},
+            "actions": {
+                "add_bag": {
+                    "label": "Log a service",
+                    "inputs": {
+                        "car": {
+                            "type": "enum",
+                            "label": "Car",
+                            "options": {
+                                "query": "SELECT id AS value, name AS label FROM garage.cars "
+                                "ORDER BY name"
+                            },
+                        }
+                    },
+                    "workflow": {"steps": [{"name": "log", "type": "run", "prompt": "Log it."}]},
+                }
+            },
+            "blocks": [{"type": "action", "run": "add_bag"}],
+        },
+    )
+    data = await client.get(
+        f"/api/v1/deliverables/{document.deliverable_id}/data?choices=shared", headers=HEADERS
+    )
+    assert data.status_code == 200, data.text
+    body = data.json()
+    index = body["action_choices"]["add_bag"]["car"]
+    assert body["action_choice_sets"][index] == ["c1", "c2"]
+    assert body["action_choice_labels"][index] == ["Fabia", "Octavia"]
+    assert body["action_option_errors"] == {}
+
+    # The server runs the query again at submission: a label or another value is refused.
+    for attempt, value in enumerate(("Octavia", "c9", ["c2"])):
+        refused = await client.post(
+            run_url(document),
+            headers=HEADERS,
+            json={"idempotency_key": f"refused-{attempt}", "inputs": {"car": value}},
+        )
+        assert refused.status_code == 422, refused.text
+        assert refused.json()["detail"]["code"] == "invalid_inputs"
+    run = await client.post(
+        run_url(document), headers=HEADERS, json={"idempotency_key": "ok", "inputs": {"car": "c2"}}
+    )
+    assert run.status_code == 200, run.text
+    assert run.json()["inputs"] == {"car": "c2"}
+
+    # The author's write names a failing options query and why.
+    broken = {"type": "enum", "options": {"query": "SELECT id, name, 1 AS n FROM garage.cars"}}
+    with pytest.raises(RichPayloadValidationError) as refused_write:
+        await publish(
+            h,
+            body={
+                "type": "report",
+                "title": "Garage",
+                "data_sources": {"garage": {"artifact": source.source.content_ref}},
+                "params": {"car": broken},
+                "blocks": [{"type": "select", "param": "car"}],
+            },
+        )
+    assert refused_write.value.reason == "rich_options_failed"
+    assert refused_write.value.path == "$.params.car.options"
+    assert "returns one column, or columns value and label" in refused_write.value.expected
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [
@@ -461,6 +545,39 @@ def test_invalid_input_declarations_are_rejected(change: dict[str, object], mess
     action = {**action, **change, "inputs": inputs}
     with pytest.raises(ValidationError, match=message):
         ACTION_ADAPTER.validate_python({"add_bag": action})
+
+
+def test_a_document_declares_at_most_32_distinct_options_queries() -> None:
+    from cognis.models.deliverable import normalize_rich_payload
+
+    def picker(index: int) -> dict[str, object]:
+        return {"type": "enum", "options": {"query": f"SELECT {index} AS value"}}
+
+    def payload(count: int) -> dict[str, object]:
+        return {
+            "title": "Pickers",
+            "data_sources": {"garage": {"artifact": "art_" + "a" * 32}},
+            "params": {"first": picker(0), "again": picker(0)},
+            "actions": {
+                "pick": {
+                    "label": "Pick",
+                    "inputs": {f"p{index}": picker(index) for index in range(count)},
+                    "workflow": {"steps": [{"name": "s", "type": "run", "prompt": "Go."}]},
+                }
+            },
+            "blocks": [{"type": "action", "run": "pick"}],
+        }
+
+    # Identical queries count once: the params repeat the first input's query.
+    normalize_rich_payload(payload(24))
+    oversized = payload(24)
+    oversized["actions"]["second"] = {  # type: ignore[index]
+        "label": "Second",
+        "inputs": {f"q{index}": picker(100 + index) for index in range(9)},
+        "workflow": {"steps": [{"name": "s", "type": "run", "prompt": "Go."}]},
+    }
+    with pytest.raises(RichPayloadValidationError, match="at most 32 distinct enum options"):
+        normalize_rich_payload(oversized)
 
 
 def test_write_deliverable_schema_exposes_input_presentation_and_require_any() -> None:

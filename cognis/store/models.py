@@ -3921,12 +3921,48 @@ class SkillRow(Base):
     owner_email: Mapped[str | None] = mapped_column(
         String, ForeignKey("users.email"), nullable=True
     )
+    # Set only for skills installed from a non-bundled package; such skills are
+    # read-only for everyone. Bundled system skills keep NULL.
+    package_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow
     )
     updated_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
     )
+
+
+class SkillShareRow(Base):
+    """A grant that lets a person, a project or the whole instance use a skill.
+
+    Shares grant read and use only, never edit. Revocation sets ``revoked_at``.
+    """
+
+    __tablename__ = "skill_shares"
+
+    share_id: Mapped[str] = mapped_column(String, primary_key=True)
+    skill_id: Mapped[str] = mapped_column(
+        String, ForeignKey("skills.skill_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    audience_type: Mapped[str] = mapped_column(String, nullable=False)
+    audience_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    granted_by: Mapped[str] = mapped_column(String, ForeignKey("users.email"), nullable=False)
+    granted_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+
+
+Index("ix_skill_shares_audience", SkillShareRow.audience_type, SkillShareRow.audience_id)
+Index(
+    "ux_skill_shares_active",
+    SkillShareRow.skill_id,
+    SkillShareRow.audience_type,
+    func.coalesce(SkillShareRow.audience_id, text("''")),
+    unique=True,
+    sqlite_where=text("revoked_at IS NULL"),
+    postgresql_where=text("revoked_at IS NULL"),
+)
 
 
 class SkillVersionRow(Base):
@@ -5209,6 +5245,243 @@ class KnowledgebaseIndexJobRow(Base):
             sqlite_where=text("status IN ('queued', 'running')"),
             postgresql_where=text("status IN ('queued', 'running')"),
         ),
+    )
+
+
+class PackageVersionRow(Base):
+    """One package release and its manifest.
+
+    Bundled versions are upserted by bootstrap; instance releases are published
+    (migration 218) and their archive lives in package-owned storage. A withdrawn
+    release is a tombstone: the row stays forever, its payload may be reaped.
+    """
+
+    __tablename__ = "package_versions"
+
+    package_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    version: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # bundled or instance
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+    manifest: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    # SHA-256 of the package directory's files (bundled) or of the archive (instance).
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    # SHA-256 of the release archive; NULL for bundled versions.
+    release_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Object ID of the archive in the package storage namespace; NULL for bundled
+    # versions and once the payload of a withdrawn release is reaped.
+    storage_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    published_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    # private, projects, people or everyone (bundled: everyone).
+    visibility: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="everyone", server_default="everyone"
+    )
+    visibility_targets: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    released_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    withdrawn_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    capabilities: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
+    executable: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+
+
+class PackagePublisherRow(Base):
+    """A person's instance publisher ID (``local.<slug>``), stored on their first publish.
+
+    The row is kept when the person is deleted so the ID is never reused.
+    """
+
+    __tablename__ = "package_publishers"
+
+    publisher_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_email: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+
+
+class PackageReleaseSkillRow(Base):
+    """The immutable skill version one release created for one of its local skills."""
+
+    __tablename__ = "package_release_skills"
+
+    package_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    version: Mapped[str] = mapped_column(String(64), primary_key=True)
+    local_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    skill_id: Mapped[str] = mapped_column(String, nullable=False)
+    skill_version_id: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class PackageAudienceRow(Base):
+    """Who a package is available to; a ``user`` audience is that person's got record.
+
+    ``version`` is the release the audience accepted; ``pending_version`` an update
+    whose capabilities grew, waiting for its manager's OK. Removal sets
+    ``removed_at``; one active row per (package, type, ref).
+    """
+
+    __tablename__ = "package_audiences"
+
+    audience_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    package_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    # user, project or instance
+    audience_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    # The person's email, the project ID, or '' for the instance.
+    audience_ref: Mapped[str] = mapped_column(String, nullable=False)
+    version: Mapped[str] = mapped_column(String(64), nullable=False)
+    pending_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    granted_by: Mapped[str] = mapped_column(String, nullable=False)
+    granted_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    removed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+
+    __table_args__ = (
+        Index(
+            "ux_package_audiences_active",
+            "package_id",
+            "audience_type",
+            "audience_ref",
+            unique=True,
+            sqlite_where=text("removed_at IS NULL"),
+            postgresql_where=text("removed_at IS NULL"),
+        ),
+        Index("ix_package_audiences_ref", "audience_type", "audience_ref"),
+    )
+
+
+class PackageFenceRow(Base):
+    """The per-package lock row every lifecycle operation and apply claim takes.
+
+    Created on first use inside the locking transaction.
+    """
+
+    __tablename__ = "package_fences"
+
+    package_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+
+
+class PackageConfigurationRow(Base):
+    """One person's working setup of an installed package.
+
+    ``claim_plan_id`` is the temporary apply claim; ``ledger_version`` counts
+    ledger writes and is every plan's staleness baseline.
+    """
+
+    __tablename__ = "package_configurations"
+
+    configuration_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    package_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    package_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    owner_email: Mapped[str] = mapped_column(String, nullable=False)
+    project_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    config: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    # The documents the person picked in its document fields, as its last applied plan
+    # recorded them (migration 219); None for setups made before.
+    picks: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    # active, needs_attention or removed.
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    status_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    claim_plan_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ledger_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Health incident token the owner dismissed from notifications.
+    dismissed_health_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_package_configurations_owner", "owner_email", "package_id"),)
+
+
+class PackageLedgerRow(Base):
+    """The live resource a configuration owns under one manifest resource key."""
+
+    __tablename__ = "package_ledger"
+
+    configuration_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("package_configurations.configuration_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    resource_key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    resource_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    payload_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The live revision the package wrote or observed (documents).
+    observed_revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    detail: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    applied_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+
+
+class PackageClaimRow(Base):
+    """A configuration's durable claim on its primary resource (the journal lineage).
+
+    It keeps a second configuration or a concurrent new or adopt plan from
+    taking the same resource; a new resource is claimed as ``new:<configuration>``
+    until it exists.
+    """
+
+    __tablename__ = "package_claims"
+
+    owner_email: Mapped[str] = mapped_column(String, primary_key=True)
+    package_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    primary_identity: Mapped[str] = mapped_column(String(255), primary_key=True)
+    configuration_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("package_configurations.configuration_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_package_claims_configuration", "configuration_id"),)
+
+
+class PackagePlanRow(Base):
+    """A reviewed, immutable list of package operations and its apply state.
+
+    ``claim_token`` fences the applying worker: ledger, result and mutation
+    writes check it in their own transaction. ``claim_owner`` is the controller
+    that claimed it, for recovery when that controller is gone.
+    """
+
+    __tablename__ = "package_plans"
+
+    plan_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_email: Mapped[str] = mapped_column(String, nullable=False)
+    package_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    package_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    configuration_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # configure, adopt or remove.
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    config: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    operations: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
+    warnings: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    plan_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    # pending, applying, applied, failed, stale, interrupted, discarded or expired.
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    operation_results: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
+    created_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # The provenance of the caller the plan was computed for (owner_configured,
+    # owner_delegated or agent_composed): whether it may restore approvals.
+    creation_origin: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    applied_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # The project a new configuration is created in (None: no project).
+    project_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # The reviewed instance release and the owner's covering audience at review
+    # (migration 218); NULL for bundled packages and for remove plans' audience.
+    release_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    audience_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    audience_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The documents the person picked in the form's document fields, for a published
+    # package (migration 219); apply lets the app name only these besides its own.
+    config_picks: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claim_owner: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    claimed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+
+    __table_args__ = (
+        Index("ix_package_plans_owner", "owner_email", "created_at"),
+        Index("ix_package_plans_status", "status", "claimed_at"),
     )
 
 

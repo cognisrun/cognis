@@ -94,6 +94,7 @@ async def test_bundled_rich_examples_load_and_write_without_workspace(tmp_path, 
             "genealogy.md",
             "map.md",
             "calendar.md",
+            "step-timer.md",
         }
         for asset in assets:
             if not asset["filename"].endswith(".json"):

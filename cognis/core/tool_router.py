@@ -1361,18 +1361,23 @@ class ToolRouter:
         skill_id = tool_call.arguments.get("skill_id")
         if not isinstance(skill_id, str) or not skill_id:
             return None
+        access = current_runtime_access_context.get()
+        if self._session_factory is None or access is None or not access.user_email:
+            return {"skill_id": skill_id}
         try:
-            from cognis.store.queries import get_skill_scoped
+            from cognis.core.skill_access import list_readable_skills
 
-            if self._session_factory is None:
-                return {"skill_id": skill_id}
+            # Only metadata the caller may read reaches the evaluation.
             async with self._session_factory() as db:
-                skill = await get_skill_scoped(db, skill_id, owner_email=None)
+                rows = await list_readable_skills(
+                    db, actor_email=access.user_email, skill_id=skill_id, access_context=access
+                )
         except Exception:
             logger.debug("Failed to resolve skill metadata for evaluation", exc_info=True)
             return {"skill_id": skill_id}
-        if skill is None:
+        if not rows:
             return {"skill_id": skill_id}
+        skill = rows[0]
         return {
             key: value
             for key, value in {
@@ -1533,7 +1538,8 @@ class ToolRouter:
         if definition is None:
             return None
         owns_write = (
-            definition.source.type == "builtin" and definition.name == "artifact_write"
+            definition.source.type == "builtin"
+            and definition.name in {"artifact_write", "artifact_copy"}
         ) or (definition.source.type == "executor" and definition.name == "artifact_publish")
         if not owns_write:
             return None
@@ -1544,12 +1550,9 @@ class ToolRouter:
         feedback_write = None
         if self._feedback_agents is not None and not private_edit:
             scope = await self._feedback_agents.scope(session.session_id, turn_id)
-            supersedes = tool_call.arguments.get("supersedes")
             if draft_ref.startswith("drf_"):
                 if self._session_factory is None:
                     raise ValueError("Draft storage is unavailable.")
-                from cognis.core.artifact_revisions import ContentActor
-                from cognis.core.content_refs import get_private_draft_ref
                 from cognis.core.document_drafts import publication_anchor
 
                 async with self._session_factory() as db:
@@ -1569,20 +1572,6 @@ class ToolRouter:
                         return transaction_fence and (
                             lambda db, _ref, _fresh: transaction_fence(db)
                         )
-                    draft = await get_private_draft_ref(
-                        db,
-                        draft_ref,
-                        ContentActor(
-                            session.user_email,
-                            session.agent_id,
-                            session.conversation_id,
-                            session.session_id,
-                        ),
-                    )
-                    supersedes = draft.base_revision_id
-            await self._feedback_agents.before_write(
-                scope, supersedes if isinstance(supersedes, str) else None
-            )
             feedback_write = await prepare_result_write(self._feedback_agents, scope)
         if transaction_fence is None:
             return feedback_write
@@ -2545,6 +2534,7 @@ class ToolRouter:
                     ),
                     before_asset_prepare=before_executor_send,
                     session_id=session.session_id,
+                    planned_skill_versions=_planned_skill_versions(agent),
                 )
             # Signal same-turn refresh for mutation tools so the agent loop
             # can re-resolve skills before the next model call.
@@ -6095,6 +6085,16 @@ def _has_artifact_candidate_anchor(metadata: dict[str, Any] | None) -> bool:
 
 def _guardrails_session_id(session: SessionModel) -> str:
     return session.intaris_session_id or session.session_id
+
+
+def _planned_skill_versions(agent: Any) -> dict[str, str]:
+    """The turn's runtime skill plan as skill ID to version ID (the turn's one pin)."""
+    summaries = agent.skills.get("_runtime_skill_summaries") if agent.skills else None
+    return {
+        str(item["skill_id"]): str(item["version_id"])
+        for item in summaries or []
+        if isinstance(item, dict) and item.get("skill_id") and item.get("version_id")
+    }
 
 
 def _coerce_patterns(value: object) -> list[str]:

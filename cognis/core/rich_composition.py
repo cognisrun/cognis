@@ -77,6 +77,7 @@ STRUCTURED_TYPES = {
     "kv",
     "status_grid",
     "steps",
+    "step_timer",
     "timeline",
     "day_agenda",
     "checklist",

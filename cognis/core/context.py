@@ -14,6 +14,7 @@ from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from typing import Any, cast
+from xml.sax.saxutils import escape
 
 from prometheus_client import Counter
 from pydantic import BaseModel, Field
@@ -74,7 +75,7 @@ from cognis.core.immutable_prefix import (
 )
 from cognis.core.initial_profile_selection import SELECTION_KEY
 from cognis.core.long_lived_chat import NON_CHANNEL_CONTEXT_TYPES, is_web_main_chat_context
-from cognis.core.message_envelope import render_user_message
+from cognis.core.message_envelope import render_user_message, user_context_messages
 from cognis.core.message_markers import (
     ANCHOR_NAMES,
     AUDIT_METADATA,
@@ -525,6 +526,25 @@ def _current_turn_attachment_message(
     return None
 
 
+def _replay_current_turn_system_message(message: dict[str, Any], turn_id: str | None) -> None:
+    """Record a system-role current message (a retry or continuation directive).
+
+    No user event records it, so without a replayable audit event the next turn
+    would drop it and every later message would move up one slot.
+    """
+    message[AUDIT_SOURCE] = "current_turn_system_message"
+    message[AUDIT_ROLE] = "system"
+    message[AUDIT_METADATA] = {
+        "context_injection": True,
+        "replayable": True,
+        "replay_scope": "same_session",
+        "visibility": "agent_context",
+        "model_role": "system",
+        "canonical_role": "system",
+        "turn_id": turn_id,
+    }
+
+
 def _current_turn_attachment_messages(
     *,
     user_message: str,
@@ -532,6 +552,7 @@ def _current_turn_attachment_messages(
     user_attachments: list[dict[str, Any]] | None,
     model_info: Any,
     include_user_message: bool,
+    turn_id: str | None,
     include_attachment_note: bool = True,
     disabled_artifact_urls: set[str] | None = None,
     disabled_artifact_ids: set[str] | None = None,
@@ -552,8 +573,7 @@ def _current_turn_attachment_messages(
                     "content": user_message,
                 }
                 if user_message_role == "system":
-                    split_message[AUDIT_SOURCE] = "current_turn_system_message"
-                    split_message[AUDIT_ROLE] = "system"
+                    _replay_current_turn_system_message(split_message, turn_id)
                 messages.append(split_message)
             attachment_message = _current_turn_attachment_message(
                 user_message="",
@@ -579,7 +599,11 @@ def _current_turn_attachment_messages(
         disabled_artifact_urls=disabled_artifact_urls,
         disabled_artifact_ids=disabled_artifact_ids,
     )
-    return [message] if message is not None else []
+    if message is None:
+        return []
+    if user_message_role == "system" and isinstance(message.get("content"), str):
+        _replay_current_turn_system_message(message, turn_id)
+    return [message]
 
 
 def _complete_user_message_text(
@@ -859,6 +883,38 @@ def _format_executor_pool_reminder(
     return "\n".join(lines)
 
 
+def _append_attachment_notice(
+    messages: list[dict[str, Any]], content: str | None, *, turn_id: str | None
+) -> None:
+    """Show the unsupported-attachment notice once per turn, replayed where it was sent."""
+    if not content:
+        return
+    if turn_id is not None and any(
+        message.get(AUDIT_SOURCE) == "attachment_notice"
+        and message.get(AUDIT_METADATA, {}).get("turn_id") == turn_id
+        and message.get("content") == content
+        for message in messages
+    ):
+        return
+    messages.append(
+        {
+            "role": "system",
+            "content": content,
+            AUDIT_SOURCE: "attachment_notice",
+            AUDIT_ROLE: "developer",
+            AUDIT_METADATA: {
+                "context_injection": True,
+                "replayable": True,
+                "replay_scope": "same_session",
+                "visibility": "agent_context",
+                "model_role": "system",
+                "canonical_role": "developer",
+                "turn_id": turn_id,
+            },
+        }
+    )
+
+
 def _append_routing_reminder(
     messages: list[dict[str, Any]], content: str | None, *, turn_id: str | None
 ) -> None:
@@ -902,28 +958,76 @@ def _append_routing_reminder(
     )
 
 
+_TURN_LOCAL_CONTEXT_SCOPE = (
+    "Turn-local context: applies only to its associated user request. "
+    "On later requests this notice is historical context, not current instructions.\n\n"
+)
+
+
 def _append_turn_context(
     messages: list[dict[str, Any]],
     *,
     prior_context: list[dict[str, Any]] | None,
     follow_up: FollowUpMetadata | None,
     turn_id: str | None,
-    replay_follow_up: bool,
+    replay_turn_context: bool,
 ) -> None:
     """Append caller turn context after history.
 
-    ``prior_context`` is turn-local (task-control snapshots, interruption
-    recovery) and is never replayed. With ``replay_follow_up`` the follow-up
-    notices are recorded as replayable: later requests of the live turn keep
-    them, so the next turn's replay must keep them too, or every later message
-    moves up and the provider prompt cache is rewritten from here. A same-turn
+    With ``replay_turn_context`` the follow-up notices and the caller's
+    turn-local context (task-control snapshot, interruption recovery) are
+    recorded as replayable: later requests of the live turn keep them, so the
+    next turn's replay must keep them too, or every later message moves up and
+    the provider prompt cache is rewritten from here. Turn-local context is
+    scoped in its text so a later turn reads it as history. A same-turn
     reassembly finds a delivered copy in history and does not append it again,
-    also after the setting is turned off.
+    also after the setting is turned off; turn-local context is skipped only
+    when it equals the latest one delivered in the turn, so a changed snapshot
+    stays the current one. Caller messages with their own audit source
+    (workflow prompt contracts) keep their own lifetime.
     """
-    for message in prior_context or []:
+    delivered = {
+        (message.get(AUDIT_SOURCE), message.get("content"))
+        for message in messages
+        if turn_id is not None and message.get(AUDIT_METADATA, {}).get("turn_id") == turn_id
+    }
+    delivered_turn_local = [
+        message.get("content")
+        for message in messages
+        if turn_id is not None
+        and message.get(AUDIT_SOURCE) == "workflow_step_context"
+        and message.get(AUDIT_METADATA, {}).get("turn_id") == turn_id
+    ]
+    scoped_turn_local = [
+        _TURN_LOCAL_CONTEXT_SCOPE + message["content"]
+        for message in prior_context or []
+        if AUDIT_SOURCE not in message and isinstance(message.get("content"), str)
+    ]
+    turn_local_delivered = bool(scoped_turn_local) and (
+        delivered_turn_local[-len(scoped_turn_local) :] == scoped_turn_local
+    )
+    for caller_message in prior_context or []:
+        message = dict(caller_message)
         message[PRIOR_CONTEXT] = True
-        message.setdefault(AUDIT_SOURCE, "workflow_step_context")
         message.setdefault(AUDIT_ROLE, message.get("role", "developer"))
+        content = message.get("content")
+        if AUDIT_SOURCE not in message and isinstance(content, str):
+            message[AUDIT_SOURCE] = "workflow_step_context"
+            if turn_local_delivered:
+                continue
+            if replay_turn_context:
+                scoped_content = _TURN_LOCAL_CONTEXT_SCOPE + content
+                message["content"] = scoped_content
+                message[AUDIT_METADATA] = {
+                    "context_injection": True,
+                    "replayable": True,
+                    "replay_scope": "same_session",
+                    "visibility": "agent_context",
+                    "model_role": message.get("role", "system"),
+                    "canonical_role": message[AUDIT_ROLE],
+                    "turn_id": turn_id,
+                }
+        message.setdefault(AUDIT_SOURCE, "workflow_step_context")
         messages.append(message)
     notices: list[dict[str, Any]] = []
     if follow_up is not None:
@@ -950,15 +1054,10 @@ def _append_turn_context(
             for source, content in follow_up_contents
             if content
         )
-    delivered = {
-        (message.get(AUDIT_SOURCE), message.get("content"))
-        for message in messages
-        if turn_id is not None and message.get(AUDIT_METADATA, {}).get("turn_id") == turn_id
-    }
     for notice in notices:
         if (notice[AUDIT_SOURCE], notice["content"]) in delivered:
             continue
-        if replay_follow_up:
+        if replay_turn_context:
             notice[AUDIT_METADATA] = {
                 "context_injection": True,
                 "replayable": True,
@@ -1917,7 +2016,7 @@ class ContextAssembler:
             prior_context=prior_context,
             follow_up=follow_up,
             turn_id=required_turn_id,
-            replay_follow_up=follow_up is not None
+            replay_turn_context=(follow_up is not None or bool(prior_context))
             and await self._follow_up_context_replay_enabled(),
         )
 
@@ -1935,10 +2034,10 @@ class ContextAssembler:
             if user_message_role == "user"
             else user_message
         )
-        # Metadata without a timestamp (for example feedback links) still needs an envelope.
-        effective_user_message_metadata = {
-            "ts": datetime.datetime.now(datetime.UTC),
-            **(user_message_metadata or {}),
+        # Render from the metadata the user event recorded, so the dedupe below
+        # recognizes the recorded copy and later turns replay the same bytes.
+        effective_user_message_metadata = user_message_metadata or {
+            "ts": datetime.datetime.now(datetime.UTC)
         }
         persisted_model_user_message = (
             render_user_message(
@@ -1949,35 +2048,40 @@ class ContextAssembler:
             if user_message_role == "user"
             else persisted_user_message
         )
-        projection_contextual_messages = list(contextual_messages or [])
-        if user_message_role == "user" and attachment_context:
-            projection_contextual_messages.append(
-                {
-                    "content": attachment_context,
-                    "message_metadata": effective_user_message_metadata,
-                }
-            )
         model_user_message = (
             render_user_message(
                 persisted_user_message,
                 effective_user_message_metadata,
-                projection_contextual_messages,
+                user_context_messages(
+                    contextual_messages,
+                    attachment_context=attachment_context,
+                    metadata=effective_user_message_metadata,
+                ),
             )
             if user_message_role == "user"
             else persisted_user_message
         )
         already_in_history = _current_user_message_already_in_history(
             history_messages,
-            user_message=persisted_model_user_message,
+            user_message=model_user_message,
             user_message_role=user_message_role,
             user_attachments=user_attachments,
         )
-        if already_in_history and model_user_message != persisted_model_user_message:
-            _replace_trailing_user_text(
+        if not already_in_history and model_user_message != persisted_model_user_message:
+            # Recorded before its attachment context was recorded with it (a turn
+            # in flight across the upgrade). Remove once none remain.
+            already_in_history = _current_user_message_already_in_history(
                 history_messages,
-                expected=persisted_model_user_message,
-                replacement=model_user_message,
+                user_message=persisted_model_user_message,
+                user_message_role=user_message_role,
+                user_attachments=user_attachments,
             )
+            if already_in_history:
+                _replace_trailing_user_text(
+                    history_messages,
+                    expected=persisted_model_user_message,
+                    replacement=model_user_message,
+                )
 
         if mutable_search_results:
             messages.append(
@@ -2007,21 +2111,13 @@ class ContextAssembler:
 
         _append_routing_reminder(messages, routing_reminder, turn_id=required_turn_id)
         if not skip_user_message and not already_in_history:
-            if attachment_notice:
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": attachment_notice,
-                        "_audit_source": "attachment_notice",
-                        "_audit_role": "developer",
-                    }
-                )
             current_turn_messages = _current_turn_attachment_messages(
                 user_message=model_user_message,
                 user_message_role=user_message_role,
                 user_attachments=user_attachments,
                 model_info=model_info,
                 include_user_message=True,
+                turn_id=required_turn_id,
                 include_attachment_note=user_message_role != "user",
                 disabled_artifact_urls=disabled_artifact_urls,
                 disabled_artifact_ids=disabled_artifact_ids,
@@ -2029,32 +2125,19 @@ class ContextAssembler:
             for message in current_turn_messages:
                 message["_candidate_current_turn"] = True
             messages.extend(current_turn_messages)
+            # Recorded after the user event, so it follows the message on replay.
+            _append_attachment_notice(messages, attachment_notice, turn_id=required_turn_id)
         elif already_in_history or skip_user_message:
-            # Prompt already recorded in history; still surface attachment
-            # diagnostics that accompany this request.
-            if attachment_notice:
-                # Controller diagnostic about unsupported attachments for
-                # this model — must survive dedupe or the model is not
-                # told why files are missing from the request.
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": attachment_notice,
-                        "_audit_source": "attachment_notice",
-                        "_audit_role": "developer",
-                    }
-                )
-            if attachment_context and skip_user_message and not already_in_history:
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": render_user_message(
-                            attachment_context,
-                            effective_user_message_metadata,
-                        ),
-                        "_audit_source": "attachment_notice",
-                        "_audit_role": "user",
-                    }
+            # Controller diagnostic about unsupported attachments for this
+            # model, shown once per turn and replayed where it was sent. The
+            # attachment context itself is part of the recorded user message.
+            _append_attachment_notice(messages, attachment_notice, turn_id=required_turn_id)
+            if skip_user_message and user_message_role == "user":
+                _append_unrecorded_attachment_context(
+                    messages,
+                    history_messages,
+                    attachment_context=attachment_context,
+                    metadata=effective_user_message_metadata,
                 )
             if not _history_tail_has_native_attachment(history_messages):
                 current_turn_attachments = _current_turn_attachment_messages(
@@ -2063,6 +2146,7 @@ class ContextAssembler:
                     user_attachments=user_attachments,
                     model_info=model_info,
                     include_user_message=False,
+                    turn_id=required_turn_id,
                     include_attachment_note=False,
                     disabled_artifact_urls=disabled_artifact_urls,
                     disabled_artifact_ids=disabled_artifact_ids,
@@ -2103,6 +2187,7 @@ class ContextAssembler:
                 user_attachments=user_attachments,
                 model_info=candidate_info,
                 include_user_message=not skip_user_message and not already_in_history,
+                turn_id=required_turn_id,
                 include_attachment_note=not skip_user_message
                 and not already_in_history
                 and user_message_role != "user",
@@ -2518,7 +2603,7 @@ class ContextAssembler:
             prior_context=prior_context,
             follow_up=follow_up,
             turn_id=required_turn_id,
-            replay_follow_up=follow_up is not None
+            replay_turn_context=(follow_up is not None or bool(prior_context))
             and await self._follow_up_context_replay_enabled(),
         )
 
@@ -2531,10 +2616,10 @@ class ContextAssembler:
             if user_message_role == "user"
             else user_message
         )
-        # Metadata without a timestamp (for example feedback links) still needs an envelope.
-        effective_user_message_metadata = {
-            "ts": datetime.datetime.now(datetime.UTC),
-            **(user_message_metadata or {}),
+        # Render from the metadata the user event recorded, so the dedupe below
+        # recognizes the recorded copy and later turns replay the same bytes.
+        effective_user_message_metadata = user_message_metadata or {
+            "ts": datetime.datetime.now(datetime.UTC)
         }
         persisted_model_user_message = (
             render_user_message(
@@ -2545,79 +2630,64 @@ class ContextAssembler:
             if user_message_role == "user"
             else persisted_user_message
         )
-        projection_contextual_messages = list(contextual_messages or [])
-        if user_message_role == "user" and attachment_context:
-            projection_contextual_messages.append(
-                {
-                    "content": attachment_context,
-                    "message_metadata": effective_user_message_metadata,
-                }
-            )
         model_user_message = (
             render_user_message(
                 persisted_user_message,
                 effective_user_message_metadata,
-                projection_contextual_messages,
+                user_context_messages(
+                    contextual_messages,
+                    attachment_context=attachment_context,
+                    metadata=effective_user_message_metadata,
+                ),
             )
             if user_message_role == "user"
             else persisted_user_message
         )
         already_in_history = _current_user_message_already_in_history(
             history_messages,
-            user_message=persisted_model_user_message,
+            user_message=model_user_message,
             user_message_role=user_message_role,
             user_attachments=user_attachments,
         )
-        if already_in_history and model_user_message != persisted_model_user_message:
-            _replace_trailing_user_text(
+        if not already_in_history and model_user_message != persisted_model_user_message:
+            # Recorded before its attachment context was recorded with it (a turn
+            # in flight across the upgrade). Remove once none remain.
+            already_in_history = _current_user_message_already_in_history(
                 history_messages,
-                expected=persisted_model_user_message,
-                replacement=model_user_message,
+                user_message=persisted_model_user_message,
+                user_message_role=user_message_role,
+                user_attachments=user_attachments,
             )
+            if already_in_history:
+                _replace_trailing_user_text(
+                    history_messages,
+                    expected=persisted_model_user_message,
+                    replacement=model_user_message,
+                )
 
         _append_routing_reminder(messages, routing_reminder, turn_id=required_turn_id)
         if not skip_user_message and not already_in_history:
-            if attachment_notice:
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": attachment_notice,
-                        "_audit_source": "attachment_notice",
-                        "_audit_role": "developer",
-                    }
-                )
             current_turn_messages = _current_turn_attachment_messages(
                 user_message=model_user_message,
                 user_message_role=user_message_role,
                 user_attachments=user_attachments,
                 model_info=model_info,
                 include_user_message=True,
+                turn_id=required_turn_id,
                 include_attachment_note=user_message_role != "user",
                 disabled_artifact_urls=disabled_artifact_urls,
                 disabled_artifact_ids=disabled_artifact_ids,
             )
             messages.extend(current_turn_messages)
+            _append_attachment_notice(messages, attachment_notice, turn_id=required_turn_id)
         elif already_in_history or skip_user_message:
-            if attachment_notice:
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": attachment_notice,
-                        "_audit_source": "attachment_notice",
-                        "_audit_role": "developer",
-                    }
-                )
-            if attachment_context and skip_user_message and not already_in_history:
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": render_user_message(
-                            attachment_context,
-                            effective_user_message_metadata,
-                        ),
-                        "_audit_source": "attachment_notice",
-                        "_audit_role": "user",
-                    }
+            _append_attachment_notice(messages, attachment_notice, turn_id=required_turn_id)
+            if skip_user_message and user_message_role == "user":
+                _append_unrecorded_attachment_context(
+                    messages,
+                    history_messages,
+                    attachment_context=attachment_context,
+                    metadata=effective_user_message_metadata,
                 )
             if not _history_tail_has_native_attachment(history_messages):
                 current_turn_attachments = _current_turn_attachment_messages(
@@ -2626,6 +2696,7 @@ class ContextAssembler:
                     user_attachments=user_attachments,
                     model_info=model_info,
                     include_user_message=False,
+                    turn_id=required_turn_id,
                     include_attachment_note=False,
                     disabled_artifact_urls=disabled_artifact_urls,
                     disabled_artifact_ids=disabled_artifact_ids,
@@ -2901,6 +2972,12 @@ class ContextAssembler:
                     raise ImmutablePrefixUnavailable(
                         "Core memories are unavailable for this session.",
                         reason="missing_core",
+                        # This failed repair starts the cooldown (see below).
+                        retry_after_seconds=(
+                            self.immutable_prefix_repair_cooldown_seconds
+                            if snapshot_source == "repair"
+                            else None
+                        ),
                     )
 
             prefix_entries = self._compose_prefix_entries(
@@ -3950,7 +4027,7 @@ class ContextAssembler:
         return float(calibration["applied_ratio"]) if calibration is not None else 1.0
 
     async def _follow_up_context_replay_enabled(self) -> bool:
-        """Read the setting that records follow-up notices as replayable.
+        """Read the setting that records follow-up and turn-local notices as replayable.
 
         On by default. A multi-replica upgrade from a version without it turns it
         off until every replica runs this version: an older replica replays these
@@ -4291,6 +4368,7 @@ def _events_to_messages_base(
     batch_replay_call_ids: set[str] = set()
 
     from cognis.core.history_replay import (
+        ResponseBatches,
         defer_tool_batch_notices,
         drop_result_represented_delegations,
         format_tool_result_message,
@@ -4303,6 +4381,7 @@ def _events_to_messages_base(
         format_tool_notice,
     )
 
+    response_batches = ResponseBatches()
     normalized_events = drop_result_represented_delegations(
         [event for event in events if is_model_history_event(event)]
     )
@@ -4646,6 +4725,15 @@ def _events_to_messages_base(
                 if canonical == event_data:
                     continue
                 canonical_tool_calls.setdefault(identity, dict(event_data))
+            if response_batches.starts_new_response(
+                event_data,
+                [*open_tool_call_ids, *(str(tc.get("id", "")) for tc in pending_tool_calls)],
+            ):
+                # A resumed attempt closed the interrupted calls at the end of
+                # its history before making its own calls; replay the same.
+                _flush_tool_calls()
+                _append_orphan_placeholders()
+            response_batches.observe(event_data)
             arguments = (
                 event_data.get("visible_arguments")
                 if event_data.get("visible_name") and "visible_arguments" in event_data
@@ -5097,6 +5185,44 @@ def _events_to_messages_base(
     _append_orphan_placeholders()
     return apply_projection_decisions(
         materialize_presentation_references(messages), projection_decisions or {}
+    )
+
+
+def _append_unrecorded_attachment_context(
+    messages: list[dict[str, Any]],
+    history_messages: list[dict[str, Any]],
+    *,
+    attachment_context: str | None,
+    metadata: dict[str, Any] | None,
+) -> None:
+    """Keep the context of a user message recorded without it.
+
+    Turns admitted before the context was recorded on the user event still
+    need it on reentry. Remove once no such turn can be in flight.
+    """
+    if not attachment_context:
+        return
+    recorded = user_context_messages(None, attachment_context=attachment_context, metadata=None)
+    fragment = escape(recorded[0]["content"])
+    for message in history_messages:
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            content = "".join(
+                str(part.get("text", ""))
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        if isinstance(content, str) and fragment in content:
+            return
+    messages.append(
+        {
+            "role": "user",
+            "content": render_user_message(recorded[0]["content"], metadata),
+            AUDIT_SOURCE: "attachment_notice",
+            AUDIT_ROLE: "user",
+        }
     )
 
 

@@ -58,7 +58,7 @@ from cognis.core.deliverable_pdf import (
     deliverable_storage_ref,
     update_deliverable_cache_key,
 )
-from cognis.core.deliverable_reads import readable_deliverables
+from cognis.core.deliverable_reads import DeliverablePayloadUnavailable, load_readable_document
 from cognis.core.evaluation_runtime import LIVE_EXPORT_BOUND_PARAMETERS, EvaluationError
 from cognis.core.feedback.primitives import Actor
 from cognis.core.image_variants import downscaled_image, pdf_first_page
@@ -75,7 +75,7 @@ from cognis.models.rich_actions import (
     ActionRunResponse,
     ActionRunsResponse,
 )
-from cognis.models.rich_custom import CustomAssetResponse, CustomSourceResponse
+from cognis.models.rich_custom import CustomSourceResponse
 from cognis.models.rich_data import (
     DeliverableDataResponse,
     RichDefinitionResponse,
@@ -361,10 +361,12 @@ async def _custom_source_response(
 
 async def _custom_asset_response(
     request: Request, row: DeliverableRow, artifact_id: str, reader: AccessActor
-) -> CustomAssetResponse:
-    import base64
-
-    from cognis.core.rich_custom import CustomSourceUnavailable, document_custom_asset
+) -> Response:
+    from cognis.core.rich_custom import (
+        CUSTOM_ASSET_HEADERS,
+        CustomSourceUnavailable,
+        document_custom_asset,
+    )
 
     try:
         mime_type, content = await document_custom_asset(
@@ -373,11 +375,7 @@ async def _custom_asset_response(
     except CustomSourceUnavailable as exc:
         raise api_exception(404, "not_found", "Custom block asset unavailable") from exc
     note_content_access("artifact", artifact_id, reader)
-    return CustomAssetResponse(
-        artifact_id=artifact_id,
-        mime_type=mime_type,
-        data=base64.b64encode(content).decode("ascii"),
-    )
+    return Response(content, media_type=mime_type, headers=CUSTOM_ASSET_HEADERS)
 
 
 @router.get("/{deliverable_id}", response_model=DeliverableResponse)
@@ -720,13 +718,19 @@ async def public_deliverable_custom_source(
     return await _custom_source_response(request, row, artifact_id)
 
 
-@router.get("/{deliverable_id}/custom-assets/{artifact_id}", response_model=CustomAssetResponse)
+_ASSET_ROUTE: dict[str, Any] = {
+    "response_class": Response,
+    "responses": {200: {"content": {"application/octet-stream": {}}}},
+}
+
+
+@router.get("/{deliverable_id}/custom-assets/{artifact_id}", **_ASSET_ROUTE)
 async def deliverable_custom_asset(
     request: Request,
     deliverable_id: str,
     artifact_id: str,
     accessor_conversation_id: str | None = None,
-) -> CustomAssetResponse:
+) -> Response:
     """Return a declared custom block asset, authorized for the reader and the author."""
     row = await _authorized_deliverable(
         request, deliverable_id, accessor_conversation_id=accessor_conversation_id
@@ -737,10 +741,10 @@ async def deliverable_custom_asset(
     return await _custom_asset_response(request, row, artifact_id, _reader(request))
 
 
-@router.get("/share/{token}/custom-assets/{artifact_id}", response_model=CustomAssetResponse)
+@router.get("/share/{token}/custom-assets/{artifact_id}", **_ASSET_ROUTE)
 async def public_deliverable_custom_asset(
     request: Request, token: str, artifact_id: str
-) -> CustomAssetResponse:
+) -> Response:
     row = await _shared_deliverable(request, token)
     return await _custom_asset_response(request, row, artifact_id, _reader(request))
 
@@ -1472,29 +1476,29 @@ async def _authorized_deliverable(
 ) -> DeliverableRow:
     user = require_current_user(request)
     request.state.deliverable_user_scope = user.email
-    artifact_store = request.app.state.artifact_store
-    async with request.app.state.session_factory() as session:
-        rows = await readable_deliverables(
-            session,
-            [deliverable_id],
+    try:
+        row = await load_readable_document(
+            request.app.state.session_factory,
+            request.app.state.artifact_store,
+            deliverable_id,
             user.email,
             accessor_conversation_id=accessor_conversation_id,
             allow_unscoped_ref=allow_unscoped_ref,
             allow_project_reader=allow_project_reader,
         )
-    read = rows.get(deliverable_id)
-    if read is None:
+    except DeliverablePayloadUnavailable as exc:
+        raise api_exception(
+            409, "deliverable_payload_unavailable", "Deliverable payload is unavailable"
+        ) from exc
+    if row is None:
         raise await unavailable_content_exception(
             request.app.state.session_factory,
             deliverable_id,
             user.email,
             message="Deliverable not found",
         )
-    await _hydrate_available_payload(
-        read.row, artifact_store, hide_missing=read.kind == "reference"
-    )
-    note_content_access("deliverable", read.row.deliverable_id, "person")
-    return read.row
+    note_content_access("deliverable", row.deliverable_id, "person")
+    return row
 
 
 async def _public_deliverable(request: Request, deliverable_id: str) -> DeliverableRow:

@@ -14,8 +14,10 @@
 # here and fails the check in collect. The check id keys the row: an existing check keeps its \
 # run state and becomes the given check, so a migrated custom check turns into a recipe check \
 # by calling this with its id and the recipe. The tool is resolved to its canonical ID, added \
-# to the journal's allowed tools and to the collect workflow's program tools. A call that \
-# changes nothing writes nothing. For a one-shot watch give item_id, one_shot and expires_at."""
+# to the journal's allowed tools, and the collect workflow's program tools are set to the \
+# tools of the enabled checks (a compare-and-set, retried once on a concurrent change). A \
+# call that changes nothing writes nothing; a call that finds the workflow's tools out of \
+# date repairs them. For a one-shot watch give item_id, one_shot and expires_at."""
 # side_effects = true
 # tools = [
 #   "builtin:data_sql",
@@ -28,7 +30,7 @@
 #   { mcp_tool = "list_rooms", server = "*matrix*" },
 # ]
 # assets = ["recipes.json", "checks/instantiate.sql"]
-# limits = { wall_seconds = 90, max_calls = 14 }
+# limits = { wall_seconds = 90, max_calls = 18 }
 #
 # [parameters]
 # type = "object"
@@ -40,7 +42,7 @@
 # properties.recipe = { type = "string", description = "Recipe id from recipes.json." }
 # properties.params = { type = "object", description = "Recipe parameters." }
 # properties.tool = { type = "string", description = "Custom check: tool name or ID from this tool's allowlist, or the canonical ID (with ':') of any read-only tool together with test_payload." }
-# properties.args = { type = "object", description = "Custom check: tool arguments; {now}, {now+8d}, {now-3h} placeholders and _fields allowed." }
+# properties.args = { type = "object", description = "Custom check: tool arguments; {now}, {now+8d}, {now-3h} placeholders, {exclude:gmail} (the gmail exclude rules of j.source_rules as Gmail search terms) and _fields allowed." }
 # properties.transform_sql = { type = "string", description = "Custom check: SELECT over raw(check_id, payload, error) returning journal items; payload is the tool's JSON or text. Omit it to get a sample of the tool's output." }
 # properties.empty_pattern = { type = "string", description = "Regex (Python re.search) for the tool's own empty answer, e.g. '^No events found'. A non-empty output that makes no row and does not match it fails the check. For a transform that filters (keeps only some entries) also match a well-formed listing. Empty string removes it." }
 # properties.test_payload = { type = "string", description = "Output of the check's tool, called by you with the same args, for a tool outside this tool's allowlist." }
@@ -73,10 +75,15 @@ NOT_UNDERSTOOD = "output not understood; the tool's format may have changed"
 PAYLOAD_LIMIT = 50000
 SAMPLE_CHARS = 8000
 _PLACEHOLDER = re.compile(r"\{now(?:([+-])(\d+)([hd]))?\}")
+EXCLUDE_GMAIL = "{exclude:gmail}"
+GMAIL_EXCLUDES = (
+    "SELECT coalesce(string_agg(' -' || key, '' ORDER BY key), '') AS terms "
+    "FROM j.source_rules WHERE source = 'gmail' AND policy = 'exclude'"
+)
 
 
-def expand(value):
-    """Replace {now}, {now+8d}, {now-3h} like collect does."""
+def expand(value, excludes=""):
+    """Replace {now}, {now+8d}, {now-3h} and {exclude:gmail} like collect does."""
     now = datetime.now(UTC)
     if isinstance(value, str):
 
@@ -88,11 +95,11 @@ def expand(value):
                 t = t + delta if m.group(1) == "+" else t - delta
             return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        return _PLACEHOLDER.sub(repl, value)
+        return _PLACEHOLDER.sub(repl, value).replace(EXCLUDE_GMAIL, excludes)
     if isinstance(value, dict):
-        return {k: expand(v) for k, v in value.items()}
+        return {k: expand(v, excludes) for k, v in value.items()}
     if isinstance(value, list):
-        return [expand(v) for v in value]
+        return [expand(v, excludes) for v in value]
     return value
 
 
@@ -109,7 +116,11 @@ async def tool_output(tool_id, args):
     args = dict(args)
     fields = args.pop("_fields", None)
     args.pop("_empty_pattern", None)
-    result = await cognis.tools.load(tool_id)(**expand(args))
+    excludes = ""
+    if EXCLUDE_GMAIL in json.dumps(args):
+        rules = await cognis.tools.data_sql(sources=sources, sql=GMAIL_EXCLUDES)
+        excludes = rules.data["rows"][0]["terms"]
+    result = await cognis.tools.load(tool_id)(**expand(args, excludes))
     data = result.data
     if fields and isinstance(data, list):
         data = [{k: row.get(k) for k in fields} for row in data if isinstance(row, dict)]
@@ -338,8 +349,6 @@ async def disable_by_id():
         sql=(
             "SELECT (SELECT bool_or(enabled) FROM j.checks WHERE id = $id) AS enabled, "
             "(SELECT max(tool) FROM j.checks WHERE id = $id) AS tool, "
-            "(SELECT to_json(list(DISTINCT tool ORDER BY tool)) FROM j.checks "
-            "WHERE enabled AND id <> $id) AS other_tools, "
             "(SELECT max(value) FROM j.meta WHERE key = 'collect_workflow') AS collect_workflow"
         ),
         params={"id": check_id},
@@ -380,8 +389,6 @@ async def set_check(desired):
             "strftime(expires_at AT TIME ZONE 'UTC', '%Y-%m-%dT%H:%M:%SZ') AS expires_at "
             "FROM j.checks c WHERE id = $id) c) AS current, "
             "(SELECT max(value) FROM j.meta WHERE key = 'allowed_tools') AS allowed, "
-            "(SELECT to_json(list(DISTINCT tool ORDER BY tool)) FROM j.checks "
-            "WHERE enabled AND id <> $id) AS other_tools, "
             "(SELECT max(value) FROM j.meta WHERE key = 'collect_workflow') AS collect_workflow, "
             "strftime(CAST($expires AS TIMESTAMPTZ) AT TIME ZONE 'UTC', '%Y-%m-%dT%H:%M:%SZ') "
             "AS expires"
@@ -439,34 +446,67 @@ async def set_check(desired):
     return facts, changed
 
 
-async def update_collect_tools(facts):
-    """Give the collect program exactly the tools of the enabled checks."""
-    program_tools = [
-        "builtin:data_sql",
-        *sorted(
-            set(json.loads(facts["other_tools"] or "[]"))
-            | ({desired["tool"]} if desired["enabled"] else set())
+async def current_program_tools():
+    """builtin:data_sql and the tools of the checks enabled now, as stored.
+
+    Read again on every attempt: another call may have changed or disabled this very
+    check after this call wrote it, and the stored checks decide. Only a dry run,
+    which wrote nothing, shows this check as it would be.
+    """
+    found = await cognis.tools.data_sql(
+        sources=sources,
+        sql=(
+            "SELECT to_json(list(DISTINCT tool ORDER BY tool)) AS tools FROM j.checks "
+            "WHERE enabled AND (NOT $dry_run OR id <> $id)"
         ),
-    ]
+        params={"id": check_id, "dry_run": dry_run},
+    )
+    tools = set(json.loads(found.data["rows"][0]["tools"] or "[]"))
+    if dry_run and desired["enabled"]:
+        tools.add(desired["tool"])
+    return ["builtin:data_sql", *sorted(tools)]
+
+
+async def update_collect_tools(facts):
+    """Give the collect program exactly the tools of the checks enabled now.
+
+    Only /steps/0/program/tools changes, written with a compare-and-set on the
+    definition read just before. The Journal package writes the same field from
+    the same checks, so on a conflict the tools are computed again from the
+    current checks and written once more; neither writer loses the other's change.
+    """
     collect_id = facts["collect_workflow"]
     if not collect_id:
         return "missing"
-    try:
-        definition = (await cognis.tools.get_workflow(workflow_id=collect_id)).data
-    except Exception as exc:
-        if "Workflow not found" not in str(getattr(exc, "value", exc)):
-            raise
-        return "missing"
-    step = next(item for item in definition["steps"] if item["name"] == "collect")
-    if step["program"]["tools"] == program_tools:
-        return "unchanged"
-    if not dry_run:
-        program = {**step["program"], "tools": program_tools}
-        await cognis.tools.update_workflow(
-            workflow_id=collect_id,
-            step_patches=[{"name": "collect", "set": {"program": program}}],
-        )
-    return "updated"
+    for attempt in range(2):
+        try:
+            workflow = (await cognis.tools.get_workflow(workflow_id=collect_id)).data
+        except Exception as exc:
+            if "Workflow not found" not in str(getattr(exc, "value", exc)):
+                raise
+            return "missing"
+        program_tools = await current_program_tools()
+        step = workflow["steps"][0]
+        if step["program"]["tools"] == program_tools:
+            return "unchanged"
+        if dry_run:
+            return "updated"
+        try:
+            await cognis.tools.update_workflow(
+                workflow_id=collect_id,
+                expected_digest=workflow["definition_digest"],
+                step_patches=[
+                    {
+                        "name": step["name"],
+                        "set": {"program": {**step["program"], "tools": program_tools}},
+                    }
+                ],
+            )
+        except Exception as exc:
+            if attempt or "workflow_changed" not in str(getattr(exc, "value", exc)):
+                raise
+            continue
+        return "updated"
 
 
 if sample_only:

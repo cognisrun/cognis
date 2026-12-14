@@ -1,0 +1,74 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { api } from '$lib/api/client';
+  import Button from '$lib/components/ui/Button.svelte';
+  import { forConfiguration, planFailure } from '$lib/packages';
+  import type { PackageConfigurationDetail, PackageDetail, PackagePlan, PackagePlanRequest, PackagePlanResult } from '$lib/types/api';
+  import AdoptForm from './AdoptForm.svelte';
+  import ConfigurationForm from './ConfigurationForm.svelte';
+  import PlanReview from './PlanReview.svelte';
+
+  /** Form, plan and Review for one change: set up, adopt, change settings or remove. */
+  let { kind, detail, configuration = null, projectId = null, onClose, onApplied }: {
+    kind: 'setup' | 'adopt' | 'settings' | 'remove';
+    detail: PackageDetail;
+    configuration?: PackageConfigurationDetail | null;
+    /** A new setup starts in this project, and the project cannot be changed. */
+    projectId?: string | null;
+    onClose: () => void;
+    onApplied?: (result: PackagePlanResult) => void;
+  } = $props();
+
+  let plan = $state.raw<PackagePlan | null>(null);
+  // What produced the plan, so Plan again keeps the owner's entries.
+  let request = $state.raw<PackagePlanRequest | null>(null);
+  let error = $state('');
+  let planning = $state(false);
+  // An app keeps the project it was set up in; a new setup may be started from a project page.
+  const appProject = $derived(configuration ? configuration.project_id : projectId);
+
+  async function planRemoval(): Promise<void> {
+    if (!configuration || planning) return;
+    planning = true; error = '';
+    try {
+      request = { package_id: detail.id, configuration_id: configuration.id, action: 'remove' };
+      plan = await api.packages.createPlan(request);
+    } catch (caught) {
+      error = `Planning the removal failed: ${planFailure(caught).message}`;
+    } finally {
+      planning = false;
+    }
+  }
+
+  function planned(next: PackagePlan, from: PackagePlanRequest): void {
+    request = from;
+    plan = next;
+  }
+
+  onMount(() => {
+    if (kind === 'remove') void planRemoval();
+  });
+</script>
+
+<div class="min-w-0 space-y-4" data-testid="plan-flow" data-kind={kind}>
+  {#if plan}
+    {#key plan.plan_id}
+      <PlanReview {plan} {request} {onApplied} onDiscarded={onClose} onReplan={kind === 'adopt' ? () => { plan = null; } : undefined} />
+    {/key}
+  {:else if kind === 'remove'}
+    {#if error}
+      <p class="text-sm text-danger" role="alert">{error}</p>
+      <Button variant="secondary" size="sm" onclick={() => void planRemoval()}>Retry</Button>
+    {:else}
+      <p class="text-sm text-muted" role="status">Planning the removal…</p>
+    {/if}
+  {:else if kind === 'adopt' && detail.adopt_inputs}
+    <AdoptForm packageId={detail.id} inputs={detail.adopt_inputs} initial={request?.adopt} projectId={request?.project_id ?? appProject}
+      projectLocked={projectId !== null} onPlan={planned} />
+  {:else}
+    <ConfigurationForm packageId={detail.id} schema={detail.config_schema} agentBrief={detail.agent_brief}
+      configurationId={configuration?.id ?? null} current={configuration?.config} projectId={appProject} projectLocked={appProject !== null && (projectId !== null || configuration !== null)}
+      submitLabel={kind === 'settings' ? 'Review changes' : 'Review setup'} onPlan={planned} />
+  {/if}
+  <Button variant="ghost" size="sm" onclick={onClose}>Close</Button>
+</div>

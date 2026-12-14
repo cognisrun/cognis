@@ -141,7 +141,15 @@ class _CompletingLLM(_LLM):
 @pytest.mark.parametrize("cold_cache", [False, True])
 @pytest.mark.parametrize(
     "admission",
-    ["unstarted", "unbounded", "admitted", "corrupt", "corrupt_tail", "foreign_skill_state"],
+    [
+        "unstarted",
+        "executor_notice",
+        "unbounded",
+        "admitted",
+        "corrupt",
+        "corrupt_tail",
+        "foreign_skill_state",
+    ],
 )
 async def test_runtime_deferral_preserves_canonical_admission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cold_cache: bool, admission: str
@@ -287,6 +295,23 @@ async def test_runtime_deferral_preserves_canonical_admission(
                     SessionEvent(
                         type="lifecycle",
                         data={"event": "loaded_skill_snapshot", "turn_id": "turn_other"},
+                    )
+                ],
+            )
+        elif admission == "executor_notice":
+            # The executor outage notice the deferral announced lands in the
+            # step session outside any turn; it is not this step's work.
+            await guardrails.record_events(
+                session.intaris_session_id,
+                [
+                    SessionEvent(
+                        type="lifecycle",
+                        data={
+                            "event": "system_notice",
+                            "kind": "executor_recovery",
+                            "state": "unavailable",
+                            "message": "Executor is unavailable.",
+                        },
                     )
                 ],
             )

@@ -19,6 +19,7 @@ import hashlib
 import math
 import os
 import secrets
+from collections.abc import Collection
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -2214,11 +2215,21 @@ class SessionCache:
         await self._redis_set(entry)
         return True
 
-    def get_activated_skill_tool_ids(self, session_id: str) -> set[str]:
+    def get_activated_skill_tool_ids(
+        self, session_id: str, *, skill_ids: Collection[str] | None = None
+    ) -> set[str]:
+        """Tools activated by loaded skills; ``skill_ids`` keeps only those skills' tools."""
         entry = self.get_entry(session_id)
         if entry is None:
             return set()
-        return set(entry.activated_skill_tool_ids)
+        if skill_ids is None:
+            return set(entry.activated_skill_tool_ids)
+        return {
+            tool_id
+            for skill_id, tool_ids in entry.activated_skill_tool_ids_by_skill.items()
+            if skill_id in skill_ids
+            for tool_id in tool_ids
+        }
 
     def get_activated_skill_ids(self, session_id: str) -> set[str]:
         entry = self.get_entry(session_id)

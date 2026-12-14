@@ -35,7 +35,7 @@ Declare `person` as a text param and declare each named action in the document.
 | `view` | Initial view, `month` (default) or `agenda`; readers can switch. |
 | `repeat` | `yearly` repeats every row without its own `repeat` value each year. |
 | `categories` | Up to 24 category values, each with a required `label`, optional chart-hue `color`, and optional `anniversary` label containing `{n}`. |
-| `link` | Declared text `param`, row column `value`, optional `label`. |
+| `link` | Declared text or single-select enum `param`, row column `value`, optional `label`. |
 | `add_action` | Action mapping only `date` to one or more text inputs with `max_length` of at least 10; they receive the clicked day as `YYYY-MM-DD`. |
 | `event_actions` | One to eight row actions, optionally conditional with `when`. |
 | `agenda_days` | Agenda horizon from today, 1–1830 days; default 365. |

@@ -35,6 +35,8 @@ function readIsCompact(): boolean {
 export const isCompactViewport = readable(readIsCompact(), (set) => {
   if (typeof window === 'undefined') return;
   const update = () => set(readIsCompact());
+  // The width may have changed since the module loaded, while nothing listened.
+  update();
   window.addEventListener('resize', update, { passive: true });
   return () => window.removeEventListener('resize', update);
 });

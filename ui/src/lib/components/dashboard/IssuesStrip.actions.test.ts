@@ -4,7 +4,7 @@ import type { DashboardIssue, DashboardIssuesResponse } from '$lib/types/api';
 import IssuesStrip from './IssuesStrip.svelte';
 
 const mocks = vi.hoisted(() => ({
-  goto: vi.fn(), rerun: vi.fn(), confirm: vi.fn(), refresh: vi.fn(),
+  goto: vi.fn(), rerun: vi.fn(), confirm: vi.fn(), refresh: vi.fn(), dismissApp: vi.fn(), dismissSchedule: vi.fn(),
   role: 'user',
   auth: { subscribe: (fn: (value: unknown) => void) => {
     fn({ user: { role: mocks.role, email: 'owner@cognis.test' } }); return () => {};
@@ -12,7 +12,7 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock('$app/navigation', () => ({ goto: mocks.goto }));
 vi.mock('$lib/api/client', () => ({
-  api: { tasks: { rerun: mocks.rerun }, llmProviders: { refreshMonitor: mocks.refresh } },
+  api: { tasks: { rerun: mocks.rerun }, llmProviders: { refreshMonitor: mocks.refresh }, dashboard: { dismissAppIssue: mocks.dismissApp, dismissScheduleIssue: mocks.dismissSchedule } },
   asApiError: (error: Error) => error,
 }));
 vi.mock('$lib/stores/confirm', () => ({ confirmAction: mocks.confirm }));
@@ -91,5 +91,55 @@ describe('notification actions', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
     await vi.waitFor(() => expect(onDismiss).toHaveBeenCalledOnce());
     expect(mocks.refresh).toHaveBeenCalledExactlyOnceWith('codex', true);
+  });
+  describe('an unhealthy app', () => {
+    const app: DashboardIssue = {
+      id: 'issue_3f1c9a7e52b0d4861a2c', severity: 'warning', kind: 'app_unhealthy', title: 'Work journal', detail: 'Handler failed and 1 more',
+      resource: { type: 'app', id: 'pcfg_1', label: 'Work journal' }, observed_at: null,
+      action_url: '/apps/pcfg_1', action_label: 'View', dismiss_token: 'abc',
+    };
+    it('is dismissed with its incident token, then the list reloads', async () => {
+      const onDismiss = vi.fn();
+      mocks.dismissApp.mockResolvedValue({ ok: true });
+      renderIssue(app, onDismiss);
+      await fireEvent.click(screen.getByRole('button', { name: 'Dismiss Work journal' }));
+      await vi.waitFor(() => expect(onDismiss).toHaveBeenCalledOnce());
+      expect(mocks.dismissApp).toHaveBeenCalledExactlyOnceWith('pcfg_1', 'abc');
+    });
+    it('reloads the list without a message when the incident changed meanwhile', async () => {
+      const onDismiss = vi.fn();
+      mocks.dismissApp.mockRejectedValue(Object.assign(new Error('App issue changed; refresh and try again'), { code: 'stale_incident', status: 409 }));
+      renderIssue(app, onDismiss);
+      await fireEvent.click(screen.getByRole('button', { name: 'Dismiss Work journal' }));
+      await vi.waitFor(() => expect(onDismiss).toHaveBeenCalledOnce());
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      // The button works again for the changed incident.
+      expect(screen.getByRole('button', { name: 'Dismiss Work journal' })).toBeEnabled();
+    });
+    it('reloads the list without a message when the app is gone', async () => {
+      const onDismiss = vi.fn();
+      mocks.dismissApp.mockRejectedValue(Object.assign(new Error('App issue not found'), { code: 'not_found', status: 404 }));
+      renderIssue(app, onDismiss);
+      await fireEvent.click(screen.getByRole('button', { name: 'Dismiss Work journal' }));
+      await vi.waitFor(() => expect(onDismiss).toHaveBeenCalledOnce());
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+    it('keeps telling the person when a schedule issue changed meanwhile', async () => {
+      const onDismiss = vi.fn();
+      const schedule: DashboardIssue = { ...app, id: 'issue_9a8b7c6d5e4f30211234', kind: 'schedule_failed', resource: { type: 'schedule', id: 'sched_1', label: 'Daily check' }, title: 'Daily check' };
+      mocks.dismissSchedule.mockRejectedValue(Object.assign(new Error('changed'), { code: 'stale_incident', status: 409 }));
+      renderIssue(schedule, onDismiss);
+      await fireEvent.click(screen.getByRole('button', { name: 'Dismiss Daily check' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('changed since you last looked');
+      expect(onDismiss).toHaveBeenCalledOnce();
+    });
+    it('says it could not dismiss when the server fails', async () => {
+      const onDismiss = vi.fn();
+      mocks.dismissApp.mockRejectedValue(Object.assign(new Error(''), { code: 'request_error', status: 500 }));
+      renderIssue(app, onDismiss);
+      await fireEvent.click(screen.getByRole('button', { name: 'Dismiss Work journal' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('Could not dismiss the issue.');
+      expect(onDismiss).not.toHaveBeenCalled();
+    });
   });
 });

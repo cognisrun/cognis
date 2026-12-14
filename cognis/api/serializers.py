@@ -37,6 +37,7 @@ from cognis.api.models import (
     WorkflowResponse,
     WorkflowRunResponse,
 )
+from cognis.api.package_models import ProjectApp
 from cognis.core.anchored_output import markdown_heading_anchors
 from cognis.core.event_timestamps import history_event_timestamp
 from cognis.core.image_variants import avatar_image_url
@@ -48,9 +49,10 @@ from cognis.logging import get_logger
 from cognis.models.agent import strip_retired_execution_settings
 from cognis.models.conversation_state import ConversationStateEnvelope
 from cognis.models.deliverable import TaskDeliverableFreshness, TaskOutputPresentation
+from cognis.models.skill import ProjectSkill
 from cognis.models.task import TaskModel
 from cognis.models.tool import stable_tool_id
-from cognis.models.workflow import Workflow
+from cognis.models.workflow import Workflow, canonical_workflow_digest
 from cognis.ownership import normalize_executor_scope
 from cognis.providers.llm.fast_mode import enrich_fast_mode
 from cognis.providers.llm.reasoning import enrich_model_entry
@@ -469,6 +471,8 @@ def project_to_response(
     active_schedule_count: int = 0,
     grants: list[Any] | None = None,
     agents: list[ProjectAgentResponse] | None = None,
+    skills: list[ProjectSkill] | None = None,
+    apps: list[ProjectApp] | None = None,
     disabled: Collection[str] = (),
 ) -> ProjectResponse:
     from cognis.core.project_identity import project_color
@@ -495,6 +499,8 @@ def project_to_response(
         active_schedule_count=active_schedule_count,
         grants=[project_grant_to_response(grant, disabled=disabled) for grant in grants or []],
         agents=agents or [],
+        skills=skills or [],
+        apps=apps or [],
         is_shared_with_me=bool(getattr(row, "is_shared_with_me", False)),
         shared_by_email=getattr(row, "shared_by_email", None),
         granted_permission=getattr(row, "granted_permission", None),
@@ -819,6 +825,7 @@ def workflow_to_response(row: Any) -> WorkflowResponse:
             disabled=bool(getattr(row, "disabled", False)),
             disableable=bool(getattr(row, "allow_user_disable", False)),
             override_warnings=list(getattr(row, "override_warnings", []) or []),
+            definition_digest=canonical_workflow_digest(row),
         )
         return WorkflowResponse(**payload)
     return WorkflowResponse(
@@ -850,6 +857,7 @@ def workflow_to_response(row: Any) -> WorkflowResponse:
         disabled=bool(getattr(row, "disabled", False)),
         disableable=bool(getattr(row, "allow_user_disable", False)),
         override_warnings=list(getattr(row, "override_warnings", []) or []),
+        definition_digest=canonical_workflow_digest(Workflow.model_validate(definition)),
     )
 
 

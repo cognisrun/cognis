@@ -298,6 +298,15 @@ def resolve_model_metadata(
         result["pricing"] = {**catalog.get("pricing", {}), **normalized_remote.get("pricing", {})}
     sources = {key: f"catalog:{hosting}" for key in catalog}
     sources.update({key: "provider" for key in normalized_remote})
+    if hosting == "openai" and model_id.removeprefix("openai/") == "gpt-6.3-astra":
+        # Discovery metadata is saved as model overrides, so the direct-API policy
+        # must apply here, not only in the runtime merge. The API documents fixed
+        # efforts through "max". It takes audio only as input_audio parts, while
+        # chat history sends audio attachments as file parts, so keep transcription.
+        result["reasoning_efforts"] = ["low", "medium", "high", "xhigh", "max"]
+        result["supports_audio_input"] = False
+        sources["reasoning_efforts"] = "model_policy"
+        sources["supports_audio_input"] = "model_policy"
     if result.get("supports_reasoning") is True and "reasoning_efforts" not in result:
         result["reasoning_efforts"] = reasoning_efforts_for_model(
             model_id,

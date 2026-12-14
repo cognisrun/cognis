@@ -6,12 +6,12 @@
 }
 
 /* The active page marks itself in the accent, and the tab row's divider is a hairline, not a bright rule. */
-:is(.rich-deliverable, .rich-full)[data-doc-accent] .rich-page-navigation [role='tab'][aria-selected='true'] {
+:is(.rich-deliverable, .rich-full)[data-doc-accent] .rich-pill-tabs [role='tab'][aria-selected='true'] {
   border-color: var(--doc-accent);
   color: var(--doc-accent);
   background: color-mix(in srgb, var(--doc-accent) 14%, transparent);
 }
-:is(.rich-deliverable, .rich-full)[data-doc-accent] .rich-page-navigation > div { border-color: var(--rich-line); }
+:is(.rich-deliverable, .rich-full)[data-doc-accent] .rich-pill-tabs > div { border-color: var(--rich-line); }
 
 /* The header tint: a soft accent wash across the top of the reader, edge to edge, fading into the page. It is one
    background layer on the reader itself, never on the content column: the fullscreen reader (chat fullscreen, Library

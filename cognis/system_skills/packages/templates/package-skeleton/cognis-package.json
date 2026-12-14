@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "id": "local.your-name.my-app",
+  "publisher": "local.your-name",
+  "name": "My app",
+  "version": "1.0.0",
+  "license": "MIT",
+  "summary": "One sentence on what this app does.",
+  "description_asset": "README.md",
+  "changelog_asset": "CHANGELOG.md",
+  "store": {
+    "tagline": "What it does in a few words",
+    "category": "productivity",
+    "keywords": ["example"],
+    "icon": "media/icon.svg"
+  },
+  "skills": ["notes"],
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  },
+  "resources": []
+}

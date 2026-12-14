@@ -456,6 +456,284 @@ async def test_all_readonly_formats_through_runtime(
         await runtime.close()
 
 
+def _family(tmp_path: Path, *views: str, setup: str = "") -> Path:
+    """A DuckDB document with a people table and the given views."""
+    import duckdb
+
+    path = tmp_path / "family.duckdb"
+    with duckdb.connect(str(path)) as connection:
+        connection.execute("CREATE TABLE people(id INTEGER, name VARCHAR, parent INTEGER)")
+        connection.execute("INSERT INTO people VALUES (1, 'Ann', NULL), (2, 'Bob', 1)")
+        if setup:
+            connection.execute(setup)
+        for view in views:
+            connection.execute(view)
+    return path
+
+
+async def test_dashboard_queries_read_the_views_of_a_duckdb_source(runtime, tmp_path) -> None:
+    family = _family(
+        tmp_path,
+        "CREATE VIEW named AS SELECT id, upper(name) AS name FROM people",
+        # Nested on a view, with column aliases and a CTE.
+        "CREATE VIEW children (child, parent_name) AS "
+        "WITH kids AS (SELECT * FROM named WHERE id > 1) "
+        "SELECT k.name, p.name FROM kids k JOIN people p ON p.id = (SELECT parent FROM people WHERE id = k.id)",
+        "CREATE VIEW counted AS SELECT count(*) AS n FROM children JOIN people ON true "
+        "LEFT JOIN named ON named.id = people.id",
+    )
+    # A file source named like the document's table: the view still reads its own.
+    people = tmp_path / "people.csv"
+    people.write_text("id,name,parent\n9,Main,\n")
+    request = {
+        **job(
+            tmp_path,
+            {
+                "blocks": [
+                    {"type": "table", "rows": {"query": "SELECT * FROM family.named ORDER BY id"}},
+                    {"type": "table", "rows": {"query": "SELECT * FROM family.children"}},
+                    {"type": "metric", "value": {"query": "SELECT n AS value FROM family.counted"}},
+                ]
+            },
+        ),
+        "sources": {
+            "family": {"path": str(family), "format": "duckdb"},
+            "people": {"path": str(people), "format": "csv"},
+        },
+    }
+    result = await runtime.evaluate(request)
+    blocks = result["blocks"]
+    assert blocks["$.blocks[0]"]["fields"]["rows"] == [
+        {"id": 1, "name": "ANN"},
+        {"id": 2, "name": "BOB"},
+    ]
+    assert blocks["$.blocks[1]"]["fields"]["rows"] == [{"child": "BOB", "parent_name": "Ann"}]
+    assert blocks["$.blocks[2]"]["fields"]["value"] == 2
+
+
+_SECRET = "HOST-FILE-SECRET"
+
+
+@pytest.mark.parametrize(
+    ("view", "reason"),
+    [
+        (
+            "CREATE VIEW leak AS SELECT * FROM read_csv('/etc/passwd')",
+            "it reads the table function read_csv",
+        ),
+        (
+            "CREATE VIEW leak AS SELECT content FROM read_text('{secret}')",
+            "it reads the table function read_text",
+        ),
+        (
+            "CREATE VIEW leak AS SELECT file FROM glob('{directory}/*')",
+            "it reads the table function glob",
+        ),
+        # A string as a table name is DuckDB's shorthand for read_csv.
+        (
+            "CREATE VIEW leak AS SELECT * FROM '{secret}'",
+            "DuckDB could not bind it (DuckDB raised PermissionException. Its text is withheld "
+            "because it can contain row or parameter values.)",
+        ),
+        # Another source of the document is attached while the catalog is built.
+        (
+            "CREATE VIEW leak AS SELECT * FROM attached_vault.main.vault",
+            "it names attached_vault.main.vault with a schema or database; name the source's "
+            "own tables and views without one",
+        ),
+        (
+            "CREATE VIEW leak AS SELECT * FROM notes",
+            "it reads main.notes, which is not a table of its source",
+        ),
+        (
+            "CREATE VIEW leak AS SELECT getenv('HOME') AS home",
+            "it calls getenv()",
+        ),
+        (
+            "CREATE VIEW leak AS SELECT current_setting('temp_directory') AS directory",
+            "it calls current_setting()",
+        ),
+        (
+            "CREATE VIEW leak AS SELECT name, setting FROM pg_settings",
+            "it reads the table function duckdb_settings",
+        ),
+        (
+            "CREATE VIEW leak AS SELECT * FROM query('SELECT current_setting(''temp_directory'')')",
+            "it reads the table function query",
+        ),
+        # cognis_guard views read current_actor(), which only data_sql defines, and error().
+        (
+            "CREATE VIEW cognis_guard AS SELECT 'Owner ' || name AS problem FROM people "
+            "WHERE name <> current_actor()",
+            "DuckDB could not bind it (Catalog Error: Scalar Function with name current_actor "
+            "does not exist!)",
+        ),
+        (
+            "CREATE VIEW cognis_guard AS SELECT error('Owner ' || name) AS problem FROM people",
+            "it calls error()",
+        ),
+        # The source's abs macro would silently become the builtin abs.
+        (
+            "CREATE VIEW leak AS SELECT abs(-1) AS n",
+            "it calls abs, a macro of its source",
+        ),
+    ],
+)
+async def test_views_that_reach_outside_their_source_fail_alone_and_leak_nothing(
+    runtime, tmp_path, view, reason
+) -> None:
+    sources, name = _leaky_sources(tmp_path, view)
+    request = {
+        **job(
+            tmp_path,
+            {
+                "blocks": [
+                    {"type": "table", "rows": {"query": f"SELECT * FROM family.{name}"}},
+                    {"type": "table", "rows": {"query": "SELECT * FROM family.depends"}},
+                    {
+                        "type": "metric",
+                        "value": {"query": "SELECT count(*) AS value FROM family.people"},
+                    },
+                    # A view's columns are bound when it is created, file headers included.
+                    {
+                        "type": "table",
+                        "rows": {
+                            "query": "SELECT table_name, column_name FROM duckdb_columns() "
+                            "WHERE schema_name = 'family' ORDER BY ALL"
+                        },
+                    },
+                ]
+            },
+        ),
+        "sources": sources,
+    }
+    result = await runtime.evaluate(request)
+    text = json.dumps(result)
+    for leaked in (
+        _SECRET,
+        "VAULT-ROW",
+        "NOTES-ROW",
+        "root",
+        str(tmp_path),
+        str(Path.home()),
+        "Ann",
+        "Bob",
+    ):
+        assert leaked not in text
+    blocks = result["blocks"]
+    assert blocks["$.blocks[0]"]["status"] == "failed"
+    assert blocks["$.blocks[0]"]["diagnostic"] == (
+        f"View family.{name} is not available to dashboard queries: {reason}."
+    )
+    assert blocks["$.blocks[1]"]["diagnostic"] == (
+        "View family.depends is not available to dashboard queries: it reads the unavailable "
+        f"view family.{name}."
+    )
+    assert blocks["$.blocks[2]"]["fields"]["value"] == 2
+    assert blocks["$.blocks[3]"]["fields"]["rows"] == [
+        {"table_name": "people", "column_name": column} for column in ("id", "name", "parent")
+    ]
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        "CREATE VIEW leak AS SELECT * FROM read_csv('{secret}')",
+        "CREATE VIEW leak AS SELECT * FROM '{secret}'",
+        "CREATE VIEW leak AS SELECT current_setting('temp_directory') AS directory",
+        "CREATE VIEW leak AS SELECT * FROM attached_vault.main.vault",
+    ],
+)
+async def test_a_live_export_holds_the_same_views_as_evaluation(runtime, tmp_path, view) -> None:
+    import duckdb
+
+    sources, _ = _leaky_sources(
+        tmp_path, view, "CREATE VIEW kept AS SELECT count(*) AS n FROM people"
+    )
+    plan = await runtime.evaluate(
+        {
+            "operation": "export_catalog",
+            "payload": {"blocks": []},
+            # The other sources' rows belong in the catalog; the host file does not.
+            "sources": {name: sources[name] for name in ("family", "vault")},
+            "directory": str(tmp_path),
+        }
+    )
+    catalog = tmp_path / plan["catalog"]
+    with duckdb.connect(str(catalog), read_only=True) as connection:
+        views = connection.execute(
+            "SELECT schema_name, view_name FROM duckdb_views() WHERE NOT internal"
+        ).fetchall()
+        kept = connection.execute("SELECT n FROM family.kept").fetchone()
+    assert views == [("family", "kept")]
+    assert kept == (2,)
+    content = catalog.read_bytes()
+    for leaked in (_SECRET, str(tmp_path)):
+        assert leaked.encode() not in content
+
+
+def _leaky_sources(tmp_path: Path, view: str, *views: str) -> tuple[dict[str, dict[str, str]], str]:
+    """Sources whose DuckDB document holds ``view`` and a view that reads it."""
+    import duckdb
+
+    # As a header row, the secret would become a column name of a bound view.
+    secret = tmp_path / "secret.csv"
+    secret.write_text(f"{_SECRET}\n1\n")
+    vault = tmp_path / "vault.duckdb"
+    with duckdb.connect(str(vault)) as connection:
+        connection.execute("CREATE TABLE vault AS SELECT 'VAULT-ROW' AS secret")
+    notes = tmp_path / "notes.csv"
+    notes.write_text("note\nNOTES-ROW\n")
+    name = "cognis_guard" if "cognis_guard" in view else "leak"
+    family = _family(
+        tmp_path,
+        # Each view is created as a file built elsewhere could hold it.
+        view.format(secret=secret, directory=tmp_path),
+        "CREATE VIEW depends AS SELECT * FROM " + name,
+        *views,
+        setup=(
+            f"ATTACH '{vault}' AS attached_vault;"
+            "CREATE TABLE notes AS SELECT 1 AS id;"
+            "CREATE TEMP MACRO getenv(name) AS name;"
+            "CREATE TEMP MACRO current_actor() AS '';"
+            "CREATE MACRO abs(x) AS x + 100;"
+        ),
+    )
+    with duckdb.connect(str(family)) as connection:
+        connection.execute("DROP TABLE notes")
+    return {
+        "family": {"path": str(family), "format": "duckdb"},
+        "vault": {"path": str(vault), "format": "duckdb"},
+        "notes": {"path": str(notes), "format": "csv"},
+    }, name
+
+
+async def test_describe_and_find_strings_read_tables_not_views(runtime, tmp_path) -> None:
+    # A view that fails when read must not break the source preview or the delete check.
+    family = _family(
+        tmp_path, "CREATE VIEW broken AS SELECT CAST(name AS INTEGER) AS n FROM people"
+    )
+    source = {"path": str(family), "format": "duckdb"}
+    described = await runtime.evaluate(
+        {
+            "operation": "describe_source",
+            "name": "family",
+            "source": source,
+            "directory": str(tmp_path),
+        }
+    )
+    assert [table["table"] for table in described["tables"]] == ['"family"."people"']
+    found = await runtime.evaluate(
+        {
+            "operation": "find_strings",
+            "sources": {"family": source},
+            "needles": ["Bob", "Carl"],
+            "directory": str(tmp_path),
+        }
+    )
+    assert found == {"found": ["Bob"]}
+
+
 async def test_find_strings_searches_every_value_of_every_table(runtime, tmp_path) -> None:
     # The purpose check of a delete: which IDs a document's data actually holds.
     people = tmp_path / "people.json"
@@ -584,3 +862,168 @@ async def test_million_row_parquet_aggregation_within_runtime_limits(tmp_path) -
         assert response["blocks"]["$.blocks[0]"]["fields"]["value"] == 499_999_500_000
     finally:
         await runtime.close()
+
+
+def _garage(tmp_path: Path, cars: int = 3) -> dict[str, dict[str, str]]:
+    import duckdb
+
+    path = tmp_path / "garage.duckdb"
+    with duckdb.connect(str(path)) as connection:
+        connection.execute("CREATE TABLE cars(id VARCHAR, name VARCHAR, brand VARCHAR)")
+        rows = [("c2", "Octavia", "Škoda"), ("c1", "Fabia", "Škoda"), ("c3", "Model 3", None)]
+        for row in rows[:cars]:
+            connection.execute("INSERT INTO cars VALUES (?, ?, ?)", row)
+        connection.execute("CREATE TABLE services(car VARCHAR, cost INTEGER)")
+        connection.execute("INSERT INTO services VALUES ('c1', 100), ('c2', 250), ('c2', 50)")
+    return {"garage": {"path": str(path), "format": "duckdb"}}
+
+
+def _options_job(tmp_path: Path, params: dict, sources: dict, **extra: object) -> dict:
+    return {
+        "payload": {
+            "params": params,
+            "blocks": [
+                {
+                    "type": "metric",
+                    "value": {
+                        "query": "SELECT sum(cost) AS value FROM garage.services WHERE car = $car"
+                    },
+                },
+                {"type": "metric", "value": {"query": "SELECT count(*) AS value FROM garage.cars"}},
+            ],
+        },
+        "sources": sources,
+        "directory": str(tmp_path),
+        "now": "2026-11-14T00:00:00+00:00",
+        "params": {},
+        **extra,
+    }
+
+
+def test_a_param_select_is_filled_from_a_duckdb_query(tmp_path) -> None:
+    from cognis.core.rich_evaluation import evaluate_job
+
+    car = {
+        "type": "enum",
+        "options": {"query": "SELECT id AS value, name AS label FROM garage.cars ORDER BY name"},
+    }
+    # One column: duplicates and NULL are dropped, the query's order is kept.
+    brand = {"type": "enum", "options": {"query": "SELECT brand FROM garage.cars ORDER BY id"}}
+    job = _options_job(tmp_path, {"car": car, "brand": brand}, _garage(tmp_path))
+    prepared = evaluate_job({**job, "operation": "parameters"})
+    assert prepared["options"] == {"car": ["c1", "c3", "c2"], "brand": ["Škoda"]}
+    assert prepared["option_labels"] == {"car": ["Fabia", "Model 3", "Octavia"]}
+    assert prepared["option_errors"] == {}
+    assert prepared["params"]["car"] == "c1"
+    chosen = evaluate_job({**job, "operation": "evaluate", "params": {"car": "c2"}})
+    assert chosen["blocks"]["$.blocks[0]"]["fields"]["value"] == 300
+    assert chosen["invalid_params"] == []
+    # A value the query does not return is an invalid selection, labels never count.
+    for value in ("c9", "Octavia"):
+        other = evaluate_job({**job, "operation": "evaluate", "params": {"car": value}})
+        assert other["invalid_params"] == ["car"]
+        assert other["blocks"]["$.blocks[0]"]["error"] == "no_data_for_selection"
+
+
+def test_a_param_with_nothing_to_choose_from_yet_is_unset(tmp_path) -> None:
+    from cognis.core.rich_evaluation import evaluate_job
+
+    car = {"type": "enum", "options": {"query": "SELECT id FROM garage.cars"}}
+    job = _options_job(tmp_path, {"car": car}, _garage(tmp_path, cars=0))
+    result = evaluate_job(job)
+    assert result["params"] == {"car": None}
+    assert result["invalid_params"] == []
+    assert result["blocks"]["$.blocks[0]"]["status"] == "empty"
+    assert result["blocks"]["$.blocks[1]"]["fields"]["value"] == 0
+
+
+@pytest.mark.parametrize(
+    ("query", "diagnostic"),
+    [
+        (
+            "SELECT 'car ' || range AS value FROM range(2001)",
+            "an options query returns at most 2000 rows",
+        ),
+        (
+            "SELECT id, name, brand FROM garage.cars",
+            "an options query returns one column, or columns value and label",
+        ),
+        (
+            "SELECT id FROM garage.trucks",
+            "CatalogException: Catalog Error: Table with name trucks does not exist!",
+        ),
+        (
+            "SELECT [1] AS value",
+            "option values are text of at most 2048 characters or numbers",
+        ),
+        (
+            "SELECT {'id': 1} AS value, 'One' AS label",
+            "option values are text of at most 2048 characters or numbers",
+        ),
+    ],
+)
+def test_a_failed_options_query_fails_only_its_control(tmp_path, query, diagnostic) -> None:
+    from cognis.core.rich_evaluation import evaluate_job
+
+    car = {"type": "enum", "options": {"query": query}}
+    job = _options_job(tmp_path, {"car": car}, _garage(tmp_path))
+    prepared = evaluate_job({**job, "operation": "parameters"})
+    assert prepared["option_errors"] == {"car": diagnostic}
+    assert prepared["options"] == {"car": []}
+    assert prepared["invalid_params"] == ["car"]
+    result = evaluate_job({**job, "operation": "evaluate", "params": prepared["params"]})
+    assert result["blocks"]["$.blocks[0]"]["error"] == "no_data_for_selection"
+    assert result["blocks"]["$.blocks[1]"]["fields"]["value"] == 3
+
+
+def test_a_submission_is_checked_against_the_choices_it_offered(tmp_path) -> None:
+    from cognis.core.rich_evaluation import evaluate_job
+
+    # Each run of this query returns another single value.
+    picker = {"type": "enum", "options": {"query": "SELECT uuid()::VARCHAR AS value"}}
+    job = {
+        "payload": {"actions": {"pick": {"inputs": {"a": picker, "b": picker}}}, "params": {}},
+        "sources": _garage(tmp_path),
+        "directory": str(tmp_path),
+        "now": "2026-11-14T00:00:00+00:00",
+        "action": "pick",
+        "inputs": {},
+    }
+    result = evaluate_job(job)
+    [offered] = result["action_choice_sets"]
+    assert result["action_choices"] == {"pick": {"a": 0, "b": 0}}
+    assert result["inputs"] == {"a": offered[0], "b": offered[0]}
+
+
+def test_an_action_on_a_param_with_no_choices_yet_admits_only_no_selection(tmp_path) -> None:
+    from cognis.core.rich_evaluation import evaluate_job
+
+    # An empty app: its car filter has nothing to offer yet, and "Add a car" must still run.
+    car = {"type": "enum", "options": {"query": "SELECT id FROM garage.cars"}}
+    job = {
+        "payload": {
+            "params": {"car": car},
+            "actions": {"add": {"inputs": {"name": {"type": "text", "max_length": 40}}}},
+        },
+        "sources": _garage(tmp_path, cars=0),
+        "directory": str(tmp_path),
+        "now": "2026-11-14T00:00:00+00:00",
+        "action": "add",
+        "inputs": {"name": "Fabia"},
+    }
+    for supplied in ({}, {"car": None}):
+        result = evaluate_job({**job, "params": supplied})
+        assert result["params"] == {"car": None}
+        assert result["inputs"] == {"name": "Fabia"}
+    with pytest.raises(ValueError, match="invalid_parameters"):
+        evaluate_job({**job, "params": {"car": "c1"}})
+
+
+def test_2000_option_rows_are_allowed(tmp_path) -> None:
+    from cognis.core.rich_evaluation import evaluate_job
+
+    car = {"type": "enum", "options": {"query": "SELECT range FROM range(2000)"}}
+    job = _options_job(tmp_path, {"car": car}, _garage(tmp_path))
+    prepared = evaluate_job({**job, "operation": "parameters"})
+    assert prepared["options"]["car"] == list(range(2000))
+    assert prepared["option_errors"] == {}

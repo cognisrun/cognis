@@ -73,6 +73,7 @@
   --color-syntax-comment: 110 99 89;
   --color-syntax-title: 66 106 116;
   --shadow-card: 0 1px 4px rgb(101 71 53 / .025);
+  --shadow-surface: 0 1px 2px rgb(var(--color-foreground) / .06), 0 6px 18px -10px rgb(var(--color-foreground) / .16);
   --shadow-overlay: 0 16px 48px -16px rgb(101 71 53 / .24);
 }
 
@@ -139,5 +140,6 @@
   --color-fuchsia-border: 211 134 155;
   --color-scrim: 27 27 27;
   --shadow-card: 0 1px 4px rgb(0 0 0 / .025);
+  --shadow-surface: 0 1px 2px color-mix(in srgb, black 30%, transparent), 0 8px 24px -12px color-mix(in srgb, black 50%, transparent);
   --shadow-overlay: 0 16px 48px -16px rgb(0 0 0 / .6);
 }

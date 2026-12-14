@@ -28,10 +28,14 @@
   $: selected = Array.isArray(value) ? value : [];
   $: displayedOptions = [...options, ...(definition?.type === 'enum' && definition.multiple ? selected : value == null ? [] : [value]).filter(item => !options.includes(item))];
   $: label = blockTitle(block) || name;
-  $: optionLabel = (option: unknown) => String(option) + (options.includes(option) || !$state.result ? '' : locale === 'cs' ? ' (nedostupné)' : ' (unavailable)');
+  // Options from a query with a label column show the label; the value is what is sent.
+  $: labels = $state.result?.option_labels?.[name];
+  $: optionsFailed = Boolean($state.result?.option_errors?.[name]);
+  $: text = (option: unknown) => labels?.[options.indexOf(option)] ?? String(option);
+  $: optionLabel = (option: unknown) => text(option) + (options.includes(option) || !$state.result ? '' : locale === 'cs' ? ' (nedostupné)' : ' (unavailable)');
   // Segmented buttons only for a few short single choices; everything else is one compact dropdown.
   $: segmentedChoice = definition?.type === 'enum' && !definition.multiple && displayedOptions.length <= 3
-    && displayedOptions.every(option => String(option).length <= 14);
+    && displayedOptions.every(option => text(option).length <= 14);
   function choose(option: unknown) {
     if (definition?.type === 'enum' && definition.multiple) {
       live?.change(name, selected.includes(option) ? selected.filter(item => item !== option) : [...selected, option]);
@@ -72,7 +76,8 @@
       dates={Array.isArray(value) ? value : resolvedDate?.name === name ? resolvedDate.value : null}
       onchange={next => live?.change(name, next)} />
   {/if}
-  {#if $state.invalid.includes(name)}<p role="alert">This selection is no longer available. Choose another value.</p>{/if}
+  {#if optionsFailed}<p role="alert">The choices could not be loaded.</p>
+  {:else if $state.invalid.includes(name)}<p role="alert">This selection is no longer available. Choose another value.</p>{/if}
   {#if $state.error}<p role="alert">{$state.error}</p>{/if}
 </fieldset>
 

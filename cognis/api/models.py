@@ -17,6 +17,7 @@ from pydantic import (
 from pydantic_core import PydanticCustomError
 
 from cognis.api.datetimes import utc_datetime
+from cognis.api.package_models import ProjectApp
 from cognis.core.deliverable_icon import DeliverableIcon
 from cognis.core.question_sets import normalize_questions, normalize_reply
 from cognis.models.config import GenerationPerformanceSnapshot, TokenUsage
@@ -24,6 +25,7 @@ from cognis.models.conversation_state import ConversationStateEnvelope
 from cognis.models.deliverable import TaskDeliverableFreshness, TaskOutputPresentation
 from cognis.models.executor_resources import ExecutorResourceSnapshot
 from cognis.models.runtime_capabilities import RuntimeCapabilityReport
+from cognis.models.skill import ProjectSkill, SkillShareAudience
 from cognis.models.task import TaskDelivery
 from cognis.models.workflow import SessionPolicy, WorkflowState
 from cognis.providers.llm.monitoring import MonitoringOptions
@@ -55,11 +57,12 @@ DashboardIssueKind = Literal[
     "provider_health",
     "provider_quota",
     "provider_auth",
+    "app_unhealthy",
 ]
 
 
 class DashboardIssueResource(BaseModel):
-    type: Literal["executor", "mcp_server", "schedule", "llm_provider"]
+    type: Literal["executor", "mcp_server", "schedule", "llm_provider", "app"]
     id: str
     label: str
 
@@ -1166,6 +1169,10 @@ class ProjectResponse(BaseModel):
     active_schedule_count: int = 0
     grants: list[ProjectGrantResponse] = Field(default_factory=list)
     agents: list[ProjectAgentResponse] = Field(default_factory=list)
+    # Skills shared with the project; filled by the project detail only.
+    skills: list[ProjectSkill] = Field(default_factory=list)
+    # Apps of the project the caller can read; filled by the project detail only.
+    apps: list[ProjectApp] = Field(default_factory=list)
     is_shared_with_me: bool = False
     shared_by_email: str | None = None
     granted_permission: str | None = None
@@ -2690,6 +2697,8 @@ class WorkflowResponse(BaseModel):
     disabled: bool = False
     disableable: bool = False
     override_warnings: list[str] = Field(default_factory=list)
+    # Compare-and-set value for the update_workflow tool's ``expected_digest``.
+    definition_digest: str | None = None
 
 
 class SecretUpsertRequest(BaseModel):
@@ -2927,6 +2936,11 @@ class SkillResponse(BaseModel):
     owner_email: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+
+class SkillShareCreateRequest(BaseModel):
+    audience_type: SkillShareAudience
+    audience_id: str | None = None
 
 
 class SkillCreateRequest(BaseModel):

@@ -34,6 +34,7 @@ from tests.unit.content_trash_env import (
     rule,
     trash_env,  # noqa: F401 - fixture
 )
+from tests.unit.no_apps import NoApps
 
 
 @pytest.fixture
@@ -42,6 +43,7 @@ async def api(trash_env):  # noqa: F811
     app.state.session_factory = trash_env.factory
     app.state.artifact_store = trash_env.store
     app.state.content_lifecycle = trash_env.service
+    app.state.package_service = NoApps()
     app.include_router(library_router)
 
     @app.middleware("http")

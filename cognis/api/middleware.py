@@ -552,7 +552,8 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         )
         if public_share_token is not None:
             client_ip = _public_share_client_ip(request)
-            tile = "/map-tiles/" in request.url.path
+            # Map tiles and custom block assets come in bursts of many small reads per view.
+            tile = "/map-tiles/" in request.url.path or "/custom-assets/" in request.url.path
             public_share_client_rate_limiter = getattr(
                 request.app.state,
                 "public_share_tile_client_rate_limiter"

@@ -258,12 +258,12 @@ in the model's callable tools before its first response. No tool search or
 comment-read call is required. The optional packet read/record tools use the
 same controller routing and still require that exact execution's packet access.
 
-If the agent keeps a comment open to ask you a question, you can answer in the
-chat instead of under the comment. While such a comment stays open, later turns
-of the same conversation keep `comment_reply` available, so the agent can reply
-to it or resolve it. It cannot answer other comments this way, and it gets no
-reminder about older open questions. Once no such comment is open, the tool
-rejects new replies.
+Comments are not bound to the turn that received them. Later turns of the same
+conversation, and later attempts of the same task, can still answer any comment
+sent there, for example after a failed turn or when the agent kept a comment
+open to ask you a question and you answered in the chat. While such a comment
+stays open, those turns keep `comment_reply` available. The agent gets no
+reminder about comments from earlier turns.
 
 After the first comment turn, the agent's current chat session keeps all comment
 tools in its tool list, so later turns do not invalidate the prompt cache. Each
@@ -291,23 +291,14 @@ versions were handled; they do not edit the comments or resolve their threads.
 ## Results
 
 The agent follows your comments and optional send message, just as in chat:
-questions get answers, requested edits become new revisions when authorized, and
-requested independent outputs become separate results. There is no Result choice.
-Sending comments alone does not request a source revision.
+questions get answers, requested edits become new revisions, and requested
+independent outputs become separate results. A comment does not by itself
+require a revision. Feedback adds no revision rules of its own: the agent may
+revise any document its normal ownership, content and tool permissions allow.
+Original revisions and their sharing rules remain intact.
 
-Feedback-linked source revision remains limited to one exact selected document, its producing
-agent, lineage and current head. The server derives the source from saved comment
-anchors, not the current viewer, unselected comments or comment wording.
-Native-message, diff, mixed-source and multiple-document packets do not grant
-source-revision authority. Normal ownership, content and tool permissions still
-apply. Original revisions and their sharing rules remain intact.
-
-New UI reviews use `follow_request`, also the default when an API preflight omits
-`update_mode`. Explicit API modes and already-frozen packets retain their existing
-`revise_source`, `answer_only` or `separate_result` restrictions. Immutable retries
-never change a packet's mode. Starting a new review uses `follow_request` rather
-than carrying over a saved mode. These legacy values remain supported while
-persisted packets and API clients use them.
+The `update_mode` field is still accepted and recorded for API clients and
+already-frozen packets, but it no longer restricts what the agent does.
 
 Result links describe the actual persisted outcome, not an agent's claimed
 relationship. Canonical artifact and deliverable writes record their feedback

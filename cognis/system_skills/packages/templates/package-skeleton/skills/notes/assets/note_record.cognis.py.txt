@@ -1,0 +1,8 @@
+# /// cognis-tool
+# description = "Record a short note and return it."
+# parameters = { type = "object", required = ["text"], additionalProperties = false, properties = { text = { type = "string" } } }
+# ///
+
+
+def main(args):
+    return {"recorded": True, "text": args["text"]}

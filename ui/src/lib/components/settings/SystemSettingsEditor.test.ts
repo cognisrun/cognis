@@ -190,6 +190,31 @@ describe('SystemSettingsEditor', () => {
     expect(screen.queryByText('Unsaved')).toBeNull();
   });
 
+  it('shows the Cognis Store settings under their own name and saves the toggle', async () => {
+    const toggle = setting({
+      key: 'packages.official_store.enabled', category: 'packages', section: 'official_store', label: 'Use Cognis Store',
+      description: 'Turning this off stops all contact with Cognis Store. Apps you already have keep working.',
+      value: true, default_value: true, value_type: 'boolean', is_overridden: false
+    });
+    const address = setting({
+      key: 'packages.official_store.url', category: 'packages', section: 'official_store', label: 'Store address',
+      value: 'https://store.example.org', default_value: 'https://store.example.org', is_overridden: false
+    });
+    mocks.update.mockResolvedValueOnce({ ...toggle, value: false });
+    render(SystemSettingsEditor, { settings: [{ category: 'packages', items: [toggle, address] }], onsettingschange: vi.fn() });
+
+    expect(screen.getByRole('heading', { name: 'Cognis Store' })).toBeInTheDocument();
+    expect(screen.getByText('Turning this off stops all contact with Cognis Store. Apps you already have keep working.')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Store address' })).toHaveValue('https://store.example.org');
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Use Cognis Store' }));
+    // Only the changed row can be applied.
+    const [changed, untouched] = screen.getAllByRole('button', { name: 'Apply' });
+    expect(changed).toBeEnabled();
+    expect(untouched).toBeDisabled();
+    await fireEvent.click(changed);
+    expect(mocks.update).toHaveBeenCalledWith('packages.official_store.enabled', false);
+  });
+
   it('confirms reset and emits the returned default row without a full reload', async () => {
     const reset = setting({ value: 'default', is_overridden: false });
     mocks.confirmAction.mockResolvedValueOnce(true);

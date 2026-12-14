@@ -310,7 +310,7 @@
 
 <style>
   .rich-toc { position: sticky; top: calc(var(--doc-toolbar-clearance, 4rem) + 1rem); align-self: start; z-index: 2; min-width: 0; }
-  .rich-toc > header { display: flex; align-items: center; justify-content: space-between; color: var(--rich-muted); font-family: var(--rich-font-mono); font-size: .8rem; letter-spacing: .1em; }
+  .rich-toc > header { display: flex; align-items: center; justify-content: space-between; color: var(--rich-text-secondary); font-size: var(--rich-fs-label); font-weight: var(--rich-fw-label); }
   .rich-toc > header button { display: inline-grid; width: 44px; height: 44px; place-items: center; border: 0; border-radius: .45rem; background: transparent; color: var(--rich-muted); }
   progress { display: block; width: 100%; height: 3px; margin: .5rem 0 1rem; accent-color: var(--rich-accent); }
   .rich-toc > header button:hover, .rich-toc > header button:focus-visible { color: var(--rich-text); background: var(--rich-surface-raised); }

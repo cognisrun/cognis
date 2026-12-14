@@ -195,6 +195,11 @@ def browser_tool_definitions() -> list[ToolDefinition]:
             description=(
                 "Run a JSON-returning JavaScript function in the current page context. "
                 "This is a powerful debug/control tool and can mutate page state. "
+                "Without args it runs in the page's own JavaScript world: it can read page "
+                "globals (e.g. window.myState), and page scripts can observe or interfere "
+                "with it. With args on the default patchright runtime it runs in an isolated "
+                "world that shares only the DOM, so page scripts cannot see the args; the "
+                "playwright runtime always uses the page's world. "
                 "Arguments may include {value_ref: '$credential:id.field'} or deferred "
                 "{value_ref: '$auth_challenge:id.code', auth_challenge: {...}} markers."
             ),

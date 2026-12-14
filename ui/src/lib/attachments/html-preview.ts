@@ -4,7 +4,7 @@ import type { DocumentFindAdapter } from '$lib/document-find';
 import { documentFindBridgeScript } from './document-find-bridge';
 
 export const INLINE_HTML_POLICY = "default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'";
-export const SIGNED_HTML_POLICY = "default-src 'none'; connect-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:; media-src data: blob:";
+export const SIGNED_HTML_POLICY = "default-src 'none'; connect-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data: blob:; media-src data: blob:";
 // Match the artifact store's default maximum; never buffer an unbounded body.
 export const HTML_PREVIEW_MAX_BYTES = 50 * 1024 * 1024;
 

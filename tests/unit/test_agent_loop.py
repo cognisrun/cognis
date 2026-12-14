@@ -10618,7 +10618,8 @@ class _NoopSessionCache:
     def get_tool_runtime_info(self, _: str) -> dict[str, object] | None:
         return self.tool_runtime_info
 
-    def get_activated_skill_tool_ids(self, _: str) -> set[str]:
+    def get_activated_skill_tool_ids(self, _: str, *, skill_ids: object = None) -> set[str]:
+        del skill_ids
         return set(self.activated_skill_tool_ids)
 
     def activate_skill_tools(self, _: str, skill_id: str, tool_ids: set[str]) -> None:
@@ -14740,6 +14741,7 @@ def test_static_surface_reduces_schemas_without_losing_managed_controls() -> Non
         "skill_delete",
         "skill_import_url",
         "skill_restore_version",
+        "skill_share",
     }
     deferred_builtin_names = {
         name
@@ -14755,7 +14757,7 @@ def test_static_surface_reduces_schemas_without_losing_managed_controls() -> Non
     previous_names = {tool.name for tool in previous_default_surface}
     reduced_names = {tool.name for tool in reduced_surface}
 
-    assert len(deferred_builtin_names) == 41
+    assert len(deferred_builtin_names) == 51
     assert previous_names & deferred_builtin_names == deferred_builtin_names
     assert not reduced_names & deferred_builtin_names
     assert sum(
@@ -14993,6 +14995,111 @@ def test_cycle_cache_breakpoints_move_per_cycle_and_preserve_ttl_order() -> None
     assert [item["ttl"] for item in second_cycle] == ["1h", "1h", "1h"]
     auxiliary = _cycle_cache_breakpoints(messages, prefix_index=0, ttl="5m")
     assert [item["ttl"] for item in auxiliary] == ["5m", "5m", "5m"]
+
+
+@pytest.mark.asyncio
+async def test_absorbed_user_message_moves_turn_cache_breakpoint_like_replay() -> None:
+    class _HistoryAssembler(_FakeContextAssembler):
+        async def assemble(self, **kwargs: object) -> SimpleNamespace:
+            assembled = await super().assemble(**kwargs)
+            assembled.messages = [
+                {"role": "system", "content": "prefix"},
+                {"role": "user", "content": "previous", "_turn_boundary": True},
+                {"role": "assistant", "content": "previous answer"},
+                {"role": "user", "content": "current", "_turn_boundary": True},
+            ]
+            assembled.cache_breakpoint_index = 0
+            return assembled
+
+    class _RecordingLLM(_FakeReminderLLM):
+        def __init__(self) -> None:
+            super().__init__()
+            self.breakpoints: list[object] = []
+
+        async def stream_generate(self, messages: list[dict[str, object]], **kwargs: object):
+            self.breakpoints.append(kwargs.get("cache_breakpoint_index"))
+            async for chunk in super().stream_generate(messages, **kwargs):
+                yield chunk
+
+    fake_llm = _RecordingLLM()
+    delivered = False
+
+    async def _consume_boundary_batch(reason: str) -> list[dict[str, object]]:
+        nonlocal delivered
+        if reason != "after_assistant_message" or delivered:
+            return []
+        delivered = True
+        return [
+            {
+                "content": "Also include the deployment notes.",
+                "attachments": [],
+                "system_initiated": False,
+                "follow_up": None,
+            }
+        ]
+
+    agent_loop = AgentLoop(
+        providers=SimpleNamespace(llm=fake_llm, guardrails=_NoopGuardrails()),
+        session_manager=_NoopSessionManager(),
+        session_cache=_NoopSessionCache(),
+        context_assembler=_HistoryAssembler(),
+        compaction_strategy=SimpleNamespace(),
+        tool_router=SimpleNamespace(),
+        remember_queue=_NoopRememberQueue(),
+        event_bus=_NoopEventBus(),
+        session_lock=SessionLock(),
+        pause_waiter=PauseWaiter(),
+    )
+    ctx = StepContext(
+        step_definition=StepDefinition(name="direct", type="run", prompt=""),
+        session=_SessionStub(
+            session_id="sess-1",
+            intaris_session_id="sess-1",
+            user_email="user@example.com",
+            agent_id="agent-1",
+        ),
+        conversation=SimpleNamespace(conversation_id="conv-1"),
+        agent=AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
+        todos=[{"content": "keep working", "status": "pending"}],
+        policy=CHAT_POLICY,
+        user_message="",
+        user_attachments=[],
+        attachment_notice=None,
+        prior_context=None,
+        system_initiated=True,
+        is_retry=False,
+        workflow_state=None,
+        step_run_id="sr-1",
+        orchestration_mode=OrchestrationMode.NONE,
+        executor_environment=None,
+        cancel_event=None,
+        bootstrap_wait_for_intention=False,
+        tool_registry=None,
+        executor_connection=None,
+        consume_boundary_batch=_consume_boundary_batch,
+    )
+
+    await agent_loop.run_step(ctx)
+
+    assert len(fake_llm.calls) >= 2
+    absorbed = next(
+        index
+        for index, message in enumerate(fake_llm.calls[1])
+        if message.get("content") == "Also include the deployment notes."
+    )
+    # Canonical replay marks every recorded user message as a turn boundary, so
+    # the live request must already cache the prefix ending right before it.
+    # Otherwise a later reassembly moves the breakpoint onto a never-cached message.
+    assert [int(point["index"]) for point in fake_llm.breakpoints[0]] == [
+        0,
+        2,
+        len(fake_llm.calls[0]) - 1,
+    ]
+    assert [int(point["index"]) for point in fake_llm.breakpoints[1]] == [
+        0,
+        absorbed - 1,
+        len(fake_llm.calls[1]) - 1,
+    ]
 
 
 @pytest.mark.asyncio
@@ -15250,7 +15357,7 @@ async def test_context_comment_persists_during_retry() -> None:
     assert len(recorded) == 1
     assert recorded[0].data["comment_id"] == "tcmt-retry"
     assert acknowledged == ["tcmt-retry"]
-    assert messages[-1] == {"role": "user", "content": "retry context"}
+    assert messages[-1] == {"role": "user", "content": "retry context", "_turn_boundary": True}
 
 
 @pytest.mark.asyncio
@@ -23478,6 +23585,46 @@ def test_initial_skill_tool_ids_include_auto_loaded_skill_tools() -> None:
         "builtin:auto",
         "builtin:existing",
     }
+
+
+@pytest.mark.asyncio
+async def test_initial_skill_tool_ids_drop_tools_of_skills_no_longer_planned() -> None:
+    from tests.unit.test_session_cache import _Guardrails, _session
+
+    session_cache = SessionCache(_Guardrails(), max_entries=10)
+    session = _session("sess-revoked")
+    await session_cache.refresh(session)
+    session_cache.activate_skill_tools(session.session_id, "kept-skill", {"builtin:kept"})
+    session_cache.activate_skill_tools(session.session_id, "revoked-skill", {"builtin:revoked"})
+    agent_loop = AgentLoop(
+        providers=SimpleNamespace(),
+        session_manager=SimpleNamespace(),
+        session_cache=session_cache,
+        context_assembler=SimpleNamespace(),
+        compaction_strategy=SimpleNamespace(),
+        tool_router=SimpleNamespace(),
+        remember_queue=SimpleNamespace(),
+        event_bus=SimpleNamespace(),
+        session_lock=SessionLock(),
+        pause_waiter=PauseWaiter(),
+    )
+    ctx = StepContext(
+        step_definition=StepDefinition(name="direct", type="run", prompt=""),
+        session=_SessionStub(session_id=session.session_id),
+        conversation=SimpleNamespace(conversation_id="conv-1"),
+        agent=AgentDefinition(
+            agent_id="agent-1",
+            owner_email="user@example.com",
+            name="Agent",
+            # This turn's planning no longer includes the revoked skill.
+            skills={"_runtime_skill_summaries": [{"skill_id": "kept-skill"}]},
+        ),
+    )
+
+    assert agent_loop._get_initial_activated_tool_ids(ctx) == {"builtin:kept"}
+    # With the last skill revoked too, nothing loaded earlier stays eligible.
+    ctx.agent.skills = {"_runtime_skill_summaries": []}
+    assert agent_loop._get_initial_activated_tool_ids(ctx) == set()
 
 
 def test_filter_model_inventory_tools_respects_legacy_skill_permission_names() -> None:

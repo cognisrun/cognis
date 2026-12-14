@@ -5,7 +5,7 @@ import base from './playwright.config';
 // rendered shell and frame through routed requests; no server is needed.
 export default defineConfig({
   ...base,
-  testMatch: ['standalone-custom-frame.spec.ts'],
+  testMatch: ['standalone-custom-frame.spec.ts', 'standalone-custom-assets.spec.ts', 'standalone-custom-keep-awake.spec.ts', 'standalone-custom-three.spec.ts', 'standalone-custom-font.spec.ts', 'standalone-custom-frame-escape.spec.ts'],
   testIgnore: [],
   grepInvert: undefined,
   retries: 0,

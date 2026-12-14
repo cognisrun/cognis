@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
@@ -114,38 +115,74 @@ def describe_cron(expr: str) -> str:
 
     Handles common patterns; falls back to the raw expression for complex ones.
     """
-    # Check presets first
-    for pattern, label in _CRON_PRESETS:
-        if expr == pattern:
-            return label
-
     parts = expr.split()
     if len(parts) != 5:
         return expr
 
+    normalized = " ".join(parts)
+    for pattern, label in _CRON_PRESETS:
+        if normalized == pattern:
+            return label
+
     minute, hour, dom, month, dow = parts
 
     try:
-        return _describe_parts(minute, hour, dom, month, dow)
+        return _describe_parts(minute, hour, dom, month, dow) or expr
     except (ValueError, IndexError):
         return expr
 
 
-def _describe_parts(minute: str, hour: str, dom: str, month: str, dow: str) -> str:
+def _describe_parts(minute: str, hour: str, dom: str, month: str, dow: str) -> str | None:
     """Build human-readable description from cron parts."""
-    # Every N minutes
-    if minute.startswith("*/") and hour == "*" and dom == "*" and month == "*" and dow == "*":
-        return f"Every {minute[2:]} minutes"
-
     # Every N hours
     if minute == "0" and hour.startswith("*/") and dom == "*" and month == "*" and dow == "*":
         return f"Every {hour[2:]} hours"
 
-    # Specific time patterns
     if dom == "*" and month == "*":
+        minute_step = re.fullmatch(r"\*/([1-9][0-9]?)", minute)
+        step = int(minute_step[1]) if minute_step else None
+        # A step that does not divide the hour has uneven gaps at the hour boundary.
+        if step is not None and 60 % step:
+            return None
+        cadence = None
+        first_minute = last_minute = 0
+        if minute == "*" or step == 1:
+            cadence = "Every minute"
+            last_minute = 59
+        elif step is not None:
+            cadence = f"Every {step} minutes"
+            last_minute = 60 - step
+        elif re.fullmatch(r"[0-9]{1,2}", minute) and int(minute) < 60:
+            cadence = "Every hour"
+            first_minute = last_minute = int(minute)
+
+        if cadence and hour == "*" and dow == "*":
+            if first_minute:
+                unit = "minute" if first_minute == 1 else "minutes"
+                return f"{first_minute} {unit} past every hour"
+            return cadence
+
+        hours = re.fullmatch(r"([0-9]{1,2})-([0-9]{1,2})", hour)
+        if cadence and hours:
+            start_hour, end_hour = int(hours[1]), int(hours[2])
+            # croniter treats equal endpoints as the full hour range.
+            if not 0 <= start_hour < end_hour <= 23:
+                return None
+            day_range = re.fullmatch(r"([0-6])-([0-6])", dow)
+            if dow == "*":
+                day_label = ""
+            elif dow == "1-5":
+                day_label = " on weekdays"
+            elif day_range and int(day_range[1]) < int(day_range[2]):
+                day_label = f" on {_WEEKDAYS[int(day_range[1])]}–{_WEEKDAYS[int(day_range[2])]}"
+            else:
+                return None
+            return f"{cadence}{day_label}, {start_hour}:{first_minute:02d}–{end_hour}:{last_minute:02d}"
+
+        # Specific time patterns
         time_str = _format_time(minute, hour)
         if time_str is None:
-            return f"{minute} {hour} {dom} {month} {dow}"
+            return None
 
         if dow == "*":
             return f"Every day at {time_str}"
@@ -162,8 +199,7 @@ def _describe_parts(minute: str, hour: str, dom: str, month: str, dow: str) -> s
         day_idx = int(dow) % 7
         return f"Every {_WEEKDAYS[day_idx]} at {time_str}"
 
-    # Fallback
-    return f"{minute} {hour} {dom} {month} {dow}"
+    return None
 
 
 def _format_time(minute: str, hour: str) -> str | None:

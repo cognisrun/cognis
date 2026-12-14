@@ -10,13 +10,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from cognis.models.artifact import ARTIFACT_PURPOSE_PATTERN
-from cognis.models.rich_live import LIVE_BLOCKS
+from cognis.models.rich_live import LIVE_FORMS, is_live_block
 from cognis.rendering.rich_pages import rich_block_roots
 
 NAME_PATTERN = r"^[A-Za-z][A-Za-z0-9_]{0,47}$"
 ARTIFACT_PATTERN = r"^art_[0-9a-f]{32}$"
 BINDABLE_FIELDS: dict[str, dict[str, bool]] = {
     "metric": {"value": True, "delta": True, "tone": True, "delta_detail": True, "sparkline": True},
+    "hero": {"dek": True},
     "chart": {"series": True},
     "table": {"rows": True},
     "data_table": {"rows": True},
@@ -24,7 +25,8 @@ BINDABLE_FIELDS: dict[str, dict[str, bool]] = {
     "status_grid": {"items": False},
     "markdown": {"content": False},
     "video": {"video": False, "caption": False},
-    **{kind: dict.fromkeys(spec.data_fields, True) for kind, spec in LIVE_BLOCKS.items()},
+    "step_timer": {"steps": True, "scale": True, "summary": True},
+    **{kind: dict.fromkeys(spec.data_fields, True) for kind, spec in LIVE_FORMS.items()},
 }
 # The signed-in reader's email, bound only in a family tree's `home` query; empty for
 # link readers. It reaches the query and nothing else in the document or its results.
@@ -59,9 +61,11 @@ class DataSource(Definition):
 
 
 class EnumParameter(Definition):
+    """Choices are literal, bound, or the rows of a query (``value`` and optional ``label``)."""
+
     type: Literal["enum"]
     multiple: bool = False
-    options: list[str | int | float] | Binding
+    options: list[str | int | float] | Binding | Query
     default: str | int | float | list[str | int | float] | None = None
 
 
@@ -185,11 +189,34 @@ def block_definitions(block: dict[str, Any]) -> Iterator[tuple[str, dict[str, An
         definition = block.get(key)
         if isinstance(definition, dict) and {"bind", "query"} & definition.keys():
             yield key, definition
+        elif block.get("type") == "step_timer" and key == "scale" and isinstance(definition, dict):
+            value = definition.get("value")
+            if isinstance(value, dict) and "bind" in value:
+                # The input may bind only value, but the result replaces the whole scale.
+                yield key, value
     data = block.get("data")
     if block.get("type") == "custom" and isinstance(data, dict):
         for name, definition in data.items():
             if isinstance(definition, dict):
                 yield f"data.{name}", definition
+
+
+def linkable_parameter(payload: dict[str, Any], name: Any) -> bool:
+    """Whether a row link may set this param: a declared text or single-select enum param.
+
+    For an enum the viewer offers the link only on rows whose value is one of the
+    param's current options.
+    """
+    params = payload.get("params")
+    parameter = params.get(name) if isinstance(params, dict) and isinstance(name, str) else None
+    if not isinstance(parameter, dict):
+        return False
+    return parameter.get("type") == "text" or (
+        parameter.get("type") == "enum" and parameter.get("multiple", False) is False
+    )
+
+
+LINK_PARAMETER = "a declared text param or single-select enum param"
 
 
 def validate_data_contract(payload: dict[str, Any]) -> None:
@@ -292,38 +319,34 @@ def validate_data_contract(payload: dict[str, Any]) -> None:
                     link = column.get("link") if isinstance(column, dict) else None
                     if link is None:
                         continue
-                    parameter = (
-                        payload.get("params", {}).get(link.get("param"))
-                        if isinstance(link, dict) and isinstance(link.get("param"), str)
-                        else None
-                    )
                     if not (
                         isinstance(link, dict)
                         and set(link) == {"param", "value"}
-                        and parameter is not None
-                        and parameter.get("type") == "text"
+                        and linkable_parameter(payload, link["param"])
                         and isinstance(link["value"], str)
                         and 0 < len(link["value"]) <= 128
                     ):
                         fail(
                             f"{block_path}.columns[{column_index}].link",
-                            "{param, value}: a declared text param and the row column whose "
+                            f"{{param, value}}: {LINK_PARAMETER}, and the row column whose "
                             "value a click sets it to",
                         )
-            if kind in LIVE_BLOCKS:
+            if is_live_block(block):
                 if not payload.get("data_sources"):
                     fail(block_path, f"declared data_sources for {kind}")
-                for field in LIVE_BLOCKS[kind].param_fields:
+                for field in LIVE_FORMS[kind].param_fields:
                     name = block.get(field)
                     if name is None:
                         continue
                     parameter = payload.get("params", {}).get(name)
                     if not parameter or parameter["type"] != "text":
                         fail(f"{block_path}.{field}", "declared text parameter")
-                if kind in {"map", "calendar"} and block.get("link"):
-                    parameter = payload.get("params", {}).get(block["link"]["param"])
-                    if not parameter or parameter["type"] != "text":
-                        fail(f"{block_path}.link.param", "declared text parameter")
+                if (
+                    kind in {"map", "calendar", "gallery"}
+                    and block.get("link")
+                    and not linkable_parameter(payload, block["link"]["param"])
+                ):
+                    fail(f"{block_path}.link.param", LINK_PARAMETER)
                 page = block.get("tree_page")
                 if page is not None and page not in {
                     item.get("id") for item in payload.get("pages", [])
@@ -404,15 +427,27 @@ class BlockData(Definition):
     source_time: str | None = None
 
 
+# The reader-facing state of an enum whose options query failed.
+OPTIONS_FAILED = "options_failed"
+
+
 class DeliverableDataResponse(Definition):
     deliverable_id: str
     source_vector: dict[str, SourceRevision]
     params: dict[str, Any]
     default_params: dict[str, Any] = Field(default_factory=dict)
     options: dict[str, list[Any]] = Field(default_factory=dict)
+    # Display text per option, in the order of `options`, for options from a query
+    # with a label column; null shows the value.
+    option_labels: dict[str, list[str | None]] = Field(default_factory=dict)
+    # Parameters whose options query failed (OPTIONS_FAILED). Their value is invalid.
+    option_errors: dict[str, str] = Field(default_factory=dict)
     # Enum choices per action input, as an index into action_choice_sets.
     action_choices: dict[str, dict[str, int]] = Field(default_factory=dict)
     action_choice_sets: list[list[Any]] = Field(default_factory=list)
+    # The labels of each choice set (null for a set without labels), by the same index.
+    action_choice_labels: list[list[str | None] | None] = Field(default_factory=list)
+    action_option_errors: dict[str, dict[str, str]] = Field(default_factory=dict)
     # The same choices as one list per input, for viewers that do not ask for shared lists.
     action_options: dict[str, dict[str, list[Any]]] = Field(default_factory=dict)
     action_defaults: dict[str, dict[str, Any]] = Field(default_factory=dict)

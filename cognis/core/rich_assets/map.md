@@ -31,7 +31,7 @@ Declare `person` as a text param and declare each named action in the document.
 | `points` | Required binding or query returning at most 10,000 rows. |
 | `title`, `fallback`, `span`, `surface` | Title, export Markdown, grid span and surface. |
 | `kinds` | Up to 24 kind values, each with a required `label` and optional chart-hue `color` and icon. |
-| `link` | Declared text `param`, row column `value`, optional `label`. |
+| `link` | Declared text or single-select enum `param`, row column `value`, optional `label`. |
 | `image_purpose` | Grants the owner's matching raster photos to all readers. |
 | `add_action` | Action mapping only `lat` and `lon`, each to at least one decimal number input with bounds covering the full coordinate range. |
 | `move_action` | Row action mapping `id` to a text input and each of `lat` and `lon` to at least one decimal number input with bounds covering the full coordinate range. |

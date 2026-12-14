@@ -28,9 +28,21 @@ from cognis.core.untrusted_content import frame_tool_result
 from cognis.models.session import SessionEvent, SessionModel
 from cognis.models.tool import ToolCall, ToolResult, executor_retry_call_id
 from cognis.providers.guardrails.errors import IntarisDependencyError
+from cognis.tools.builtin.tool_search import (
+    DESCRIBE_TOOL_TOOL,
+    SEARCH_TOOLS_TOOL,
+    VALIDATE_TOOL_CALL_TOOL,
+)
 
 if TYPE_CHECKING:
     from cognis.core.agent_loop import AgentLoop, StepContext
+
+
+# Controller-answered discovery reads; call_tool is excluded because it
+# dispatches another tool whose outcome may be uncertain.
+_CONTROLLER_DISCOVERY_TOOLS = frozenset(
+    {SEARCH_TOOLS_TOOL.name, DESCRIBE_TOOL_TOOL.name, VALIDATE_TOOL_CALL_TOOL.name}
+)
 
 
 @dataclass(frozen=True)
@@ -433,7 +445,8 @@ async def recover_task_tools(
                 if descriptor["tool_name"] == "step_request_questions"
                 else None
             )
-            if registered is None and resolved_answer is None:
+            controller_read = descriptor["tool_name"] in _CONTROLLER_DISCOVERY_TOOLS
+            if registered is None and resolved_answer is None and not controller_read:
                 raise RuntimeError(
                     "Interrupted task tool is no longer available; it was not replayed"
                 )
@@ -449,7 +462,10 @@ async def recover_task_tools(
                     raise RuntimeError(
                         "Canonical tool arguments are unavailable; tool was not replayed"
                     ) from exc
-            if not isinstance(arguments, dict) or any(
+            if not isinstance(arguments, dict):
+                raise RuntimeError("Canonical tool arguments are incomplete; tool was not replayed")
+            # Controller reads are never replayed, so a bounded preview suffices.
+            if not controller_read and any(
                 key in arguments for key in ("_truncated", "_raw_arguments")
             ):
                 raise RuntimeError("Canonical tool arguments are incomplete; tool was not replayed")
@@ -500,6 +516,19 @@ async def recover_task_tools(
                 # call with it, never ask the owner again.
                 recovered = ToolResult(output=json.dumps(resolved_answer))
                 state, reason = "terminal", "resolved_question"
+            elif controller_read:
+                # Discovery runs in the controller and has no effects. The router
+                # would send it to an executor, which does not have it; the model
+                # repeats it against the current inventory instead.
+                recovered = ToolResult(
+                    output=(
+                        f"The interrupted {tc.name} call has no recorded result. "
+                        "Call it again if you still need it."
+                    ),
+                    is_error=True,
+                    metadata={"recovery": "controller_discovery", "retryable": True},
+                )
+                state, reason = "terminal", "controller_discovery"
             elif (
                 descriptor.get("dispatch_state") == "not_sent"
                 # The prior owner committed that the first attempt could reach

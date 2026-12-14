@@ -130,6 +130,7 @@ nav:
       - Work:
           - guide/managing-tasks.md
           - guide/schedules.md
+          - guide/packages.md
           - guide/journal.md
           - guide/workflows.md
           - guide/tools-and-skills.md

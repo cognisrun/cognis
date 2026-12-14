@@ -33,6 +33,8 @@ _SNAPSHOT_FIELDS = (
     "source_vector",
     "params",
     "options",
+    "option_labels",
+    "option_errors",
     "invalid_params",
     "default_params",
     "media_manifest",

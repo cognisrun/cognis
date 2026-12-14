@@ -43,6 +43,7 @@ from cognis.providers.llm.litellm import (
     _normalize_proxy_model_info,
     _oauth_token_secret_name,
 )
+from cognis.providers.llm.model_metadata import resolve_model_metadata
 from cognis.providers.llm.reasoning import (
     apply_reasoning_config,
     enrich_model_entry,
@@ -1996,6 +1997,43 @@ async def test_chatgpt_model_info_uses_codex_catalog_without_litellm(
 
 
 @pytest.mark.asyncio
+async def test_chatgpt_gpt63_astra_uses_openai_api_pricing(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, session_factory = await _session_factory(tmp_path)
+    async with session_factory() as session:
+        session.add(
+            LLMProvider(
+                provider_id="chatgpt",
+                display_name="ChatGPT Subscription",
+                location="controller",
+                backend="litellm",
+                config={"preset": "chatgpt", "default_model": "gpt-6.3-astra"},
+                status="active",
+            )
+        )
+        await session.commit()
+
+    provider = LiteLLMProvider(session_factory, secrets_provider=_MemorySecrets())
+
+    async def fail_resolve_kwargs(_provider: object) -> dict[str, object]:
+        raise AssertionError("ChatGPT metadata must not resolve LiteLLM request kwargs")
+
+    monkeypatch.setattr(provider, "_resolve_provider_kwargs", fail_resolve_kwargs)
+
+    model_info = await provider.get_model_info("gpt-6.3-astra", provider_id="chatgpt")
+
+    assert model_info.input_cost_per_mtok == 8
+    assert model_info.cache_read_cost_per_mtok == 0.4
+    assert model_info.output_cost_per_mtok == 40
+    assert model_info.provider_metadata["field_sources"]["input_cost_per_mtok"] == "catalog:openai"
+    # Only prices come from the API entry; subscription limits stay Codex-owned.
+    assert model_info.max_input_tokens == 272_000
+    assert model_info.reasoning_efforts == ["low", "medium", "high", "xhigh", "max", "ultra"]
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_chatgpt_unknown_codex_model_defaults_apply_patch_subtype_to_freeform(
     tmp_path: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2658,6 +2696,85 @@ async def test_litellm_provider_infers_image_generation_capability_from_model_na
     model_info = await provider.get_model_info("gpt-image-1", provider_id="openai")
 
     assert model_info.supports_image_generation is True
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_openai_gpt63_astra_uses_direct_api_metadata(tmp_path: object) -> None:
+    engine, session_factory = await _session_factory(tmp_path)
+    async with session_factory() as session:
+        session.add(
+            LLMProvider(
+                provider_id="openai",
+                display_name="OpenAI",
+                location="controller",
+                backend="litellm",
+                is_default=True,
+                config={
+                    "preset": "openai",
+                    "default_model": "gpt-6.3-astra",
+                    "models": [{"model_id": "gpt-6.3-astra"}],
+                },
+                status="active",
+            )
+        )
+        await session.commit()
+
+    provider = LiteLLMProvider(session_factory)
+
+    model_info = await provider.get_model_info("gpt-6.3-astra", provider_id="openai")
+
+    assert model_info.context_window == 1_050_000
+    assert model_info.max_context_window == 1_050_000
+    assert model_info.max_input_tokens == 922_000
+    assert model_info.max_output_tokens == 128_000
+    assert model_info.reasoning_efforts == ["low", "medium", "high", "xhigh", "max"]
+    assert model_info.supports_structured_output is True
+    assert model_info.supports_tool_search is True
+    assert model_info.supports_openai_apply_patch is True
+    # Audio attachments must keep using the transcription fallback.
+    assert model_info.supports_audio_input is False
+    assert model_info.input_cost_per_mtok == 8
+    assert model_info.cache_read_cost_per_mtok == 0.4
+    assert model_info.cache_write_cost_per_mtok == 10
+    assert model_info.output_cost_per_mtok == 40
+    assert model_info.pricing["input_cost_per_token_above_272k_tokens"] == 0.000016
+    assert model_info.provider_metadata["field_sources"]["input_cost_per_mtok"] == "catalog:openai"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_openai_gpt63_astra_saved_discovery_metadata_keeps_direct_api_policy(
+    tmp_path: object,
+) -> None:
+    # Settings saves discovered fields as model overrides, which win at runtime.
+    discovered = resolve_model_metadata("gpt-6.3-astra", preset="openai")
+    saved = {
+        "model_id": "gpt-6.3-astra",
+        "reasoning_efforts": discovered["reasoning_efforts"],
+        "supports_audio_input": discovered["supports_audio_input"],
+    }
+    engine, session_factory = await _session_factory(tmp_path)
+    async with session_factory() as session:
+        session.add(
+            LLMProvider(
+                provider_id="openai",
+                display_name="OpenAI",
+                location="controller",
+                backend="litellm",
+                is_default=True,
+                config={"preset": "openai", "default_model": "gpt-6.3-astra", "models": [saved]},
+                status="active",
+            )
+        )
+        await session.commit()
+
+    provider = LiteLLMProvider(session_factory)
+
+    model_info = await provider.get_model_info("gpt-6.3-astra", provider_id="openai")
+
+    assert model_info.reasoning_efforts == ["low", "medium", "high", "xhigh", "max"]
+    assert model_info.supports_audio_input is False
     await engine.dispose()
 
 

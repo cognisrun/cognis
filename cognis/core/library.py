@@ -103,6 +103,9 @@ class LibraryItem(BaseModel):
     recording: RecordingSummary | None = None
     # The deliverable's identity icon; replaces the type icon or thumbnail when set.
     icon: DeliverableIcon | None = None
+    # Set on exact item reads only: the app configuration the reader can open whose entry
+    # document this is.
+    app_configuration_id: str | None = None
     project_visible: bool = Field(default=False, exclude=True)
 
 

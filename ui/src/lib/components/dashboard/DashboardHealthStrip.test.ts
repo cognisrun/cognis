@@ -1,7 +1,8 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { get, writable } from 'svelte/store';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DashboardIssuesResponse, ProviderMonitor, Project } from '$lib/types/api';
+import { fixture } from '$lib/packages.fixtures';
+import type { DashboardIssuesResponse, PackageConfigurationSummary, ProviderMonitor, Project } from '$lib/types/api';
 import DashboardHealthStrip from './DashboardHealthStrip.svelte';
 import { inbox } from '$lib/stores/inbox';
 
@@ -32,6 +33,54 @@ const projects: Project[] = [{
   is_shared_with_me: false, shared_by_email: null, granted_permission: null, is_readonly_for_caller: false,
   created_at: null, updated_at: null,
 }];
+
+// A bundled icon: the full icon pack is a slow lazy import that this test does not exercise.
+const appInfo = { icon: { name: 'house' }, accent: 'amber', category: 'work', entry: 'dashboard' };
+const appConfiguration = (overrides: Partial<PackageConfigurationSummary>): PackageConfigurationSummary =>
+  ({
+    ...fixture((all) => all.configurations[0]), id: 'pcfg_1', title: 'Journal', app: appInfo,
+    entry: { kind: 'deliverable', id: 'dlv_journal', title: null }, ...overrides,
+  });
+
+describe('dashboard apps tab', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    inbox.set({ items: [], unreadCount: 0, loading: false, error: null, cursor: null, unreadOnly: false, initialized: false });
+    monitorList.mockReset(); monitorList.mockResolvedValue([provider]);
+  });
+
+  it('shows one tile per configuration with an app, launching its entry document or its app page', async () => {
+    const apps = [
+      appConfiguration({}),
+      appConfiguration({ id: 'pcfg_2', title: 'Second app', badge: 3, entry: null }),
+      appConfiguration({ id: 'pcfg_5', title: 'Quiet app', badge: 0 }),
+      appConfiguration({ id: 'pcfg_3', title: 'Skill only', app: null }),
+      appConfiguration({ id: 'pcfg_4', title: 'Gone', status: 'removed' }),
+    ];
+    render(DashboardHealthStrip, { ...props, issues: null, projects, apps });
+    await fireEvent.click(await screen.findByRole('tab', { name: /Apps/ }));
+    expect(screen.getAllByRole('tab').map((tab) => tab.textContent?.trim())).toEqual(['Projects 1', 'Apps 3', 'Providers 1']);
+    const tiles = screen.getAllByTestId('app-tile');
+    expect(tiles.map((tile) => tile.getAttribute('href'))).toEqual(['/d/dlv_journal', '/apps/pcfg_2', '/d/dlv_journal']);
+    expect(tiles[0]).toHaveTextContent('Journal');
+    expect(within(tiles[1]).getByText(/need you/).parentElement).toHaveTextContent('3 need you');
+    expect(screen.getAllByText(/need you/)).toHaveLength(2);
+  });
+
+  it('marks a configuration that needs attention and shows its detail on hover', async () => {
+    render(DashboardHealthStrip, { ...props, issues: null, apps: [appConfiguration({ status: 'needs_attention', status_detail: 'Apply failed: database connection lost' })] });
+    await fireEvent.click(await screen.findByRole('tab', { name: /Apps/ }));
+    const tile = screen.getByTestId('app-tile');
+    expect(tile).toHaveTextContent('Needs attention');
+    expect(tile).toHaveAttribute('title', 'Apply failed: database connection lost');
+  });
+
+  it('has no Apps tab without configurations that have an app', async () => {
+    render(DashboardHealthStrip, { ...props, issues: null, apps: [appConfiguration({ app: null })] });
+    await screen.findByRole('tab', { name: /Providers/ });
+    expect(screen.queryByRole('tab', { name: /Apps/ })).not.toBeInTheDocument();
+  });
+});
 
 describe('compact dashboard health strip', () => {
   beforeEach(() => {

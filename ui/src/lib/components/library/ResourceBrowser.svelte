@@ -17,6 +17,7 @@
   import StorageAnalysis from './StorageAnalysis.svelte';
   import TrashView from './TrashView.svelte';
   import LifecycleRulesView from './LifecycleRulesView.svelte';
+  import AppsView from './AppsView.svelte';
   import StorageStrip from './StorageStrip.svelte';
   import ViewMenu from './ViewMenu.svelte';
   import ResourceModal from './ResourceModal.svelte';
@@ -89,7 +90,7 @@
   const param = (name: string) => page.url.searchParams.get(`lib_${name}`) ?? '';
   const kind = $derived(param('kind') === 'artifact' ? 'artifact' : 'deliverable');
   // Analysis and Trash are views of their own; they are not saved with the browsing preferences.
-  const view = $derived(['analysis', 'trash', 'rules'].includes(param('tab')) ? param('tab') as 'analysis' | 'trash' | 'rules' : null);
+  const view = $derived(['analysis', 'trash', 'rules', 'apps'].includes(param('tab')) ? param('tab') as 'analysis' | 'trash' | 'rules' | 'apps' : null);
   const analysis = $derived(view === 'analysis');
   const isAdmin = $derived($auth.user?.role === 'admin');
   // Lifecycle rules: Mine for everyone, Instance for admins (lib_rules=instance).
@@ -214,7 +215,7 @@
     url.searchParams.set('lib_item_kind', item.kind);
     void goto(url, { noScroll: true, keepFocus: true });
   }
-  function openView(tab: 'analysis' | 'trash' | 'rules') {
+  function openView(tab: 'analysis' | 'trash' | 'rules' | 'apps') {
     const url = new URL(page.url);
     url.searchParams.set('lib_tab', tab);
     void goto(url, { keepFocus: true, noScroll: true });
@@ -267,8 +268,8 @@
   <div class="flex items-end justify-between gap-3 border-b border-separator">
     <!-- The tabs scroll sideways on narrow screens so the actions stay in reach. -->
     <div class="min-w-0 flex-1">
-      <AccessibleTabs tabs={[{ id: 'deliverable', label: 'Deliverables' }, { id: 'artifact', label: 'Files' }, { id: 'analysis', label: 'Analysis' }, { id: 'trash', label: 'Trash' }, { id: 'rules', label: 'Lifecycle rules' }]} activeId={view ?? kind}
-        idPrefix="library-kind" ariaLabel="Resource type" divider={false} edgeFade={false} onChange={(id) => id === 'analysis' || id === 'trash' || id === 'rules' ? openView(id) : change('kind', id)} />
+      <AccessibleTabs tabs={[{ id: 'deliverable', label: 'Deliverables' }, { id: 'artifact', label: 'Files' }, { id: 'apps', label: 'Apps' }, { id: 'analysis', label: 'Analysis' }, { id: 'trash', label: 'Trash' }, { id: 'rules', label: 'Lifecycle rules' }]} activeId={view ?? kind}
+        idPrefix="library-kind" ariaLabel="Resource type" divider={false} edgeFade={false} onChange={(id) => id === 'analysis' || id === 'trash' || id === 'rules' || id === 'apps' ? openView(id) : change('kind', id)} />
     </div>
     <div class="mb-1.5 flex shrink-0 items-center gap-3">
       <span class="hidden truncate text-xs text-quiet lg:block">Latest revision of each document</span>
@@ -289,6 +290,8 @@
   <div class="min-w-0" role="tabpanel" id="library-kind-panel-analysis" aria-labelledby="library-kind-tab-analysis">
     <StorageAnalysis {projectId} isAdmin={$auth.user?.role === 'admin'} onOpen={openStored} />
   </div>
+  {:else if view === 'apps'}
+  <AppsView />
   {:else if view === 'trash'}
   <div class="min-w-0" role="tabpanel" id="library-kind-panel-trash" aria-labelledby="library-kind-tab-trash">
     <TrashView {projectId} onOpen={openStored} />

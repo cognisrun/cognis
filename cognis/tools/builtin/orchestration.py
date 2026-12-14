@@ -1978,12 +1978,19 @@ UPDATE_WORKFLOW_TOOL = ToolDefinition(
         "Update a user-owned workflow definition. Active workflow references are protected. "
         "Omitted fields keep their current values. get_workflow output can be sent back "
         "unchanged: null means unset. To change one or a few steps, send step_patches "
-        "instead of steps."
+        "instead of steps. Send expected_digest to update only the definition you read."
     ),
     parameters={
         "type": "object",
         "properties": {
             "workflow_id": {"type": "string", "description": "Workflow ID to update."},
+            "expected_digest": {
+                "type": "string",
+                "description": (
+                    "definition_digest from get_workflow. The update fails without writing "
+                    "when the workflow changed since; read it again and retry."
+                ),
+            },
             "name": {"type": "string"},
             "description": {"type": "string"},
             "version": {"type": "integer"},

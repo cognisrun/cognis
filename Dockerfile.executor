@@ -268,7 +268,7 @@ ARG DOCKERFILE_LANGUAGE_SERVER_VERSION="0.15.0"
 # renovate: datasource=npm depName=pyright
 ARG PYRIGHT_VERSION="1.1.414"
 # renovate: datasource=npm depName=svelte-language-server
-ARG SVELTE_LANGUAGE_SERVER_VERSION="0.18.8"
+ARG SVELTE_LANGUAGE_SERVER_VERSION="0.19.0"
 # renovate: datasource=npm depName=typescript
 ARG TYPESCRIPT_VERSION="7.0.2"
 # renovate: datasource=npm depName=vscode-langservers-extracted

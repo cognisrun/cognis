@@ -1,6 +1,6 @@
 {
   "name": "cognis-ui",
-  "version": "0.23.0",
+  "version": "0.25.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,13 +8,15 @@
     "build": "vite build && node scripts/docs-media.mjs build && node scripts/check-bundle-budget.mjs && node scripts/precompress-build.mjs build",
     "build:standalone": "svelte-kit sync && vite build --config vite.standalone.config.ts && node scripts/check-standalone-build.mjs && vite build --config vite.standalone.config.ts --mode offline && node scripts/check-offline-build.mjs && vite build --config vite.standalone.config.ts --mode live && node scripts/check-offline-build.mjs live && node scripts/build-live-engine.mjs",
     "preview": "vite preview",
-    "check": "npm run lint:design && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && npm run test:rich-screenshot && npm run test:bundle-budget",
+    "check": "npm run check:rich-three && npm run lint:design && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && npm run test:rich-screenshot && npm run test:bundle-budget",
+    "check:rich-three": "node scripts/build-rich-three.mjs --check",
     "lint:design": "node --test scripts/check-design.test.mjs && node scripts/check-design.mjs",
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
     "test": "vitest run",
     "test:bundle-budget": "node --test scripts/check-bundle-budget.test.mjs",
     "test:rich-screenshot": "node --test scripts/lib/rich-screenshot.test.mjs scripts/lib/rich-screenshot-paths.test.mjs",
     "generate:pwa-assets": "node scripts/generate-pwa-assets.mjs",
+    "generate:rich-three": "node scripts/build-rich-three.mjs",
     "screenshot:rich": "node scripts/screenshot-rich-scenario.mjs",
     "screenshot:rich-gallery": "node scripts/screenshot-rich-gallery.mjs"
   },
@@ -36,6 +38,7 @@
     "qrcode": "^1.5.4",
     "svelte": "5.56.8",
     "tailwind-merge": "3.5.0",
+    "three": "0.187.0",
     "yaml": "2.8.3"
   },
   "devDependencies": {

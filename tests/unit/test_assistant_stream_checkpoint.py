@@ -132,12 +132,20 @@ class _Case:
 def case() -> _Case:
     events = _EventStore()
     row = SimpleNamespace(
-        status=DirectTurnStatus.RUNNING.value, cancel_requested_at=None, attempt_count=1
+        request_id="request-checkpoint",
+        conversation_id="conv-checkpoint",
+        session_id="sess-checkpoint",
+        status=DirectTurnStatus.RUNNING.value,
+        cancel_requested_at=None,
+        attempt_count=1,
+        updated_at=datetime.now(UTC),
     )
     store = SimpleNamespace(
         has_fence=AsyncMock(return_value=True),
         checkpoint=AsyncMock(return_value=row),
         get=AsyncMock(return_value=row),
+        # Every fenced turn moves its claimed request to running before inference.
+        mark_running=AsyncMock(return_value=row),
         mark_terminal=AsyncMock(return_value=row),
         settle_transient_failure=AsyncMock(
             return_value=SimpleNamespace(status=DirectTurnStatus.RECOVERABLE.value)

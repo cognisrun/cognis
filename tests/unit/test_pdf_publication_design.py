@@ -101,7 +101,11 @@ def test_print_summary_grid_and_short_table_pagination():
                     "variant": "summary",
                     "items": [{"label": f"Metric {i}", "value": f"${i}"} for i in range(6)],
                 },
-                {"type": "markdown", "content": "\n\n".join(["A measured observation. " * 8] * 8)},
+                {
+                    "type": "markdown",
+                    "content": "Cost center `cc_042`.\n\n"
+                    + "\n\n".join(["A measured observation. " * 8] * 8),
+                },
                 {
                     "type": "table",
                     "title": "Accelerator costs",

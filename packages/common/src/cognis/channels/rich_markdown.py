@@ -13,9 +13,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from cognis.core.deliverable_links import DeliverableViewLink
 from cognis.rendering.rich_pages import (
     LIVE_BLOCK_STATIC_NOTES,
+    is_query_gallery,
     live_block_static_note,
     rich_export_blocks,
 )
+from cognis.rendering.rich_step_timer import describe_step_timer
 from cognis.rendering.rich_video import parse_video_source, video_empty_note, video_link_label
 from cognis.rendering.rich_visuals import (
     chart_trend_text,
@@ -356,11 +358,13 @@ def _render_block(
             parts.append(_markdown_or_plain(content, context))
         if block_type in {"dashboard", "status_grid"}:
             parts.extend(_render_named_items(block, context=context))
-    elif block_type in _ITEM_CONTAINER_TYPES:
+    elif block_type in _ITEM_CONTAINER_TYPES and not is_query_gallery(block):
         if heading:
             parts.append(heading)
         if content:
             parts.append(_markdown_or_plain(content, context))
+        # Explicit children first, then items, as the viewer and HTML export order them.
+        parts.extend(_render_block(child, context=context, depth=depth + 1) for child in children)
         items = _objects(block.get("items") or block.get("data") or block.get("entries"))
         for index, item in enumerate(items, start=1):
             item = dict(item)
@@ -441,6 +445,23 @@ def _render_block(
         if heading:
             parts.append(heading)
         parts.extend(_render_timeline(block, context=context))
+    elif block_type == "step_timer":
+        if heading:
+            parts.append(heading)
+        timer = describe_step_timer(block, context.language)
+        if timer.summary:
+            parts.append(timer.summary)
+        if timer.lines:
+            parts.append(
+                _ordered_list(
+                    [
+                        f"{line.label} — {line.meta}{f': {line.sub}' if line.sub else ''}"
+                        for line in timer.lines
+                    ]
+                )
+            )
+        if timer.total:
+            parts.append(f"{timer.total_label} {timer.total}")
     elif block_type == "day_agenda":
         if heading:
             parts.append(heading)

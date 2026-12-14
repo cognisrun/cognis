@@ -787,11 +787,12 @@ class Scheduler:
                 agent_row = await get_agent(db, sched.agent_id)
             if agent_row is None:
                 raise ValueError(f"Agent '{sched.agent_id}' not found for schedule")
-            await get_attached_skill_workflow_source(
+            source = await get_attached_skill_workflow_source(
                 session_factory=self._db_session,
                 owner_email=sched.created_by,
                 agent=agent_row,
                 skill_id=str(sched.skill_id),
+                project_id=sched.project_id,
             )
             created_workflow = await materialize_skill_workflow(
                 session_factory=self._db_session,
@@ -800,6 +801,7 @@ class Scheduler:
                 lifecycle="ephemeral",
                 composition_source="manual",
                 composition_intent=fields["description"] or fields["title"],
+                source=source,
             )
             workflow_id = created_workflow.workflow_id
             created_workflow_id = created_workflow.workflow_id
@@ -1132,11 +1134,12 @@ class Scheduler:
                     agent_row = await get_agent(db, sched.agent_id)
                 if agent_row is None:
                     raise ValueError(f"Agent '{sched.agent_id}' not found for schedule")
-                await get_attached_skill_workflow_source(
+                source = await get_attached_skill_workflow_source(
                     session_factory=self._db_session,
                     owner_email=sched.created_by,
                     agent=agent_row,
                     skill_id=str(skill_id),
+                    project_id=sched.project_id,
                 )
                 created_workflow = await materialize_skill_workflow(
                     session_factory=self._db_session,
@@ -1145,6 +1148,7 @@ class Scheduler:
                     lifecycle="ephemeral",
                     composition_source="manual",
                     composition_intent=str(description or title),
+                    source=source,
                 )
                 workflow_id = created_workflow.workflow_id
                 created_workflow_id = created_workflow.workflow_id

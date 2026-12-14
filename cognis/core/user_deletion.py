@@ -42,12 +42,17 @@ from cognis.store.models import (
     KnowledgebaseArtifactRow,
     KnowledgebaseGrantRow,
     KnowledgebaseRow,
+    PackageAudienceRow,
+    PackageConfigurationRow,
+    PackagePlanRow,
     ProjectAgentRow,
     ProjectGrantRow,
     ProjectKnowledgebaseRow,
     ProjectRow,
     ProjectWorkflowRow,
     RecordingRow,
+    SkillRow,
+    SkillShareRow,
     User,
     WorkflowRow,
 )
@@ -97,9 +102,21 @@ OWNER_COLUMNS_WITHOUT_FK: frozenset[tuple[str, str]] = frozenset(
         ("llm_provider_auth_sessions", "owner_email"),
         ("llm_providers", "owner_email"),
         ("model_routing", "owner_email"),
+        # A person's package setups; their ledger rows and claims go with them by
+        # foreign key, and plans (which may outlive a removed setup) by owner.
+        # A person's got records; project and instance audience refs never match an
+        # email. Their projected skill shares go as shares with the person.
+        ("package_audiences", "audience_ref"),
+        ("package_claims", "owner_email"),
+        ("package_configurations", "owner_email"),
+        ("package_plans", "owner_email"),
         ("secrets", "user_email"),
         ("sessions", "user_email"),
         ("signal_destination_policies", "user_email"),
+        # Shares of someone else's skill with the person; project and instance
+        # audience IDs never match an email. Shares of the person's own skills
+        # go with the skills by foreign key.
+        ("skill_shares", "audience_id"),
         # Owner-scope snapshots name the owner; project and instance scope IDs never match.
         ("storage_usage_daily", "scope_id"),
         ("tts_cache", "owner_email"),
@@ -130,6 +147,12 @@ KEPT_ATTRIBUTION_COLUMNS: frozenset[tuple[str, str]] = frozenset(
         ("feedback_submissions", "sender_email"),
         ("feedback_threads", "author_id"),
         ("llm_provider_auth_sessions", "actor_email"),
+        # Who made a package available to a project or everyone.
+        ("package_audiences", "granted_by"),
+        # Releases stay for the people who got them, and a publisher ID is never
+        # reused, so another person cannot publish updates under it.
+        ("package_publishers", "user_email"),
+        ("package_versions", "published_by"),
         ("step_profiles", "updated_by"),
         ("task_revision_receipts", "actor_email"),
         ("users", "disabled_by"),
@@ -162,6 +185,7 @@ ACCESS_TABLES: frozenset[str] = frozenset(
         "feedback_shares",
         "knowledgebase_grants",
         "project_grants",
+        "skill_shares",
     }
 )
 
@@ -302,6 +326,14 @@ async def shared_dependents(session: AsyncSession, email: str) -> dict[str, int]
             KnowledgebaseGrantRow.revoked_at.is_(None),
             KnowledgebaseGrantRow.grantee_user_email != email,
         ),
+        "skill_shares": _count_of(
+            SkillShareRow,
+            SkillShareRow.skill_id.in_(
+                sa.select(SkillRow.skill_id).where(SkillRow.owner_email == email)
+            ),
+            SkillShareRow.revoked_at.is_(None),
+            sa.or_(SkillShareRow.audience_id.is_(None), SkillShareRow.audience_id != email),
+        ),
         "artifact_agent_grants": _count_of(
             ArtifactGrantRow,
             ArtifactGrantRow.owner_email == email,
@@ -410,6 +442,7 @@ async def delete_user_data(
             "Other people or projects still depend on this user's content",
             {"blocking": blocking},
         )
+    await _end_package_audiences(session, email)
     # Recordings first: tombstoning the family stops playback links and fences writers.
     for recording_id in list(
         await session.scalars(
@@ -497,6 +530,67 @@ async def delete_user_data(
         )
     )
     return deleted
+
+
+async def _end_package_audiences(session: AsyncSession, email: str) -> None:
+    """End the user's got records through the package removal path.
+
+    Under the fences of every package the user has a record, setup or plan in, a
+    plan still applying blocks the deletion like any other dependent. The user's
+    own setups go with them, so they do not hold a got record in use.
+    """
+    from cognis.core.packages.audiences import end_audiences
+    from cognis.core.packages.planner import PackageError
+    from cognis.store.package_fences import lock_package
+
+    audiences = list(
+        await session.scalars(
+            sa.select(PackageAudienceRow).where(
+                PackageAudienceRow.audience_type == "user",
+                PackageAudienceRow.audience_ref == email,
+                PackageAudienceRow.removed_at.is_(None),
+            )
+        )
+    )
+    packages = {audience.package_id for audience in audiences}
+    packages.update(
+        await session.scalars(
+            sa.select(PackageConfigurationRow.package_id).where(
+                PackageConfigurationRow.owner_email == email
+            )
+        )
+    )
+    packages.update(
+        await session.scalars(
+            sa.select(PackagePlanRow.package_id).where(PackagePlanRow.owner_email == email)
+        )
+    )
+    for package_id in sorted(packages):
+        await lock_package(session, package_id)
+    applying = await _count(
+        session,
+        _count_of(
+            PackagePlanRow,
+            PackagePlanRow.owner_email == email,
+            PackagePlanRow.status == "applying",
+        ),
+    )
+    if applying:
+        raise UserDeletionError(
+            409,
+            "user_data_shared",
+            "Other people or projects still depend on this user's content",
+            {"blocking": {"applying_package_plans": applying}},
+        )
+    try:
+        await end_audiences(session, audiences, leaving_owner=email)
+    except PackageError as exc:
+        raise UserDeletionError(
+            409,
+            "user_data_shared",
+            "Other people or projects still depend on this user's content",
+            {"blocking": {"package_setups": (exc.details or {}).get("configurations", 1)}},
+        ) from exc
 
 
 def feedback_subject_references() -> list[tuple[sa.Table, sa.Column[Any]]]:

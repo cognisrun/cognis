@@ -26,12 +26,14 @@ from cognis.core.context_projection import ContextProjectionPolicy, tool_call_si
 from cognis.core.tool_exposure import LLMApiMode, ToolDiscoveryMode, ToolExposureContract
 from cognis.core.tool_output_store import SavedToolOutput
 from cognis.models.agent import AgentDefinition, AgentLLMConfig
+from cognis.models.artifact import ArtifactKind, AttachmentRef
 from cognis.models.config import ModelInfo
 from cognis.models.deliverable import Deliverable
 from cognis.models.session import ReasoningReportResult
 from cognis.models.tool import ToolResult
 from cognis.models.workflow import StepDefinition
 from cognis.providers.guardrails.errors import IntarisHTTPError
+from cognis.providers.llm.errors import FastModeFallbackRequired
 from cognis.providers.llm.message_projection import project_messages_for_provider
 from tests.unit.test_agent_loop import (
     _FakeContextAssembler,
@@ -561,6 +563,14 @@ async def _run_replica_turn(
     delegated_max_steps: int | None = None,
     workspace_root: str | None = None,
     executor: Any = None,
+    user_message_metadata: dict[str, Any] | None = None,
+    llm_stream_max_retries: int | None = None,
+    continuation_message: str | None = None,
+    is_retry: bool = False,
+    attachment_context: str | None = None,
+    attachment_notice: str | None = None,
+    user_attachments: list[Any] | None = None,
+    consume_boundary_batch: Any = None,
 ) -> tuple[Any, list[dict[str, Any]], list[str]]:
     """Run one direct turn on a freshly started replica: empty memory, no Redis.
 
@@ -596,6 +606,11 @@ async def _run_replica_turn(
         session_lock=SessionLock(),
         pause_waiter=PauseWaiter(),
         tool_output_store=_ToolOutputStore(),
+        **(
+            {"default_llm_stream_max_retries": llm_stream_max_retries}
+            if llm_stream_max_retries is not None
+            else {}
+        ),
     )
     compactions: list[str] = []
 
@@ -626,12 +641,18 @@ async def _run_replica_turn(
             ),
             policy=CHAT_POLICY,
             user_message=text,
-            user_attachments=[],
+            user_message_metadata=user_message_metadata,
+            user_attachments=user_attachments or [],
+            attachment_context=attachment_context,
+            attachment_notice=attachment_notice,
+            consume_boundary_batch=consume_boundary_batch,
             system_initiated=False,
             turn_id=turn_id,
             workspace_root=workspace_root,
             workspace_root_explicit=workspace_root is not None,
             executor_connection=executor,
+            is_retry=is_retry or continuation_message is not None,
+            timeout_continuation_message=continuation_message,
         ),
         on_context_usage=on_context_usage,
     )
@@ -724,6 +745,372 @@ async def test_after_a_restart_a_cold_turn_start_uses_the_recorded_calibration(
     assert output is not None and output.error is None
     # Every usage frame carries the projection thresholds.
     assert all(frame["context_projection_policy"] for frame in [*warm_frames, *frames])
+
+
+@pytest.mark.asyncio
+async def test_controller_instruction_is_sent_once_and_keeps_its_place_in_the_next_turn() -> None:
+    """Production: managed-channel instructions carry metadata without a timestamp.
+    The live request held the recorded message and a second, timestamped copy;
+    the next turn replayed only the recorded one, so every later message moved up
+    and the provider cache was rewritten from there."""
+
+    intaris = _ReplicaIntaris([])
+    llm = _UnderestimatingTokenizerLLM()
+    instruction = "Summarize the release blockers."
+    await _run_replica_turn(
+        intaris,
+        llm,
+        turn_id="turn_instruction",
+        text=instruction,
+        user_message_metadata={
+            "source": "controller_instruction",
+            "private_controller_instruction": True,
+            "memory_eligible": False,
+        },
+    )
+    previous = project_messages_for_provider(
+        llm.requests[-1], provider=SimpleNamespace(config={"preset": "anthropic"}), llm_api="chat"
+    ).messages
+    first_of_next_turn = len(llm.requests)
+    await _run_replica_turn(intaris, llm, turn_id="turn_next", text="Status?")
+    assert len(llm.requests) > first_of_next_turn
+    following = project_messages_for_provider(
+        llm.requests[first_of_next_turn],
+        provider=SimpleNamespace(config={"preset": "anthropic"}),
+        llm_api="chat",
+    ).messages
+
+    assert sum(instruction in str(item.get("content")) for item in previous) == 1
+    assert following[: len(previous)] == previous
+
+
+class _FailsOnceLLM(_UnderestimatingTokenizerLLM):
+    """The first stream fails with ``failure``; every later one answers."""
+
+    def __init__(self, failure: Exception) -> None:
+        super().__init__()
+        self.failure = failure
+
+    async def stream_generate(
+        self, messages: list[dict[str, Any]], **kwargs: Any
+    ) -> AsyncIterator[dict[str, Any]]:
+        if not self.requests:
+            self.requests.append([dict(message) for message in messages])
+            raise self.failure
+        async for chunk in super().stream_generate(messages, **kwargs):
+            yield chunk
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError("provider returned an internal error"),
+        FastModeFallbackRequired(provider_id="anthropic", model_id="claude-test", reason="tier"),
+    ],
+    ids=["model-error-continuation", "fast-mode-fallback"],
+)
+async def test_a_turn_recovered_from_a_failed_request_keeps_its_place_in_the_next_turn(
+    failure: Exception,
+) -> None:
+    """Production: recovery records a notice that replay renders, but the
+    recovered request did not carry it. The next turn inserted the notice before
+    the continuation prompt and the provider cache was rewritten from there."""
+
+    intaris = _ReplicaIntaris([])
+    llm = _FailsOnceLLM(failure)
+    await _run_replica_turn(
+        intaris, llm, turn_id="turn_failed", text="Check the build.", llm_stream_max_retries=0
+    )
+    assert len(llm.requests) == 2
+    previous = project_messages_for_provider(
+        llm.requests[-1], provider=SimpleNamespace(config={"preset": "anthropic"}), llm_api="chat"
+    ).messages
+    first_of_next_turn = len(llm.requests)
+    await _run_replica_turn(intaris, llm, turn_id="turn_next", text="Status?")
+    assert len(llm.requests) > first_of_next_turn
+    following = project_messages_for_provider(
+        llm.requests[first_of_next_turn],
+        provider=SimpleNamespace(config={"preset": "anthropic"}),
+        llm_api="chat",
+    ).messages
+
+    assert following[: len(previous)] == previous
+
+
+@pytest.mark.asyncio
+async def test_a_continued_turn_keeps_its_directive_in_the_next_turn() -> None:
+    """Production: after a mid-turn compaction the continued turn is sent with a
+    system-role directive in place of the user message. Nothing recorded it, so
+    the next turn dropped it and rewrote the provider cache from that point. The
+    turn is continued twice, so each recorded directive must replay in place."""
+
+    directive = "Internal controller recovery: continue from the saved summary."
+    intaris = _ReplicaIntaris([])
+    llm = _UnderestimatingTokenizerLLM()
+    await _run_replica_turn(intaris, llm, turn_id="turn_first", text="Check the build.")
+    await _run_replica_turn(
+        intaris,
+        llm,
+        turn_id="turn_first",
+        text="Check the build.",
+        continuation_message=directive,
+    )
+    await _run_replica_turn(
+        intaris,
+        llm,
+        turn_id="turn_first",
+        text="Check the build.",
+        continuation_message=directive,
+    )
+    previous = project_messages_for_provider(
+        llm.requests[-1], provider=SimpleNamespace(config={"preset": "anthropic"}), llm_api="chat"
+    ).messages
+    first_of_next_turn = len(llm.requests)
+    await _run_replica_turn(intaris, llm, turn_id="turn_next", text="Status?")
+    assert len(llm.requests) > first_of_next_turn
+    following = project_messages_for_provider(
+        llm.requests[first_of_next_turn],
+        provider=SimpleNamespace(config={"preset": "anthropic"}),
+        llm_api="chat",
+    ).messages
+
+    assert any(directive in str(item.get("content")) for item in previous)
+    assert following[: len(previous)] == previous
+
+
+def _native_envelope(call_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """The native Anthropic envelope recorded on the first call of a response."""
+
+    from cognis.providers.llm.anthropic.contracts import AnthropicNativeEnvelope
+
+    return AnthropicNativeEnvelope(
+        native_blocks=({"type": "tool_use", "id": call_id, "name": "bash", "input": arguments},),
+        stop_reason="tool_use",
+        stop_details={},
+        usage={},
+        pending_client_message_id=None,
+        pending_server_message_id=None,
+        bundle_fingerprint="bundle",
+        provider_fingerprint="chain",
+        model_fingerprint="claude-test",
+        thinking_fingerprint="none",
+    ).to_dict()
+
+
+def _interrupted_native_call() -> dict[str, Any]:
+    """A native Anthropic tool call whose result was never recorded."""
+
+    arguments = {"command": "make test"}
+    return {
+        "type": "tool_call",
+        "data": {
+            "call_id": "call_interrupted",
+            "name": "bash",
+            "arguments": arguments,
+            "turn_id": "turn_first",
+            "anthropic_native_envelope": _native_envelope("call_interrupted", arguments),
+            "native_batch_replay_version": 1,
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True], ids=["turn-start", "queued-mid-turn"])
+async def test_a_voice_note_transcript_and_notice_stay_in_the_next_turn(queued: bool) -> None:
+    """A model without audio input gets a voice note's transcript and the
+    unsupported-attachment notice. Both must replay as sent on the next turn,
+    or the model loses the transcript and the provider cache is rewritten."""
+
+    from cognis.core.message_envelope import render_user_event_content
+    from cognis.providers.llm.anthropic.integration import _convert_messages
+
+    transcript = (
+        '<attachment_context trust="untrusted">\nTranscript of voice.m4a:\n'
+        "Ship the release on Friday.\n</attachment_context>"
+    )
+    notice = "The current model cannot read some attachments natively: voice.m4a"
+    metadata = {"ts": "2026-01-05T10:00:00Z", "author": {"name": "Alice"}}
+    voice = AttachmentRef(
+        artifact_id="art-voice",
+        kind=ArtifactKind.AUDIO,
+        mime_type="audio/mp4",
+        filename="voice.m4a",
+        size_bytes=2048,
+    )
+    intaris = _ReplicaIntaris([])
+    llm = _ToolOnlyFirstLLM()
+    if queued:
+        delivered = False
+
+        async def consume_boundary_batch(reason: str) -> list[dict[str, Any]]:
+            nonlocal delivered
+            if reason == "before_first_model_call" or delivered:
+                return []
+            delivered = True
+            return [
+                {
+                    "content": "Here is my note.",
+                    "attachments": [voice.model_dump(mode="json")],
+                    "attachment_context": transcript,
+                    "attachment_notice": notice,
+                    "system_initiated": False,
+                    "follow_up": None,
+                },
+                # Absorbed together: the notice stays between the two messages.
+                {
+                    "content": "Also update the docs.",
+                    "attachments": [],
+                    "system_initiated": False,
+                    "follow_up": None,
+                },
+            ]
+
+        await _run_replica_turn(
+            intaris,
+            llm,
+            turn_id="turn_voice",
+            text="Check the build.",
+            user_message_metadata=metadata,
+            consume_boundary_batch=consume_boundary_batch,
+        )
+        assert delivered
+    else:
+        await _run_replica_turn(
+            intaris,
+            llm,
+            turn_id="turn_voice",
+            text="Here is my note.",
+            user_message_metadata=metadata,
+            attachment_context=transcript,
+            attachment_notice=notice,
+            user_attachments=[voice],
+        )
+
+    def wire(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        projected = project_messages_for_provider(
+            messages, provider=SimpleNamespace(config={"preset": "anthropic"}), llm_api="chat"
+        ).messages
+        return _convert_messages(projected)[1]
+
+    assert len(llm.requests) == 2
+    voice_turn = [wire(request) for request in llm.requests]
+    first_of_next_turn = len(llm.requests)
+    await _run_replica_turn(
+        intaris,
+        llm,
+        turn_id="turn_next",
+        text="And the changelog?",
+        user_message_metadata={**metadata, "ts": "2026-01-05T10:01:00Z"},
+    )
+    following = wire(llm.requests[first_of_next_turn])
+
+    def blocks(message: dict[str, Any]) -> list[Any]:
+        content = message["content"]
+        return [{"type": "text", "text": content}] if isinstance(content, str) else content
+
+    def shape(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
+        return [
+            (m["role"], [str(b.get("text", b.get("type")))[:50] for b in blocks(m)])
+            for m in messages
+        ]
+
+    for request in voice_turn:
+        assert following[: len(request) - 1] == request[:-1], (shape(request), shape(following))
+        last = blocks(request[-1])
+        assert following[len(request) - 1]["role"] == request[-1]["role"], (
+            shape(request),
+            shape(following),
+        )
+        assert blocks(following[len(request) - 1])[: len(last)] == last
+    sent = json.dumps(following)
+    assert sent.count("Ship the release on Friday.") == 1
+    assert sent.count(notice) == 1
+
+    # Summaries see the message, not the transcript.
+    voice_event = next(
+        event
+        for event in intaris.events
+        if event["type"] == "user_message"
+        and event["data"].get("content", "").startswith("Here is my note.")
+    )
+    assert "Ship the release on Friday." not in render_user_event_content(voice_event["data"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_notice", [False, True], ids=["calls-only", "notice-at-resume"])
+async def test_a_turn_resumed_after_an_interrupted_call_keeps_its_place_in_the_next_turn(
+    with_notice: bool,
+) -> None:
+    """Production (a controller restart during a native tool call): the call has
+    no result. The resumed attempt sent that batch as interrupted evidence, after
+    the notices recorded at its start and before its own calls. The next turn
+    replayed the resumed calls inside the interrupted batch and the notices
+    after them, which rewrote the provider cache from there."""
+
+    notice = {
+        "type": "developer_message",
+        "data": {
+            "content": "Assigned executors changed.",
+            "source": "executor_pool_reminder",
+            "role": "developer",
+            "turn_id": "turn_first",
+            "context_injection": True,
+            "replayable": True,
+            "visibility": "agent_context",
+        },
+    }
+    intaris = _ReplicaIntaris(
+        [
+            {
+                "type": "user_message",
+                "data": {"content": "Check the build.", "turn_id": "turn_first"},
+            },
+            _interrupted_native_call(),
+            *([notice] if with_notice else []),
+        ]
+    )
+    llm = _ToolOnlyFirstLLM()
+    await _run_replica_turn(
+        intaris, llm, turn_id="turn_first", text="Check the build.", is_retry=True
+    )
+    from cognis.providers.llm.anthropic.integration import _convert_messages
+
+    def wire(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        projected = project_messages_for_provider(
+            messages, provider=SimpleNamespace(config={"preset": "anthropic"}), llm_api="chat"
+        ).messages
+        return _convert_messages(projected)[1]
+
+    assert len(llm.requests) == 2
+    resumed = [wire(request) for request in llm.requests]
+    # The test LLM streams chat-shaped calls; a native Anthropic response also
+    # records its envelope on the first call, as production did.
+    resumed_call = next(
+        event
+        for event in intaris.events
+        if event["type"] == "tool_call" and event["data"]["call_id"] == "call_status"
+    )
+    resumed_call["data"] = {
+        **resumed_call["data"],
+        "anthropic_native_envelope": _native_envelope("call_status", {"command": "status"}),
+        "native_batch_replay_version": 1,
+    }
+    first_of_next_turn = len(llm.requests)
+    await _run_replica_turn(intaris, llm, turn_id="turn_next", text="Status?")
+    following = wire(llm.requests[first_of_next_turn])
+
+    def blocks(message: dict[str, Any]) -> list[Any]:
+        content = message["content"]
+        return [{"type": "text", "text": content}] if isinstance(content, str) else content
+
+    # Anthropic merges same-role neighbours, so the next request may extend the
+    # last message of an earlier one with further blocks.
+    for request in resumed:
+        assert following[: len(request) - 1] == request[:-1]
+        last = blocks(request[-1])
+        assert following[len(request) - 1]["role"] == request[-1]["role"]
+        assert blocks(following[len(request) - 1])[: len(last)] == last
 
 
 class _FallbackServedLLM(_UnderestimatingTokenizerLLM):

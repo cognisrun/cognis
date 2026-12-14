@@ -34,8 +34,10 @@
     type SkillFormState,
     type SkillToolFormItem
   } from '$lib/skills';
+  import SkillSharing from '$lib/components/skills/SkillSharing.svelte';
   import Badge from '$lib/components/ui/Badge.svelte';
   import Button from '$lib/components/ui/Button.svelte';
+  import { auth } from '$lib/stores/auth';
   import BlockingDialog from '$lib/components/ui/BlockingDialog.svelte';
   import Tooltip from '$lib/components/ui/Tooltip.svelte';
   import { confirmAction } from '$lib/stores/confirm';
@@ -94,6 +96,10 @@
   const canDeleteSkill = $derived(Boolean(allowManage && manageableSkill));
   const canResetSkill = $derived(Boolean(allowManage && skill?.is_system));
   const canExportSkill = $derived(Boolean(allowManage && skill));
+  // Only the person who owns a skill shares it; viewers cannot change anything.
+  const canShareSkill = $derived(Boolean(
+    skill?.owner_email && skill.owner_email === $auth.user?.email && $auth.user?.role !== 'viewer'
+  ));
   const canRestoreVersions = $derived(Boolean(allowManage && manageableSkill));
   const currentVersion = $derived(skill?.current_version ?? null);
   const savedSteps = $derived(
@@ -793,6 +799,10 @@
           </div>
         </div>
       </section>
+
+      {#if canShareSkill && skill}
+        <SkillSharing skillId={skill.skill_id} skillName={skill.name} />
+      {/if}
     {:else}
       <section class="space-y-4 rounded-2xl border border-separator bg-canvas/70 p-4">
         <div class="grid gap-4 md:grid-cols-2">

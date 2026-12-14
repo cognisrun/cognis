@@ -35,7 +35,15 @@ export const embeddedDocsMeta: DocMeta[] = [
     description: 'Set up shared agent state, open loops, and deterministic checks.',
     category: 'workspace',
     sourcePath: 'docs/guide/journal.md',
-    relatedSlugs: ['schedules', 'tools-and-skills', 'rich-deliverables']
+    relatedSlugs: ['packages', 'schedules', 'tools-and-skills', 'rich-deliverables']
+  },
+  {
+    slug: 'packages',
+    title: 'Packages and apps',
+    description: 'Set up bundled packages such as Journal, review their plans and manage the apps they create.',
+    category: 'workspace',
+    sourcePath: 'docs/guide/packages.md',
+    relatedSlugs: ['journal', 'tools-and-skills', 'schedules']
   },
   {
     slug: 'speech',
@@ -355,6 +363,7 @@ export const ONBOARDING_DOC_SLUGS = [
   'ha-e2e',
   'tools-and-skills',
   'content-and-sharing',
+  'packages',
   'journal',
   'work-feedback',
   'rich-deliverables',

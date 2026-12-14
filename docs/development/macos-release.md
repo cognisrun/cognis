@@ -1,8 +1,10 @@
 # macOS companion packaging
 
-The app is built from the same committed source as its bundled web UI. The
-companion version is `apps/apple/VERSION`. Tag builds also check that the web
-version in `ui/package.json` matches the controller, common, and executor versions.
+The app is built from the same committed source as its bundled web UI and ships
+in every project release `v<version>`, at that same version. There are no
+Mac-only releases or `macos-v` tags. `apps/apple/VERSION` equals the project
+version; release builds check it against `ui/package.json`, the controller,
+common, and executor versions, and the release tag.
 `COGNIS_APP_BUILD` is an explicit positive build number (CI uses its run number).
 
 ## Development
@@ -80,12 +82,11 @@ After signed assets have actually been released:
 
 ```sh
 python3 packaging/homebrew/generate_cask.py --assets dist \
-  --release-tag "macos-v${VERSION}" --web-version "$WEB_VERSION" \
+  --release-tag "v${VERSION}" --web-version "$VERSION" \
   --verify-downloads --output /path/to/task-owned-tap-worktree/Casks/cognis.rb
 ```
 
-Read `VERSION` from `apps/apple/VERSION` and `WEB_VERSION` from `ui/package.json`
-at the release tag. The generator requires both local DMGs, matching provenance and actual hashes,
+Read `VERSION` from `apps/apple/VERSION` at the release tag. The generator requires both local DMGs, matching provenance and actual hashes,
 then downloads immutable versioned public URLs and verifies them before writing.
 Synthetic fixtures live only in unit tests. Do not commit a cask before this gate,
 publish development artifacts as release assets, use `--no-quarantine`, or bypass

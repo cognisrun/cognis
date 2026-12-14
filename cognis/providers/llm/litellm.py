@@ -1588,7 +1588,7 @@ def _metadata_floor_for_model(model_id: str) -> dict[str, int] | None:
             "max_input_tokens": 922_000,
             "max_output_tokens": 128_000,
         }
-    if normalized in {"gpt-6.2-astra", "gpt-6.2-sol"}:
+    if normalized in {"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"}:
         return {
             "context_window": 1_050_000,
             "max_context_window": 1_050_000,
@@ -2351,6 +2351,8 @@ def _looks_like_openai_apply_patch_model(model_name: str) -> bool:
             "openai/gpt-6-luna",
             "gpt-6.2-sol",
             "openai/gpt-6.2-sol",
+            "gpt-6.3-astra",
+            "openai/gpt-6.3-astra",
         )
     )
 
@@ -4698,13 +4700,14 @@ class LiteLLMProvider:
             "gpt-6.1-terra",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
+            "gpt-6.3-astra",
         }:
             openai_catalog_info = codex_catalog_model_info(model_id)
             if openai_catalog_info is not None:
                 merged.update(openai_catalog_info)
-                if model_id == "gpt-6.1-terra":
-                    # Terra's Codex catalog includes the Codex-only "ultra"
-                    # effort; the direct OpenAI API documents efforts through "max".
+                if model_id in {"gpt-6.1-terra", "gpt-6.3-astra"}:
+                    # The Codex catalog includes the Codex-only "ultra" effort;
+                    # the direct OpenAI API documents efforts through "max".
                     merged["reasoning_efforts"] = ["low", "medium", "high", "xhigh", "max"]
 
         ollama_live: dict[str, Any] = {}

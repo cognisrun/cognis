@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import posixpath
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
@@ -270,6 +270,14 @@ class ResolvedSkill(BaseModel):
     auto_load: bool = False  # Internal legacy flag: attached to all agents
     attached: bool = False
     auto_load_instructions: bool = False
+    # Shared with the turn's work project, so the prompt catalog lists it like
+    # an attached skill.
+    project_shared: bool = False
+    # Reached through any share (person, project, everyone): its catalog text
+    # was written by someone else and is rendered as untrusted data.
+    shared: bool = False
+    # Installed from an app (``origin="package"`` in the catalog); always shared.
+    package: bool = False
 
 
 class ResolvedSkillSet(BaseModel):
@@ -357,3 +365,30 @@ class AgentSkillRef(BaseModel):
     skill_id: str
     enabled: bool = True
     auto_load_instructions: bool = False
+
+
+SkillShareAudience = Literal["user", "project", "instance"]
+
+
+class SkillShare(BaseModel):
+    """An active grant that lets a person, a project or everyone use a skill."""
+
+    share_id: str
+    skill_id: str
+    audience_type: SkillShareAudience
+    audience_id: str | None = None
+    audience_label: str
+    granted_by: str
+    granted_at: datetime
+
+
+class ProjectSkill(BaseModel):
+    """A skill shared with a project, as its members see it."""
+
+    skill_id: str
+    name: str
+    description: str | None = None
+    owner_email: str | None = None
+    share_id: str
+    granted_by: str
+    granted_at: datetime

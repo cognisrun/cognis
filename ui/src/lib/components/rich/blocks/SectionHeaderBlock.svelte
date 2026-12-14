@@ -2,6 +2,7 @@
   import { renderInlineMarkdown } from '$lib/markdown';
   import { blockText, blockTitle, type RichBlock } from '$lib/rich-deliverable';
   import { blockSpan, blockSurface, blockTone } from '../block-helpers';
+  import RichSectionLink from '../RichSectionLink.svelte';
   import RichTitleLead from '../RichTitleLead.svelte';
   import { getTitleIcon } from '../title-icon';
 
@@ -30,6 +31,7 @@
     {#if blockText(block, 'subtitle')}<p>{@html renderInlineMarkdown(blockText(block, 'subtitle'))}</p>{/if}
   </div>
   {#if status}<strong class="rich-status-pill tone-{tone}">{@html renderInlineMarkdown(status)}</strong>{/if}
+  {#if blockTitle(block)}<RichSectionLink link={block.link} />{/if}
 </header>
 
 <style>
@@ -78,10 +80,8 @@
     background: var(--rich-tone-bg, var(--rich-tone-neutral-bg));
     color: var(--rich-tone-fg, var(--rich-tone-neutral-fg));
     padding: .32rem .65rem;
-    font-size: var(--rich-fs-2xs);
+    font-size: var(--rich-fs-xs);
     font-weight: var(--rich-fw-bold);
-    letter-spacing: var(--rich-ls-wide);
-    text-transform: uppercase;
     white-space: nowrap;
   }
 </style>

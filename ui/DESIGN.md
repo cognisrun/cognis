@@ -86,6 +86,17 @@ scroller to the top, instantly with reduced motion, and focuses the new page's h
 only the header wash (full-bleed, from the very top edge, fading into the page), the active tab, eyebrows,
 links, buttons and focus rings, never the page or card surfaces.
 
+Rich labels and cards (every presentation and export): labels (metric, section eyebrow, key/value, table header)
+are sentence case, 14px (`--rich-fs-label`, `max(.875rem, 14px)`: the app's root is 14px), weight 550, in
+the secondary text colour, with no tracking and no `text-transform`; the accent is not a label colour. Eyebrows
+keep the accent and their uppercase. Monospace is for code and identifiers, never for `th`, badges or labels.
+Page tabs are pills (selected: raised surface, accent ink). A metric is a surface card with `--shadow-surface`
+and no border, its tone a dot before the label; its value is sized against the card (`cqi`), never wraps, and
+a trailing unit is a smaller suffix. Dashboard blocks sit 28px apart on the canvas, section titles are 21px
+semibold and tables, charts and cards are borderless surfaces. Take every colour, shadow and radius from the
+palette tokens: `--shadow-surface` (the soft card elevation) is defined for each family and mode, and Paper's flat
+`--shadow-card: none` does not apply to it. Static exports keep their own light/dark handling.
+
 The Details toggle (`DocumentDetailsToggle`, exported from `components/document`) is an info icon immediately
 left of close. It is always visible on a desktop (the sidebar has no collapse button of its own then); on a phone it is in the resting header and in the capsule
 only while the data is stale (amber badge) or failed (red badge), where a press opens Live status; otherwise

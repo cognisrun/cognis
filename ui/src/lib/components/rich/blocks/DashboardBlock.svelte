@@ -4,6 +4,7 @@
   import { blockTone, deltaText, objectList, valueText } from '../block-helpers';
   import RichBlockList from '../RichBlockList.svelte';
   import RichIcon from '../RichIcon.svelte';
+  import RichEmptyState from '../RichEmptyState.svelte';
 
   export let block: RichBlock;
   export let sources: Record<string, unknown>[] = [];
@@ -12,7 +13,8 @@
 
   // `metrics`/`items`/`cards`/`data` hold plain item objects; `blocks` holds typed blocks that
   // render through the shared block views, so a metric looks the same in every container.
-  $: cards = objectList(block.metrics ?? block.items ?? block.cards ?? block.data);
+  // The first list that holds an item: an empty `metrics` does not hide populated `items`.
+  $: cards = [block.metrics, block.items, block.cards, block.data].map(objectList).find(list => list.length) ?? [];
   $: children = blockChildren(block);
 
   function sparklinePoints(value: unknown): string {
@@ -91,6 +93,9 @@
       </article>
     {/each}
   </div>
+  {/if}
+  {#if !cards.length && !children.length && block.empty !== undefined}
+    <RichEmptyState empty={block.empty} />
   {/if}
   {#if children.length}
     <div
@@ -184,11 +189,9 @@
   .rich-dashboard-card-top span,
   .rich-dashboard-card-top strong,
   .rich-status-pill {
-    color: var(--rich-accent-soft);
-    font-size: 0.72rem;
-    font-weight: 850;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
+    color: var(--rich-text-secondary);
+    font-size: var(--rich-fs-label);
+    font-weight: var(--rich-fw-label);
   }
 
   .rich-status-pill {

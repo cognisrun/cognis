@@ -13,6 +13,7 @@ from cognis.rendering.value_format import (
     NumberFormat,
     format_percent_share,
     format_value,
+    format_value_parts,
     legacy_axis_unit,
     number_format_error,
     table_footer,
@@ -40,6 +41,17 @@ def test_golden_cases_match_browser_contract(case: dict[str, Any]) -> None:
         )
         == case["expected"]
     )
+
+
+@pytest.mark.parametrize(
+    "case", _GOLDEN["value_parts"], ids=lambda case: f"{case['unit']}-{case['value']}"
+)
+def test_golden_value_parts_split_a_trailing_unit(case: dict[str, Any]) -> None:
+    fmt = case["number_format"]
+    parts = format_value_parts(
+        case["value"], case["unit"], number_format=NumberFormat(fmt["locale"], fmt.get("grouping"))
+    )
+    assert list(parts) == case["expected"]
 
 
 @pytest.mark.parametrize("case", _GOLDEN["percent_shares"])

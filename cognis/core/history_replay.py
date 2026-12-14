@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import html
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 from cognis import json_codec as json
@@ -37,6 +37,85 @@ def recorded_tool_output(data: dict[str, Any]) -> str | None:
         return result
     output = data.get("output")
     return output if isinstance(output, str) else None
+
+
+class ResponseBatches:
+    """Which provider response recorded each tool call, where the recording says.
+
+    Native Anthropic envelopes list every ``tool_use`` of their response, and
+    those block IDs are the recorded call IDs. Other calls, including Responses
+    API calls whose raw items may not carry the normalized call ID, keep their
+    legacy grouping.
+    """
+
+    def __init__(self) -> None:
+        self._batch_by_call_id: dict[str, frozenset[str]] = {}
+        self._observed_call_ids: set[str] = set()
+
+    @staticmethod
+    def _declared_batch(data: dict[str, Any]) -> frozenset[str] | None:
+        """The native response batch this call event carries, if it lists the call."""
+        call_id = data.get("call_id")
+        envelope = data.get("anthropic_native_envelope")
+        if (
+            not isinstance(call_id, str)
+            or not isinstance(envelope, dict)
+            or not isinstance(envelope.get("native_blocks"), list)
+        ):
+            return None
+        batch = frozenset(
+            block["id"]
+            for block in envelope["native_blocks"]
+            if isinstance(block, dict)
+            and block.get("type") == "tool_use"
+            and isinstance(block.get("id"), str)
+            and block["id"]
+        )
+        # An envelope that does not list its own call cannot prove membership.
+        return batch if call_id in batch else None
+
+    def observe(self, data: dict[str, Any]) -> None:
+        """Remember the response batch a recorded tool call declares."""
+        call_id = data.get("call_id")
+        if not isinstance(call_id, str):
+            return
+        self._observed_call_ids.add(call_id)
+        batch = self._declared_batch(data)
+        if batch is None:
+            return
+        for member in batch:
+            self._batch_by_call_id.setdefault(member, batch)
+
+    def observed(self, call_id: str) -> bool:
+        """Whether this call was already recorded (a later copy is a canonical duplicate)."""
+        return call_id in self._observed_call_ids
+
+    def starts_new_response(self, data: dict[str, Any], open_call_ids: Iterable[str]) -> bool:
+        """Whether this call opens a later native response than every still-open call.
+
+        A resumed attempt assembles its history with the interrupted calls
+        closed at the end, so its own calls follow that closure. Only the first
+        call of a native response carries the envelope that proves it opens one,
+        and only open calls whose batch is recorded can prove they belong to an
+        earlier response; anything else (synthetic settlement calls, Responses
+        or legacy calls) keeps the legacy grouping. A call recorded again (a
+        canonical duplicate) never starts a response.
+        """
+        call_id = data.get("call_id")
+        if (
+            not isinstance(call_id, str)
+            or call_id in self._observed_call_ids
+            or self._declared_batch(data) is None
+        ):
+            return False
+        batches = [
+            self._batch_by_call_id.get(open_call_id)
+            for open_call_id in open_call_ids
+            if open_call_id != call_id
+        ]
+        return bool(batches) and all(
+            batch is not None and call_id not in batch for batch in batches
+        )
 
 
 def interrupted_batch_evidence(
@@ -144,10 +223,14 @@ def defer_tool_batch_notices(events: list[Any]) -> Iterator[Any]:
     """Keep auxiliary context after tool results without editing native envelopes.
 
     User/assistant messages and end-of-history remain genuine boundaries for
-    missing-result handling. Audit records have already been filtered out.
+    missing-result handling, and so does the first call of a later response
+    while an earlier response's calls have no result: a resumed attempt sent
+    the context recorded at its start before its own calls. Audit records have
+    already been filtered out.
     """
     pending: set[str] = set()
     deferred: list[Any] = []
+    batches = ResponseBatches()
     for event in events:
         kind = event.get("type") if isinstance(event, dict) else event.type
         data = event.get("data", {}) if isinstance(event, dict) else event.data
@@ -163,6 +246,15 @@ def defer_tool_batch_notices(events: list[Any]) -> Iterator[Any]:
             deferred.clear()
             pending.clear()
         elif kind == "tool_call" and isinstance(data.get("call_id"), str):
+            # Assembly skips a canonical duplicate, so it must not reopen its call here.
+            if batches.observed(data["call_id"]):
+                yield event
+                continue
+            if batches.starts_new_response(data, pending):
+                yield from deferred
+                deferred.clear()
+                pending.clear()
+            batches.observe(data)
             pending.add(data["call_id"])
         elif kind == "tool_result":
             # Malformed results must still reach genuine orphan handling.

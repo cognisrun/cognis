@@ -93,6 +93,7 @@ RICH_ICON_SYMBOLS = {
     "image": "🖼",
     "place": "📍",
     "tree": "🌳",
+    "flower": "✿",
 }
 
 
@@ -302,6 +303,8 @@ class ChartModel:
     time_fill: chart_time.BucketFill | None = None
     # Document IANA timezone of time-axis ticks and buckets.
     time_zone: str = "UTC"
+    # ``last``: bars before the last category are tinted, the last one is solid.
+    highlight: Literal["last"] | None = None
 
     @property
     def time_axis(self) -> bool:
@@ -571,6 +574,7 @@ def normalize_chart(
         x_axis=x_axis,
         y_axis=y_axis,
         stack=block.get("stack") is True,
+        highlight="last" if block.get("highlight") == "last" else None,
         legend_position=legend_position,
         palette_token=palette_token,
         source_ids=_text_tuple(block.get("source_ids")),
@@ -1521,6 +1525,7 @@ def _append_grouped_bars(
     group_width = layout.plot_width / max(1, len(x_values)) * 0.68
     bar_width = group_width / max(1, len(model.series))
     baseline = y_at(min(high, max(low, 0.0)))
+    last = len(x_values) - 1
     for series_index, series in enumerate(model.series):
         for index, value in enumerate(_series_values(model, series)):
             # A zero bar draws nothing; the minimum height below only keeps tiny
@@ -1529,12 +1534,15 @@ def _append_grouped_bars(
                 continue
             value_y = y_at(min(high, max(low, value)))
             x = x_values[index] - group_width / 2 + series_index * bar_width
+            # `highlight: last` tints every bar but the last category's, as an attribute
+            # because WeasyPrint ignores CSS paint properties inside inline SVG.
+            tint = ' fill-opacity=".38"' if model.highlight == "last" and index < last else ""
             parts.append(
                 f'<rect class="chart-bar chart-series-{series_index % 6 + 1}" '
                 f'data-series="{html.escape(series.id, quote=True)}" x="{x + 1:.2f}" '
                 f'y="{min(value_y, baseline):.2f}" width="{max(1.0, bar_width - 2):.2f}" '
                 f'height="{max(0.75, abs(baseline - value_y)):.2f}" '
-                f'fill="{colors[series_index % len(colors)]}"/>'
+                f'fill="{colors[series_index % len(colors)]}"{tint}/>'
             )
 
 
@@ -1570,6 +1578,11 @@ def _append_stacked_bars(
             start_y = y_at(min(high, max(low, start)))
             end_y = y_at(min(high, max(low, end)))
             x = x_values[index] - group_width / 2 + group_index * bar_width
+            tint = (
+                ' fill-opacity=".38"'
+                if model.highlight == "last" and index < len(x_values) - 1
+                else ""
+            )
             parts.append(
                 f'<rect class="chart-bar chart-stack-segment chart-series-{series_index % 6 + 1}" '
                 f'data-series="{html.escape(series.id, quote=True)}" '
@@ -1578,7 +1591,7 @@ def _append_stacked_bars(
                 f'x="{x + 1:.2f}" y="{min(start_y, end_y):.2f}" '
                 f'width="{max(1.0, bar_width - 2):.2f}" '
                 f'height="{max(0.75, abs(start_y - end_y)):.2f}" '
-                f'fill="{colors[series_index % len(colors)]}"/>'
+                f'fill="{colors[series_index % len(colors)]}"{tint}/>'
             )
 
 

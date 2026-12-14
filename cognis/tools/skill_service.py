@@ -420,7 +420,7 @@ async def prepare_skill_assets(
     session: Any,
     artifact_store: Any,
     *,
-    owner_email: str,
+    owner_email: str | None,
     skill_id: str,
     assets: list[dict[str, Any]] | None,
     allow_binary: bool,
@@ -537,7 +537,8 @@ async def create_skill_version_with_assets(
     *,
     skill_id: str,
     version_number: int,
-    owner_email: str,
+    # None for package skills, which nobody owns.
+    owner_email: str | None,
     instructions: str,
     tools: list[dict[str, Any]] | None,
     linked_tool_ids: list[str] | None = None,

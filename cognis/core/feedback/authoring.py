@@ -25,15 +25,6 @@ if TYPE_CHECKING:
     from cognis.core.feedback.agents import ExecutionScope, FeedbackAgents
 
 
-def permits_source_revision(manifest: dto.SubmissionManifest) -> bool:
-    """Keep legacy restrictions and bound request-driven revisions to one document."""
-    return manifest.update_mode == "revise_source" or (
-        manifest.update_mode == "follow_request"
-        and len(manifest.sources) == 1
-        and manifest.sources[0].source.kind == "document"
-    )
-
-
 def result_relation(
     manifest: dto.SubmissionManifest,
     content_ref: str,
@@ -135,12 +126,6 @@ async def prepare_result_write(
                 if isinstance(document, DeliverableRow)
                 else document.supersedes_artifact_id,
             )
-            if relation == "revises_source" and not permits_source_revision(manifest):
-                raise FeedbackError(
-                    403,
-                    "update_mode_forbidden",
-                    "This packet does not authorize revising its source",
-                )
             kind = "result_" + relation
             if not created:
                 existing = await db.scalar(

@@ -21,6 +21,7 @@ from cognis.store.models import (
     StepRun,
     Task,
 )
+from cognis.store.package_fences import admit_package_fire
 from cognis.store.queries import schedule_recheck_ready
 
 
@@ -200,6 +201,10 @@ class ScheduleFireStore:
     ) -> ScheduleFireClaim | None:
         async with self._session_factory() as session:
             if not await self._lock_lease(session, lease):
+                await session.rollback()
+                return None
+            if not await admit_package_fire(session, schedule_id):
+                # An app setup change is applying: the fire stays due and runs after it.
                 await session.rollback()
                 return None
             # The selection made by a timer is only a hint. Revalidate due time
@@ -391,6 +396,9 @@ class ScheduleFireStore:
         """Claim an immediate fire without changing the recurring fire state."""
         async with self._session_factory() as session:
             if not await self._lock_lease(session, lease):
+                await session.rollback()
+                return None
+            if not await admit_package_fire(session, schedule_id):
                 await session.rollback()
                 return None
             dialect = session.bind.dialect.name if session.bind is not None else ""

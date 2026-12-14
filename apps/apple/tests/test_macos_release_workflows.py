@@ -19,22 +19,32 @@ def embedded_python(name: str) -> str:
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_companion_release_version_is_independent_of_web_packages(self):
+    def test_companion_ships_at_the_project_release_version(self):
         import subprocess
         import textwrap
 
         workflow = (ROOT / ".github/workflows/macos-release.yml").read_text()
         step = workflow.split("- name: Validate canonical versions", 1)[1]
-        source = textwrap.dedent(step.split("python3 - <<'PY'\n", 1)[1].split("\n          PY", 1)[0])
-        for tag, valid in (("macos-v0.22.4", True), ("macos-v0.22.2", False)):
-            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as temporary:
+        source = textwrap.dedent(
+            step.split("python3 - <<'PY'\n", 1)[1].split("\n          PY", 1)[0]
+        )
+        for tag, companion, valid in (
+            ("v0.25.0", "0.25.0", True),
+            ("macos-v0.25.0", "0.25.0", False),
+            ("v0.24.0", "0.25.0", False),
+            ("v0.25.1", "0.25.1", False),
+        ):
+            with (
+                self.subTest(tag=tag, companion=companion),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
                 root = Path(temporary)
                 for name, value in {
-                    "ui/package.json": '{"version":"0.22.2"}',
-                    "apps/apple/VERSION": "0.22.4\n",
-                    "pyproject.toml": '[project]\nversion = "0.22.2"\n',
-                    "packages/common/pyproject.toml": '[project]\nversion = "0.22.2"\n',
-                    "packages/executor/pyproject.toml": '[project]\nversion = "0.22.2"\n',
+                    "ui/package.json": '{"version":"0.25.0"}',
+                    "apps/apple/VERSION": f"{companion}\n",
+                    "pyproject.toml": '[project]\nversion = "0.25.0"\n',
+                    "packages/common/pyproject.toml": '[project]\nversion = "0.25.0"\n',
+                    "packages/executor/pyproject.toml": '[project]\nversion = "0.25.0"\n',
                 }.items():
                     path = root / name
                     path.parent.mkdir(parents=True, exist_ok=True)
@@ -50,7 +60,7 @@ class WorkflowTests(unittest.TestCase):
                 )
                 if valid:
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(output.read_text(), "COGNIS_APP_VERSION=0.22.4\n")
+                    self.assertEqual(output.read_text(), "COGNIS_APP_VERSION=0.25.0\n")
                 else:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(output.exists())
@@ -90,12 +100,13 @@ class WorkflowTests(unittest.TestCase):
 
         source = textwrap.dedent(embedded_python("macos-release.yml"))
         for tag, mode, valid in (
-            ("macos-v0.18.0", "adhoc", True),
-            ("macos-v0.18.0", "release", True),
-            ("v0.17.1", "adhoc", False),
-            ("macos-v01.18.0", "adhoc", False),
-            ("macos-v0.18.0", "development", False),
-            ("macos-v0.18.0", "", False),
+            ("v0.18.0", "adhoc", True),
+            ("v0.18.0", "release", True),
+            ("macos-v0.18.0", "adhoc", False),
+            ("v01.18.0", "adhoc", False),
+            ("v0.18.0-rc.1", "adhoc", False),
+            ("v0.18.0", "development", False),
+            ("v0.18.0", "", False),
         ):
             with self.subTest(tag=tag, mode=mode), tempfile.TemporaryDirectory() as temporary:
                 output = Path(temporary) / "output"
@@ -120,9 +131,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("--clobber", mac)
         self.assertNotIn("gh release create", mac)
         self.assertNotIn("gh release edit", mac)
-        self.assertIn(
-            ".isDraft == true and .isPrerelease == true and .tagName == env.RELEASE_TAG", mac
-        )
+        self.assertIn(".isDraft == true and .tagName == env.RELEASE_TAG", mac)
         self.assertIn('record["identity"]["source"] == source', mac)
         docker = (directory / "docker-publish.yml").read_text()
         self.assertEqual(docker.count("if: needs.release-gate.outputs.project == 'true'"), 2)
@@ -147,7 +156,7 @@ class WorkflowTests(unittest.TestCase):
                 with patch.dict(
                     os.environ,
                     {
-                        "RELEASE_TAG": "macos-v0.18.0",
+                        "RELEASE_TAG": "v0.18.0",
                         "MODE": mode,
                         "SKIP_GUI_TESTS": waiver,
                         "GITHUB_OUTPUT": str(output),
@@ -208,7 +217,7 @@ class WorkflowTests(unittest.TestCase):
                 with patch.dict(
                     os.environ,
                     {
-                        "RELEASE_TAG": "macos-v0.18.1",
+                        "RELEASE_TAG": "v0.18.1",
                         "MODE": mode,
                         "SKIP_GUI_TESTS": "false",
                         "SKIP_UNIT_TESTS": waiver,

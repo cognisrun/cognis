@@ -7,6 +7,7 @@ assignments, and only owners share or archive. There is no admin bypass.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -26,6 +27,7 @@ from cognis.core.project_access import (
 )
 from cognis.core.project_knowledge import project_knowledgebase_metadata, set_project_knowledgebase
 from cognis.core.project_management import ProjectManagementService, require_project
+from cognis.core.skill_sharing import list_project_skills
 from cognis.models.tool import NativeToolDefinition as ToolDefinition
 from cognis.models.tool import ToolCapability, ToolSource
 from cognis.store.project_knowledge import list_project_knowledgebases
@@ -396,6 +398,7 @@ def build_project_tool_handlers(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     management_service: ProjectManagementService | None = None,
+    package_service_ref: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     async def restore_project_handler(
         arguments: dict[str, Any], context: ToolExecutionContext
@@ -516,7 +519,14 @@ def build_project_tool_handlers(
             knowledgebases = await list_project_knowledgebases(
                 session, user_email=user_email, project_id=row.project_id
             )
+            skills = await list_project_skills(session, row.project_id, user_email)
         grants = await service.list_grants(row.project_id, user_email)
+        package_service = package_service_ref() if package_service_ref else None
+        apps = (
+            await package_service.project_apps(user_email, row.project_id)
+            if package_service is not None
+            else []
+        )
         return {
             **_project_payload(
                 row,
@@ -527,6 +537,8 @@ def build_project_tool_handlers(
                     project_agent_to_response(assignment, agent, viewer_email=user_email)
                     for assignment, agent in agents
                 ],
+                skills=skills,
+                apps=apps,
             ),
             "knowledgebases": [
                 project_knowledgebase_metadata(kb, user_email).model_dump(mode="json")

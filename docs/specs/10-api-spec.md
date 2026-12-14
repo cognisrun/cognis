@@ -1013,6 +1013,24 @@ POST   /api/v1/workflows/:id/promote          → Return pre-populated workflow 
 
 Workflow listing defaults to persistent, non-archived workflows. Debugging and
 agent introspection can opt into ephemeral workflows with `?include_ephemeral=true`.
+Workflow responses carry `definition_digest`; the `update_workflow` tool's
+`expected_digest` updates only that definition.
+
+### Packages
+
+```
+GET    /api/v1/packages                          → Installed packages
+GET    /api/v1/packages/:package_id              → Package detail
+GET    /api/v1/package-configurations            → Caller's configurations
+GET    /api/v1/package-configurations/:id        → One configuration and its resources
+POST   /api/v1/package-plans                     → Compute a plan (configure, adopt, remove)
+GET    /api/v1/package-plans/:plan_id            → One plan
+POST   /api/v1/package-plans/:plan_id/apply      → Apply as the owner (session only)
+POST   /api/v1/package-plans/:plan_id/discard    → Discard a pending plan
+```
+
+All package routes need a user session and are owner-scoped. See
+[packages.md](packages.md).
 
 ### Workflow Runs
 

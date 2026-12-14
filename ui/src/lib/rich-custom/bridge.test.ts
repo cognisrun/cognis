@@ -9,11 +9,12 @@ function setup(overrides: Partial<CustomFrameHost> = {}) {
   const frameWindow = frame.contentWindow!;
   vi.spyOn(frameWindow, 'postMessage').mockImplementation(message => { posted.push(message as Record<string, unknown>); });
   const host: CustomFrameHost = {
-    source: '<p>view</p>', libraries: [], assets: {}, actions: {},
+    source: '<p>view</p>', libraries: [], assets: [], asset: vi.fn(async () => ({})), actions: {},
     state: () => ({ data: { total: 1 }, params: { process: 'All' }, status: 'fresh', error: null, can_act: true }),
     theme: () => ({ mode: 'dark', tokens: { '--cognis-text': 'rgb(1, 2, 3)' }, series: [] }),
     resize: vi.fn(), setParams: vi.fn(async () => {}), error: vi.fn(), navigated: vi.fn(), openLink: vi.fn(),
     runAction: vi.fn(async () => ({ status: 'running' as const, run_id: 'run_1', error: null })),
+    canKeepAwake: false, keepAwake: vi.fn(async () => false),
     ...overrides,
   };
   const connection = connectCustomFrame(frame, host);
@@ -40,6 +41,45 @@ describe('custom frame bridge', () => {
       theme: { mode: 'dark', tokens: { '--cognis-text': 'rgb(1, 2, 3)' } },
     });
     expect(JSON.stringify(init)).not.toMatch(/bearer|cookie|https?:|\/api\/|art_/i);
+  });
+
+  it('sends Archivo after init, and a failed font fetch is retried by the next view', async () => {
+    const bytes = new Uint8Array([1, 2, 3]).buffer;
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: false })
+      .mockResolvedValue({ ok: true, arrayBuffer: async () => bytes });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.resetModules();
+    const fresh = await import('./bridge');
+    const open = () => {
+      const frame = document.createElement('iframe');
+      document.body.append(frame);
+      const posted: Record<string, unknown>[] = [];
+      vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(message => { posted.push(message as Record<string, unknown>); });
+      const host = {
+        source: '<p>view</p>', libraries: [], assets: [], asset: vi.fn(async () => ({})), actions: {},
+        state: () => ({ data: null, params: {}, status: 'fresh', error: null, can_act: false }),
+        theme: () => ({ mode: 'light' as const, tokens: {}, series: [] }),
+        resize: vi.fn(), setParams: vi.fn(async () => {}), error: vi.fn(), navigated: vi.fn(), openLink: vi.fn(),
+        runAction: vi.fn(), canKeepAwake: false, keepAwake: vi.fn(async () => false),
+      } as unknown as CustomFrameHost;
+      fresh.connectCustomFrame(frame, host);
+      window.dispatchEvent(new MessageEvent('message', { data: { channel: CUSTOM_CHANNEL, type: 'ready' }, source: frame.contentWindow, origin: 'null' }));
+      return posted;
+    };
+
+    const first = open();
+    expect(first[0]).toMatchObject({ type: 'init' });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(first.some(message => message.type === 'fonts')).toBe(false);
+
+    const second = open();
+    expect(second[0]).toMatchObject({ type: 'init' });
+    await vi.waitFor(() => expect(second.find(message => message.type === 'fonts')).toMatchObject({
+      fonts: [{ family: 'Archivo', bytes }],
+    }));
+    vi.unstubAllGlobals();
   });
 
   it('ignores messages from other windows, real origins and before ready', async () => {
@@ -77,8 +117,17 @@ describe('custom frame bridge', () => {
     send({ channel: CUSTOM_CHANNEL, instance, type: 'set_params', request: 1, params: { notes: 'x'.repeat(70_000) } });
     expect(host.resize).not.toHaveBeenCalled();
     expect(host.setParams).not.toHaveBeenCalled();
+    send({ channel: CUSTOM_CHANNEL, instance, type: 'keep_awake', request: 8, on: true, activated: true });
     for (let index = 0; index < 100; index++) send({ channel: CUSTOM_CHANNEL, instance, type: 'resize', height: 100 + index });
     expect((host.resize as ReturnType<typeof vi.fn>).mock.calls.length).toBeLessThan(60);
+    // The stop after a start, and the shell's notice that it removed the view, still get
+    // through, so a busy view cannot keep the lock held. Repeated stops and starts do not.
+    send({ channel: CUSTOM_CHANNEL, instance, type: 'keep_awake', request: 9, on: false, activated: false });
+    send({ channel: CUSTOM_CHANNEL, instance, type: 'keep_awake', request: 10, on: false, activated: false });
+    send({ channel: CUSTOM_CHANNEL, instance, type: 'keep_awake', request: 11, on: true, activated: true });
+    expect((host.keepAwake as ReturnType<typeof vi.fn>).mock.calls).toEqual([[true, false], [false, false]]);
+    send({ channel: CUSTOM_CHANNEL, instance, type: 'navigated' });
+    expect(host.navigated).toHaveBeenCalled();
   });
 
   it('passes link requests with their activation and replies with the outcome', async () => {
@@ -94,6 +143,38 @@ describe('custom frame bridge', () => {
     expect(context.posted.at(-1)).toMatchObject({
       type: 'reply', request: 7, ok: false, error: 'Open links from a click or key press inside the view.',
     });
+  });
+
+  it('passes keep-awake requests with a gesture inside the view and tells the view whether it can', async () => {
+    const keepAwake = vi.fn(async (on: boolean, activated: boolean) => {
+      if (on && !activated) throw new Error('Keep the screen awake from a click or key press inside the view.');
+      return on;
+    });
+    const context = setup({ keepAwake, canKeepAwake: true });
+    context.send({ channel: CUSTOM_CHANNEL, type: 'ready' });
+    const init = context.posted[0];
+    expect(init.keep_awake).toBe(true);
+    const instance = init.instance as string;
+    // The block claims a gesture, but the viewer has none: refused.
+    context.send({ channel: CUSTOM_CHANNEL, instance, type: 'keep_awake', request: 1, on: true, activated: true });
+    await vi.waitFor(() => expect(context.posted.at(-1)).toMatchObject({
+      type: 'reply', request: 1, ok: false, error: 'Keep the screen awake from a click or key press inside the view.',
+    }));
+    Object.defineProperty(navigator, 'userActivation', { value: { isActive: true }, configurable: true });
+    try {
+      context.frame.focus();
+      // The shell saw no gesture inside the view (one in the viewer): still not activated.
+      context.send({ channel: CUSTOM_CHANNEL, instance, type: 'keep_awake', request: 2, on: true, activated: false });
+      await vi.waitFor(() => expect(context.posted.at(-1)).toMatchObject({ type: 'reply', request: 2, ok: false }));
+      context.send({ channel: CUSTOM_CHANNEL, instance, type: 'keep_awake', request: 3, on: true, activated: true });
+      await vi.waitFor(() => expect(context.posted.at(-1)).toMatchObject({ type: 'reply', request: 3, ok: true, result: true }));
+    } finally {
+      delete (navigator as unknown as Record<string, unknown>).userActivation;
+    }
+    // Turning it off needs no gesture.
+    context.send({ channel: CUSTOM_CHANNEL, instance, type: 'keep_awake', request: 4, on: false, activated: false });
+    await vi.waitFor(() => expect(context.posted.at(-1)).toMatchObject({ type: 'reply', request: 4, ok: true, result: false }));
+    expect(keepAwake.mock.calls).toEqual([[true, false], [true, false], [true, true], [false, false]]);
   });
 
   it('pushes only changed state and stops after dispose', async () => {

@@ -74,6 +74,36 @@ describe('live app evaluation', () => {
     expect(Object.keys(result.blocks).sort()).toEqual([...expected.plan.pages.entries].sort());
   }, 60_000);
 
+  it('resolves timer scale and pill queries, without emptying the steps', async () => {
+    const address = '$.blocks[0]';
+    const query = 'SELECT 1 AS base, $dose AS value WHERE $dose > 10';
+    const payload = {
+      params: { dose: { type: 'number', min: 5, max: 60, default: 15 } },
+      blocks: [{
+        type: 'step_timer', steps: [{ at: 0, label: 'Bloom', target: 3 }], scale: { query },
+        summary: { query: "SELECT 'Dose' AS label, $dose AS value, 1 AS ignored" },
+      }],
+    };
+    const manifest: LiveManifest = {
+      exported_at: expected.now, frozen: true, timezone: 'UTC', viewer_param: 'viewer_email',
+      blocks: { [address]: { queries: { scale: ['dose'], summary: ['dose'] }, binds: [], depends: ['dose'] } }, pages: null,
+      snapshot: {
+        deliverable_id: 'dlv_parity', source_vector: {}, params: {}, options: {}, invalid_params: [],
+        default_params: {}, blocks: {}, evaluated_at: expected.now, evaluator_version: 'rich-data-2',
+      },
+      media: { purpose: {}, documents: {}, uploads: {} }, tiles: null,
+    };
+    const queries = await engine();
+    for (const [dose, scale] of [[20, { base: 1, value: 20 }], [5, null]] as const) {
+      const result = await evaluateLive(payload, manifest, queries, { dose }, undefined, Date.parse(expected.now));
+      expect(result.blocks[address]).toMatchObject({ status: 'fresh', error: null });
+      expect(result.blocks[address].fields).toEqual({ scale, summary: [{ label: 'Dose', value: dose }] });
+    }
+    payload.blocks[0].summary.query = "SELECT 'Dose' AS label WHERE $dose > 10";
+    const invalid = await evaluateLive(payload, manifest, queries, { dose: 20 }, undefined, Date.parse(expected.now));
+    expect(invalid.blocks[address]).toMatchObject({ status: 'failed', error: 'binding_failed' });
+  }, 60_000);
+
   it('keeps images the export authorized for literal table rows', async () => {
     const photo = `art_${'e'.repeat(32)}`;
     const key = `media_${'e'.repeat(32)}`;

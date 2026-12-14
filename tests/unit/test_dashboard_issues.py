@@ -236,9 +236,9 @@ def test_dashboard_issues_are_user_scoped_typed_and_bounded(
 
         assert response.status_code == 200, response.text
         payload = response.json()
-        # The issue projection uses five fixed queries, including shared provider
-        # snapshots, independent of resource counts.
-        assert statements == 5
+        # The issue projection uses six fixed queries, including shared provider
+        # snapshots and the owner's apps, independent of resource counts.
+        assert statements == 6
         assert payload["generated_at"]
         assert payload["summary"]["total"] == len(payload["issues"])
         assert {

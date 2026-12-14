@@ -1,0 +1,69 @@
+[
+  {
+    "name": "phone default of a table with a photo and priorities",
+    "block": {
+      "columns": [
+        {"key": "photo", "format": "image", "priority": 2},
+        {"key": "name", "priority": 1},
+        {"key": "status", "priority": 1},
+        {"key": "km", "priority": 1, "unit": "suffix: km"},
+        {"key": "oil_date", "priority": 2},
+        {"key": "oil_due_km", "priority": 3},
+        {"key": "inspection", "priority": 2},
+        {"key": "open_issues", "priority": 3}
+      ]
+    },
+    "plan": {
+      "image": "photo", "title": "name", "subtitle": "km", "status": "status",
+      "tone_key": "tone", "chips": ["oil_date", "inspection"], "trailing": null
+    }
+  },
+  {
+    "name": "columns without priorities fill title, subtitle and at most three chips",
+    "block": {"columns": [{"key": "a"}, {"key": "b"}, {"key": "c"}, {"key": "d"}, {"key": "e"}, {"key": "f"}]},
+    "plan": {
+      "image": null, "title": "a", "subtitle": "b", "status": null,
+      "tone_key": "tone", "chips": ["c", "d", "e"], "trailing": null
+    }
+  },
+  {
+    "name": "declared roles win over column order",
+    "block": {
+      "title_column": "c", "subtitle_column": "a", "status_column": "d", "tone_column": "level",
+      "chip_columns": ["e", "b"],
+      "columns": [{"key": "a"}, {"key": "b"}, {"key": "c"}, {"key": "d"}, {"key": "e"}]
+    },
+    "plan": {
+      "image": null, "title": "c", "subtitle": "a", "status": "d",
+      "tone_key": "level", "chips": ["e", "b"], "trailing": null
+    }
+  },
+  {
+    "name": "a list row takes the next column as its trailing value",
+    "block": {
+      "layout": "list",
+      "columns": [
+        {"key": "name", "priority": 1},
+        {"key": "status", "priority": 1},
+        {"key": "detail", "priority": 1},
+        {"key": "when", "priority": 2},
+        {"key": "kind", "priority": 3}
+      ]
+    },
+    "plan": {
+      "image": null, "title": "name", "subtitle": "detail", "status": "status",
+      "tone_key": "tone", "chips": [], "trailing": "when"
+    }
+  },
+  {
+    "name": "an image column never plays a text role",
+    "block": {
+      "title_column": "photo", "chip_columns": ["photo", "b"],
+      "columns": [{"key": "photo", "format": "image"}, {"key": "second", "format": "image"}, {"key": "a"}, {"key": "b"}]
+    },
+    "plan": {
+      "image": "photo", "title": "a", "subtitle": null, "status": null,
+      "tone_key": "tone", "chips": ["b"], "trailing": null
+    }
+  }
+]

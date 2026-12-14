@@ -208,7 +208,12 @@ from cognis.core.managed_conversations import (
     project_managed_conversation_state,
 )
 from cognis.core.markdown_attachments import markdown_image_artifact_refs
-from cognis.core.message_envelope import message_metadata
+from cognis.core.message_envelope import (
+    fit_attachment_context,
+    message_metadata,
+    render_user_message,
+    user_context_messages,
+)
 from cognis.core.message_markers import (
     AUDIT_METADATA,
     AUDIT_ROLE,
@@ -426,7 +431,7 @@ from cognis.models.session import (
     next_event_page_after_seq,
     with_session_events_turn_id,
 )
-from cognis.models.skill import SkillToolRecipe
+from cognis.models.skill import ResolvedSkillSet, SkillToolRecipe
 from cognis.models.tool import (
     NativeToolDefinition,
     Permission,
@@ -7827,6 +7832,64 @@ class AgentLoop:
         child_ctx.remember_assistant_event_seq = None
         child_ctx.remember_assistant_event_hash = None
 
+    async def _drop_unreadable_child_skills(
+        self, child_ctx: StepContext, access_context: RuntimeAccessContext
+    ) -> None:
+        """Re-plan a continuing child's skills without those it may no longer read.
+
+        A child keeps its runtime across automatic continuation turns, so a
+        share revoked during an earlier turn is applied here: the skill leaves
+        the prompt catalog and its tools lose eligibility on the next turn.
+        """
+        from cognis.api.runtime_support import apply_runtime_skill_plan
+        from cognis.tools.skills import resolve_skills_for_agent
+
+        agent = child_ctx.agent
+        summaries = agent.skills.get("_runtime_skill_summaries") if agent.skills else None
+        if not isinstance(summaries, list) or not summaries:
+            return
+        planned = {str(item.get("skill_id")) for item in summaries if isinstance(item, dict)}
+        if self._session_factory is None:
+            raise RuntimeError("Skill re-planning needs a session factory")
+        async with self._session_factory() as db:
+            resolved = await resolve_skills_for_agent(
+                db,
+                agent,
+                owner_email=child_ctx.session.user_email,
+                access_context=access_context,
+            )
+        kept = [skill for skill in resolved.skills if skill.skill_id in planned]
+        dropped = planned - {skill.skill_id for skill in kept}
+        if not dropped:
+            return
+        apply_runtime_skill_plan(agent, ResolvedSkillSet(skills=kept))
+
+        # The child's registry was built when it started. Remove the dropped
+        # skills' tools so another skill that links one cannot reactivate it,
+        # also after an executor reconnect rebuilds the registry.
+        def without_dropped(registry: Any) -> Any:
+            if registry is None:
+                return None
+            filtered = ToolRegistry()
+            filtered.register_many(
+                [
+                    item
+                    for item in registry.items()
+                    if item.definition.source.type != "skill"
+                    or item.definition.source.skill_id not in dropped
+                ]
+            )
+            return filtered
+
+        child_ctx.tool_registry = without_dropped(child_ctx.tool_registry)
+        rebuild = child_ctx.rebuild_tool_registry
+        if rebuild is not None:
+
+            async def rebuild_without_dropped(connection: Any) -> Any:
+                return without_dropped(await rebuild(connection))
+
+            child_ctx.rebuild_tool_registry = rebuild_without_dropped
+
     async def _record_parent_session_events(
         self,
         *,
@@ -8405,6 +8468,10 @@ class AgentLoop:
                             },
                         }
                     self._prepare_child_context_for_continuation(child_ctx, continuation_follow_up)
+                    # A share revoked during the previous turn takes effect now.
+                    await self._drop_unreadable_child_skills(
+                        child_ctx, selection_access_context or child_access_context
+                    )
                     if continuation_turn is not None:
                         child_ctx.turn_id = continuation_turn
                 salvage_selection: _DelegationResultContent | None = None
@@ -10131,8 +10198,16 @@ class AgentLoop:
                         ),
                     },
                 )
+                context_messages = user_context_messages(
+                    ctx.contextual_messages,
+                    attachment_context=ctx.attachment_context,
+                    metadata=ctx.user_message_metadata,
+                )
+                if context_messages:
+                    user_msg_event.data["context_messages"] = context_messages
                 if evidence_marker is not None:
                     user_msg_event.data[TRUSTED_EVIDENCE_MARKER_KEY] = evidence_marker
+                fit_attachment_context(user_msg_event.data)
                 try:
                     await self._record_events_strict(
                         ctx,
@@ -12178,9 +12253,12 @@ class AgentLoop:
                 if fast_mode_fallback_retries >= 1:
                     raise
                 fast_mode_fallback_retries += 1
+                fast_mode_notice = (
+                    "Fast mode was rejected by the provider; continuing with standard speed."
+                )
                 await self._emit_recovery_notice(
                     ctx,
-                    "Fast mode was rejected by the provider; continuing with standard speed.",
+                    fast_mode_notice,
                     on_token=on_token,
                     persist=True,
                     metadata={
@@ -12190,6 +12268,7 @@ class AgentLoop:
                         "reason": exc.reason,
                     },
                 )
+                messages.append({"role": "system", "content": fast_mode_notice})
                 continue
             except LLMStreamIdleTimeout as exc:
                 llm_status = "idle_timeout"
@@ -12828,6 +12907,9 @@ class AgentLoop:
                             },
                             record_reason="mid_stream_error_continuation",
                         )
+                        # Replay renders the recorded notice here, so the live
+                        # request carries it too and the next turn extends it.
+                        messages.append({"role": "system", "content": continuation_notice})
                     except Exception:
                         logger.warning(
                             "agent: failed to persist recovery notice; continuing from saved state",
@@ -25253,6 +25335,7 @@ class AgentLoop:
         from cognis.api.serializers import workflow_to_response
         from cognis.core.management import workflow_row_to_summary
         from cognis.core.workflow_management import (
+            WorkflowDigestConflict,
             create_user_workflow,
             delete_user_workflow,
             duplicate_visible_workflow,
@@ -25314,9 +25397,23 @@ class AgentLoop:
                     owner_email=owner_email,
                     editing_agent_id=ctx.agent.agent_id,
                     editor_origin=self._agent_creation_origin(ctx),
+                    expected_digest=tc.arguments.get("expected_digest"),
                     payload={
-                        key: value for key, value in tc.arguments.items() if key != "workflow_id"
+                        key: value
+                        for key, value in tc.arguments.items()
+                        if key not in {"workflow_id", "expected_digest"}
                     },
+                )
+            except WorkflowDigestConflict as exc:
+                return ToolResult(
+                    output=json.dumps(
+                        {
+                            "error": str(exc),
+                            "code": "workflow_changed",
+                            "definition_digest": exc.current,
+                        }
+                    ),
+                    is_error=True,
                 )
             except ValueError as exc:
                 return ToolResult(output=json.dumps({"error": str(exc)}), is_error=True)
@@ -25383,6 +25480,7 @@ class AgentLoop:
             return profile_error
 
         from cognis.core.schedule_management import create_user_schedule
+        from cognis.core.skill_access import list_readable_skills
         from cognis.core.workflow_composition import (
             COMPOSED_WORKFLOW_PREVIEW_ID,
             ComposeAndRunWorkflowArgs,
@@ -25404,7 +25502,6 @@ class AgentLoop:
             get_agent,
             get_next_version_number,
             get_skill_scoped,
-            list_skills,
             set_current_version,
         )
         from cognis.tools.skill_parser import compute_content_hash
@@ -25536,7 +25633,7 @@ class AgentLoop:
                 return []
             materials: list[SkillMaterial] = []
             async with self.session_manager.session_factory() as db:
-                visible_rows = await list_skills(db, owner_email=owner_email)
+                visible_rows = await list_readable_skills(db, actor_email=owner_email)
                 rows_by_id = {row.skill_id: row for row in visible_rows}
                 rows_by_name = {str(row.name).lower(): row for row in visible_rows}
                 for hint in args.skill_hints:
@@ -26891,26 +26988,56 @@ class AgentLoop:
                 content=rendered_follow_up,
             )
 
-        if isinstance(attachment_notice, str) and attachment_notice:
-            messages.append({"role": "system", "content": attachment_notice})
-            self._append_pending_audit_message(
-                messages,
-                pending_audit_messages,
-                role="developer",
-                source="attachment_notice",
-                content=attachment_notice,
+        def _append_attachment_notice() -> None:
+            # Recorded at delivery, after the user event appended below, so it
+            # follows the user message live as well as on replay.
+            if isinstance(attachment_notice, str) and attachment_notice:
+                messages.append({"role": "system", "content": attachment_notice})
+                self._append_pending_audit_message(
+                    messages,
+                    pending_audit_messages,
+                    role="developer",
+                    source="attachment_notice",
+                    content=attachment_notice,
+                )
+
+        # Recorded on the user event, so replay renders the message as sent.
+        context_messages = user_context_messages(
+            None,
+            attachment_context=(
+                attachment_context if isinstance(attachment_context, str) else None
+            ),
+            metadata=None,
+        )
+
+        def _append_live_user_message() -> None:
+            normalized_attachments = attachment_refs_to_dicts(attachments)
+            attachment_blocks, _unsupported = _ctx_native_attachment_blocks(
+                ctx, normalized_attachments
             )
-        if isinstance(attachment_context, str) and attachment_context:
-            messages.append({"role": "user", "content": attachment_context})
-            self._append_pending_audit_message(
-                messages,
-                pending_audit_messages,
-                role="user",
-                source="attachment_notice",
-                content=attachment_context,
+            visible_content = render_user_message(
+                merge_content_and_attachment_note(content, normalized_attachments),
+                None,
+                context_messages,
             )
+            if attachment_blocks:
+                # Unsupported attachments are named by the attachment notice;
+                # replay renders the native blocks only, so the live message
+                # does too.
+                blocks: list[dict[str, Any]] = [
+                    {"type": "text", "text": visible_content or "User attached files."},
+                    *attachment_blocks,
+                ]
+                messages.append({"role": "user", "content": blocks, TURN_BOUNDARY: True})
+            elif visible_content:
+                # Canonical replay marks every recorded user message as a turn
+                # boundary; the live transcript must match so the turn cache
+                # breakpoint stays put when a reassembly replays this turn.
+                messages.append({"role": "user", "content": visible_content, TURN_BOUNDARY: True})
+            _append_attachment_notice()
 
         if system_initiated:
+            _append_attachment_notice()
             if content:
                 messages.append({"role": "system", "content": content})
             durable_request_id = item.get("durable_request_id")
@@ -26964,6 +27091,12 @@ class AgentLoop:
         # (attachment-only messages have content="" which is falsy but still need
         # to be persisted so the history and WS events are faithful to what was sent).
         if recorded_user_message or attachments:
+            # Context already shown before this message (notices of earlier
+            # absorbed or turn-start messages) is recorded first, so replay
+            # keeps the live order.
+            await self._record_outgoing_audit_messages(
+                ctx, pending_audit_messages, on_token=on_token
+            )
             durable_request_id = item.get("durable_request_id")
             queue_id = item.get("queue_id")
             client_message_id = item.get("client_message_id")
@@ -26991,56 +27124,59 @@ class AgentLoop:
                     }
                 )
 
+            boundary_user_event = SessionEvent(
+                type="user_message",
+                data={
+                    "role": "user",
+                    "content": recorded_user_message,
+                    "content_type": "text",
+                    "source": source,
+                    "intention_eligible": intention_eligible,
+                    "turn_id": ctx.turn_id,
+                    "hash": hashlib.sha256(
+                        json.dumps(
+                            {
+                                "role": "user",
+                                "content": recorded_user_message,
+                                "source": source,
+                                "intention_eligible": intention_eligible,
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                    ).hexdigest(),
+                    "attachments": attachment_refs_to_dicts(
+                        attachments,
+                        include_url=False,
+                    ),
+                    **{
+                        key: value
+                        for key, value in {
+                            "context_messages": list(context_messages) or None,
+                            "comment_id": item.get("comment_id"),
+                            "author_email": item.get("author_email"),
+                            # Persist the client/queue identity so the
+                            # canonical projection produces the same
+                            # item id (user:{client_message_id}) as the
+                            # optimistic bubble and the live WS event.
+                            # Without it the optimistic message never
+                            # confirms — duplicating or vanishing on
+                            # refresh.
+                            "client_message_id": item.get("client_message_id"),
+                            "queue_id": item.get("queue_id"),
+                            "message_id": item.get("client_message_id"),
+                        }.items()
+                        if value is not None
+                    },
+                },
+            )
+            # Fits a copy: context left off an oversized event is still shown
+            # on this turn, as for a message recorded without it.
+            fit_attachment_context(boundary_user_event.data)
             try:
                 await self._record_events_strict(
                     ctx,
-                    [
-                        SessionEvent(
-                            type="user_message",
-                            data={
-                                "role": "user",
-                                "content": recorded_user_message,
-                                "content_type": "text",
-                                "source": source,
-                                "intention_eligible": intention_eligible,
-                                "turn_id": ctx.turn_id,
-                                "hash": hashlib.sha256(
-                                    json.dumps(
-                                        {
-                                            "role": "user",
-                                            "content": recorded_user_message,
-                                            "source": source,
-                                            "intention_eligible": intention_eligible,
-                                        },
-                                        sort_keys=True,
-                                        separators=(",", ":"),
-                                    ).encode("utf-8")
-                                ).hexdigest(),
-                                "attachments": attachment_refs_to_dicts(
-                                    attachments,
-                                    include_url=False,
-                                ),
-                                **{
-                                    key: value
-                                    for key, value in {
-                                        "comment_id": item.get("comment_id"),
-                                        "author_email": item.get("author_email"),
-                                        # Persist the client/queue identity so the
-                                        # canonical projection produces the same
-                                        # item id (user:{client_message_id}) as the
-                                        # optimistic bubble and the live WS event.
-                                        # Without it the optimistic message never
-                                        # confirms — duplicating or vanishing on
-                                        # refresh.
-                                        "client_message_id": item.get("client_message_id"),
-                                        "queue_id": item.get("queue_id"),
-                                        "message_id": item.get("client_message_id"),
-                                    }.items()
-                                    if value is not None
-                                },
-                            },
-                        )
-                    ],
+                    [boundary_user_event],
                     reason="user_message_boundary",
                     on_token=on_token,
                     on_append_result=_capture_boundary_receipt,
@@ -27053,40 +27189,19 @@ class AgentLoop:
             BOUNDARY_USER_APPEND_DURATION.labels(outcome="success").observe(
                 monotonic() - append_started
             )
+            # The notice is recorded before the queue item is acknowledged:
+            # recovery treats an acknowledged item as delivered and never
+            # rebuilds it.
+            _append_live_user_message()
+            await self._record_outgoing_audit_messages(
+                ctx, pending_audit_messages, on_token=on_token
+            )
             if ctx.on_boundary_persisted is not None:
                 await ctx.on_boundary_persisted(item)
             if isinstance(durable_request_id, str) and ctx.on_absorbed_persisted is not None:
                 await ctx.on_absorbed_persisted(durable_request_id)
-
-        normalized_attachments = attachment_refs_to_dicts(attachments)
-        attachment_blocks, unsupported = _ctx_native_attachment_blocks(ctx, normalized_attachments)
-        if attachment_blocks:
-            blocks: list[dict[str, Any]] = []
-            visible_content = merge_content_and_attachment_note(
-                content,
-                normalized_attachments,
-            )
-            if visible_content:
-                blocks.append({"type": "text", "text": visible_content})
-            else:
-                blocks.append({"type": "text", "text": "User attached files."})
-            blocks.extend(attachment_blocks)
-            if unsupported:
-                blocks.append(
-                    {
-                        "type": "text",
-                        "text": "Unsupported attachments were omitted: " + ", ".join(unsupported),
-                    }
-                )
-            messages.append({"role": "user", "content": blocks})
-            return
-
-        visible_content = merge_content_and_attachment_note(
-            content,
-            normalized_attachments,
-        )
-        if visible_content:
-            messages.append({"role": "user", "content": visible_content})
+        else:
+            _append_live_user_message()
 
     async def _record_system_notice_audit(
         self,
@@ -34906,8 +35021,15 @@ class AgentLoop:
         metadata = self._tool_runtime_metadata(ctx)
         metadata["tool_call_id"] = tool_call.call_id
         metadata["tool_name"] = tool_call.name
-        if tool_call.name == "manage_schedules":
-            # The router-owned schedule tool cannot see the turn's admission.
+        if tool_call.name in {
+            "manage_schedules",
+            "package_plan",
+            "package_apply",
+            "package_install",
+            "package_update",
+        }:
+            # These tools cannot see the turn's admission; schedules they create
+            # or change, and the apps they get for the owner, follow this provenance.
             metadata["agent_creation_origin"] = self._agent_creation_origin(ctx)
         for key in ("executor_retry_attempt", "_bash_retryable"):
             if key in tool_call.runtime_metadata:
@@ -36618,10 +36740,10 @@ class AgentLoop:
             TOOL_GROUP_DEFINITIONS,
             _settings_field_names,
         )
+        from cognis.core.skill_access import list_readable_skills
         from cognis.store.queries import (
             list_executors,
             list_llm_providers,
-            list_skills,
             list_visible_agents,
         )
         from cognis.tools.skills import is_agent_assignable_skill
@@ -36674,7 +36796,7 @@ class AgentLoop:
                     include_shared=True,
                     defer_observed_tools=True,
                 )
-                skills = await list_skills(session, owner_email=user_email)
+                skills = await list_readable_skills(session, actor_email=user_email)
             agent_values = [
                 {
                     "agent_id": row.agent_id,
@@ -37330,13 +37452,21 @@ class AgentLoop:
     def _get_initial_activated_tool_ids(self, ctx: StepContext) -> set[str]:
         """Return skill tools eligible before discovery; never direct schema promotion."""
         activated: set[str] = set()
+        visible_skill_ids: set[str] | None = None
         if isinstance(ctx.agent.skills, dict):
             auto_loaded_ids = ctx.agent.skills.get("_auto_loaded_skill_tool_ids")
             if isinstance(auto_loaded_ids, list):
                 activated.update(tool_id for tool_id in auto_loaded_ids if isinstance(tool_id, str))
+            summaries = ctx.agent.skills.get("_runtime_skill_summaries")
+            if isinstance(summaries, list):
+                visible_skill_ids = {
+                    str(item.get("skill_id")) for item in summaries if isinstance(item, dict)
+                }
         getter = getattr(self.session_cache, "get_activated_skill_tool_ids", None)
         if callable(getter):
-            activated.update(getter(ctx.session.session_id))
+            # A skill loaded earlier in the session keeps its tools only while the
+            # turn's planned skills still include it (a revoked share drops them).
+            activated.update(getter(ctx.session.session_id, skill_ids=visible_skill_ids))
         return self._canonicalize_skill_tool_ids(ctx, activated)
 
     def _step_log_metadata(self, ctx: StepContext) -> dict[str, Any]:

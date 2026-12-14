@@ -7,7 +7,14 @@ from sqlalchemy import event
 
 from cognis.models.agent import AgentDefinition
 from cognis.store.database import create_engine, create_session_factory
-from cognis.store.models import Base, SkillAssetRow, SkillRow, SkillVersionRow, User
+from cognis.store.models import (
+    Base,
+    SkillAssetRow,
+    SkillRow,
+    SkillShareRow,
+    SkillVersionRow,
+    User,
+)
 from cognis.tools.skills import resolve_skills_for_agent
 
 
@@ -27,6 +34,7 @@ async def test_resolution_batches_versions_and_assets_without_changing_visibilit
                         SkillRow.__table__,
                         SkillVersionRow.__table__,
                         SkillAssetRow.__table__,
+                        SkillShareRow.__table__,
                     ],
                 )
             )

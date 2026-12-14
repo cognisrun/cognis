@@ -1,0 +1,2 @@
+# Generated vendor bytes are pinned by SRI, including upstream shader whitespace.
+ui/src/lib/rich-custom/vendor/three.global.min.txt -text -diff linguist-generated=true

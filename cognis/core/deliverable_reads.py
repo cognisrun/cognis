@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from cognis.core.artifact_access import readable_deliverable_ids
 from cognis.core.content_refs import authorize_deliverable_access
 from cognis.store.content_liveness import deliverable_readable_clause
+from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.document_people import person_may_read_document
 from cognis.store.document_visibility import (
     person_grant_deliverable_clause,
@@ -156,3 +157,46 @@ async def readable_deliverables(
         ):
             readable[id] = AuthorizedDeliverableRead(row, "project")
     return readable
+
+
+class DeliverablePayloadUnavailable(Exception):
+    """The caller may read the document, but its stored payload is missing."""
+
+
+async def load_readable_document(
+    session_factory: Any,
+    artifact_store: Any,
+    deliverable_id: str,
+    caller_email: str,
+    *,
+    accessor_conversation_id: str | None = None,
+    allow_unscoped_ref: bool = True,
+    allow_project_reader: bool = True,
+) -> DeliverableRow | None:
+    """A person's read of one document by ID with its payload, or None when not found.
+
+    The defaults are the live-view policy shared by ``/data``, ``/definition``,
+    ``/events`` and the WebSocket ``watch_document``, so the same caller with the
+    same accessor gets the same answer on every channel of one view. A reference
+    read whose payload is missing is not found; any other missing payload raises
+    :class:`DeliverablePayloadUnavailable`.
+    """
+    async with session_factory() as session:
+        rows = await readable_deliverables(
+            session,
+            [deliverable_id],
+            caller_email,
+            accessor_conversation_id=accessor_conversation_id,
+            allow_unscoped_ref=allow_unscoped_ref,
+            allow_project_reader=allow_project_reader,
+        )
+    read = rows.get(deliverable_id)
+    if read is None:
+        return None
+    try:
+        await hydrate_deliverable_payload(read.row, artifact_store)
+    except FileNotFoundError as exc:
+        if read.kind == "reference":
+            return None
+        raise DeliverablePayloadUnavailable(deliverable_id) from exc
+    return read.row

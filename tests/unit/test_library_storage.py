@@ -30,6 +30,7 @@ from cognis.store.models import (
     ProjectGrantRow,
 )
 from cognis.store.queries import create_agent, create_project, create_project_grant, create_user
+from tests.unit.no_apps import NoApps
 
 OWNER = "alice@example.com"
 MEMBER = "bob@example.com"
@@ -282,6 +283,7 @@ async def client(storage_db):
     app = FastAPI()
     app.state.session_factory = storage_db
     app.state.storage_stats = StorageStatsService(storage_db)
+    app.state.package_service = NoApps()
     app.include_router(router)
 
     @app.middleware("http")

@@ -25,7 +25,7 @@ TEMPLATES = ["journal-handler", "journal-collect", "journal-export", "journal-re
 def template(name: str) -> dict[str, Any]:
     definition = json.loads(skill_text(f"workflows/{name}.json"))
     if name == "journal-collect":
-        # journal_setup stores the packaged program as the step's code.
+        # The Journal package stores the packaged program as the step's code.
         definition["steps"][0]["program"]["code"] = skill_text("programs/collect.py")
     if name == "journal-export":
         definition["steps"][0]["program"]["code"] = skill_text("tools/journal_export.cognis.py")
@@ -161,6 +161,152 @@ def test_triage_items_are_due_and_the_users_triage_rules_reach_the_handler(
         step(handler, "act")["prompt"], {**context, "steps": {"due": {"outputs": outputs}}}
     )
     assert text.endswith(rules)
+
+
+HANDLER_CONTEXT = {
+    "vars": {"journal": JOURNAL, "active_days": [1, 2, 3, 4, 5, 6, 7]},
+    "task": {"agent_id": "lumi"},
+}
+
+
+def item_row(item_id: str, kind: str, urgency: str = "silent") -> str:
+    """An open item of lumi that is due now."""
+    return (
+        f"('{item_id}', '{kind}', '{item_id}', 'lumi', 'agent:lumi', 'check:sweep', NULL, NULL, "
+        f"'open', '{urgency}', NULL, now() - INTERVAL 1 MINUTE, NULL, NULL, NULL, now(), "
+        "current_actor(), now(), current_actor(), NULL)"
+    )
+
+
+def awake_journal(path: Path, *rows: str, handled_minutes_ago: int | None = None, **meta: str):
+    """A journal without quiet hours holding lumi's due items.
+
+    With handled_minutes_ago, lumi handled a triage item that long ago and the
+    collector (also lumi) has since written check rows on it.
+    """
+    store = create_journal(path, collector="lumi", meta={"quiet_hours": "0-0", **meta})
+    batch = [
+        "INSERT INTO j.items VALUES " + ", ".join(rows),
+        "INSERT INTO j.events SELECT now(), id, current_actor(), 'check', NULL FROM j.items",
+    ]
+    if handled_minutes_ago is not None:
+        batch.append(
+            "INSERT INTO j.events VALUES (now() - INTERVAL "
+            f"{handled_minutes_ago} MINUTE, 'mail:old', 'lumi', 'close', NULL)"
+        )
+    store.sql(batch, actor="lumi", commit="seed")
+    return store
+
+
+def handler_due(store: JournalStore) -> dict[str, Any]:
+    args = WorkflowRenderer().render_native(
+        step(template("journal-handler"), "due")["tool_call"]["args"], HANDLER_CONTEXT
+    )
+    return due(store, args)
+
+
+def prompt_items(store: JournalStore, outputs: dict[str, Any]) -> list[str]:
+    """The ids the act step's own query hands the handler."""
+    text = WorkflowRenderer().render_text(
+        step(template("journal-handler"), "act")["prompt"],
+        {**HANDLER_CONTEXT, "steps": {"due": {"outputs": outputs}}},
+    )
+    query = text.split("Read your due items:\n\n`", 1)[1].split("`\n", 1)[0]
+    return [row["id"] for row in store.query(query)]
+
+
+def minutes_until(store: JournalStore, wake_at: str) -> float:
+    return store.query(
+        "SELECT epoch(CAST($t AS TIMESTAMP) - CAST(timezone('UTC', now()) AS TIMESTAMP)) / 60 AS m",
+        {"t": wake_at},
+    )[0]["m"]
+
+
+def test_triage_and_events_wait_for_the_batch_interval(tmp_path: Path) -> None:
+    store = awake_journal(
+        tmp_path / "journal.duckdb",
+        item_row("mail:old", "triage") + "," + item_row("mail:new", "triage"),
+        item_row("cal:1", "event"),
+        handled_minutes_ago=20,
+    )
+
+    row = handler_due(store)
+
+    # The collector's check rows on the triage item do not count as handling.
+    assert row["due"] == 0
+    assert 39 <= minutes_until(store, row["next_wake_at"]) <= 41
+
+
+def test_a_stale_event_without_next_at_wakes_when_the_batch_opens(tmp_path: Path) -> None:
+    stale = (
+        "('cal:old', 'event', 'cal:old', 'lumi', 'agent:lumi', 'check:sweep', NULL, NULL, "
+        "'open', 'silent', NULL, NULL, NULL, NULL, NULL, now() - INTERVAL 40 DAY, 'lumi', "
+        "now() - INTERVAL 40 DAY, 'lumi', NULL)"
+    )
+    store = awake_journal(
+        tmp_path / "journal.duckdb",
+        item_row("mail:old", "triage", "silent"),
+        handled_minutes_ago=20,
+    )
+    store.sql(
+        [
+            f"INSERT INTO j.items VALUES {stale}",
+            "INSERT INTO j.events VALUES (now(), 'cal:old', 'lumi', 'check', NULL)",
+            "UPDATE j.items SET next_at = NULL, updated_at = now() WHERE id = 'mail:old'",
+            "INSERT INTO j.events VALUES (now(), 'mail:old', 'lumi', 'check', NULL)",
+        ],
+        actor="lumi",
+        commit="stale",
+    )
+
+    row = handler_due(store)
+
+    assert row["due"] == 0
+    assert 39 <= minutes_until(store, row["next_wake_at"]) <= 41
+
+
+def test_triage_is_due_once_the_interval_passed_or_never_handled(tmp_path: Path) -> None:
+    passed = awake_journal(
+        tmp_path / "passed.duckdb", item_row("mail:old", "triage"), handled_minutes_ago=61
+    )
+    never = awake_journal(tmp_path / "never.duckdb", item_row("mail:old", "triage"))
+
+    assert handler_due(passed)["due"] == 1
+    assert handler_due(never)["due"] == 1
+
+
+def test_the_batch_interval_is_a_journal_setting(tmp_path: Path) -> None:
+    store = awake_journal(
+        tmp_path / "journal.duckdb",
+        item_row("mail:old", "triage"),
+        handled_minutes_ago=90,
+        triage_interval_minutes="120",
+    )
+
+    row = handler_due(store)
+
+    assert row["due"] == 0
+    assert 29 <= minutes_until(store, row["next_wake_at"]) <= 31
+
+
+def test_other_due_items_wake_at_once_and_the_run_takes_all_pending_triage(
+    tmp_path: Path,
+) -> None:
+    store = awake_journal(
+        tmp_path / "journal.duckdb",
+        item_row("mail:old", "triage"),
+        item_row("cal:soon", "event", "immediate"),
+        item_row("rem:call", "reminder", "immediate"),
+        item_row("wait:quote", "waiting_for", "digest"),
+        handled_minutes_ago=5,
+    )
+
+    row = handler_due(store)
+
+    assert row["due"] == 3
+    handed = prompt_items(store, row)
+    assert set(handed[:3]) == {"cal:soon", "rem:call", "wait:quote"}
+    assert handed[3:] == ["mail:old"]
 
 
 def test_collect_and_export_inputs_render_from_vars() -> None:

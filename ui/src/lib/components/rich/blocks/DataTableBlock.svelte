@@ -7,6 +7,10 @@
   import { freezesFirstColumn, tableScroll, type TableScrollState } from '../table-scroll';
   import Button from '../../ui/Button.svelte';
   import DataTableCell from './DataTableCell.svelte';
+  import DataTableCards from './DataTableCards.svelte';
+  import RichEmptyState from '../RichEmptyState.svelte';
+  import { cardPlan, tableLayout } from '../table-cards';
+  import { isCompactViewport } from '$lib/stores/viewport';
   import { ChevronRight, Play } from 'lucide-svelte';
   import LoaderCircle from 'lucide-svelte/icons/loader-circle';
   import { changedCell } from '../data-motion';
@@ -74,10 +78,12 @@
     ({ width, overflowLeft, overflowRight, firstWidth, pinnedWidth } = state);
   }
   // Every rendered image cell of this table, in reading order, so the viewer pages through them.
+  // Cards show only their cover; the table shows the image columns it has room for.
   function tableImages(): LightboxImage[] {
     const images: LightboxImage[] = [];
+    const imageColumns = layout === 'table' ? shownColumns : plan.image ? [plan.image] : [];
     for (const row of visible) {
-      for (const column of shownColumns) {
+      for (const column of imageColumns) {
         if (column.format !== 'image') continue;
         const image = column.images?.find(item => item.ref === row[column.key] && typeof item.url === 'string' && item.url);
         if (image && !images.some(item => item.src === image.url)) {
@@ -142,6 +148,19 @@
   }
   $: rowActions = (block.row_actions ?? []) as TableRowAction[];
   $: actionColumn = Boolean((rowAction || rowActions.length) && $actionState?.interactive);
+  // Cards and list rows replace the table; a table with an image column becomes cards on a phone.
+  $: layout = tableLayout(block, columns, $isCompactViewport);
+  $: plan = cardPlan(block, columns);
+  $: cardItems = visible.map((row, index) => {
+    const id = String(row[String(block.row_key)] ?? page * pageSize + index);
+    return { id, row: overlay(row, pendingByRow.get(id)), pending: pendingByRow.get(id) };
+  });
+  // Cards have no header to sort by: the columns they show become sort buttons above them.
+  $: sortable = [plan.title, plan.subtitle, plan.status, plan.trailing, ...plan.chips]
+    .filter((column, index, all): column is NonNullable<typeof column> => !!column && all.indexOf(column) === index);
+  $: cardFooters = columns.flatMap(column => column.footer
+    ? [{ label: column.label, text: footerText(rows.map(row => row[column.key]), column.footer, column) }] : [])
+    .filter(item => item.text);
   $: sorted = [...rows].sort((a, b) => {
     if (!sortKey) return 0;
     const left = a[sortKey], right = b[sortKey];
@@ -154,6 +173,23 @@
 </script>
 <section class="rich-data-table" data-rich-block-type="data_table">
   {#if blockTitle(block)}<h4>{blockTitle(block)}</h4>{/if}
+  {#if rows.length === 0}
+    <RichEmptyState empty={block.empty} />
+  {:else if layout !== 'table'}
+    {#if rows.length > 1 && sortable.length > 0}
+      <div class="card-sort" role="group" aria-label="Sort by">
+        <span>Sort by</span>
+        {#each sortable as column (column.key)}
+          <Button variant="link" size="inline" aria-pressed={sortKey === column.key} class="table-sort" onclick={() => {
+            direction = sortKey === column.key ? -direction : 1; sortKey = column.key;
+          }}>{column.label}{sortKey === column.key ? direction > 0 ? ' ↑' : ' ↓' : ''}</Button>
+        {/each}
+      </div>
+    {/if}
+    <DataTableCards {layout} items={cardItems} {plan} {details} footers={cardFooters} rowKey={String(block.row_key)}
+      {rowAction} {rowActions} showActions={actionColumn} {formats} {numberFormat} {openImage}
+      refresh={liveContext?.refresh} discard={id => actionsContext?.runtime?.discard(id)} />
+  {:else}
   <div class="scroll-frame" class:overflow-left={overflowLeft} class:overflow-right={overflowRight}
     style:--rich-frozen-width={frozen ? `${firstWidth}px` : null} style:--rich-pinned-width={actionColumn ? `${pinnedWidth}px` : null}>
   <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users must be able to scroll the table.) -->
@@ -234,6 +270,7 @@
     </table>
   </div>
   </div>
+  {/if}
   {#if rows.length > pageSize}
   <nav aria-label="Table pages">
     <Button variant="secondary" size="sm" disabled={page === 0} onclick={() => page -= 1}>Previous</Button>
@@ -282,6 +319,8 @@
   tbody tr:not(.detail-row) { height: 57px; }
   tfoot td { position: sticky; bottom: 0; z-index: 1; background: var(--rich-surface-solid); border-top: 2px solid var(--rich-border); border-bottom: 0; font-weight: 700; }
   .detail-row td { white-space: normal; }
+  .card-sort { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .875rem; margin-bottom: .75rem; font-size: .8rem; color: var(--rich-muted); }
+  .card-sort :global([aria-pressed='true']) { font-weight: 600; }
   tr.row-pending td { background: color-mix(in srgb, var(--rich-accent) 8%, transparent); }
   tr.row-pending td.frozen { background: color-mix(in srgb, var(--rich-accent) 8%, var(--rich-table-row-bg, var(--rich-surface-solid))); }
   .row-state { display: flex; align-items: center; gap: .25rem; font-size: .75rem; color: var(--rich-muted); }

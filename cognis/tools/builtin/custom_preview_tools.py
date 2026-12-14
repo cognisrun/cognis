@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -20,11 +22,7 @@ from cognis import json_codec as json
 from cognis.core.feedback.primitives import FeedbackError
 from cognis.models.tool import NativeToolDefinition as ToolDefinition
 from cognis.models.tool import ToolResult, ToolSource
-from cognis.rendering.custom_frame import (
-    _RUNTIME,
-    CUSTOM_FRAME_CHANNEL,
-    CUSTOM_FRAME_MAX_HEIGHT,
-)
+from cognis.rendering.custom_frame import CUSTOM_FRAME_CHANNEL, CUSTOM_VIEW_DOCUMENT_SCRIPT
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.tools.builtin.document_action_tools import authorize_document_head, authorized_head
 
@@ -77,12 +75,10 @@ DELIVERABLE_CUSTOM_PREVIEW_TOOL = ToolDefinition(
     max_result_size=10_000,
 )
 
-# Matches CUSTOM_LIBRARIES in ui/src/lib/rich-custom/libraries.ts: the same pinned files,
-# read from the standalone build that ships with this controller.
-_LIBRARY_SOURCES = {
-    "chartjs": "node_modules/chart.js/dist/chart.umd.min.js",
-    "d3": "node_modules/d3/dist/d3.min.js",
-}
+# The web viewer imports these same pins at build time.
+_LIBRARY_PINS_PATH = (
+    Path(__file__).resolve().parents[2] / "rendering/assets/custom-library-pins.json"
+)
 
 # Approximate viewer tokens (ui/src/lib/components/rich/rich-blocks.css); a reader's
 # document accent and palette can differ.
@@ -145,18 +141,13 @@ _HOST = r"""
   const state = __STATE__;
   const frame = __FRAME__;
   const requests = [], errors = [];
-  let height = null, runs = 0;
+  let height = null, runs = 0, keepAwake = false;
   const copy = value => JSON.parse(JSON.stringify(value));
-  const json = value => JSON.stringify(value).replace(/</g, '\\u003c')
-    .replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
-  const script = code => '<script>' + code.replace(/<\/script/gi, '<\\/script') + '</scr' + 'ipt>';
+  __VIEW_DOCUMENT__
   const inner = document.getElementById('view');
   inner.style.colorScheme = frame.theme.mode === 'dark' ? 'dark' : 'light';
-  inner.srcdoc = '<!doctype html><html><head><meta charset="utf-8">'
-    + '<meta name="viewport" content="width=device-width, initial-scale=1"><style id="cognis-theme"></style>'
-    + script('(' + frame.runtime + ')(' + json({ state, theme: frame.theme, actions: frame.actions, assets: frame.assets })
-      + ',' + json(CHANNEL) + ',' + frame.maxHeight + ')')
-    + frame.libraries.map(script).join('') + '</head><body>' + frame.source;
+  inner.srcdoc = viewDocument({ state, theme: frame.theme, actions: frame.actions, assets: Object.keys(frame.assets),
+    keep_awake: true, libraries: frame.libraries, source: frame.source });
   const post = message => inner.contentWindow.postMessage(Object.assign({ channel: CHANNEL }, message), '*');
   const reply = (request, ok, value) => post(ok
     ? { type: 'reply', request, ok: true, result: value ?? null }
@@ -173,7 +164,20 @@ _HOST = r"""
     if (event.source !== inner.contentWindow || !m || typeof m !== 'object' || m.channel !== CHANNEL) return;
     if (m.type === 'resize') { height = m.height; inner.style.height = m.height + 'px'; return; }
     if (m.type === 'error') { errors.push(String(m.message)); return; }
-    if (!['set_params', 'run_action', 'open_link'].includes(m.type)) return;
+    if (m.type === 'assets') {
+      // The preview carries every asset inline; the view still receives each as a Blob.
+      const result = {};
+      for (const name of Array.isArray(m.names) ? m.names : []) {
+        if (!Object.prototype.hasOwnProperty.call(frame.assets, name)) { result[name] = 'Asset ' + name + ' is not declared for this view.'; continue; }
+        const url = frame.assetData[frame.assets[name]];
+        if (!url.startsWith('data:')) { result[name] = url; continue; }
+        const comma = url.indexOf(',');
+        const bytes = Uint8Array.from(atob(url.slice(comma + 1)), c => c.charCodeAt(0));
+        result[name] = new Blob([bytes], { type: url.slice(5, url.indexOf(';')) });
+      }
+      return reply(m.request, true, result);
+    }
+    if (!['set_params', 'run_action', 'open_link', 'keep_awake'].includes(m.type)) return;
     const activated = navigator.userActivation ? navigator.userActivation.isActive : null;
     const entry = Object.assign({ at: new Date().toISOString(), activated }, copy(m));
     delete entry.channel;
@@ -192,6 +196,11 @@ _HOST = r"""
       const run = { status: 'running', run_id: 'preview-' + (++runs), error: null };
       entry.run_id = run.run_id;
       reply(m.request, true, run);
+    } else if (m.type === 'keep_awake') {
+      // Turning it off needs no gesture: a timer may finish on its own.
+      if (m.on === true && activated === false) return reply(m.request, false, 'Keep the screen awake from a click or key press inside the view.');
+      keepAwake = m.on === true;
+      reply(m.request, true, keepAwake);
     } else {
       if (!allowedHost(m.url)) return reply(m.request, false, 'This link is not declared for this view.');
       if (activated === false) return reply(m.request, false, 'Open links from a click or key press inside the view.');
@@ -202,6 +211,8 @@ _HOST = r"""
     get requests() { return copy(requests); },
     get errors() { return errors.slice(); },
     get height() { return height; },
+    /** Whether the view currently asks to keep the screen awake. */
+    get keepAwake() { return keepAwake; },
     get state() { return copy(state); },
     /** Report a recorded run as finished, as the viewer's `action` event does. */
     finishRun(runId, status = 'completed', error = null) {
@@ -273,10 +284,14 @@ def _frame_actions(
 def _read_libraries(names: list[str]) -> list[str]:
     from cognis.ui_assets import resolve_standalone_asset, resolve_standalone_manifest
 
+    if not names:
+        return []
+    pins = json.loads(_LIBRARY_PINS_PATH.read_bytes())
     manifest = resolve_standalone_manifest()
     code = []
     for name in names:
-        chunk = manifest.chunks.get(_LIBRARY_SOURCES.get(name, "")) if manifest else None
+        pin = pins.get(name)
+        chunk = manifest.chunks.get(pin["source"]) if manifest and pin else None
         path = (
             resolve_standalone_asset(chunk["file"], directory=manifest.directory)
             if manifest and isinstance(chunk, dict) and isinstance(chunk.get("file"), str)
@@ -286,7 +301,13 @@ def _read_libraries(names: list[str]) -> list[str]:
             raise FeedbackError(
                 503, "libraries_unavailable", f"The {name} library is not in this build."
             )
-        code.append(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        integrity = "sha384-" + base64.b64encode(hashlib.sha384(raw).digest()).decode("ascii")
+        if integrity != pin["integrity"]:
+            raise FeedbackError(
+                503, "library_integrity_mismatch", f"The {name} library failed its integrity check."
+            )
+        code.append(raw.decode("utf-8-sig"))
     return code
 
 
@@ -299,13 +320,17 @@ def preview_document(
     actions: dict[str, Any],
     declared: dict[str, list[str]],
     theme: str,
-    assets: dict[str, str] | None = None,
+    assets: dict[str, int] | None = None,
+    asset_data: list[str] | None = None,
 ) -> str:
-    """Assemble the preview page; the block runs in its nested srcdoc frame."""
+    """Assemble the preview page; the block runs in its nested srcdoc frame.
+
+    `assets` maps each declared name to its entry in `asset_data`: a data: URL, or the
+    reason the asset is unavailable. Names of one artifact share an entry.
+    """
     frame = {
         "assets": assets or {},
-        "runtime": _RUNTIME,
-        "maxHeight": CUSTOM_FRAME_MAX_HEIGHT,
+        "assetData": asset_data or [],
         "libraries": libraries,
         "source": source,
         "theme": {
@@ -324,6 +349,7 @@ def preview_document(
         "__DECLARED__": _json(declared),
         "__STATE__": _json(state),
         "__FRAME__": _json(frame),
+        "__VIEW_DOCUMENT__": CUSTOM_VIEW_DOCUMENT_SCRIPT,
     }
     # One pass: an inserted value is never scanned for another placeholder.
     host = re.sub("|".join(values), lambda match: values[match.group(0)], _HOST)
@@ -436,14 +462,23 @@ async def handle_custom_preview_tool(
                 session_factory, actions.store, head, str(block.get("source_artifact"))
             )
         libraries = await asyncio.to_thread(_read_libraries, _strings(block.get("libraries")))
-        # Inlined as data: URLs, as the viewer delivers them.
-        assets: dict[str, str] = {}
+        # The preview is one self-contained file, so every asset is inlined as a data: URL,
+        # each artifact once; the stand-in host hands them to the view as Blobs on request.
+        # An unavailable asset fails only the view's request for it, as in the viewer.
         declared_assets: dict[str, str] = block.get("assets") or {}
-        for name, artifact_id in declared_assets.items():
-            kind, content = await document_custom_asset(
-                session_factory, actions.store, head, artifact_id
-            )
-            assets[name] = f"data:{kind};base64,{base64.b64encode(content).decode('ascii')}"
+        asset_data: list[str] = []
+        indexes: dict[str, int] = {}
+        for artifact_id in dict.fromkeys(declared_assets.values()):
+            try:
+                kind, content = await document_custom_asset(
+                    session_factory, actions.store, head, artifact_id
+                )
+            except CustomSourceUnavailable as exc:
+                asset_data.append(f"The asset is unavailable: {exc}.")
+            else:
+                asset_data.append(f"data:{kind};base64,{base64.b64encode(content).decode('ascii')}")
+            indexes[artifact_id] = len(asset_data) - 1
+        assets = {name: indexes[artifact_id] for name, artifact_id in declared_assets.items()}
     except CustomSourceUnavailable as exc:
         return _error("source_unavailable", str(exc))
     except FeedbackError as exc:
@@ -481,6 +516,7 @@ async def handle_custom_preview_tool(
         declared=declared,
         theme=parsed.theme,
         assets=assets,
+        asset_data=asset_data,
     )
 
     async def same_project(db: Any, artifact_id: str, _created: bool) -> None:

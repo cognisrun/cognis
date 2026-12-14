@@ -72,6 +72,7 @@ from cognis.core.task_execution import (
     current_task_execution_fence,
     dispatch_written_to_executor,
 )
+from cognis.core.task_followups import blocked_pause_outcome_key
 from cognis.core.task_recovery_errors import TaskRecoveryBlocked
 from cognis.core.task_tool_recovery import RecoveredTaskTools
 from cognis.core.tool_result_settlement import raw_output_digest
@@ -1487,6 +1488,8 @@ class WorkflowEngine:
                 task.status = TaskStatus.PAUSED
                 task.result_summary = str(exc)
                 task.workflow_state = state
+                # Names this pause so its chat notice can be dropped once it ends.
+                occurrence_id = uuid.uuid4().hex[:16]
                 async with self._session_factory() as db_session:
                     await assert_task_execution_fence(db_session)
                     row = await db_session.get(TaskRow, task.task_id)
@@ -1496,6 +1499,7 @@ class WorkflowEngine:
                             "recovery_blocked": {
                                 "error_type": type(exc).__name__,
                                 "reason": str(exc),
+                                "occurrence_id": occurrence_id,
                             },
                         }
                     paused = await pause_running_task_for_infrastructure(
@@ -1518,6 +1522,12 @@ class WorkflowEngine:
                             "reason": str(exc),
                         },
                     )
+                )
+                await self._request_blocked_pause_follow_up(
+                    task,
+                    str(exc),
+                    step_name=workflow.steps[state.current_step_index].name,
+                    occurrence_id=occurrence_id,
                 )
                 return task
         except StaleTaskExecutionOwner:
@@ -3897,6 +3907,8 @@ class WorkflowEngine:
                     ),
                     "deferrals": deferrals,
                     "scheduled_for": scheduled_for.isoformat(),
+                    # Tells a reconnect apart from a call still running there.
+                    "reason": str(exc),
                 }
             },
         )
@@ -6509,6 +6521,72 @@ class WorkflowEngine:
 
         await self._deliver_task_result_default(task, target_conversation_id)
 
+    async def _request_blocked_pause_follow_up(
+        self, task: TaskModel, reason: str, *, step_name: str, occurrence_id: str
+    ) -> None:
+        """Let the agent in the result conversation explain a pause that needs the owner.
+
+        Gates and step questions reach that conversation through their
+        notifications; a blocked pause has no notification, so without this the
+        owner learns about it only from the task panel.
+        """
+        if task.delivery.mode in {"silent", "in_app_notifications"}:
+            return
+        target_conversation_id = await self._resolve_task_delivery_conversation(task)
+        if target_conversation_id is None:
+            return
+        async with self._session_factory() as db_session:
+            target = await get_conversation(db_session, target_conversation_id)
+            if target is None or target.user_email != task.created_by:
+                return
+            await mark_conversation_unread(db_session, target_conversation_id)
+            await db_session.commit()
+        follow_up = await self._follow_up_policy.build_task_result_follow_up(
+            conversation_id=target_conversation_id,
+            task_id=task.task_id,
+            task_title=task.title,
+            status=TaskStatus.PAUSED.value,
+            source_type=task.source_type,
+            delivery_mode=task.delivery.mode,
+            result_summary=reason,
+            description=task.description,
+            # Every block is a new occurrence: it is not deduplicated against an
+            # earlier one, and the scheduler drops it once this pause has ended.
+            outcome_key=blocked_pause_outcome_key(occurrence_id),
+            outcome_context={
+                "current_step": step_name,
+                "pause_reason": reason,
+                "resume_required": True,
+            },
+        )
+        logger.info(
+            "task_delivery: requesting blocked-pause follow-up",
+            extra={
+                "extra_data": {
+                    "task_id": task.task_id,
+                    "target_conversation_id": target_conversation_id,
+                }
+            },
+        )
+        await self._event_bus.publish(
+            Event(
+                type=EventType.FOLLOW_UP_TURN_REQUESTED,
+                data={
+                    "conversation_id": target_conversation_id,
+                    # The source session scopes only its own chat; another
+                    # delivery target is checked against its active session.
+                    "origin_session_id": task.source_session_id
+                    if task.source_type in {"chat", "agent"}
+                    and target_conversation_id == task.source_ref
+                    else None,
+                    "follow_up": follow_up.model_dump(mode="json"),
+                    "delivery_id": None,
+                    "channel_deliverable": False,
+                    "delivery_fallback_text": None,
+                },
+            )
+        )
+
     async def _deliver_project_task_result(self, task: TaskModel, user_email: str) -> None:
         """Deliver one successful shared result under the recipient's own identity."""
         from cognis.core.artifact_inputs import authorize_outbound_artifact_refs_in_session
@@ -8383,6 +8461,13 @@ class WorkflowEngine:
                 or (
                     data.get("event") == "loaded_skill_snapshot"
                     and data.get("turn_id") == step_run_id
+                )
+                # Executor outage notices are appended to the session from their
+                # outbox, outside any turn, often by the very deferral being resumed.
+                or (
+                    data.get("event") == "system_notice"
+                    and data.get("kind") in {"executor_recovery", "executor_failover"}
+                    and data.get("turn_id") is None
                 )
             ):
                 continue

@@ -3,6 +3,7 @@
     Activity, AlertTriangle, ArrowUpRight, Calendar, Check, Clock, ExternalLink, Image, Info, MapPin, Network, TrendingDown,
     TrendingUp, Users,
   } from 'lucide-svelte';
+  import Flower2 from 'lucide-svelte/icons/flower-2';
 
   export let icon: unknown;
   export let label = '';
@@ -22,6 +23,7 @@
     image: Image,
     place: MapPin,
     tree: Network,
+    flower: Flower2,
   };
 
   $: value = typeof icon === 'string' ? icon.trim() : '';

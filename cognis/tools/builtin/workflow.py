@@ -58,6 +58,7 @@ from cognis.models.rich_data import (
     Query,
     inline_schema,
 )
+from cognis.models.rich_gallery import GalleryQueryBlock
 from cognis.models.rich_genealogy import (
     FamilyTreeBlock,
     PersonGridBlock,
@@ -65,6 +66,7 @@ from cognis.models.rich_genealogy import (
     PhotoGridBlock,
 )
 from cognis.models.rich_map import MapBlock
+from cognis.models.rich_step_timer import StepTimerBlock
 from cognis.models.rich_video import VideoBlock
 from cognis.models.tool import (
     NativeToolDefinition,
@@ -110,6 +112,353 @@ QUERY_USAGE_TOOL = ToolDefinition(
             }
         ).model_dump(mode="json", exclude_unset=True)
     ],
+)
+_PACKAGE_ID = {
+    "type": "string",
+    "description": "Package ID from package_list, for example cognis.journal.",
+}
+PACKAGE_LIST_TOOL = ToolDefinition(
+    name="package_list",
+    description=(
+        "List the installed packages (apps such as the Journal) and the user's own "
+        "configurations of them with their status, plus the apps Cognis Store offers "
+        "(store_packages, listing metadata only; store_status says if the store could be read)."
+    ),
+    parameters={"type": "object", "properties": {}, "required": []},
+    source=_SOURCE,
+    category="packages",
+    profile_group="system",
+    read_only=True,
+)
+PACKAGE_GET_TOOL = ToolDefinition(
+    name="package_get",
+    description=(
+        "Read one package: its description, config schema, adopt inputs, the resources "
+        "it manages, the agent brief for helping the user set it up, and the user's "
+        "configurations. Read configuration_id instead for one configuration's current "
+        "config and resources, and its update (installed_version, whether a newer release "
+        "is on offer as offered_version, and waiting_for_ok when that update needs the "
+        "user's OK first). A Cognis Store app the user has not got yet reads as its "
+        "store listing: versions with release_digest, capabilities and whether this "
+        "Cognis can install them."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "package_id": _PACKAGE_ID,
+            "configuration_id": {
+                "type": "string",
+                "description": "A configuration (pcfg_...) of the package to read instead.",
+            },
+        },
+        "required": ["package_id"],
+    },
+    source=_SOURCE,
+    category="packages",
+    profile_group="system",
+    read_only=True,
+)
+PACKAGE_PLAN_TOOL = ToolDefinition(
+    name="package_plan",
+    description=(
+        "Compute a plan to set up (configure without configuration_id), reconfigure, "
+        "adopt an existing deployment, or remove a package configuration for the user. "
+        "It only computes and saves the plan: nothing is created, changed or deleted "
+        "until package_apply applies it (or the user does in the app). Returns the plan "
+        "ID, plan_hash and its operations; an invalid config returns the failing paths. "
+        "adopt: input names to IDs (Journal: journal; any revision ID of the document "
+        "works) and, after an adopt_ambiguous result, select: slot to the schedule ID "
+        "to keep. unchanged counts operations already managed and as wanted (not listed); "
+        "adopted counts existing objects already as wanted that applying only starts to "
+        "manage (listed as adopt)."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "package_id": _PACKAGE_ID,
+            "action": {"type": "string", "enum": ["configure", "adopt", "remove"]},
+            "configuration_id": {
+                "type": "string",
+                "description": "The configuration to reconfigure or remove.",
+            },
+            "config": {
+                "type": "object",
+                "description": (
+                    "Config values for the package's config_schema. Omit to keep a "
+                    "configuration's current values or to derive them when adopting."
+                ),
+            },
+            "adopt": {
+                "type": "object",
+                "description": (
+                    "Adopt inputs by name (see adopt_inputs of package_get; any revision ID of a "
+                    "document works) and an optional select map."
+                ),
+            },
+            "project_id": {
+                "type": "string",
+                "description": (
+                    "Create a new setup (configure without configuration_id, or adopt) in "
+                    "this project. Needs member role; agents in config must be assigned "
+                    "to the project."
+                ),
+            },
+        },
+        "required": ["package_id", "action"],
+    },
+    source=_SOURCE,
+    category="packages",
+    profile_group="system",
+    read_only=False,
+)
+_PLAN_ID = {"type": "string", "description": "The plan ID (pplan_...) from package_plan."}
+PACKAGE_APPLY_TOOL = ToolDefinition(
+    name="package_apply",
+    description=(
+        "Apply one of the user's pending package plans exactly as package_plan returned "
+        "it: pass its plan_id and plan_hash. Creates, changes or removes the resources "
+        "the plan lists (data, access for agents, workflows, schedules, documents) and "
+        "returns the plan's final status with the result of each operation that changed "
+        "something (unchanged counts the operations that were already as wanted and ran "
+        "nothing). A plan that no "
+        "longer matches the live resources returns plan_stale with nothing changed; "
+        "compute a new plan. Schedules you create or change get this chat's authority, "
+        "as with manage_schedules."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "plan_id": _PLAN_ID,
+            "plan_hash": {
+                "type": "string",
+                "description": "The plan_hash package_plan returned for this plan.",
+            },
+        },
+        "required": ["plan_id", "plan_hash"],
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="packages",
+    profile_group="system",
+    read_only=False,
+    # Guardrails admit every apply, as for the other management tools; an agent's
+    # allow rule does not skip them.
+    non_bypassable=True,
+    mutation_kind="execute",
+    side_effects=[
+        "Creates, changes or removes the package's workflows, schedules, agent access, "
+        "settings and documents as the plan lists; data and documents are never deleted."
+    ],
+    timeout_seconds=300,
+)
+PACKAGE_DISCARD_TOOL = ToolDefinition(
+    name="package_discard",
+    description=(
+        "Discard one of the user's pending package plans; nothing else changes. Use it "
+        "for a plan the user decided against. A plan that had already expired comes back "
+        "with status expired instead of discarded."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {"plan_id": _PLAN_ID},
+        "required": ["plan_id"],
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="packages",
+    profile_group="system",
+    read_only=False,
+    mutation_kind="update",
+)
+_VERSION = {"type": "string", "description": "A release version, for example 1.0.0."}
+_AUDIENCE = {
+    "type": "string",
+    "enum": ["user", "project", "instance"],
+    "description": (
+        "user: the user themselves (default). project: make it available to a project "
+        "the user manages (project_id). instance: make it available to everyone in "
+        "this Cognis (admins)."
+    ),
+}
+_AUDIENCE_PROJECT = {
+    "type": "string",
+    "description": "The project ID, when audience is project.",
+}
+PACKAGE_PUBLISH_TOOL = ToolDefinition(
+    name="package_publish",
+    description=(
+        "Publish a package archive (.cognispkg, made with `python -m cognis.packages "
+        "pack` and saved with artifact_publish) as a new release in this Cognis. With "
+        "validate_only=true it only checks the archive and returns the report (ok, "
+        "errors, warnings, capabilities) without publishing; fix every error and check "
+        "again. Publishing returns the same report and the new listing; a version can "
+        "be published only once. visibility: private (only the publisher), projects or "
+        "people (with targets: project IDs or user emails) or everyone. Publishing "
+        "does not install it for anyone."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "archive_artifact_id": {
+                "type": "string",
+                "description": "The artifact (art_...) holding the package archive.",
+            },
+            "visibility": {
+                "type": "string",
+                "enum": ["private", "projects", "people", "everyone"],
+                "description": "Who can see the release. Default private.",
+            },
+            "targets": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Project IDs (projects) or user emails (people).",
+            },
+            "validate_only": {
+                "type": "boolean",
+                "description": "Check the archive and publish nothing.",
+            },
+        },
+        "required": ["archive_artifact_id"],
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="packages",
+    profile_group="system",
+    read_only=False,
+    mutation_kind="create",
+    side_effects=["Publishes a package release in this Cognis (validate_only does not)."],
+)
+PACKAGE_EXPORT_TOOL = ToolDefinition(
+    name="package_export",
+    description=(
+        "Write a package release the user can see to a new artifact they own (a "
+        ".cognispkg archive) and return its artifact_id, for reading or republishing a "
+        "changed copy."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {"package_id": _PACKAGE_ID, "version": _VERSION},
+        "required": ["package_id", "version"],
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="packages",
+    profile_group="system",
+    read_only=False,
+    mutation_kind="create",
+)
+PACKAGE_INSTALL_TOOL = ToolDefinition(
+    name="package_install",
+    description=(
+        "Get a published package release for the user (audience user), or make it "
+        "available to a project they manage or to everyone. Getting a package lets its "
+        "skills and programs run for the user, so it only works in the user's own chat "
+        "when they asked for it; otherwise it returns consent_required and the user "
+        "gets it in the Store. Installing does not set anything up: use package_plan "
+        "and package_apply for that. Cognis Store apps install the same way, from a "
+        "version the store currently offers."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "package_id": _PACKAGE_ID,
+            "version": _VERSION,
+            "audience": _AUDIENCE,
+            "project_id": _AUDIENCE_PROJECT,
+            "release_digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+                "description": (
+                    "The release_digest of the version you showed the user; the install "
+                    "is refused (pending_changed) when the release differs."
+                ),
+            },
+        },
+        "required": ["package_id", "version"],
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="packages",
+    profile_group="system",
+    read_only=False,
+    non_bypassable=True,
+    mutation_kind="create",
+    side_effects=["Lets the package's skills and programs run for the audience."],
+)
+PACKAGE_UPDATE_TOOL = ToolDefinition(
+    name="package_update",
+    description=(
+        "Move the audiences the user manages (their own, their projects', everyone's) "
+        "to a newer release. It applies at once when the release declares no new "
+        "capability; otherwise the update waits for the user's OK (pending_version). "
+        "accept=true gives that OK and, like package_install, only works in the user's "
+        "own chat when they asked for it. It accepts exactly the audiences you name in "
+        "`expected` (each with the version it started from, as shown to the user); it is "
+        "refused if those are not the audiences waiting now, and `expected` may be "
+        "left out only when exactly one audience is waiting. Setups keep their release "
+        "until a new plan is applied."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "package_id": _PACKAGE_ID,
+            "version": _VERSION,
+            "accept": {
+                "type": "boolean",
+                "description": "Also accept the update waiting for the user's OK.",
+            },
+            "expected": {
+                "type": "array",
+                "description": (
+                    "With accept: the audiences the user reviewed, each with the version "
+                    "it started from."
+                ),
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "audience": _AUDIENCE,
+                        "project_id": _AUDIENCE_PROJECT,
+                        "from_version": _VERSION,
+                    },
+                    "required": ["from_version"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["package_id", "version"],
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="packages",
+    profile_group="system",
+    read_only=False,
+    non_bypassable=True,
+    mutation_kind="update",
+    side_effects=["Lets a newer release's skills and programs run for the audience."],
+)
+PACKAGE_UNINSTALL_TOOL = ToolDefinition(
+    name="package_uninstall",
+    description=(
+        "Remove the user's own copy of a package, or a project's or everyone's "
+        "availability that the user manages. It is refused (in_use) while a setup "
+        "would lose its only covering audience; remove those setups first with "
+        "package_plan action remove."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "package_id": _PACKAGE_ID,
+            "audience": _AUDIENCE,
+            "project_id": _AUDIENCE_PROJECT,
+        },
+        "required": ["package_id"],
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="packages",
+    profile_group="system",
+    read_only=False,
+    mutation_kind="delete",
 )
 FEEDBACK_CHILD_PROPERTIES = {
     "feedback_submissions": {
@@ -405,13 +754,24 @@ _LIVE_CHART_SCHEMA["properties"]["series"] = {
     "oneOf": [_LIVE_CHART_SCHEMA["properties"]["series"], _BIND_SCHEMA, _QUERY_SCHEMA]
 }
 
+_ITEM_BLOCKS_SCHEMA = {
+    "type": "array",
+    "items": {
+        "anyOf": [
+            {"$ref": "#/definitions/genericRichBlock"},
+            {"type": "object", "not": {"required": ["type"]}},
+        ]
+    },
+}
+
 _GENERIC_RICH_BLOCK_SCHEMA = {
     "type": "object",
     "properties": {
         "type": {"type": "string", "enum": sorted(SUPPORTED_RICH_BLOCK_TYPES)},
         "variant": {"type": "string"},
         "dek": {"type": "string"},
-        "summary": {"type": "string"},
+        # A string, or a step timer's list of pills (its own schema below states the shape).
+        "summary": {"type": ["string", "array", "object"]},
         "href": {"type": "string"},
         "run": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,47}$"},
         "row_action": RowAction.model_json_schema(),
@@ -498,6 +858,7 @@ _GENERIC_RICH_BLOCK_SCHEMA = {
                 ("map", MapBlock),
                 ("calendar", CalendarBlock),
                 ("video", VideoBlock),
+                ("step_timer", StepTimerBlock),
                 ("family_tree", FamilyTreeBlock),
                 ("person_profile", PersonProfileBlock),
                 ("person_grid", PersonGridBlock),
@@ -659,22 +1020,16 @@ _GENERIC_RICH_BLOCK_SCHEMA = {
             },
         },
         {
-            "if": {"properties": {"type": {"enum": ["accordion", "gallery", "modal", "tabs"]}}},
+            "if": {"properties": {"type": {"enum": ["accordion", "modal", "tabs"]}}},
+            "then": {"properties": {"items": _ITEM_BLOCKS_SCHEMA}},
+        },
+        {
+            "if": {"properties": {"type": {"const": "gallery"}}, "required": ["type"]},
             "then": {
-                "properties": {
-                    "items": {
-                        "type": "array",
-                        "items": {
-                            "anyOf": [
-                                {"$ref": "#/definitions/genericRichBlock"},
-                                {
-                                    "type": "object",
-                                    "not": {"required": ["type"]},
-                                },
-                            ]
-                        },
-                    }
-                }
+                "anyOf": [
+                    {"properties": {"items": _ITEM_BLOCKS_SCHEMA}},
+                    inline_schema(GalleryQueryBlock.model_json_schema()),
+                ]
             },
         },
     ],
@@ -1008,6 +1363,30 @@ _RICH_TABLE_LAYOUT_CONTRACT: dict[str, object] = {
             "default false, true gives the table its own scroll area with a sticky header."
         ),
         "row actions": "the row-actions column stays pinned to the right edge.",
+        "layout": (
+            "data_table only: table (default), cards or list. cards shows each row as a "
+            "picture card (the image column as a cover, title and subtitle, a status badge, "
+            "up to 3 fact chips, row_actions as buttons); list shows to-do-like rows (a tone "
+            "icon, title and detail, a trailing date or value). A data_table with an image "
+            "column shows cards on phones unless layout is table. Things you own get "
+            "pictures, things you do get list rows, things you compare get tables."
+        ),
+        "title_column, subtitle_column, status_column, tone_column, trailing_column": (
+            "keys of declared columns for cards and list. Omitted: the first priority 1 "
+            "columns (not the image) become title and subtitle; status_column defaults to "
+            "a column keyed status; the tone of the badge or icon comes from the row field "
+            "tone (or tone_column); trailing_column defaults to the next column."
+        ),
+        "chip_columns": "1-3 keys of declared columns shown as label and value chips on a card.",
+        "empty": (
+            "data_table and grid/columns/card_grid/dashboard: {title?, body?, run?} shown "
+            "instead of an empty block, with an optional button for the declared action run."
+        ),
+        "callout variant focus": (
+            "callout with variant focus is the single 'what needs me' moment: an icon (icon, "
+            "tone), the title, one line of content and, with run naming a declared action, "
+            "one button."
+        ),
     },
 }
 
@@ -1137,8 +1516,22 @@ _GENERIC_RICH_COMPOSITION_GUIDE: dict[str, object] = {
             "use_for": "Options being weighed against each other on shared criteria.",
         },
         "sequence_and_process": {
-            "blocks": ["timeline", "steps", "day_agenda", "incident_timeline", "checklist"],
-            "use_for": "Anything with an inherent order: events, procedures, agendas, incident chronology.",
+            "blocks": [
+                "timeline",
+                "steps",
+                "step_timer",
+                "day_agenda",
+                "incident_timeline",
+                "checklist",
+            ],
+            "use_for": (
+                "Anything with an inherent order: events, procedures, agendas, incident "
+                "chronology. step_timer is a guided timer for timed steps such as brewing, "
+                "cooking or workouts: steps [{at (seconds), label, sub, target, end}] or "
+                "{bind}/{query} rows, optional target_unit, summary pills and a "
+                "scale {base, value} (or {bind} yielding it) that scales targets and amounts "
+                "in text but never times."
+            ),
         },
         "prose_and_structure": {
             "blocks": ["markdown", "section", "stack", "columns", "grid", "hero"],

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 import sqlalchemy as sa
@@ -18,6 +19,12 @@ from cognis.api.models import (
     DashboardIssuesResponse,
     DashboardIssuesSummary,
 )
+from cognis.core.packages.health import (
+    configuration_health,
+    incident_token,
+    package_health,
+)
+from cognis.core.packages.manifest import bundled_packages
 from cognis.core.provider_monitor import REAUTHORIZATION_REQUIRED_ERROR, project_monitor
 from cognis.models.tool import effective_mcp_auth_config
 from cognis.ownership import SYSTEM_USER_EMAIL
@@ -27,6 +34,8 @@ from cognis.store.models import (
     MCPOAuthTokenRow,
     MCPServerRow,
     NotificationRow,
+    PackageConfigurationRow,
+    PackageLedgerRow,
     ProviderMonitorSnapshot,
     Schedule,
     Task,
@@ -69,6 +78,73 @@ def schedule_incident_token(
     )
     correlation = f"{schedule_id}\0{durable_run}"
     return hashlib.sha256(correlation.encode()).hexdigest()
+
+
+async def _app_issues(
+    session: AsyncSession, user_email: str, candidate_limit: int | None
+) -> tuple[list[DashboardIssue], bool]:
+    """One issue per owned, unhealthy, not dismissed app; True when candidates were cut off."""
+    rows = list(
+        await session.scalars(
+            select(PackageConfigurationRow)
+            .where(
+                PackageConfigurationRow.owner_email == user_email,
+                PackageConfigurationRow.status != "removed",
+            )
+            .order_by(PackageConfigurationRow.configuration_id)
+            .limit(candidate_limit)
+        )
+    )
+    if not rows:
+        return [], False
+    packages = await asyncio.to_thread(bundled_packages)
+    findings = await configuration_health(
+        session, [(row, packages.get(row.package_id)) for row in rows]
+    )
+    issues = []
+    for row in rows:
+        found = findings[row.configuration_id]
+        if not found or row.dismissed_health_token == incident_token(found):
+            continue
+        health = package_health(found)
+        more = len(health.issues) - 1
+        issues.append(
+            _issue(
+                kind="app_unhealthy",
+                severity="critical" if health.status == "error" else "warning",
+                resource=DashboardIssueResource(
+                    type="app", id=row.configuration_id, label=row.title
+                ),
+                title=row.title,
+                detail=health.issues[0].title + (f" and {more} more" if more else ""),
+                observed_at=_optional_utc(row.updated_at),
+                action_url=f"/apps/{quote(row.configuration_id, safe='')}",
+                dismiss_token=incident_token(found),
+            )
+        )
+    return issues, candidate_limit is not None and len(rows) == candidate_limit
+
+
+async def dismiss_app_issue(
+    session: AsyncSession, *, user_email: str, configuration_id: str, incident: str
+) -> Literal["dismissed", "not_found", "stale"]:
+    """Hide the app's current issue set when ``incident`` still names it (compare and set)."""
+    row = await session.scalar(
+        select(PackageConfigurationRow)
+        .where(PackageConfigurationRow.configuration_id == configuration_id)
+        .with_for_update()
+    )
+    if row is None or row.owner_email != user_email or row.status == "removed":
+        return "not_found"
+    packages = await asyncio.to_thread(bundled_packages)
+    found = (await configuration_health(session, [(row, packages.get(row.package_id))]))[
+        configuration_id
+    ]
+    if not found or incident != incident_token(found):
+        return "stale"
+    row.dismissed_health_token = incident
+    await session.commit()
+    return "dismissed"
 
 
 async def collect_dashboard_issues(
@@ -152,6 +228,13 @@ async def collect_dashboard_issues(
             )
         ).all()
     )
+    # A schedule is folded into its app's issue only while that issue is shown.
+    app_issues, apps_truncated = await _app_issues(session, user_email, candidate_limit)
+    covered_apps = [issue.resource.id for issue in app_issues]
+    app_schedules = select(PackageLedgerRow.resource_id).where(
+        PackageLedgerRow.kind == "schedule",
+        PackageLedgerRow.configuration_id.in_(covered_apps),
+    )
     schedule_rows = list(
         (
             await session.execute(
@@ -170,6 +253,7 @@ async def collect_dashboard_issues(
                 )
                 .where(
                     Schedule.created_by == user_email,
+                    Schedule.schedule_id.not_in(app_schedules),
                     sa.or_(
                         NotificationRow.notification_id.is_(None),
                         NotificationRow.status == "pending",
@@ -210,6 +294,8 @@ async def collect_dashboard_issues(
             issue.task_id = task.task_id
             issue.task_retry_available = task.status == "failed"
         issues.append(issue)
+
+    issues.extend(app_issues)
 
     provider_rows = (
         await session.execute(
@@ -273,6 +359,7 @@ async def collect_dashboard_issues(
             warning=sum(issue.severity == "warning" for issue in issues),
             info=sum(issue.severity == "info" for issue in issues),
             truncated=(issue_limit is not None and total > issue_limit)
+            or apps_truncated
             or any(
                 len(rows) == candidate_limit
                 for rows in (executor_rows, server_rows, oauth_rows, schedule_rows, provider_rows)

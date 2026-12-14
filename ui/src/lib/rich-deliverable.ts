@@ -24,6 +24,7 @@ export const SUPPORTED_RICH_BLOCK_TYPES = new Set([
   'key_value',
   'timeline',
   'steps',
+  'step_timer',
   'day_agenda',
   'incident_timeline',
   'incident_checklist',
@@ -211,6 +212,24 @@ export function safeUrl(value: unknown): string {
   }
 }
 
+const SECTION_LINK_SCHEMES = ['https://', 'mailto:', 'tel:'];
+
+/**
+ * The usable `href` of a section's action link, or ''. An `https:`, `mailto:` or `tel:` address, or a
+ * non-empty `#fragment` naming a heading of this document. Mirrors `section_link_href` in rich_pages.py.
+ */
+export function sectionLinkHref(value: unknown): string {
+  // Control characters are refused and only ASCII spaces are trimmed: Python and JS trim
+  // different Unicode whitespace, so anything wider would validate there and vanish here.
+  // eslint-disable-next-line no-control-regex
+  if (typeof value !== 'string' || /[\u0000-\u001f\u007f-\u009f]/.test(value)) return '';
+  const candidate = value.replace(/^ +| +$/g, '');
+  if (candidate.startsWith('#')) return candidate.length > 1 ? candidate : '';
+  const lowered = candidate.toLowerCase();
+  const scheme = SECTION_LINK_SCHEMES.find(prefix => lowered.startsWith(prefix));
+  return scheme && candidate.length > scheme.length ? candidate : '';
+}
+
 export function safeImageUrl(value: unknown): string {
   if (typeof value !== 'string') return '';
   const source = value.trim();
@@ -273,7 +292,7 @@ export function normalizeRichDeliverable(value: unknown): RichDeliverablePayload
 
 export type RichBinding<T> = T | { bind: string } | { query: string };
 export type RichParameter =
-  | { type: 'enum'; multiple?: boolean; options: (string | number)[] | { bind: string }; default?: string | number | (string | number)[] | null }
+  | { type: 'enum'; multiple?: boolean; options: (string | number)[] | { bind: string } | { query: string }; default?: string | number | (string | number)[] | null }
   | { type: 'date_range'; default: string | [string, string]; max_span_days: number; presets?: string[] | null }
   | { type: 'number'; min: number; max: number; default: number }
   | { type: 'boolean'; default?: boolean }
@@ -287,30 +306,48 @@ export type RichParameter =
 export type RichDataWire = RichDataResponse & {
   action_choices?: Record<string, Record<string, number>>;
   action_choice_sets?: unknown[][];
+  /** The labels of each choice set, by the same index; null for a set without labels. */
+  action_choice_labels?: (OptionLabel[] | null)[];
 };
+
+/** Display text of one option from a query's label column; null shows the value. */
+export type OptionLabel = string | null;
 
 /** Resolve the shared enum choice lists into per-action-input lists. */
 export function resolveDataResponse(wire: RichDataWire): RichDataResponse {
-  const { action_choice_sets: sets = [], action_choices: indexes, ...result } = wire;
+  const { action_choice_sets: sets = [], action_choice_labels: labels = [], action_choices: indexes, ...result } = wire;
   if (!indexes) return result;
-  return {
-    ...result,
-    action_options: Object.fromEntries(Object.entries(indexes).map(([action, inputs]) => [
-      action, Object.fromEntries(Object.entries(inputs).map(([input, index]) => [input, sets[index] ?? []])),
-    ])),
-  };
+  const options: Record<string, Record<string, unknown[]>> = {};
+  const optionLabels: Record<string, Record<string, OptionLabel[]>> = {};
+  for (const [action, inputs] of Object.entries(indexes)) {
+    options[action] = {};
+    for (const [input, index] of Object.entries(inputs)) {
+      options[action][input] = sets[index] ?? [];
+      const set = labels[index];
+      if (set) (optionLabels[action] ??= {})[input] = set;
+    }
+  }
+  return { ...result, action_options: options, action_option_labels: optionLabels };
 }
 
 export interface RichDataResponse {
   media_manifest?: Record<string, Record<string, unknown>>;
   default_params?: Record<string, unknown>;
   action_options?: Record<string, Record<string, unknown[]>>;
+  /** Labels of action input choices from a query with a label column. */
+  action_option_labels?: Record<string, Record<string, OptionLabel[]>>;
+  /** Action inputs whose options query failed: `options_failed`. */
+  action_option_errors?: Record<string, Record<string, string>>;
   /** Bound action input defaults that evaluated to a valid value. */
   action_defaults?: Record<string, Record<string, unknown>>;
   deliverable_id: string;
   source_vector: Record<string, { lineage_id: string; artifact_id: string; revision: number; source_time: string }>;
   params: Record<string, unknown>;
   options: Record<string, unknown[]>;
+  /** Labels of param options from a query with a label column, in the order of `options`. */
+  option_labels?: Record<string, OptionLabel[]>;
+  /** Params whose options query failed: `options_failed`; their value is invalid. */
+  option_errors?: Record<string, string>;
   invalid_params: string[];
   blocks: Record<string, {
     status: 'fresh' | 'empty' | 'stale' | 'failed' | 'unavailable';

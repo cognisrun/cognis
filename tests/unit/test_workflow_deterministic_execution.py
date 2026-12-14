@@ -1079,6 +1079,82 @@ async def test_recovery_failure_keeps_source_and_truthful_status(tmp_path, cause
 
 
 @pytest.mark.asyncio
+async def test_blocked_pause_asks_the_result_conversation_to_explain_it(tmp_path):
+    # A blocked scheduled task waits for its owner; the agent chat that receives
+    # its results must hear about it, not only the task panel.
+    from cognis.core.task_recovery_errors import TaskRecoveryBlocked
+    from cognis.store.queries import create_conversation
+
+    db_engine, factory, engine, task, event_bus = await _engine_runtime(tmp_path)
+    async with factory() as db:
+        chat = await create_conversation(db, task.created_by, task.agent_id, "Agent chat")
+        await db.commit()
+    engine._session_manager.get_or_create_agent_direct_conversation = AsyncMock(return_value=chat)
+    engine._execute_run_step = AsyncMock(
+        side_effect=TaskRecoveryBlocked("Mutation outcome needs reconciliation.")
+    )
+    event_bus.publish = AsyncMock()
+    workflow = Workflow(
+        workflow_id="blocked-notice",
+        name="Blocked notice",
+        steps=[StepDefinition(name="execute", type="run")],
+    )
+    try:
+        first = await engine.execute_workflow(task, workflow)
+        assert first.status == TaskStatus.PAUSED
+        follow_ups = [
+            call.args[0].data
+            for call in event_bus.publish.await_args_list
+            if call.args[0].type == EventType.FOLLOW_UP_TURN_REQUESTED
+        ]
+        assert len(follow_ups) == 1
+        assert follow_ups[0]["conversation_id"] == chat.conversation_id
+        follow_up = follow_ups[0]["follow_up"]
+        assert follow_up["task_id"] == task.task_id
+        assert follow_up["status"] == "paused"
+        assert follow_up["required_action"] == "explain_pause"
+        assert follow_up["result_summary"] == "Mutation outcome needs reconciliation."
+        assert follow_up["outcome_context"]["current_step"] == "execute"
+
+        # Blocking again after an owner resume is a new occurrence, not a duplicate.
+        async with factory() as db:
+            await update_task_status(db, task.task_id, "running")
+            await db.commit()
+        task.status = TaskStatus.RUNNING
+        await engine.execute_workflow(task, workflow)
+        second = [
+            call.args[0].data["follow_up"]
+            for call in event_bus.publish.await_args_list
+            if call.args[0].type == EventType.FOLLOW_UP_TURN_REQUESTED
+        ]
+        assert len(second) == 2
+        assert second[0]["follow_up_id"] != second[1]["follow_up_id"]
+
+        # A queued notice is admitted only while its own pause is still open.
+        from cognis.core.followups import parse_follow_up_metadata
+        from cognis.core.task_followups import blocked_pause_follow_up_check
+
+        is_current = blocked_pause_follow_up_check(factory)
+        earlier, latest = (parse_follow_up_metadata(item) for item in second)
+        assert await is_current(chat.conversation_id, earlier) is False
+        assert await is_current(chat.conversation_id, latest) is True
+        # Resume retires the occurrence, so a later manual pause does not revive it.
+        from cognis.core.task_followups import end_blocked_pause
+
+        async with factory() as db:
+            await end_blocked_pause(db, task.task_id)
+            await update_task_status(db, task.task_id, "running")
+            await db.commit()
+        assert await is_current(chat.conversation_id, latest) is False
+        async with factory() as db:
+            await update_task_status(db, task.task_id, "paused")
+            await db.commit()
+        assert await is_current(chat.conversation_id, latest) is False
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["alternating", "model"])
 async def test_infrastructure_outage_window_survives_dependency_changes(
     tmp_path, monkeypatch, scenario

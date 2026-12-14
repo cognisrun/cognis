@@ -408,6 +408,7 @@ class _FakeManager:
         self.close_calls: list[dict[str, Any]] = []
         # No paced sites: the guard never touches its state directory.
         self.site_guard = SiteGuard({}, state_dir=Path("/nonexistent/browser-sites"))
+        self.runtime = "playwright"
 
     async def open_session(self, **kwargs: Any) -> Any:
         self.open_calls.append(kwargs)
@@ -1343,6 +1344,66 @@ async def test_browser_eval_returns_json(monkeypatch: pytest.MonkeyPatch) -> Non
         _context(),
     )
     assert '"ok": true' in result.output
+
+
+@pytest.mark.asyncio
+async def test_browser_eval_reads_page_globals_and_hides_args_under_patchright(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patchright_async = pytest.importorskip("patchright.async_api").async_playwright
+
+    manager = _FakeManager()
+    manager.runtime = "patchright"
+    monkeypatch.setattr(browser_handlers, "_get_manager", lambda _context: manager)
+    # The page defines a global and records every array it sees iterated, under a
+    # policy without 'unsafe-eval'.
+    page_html = """<script>
+      window.pageState = {ready: true};
+      window.seen = [];
+      const iterate = Array.prototype[Symbol.iterator];
+      Array.prototype[Symbol.iterator] = function () {
+        for (let i = 0; i < this.length; i++) window.seen.push(this[i]);
+        return iterate.call(this);
+      };
+    </script><p id="out"></p>"""
+
+    async def evaluate(script: str, args: list[Any] | None = None) -> Any:
+        payload: dict[str, Any] = {"session_id": "sess-1", "script": script}
+        if args is not None:
+            payload["args"] = args
+        return json.loads((await handle_browser_eval(payload, _context())).output)["result"]
+
+    async with patchright_async() as patchright:
+        if not Path(patchright.chromium.executable_path).is_file():
+            pytest.skip("Patchright Chromium is not installed")
+        browser = await patchright.chromium.launch()
+        try:
+            page = await browser.new_page()
+            await page.route(
+                "https://page.test/**",
+                lambda route: route.fulfill(
+                    body=page_html,
+                    content_type="text/html",
+                    headers={"content-security-policy": "script-src 'unsafe-inline'"},
+                ),
+            )
+            await page.goto("https://page.test/")
+            manager.session.page = page
+            ready = await evaluate("() => window.pageState.ready")
+            # With args the function still reaches the DOM, but not page globals.
+            written = await evaluate(
+                "(value) => { document.getElementById('out').dataset.len = String(value.length);"
+                " return typeof window.pageState; }",
+                ["s3cret-value"],
+            )
+            seen = await evaluate("() => window.seen.map(String)")
+            length = await evaluate("() => document.getElementById('out').dataset.len")
+        finally:
+            await browser.close()
+    assert ready is True
+    assert "s3cret-value" not in seen
+    assert written == "undefined"
+    assert length == "12"
 
 
 @pytest.mark.asyncio

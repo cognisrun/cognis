@@ -56,6 +56,32 @@ def test_gpt_56_sol_documented_pricing_metadata():
     assert metadata["provider_metadata"]["field_sources"]["input_cost_per_mtok"] == "catalog:openai"
 
 
+def test_gpt_63_astra_documented_pricing_metadata():
+    metadata = resolve_model_metadata("gpt-6.3-astra", preset="openai")
+
+    assert metadata["input_cost_per_mtok"] == 8
+    assert metadata["cache_read_cost_per_mtok"] == 0.4
+    assert metadata["cache_write_cost_per_mtok"] == 10
+    assert metadata["output_cost_per_mtok"] == 40
+    assert metadata["pricing"]["input_cost_per_token_above_272k_tokens"] == 0.000016
+    assert metadata["pricing"]["cache_read_input_token_cost_above_272k_tokens"] == 0.0000008
+    assert metadata["pricing"]["output_cost_per_token_above_272k_tokens"] == 0.00006
+    assert metadata["max_input_tokens"] == 922_000
+    assert metadata["max_output_tokens"] == 128_000
+    assert metadata["supports_structured_output"] is True
+    assert metadata["provider_metadata"]["field_sources"]["input_cost_per_mtok"] == "catalog:openai"
+
+
+def test_gpt_63_astra_discovery_metadata_uses_direct_api_policy():
+    # Discovered metadata is saved as model overrides, so this path must carry the
+    # documented efforts and must not advertise audio that chat history cannot send.
+    metadata = resolve_model_metadata("gpt-6.3-astra", preset="openai")
+
+    assert metadata["reasoning_efforts"] == ["low", "medium", "high", "xhigh", "max"]
+    assert metadata["supports_audio_input"] is False
+    assert metadata["provider_metadata"]["field_sources"]["supports_audio_input"] == "model_policy"
+
+
 @pytest.mark.parametrize(
     ("preset", "url", "explicit", "expected"),
     [

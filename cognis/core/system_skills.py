@@ -358,6 +358,152 @@ chat.
 6. Do not report a task as unblocked until the tool confirms it.
 """,
     },
+    "cognis-packages": {
+        "skill_id": "cognis-packages",
+        "content": """---
+name: Cognis Packages
+description: Procedure for setting up, changing, removing and checking Cognis packages (apps such as the Journal) with the package tools.
+tags:
+  - cognis
+  - management
+  - packages
+linked_tool_ids:
+  - builtin:package_list
+  - builtin:package_get
+  - builtin:package_plan
+  - builtin:package_apply
+  - builtin:package_discard
+  - builtin:package_publish
+  - builtin:package_export
+  - builtin:package_install
+  - builtin:package_update
+  - builtin:package_uninstall
+---
+
+Use this skill to set up, change, remove or check a Cognis package, an app such
+as the Journal, or to write, publish and install one inside this Cognis. A
+package's own skill (for example the Journal's) holds its domain rules; this
+skill holds the mechanics.
+
+1. Find the package and the user's setups with `package_list`. Read the package
+   with `package_get` and its `package_id`; add the setup's `configuration_id`
+   to read that setup instead. Its `update` gives the installed version and the
+   newer one on offer, if any (`waiting_for_ok`: the user must accept it first).
+2. Plan with `package_plan`: `configure` for a new setup or a change (with the
+   setup's `configuration_id`), `adopt` to take over objects made earlier,
+   `remove` to take a setup down. Use only config values the user gave or the
+   package's skill sets; never invent them. On `invalid_config`, fix the listed
+   paths and plan again.
+3. When the user asked for the change, apply the plan with `package_apply`, its
+   `plan_id` and the `plan_hash` the plan returned, and report what changed (the
+   `summary` and any failed operation). `operation_results` lists only operations
+   that changed something; `unchanged` counts the rest, as in the plan. When the user only asked what would
+   change, show the plan and stop; they can apply it in the app or ask you to.
+   When adopting, any revision ID of a document works as an input. In the
+   plan, `unchanged` counts operations already managed and as wanted; `adopted`
+   counts existing objects already as wanted that applying only starts to manage.
+4. Discard a plan that is no longer wanted with `package_discard` (a plan that
+   had expired comes back with status `expired`). An expired
+   plan, or `plan_stale` (the plan went stale or was computed for another kind of
+   caller), needs a new plan; never retry the old one.
+5. After applying, and when the user asks whether an app works, read the setup
+   with `package_get` (`package_id` and `configuration_id`) and check `health`:
+   - `apply_failed`: plan the change again for that setup.
+   - `resource_missing`: planning the setup again shows what it would recreate.
+   - `schedule_disabled`: ask whether to turn it back on (plan the setup again)
+     or keep it off (change the config so the setup keeps it off).
+   - `task_failed`, `task_waiting`: inspect the `task_id` with `get_task` and the
+     other task tools before saying what went wrong.
+6. Report only what the tools confirm.
+
+# Authoring, publishing and installing
+
+A package written here is code and instructions other people may run. Publish
+only what the user asked for; never install it for the user on your own.
+
+1. Write the package folder. Start from the skeleton in this skill's assets,
+   `templates/package-skeleton/` (load the skill to get its path), and copy it.
+   It holds `cognis-package.json`, `README.md`, `CHANGELOG.md`, `media/icon.svg`
+   and one skill, `skills/notes/`, with one program tool. Rename
+   `skills/notes/assets/note_record.cognis.py.txt` to `note_record.cognis.py`;
+   the `.txt` only keeps this skill from treating the example as its own tool.
+   Set `publisher` to the user's publisher ID, `local.` and the part of their
+   email before the `@` in lower case with only letters, digits and hyphens, and
+   `id` to the publisher, a dot and a name (`local.alice.my-app`). The
+   `package_publish` report names a wrong publisher. The `CHANGELOG.md` needs a
+   `## [x.y.z]` section for the version, and the version must be higher than
+   every version already published under that `id`.
+2. Pack it: `python -m cognis.packages pack <folder>` writes
+   `<id>-<version>.cognispkg`. `python -m cognis.packages validate <folder>`
+   checks a folder without a database; it skips the publisher and version-order
+   checks.
+3. Save the archive as an artifact with `artifact_publish` and keep its
+   `artifact_id`.
+4. Check it with `package_publish` and `validate_only=true`. Fix each listed
+   `errors` entry in the folder, pack again, save again and check again, until
+   `ok` is true. Read `capabilities`: they are what the user will be told the
+   app can do.
+5. Publish with `package_publish`. `visibility` is `private` (default, only the
+   user), `projects` or `people` (with `targets`: project IDs or emails) or
+   `everyone`. A version can be published only once, also after it was
+   withdrawn: fix a problem with a new version. Publishing does not install
+   anything.
+6. Install with `package_install` (`package_id`, `version`). `audience` `user`
+   installs it for the user and only works in the user's own chat when they
+   asked for it (`consent_required` otherwise: tell them to get it in the
+   Store). `project` (with `project_id`) or `instance` makes it available to a
+   project the user manages or, for admins, to everyone; that does not run
+   anything for anyone.
+7. Set it up with `package_plan` and `package_apply` as above. A setup stays on
+   the release it was planned with: after an update, plan the setup again to
+   move it.
+
+Later releases and removal:
+
+- Publish a new version, then `package_update` (`package_id`, `version`). It
+  applies at once when the version declares no new capability; otherwise it
+  returns `pending` and waits for the user's OK: only `accept=true` in the
+  user's own chat or the Store gives it. Accepting names what the user
+  reviewed in `expected` (each audience with its `from_version`); it is
+  refused when those are not exactly the audiences waiting now, and `expected`
+  may be left out only when one audience waits.
+- `package_uninstall` removes the user's copy or an audience they manage. It
+  returns `in_use` while a setup needs it: remove those setups first with
+  `package_plan` action `remove`.
+- `package_export` writes a release the user can see to a new artifact (it
+  returns its `artifact_id`), to read it or publish a changed copy as a new
+  version. The user changes visibility and withdraws versions in the Store.
+- `version_exists`, `version_in_use`, `in_use`, `skill_id_taken` and
+  `tasks_running` are real refusals: report them and what the user can do, do
+  not retry.
+
+Apps from Cognis Store:
+
+- `package_list` also returns `store_packages`, the apps Cognis Store offers
+  now (`store_status` says when the store is off or unreachable), and
+  `package_get` on one the user has not got returns its listing: versions with
+  `release_digest`, capabilities and `install_blocked`.
+- Show the user that listing and install with `package_install` and the
+  `release_digest` of the version you showed; `pending_changed` means the
+  store changed it since: show it again. Updates use `package_update` as
+  above. Cognis fetches the release only then.
+- `store_unavailable`, `not_offered`, `requires_newer_cognis` and
+  `store_mismatch` are real refusals; store apps cannot be published,
+  exported or withdrawn here.
+
+Reuse before writing:
+
+- Look for an existing package first (`package_list`), and read a package that
+  is close with `package_get` or `package_export` before you write another.
+- Use existing tools: a skill can link built-in tools instead of re-implementing
+  them, and a program tool can call them through `tools` in its header. Write a
+  program tool only for logic no tool does.
+- Keep skills small and single-purpose; put shared rules in one skill, not
+  copies. Reuse workflows and documents through the package's own resources.
+- Keep a package non-executable (instructions, templates and schemas only)
+  when you can: it needs no per-person trust decision.
+""",
+    },
     "cognis-workflow-manager": {
         "skill_id": "cognis-workflow-manager",
         "content": """---
@@ -424,10 +570,12 @@ tags:
   - agents
 linked_tool_ids:
   - builtin:manage_agents
+  - builtin:skill_share
 ---
 
 Use this skill to manage agents owned by the current user, including the
-current agent, through `manage_agents`.
+current agent, through `manage_agents`, and to share skills through
+`skill_share`.
 
 # Rules
 
@@ -462,6 +610,12 @@ current agent, through `manage_agents`.
 - Bindings: `bindings_get` and `bindings_set` bind user-owned secondary agents
   to a primary agent. Shipped `system:*` agents need no binding.
 - Shares: `shares_list`, `share_create`, `share_update`, `share_revoke`.
+- Skill sharing: `skill_share` with `action="list"`, `"add"` or `"remove"`.
+  `audience_type="project"` makes the skill available to every agent working in
+  that project, including members' own agents, and only there; `"user"` to one
+  person; `"instance"` to everyone (admins only). Only the skill owner shares;
+  a project share needs the manager or owner role. A share never grants edit.
+  Confirm the audience with the user before `add` or `remove`.
 - Run `sync_personality` after intentional identity changes when needed.
 
 # Shipped system agents
@@ -628,8 +782,8 @@ visual is available, omit it rather than decorate or force a quota.
   `claim_cards`, `quote`.
 - **Comparison and decision**: `product_comparison` for things to buy,
   `comparison_matrix`, `decision_matrix`, `table` for other choices.
-- **Sequence**: `timeline`, `steps`, `day_agenda`, `incident_timeline`,
-  `checklist`.
+- **Sequence**: `timeline`, `steps`, `step_timer` (a running timer, below),
+  `day_agenda`, `incident_timeline`, `checklist`.
 - **Prose and layout**: `markdown`, `section`, `stack`, `columns`, `grid`,
   `hero`.
   Prefer Markdown over raw HTML: only the inline tags `small`, `sub`, `sup`, `kbd`,
@@ -681,6 +835,9 @@ visual is available, omit it rather than decorate or force a quota.
   Load `map.md` first.
 - **Calendar**: `calendar` for a month view and agenda of dated events,
   including yearly anniversaries. Load `calendar.md` first.
+- **Step timer**: `step_timer` for a guided timer through timed steps (brewing,
+  cooking, workouts) with a clock, rings, cues and a scale that follows a param.
+  Exports print the steps as a numbered list. Load `step-timer.md` first.
 - **Custom**: `custom` only for a truly custom visualization or interaction that
   no block above covers (a calculator, simulator, bespoke chart or game). Load
   `custom-block.md` first. Never for anything an existing block does: built-in
@@ -788,8 +945,8 @@ CSS, SVG, or placement.
   or publish one `text/html` artifact for `source_artifact` (1 MiB). It runs in an
   opaque-origin sandbox without fetch, WebRTC, external script, image or font URLs,
   nested frames, forms, popups, storage or navigation; inline what you need or
-  declare `libraries` (`chartjs`, `d3`). `window.cognis` gives only the block's
-  declared `data` (named
+  declare `libraries` (`chartjs`, `d3`, `three` with `THREE.OrbitControls`).
+  `window.cognis` gives only the block's declared `data` (named
   bind/query over `data_sources`), declared `params` (read and set) and declared
   `actions` (requested from a click in the view, confirmed by the reader in the
   viewer, normal admission), plus `--cognis-*` theme variables and resizing.

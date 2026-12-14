@@ -31,6 +31,7 @@ from cognis.core.credential_grants import (
 )
 from cognis.core.events import Event, EventType
 from cognis.core.executor_resolution import labels_match
+from cognis.core.skill_access import list_readable_skills
 from cognis.core.system_agent_overrides import (
     SYSTEM_AGENT_OVERRIDE_FIELDS,
     SystemAgentOverrideError,
@@ -76,7 +77,6 @@ from cognis.store.queries import (
     list_executors,
     list_llm_providers,
     list_secondary_bindings,
-    list_skills,
     revoke_agent_grant,
     set_agent_status,
     set_secondary_bindings,
@@ -1192,7 +1192,7 @@ async def _available_skill_options(
     deps: AgentManagementDependencies, actor_email: str
 ) -> list[dict[str, Any]]:
     async with deps.session_factory() as session:
-        rows = await list_skills(session, owner_email=actor_email)
+        rows = await list_readable_skills(session, actor_email=actor_email)
     return [
         {
             "skill_id": row.skill_id,
@@ -2263,7 +2263,7 @@ async def _settings_updates(
 
     async with deps.session_factory() as session:
         skill_ids = {
-            skill.skill_id for skill in await list_skills(session, owner_email=actor_email)
+            skill.skill_id for skill in await list_readable_skills(session, actor_email=actor_email)
         }
         executors = await list_executors(
             session,

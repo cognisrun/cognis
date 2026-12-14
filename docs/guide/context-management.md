@@ -265,16 +265,22 @@ later request of that turn carries them. With
 `session.follow_up_context_replay_enabled` they are recorded as replayable
 context of their turn, so later turns render them in the same place and the
 provider prompt cache stays valid. Without it, the next turn leaves them out
-and the cache is rewritten from where they stood. Turn-local caller context,
-such as the task-control snapshot and interruption recovery instructions, is
-never replayed.
+and the cache is rewritten from where they stood. The same setting covers
+turn-local caller context, such as the task-control snapshot and interruption
+recovery instructions: it starts with a note that it applies only to its own
+request, and later turns replay it in place as history. A task-control chat
+therefore keeps each turn's snapshot (up to 16,000 characters) until the
+session is compacted.
 
 The setting is on by default. A replica that supports it skips a recorded copy
 when the same turn is assembled again (retry, resume, or a session rotation
-that kept only part of the notices); an older replica replays the record and
-adds the notice again. A multi-replica upgrade from a version without the
-setting therefore follows the same procedure as in
-"Rollout and rollback" above. Once used, roll back by
+that kept only part of the notices); when the same turn is assembled with
+different caller context, the new context is appended after the old one. An
+older replica replays the record and adds the notice again. A multi-replica
+upgrade from a version without the setting, or from a version that does not
+replay turn-local caller context, therefore follows the same procedure as in
+"Rollout and rollback" above, even when the running version already knows the
+setting. Once used, roll back by
 disabling it only: recorded notices stay in their sessions, and a downgraded
 replica would send them twice when it retries such a turn.
 

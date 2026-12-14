@@ -201,10 +201,11 @@ export type DashboardIssueKind =
   | 'provider_health'
   | 'provider_quota'
   | 'provider_auth'
+  | 'app_unhealthy'
   | 'getting_started';
 
 export interface DashboardIssueResource {
-  type: 'executor' | 'mcp_server' | 'schedule' | 'provider' | 'setup' | 'llm_provider';
+  type: 'executor' | 'mcp_server' | 'schedule' | 'provider' | 'setup' | 'llm_provider' | 'app';
   id: string;
   label: string;
 }
@@ -630,6 +631,10 @@ export interface Project {
   active_schedule_count: number;
   grants: ProjectGrant[];
   agents?: ProjectAgent[];
+  /** Skills shared with the project; filled by the project detail only. */
+  skills?: ProjectSkill[];
+  /** Apps of the project the caller can read; filled by the project detail only. */
+  apps?: ProjectApp[];
   is_shared_with_me: boolean;
   shared_by_email: string | null;
   granted_permission: string | null;
@@ -637,6 +642,40 @@ export interface Project {
   is_readonly_for_caller: boolean;
   created_at: string | null;
   updated_at: string | null;
+}
+
+/** An app of a project, as the project detail lists it. */
+export interface ProjectApp {
+  configuration_id: string;
+  package_id: string;
+  title: string;
+  health_status: PackageHealthStatus;
+  icon_url: string | null;
+  entry: PackageEntryRef | null;
+}
+
+/** A skill shared with a project (`GET /api/v1/projects/{id}/skills`). */
+export interface ProjectSkill {
+  skill_id: string;
+  name: string;
+  description: string | null;
+  owner_email: string | null;
+  share_id: string;
+  granted_by: string;
+  granted_at: string;
+}
+
+export type SkillShareAudience = 'user' | 'project' | 'instance';
+
+/** An active skill share (`/api/v1/skills/{id}/shares`). */
+export interface SkillShare {
+  share_id: string;
+  skill_id: string;
+  audience_type: SkillShareAudience;
+  audience_id: string | null;
+  audience_label: string;
+  granted_by: string;
+  granted_at: string;
 }
 
 export type ResourceVisibility = 'project' | 'private';
@@ -3126,6 +3165,7 @@ export interface Workflow {
   disabled: boolean;
   disableable: boolean;
   override_warnings: string[];
+  definition_digest?: string | null;
 }
 
 export interface Schedule {
@@ -4959,4 +4999,512 @@ export interface WebSocketTtsSentenceReadyEvent {
   message_id: string;
   sentence_index: number;
   text: string;
+}
+
+// ---------------------------------------------------------------------------
+// Packages and Apps. Mirrors cognis/api/package_models.py (docs/specs/packages.md).
+// ---------------------------------------------------------------------------
+
+export type PackageConfigurationStatus = 'active' | 'needs_attention' | 'removed';
+export type PackageHealthStatus = 'ok' | 'warning' | 'error';
+export type PackageHealthSeverity = 'warning' | 'error';
+export type PackageHealthCode =
+  | 'apply_failed' | 'resource_missing' | 'schedule_disabled' | 'task_failed' | 'task_waiting';
+export type PackagePlanStatus =
+  | 'pending' | 'applying' | 'applied' | 'failed' | 'stale' | 'interrupted' | 'discarded' | 'expired';
+export type PackagePlanAction = 'configure' | 'adopt' | 'remove';
+export type PackageOperationAction = 'create' | 'update' | 'delete' | 'adopt' | 'kept' | 'noop';
+export type PackageOperationRisk = 'deletes' | 'runs_code' | 'grants_access';
+export type PackageOperationStatus = 'running' | 'done' | 'failed';
+
+export interface PackageAppInfo {
+  /** An icon from the icon set (`name`) or a package asset (`asset`). */
+  icon: { name?: string | null; asset?: string | null };
+  accent: string;
+  category: string;
+  /** Resource key of the document the app opens. */
+  entry: string;
+}
+
+export interface PackageSummary {
+  id: string;
+  name: string;
+  summary: string;
+  version: string;
+  app: PackageAppInfo | null;
+  skills: string[];
+  /** The caller's configurations of the package. */
+  configuration_count: number;
+}
+
+export type PackageSchemaType = 'object' | 'array' | 'string' | 'integer' | 'number' | 'boolean' | 'null';
+
+/** The config schema subset of the contract, with the Cognis `x-cognis*` extensions. */
+export interface PackageConfigSchema {
+  type?: PackageSchemaType | PackageSchemaType[];
+  title?: string;
+  description?: string;
+  default?: unknown;
+  enum?: Array<string | number | boolean>;
+  properties?: Record<string, PackageConfigSchema>;
+  required?: string[];
+  additionalProperties?: boolean;
+  items?: PackageConfigSchema;
+  minItems?: number;
+  maxLength?: number;
+  pattern?: string;
+  'x-cognis'?: 'agent' | 'executor' | 'artifact' | 'timezone' | 'project' | 'credential' | 'cron';
+  'x-cognis-filter'?: { mime_type?: string };
+  'x-cognis-agent'?: boolean;
+  'x-cognis-create-only'?: boolean;
+}
+
+export interface PackageAdoptInput {
+  title: string;
+  'x-cognis': NonNullable<PackageConfigSchema['x-cognis']>;
+  'x-cognis-filter': { mime_type?: string } | null;
+}
+
+export interface PackageResourceOverview {
+  key: string;
+  kind: string;
+  title: string;
+  repeated: boolean;
+  conditional: boolean;
+}
+
+export interface PackageDetail extends PackageSummary {
+  /** README Markdown; empty when the package has none. */
+  description: string;
+  config_schema: PackageConfigSchema;
+  /** The setup brief that seeds "Continue with agent". */
+  agent_brief: string | null;
+  /** Adopt inputs by name; null when the package cannot adopt. */
+  adopt_inputs: Record<string, PackageAdoptInput> | null;
+  resources: PackageResourceOverview[];
+  /** Plain-language lines on what applying the package can do. */
+  permissions: string[];
+  configurations: PackageConfigurationSummary[];
+}
+
+/** The document an app tile opens. */
+export interface PackageEntryRef {
+  kind: 'deliverable';
+  id: string;
+  title: string | null;
+}
+
+export interface PackageConfigurationSummary {
+  id: string;
+  package_id: string;
+  package_name: string;
+  package_version: string;
+  title: string;
+  status: PackageConfigurationStatus;
+  status_detail: string | null;
+  app: PackageAppInfo | null;
+  /** The store icon of the pinned release; null when it has none. */
+  icon_url: string | null;
+  entry: PackageEntryRef | null;
+  /** How many items need the owner; null when the package reports none. */
+  badge: number | null;
+  updated_at: string;
+  /** The worst severity of the configuration's health issues, or ok. */
+  health_status: PackageHealthStatus;
+  health_issue_count: number;
+  /** The project of a project app (null for a personal one), its owner, and whether the caller may change it. */
+  project_id: string | null;
+  owner_email: string;
+  /** The owner's name as people know them; null for an account without one. */
+  owner_name: string | null;
+  can_manage: boolean;
+}
+
+export type StoreCategoryId =
+  | 'productivity' | 'home' | 'family' | 'money' | 'health' | 'work' | 'developer' | 'fun';
+
+export interface StoreCategory {
+  id: StoreCategoryId;
+  label: string;
+}
+
+export interface StorePublisher {
+  id: string;
+  name: string;
+  verified: boolean;
+  avatar_url: string | null;
+  github_url: string | null;
+  bio: string | null;
+}
+
+export interface StoreListing {
+  package_id: string;
+  name: string;
+  tagline: string;
+  category: StoreCategoryId;
+  keywords: string[];
+  kind: 'app' | 'skill';
+  publisher: StorePublisher;
+  icon_url: string;
+  banner_url: string | null;
+  /** The app's accent name from its manifest; null for a skill and for a Cognis Store listing. */
+  accent: string | null;
+  source: 'bundled' | 'instance' | 'store';
+  latest_version: string;
+  installed_version: string | null;
+  update_available: boolean;
+  configuration_count: number;
+  health_status: PackageHealthStatus | null;
+  /** The projects the caller can see that the package was made available to (instance packages). */
+  available_for: string[];
+  /** Why the shown version cannot be installed on this Cognis. */
+  install_blocked: 'requires_cognis' | null;
+  /** The Cognis version the shown Cognis Store version needs. */
+  requires_cognis: string | null;
+  /** For a package that ships with Cognis: the newer version a later Cognis brings. */
+  comes_with: StoreComesWith | null;
+}
+
+export interface StoreComesWith {
+  version: string;
+  /** The Cognis version that brings it, or null when the store does not say. */
+  requires_cognis: string | null;
+}
+
+export interface StoreCatalog {
+  categories: StoreCategory[];
+  featured: StoreListing | null;
+  listings: StoreListing[];
+  /** Whether Cognis Store listings could be read; bundled and instance listings are there either way. */
+  store_status: 'ok' | 'disabled' | 'unreachable';
+  /** Package IDs of the New on Cognis Store row, newest first. */
+  new_on_store: string[];
+  /** Package IDs of the rotating New on Cognis Store hero, in order; never a package that comes with Cognis. */
+  heroes: string[];
+}
+
+export interface StoreScreenshot {
+  url: string;
+  caption: string;
+}
+
+export interface StoreVersion {
+  version: string;
+  released_at: string | null;
+  notes_md: string;
+  capabilities: StoreCapability[];
+  /** This version declares a capability the next lower listed version does not: people who got that one must OK the update. */
+  capabilities_grew: boolean;
+  withdrawn: boolean;
+  /** The release runs its own programs. Becoming executable needs the person's OK even when no capability row changes. */
+  executable: boolean;
+  /** The archive digest Get sends back to bind what was shown (null for bundled). */
+  release_digest: string | null;
+  install_blocked: 'requires_cognis' | null;
+  requires_cognis: string | null;
+}
+
+export type StoreCapabilityCode =
+  | 'creates_schedules' | 'runs_agents' | 'writes_data' | 'creates_documents'
+  | 'grants_access' | 'runs_program_tools' | 'uses_tools' | 'network' | 'credentials';
+
+export interface StoreCapability {
+  code: StoreCapabilityCode;
+  label: string;
+  /** Plain-language items for people. */
+  detail: string[];
+  /** Raw identifiers (tool IDs, hosts, credential names), shown only in a collapsed disclosure. */
+  technical: string[];
+}
+
+export interface StoreInformation {
+  size_bytes: number | null;
+  license: string;
+  requires_cognis: string | null;
+  homepage: string | null;
+  support: string | null;
+  publisher_name: string;
+  source_label: string;
+  /** Language tags the package comes in, default first when known; empty when it does not say. */
+  languages: string[];
+}
+
+export interface StoreResource {
+  key: string;
+  kind: string;
+  title: string;
+}
+
+export type StoreAudienceType = 'user' | 'project' | 'instance';
+export type StoreVisibility = 'private' | 'projects' | 'people' | 'everyone';
+
+/** Who a package is installed for. `id` is the project ID for `project`, null otherwise. */
+export interface StoreAudienceRef {
+  type: StoreAudienceType;
+  id: string | null;
+}
+
+/** One capability an update adds: a whole new one, or new plain-language items of one the audience already has. */
+export interface StoreGrowthItem {
+  code: StoreCapabilityCode;
+  new_capability: boolean;
+  /** Empty when only a technical detail changed that the words do not tell apart. */
+  items: string[];
+}
+
+/** What moving an audience to its next release adds, by the rule that decides whether it needs the person's OK. */
+export interface StoreUpdatePreview {
+  to_version: string;
+  needs_ok: boolean;
+  becomes_executable: boolean;
+  /** Empty when the release the audience has is not one the caller can see. */
+  items: StoreGrowthItem[];
+}
+
+export interface StoreAudience {
+  audience: StoreAudienceRef;
+  label: string;
+  version: string;
+  pending_version: string | null;
+  can_manage: boolean;
+  /** For an audience the caller manages that has a release to move to: the waiting one, else the newest. */
+  update: StoreUpdatePreview | null;
+}
+
+/** The caller's own record of getting an instance package. */
+export interface StoreGot {
+  version: string;
+  pending_version: string | null;
+}
+
+export interface StorePublisherVisibility {
+  visibility: StoreVisibility;
+  targets: string[];
+}
+
+export interface StoreProduct extends StoreListing {
+  description_md: string;
+  screenshots: StoreScreenshot[];
+  versions: StoreVersion[];
+  capabilities: StoreCapability[];
+  information: StoreInformation;
+  resources: StoreResource[];
+  configurations: PackageConfigurationSummary[];
+  /** The release's code can run (program tools): getting it is a trust decision. Always false for bundled packages. */
+  executable: boolean;
+  /** Instance packages: the caller's own got record. */
+  got: StoreGot | null;
+  /** The audiences the caller can see (their own, projects they can view, everyone). */
+  audiences: StoreAudience[];
+  /** The audiences the caller may install the shown version for; empty for viewers. */
+  can_install: StoreAudienceRef[];
+  publisher_can_manage: boolean;
+  /** Set for the publisher only. */
+  publisher_visibility: StorePublisherVisibility | null;
+}
+
+export interface ValidationIssue {
+  path: string;
+  message: string;
+}
+
+export interface ValidationReport {
+  ok: boolean;
+  errors: ValidationIssue[];
+  warnings: ValidationIssue[];
+  package_id: string | null;
+  version: string | null;
+  release_digest: string;
+  executable: boolean;
+  capabilities: StoreCapability[];
+}
+
+export interface StorePublishRequest {
+  archive_artifact_id: string;
+  visibility: StoreVisibility;
+  targets?: string[];
+  validate_only?: boolean;
+}
+
+/** `listing` is null when only validating. */
+export interface StorePublishResult {
+  report: ValidationReport;
+  listing: StoreListing | null;
+}
+
+export interface StoreVisibilityRequest {
+  visibility: StoreVisibility;
+  targets?: string[];
+  /** Omit to change every unwithdrawn release. */
+  version?: string | null;
+}
+
+/** Requests: `id` is required for `project` and omitted otherwise. */
+export type StoreAudienceRequest =
+  | { type: 'user' | 'instance'; id?: null }
+  | { type: 'project'; id: string };
+
+export interface StoreInstallRequest {
+  version: string;
+  audience: StoreAudienceRequest;
+  /** The release the person was shown; a different one is 409 pending_changed. */
+  release_digest?: string | null;
+}
+
+/** An audience whose waiting update the person reviewed, and the release it started from. */
+export interface StoreExpectedAudience {
+  audience: StoreAudienceRef;
+  from_version: string;
+}
+
+export interface StoreUpdateRequest {
+  version: string;
+  /** OK the update waiting for the caller's OK on exactly this version. */
+  accept?: boolean;
+  /** Required with `accept`: the audiences that were reviewed. The accept is refused unless they are exactly the ones waiting. */
+  expected?: StoreExpectedAudience[];
+}
+
+export interface StoreRemoveRequest {
+  audience: StoreAudienceRequest;
+}
+
+export interface StoreExportResult {
+  artifact_id: string;
+}
+
+export interface StoreAudienceChange {
+  audience: StoreAudienceRef;
+  version: string;
+  pending_version: string | null;
+  outcome: 'updated' | 'pending' | 'accepted' | 'unchanged';
+}
+
+export interface StoreUpdateResult {
+  package_id: string;
+  version: string;
+  changes: StoreAudienceChange[];
+}
+
+/** One thing wrong with a configuration, computed when it is read. */
+export interface PackageHealthIssue {
+  severity: PackageHealthSeverity;
+  code: PackageHealthCode;
+  /** The resource's live name (as in `resources`), or the configuration's title. */
+  title: string;
+  /** Fixed text, safe to show. */
+  message: string;
+  resource_key: string | null;
+  schedule_id: string | null;
+  task_id: string | null;
+}
+
+export interface PackageHealth {
+  status: PackageHealthStatus;
+  /** Errors first. */
+  issues: PackageHealthIssue[];
+}
+
+export interface PackageLedgerResource {
+  key: string;
+  kind: string;
+  resource_id: string;
+  /** The live name (workflow, schedule, document), the agent of a grant, else the package's title, else the key. */
+  title: string;
+}
+
+export interface PackageConfigurationDetail extends PackageConfigurationSummary {
+  config: Record<string, unknown>;
+  resources: PackageLedgerResource[];
+  created_at: string;
+  health: PackageHealth;
+}
+
+export interface PackageDiffEntry {
+  /** JSON pointer into the resource, for example `/cron_expr`. */
+  path: string;
+  from: unknown;
+  to: unknown;
+}
+
+export interface PackagePlanOperation {
+  index: number;
+  resource_key: string;
+  kind: string;
+  action: PackageOperationAction;
+  resource_id: string | null;
+  title: string;
+  summary: string;
+  /** Typed values; `{"$new": …}` placeholders stand for IDs created at apply. */
+  payload: Record<string, unknown>;
+  diff: PackageDiffEntry[] | null;
+  risk: PackageOperationRisk | null;
+  /** A machine code: `unselected`, `changed_locally`, `detached`, `in_use`, `gone`, `repair_provenance`, `created`, `upgraded`, `observed`. */
+  detail: string | null;
+}
+
+export interface PackageOperationResult {
+  index: number;
+  status: PackageOperationStatus;
+  resource_id: string | null;
+  detail: string | null;
+  /** A stable code (`sql_commit_failed`, `head_moved`, `changed_since_review`, …) for `error`, which the package wrote. */
+  error_code: string | null;
+  error: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface PackagePlan {
+  plan_id: string;
+  package_id: string;
+  package_version: string;
+  configuration_id: string | null;
+  project_id: string | null;
+  action: PackagePlanAction;
+  config: Record<string, unknown>;
+  operations: PackagePlanOperation[];
+  plan_hash: string;
+  status: PackagePlanStatus;
+  created_by_agent_id: string | null;
+  /** The agent that applied the plan; null when the person applied it. */
+  applied_by_agent_id: string | null;
+  created_at: string;
+  expires_at: string;
+  warnings: string[];
+  /** What apply did, by operation index; empty until the plan is applied. */
+  operation_results: PackageOperationResult[];
+}
+
+/** Applying answers 200 with the final status, also when an operation failed. */
+export interface PackagePlanResult {
+  plan_id: string;
+  status: PackagePlanStatus;
+  configuration_id: string | null;
+  applied_by_agent_id: string | null;
+  operation_results: PackageOperationResult[];
+}
+
+export interface PackagePlanRequest {
+  package_id: string;
+  configuration_id?: string;
+  /** Create a new setup (configure or adopt) in this project; needs role member. */
+  project_id?: string;
+  action: PackagePlanAction;
+  config?: Record<string, unknown>;
+  /** Adopt inputs by name, plus `select` (slot to schedule id) after `adopt_ambiguous`. */
+  adopt?: { select?: Record<string, string> } & Record<string, string | Record<string, string> | undefined>;
+}
+
+/** A schedule that could fill an adopt slot (`details.candidates` of `adopt_ambiguous`). */
+export interface PackageAdoptCandidate {
+  schedule_id: string;
+  name: string;
+  workflow_id: string | null;
+  agent_id: string | null;
+  schedule_type: string;
+  cron_expr: string | null;
+  timezone: string | null;
+  enabled: boolean;
+  created_at: string | null;
 }

@@ -1,7 +1,7 @@
 -- Journal schema v2. Types and NOT NULL only: identity, enums, ownership and
 -- dedup live in the cognis_guard view (schema/guard.sql), so the same schema
 -- runs on DuckDB now and DuckLake later. Writers set every value explicitly.
--- Table names are unqualified: journal_setup creates a new journal with
+-- Table names are unqualified: the Journal package creates a new journal with
 -- data_sql save_as, journal_migrate qualifies them with the source alias.
 CREATE TABLE items (
   id VARCHAR NOT NULL,            -- stable, prefixed: cal:, wait:, rem:, watch:, health:, ...
@@ -51,7 +51,7 @@ CREATE TABLE checks (
   one_shot BOOLEAN NOT NULL,
   expires_at TIMESTAMPTZ,
   last_status VARCHAR,
-  last_run_at TIMESTAMPTZ,        -- time of the last status change
+  last_run_at TIMESTAMPTZ,        -- last run that wrote items or changed the status
   consecutive_failures INTEGER NOT NULL
 );
 
@@ -65,7 +65,7 @@ CREATE TABLE cursors (
 CREATE TABLE source_rules (
   source VARCHAR NOT NULL,
   key VARCHAR NOT NULL,
-  policy VARCHAR NOT NULL,        -- exclude | mentions | include
+  policy VARCHAR NOT NULL,        -- exclude | mentions | include (gmail: exclude only)
   note VARCHAR
 );
 
@@ -79,5 +79,6 @@ CREATE TABLE notify_log (
 
 CREATE TABLE meta (
   key VARCHAR NOT NULL,           -- schema_version, timezone, quiet_hours, owner, collector,
-  value VARCHAR NOT NULL          -- allowed_tools (JSON array), caps, check_failure_limit
+  value VARCHAR NOT NULL          -- allowed_tools (JSON array), check_failure_limit,
+                                  -- triage_interval_minutes, triage_rules
 );

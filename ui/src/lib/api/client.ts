@@ -24,6 +24,21 @@ import { loadCompleteWaiting, type WaitingActivity } from '$lib/complete-waiting
 import type { MCPOAuthStatus } from '$lib/mcp-oauth-status';
 import type {
   InboxPage,
+  PackageConfigurationDetail,
+  PackageConfigurationSummary,
+  PackageDetail,
+  PackagePlan,
+  PackagePlanRequest,
+  PackagePlanResult,
+  PackageSummary,
+  StoreCatalog,
+  StoreInstallRequest,
+  StoreListing,
+  StoreProduct,
+  StoreRemoveRequest,
+  StoreUpdateRequest,
+  StoreUpdateResult,
+  StoreVisibilityRequest,
   ApiKeyCreateResponse,
   Agent,
   AgentGrant,
@@ -142,6 +157,7 @@ import type {
   ProjectGrantRole,
   ProjectTaskSummary,
   ProjectGrant,
+  ProjectSkill,
   ProjectSource,
   QuestionSetReply,
   Schedule,
@@ -156,6 +172,8 @@ import type {
   SkillCreate,
   SkillDecompositionPreview,
   SkillExportResponse,
+  SkillShare,
+  SkillShareAudience,
   SkillImportRequest,
   SkillUpdate,
   SkillVersion,
@@ -791,6 +809,16 @@ export const api = {
     dismissScheduleIssue(scheduleId: string, incidentToken: string): Promise<{ ok: boolean }> {
       return request<{ ok: boolean }>(
         `/api/v1/dashboard/issues/schedules/${encodeURIComponent(scheduleId)}/dismiss`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ incident_token: incidentToken })
+        }
+      );
+    },
+
+    dismissAppIssue(configurationId: string, incidentToken: string): Promise<{ ok: boolean }> {
+      return request<{ ok: boolean }>(
+        `/api/v1/dashboard/issues/apps/${encodeURIComponent(configurationId)}/dismiss`,
         {
           method: 'POST',
           body: JSON.stringify({ incident_token: incidentToken })
@@ -2072,6 +2100,21 @@ export const api = {
 
     export(skillId: string, format: string = 'skill_md'): Promise<SkillExportResponse> {
       return request<SkillExportResponse>(`/api/v1/skills/${skillId}/export?format=${format}`, { method: 'POST' });
+    },
+
+    shares(skillId: string): Promise<SkillShare[]> {
+      return request<SkillShare[]>(`/api/v1/skills/${encodeURIComponent(skillId)}/shares`);
+    },
+
+    addShare(skillId: string, audience: { audience_type: SkillShareAudience; audience_id?: string }): Promise<SkillShare> {
+      return request<SkillShare>(`/api/v1/skills/${encodeURIComponent(skillId)}/shares`, {
+        method: 'POST',
+        body: JSON.stringify(audience)
+      });
+    },
+
+    removeShare(skillId: string, shareId: string): Promise<void> {
+      return request<void>(`/api/v1/skills/${encodeURIComponent(skillId)}/shares/${encodeURIComponent(shareId)}`, { method: 'DELETE' });
     }
   },
 
@@ -2340,6 +2383,10 @@ export const api = {
 
     grants(projectId: string): Promise<ProjectGrant[]> {
       return request<ProjectGrant[]>(`/api/v1/projects/${encodeURIComponent(projectId)}/grants`);
+    },
+
+    skills(projectId: string): Promise<ProjectSkill[]> {
+      return request<ProjectSkill[]>(`/api/v1/projects/${encodeURIComponent(projectId)}/skills`);
     },
 
     knowledgebases(projectId: string): Promise<KnowledgebaseModel[]> {
@@ -3083,6 +3130,76 @@ export const api = {
         `/api/v1/attention-actions/${encodeURIComponent(actionId)}/resolve`,
         { method: 'POST', body: JSON.stringify(payload) }
       );
+    }
+  },
+
+  store: {
+    catalog(): Promise<StoreCatalog> {
+      return request<StoreCatalog>('/api/v1/store/catalog', { coalesceMetadata: true });
+    },
+
+    product(packageId: string): Promise<StoreProduct> {
+      return request<StoreProduct>(`/api/v1/store/packages/${encodeURIComponent(packageId)}`);
+    },
+
+    /** Get a release for oneself, or make it available to a project or everyone; answers with the product as it is now. */
+    install(packageId: string, body: StoreInstallRequest): Promise<StoreProduct> {
+      return request<StoreProduct>(`/api/v1/store/packages/${encodeURIComponent(packageId)}/install`, { method: 'POST', body: JSON.stringify(body) });
+    },
+
+    /** Move the audiences the caller manages to a release, or OK the update waiting for exactly that one. */
+    update(packageId: string, body: StoreUpdateRequest): Promise<StoreUpdateResult> {
+      return request<StoreUpdateResult>(`/api/v1/store/packages/${encodeURIComponent(packageId)}/update`, { method: 'POST', body: JSON.stringify(body) });
+    },
+
+    remove(packageId: string, body: StoreRemoveRequest): Promise<void> {
+      return request<void>(`/api/v1/store/packages/${encodeURIComponent(packageId)}/remove`, { method: 'POST', body: JSON.stringify(body) });
+    },
+
+    /** Who sees a package (its publisher only). */
+    setVisibility(packageId: string, body: StoreVisibilityRequest): Promise<StoreListing> {
+      return request<StoreListing>(`/api/v1/store/packages/${encodeURIComponent(packageId)}/visibility`, { method: 'PATCH', body: JSON.stringify(body) });
+    },
+
+    withdraw(packageId: string, version: string): Promise<void> {
+      return request<void>(`/api/v1/store/packages/${encodeURIComponent(packageId)}/versions/${encodeURIComponent(version)}/withdraw`, { method: 'POST' });
+    }
+  },
+
+  packages: {
+    list(): Promise<PackageSummary[]> {
+      return request<PackageSummary[]>('/api/v1/packages', { coalesceMetadata: true });
+    },
+
+    /** `projectId`: the project a setup is planned for; an instance app is described by the release that setup would use. */
+    detail(packageId: string, projectId?: string | null): Promise<PackageDetail> {
+      return request<PackageDetail>(`/api/v1/packages/${encodeURIComponent(packageId)}${encodeQuery({ project_id: projectId })}`);
+    },
+
+    configurations(): Promise<PackageConfigurationSummary[]> {
+      return request<PackageConfigurationSummary[]>('/api/v1/package-configurations', { coalesceMetadata: true });
+    },
+
+    configuration(configurationId: string): Promise<PackageConfigurationDetail> {
+      return request<PackageConfigurationDetail>(`/api/v1/package-configurations/${encodeURIComponent(configurationId)}`);
+    },
+
+    createPlan(body: PackagePlanRequest): Promise<PackagePlan> {
+      return request<PackagePlan>('/api/v1/package-plans', { method: 'POST', body: JSON.stringify(body) });
+    },
+
+    plan(planId: string): Promise<PackagePlan> {
+      return request<PackagePlan>(`/api/v1/package-plans/${encodeURIComponent(planId)}`);
+    },
+
+    applyPlan(planId: string, planHash: string): Promise<PackagePlanResult> {
+      return request<PackagePlanResult>(`/api/v1/package-plans/${encodeURIComponent(planId)}/apply`, {
+        method: 'POST', body: JSON.stringify({ plan_hash: planHash })
+      });
+    },
+
+    discardPlan(planId: string): Promise<PackagePlan> {
+      return request<PackagePlan>(`/api/v1/package-plans/${encodeURIComponent(planId)}/discard`, { method: 'POST' });
     }
   },
 

@@ -58,11 +58,15 @@
   } from '$lib/types/api';
 
   import ProjectKnowledge from '$lib/components/projects/ProjectKnowledge.svelte';
+  import ProjectApps from '$lib/components/projects/ProjectApps.svelte';
+  import { canSetUpInProject } from '$lib/packages';
+  import ProjectSkills from '$lib/components/projects/ProjectSkills.svelte';
+  import { ProjectSkillList } from '$lib/projects/project-skills.svelte';
   import UsageWorkspace from '$lib/usage/UsageWorkspace.svelte';
   import { usageAnalyticsEnabled } from '$lib/system';
   import { getUsageHistory } from '$lib/usage/history.svelte';
   const history = getUsageHistory();
-  type ProjectTab = 'overview' | 'conversations' | 'tasks' | 'schedules' | 'agents' | 'resources' | 'knowledge' | 'usage' | 'settings' | 'sharing';
+  type ProjectTab = 'overview' | 'conversations' | 'tasks' | 'schedules' | 'agents' | 'resources' | 'knowledge' | 'skills' | 'apps' | 'usage' | 'settings' | 'sharing';
 
   const projectId = $derived(page.params.projectId);
   const isWindowMode = $derived(page.url.searchParams.get('window') === '1');
@@ -102,6 +106,12 @@
     permission: 'member'
   });
   let activeTab = $state<ProjectTab>('overview');
+  // One list of the project's skills for the tab and its count, kept whichever tab is showing.
+  const skillList = new ProjectSkillList();
+  $effect(() => {
+    const open = project;
+    if (open) untrack(() => skillList.open(open.project_id, open.skills));
+  });
   const conversationFeed = new CursorFeed<Conversation>((item) => item.conversation_id);
   const taskFeed = new CursorFeed<ProjectTaskSummary>((item) => item.task_id);
   const conversations = $derived(conversationFeed.items);
@@ -329,6 +339,8 @@
     { id: 'agents', label: 'Agents', count: projectAgents.length },
     { id: 'resources', label: 'Resources', count: activity.deliverables.length + activity.artifacts.length },
     { id: 'knowledge', label: 'Knowledge' },
+    { id: 'apps', label: 'Apps', count: project?.apps?.length },
+    { id: 'skills', label: 'Skills', count: skillList.projectId === project?.project_id ? skillList.items?.length : project?.skills?.length },
     { id: 'settings', label: 'Settings' },
     { id: 'sharing', label: 'Sharing', count: activeGrants.length + 1 }
   ]);
@@ -473,7 +485,7 @@
   const routeTab = $derived(page.url.searchParams.get('tab'));
   $effect(() => {
     const tab = routeTab;
-    if (tab && ['overview', 'conversations', 'tasks', 'schedules', 'agents', 'resources', 'knowledge', 'usage', 'settings', 'sharing'].includes(tab)) {
+    if (tab && ['overview', 'conversations', 'tasks', 'schedules', 'agents', 'resources', 'knowledge', 'skills', 'apps', 'usage', 'settings', 'sharing'].includes(tab)) {
       activeTab = tab as ProjectTab;
     }
   });
@@ -910,6 +922,12 @@
       {:else if activeTab === 'knowledge'}
         {#key project.project_id}
           <ProjectKnowledge projectId={project.project_id} {canManage} />
+        {/key}
+      {:else if activeTab === 'apps'}
+        <ProjectApps projectId={project.project_id} apps={project.apps ?? []} canSetUp={canSetUpInProject({ caller_role: role, status: project.status })} />
+      {:else if activeTab === 'skills'}
+        {#key project.project_id}
+          <ProjectSkills list={skillList} {canManage} />
         {/key}
       {:else if activeTab === 'resources'}
         <div class="min-w-0 space-y-4">

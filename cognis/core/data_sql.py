@@ -136,8 +136,34 @@ def artifact_result(value: dict[str, Any], outputs: dict[str, ArtifactRecordRow]
 async def authorized_source(
     db: AsyncSession, actor: ContentActor, artifact_id: str, *, write: bool = False
 ) -> ArtifactRecordRow:
-    """Resolve only the exact revision permitted by canonical artifact policy."""
+    """Resolve only the exact revision permitted by canonical artifact policy.
+
+    A person acting without an agent (``actor.human``) reaches only their own
+    documents, within their current role on the document's project, as the
+    Library's own editing does.
+    """
     access: ContentAccess = "write" if write else "read"
+    if actor.human:
+        from cognis.core.content_projects import human_may_access_project_content
+
+        owned: ArtifactRecordRow | None = await db.scalar(
+            sa.select(ArtifactRecordRow).where(
+                ArtifactRecordRow.artifact_id == artifact_id,
+                ArtifactRecordRow.owner_email == actor.user_email,
+                artifact_live_clause(),
+            )
+        )
+        if owned is None or artifact_row_unavailable(owned):
+            raise ArtifactRevisionError("not_found", "Source does not exist.")
+        if owned.project_id and not await human_may_access_project_content(
+            db, project_id=owned.project_id, user_email=actor.user_email, access=access
+        ):
+            raise ArtifactRevisionError("access_denied", "Access denied: project role.")
+        if write and owned.purpose == "conversation_deliverable":
+            raise ArtifactRevisionError(
+                "access_denied", "Access denied: revise deliverables through write_deliverable."
+            )
+        return owned
     predicate = await content_read_predicate(
         db,
         owner_email=actor.user_email,
@@ -225,6 +251,7 @@ async def publish_outputs(
     expected: dict[str, str] | None = None,
     session_ref: str | None = None,
     session_commit: bool = False,
+    project_id: str | None = None,
 ) -> tuple[dict[str, ArtifactRecordRow], dict[str, str]]:
     """Use one publication transaction for staged local bytes or executor receipts."""
     outputs = {
@@ -267,6 +294,7 @@ async def publish_outputs(
         fence=fence,
         session_ref=session_ref,
         session_commit=session_commit,
+        project_id=project_id,
     )
     return result
 
@@ -283,8 +311,12 @@ async def controller_sql(
     fence: DocumentWriteFence | None = None,
     request_digest: str | None = None,
     initiated_by: str | None = None,
+    project_id: str | None = None,
 ) -> ToolResult:
-    """Run an executor-independent SQL call, or the artifact_read query alias."""
+    """Run an executor-independent SQL call, or the artifact_read query alias.
+
+    ``project_id`` is the project of a ``save_as`` output (a human actor's write).
+    """
     refs = arguments.get("sources", {})
     expected = arguments.get("expected", {})
     save = arguments.get("save_as")
@@ -352,6 +384,7 @@ async def controller_sql(
                 digest=digest,
                 pinned=pinned,
                 fence=fence,
+                project_id=project_id,
             )
             if not heads:
                 return artifact_result(result if revisions else {"revisions": {}}, revisions)

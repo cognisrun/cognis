@@ -20,7 +20,7 @@ from pydantic import BaseModel, field_validator
 from cognis import json_codec as json
 from cognis.rendering import chart_time
 from cognis.rendering.chart_colors import CHART_HUE_TOKENS, SERIES_COLORS_KEY, is_color_pin
-from cognis.rendering.rich_pages import rich_block_roots
+from cognis.rendering.rich_pages import rich_block_roots, section_link_href
 from cognis.rendering.rich_visuals import RICH_ICON_SYMBOLS, normalize_chart
 from cognis.rendering.value_format import TONE_ALIASES
 
@@ -129,6 +129,14 @@ RICH_MEDIA_INPUT_SCHEMA: dict[str, Any] = {
         "alt": {"type": "string"},
         "credit": {"type": "string"},
         "source_url": {"type": "string"},
+        "placement": {
+            "type": "string",
+            "enum": ["top", "background", "leading", "aside"],
+            "description": (
+                "Where a card or hero shows the image. A hero with `aside` shows it beside the "
+                "title on a wide screen and hides it on a phone."
+            ),
+        },
         "role": {"type": "string"},
         "aspect_ratio": {"type": "string"},
         "focal_point": {
@@ -375,23 +383,25 @@ METRIC_STAT_PROPERTIES_SCHEMA: dict[str, Any] = {
         "type": "string",
         "enum": ["percent", "value"],
         "description": (
-            "Makes a numeric delta a Grafana Stat change: arrow, sign and direction colour. "
-            "percent reads 12.5 as 12.5 %; value formats it in the metric's unit. Without "
-            "delta_unit a delta renders as plain text."
+            "How a numeric delta reads: arrow, sign and unit. percent reads 12.5 as 12.5 %; "
+            "value (the default) formats it in the metric's unit. A text delta renders as plain "
+            "text. Without delta_unit and delta_polarity the direction passes no judgment; "
+            "giving delta_unit alone makes an increase good (green)."
         ),
     },
     "delta_polarity": {
         "type": "string",
         "enum": ["higher_is_better", "lower_is_better", "neutral"],
         "description": (
-            "With delta_unit: which direction is good (default higher_is_better, green "
-            "up and red down); neutral keeps both grey."
+            "Which direction is good: higher_is_better (green up, red down), lower_is_better, "
+            "or neutral (both grey). Default: higher_is_better when delta_unit is set, "
+            "neutral when neither is."
         ),
     },
     "delta_decimals": {
         **RICH_DECIMALS_SCHEMA,
         "description": (
-            "With delta_unit: decimals of the delta. Default: the metric's decimals for "
+            "Decimals of the delta. Default: the metric's decimals for "
             "value, automatic precision for percent."
         ),
     },
@@ -481,6 +491,15 @@ CANONICAL_CHART_BLOCK_SCHEMA: dict[str, Any] = {
         "y_axis": _CHART_AXIS_SCHEMA,
         "time_bucket": _CHART_TIME_BUCKET_SCHEMA,
         "stack": {"type": "boolean"},
+        "highlight": {
+            "type": "string",
+            "enum": ["last"],
+            "description": (
+                "Bar charts: draw the categories before the last one in an accent tint and the "
+                "last (current) one solid. For four or fewer categories prefer a split bar "
+                "(a single stacked bar) with values over a donut."
+            ),
+        },
         "legend_position": {
             "type": "string",
             "enum": list(CHART_LEGEND_POSITIONS),
@@ -1124,6 +1143,7 @@ SUPPORTED_RICH_BLOCK_TYPES = {
     "key_value",
     "timeline",
     "steps",
+    "step_timer",
     "day_agenda",
     "incident_timeline",
     "incident_checklist",
@@ -2732,6 +2752,126 @@ def _validate_table_layout(block: dict[str, Any], block_type: str, path: str) ->
             )
 
 
+RICH_DATA_TABLE_LAYOUTS = ("table", "cards", "list")
+RICH_TABLE_MAX_CHIPS = 3
+RICH_EMPTY_STATE_BLOCKS = frozenset(
+    {"data_table", "grid", "columns", "card_grid", "dashboard", "gallery"}
+)
+_DATA_TABLE_COLUMN_FIELDS = (
+    "title_column",
+    "subtitle_column",
+    "status_column",
+    "tone_column",
+    "trailing_column",
+)
+
+
+def _validate_data_table_layout(block: dict[str, Any], block_type: str, path: str) -> None:
+    """Validate the data_table `layout` and the column roles cards and list rows read."""
+
+    if block_type != "data_table":
+        return
+    layout = block.get("layout")
+    if layout is not None and layout not in RICH_DATA_TABLE_LAYOUTS:
+        raise RichPayloadValidationError(
+            reason="invalid_rich_table_layout",
+            path=_json_path(path, "layout"),
+            expected=f"one of {list(RICH_DATA_TABLE_LAYOUTS)} or omitted",
+            received=layout,
+        )
+    columns = block.get("columns")
+    declared = (
+        {column.get("key") if isinstance(column, dict) else column for column in columns}
+        if isinstance(columns, list)
+        # Columns bound to data are checked when evaluated; absent columns declare nothing.
+        else None
+        if "columns" in block
+        else set()
+    )
+
+    def check_key(field: str, key: Any) -> None:
+        if not isinstance(key, str) or (declared is not None and key not in declared):
+            raise RichPayloadValidationError(
+                reason="invalid_rich_table_layout",
+                path=_json_path(path, field),
+                expected="key of a declared column",
+                received=key,
+            )
+
+    for field in _DATA_TABLE_COLUMN_FIELDS:
+        if field in block:
+            # tone_column may also name a row field that is not shown as a column.
+            if field == "tone_column" and isinstance(block[field], str) and block[field]:
+                continue
+            check_key(field, block[field])
+    if "chip_columns" in block:
+        chips = block["chip_columns"]
+        if (
+            not isinstance(chips, list)
+            or not 0 < len(chips) <= RICH_TABLE_MAX_CHIPS
+            or len(set(map(str, chips))) != len(chips)
+        ):
+            raise RichPayloadValidationError(
+                reason="invalid_rich_table_layout",
+                path=_json_path(path, "chip_columns"),
+                expected=f"1-{RICH_TABLE_MAX_CHIPS} unique keys of declared columns",
+                received=chips,
+            )
+        for index, key in enumerate(chips):
+            check_key(_json_path("chip_columns", index), key)
+
+
+def _validate_empty_state(block: dict[str, Any], block_type: str, path: str) -> None:
+    """Validate `empty: {title, body, run}`; `run` is checked against the declared actions."""
+
+    if "empty" not in block:
+        return
+    empty = block["empty"]
+    empty_path = _json_path(path, "empty")
+    if block_type not in RICH_EMPTY_STATE_BLOCKS:
+        raise RichPayloadValidationError(
+            reason="invalid_rich_empty_state",
+            path=empty_path,
+            expected=f"only on {sorted(RICH_EMPTY_STATE_BLOCKS)}",
+            received=empty,
+        )
+    if block_type == "gallery":
+        # A picture gallery from data takes plain text for no rows, not an empty-state card.
+        if not isinstance(empty, str) or not 0 < len(empty.strip()) <= 300:
+            raise RichPayloadValidationError(
+                reason="invalid_rich_empty_state",
+                path=empty_path,
+                expected="text (up to 300 characters)",
+                received=empty,
+            )
+        return
+    from cognis.models.rich_data import NAME_PATTERN
+
+    limits = {"title": 120, "body": 300}
+    valid = (
+        isinstance(empty, dict)
+        and bool(empty)
+        and set(empty) <= {*limits, "run"}
+        and all(
+            isinstance(empty.get(key), str) and 0 < len(empty[key].strip()) <= limit
+            for key, limit in limits.items()
+            if key in empty
+        )
+        and (
+            "run" not in empty
+            or (isinstance(empty["run"], str) and re.fullmatch(NAME_PATTERN, empty["run"]))
+        )
+    )
+    if not valid:
+        raise RichPayloadValidationError(
+            reason="invalid_rich_empty_state",
+            path=empty_path,
+            expected="object with title (up to 120 characters), body (up to 300) and run "
+            "(a declared action name), at least one of them",
+            received=empty,
+        )
+
+
 def _validate_table_cells(block: dict[str, Any], path: str) -> None:
     row_key = "rows" if block.get("rows") else "data"
     rows = block.get(row_key)
@@ -2996,6 +3136,7 @@ def _validate_canonical_chart(
     for key, values in (
         ("legend_position", CHART_LEGEND_POSITIONS),
         ("palette_token", CHART_PALETTE_TOKENS),
+        ("highlight", ("last",)),
     ):
         value = block.get(key)
         if key in block and value not in values:
@@ -3005,6 +3146,19 @@ def _validate_canonical_chart(
                 expected=f"one of {list(values)}",
                 received=value,
             )
+    if block.get("highlight") == "last" and (
+        chart_type not in {"bar", "grouped_bar", "stacked_bar"}
+        or (chart_type != "stacked_bar" and block.get("stack") is True)
+    ):
+        # The tint is per category of a bar chart; a silent no-op would hide the mistake. The
+        # `stack` flag on a `bar` is refused: the viewer stacks it and the static export draws it
+        # grouped, so the two would disagree. An explicit `stacked_bar` is stacked in both.
+        _chart_validation_error(
+            reason="invalid_chart_highlight",
+            path=_json_path(path, "highlight"),
+            expected="omitted unless chart_type is bar, grouped_bar or stacked_bar (no stack flag on a bar)",
+            received=block["highlight"],
+        )
     if "series_colors" in block:
         validate_chart_colors(block["series_colors"], _json_path(path, "series_colors"))
     if "source_ids" in block and not (
@@ -3094,12 +3248,6 @@ def _validate_metric_stat(block: dict[str, Any], path: str, definitions: dict[st
             f"one of {list(DELTA_UNITS)}",
             block["delta_unit"],
         )
-    for key, reason in (
-        ("delta_polarity", "invalid_metric_delta_polarity"),
-        ("delta_decimals", "invalid_metric_delta_decimals"),
-    ):
-        if key in block and "delta_unit" not in block:
-            fail(reason, key, "omitted unless delta_unit is set", block[key])
     if "delta_polarity" in block and block["delta_polarity"] not in DELTA_POLARITIES:
         fail(
             "invalid_metric_delta_polarity",
@@ -3315,17 +3463,24 @@ def _normalize_block(
     normalized["type"] = block_type
     if block_type == "custom":
         normalized = _normalize_custom_block(normalized, path)
-    if block_type in {"map", "calendar", "video"}:
+    # An authored gallery (a list of figures) stays as before; an `image_purpose` there is
+    # inert and grants nothing (`is_live_block` requires data items).
+    query_gallery = block_type == "gallery" and isinstance(normalized.get("items"), dict)
+    if block_type in {"map", "calendar", "video", "step_timer"} or query_gallery:
         from pydantic import ValidationError
 
         from cognis.models.rich_calendar import CalendarBlock
+        from cognis.models.rich_gallery import GalleryQueryBlock
         from cognis.models.rich_map import MapBlock
+        from cognis.models.rich_step_timer import StepTimerBlock
         from cognis.models.rich_video import VideoBlock
 
         block_models: dict[str, type[BaseModel]] = {
             "map": MapBlock,
             "calendar": CalendarBlock,
             "video": VideoBlock,
+            "step_timer": StepTimerBlock,
+            "gallery": GalleryQueryBlock,
         }
         model = block_models[block_type]
         try:
@@ -3449,6 +3604,8 @@ def _normalize_block(
         _validate_table_cells(normalized, path)
     _validate_value_formatting(normalized, block_type, path)
     _validate_table_layout(normalized, block_type, path)
+    _validate_data_table_layout(normalized, block_type, path)
+    _validate_empty_state(normalized, block_type, path)
     if block_type == "chart":
         _validate_canonical_chart(
             {**normalized, "series": []} if "series" in definitions else normalized,
@@ -3495,7 +3652,14 @@ def _normalize_block(
         )
     for key in _GENERIC_RICH_STRING_FIELDS:
         value = normalized.get(key)
-        if value is not None and not isinstance(value, str):
+        if (
+            value is not None
+            and not isinstance(value, str)
+            # A bound field (a hero's dek) holds its definition until it is evaluated.
+            and key not in definitions
+            # A step timer's summary is its list of pills, checked by its own model.
+            and not (key == "summary" and block_type == "step_timer")
+        ):
             raise RichPayloadValidationError(
                 reason="invalid_rich_block_field",
                 path=_json_path(path, key),
@@ -3510,6 +3674,8 @@ def _normalize_block(
             expected="http(s), mailto, tel, absolute-path, fragment URL, or omitted",
             received=href,
         )
+    if block_type in {"section", "section_header"} and normalized.get("link") is not None:
+        _validate_section_link(normalized, _json_path(path, "link"))
     icon = normalized.get("icon")
     if icon is not None and not isinstance(icon, (str, int, float, bool)):
         raise RichPayloadValidationError(
@@ -3599,7 +3765,7 @@ def _normalize_block(
         path,
     )
     child_keys = list(_CHILD_BLOCK_KEYS)
-    if block_type in _ITEM_BACKED_BLOCK_TYPES:
+    if block_type in _ITEM_BACKED_BLOCK_TYPES and not query_gallery:
         child_keys.append("items")
     for key in child_keys:
         children = normalized.get(key)
@@ -3938,6 +4104,45 @@ def _normalize_viewer_identity(metadata: dict[str, Any]) -> None:
             normalized_icon["alt"] = icon["alt"].strip()
         normalized["icon"] = normalized_icon
     metadata["viewer_identity"] = normalized
+
+
+def _validate_section_link(block: dict[str, Any], path: str) -> None:
+    """A section's trailing action link: a short label and an allowed URL, beside a title."""
+
+    link = block["link"]
+    if not any(
+        isinstance(block.get(key), str) and block[key].strip() for key in ("title", "label", "name")
+    ):
+        # The link sits on the title's line; without a title it would not render.
+        raise RichPayloadValidationError(
+            reason="invalid_section_link",
+            path=path,
+            expected="omitted unless the section has a title",
+            received=link,
+        )
+    label = link.get("label") if isinstance(link, dict) else None
+    href = link.get("href") if isinstance(link, dict) else None
+    if (
+        not isinstance(link, dict)
+        or set(link) - {"label", "href"}
+        or not isinstance(label, str)
+        or not 1 <= len(label.strip()) <= 64
+        or not isinstance(href, str)
+    ):
+        raise RichPayloadValidationError(
+            reason="invalid_section_link",
+            path=path,
+            expected="object with a label of 1..64 characters and an href",
+            received=link,
+        )
+    # The renderers apply the same rule, so a link that validates is a link that renders.
+    if section_link_href(href) is None:
+        raise RichPayloadValidationError(
+            reason="unsafe_rich_url",
+            path=_json_path(path, "href"),
+            expected="https:, mailto: or tel: URL, or a #fragment naming a heading",
+            received=href,
+        )
 
 
 def _safe_rich_url(value: str, *, allow_relative: bool) -> bool:

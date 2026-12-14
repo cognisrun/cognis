@@ -7,6 +7,7 @@ import {
   formatFooterAggregate,
   formatPercentShare,
   formatValue,
+  formatValueParts,
   legacyAxisUnit,
   parseUnit,
   resolveNumberFormat,
@@ -20,6 +21,13 @@ interface GoldenCase {
   compact?: boolean;
   number_format: { locale: string; grouping?: string };
   expected: string;
+}
+
+interface GoldenParts {
+  value: number;
+  unit: string;
+  number_format: { locale: string; grouping?: string };
+  expected: [string, string];
 }
 
 interface GoldenShare {
@@ -38,7 +46,7 @@ interface GoldenFooter {
 
 const golden = JSON.parse(
   readFileSync(resolve(process.cwd(), '../tests/fixtures/rich_value_format_golden.json'), 'utf8'),
-) as { time_zone: string; cases: GoldenCase[]; percent_shares: GoldenShare[]; footers: GoldenFooter[] };
+) as { time_zone: string; cases: GoldenCase[]; value_parts: GoldenParts[]; percent_shares: GoldenShare[]; footers: GoldenFooter[] };
 
 describe('rich value formatting golden cases (shared with Python)', () => {
   it.each(golden.cases)('$unit $value → $expected', (item) => {
@@ -51,6 +59,11 @@ describe('rich value formatting golden cases (shared with Python)', () => {
         timeZone: golden.time_zone,
       }),
     ).toBe(item.expected);
+  });
+
+  it.each(golden.value_parts)('parts $unit $value → $expected', (item) => {
+    const { number, suffix } = formatValueParts(item.value, { unit: item.unit, numberFormat: resolveNumberFormat(item.number_format) });
+    expect([number, suffix]).toEqual(item.expected);
   });
 
   it.each(golden.percent_shares)('share $share → $expected', (item) => {

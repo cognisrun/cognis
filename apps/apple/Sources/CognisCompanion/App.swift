@@ -403,8 +403,8 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .openMain(let path): openMain(); navigate(path)
         case .openWindow(let id): openConversationWindow(id)
         case .openResourceWindow(let target): openStandaloneWindow(target)
-        case .saveDiagnostic, .openReference:
-            break // File saves belong to the trusted originating WebView.
+        case .saveDiagnostic, .openReference, .keepAwake:
+            break // File saves and display assertions belong to the trusted originating WebView.
         case .avatar, .rail, .railSize, .panelState:
             break // Rail/panel capabilities are accepted only from their own documents.
         case .appearance(let theme, let background):
@@ -598,6 +598,7 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let visible = window?.isVisible == true && window?.isMiniaturized == false
                 && window?.occlusionState.contains(.visible) == true
             let focused = host !== railWeb && visible && window?.isKeyWindow == true
+            host.setDocumentVisible(visible)
             host.send(["type": "visibility", "visible": visible, "focused": focused])
         }
     }
@@ -616,6 +617,7 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         host.onFailure = { [weak self, weak host] message in
             guard let self, let host, self.activeDocuments.contains(where: { $0 === host }) else { return }
+            host.setDocumentVisible(false)
             host.send(["type": "visibility", "visible": false, "focused": false])
             if self.compactWeb === host {
                 self.dismissCompact(); host.invalidate(); self.compactWeb = nil; self.compactWindow.contentView = nil

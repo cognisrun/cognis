@@ -60,6 +60,8 @@ export interface MarkdownRenderContext {
   cacheKey?: string;
   resolveLink?: (href: string) => string | MarkdownResolvedLink | null;
   resolveImage?: (src: string) => string | MarkdownResolvedImage | null;
+  /** `false`: a YouTube iframe stays text instead of loading a player. For text written by someone else. */
+  embeds?: boolean;
 }
 
 interface MarkdownRenderState {
@@ -617,7 +619,7 @@ function createLinkRenderer(state?: MarkdownRenderState): Renderer {
 
   renderer.html = (token) => {
     const videoId = youtubeVideoIdFromIframe(token.text);
-    if (videoId && state) {
+    if (videoId && state && state.context?.embeds !== false) {
       const index = state.youtubeVideoIds.push(videoId) - 1;
       return `<span data-cognis-youtube-embed="${index}"></span>`;
     }

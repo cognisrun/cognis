@@ -114,6 +114,7 @@
   --color-cyan-tone: var(--porcelain-light-cyan-tone);
   --color-cyan-subtle: var(--porcelain-light-cyan-subtle);
   --shadow-card: 0 1px 4px rgb(34 42 41 / .035);
+  --shadow-surface: 0 1px 2px rgb(var(--color-foreground) / .05), 0 6px 18px -10px rgb(var(--color-foreground) / .14);
   --shadow-overlay: 0 16px 48px -16px rgb(34 42 41 / .2);
 }
 
@@ -150,5 +151,6 @@
   --color-cyan-tone: var(--porcelain-dark-cyan-tone);
   --color-cyan-subtle: var(--porcelain-dark-cyan-subtle);
   --shadow-card: 0 1px 4px rgb(0 0 0 / .035);
+  --shadow-surface: 0 1px 2px color-mix(in srgb, black 30%, transparent), 0 8px 24px -12px color-mix(in srgb, black 50%, transparent);
   --shadow-overlay: 0 16px 48px -16px rgb(0 0 0 / .55);
 }

@@ -285,24 +285,38 @@ def build_evidence_event_binding(
     attachment_refs_value: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Build one canonical immutable event identity and content hash."""
-    identity = {
-        "protocol": TRUSTED_EVIDENCE_PROTOCOL,
-        "intaris_session_id": intaris_session_id,
-        "cognis_session_id": cognis_session_id,
-        "conversation_id": conversation_id,
-        "turn_id": turn_id,
-        "user_id": user_id,
-        "owner_id": owner_id,
-    }
-    content_binding = {
-        **identity,
-        "source": source,
-        "role": role,
-        "prompt_visibility": prompt_visibility,
-        "prompt_provenance": prompt_provenance.get("kind"),
-        "content_hash": content_hash,
-        "attachment_refs_hash": sha256_hex(attachment_refs_value),
-    }
+    return _sealed_event_binding(
+        {
+            "protocol": TRUSTED_EVIDENCE_PROTOCOL,
+            "intaris_session_id": intaris_session_id,
+            "cognis_session_id": cognis_session_id,
+            "conversation_id": conversation_id,
+            "turn_id": turn_id,
+            "user_id": user_id,
+            "owner_id": owner_id,
+            "source": source,
+            "role": role,
+            "prompt_visibility": prompt_visibility,
+            "prompt_provenance": prompt_provenance.get("kind"),
+            "content_hash": content_hash,
+            "attachment_refs_hash": sha256_hex(attachment_refs_value),
+        }
+    )
+
+
+_EVENT_IDENTITY_FIELDS = (
+    "protocol",
+    "intaris_session_id",
+    "cognis_session_id",
+    "conversation_id",
+    "turn_id",
+    "user_id",
+    "owner_id",
+)
+
+
+def _sealed_event_binding(content_binding: Mapping[str, Any]) -> dict[str, Any]:
+    identity = {field: content_binding[field] for field in _EVENT_IDENTITY_FIELDS}
     return _DurableTrustedEvidenceEventBinding.model_validate(
         {
             **content_binding,
@@ -454,6 +468,47 @@ def evidence_admission_matches_event(
             owner_id=normalized["owner_id"],
         )
         and admission.event_binding == normalized
+    )
+
+
+def rebind_evidence_admission(
+    admission: TrustedEvidenceAdmission | None,
+    *,
+    key: bytes,
+    intaris_session_id: str,
+    cognis_session_id: str,
+) -> TrustedEvidenceAdmission | None:
+    """Bind a frozen positive decision to the session that records its event.
+
+    Compaction can rotate the conversation to a new session between admission
+    and the durable append. Only the session identity moves; the decision, its
+    admission time and every other bound field stay as admitted. Admissions that
+    do not verify are returned unchanged, so they still create no evidence.
+    """
+    if admission is None or not evidence_admission_authorizes(
+        admission, key=key, owner_id=admission.owner_id
+    ):
+        return admission
+    binding = admission.event_binding
+    if (
+        binding["intaris_session_id"] == intaris_session_id
+        and binding["cognis_session_id"] == cognis_session_id
+    ):
+        return admission
+    content_binding = {
+        field: value for field, value in binding.items() if field not in {"event_id", "event_hash"}
+    }
+    content_binding["intaris_session_id"] = intaris_session_id
+    content_binding["cognis_session_id"] = cognis_session_id
+    return build_evidence_admission(
+        key=key,
+        admitted=True,
+        owner_id=admission.owner_id,
+        policy_fingerprint=admission.policy_fingerprint,
+        event_binding=_sealed_event_binding(content_binding),
+        admitted_at=admission.admitted_at,
+        max_attempts=admission.max_attempts,
+        max_age_seconds=admission.max_age_seconds,
     )
 
 

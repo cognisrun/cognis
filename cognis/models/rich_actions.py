@@ -10,17 +10,20 @@ from pydantic import Field, TypeAdapter, model_validator
 
 from cognis.models.rich_data import (
     NAME_PATTERN,
+    PARAMETER_ADAPTER,
     Binding,
     BooleanParameter,
     DateRangeParameter,
     Definition,
     EnumParameter,
     NumberDefinition,
+    Query,
     TextDefinition,
 )
 from cognis.models.workflow import StepDefinition, Workflow
 
 ACTION_FILE_MAX_BYTES = 20 * 1024 * 1024
+MAX_OPTION_QUERIES = 32
 ACTION_GUEST_FILE_MAX_BYTES = 5 * 1024 * 1024
 
 
@@ -378,6 +381,26 @@ def validate_actions_contract(payload: dict[str, Any]) -> None:
         actions = ACTION_ADAPTER.validate_python(payload.get("actions", {}))
         if any(re.fullmatch(NAME_PATTERN, name) is None for name in actions):
             raise ValueError("action names must be bounded identifiers")
+        # Every evaluation runs every distinct options query of params and inputs.
+        option_queries = {
+            definition.options.query
+            for definition in [
+                *(
+                    input_definition
+                    for action in actions.values()
+                    for input_definition in action.inputs.values()
+                ),
+                *(
+                    PARAMETER_ADAPTER.validate_python(parameter)
+                    for parameter in (payload.get("params") or {}).values()
+                ),
+            ]
+            if isinstance(definition, EnumParameter) and isinstance(definition.options, Query)
+        }
+        if len(option_queries) > MAX_OPTION_QUERIES:
+            raise ValueError(
+                f"at most {MAX_OPTION_QUERIES} distinct enum options queries per document"
+            )
         if actions:
             payload["actions"] = {
                 name: definition.model_dump(mode="json", exclude_none=True)
@@ -493,12 +516,24 @@ def validate_actions_contract(payload: dict[str, Any]) -> None:
                     ):
                         raise ValueError("row_actions requires a bounded row_key column")
                     block["row_actions"] = _validate_row_actions(block["row_actions"], actions)
+                empty = block.get("empty")
+                if (
+                    isinstance(empty, dict)
+                    and "run" in empty
+                    and not (isinstance(empty["run"], str) and empty["run"] in actions)
+                ):
+                    raise ValueError("empty run must name a declared action")
                 if "run" in block and (
-                    block.get("type") != "action"
+                    not (
+                        block.get("type") == "action"
+                        or (block.get("type") == "callout" and block.get("variant") == "focus")
+                    )
                     or not isinstance(block["run"], str)
                     or block["run"] not in actions
                 ):
-                    raise ValueError("action block run must name a declared action")
+                    raise ValueError(
+                        "action block and focus callout run must name a declared action"
+                    )
                 if block.get("type") == "custom":
                     for name in block.get("actions", []):
                         action = actions.get(name)

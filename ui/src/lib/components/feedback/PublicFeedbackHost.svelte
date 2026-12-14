@@ -25,7 +25,7 @@
     evaluate: (params, page) => client.data().evaluate(params, page),
     definition: () => client.data().definition(),
     customSource: artifactId => client.data().customSource!(artifactId),
-    customAsset: artifactId => client.data().customAsset!(artifactId),
+    customAsset: (artifactId, signal) => client.data().customAsset!(artifactId, signal),
     watch: changed => client.data().watch(changed),
   });
   setContext<DocumentActionClient>(DOCUMENT_ACTION_CLIENT, {

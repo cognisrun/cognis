@@ -17,7 +17,7 @@ from cognis.rendering.deliverables import (
 from cognis.rendering.render_worker import RenderWorkerError, run_render_worker
 from cognis.rendering.rich_visuals import MediaReference, MediaResolver, ResolvedMedia
 
-PREVIEW_POLICY = "rich-preview-v2-first4-1280x1800-6MiB"
+PREVIEW_POLICY = "rich-preview-v3-first4-1280x1800-6MiB"
 PREVIEW_MAX_PAGES = 4
 PREVIEW_MAX_WIDTH = 1280
 PREVIEW_MAX_HEIGHT = 1800

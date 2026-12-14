@@ -300,6 +300,8 @@
     {:else}
       <ActionInputField {label} description={input.description ?? ''} {input} value={values[key]} disabled={busy || !$state?.canAct}
         choices={$live?.result?.action_options?.[name]?.[key] ?? (input.type === 'enum' && Array.isArray(input.options) ? input.options : [])}
+        choiceLabels={$live?.result?.action_option_labels?.[name]?.[key] ?? []}
+        choicesFailed={Boolean($live?.result?.action_option_errors?.[name]?.[key])}
         onkeydown={inputKeydown} onchange={value => change(key, value)} />
     {/if}
   {/snippet}

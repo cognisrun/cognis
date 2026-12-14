@@ -127,7 +127,7 @@ async def resolve_deliverable_authoring(
     session_factory: Any,
     artifact_store: Any,
     owner_email: str,
-    conversation_id: str,
+    conversation_id: str | None,
     agent_id: str | None,
     expected_artifact_id: str | None = None,
     expected_digest: str | None = None,
@@ -360,7 +360,7 @@ async def _load_payload_artifact(
     session_factory: Any,
     artifact_store: Any,
     owner_email: str,
-    conversation_id: str,
+    conversation_id: str | None,
     agent_id: str | None,
 ) -> tuple[dict[str, Any], str, str]:
     path = "$.payload_artifact"

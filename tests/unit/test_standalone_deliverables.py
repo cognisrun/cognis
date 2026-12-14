@@ -4,6 +4,8 @@ import html
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from bs4 import BeautifulSoup
@@ -372,6 +374,63 @@ def test_standalone_falls_back_when_ui_disabled_or_manifest_missing(
     request.app.state.serve_ui = True
     monkeypatch.setattr(deliverable_routes, "resolve_standalone_manifest", lambda: None)
     assert deliverable_routes._standalone_assets_available(request) is False
+
+
+@pytest.mark.parametrize(
+    "scale",
+    [
+        {"bind": "{{ {'base': 1, 'value': params.dose} }}"},
+        {"base": 1, "value": {"bind": "{{ params.dose }}"}},
+        {"query": "SELECT 1 AS base, $dose AS value"},
+    ],
+    ids=["bind", "nested-bind", "query"],
+)
+def test_standalone_view_serves_step_timer_with_bound_scale(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scale: dict[str, Any]
+) -> None:
+    # Keep the real route, HTML shell and fallback renderer, but supply a stored document.
+    row = _row(
+        version=1,
+        content_hash="h",
+        rich_hash="h",
+        rich_payload={
+            "params": {"dose": {"type": "number", "min": 5, "max": 60, "default": 15}},
+            "blocks": [
+                {
+                    "type": "step_timer",
+                    "steps": [{"at": 0, "label": "Bloom", "target": 3}],
+                    "scale": scale,
+                },
+                {
+                    "type": "step_timer",
+                    "steps": {"query": "SELECT 0 AS \"at\", 'Bloom' AS label"},
+                    "scale": scale,
+                },
+            ],
+        },
+    )
+    manifest = _manifest(tmp_path)
+    monkeypatch.setattr(deliverable_routes, "resolve_standalone_manifest", lambda: manifest)
+    monkeypatch.setattr(rendering, "resolve_standalone_manifest", lambda: manifest)
+    monkeypatch.setattr(deliverable_routes, "_authorized_deliverable", AsyncMock(return_value=row))
+    monkeypatch.setattr(
+        deliverable_routes, "_publication_theme_family", AsyncMock(return_value=None)
+    )
+    app = FastAPI()
+    app.include_router(deliverable_routes.router)
+    app.state.serve_ui = True
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get(f"/api/v1/deliverables/{row.deliverable_id}/view")
+
+    assert response.status_code == 200, response.text
+    soup = BeautifulSoup(response.text, "html.parser")
+    template = soup.select_one("#cognis-deliverable-payload")
+    assert template is not None
+    assert json.loads(html.unescape(template.decode_contents()))["payload"] == row.rich_payload
+    fallback = soup.select_one("noscript")
+    assert fallback is not None
+    assert "0:00 · 3 g" in fallback.get_text()
 
 
 def test_standalone_shell_wraps_markdown_deliverables_with_toc_when_substantial(

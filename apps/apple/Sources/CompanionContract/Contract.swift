@@ -121,6 +121,8 @@ public enum BridgeMessage: Sendable {
     case notificationScope(String, String?)
     case notification(NativeNotificationIntent)
     case notificationReview
+    /// Keep the display awake for this document (a custom view's `cognis.keepAwake`), or stop.
+    case keepAwake(Bool)
     public static func decode(_ body: Any, generation: String, trustedMainFrame: Bool) throws -> BridgeMessage {
         guard trustedMainFrame, JSONSerialization.isValidJSONObject(body),
               let value = body as? [String: Any],
@@ -257,6 +259,11 @@ public enum BridgeMessage: Sendable {
         case "dismiss":
             guard payload.isEmpty else { throw HostError.invalidMessage }
             return .dismiss
+        case "keep-awake":
+            // A JSON boolean only: Foundation also bridges the numbers 0 and 1 to Bool.
+            guard Set(payload.keys) == ["on"], let on = payload["on"] as? NSNumber,
+                  CFGetTypeID(on) == CFBooleanGetTypeID() else { throw HostError.invalidMessage }
+            return .keepAwake(on.boolValue)
         default: throw HostError.invalidMessage
         }
     }

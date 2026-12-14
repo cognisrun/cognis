@@ -7,6 +7,7 @@
   import ChoiceMenu from '$lib/components/ui/ChoiceMenu.svelte';
   import { browserTimeRangeLocale } from '$lib/time-range';
   import type { ActionInput } from './actions';
+  import type { OptionLabel } from '$lib/rich-deliverable';
 
   export let input: Exclude<ActionInput, { type: 'file' | 'image_crop' }>;
   export let label: string;
@@ -14,6 +15,9 @@
   export let value: unknown;
   export let disabled = false;
   export let choices: unknown[] = [];
+  /** Labels of `choices` from an options query with a label column; the value is submitted. */
+  export let choiceLabels: OptionLabel[] = [];
+  export let choicesFailed = false;
   export let onchange: (value: unknown) => void;
   export let onkeydown: ((event: KeyboardEvent) => void) | undefined = undefined;
   const group = `action-input-${crypto.randomUUID()}`;
@@ -29,7 +33,7 @@
     && Number.isInteger(input.max) && Number.isInteger(input.default) && input.max - input.min <= 9
     && input.required !== false;
   $: options = input.type === 'enum'
-    ? choices.map(option => ({ value: option, label: String(option) }))
+    ? choices.map((option, index) => ({ value: option, label: choiceLabels[index] ?? String(option) }))
     : input.type === 'number' && (stars || bounded)
       ? Array.from({ length: input.max - input.min + 1 }, (_, index) => ({
           value: input.type === 'number' ? input.min + index : index,
@@ -107,6 +111,7 @@
         oninput={event => onchange((event.currentTarget as HTMLInputElement).value)} />
     {/if}
     {#if description}<small id={help} class="action-hint">{description}</small>{/if}
+    {#if choicesFailed}<small role="alert" class="action-hint">The choices could not be loaded.</small>{/if}
   </div>
 {/if}
 

@@ -24,12 +24,13 @@ from cognis.core.evaluation_runtime import MAX_RESULT_BYTES, EvaluationError, Ev
 from cognis.core.rich_sources import resolve_sources
 from cognis.models.deliverable import RichPayloadValidationError
 from cognis.models.rich_data import (
+    OPTIONS_FAILED,
     BlockData,
     DeliverableDataResponse,
     SourceRevision,
     block_definitions,
 )
-from cognis.models.rich_live import LIVE_BLOCKS, photo_refs
+from cognis.models.rich_live import is_live_block, photo_refs
 from cognis.rendering.chart_colors import SERIES_COLORS_KEY
 from cognis.rendering.rich_visuals import document_series_colors
 
@@ -103,7 +104,12 @@ def for_viewer(result: DeliverableDataResponse, shared_choices: bool) -> Deliver
         for action, inputs in result.action_choices.items()
     }
     return result.model_copy(
-        update={"action_options": options, "action_choices": {}, "action_choice_sets": []}
+        update={
+            "action_options": options,
+            "action_choices": {},
+            "action_choice_sets": [],
+            "action_choice_labels": [],
+        }
     )
 
 
@@ -581,19 +587,55 @@ class RichDataService:
             prepared = await execute(job)
             stage_done("parameters")
             canonical = prepared["params"]
+            # Readers see only that an options query failed; the reason is the author's.
+            option_failures = {
+                **{
+                    f"$.params.{name}.options": diagnostic
+                    for name, diagnostic in prepared.get("option_errors", {}).items()
+                },
+                **{
+                    f"$.actions.{name}.inputs.{key}.options": diagnostic
+                    for name, inputs in prepared["action_option_errors"].items()
+                    for key, diagnostic in inputs.items()
+                },
+            }
+            choices = {
+                "action_choices": prepared["action_choices"],
+                "action_choice_sets": prepared["action_choice_sets"],
+                "action_choice_labels": prepared["action_choice_labels"],
+                "action_option_errors": {
+                    name: dict.fromkeys(inputs, OPTIONS_FAILED)
+                    for name, inputs in prepared["action_option_errors"].items()
+                },
+            }
             if action is not None:
                 return DeliverableDataResponse(
                     deliverable_id=row.deliverable_id,
                     source_vector=vector,
                     params=canonical,
                     options=prepared["options"],
-                    action_choices=prepared["action_choices"],
-                    action_choice_sets=prepared["action_choice_sets"],
+                    **choices,
                     action_defaults=prepared["action_defaults"],
                     inputs=prepared["inputs"],
                     blocks={},
                     evaluated_at=now,
                     evaluator_version=EVALUATOR_VERSION,
+                )
+            if strict and option_failures:
+                issues = [
+                    {
+                        "reason": "rich_options_failed",
+                        "path": path,
+                        "expected": "options query that returns one column, or value and label, "
+                        f"of at most 2000 rows (evaluation failed: {diagnostic[:300]})",
+                    }
+                    for path, diagnostic in option_failures.items()
+                ]
+                raise RichPayloadValidationError(
+                    reason="rich_options_failed",
+                    path=issues[0]["path"],
+                    expected=issues[0]["expected"],
+                    issues=issues,
                 )
             cache_key = _key(
                 [
@@ -671,8 +713,9 @@ class RichDataService:
                 source_vector=vector,
                 params=canonical,
                 options=prepared["options"],
-                action_choices=prepared.get("action_choices", {}),
-                action_choice_sets=prepared.get("action_choice_sets", []),
+                option_labels=prepared["option_labels"],
+                option_errors=dict.fromkeys(prepared["option_errors"], OPTIONS_FAILED),
+                **choices,
                 action_defaults=prepared.get("action_defaults", {}),
                 default_params=prepared["default_params"],
                 invalid_params=prepared["invalid_params"],
@@ -753,6 +796,8 @@ class RichDataService:
                 source_vector=vector,
                 params=canonical,
                 options=previous[2].options if previous else {},
+                option_labels=previous[2].option_labels if previous else {},
+                option_errors=previous[2].option_errors if previous else {},
                 invalid_params=previous[2].invalid_params if previous else [],
                 blocks=blocks,
                 evaluated_at=now,
@@ -812,7 +857,7 @@ def evaluated_payload(
     live_only = {
         "media_" + ref.removeprefix("art_")
         for path, block in bound.items()
-        if block.get("type") in LIVE_BLOCKS and path in response.blocks
+        if is_live_block(block) and path in response.blocks
         for ref in photo_refs(block["type"], response.blocks[path].fields)
     } - {
         "media_" + cell.removeprefix("art_")
@@ -820,7 +865,8 @@ def evaluated_payload(
         if block.get("type") == "data_table" and path in response.blocks
         for column in block.get("columns", [])
         if isinstance(column, dict) and column.get("format") == "image"
-        for row in response.blocks[path].fields.get("rows", [])
+        # An evaluated binding that found nothing leaves `rows` null.
+        for row in response.blocks[path].fields.get("rows") or []
         if isinstance(row, dict) and isinstance(cell := row.get(column.get("key")), str)
     }
     result["media_manifest"] = {
@@ -829,13 +875,29 @@ def evaluated_payload(
     }
     # Static renderers colour charts with the evaluation's document map.
     result[SERIES_COLORS_KEY] = dict(response.series_colors)
+    # Metrics with nothing to show, by identity: the loop below rewrites them in place.
+    empty_metrics = {
+        id(block)
+        for path, block in bound.items()
+        if block.get("type") == "metric"
+        and (data := response.blocks.get(path)) is not None
+        and data.status == "empty"
+    }
     for path, block in bound.items():
-        if block.get("type") == "custom" or block.get("type") in LIVE_BLOCKS:
+        if block.get("type") == "custom" or is_live_block(block):
             # Static views never run custom code or show a family's rows; they render the
             # declared fallback.
             continue
         data = response.blocks.get(path)
-        if data and data.status in {"fresh", "stale"}:
+        # A table that evaluated to no rows keeps its definition, so an export shows its
+        # `empty` state like the viewer; other empty blocks fall back to a note.
+        empty_rows = (
+            data is not None
+            and data.status == "empty"
+            and block.get("type") == "data_table"
+            and "rows" in data.fields
+        )
+        if data and (data.status in {"fresh", "stale"} or empty_rows):
             block.update(data.fields)
         else:
             block.clear()
@@ -850,10 +912,38 @@ def evaluated_payload(
                 ),
             )
 
+    def collapse_empty_metric_grids(blocks: list[dict[str, Any]]) -> None:
+        """A grid whose metrics all have nothing to show is one empty state, as in the viewer."""
+        for block in blocks:
+            key = "blocks" if isinstance(block.get("blocks"), list) else "children"
+            children = block.get(key)
+            if (
+                block.get("type") in {"grid", "columns", "card_grid"}
+                and isinstance(children, list)
+                and children
+                and all(isinstance(item, dict) and id(item) in empty_metrics for item in children)
+            ):
+                block[key] = []
+                block.setdefault("empty", {})
+                continue
+            # Also the typed items of tabs, accordions and the like: grids nest anywhere.
+            for nested in ("blocks", "children", "items"):
+                if isinstance(block.get(nested), list):
+                    collapse_empty_metric_grids([i for i in block[nested] if isinstance(i, dict)])
+
     def snapshot_controls(blocks: list[dict[str, Any]]) -> None:
         for block in blocks:
             if block.get("type") in {"select", "date_range", "toggle", "search", "segmented"}:
                 value = response.params.get(block["param"])
+                labels = response.option_labels.get(block["param"])
+                if labels is not None:
+                    # Options from a query show their label, as the viewer does.
+                    shown = dict(zip(response.options[block["param"]], labels, strict=True))
+                    value = (
+                        [shown.get(item) or item for item in value]
+                        if isinstance(value, list)
+                        else shown.get(value) or value
+                    )
                 if keep_filter_blocks:
                     block["value"] = value
                     continue
@@ -868,5 +958,6 @@ def evaluated_payload(
     from cognis.rendering.rich_pages import rich_block_roots
 
     for blocks, _path in rich_block_roots(result):
+        collapse_empty_metric_grids(blocks)
         snapshot_controls(blocks)
     return result

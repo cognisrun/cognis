@@ -1,4 +1,4 @@
-"""Later chat turns can follow up on comment questions the agent left open."""
+"""Later chat turns can answer comments sent to their conversation."""
 
 from __future__ import annotations
 
@@ -151,12 +151,13 @@ async def test_retried_followup_answer_stays_idempotent_after_resolving(harness:
     assert first == (False, {**expected, "replied": True})
     # Retrying the call that closed the question repeats its outcome without a new reply.
     assert retried == (False, {**expected, "replied": False})
-    # A new reply to the now resolved comment is no longer a follow-up.
-    assert another[0] is True and another[1]["code"] == "not_found"
-    assert await _thread(h, thread_id) == (
-        "resolved",
-        ["Which title?", "Used the shorter title."],
-    )
+    # The agent may still add to a comment sent to its conversation after it is resolved.
+    assert another[0] is False and another[1]["replied"] is True
+    assert (await _thread(h, thread_id))[1] == [
+        "Which title?",
+        "Used the shorter title.",
+        "One more thing.",
+    ]
 
 
 @pytest.mark.asyncio
@@ -179,7 +180,7 @@ async def test_later_turn_without_open_question_keeps_only_session_schemas(
     # An older unanswered comment does not produce a reminder in a later turn.
     assert len(llm.calls) == 1
 
-    # A rotated session that never received comments starts without them.
+    # A rotated session starts without the packet tools; it can still answer an open comment.
     rotated = uuid4().hex
     async with h.factory() as db:
         db.add(
@@ -194,28 +195,40 @@ async def test_later_turn_without_open_question_keeps_only_session_schemas(
         await db.commit()
     fresh = _AnswerOnceLLM()
     await _comment_turn_loop(fresh, h.service.agents).run_step(_later_turn(h, rotated))
-    assert _callable(fresh) == set()
+    assert _callable(fresh) == (set() if answered else {"comment_reply"})
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("target", ["unanswered", "other_conversation"])
-async def test_later_turn_rejects_threads_outside_its_open_questions(
-    harness: Harness, target: str
+async def test_later_turn_answers_a_comment_its_receiving_turn_never_answered(
+    harness: Harness,
+) -> None:
+    h = harness
+    thread_id, scope = await _sent_comment(h, "Fix the typo")
+
+    llm = _CommentCallLLM("comment_reply", {"comment_id": thread_id, "reply": "Fixed."})
+    output = await _comment_turn_loop(llm, h.service.agents).run_step(
+        _later_turn(h, scope.session_id)
+    )
+
+    assert output is not None and output.error is None
+    answer: dict[str, Any] = json.loads(_tool_result(llm))
+    assert (answer["state"], answer["replied"]) == ("resolved", True)
+    assert await _thread(h, thread_id) == ("resolved", ["Fixed."])
+
+
+@pytest.mark.asyncio
+async def test_later_turn_rejects_comments_sent_to_another_conversation(
+    harness: Harness,
 ) -> None:
     h = harness
     asked_id, scope = await _sent_comment(h, "Change the title")
     await _answer(h, scope, asked_id, "Which title?", resolve=False)
-    if target == "unanswered":
-        target_id, _ = await _sent_comment(h, "Fix the typo")
-        expected = ("open", [])
-    else:
-        async with h.factory() as db:
-            other = await create_conversation(db, OWNER, h.agent_id, "web")
-            await db.commit()
-        elsewhere = replace(h, conversation_id=other.conversation_id)
-        target_id, other_scope = await _sent_comment(elsewhere, "Shorten the intro")
-        await _answer(elsewhere, other_scope, target_id, "Which part?", resolve=False)
-        expected = ("open", ["Which part?"])
+    async with h.factory() as db:
+        other = await create_conversation(db, OWNER, h.agent_id, "web")
+        await db.commit()
+    elsewhere = replace(h, conversation_id=other.conversation_id)
+    target_id, other_scope = await _sent_comment(elsewhere, "Shorten the intro")
+    await _answer(elsewhere, other_scope, target_id, "Which part?", resolve=False)
 
     llm = _CommentCallLLM("comment_reply", {"comment_id": target_id, "reply": "Done."})
     output = await _comment_turn_loop(llm, h.service.agents).run_step(
@@ -225,5 +238,5 @@ async def test_later_turn_rejects_threads_outside_its_open_questions(
     assert output is not None and output.error is None
     assert _callable(llm) == FEEDBACK_TOOLS
     assert "not_found" in _tool_result(llm)
-    assert await _thread(h, target_id) == expected
+    assert await _thread(h, target_id) == ("open", ["Which part?"])
     assert await _thread(h, asked_id) == ("open", ["Which title?"])

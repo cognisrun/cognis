@@ -201,6 +201,27 @@ class TestDescribeCron:
         result = describe_cron("0 0 1 1 *")
         assert result == "Every year on January 1st"
 
+    @pytest.mark.parametrize(
+        ("expression", "description"),
+        [
+            ("*/30 7-21 * * *", "Every 30 minutes, 7:00–21:30"),
+            ("0 7-21 * * *", "Every hour, 7:00–21:00"),
+            ("5 8-20 * * *", "Every hour, 8:05–20:05"),
+            ("0 8-20 * * 1-5", "Every hour on weekdays, 8:00–20:00"),
+            ("*/15 8-20 * * 2-4", "Every 15 minutes on Tuesday–Thursday, 8:00–20:45"),
+            ("15 * * * *", "15 minutes past every hour"),
+            ("1 * * * *", "1 minute past every hour"),
+            ("*/60 * * * *", "Every 60 minutes"),
+            ("*/60 7-21 * * *", "Every 60 minutes, 7:00–21:00"),
+            ("0 8-8 * * *", "0 8-8 * * *"),
+            ("*/45 7-21 * * *", "*/45 7-21 * * *"),
+            ("*/45 * * * *", "*/45 * * * *"),
+            ("0  7-21 1 * *", "0  7-21 1 * *"),
+        ],
+    )
+    def test_recurring_times_and_ranges(self, expression: str, description: str) -> None:
+        assert describe_cron(expression) == description
+
 
 class TestDescribeInterval:
     """Test interval seconds to human-readable conversion."""

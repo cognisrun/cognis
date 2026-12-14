@@ -183,6 +183,27 @@ export const kavaHero = {
   ],
 };
 
+/** The dashboard with authored tabs and a section link to a heading far down another page. */
+export const kavaLinked = {
+  ...kavaDashboard,
+  pages: [
+    { ...kavaDashboard.pages[0], blocks: [
+      ...kavaDashboard.pages[0].blocks,
+      { type: 'tabs', title: 'Origins', items: [
+        { type: 'section', title: 'Kenya', blocks: [{ type: 'markdown', content: 'Bright and fruity.' }] },
+        { type: 'section', title: 'Brazil', blocks: [{ type: 'markdown', content: 'Nutty and sweet.' }] },
+      ] },
+      { type: 'section', title: 'Purchases', link: { label: 'See orders', href: '#orders' }, blocks: [{ type: 'markdown', content: 'The last order arrived on Monday.' }] },
+    ] },
+    { ...kavaDashboard.pages[1], blocks: [
+      ...kavaDashboard.pages[1].blocks,
+      { type: 'section', title: 'Orders', blocks: [{ type: 'markdown', content: 'Two bags a month.' }] },
+      longSection('Nákupy', 7),
+    ] },
+    ...kavaDashboard.pages.slice(2),
+  ],
+};
+
 /** Links in the blocks that render inline Markdown outside a `markdown` block. */
 export const linksReport = {
   type: 'report',
@@ -206,6 +227,6 @@ export const linksReport = {
 export const pagesFixtures = {
   links: linksReport, testar: testarReport, coffee: coffeeLab, long: longReport, longNoToc: longReportNoToc,
   kava: kavaDashboard, kavaImage: kavaImageIcon, kavaPlain: kavaNoAccent,
-  kavaLong: kavaLongTitle, kavaUnpaged, kavaHero,
+  kavaLong: kavaLongTitle, kavaUnpaged, kavaHero, kavaLinked,
 } as const;
 export type PagesFixtureName = keyof typeof pagesFixtures;

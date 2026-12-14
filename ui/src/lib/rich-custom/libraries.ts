@@ -1,17 +1,27 @@
 /**
  * Platform libraries a custom block may declare. The frame has no network, so the
  * viewer fetches each pinned file from Cognis's own origin, verifies its SRI hash,
- * and passes the code into the frame. Versions come from the lockfile; a dependency
- * update changes the bytes and fails `libraries.test.ts` until the hash is updated.
+ * and passes the code into the frame. `libraries.test.ts` catches changes to the
+ * pinned bytes, including when a library is updated or regenerated.
  */
+import pins from '../../../../cognis/rendering/assets/custom-library-pins.json';
 import chartUrl from '../../../node_modules/chart.js/dist/chart.umd.min.js?url';
 import d3Url from '../../../node_modules/d3/dist/d3.min.js?url';
+import threeUrl from './vendor/three.global.min.txt?url&no-inline';
 
 export const CUSTOM_LIBRARIES = {
   // Chart.js 4: canvas charts, exposed as `Chart`. Already the Rich chart renderer.
-  chartjs: { url: chartUrl, integrity: 'sha384-Emf5ZVIUiarAdhkgtqK+5/Z5qIvM6QoVrS+qAVtfyZVuD5lIHrac0me485+Antp0' },
+  chartjs: { url: chartUrl, integrity: pins.chartjs.integrity },
   // d3 7: scales, shapes and layouts for bespoke SVG views, exposed as `d3`.
-  d3: { url: d3Url, integrity: 'sha384-LxfWGZyh6PaLjBRPf7NWiEYs9Mn0UQ6ZmqbLLZhxlOBBNWF2a2K0Pfc5efkrNnhQ' },
+  d3: { url: d3Url, integrity: pins.d3.integrity },
+  // The Apple startup HTML contains even lazy modules. Fetch the hashed file from
+  // the selected server instead: WKWebView cannot fetch it across to cognisbundle:.
+  three: {
+    url: __COGNIS_APPLE_BUNDLE__
+      ? `/_app/immutable/assets/${threeUrl.slice(threeUrl.lastIndexOf('/') + 1)}`
+      : threeUrl,
+    integrity: pins.three.integrity,
+  },
 } as const;
 export type CustomLibrary = keyof typeof CUSTOM_LIBRARIES;
 

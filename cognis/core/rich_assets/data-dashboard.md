@@ -13,6 +13,52 @@ Date ranges take `last_N_days` or calendar presets (`today`, `this_week`,
 the document timezone; the UI offers them as chips. Do not emulate them with an
 extra enum parameter.
 
+## Template rules for every app
+
+1. The first screen answers "does anything need me?": one focus callout, or a
+   calm "All clear" (see the next section).
+2. At most three metrics, each with a `description` that says what the number
+   means and a `unit` (the unit renders as a smaller suffix; a numeric `delta`
+   without `delta_unit` is read in that unit when it is a plain number or a
+   currency, add `delta_detail` for what it is compared with).
+3. Things the person owns get pictures (cars, people, beans). Things they do get
+   list rows. Things they compare get tables.
+4. Charts come last. Bar charts with a current period use `highlight: "last"`;
+   four or fewer categories read better as one split bar than a donut.
+5. The hero `dek` is a live sentence, not a tagline: bind it to a query that
+   returns one text `value` ("Two cars, one thing coming up").
+6. The store icon is the viewer icon, and `viewer_identity.accent` matches the
+   store listing. An illustration beside the title is `media.placement: "aside"`.
+
+Labels are sentence case; do not write them in capitals. A section's trailing
+action is `link: {"label": …, "href": …}` on `section` or `section_header`.
+
+## Layouts, empty states and the focus line
+
+Things you own get pictures, things you do get list rows, things you compare get
+tables. A `data_table` takes `"layout": "cards"` (image column as a 16:8.5 cover,
+title, subtitle, status badge, up to 3 fact chips, `row_actions` as buttons),
+`"layout": "list"` (a tone icon tile, a two-line title and detail, a trailing date
+or value; for to-dos, journal items and logs) or `"layout": "table"`. A table with
+an image column shows cards on phones unless it sets `layout: "table"`; desktops
+keep the table. Roles come from `title_column`, `subtitle_column`, `status_column`,
+`tone_column`, `trailing_column` and `chip_columns` (1-3 keys of declared columns).
+Omitted, the first priority 1 columns (not the image) are title and subtitle, a
+column keyed `status` is the badge, the row field `tone` (`positive`, `warning`,
+`critical`, `info`) colours it, and the other priority 1 and 2 columns become
+chips. Add `tone` to the query: `SELECT id, photo, name, status, tone, ...`.
+
+The first screen answers "does anything need me?": one `{"type": "callout",
+"variant": "focus", "tone": "warning", "title": "...", "content": "one line",
+"run": "<declared action>"}` (icon tile, title, one line, one button) or a calm
+"All clear" with tone `positive`. Give blocks that can be empty a friendly
+`"empty": {"title": "No cars yet", "body": "Add your first car.", "run":
+"add_car"}`: a data_table, grid, columns, card_grid or dashboard shows it (an
+accent icon tile, one sentence, an optional button) instead of an empty header
+row. A data_table, or a metric grid whose metrics are all empty, shows a short
+neutral line without `empty`; a layout container with no content stays blank unless
+you wrote `empty`. Charts come last.
+
 ## Publication boundary
 
 Declaring a source publishes its evaluated output, including future revisions
@@ -57,6 +103,21 @@ artifact in `images`. This publishes every owner raster image of that purpose to
 viewers of the document, including share links, so use a dedicated purpose.
 Store such images with `artifact_publish` and `purpose: "<artifact purpose>"`
 (lowercase identifier; Cognis rejects its own purposes such as `chat_input`).
+To keep a reader's photo upload, copy it to that purpose in the action, then
+record the copy's ID; no executor is needed. The upload itself (`action_input`)
+is never shown by `image_purpose`:
+`"add_photo": {"label":"Add photo","inputs":{"photo":{"type":"file","accept":["image/jpeg","image/png"]}},"workflow":{"steps":[{"name":"copy","type":"tool_call","tool_call":{"tool":"artifact_copy","allow_side_effects":true,"args":{"source_artifact_id":"{{ inputs.photo[0].artifact_id }}","purpose":"coffee_image"}}},{"name":"save","type":"tool_call","tool_call":{"tool":"data_sql","allow_side_effects":true,"args":{"sources":{"db":"{{ sources.history }}"},"sql":"INSERT INTO db.photos VALUES ($photo)","params":{"photo":"{{ steps.copy.outputs.artifact_id }}"},"commit":"Add photo"}}}]}}`.
+`artifact_copy` keeps the file's MIME type and name, refuses Cognis's own
+purposes, trashed or expired sources and files over 20 MB, and leaves the upload
+unchanged.
+For pictures that carry the page (cars, postcards, coffee bags), use a `gallery`
+with `items` from a query: rows `image` (art_ ID or null), `title`, optional
+`caption`, `badge` and `tone`; `image_purpose` is required and grants images as
+for a column. `link` sets a text or single-select enum param (only rows whose
+value is a current option are tappable); without it a tap enlarges the picture.
+Exports show `fallback`:
+`{"type":"gallery","title":"Cars","image_purpose":"car_picture","items":{"query":"SELECT id, photo AS image, name AS title, plate AS caption FROM garage.cars"},"link":{"param":"car","value":"id"},"empty":"No cars yet.","fallback":"Your cars."}`.
+A `data_table` column `link`, `map` and `calendar` accept the same params.
 Give inputs a human `label` (with diacritics), optional `description` and
 `placeholder`; mark rarely used ones `advanced: true`. Number, text and file
 inputs accept `required`; empty optional numbers arrive as null. A number/text
@@ -128,6 +189,16 @@ of real purchases. Do not publish a template before resolving its source IDs.
 }
 ```
 
+Enum `options` of a param or an action input may also be a query, which is the
+way to offer choices from a DuckDB or SQLite source ("which car", "which
+person"): `"options": {"query": "SELECT id AS value, name AS label FROM g.cars ORDER BY name"}`.
+Return one column, or `value` and `label`; readers see the label and the value is
+sent. Keep values stable keys (IDs), not display text. At most 2000 rows; NULL
+and repeated values are dropped and the query order is kept. A failing options
+query fails the document write with its reason; for readers only that control
+shows an error. Action submission runs the query again and refuses any value it
+does not return.
+
 `$period` is a bound two-element list, indexed from one by DuckDB. The endpoints
 are resolved server-side to `[start,end)` in the document timezone. Use supplied
 values only through bindings. An option that disappears remains selected and
@@ -170,6 +241,17 @@ nothing is published and the reader sees that text (one line, at most 500
 characters); other SQL errors stay generic. The JSON object recipe above still uses
 `artifact_write` with a patch. See **SQL and exploration** in the Rich
 deliverables guide for publishing a table from an executor session.
+
+A DuckDB source is the schema `<source>` of its tables and of the views stored
+in the file. Put logic shared by several queries in a view
+(`CREATE VIEW j.v_open AS SELECT … FROM items WHERE …` through `data_sql`) and
+query `j.v_open`, instead of repeating a CTE in every query. Inside a view, name
+the source's own tables and views without a schema; read only `range`,
+`generate_series`, `unnest`, `json_each` or `json_tree` as table functions; do
+not call `current_setting`, `getvariable`, `getenv`, `error` or a macro (also
+`current_actor()`); write `JOIN … ON true`, not `CROSS JOIN`, next to other
+joins. A view that breaks a rule is left out: blocks that read it fail and the
+write error says which view and why.
 
 Filter state is per view in the URL/local storage. Share view includes it;
 saving defaults creates an ordinary CAS-checked revision. Source updates arrive

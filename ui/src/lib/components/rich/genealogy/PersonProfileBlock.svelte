@@ -326,7 +326,7 @@
   .profile-section-header h3 { display: flex; align-items: baseline; gap: .45rem; margin: 0; font-size: 1rem; font-weight: 650; }
   .profile-count { font-size: .8125rem; font-weight: 500; font-variant-numeric: tabular-nums; opacity: .6; }
   .profile-section-actions { display: flex; flex-wrap: wrap; gap: .4rem; }
-  .profile-group-title { margin: .25rem 0 0; font-size: .75rem; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; opacity: .6; }
+  .profile-group-title { margin: .25rem 0 0; font-size: var(--rich-fs-label, .875rem); font-weight: var(--rich-fw-label, 550); opacity: .7; }
   .profile-muted { font-size: .8125rem; opacity: .7; }
   .profile-facts { display: grid; gap: .35rem; margin: 0; font-size: .9375rem; }
   .profile-facts div { display: grid; grid-template-columns: minmax(6rem, 35%) 1fr; gap: .75rem; }

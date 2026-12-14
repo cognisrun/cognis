@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import re
 import uuid
 from collections import defaultdict, deque
@@ -21,7 +23,12 @@ from cognis.core.agent_loop import PauseResolution, PauseWaiter, PendingPause
 from cognis.core.attachment_utils import normalize_attachment_refs, strip_attachment_payload_bytes
 from cognis.core.canonical_history import CanonicalHistoryUnavailable
 from cognis.core.chat_modes import ResolvedChatMode
-from cognis.core.direct_turn_runtime import DirectTurnExecutionFence, ToolRecoveryPersistenceError
+from cognis.core.direct_turn_runtime import (
+    DirectTurnExecutionFence,
+    PermanentDirectTurnControllerError,
+    ToolRecoveryPersistenceError,
+)
+from cognis.core.errors import ImmutablePrefixUnavailable
 from cognis.core.events import Event, EventBus, EventType
 from cognis.core.follow_up_currency import FollowUpCurrencyRegistry
 from cognis.core.followups import (
@@ -48,7 +55,12 @@ from cognis.core.message_envelope import render_user_message
 from cognis.core.runtime import ExecutorConfigurationError, TransientExecutorUnavailable
 from cognis.core.trusted_evidence import (
     TRUSTED_EVIDENCE_ADMISSION_KEY,
+    TRUSTED_EVIDENCE_MARKER_KEY,
+    authenticated_direct_user_origin,
+    build_evidence_admission,
+    build_evidence_event_binding,
     deserialize_evidence_admission,
+    marker_matches_event,
 )
 from cognis.core.turn_scheduler import (
     _MODEL_ERROR_CATEGORY_MESSAGES,
@@ -403,6 +415,92 @@ async def test_permanent_direct_turn_failure_replays_identical_admitted_user_eve
     assert appended[0][0] == appended[1][0] == "sess-1:admitted_user_message:turn-1"
     assert appended[0][1] == appended[1][1]
     assert appended[0][1]["message_metadata"] == admitted_metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("controller_failure", "queued_text", "message_text"),
+    [
+        (False, "", ""),
+        (True, "", ""),
+        (True, "語" * 400_000, ""),
+        (True, "🎙" * 25_000, "🎙" * 35_000),
+    ],
+    ids=[
+        "access-failure",
+        "controller-failure",
+        "controller-failure-older-queued-text",
+        "controller-failure-long-non-ascii-message",
+    ],
+)
+async def test_failed_turn_keeps_attachment_text_only_with_its_attachments(
+    controller_failure: bool,
+    queued_text: str,
+    message_text: str,
+) -> None:
+    """A turn that failed on its attachments (expired, access revoked) must not
+    record text read from them; a controller failure keeps both. The recorded
+    event stays within Intaris's 1 MiB of ASCII-escaped JSON, also with text
+    queued by an older release or a long non-ASCII message."""
+
+    scheduler = object.__new__(TurnScheduler)
+    session = SimpleNamespace(
+        session_id="sess-1", intaris_session_id="sess-1", conversation_id="conv-1"
+    )
+    agent = SimpleNamespace(agent_id="agent-1", owner_email="user@example.com")
+    appended: list[dict[str, Any]] = []
+
+    async def record_events(*, events, idempotency_key, **_kwargs):
+        del idempotency_key
+        appended.append(events[0].data)
+        return SimpleNamespace(ok=True, count=0, first_seq=None)
+
+    scheduler._providers = SimpleNamespace(guardrails=SimpleNamespace(record_events=record_events))
+    scheduler._session_cache = SimpleNamespace()
+    scheduler._load_conversation_runtime = AsyncMock(  # type: ignore[method-assign]
+        return_value=(SimpleNamespace(), session, agent, False)
+    )
+    scheduler._persist_turn_error_event = AsyncMock()  # type: ignore[method-assign]
+    scheduler._publish_turn_error = AsyncMock()  # type: ignore[method-assign]
+    scheduler._notify_queue_updated = AsyncMock()  # type: ignore[method-assign]
+    scheduler._durable_turn_observers = {}
+    row = SimpleNamespace(
+        conversation_id="conv-1",
+        user_id="user@example.com",
+        turn_id="turn-1",
+        request_id="request-1",
+        payload={
+            "content": "Here is my note." + message_text,
+            "attachments": [
+                {
+                    "artifact_id": "art-voice",
+                    "kind": "audio",
+                    "mime_type": "audio/mp4",
+                    "filename": "voice.m4a",
+                    "size_bytes": 2048,
+                }
+            ],
+            "metadata": {
+                "user_message_metadata": {"ts": "2026-11-12T13:22:03Z"},
+                "attachment_context": "Transcript of voice.m4a: ship on Friday." + queued_text,
+            },
+        },
+        outcome={},
+    )
+    exc = (
+        PermanentDirectTurnControllerError("controller failed")
+        if controller_failure
+        else RuntimeError("attachment access denied")
+    )
+
+    await scheduler._handle_permanent_direct_turn_failure(row, exc)
+
+    recorded = json.dumps(appended[0])
+    assert len(recorded) < 1024 * 1024
+    assert message_text in appended[0]["content"]
+    # A message this long leaves no room: the context is not recorded at all.
+    assert ("ship on Friday" in recorded) is (controller_failure and not message_text)
+    assert ("art-voice" in recorded) is controller_failure
 
 
 @pytest.mark.asyncio
@@ -4084,6 +4182,75 @@ async def test_build_attachment_context_transcribes_audio_and_preserves_untruste
         attachment,
         acting_user_email="user@example.com",
     )
+
+
+@pytest.mark.asyncio
+async def test_attachment_context_from_many_recordings_stays_within_one_user_event() -> None:
+    """The context is recorded on the user message event, which Intaris caps at
+    1 MiB; forty long recordings must not push the event over it."""
+
+    scheduler = TurnScheduler(
+        session_factory=SimpleNamespace(),
+        workflow_engine=SimpleNamespace(),
+        decision_engine=SimpleNamespace(),
+        task_queue=SimpleNamespace(),
+        session_manager=SimpleNamespace(),
+        session_cache=SimpleNamespace(
+            get_model_override=lambda _sid: None,
+            get_model_override_provider_id=lambda _sid: None,
+        ),
+        compaction_strategy=SimpleNamespace(),
+        agent_loop=SimpleNamespace(),
+        pause_waiter=PauseWaiter(),
+        notification_service=SimpleNamespace(),
+        providers=SimpleNamespace(
+            llm=SimpleNamespace(
+                resolve_model_target=AsyncMock(return_value=("model-a", None)),
+                get_model_info=AsyncMock(
+                    return_value=SimpleNamespace(
+                        supports_vision=False,
+                        supports_pdf_input=False,
+                        supports_audio_input=False,
+                        supports_file_input=False,
+                    )
+                ),
+            )
+        ),
+        artifact_store=SimpleNamespace(),
+        workflow_registry=SimpleNamespace(),
+        event_bus=EventBus(),
+    )
+    # 32k characters of four-byte text each: 5 MiB before any bound.
+    scheduler._recording_attachment_text = AsyncMock(  # type: ignore[method-assign]
+        return_value="🎙" * 32_000
+    )
+
+    _notice, context = await scheduler._build_attachment_support_messages(
+        session=SessionModel(
+            conversation_id="conv-1",
+            session_id="sess-1",
+            agent_id="agent-1",
+            user_email="user@example.com",
+        ),
+        agent=AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
+        attachments=[
+            AttachmentRef(
+                artifact_id=f"art-rec-{index}",
+                kind=ArtifactKind.RECORDING,
+                mime_type="application/vnd.cognis.recording+json",
+                filename=f"meeting-{index}.json",
+                size_bytes=123,
+            )
+            for index in range(40)
+        ],
+        acting_user_email="user@example.com",
+    )
+
+    assert context is not None
+    # Intaris measures ASCII-escaped JSON: each emoji counts twelve characters.
+    assert len(json.dumps(context)) < 256 * 1024
+    assert context.endswith("</attachment_context>")
+    assert "use artifact_read with the attachment artifact_id for the rest" in context
 
 
 @pytest.mark.asyncio
@@ -9151,6 +9318,21 @@ def test_follow_up_turn_identity_is_stable_and_scoped() -> None:
             False,
         ),
         (RuntimeError("invalid durable state"), False),
+        # Mnemory answered without core memories (degraded recall); the turn
+        # retries instead of dropping its input.
+        (
+            ImmutablePrefixUnavailable(
+                "Core memories are unavailable for this session.", reason="missing_core"
+            ),
+            True,
+        ),
+        (
+            ImmutablePrefixUnavailable(
+                "Projection decision exceeds the safe Intaris request size.",
+                reason="record_failed",
+            ),
+            False,
+        ),
     ],
 )
 async def test_turn_error_recovery_is_limited_to_transient_failures(
@@ -10112,6 +10294,124 @@ async def test_step_output_error_path_invokes_durable_delivery_classifier() -> N
     assert call.kwargs["request_id"] == "dtr_1"
     assert call.kwargs["descriptor"] == descriptor
     assert call.kwargs["error"].transient is False
+
+
+@pytest.mark.asyncio
+async def test_message_admitted_before_session_rotation_records_evidence_in_new_session() -> None:
+    """Compaction can rotate the session while an admitted message waits."""
+    admission_key = b"trusted-evidence-test-key"
+    admitted_at = "2026-08-01T10:15:00+00:00"
+    admission = build_evidence_admission(
+        key=admission_key,
+        admitted=True,
+        owner_id="owner@example.com",
+        policy_fingerprint="0123456789abcdef",
+        event_binding=build_evidence_event_binding(
+            intaris_session_id="sess-old",
+            cognis_session_id="sess-old",
+            conversation_id="conv-1",
+            turn_id="turn-1",
+            user_id="user@example.com",
+            owner_id="owner@example.com",
+            source="user_input",
+            role="user",
+            prompt_visibility="user_visible",
+            prompt_provenance={"kind": "user_authored"},
+            content_hash=hashlib.sha256(b"hello").hexdigest(),
+            attachment_refs_value=[],
+        ),
+        admitted_at=admitted_at,
+    )
+    guardrails = _RecordingGuardrails()
+    run_direct_turn = AsyncMock(
+        return_value=SimpleNamespace(
+            error="stop after admission", summary="failed", metadata={}, attachments=[]
+        )
+    )
+    scheduler = TurnScheduler(
+        session_factory=SimpleNamespace(),
+        workflow_engine=SimpleNamespace(run_direct_turn=run_direct_turn),
+        decision_engine=SimpleNamespace(
+            decide=AsyncMock(return_value=SimpleNamespace(decision="inline"))
+        ),
+        task_queue=SimpleNamespace(),
+        session_manager=SimpleNamespace(refresh_intaris_session_policy=AsyncMock()),
+        session_cache=SimpleNamespace(append_recorded_events=AsyncMock()),
+        compaction_strategy=SimpleNamespace(),
+        agent_loop=SimpleNamespace(trusted_evidence_admission_key=admission_key),
+        pause_waiter=PauseWaiter(),
+        notification_service=SimpleNamespace(),
+        providers=SimpleNamespace(guardrails=guardrails),
+        artifact_store=SimpleNamespace(),
+        workflow_registry=SimpleNamespace(),
+        event_bus=EventBus(),
+    )
+    scheduler._prepare_tool_call_ledger_for_turn = AsyncMock(return_value={})  # type: ignore[method-assign]
+    scheduler._publish_turn_error = AsyncMock()  # type: ignore[method-assign]
+
+    await scheduler._run_turn(
+        conversation=ConversationModel(
+            conversation_id="conv-1",
+            title="Conversation",
+            user_email="user@example.com",
+            agent_id="agent-1",
+            context=ConversationContext(type="web"),
+            status="active",
+        ),
+        session=SessionModel(
+            session_id="sess-new",
+            intaris_session_id="sess-new",
+            previous_session_id="sess-old",
+            conversation_id="conv-1",
+            user_email="user@example.com",
+            agent_id="agent-1",
+        ),
+        agent=AgentDefinition(
+            agent_id="agent-1",
+            owner_email="owner@example.com",
+            name="Agent",
+            execution={},
+        ),
+        content="hello",
+        user_email="user@example.com",
+        attachments=[],
+        outbound_attachments=None,
+        attachment_notice=None,
+        attachment_context=None,
+        system_initiated=False,
+        follow_up=None,
+        channel_deliverable=False,
+        delivery_id=None,
+        delivery_fallback_text=None,
+        bootstrap_wait_for_intention=False,
+        cancel_event=asyncio.Event(),
+        turn_id="turn-1",
+        admission_origin=authenticated_direct_user_origin(),
+        evidence_admission=admission,
+    )
+
+    user_appends = [
+        call
+        for call in guardrails.calls
+        if any(event.type == "user_message" for event in cast(list[Any], call["events"]))
+    ]
+    assert [call["session_id"] for call in user_appends] == ["sess-new"]
+    event_data = cast(list[Any], user_appends[0]["events"])[0].data
+    marker = event_data[TRUSTED_EVIDENCE_MARKER_KEY]
+    assert marker["intaris_session_id"] == "sess-new"
+    assert marker["cognis_session_id"] == "sess-new"
+    assert marker["admitted_at"] == admitted_at
+    assert marker_matches_event(
+        marker,
+        admission_key=admission_key,
+        intaris_session_id="sess-new",
+        event_data=event_data,
+    )
+    # The agent loop hands the same decision to the remember queue.
+    handed_admission = run_direct_turn.await_args.kwargs["trusted_evidence_admission"]
+    assert handed_admission == deserialize_evidence_admission(
+        marker[TRUSTED_EVIDENCE_ADMISSION_KEY]
+    )
 
 
 @pytest.mark.asyncio

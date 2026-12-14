@@ -31,6 +31,7 @@ from cognis.core.deliverable_links import signed_deliverable_view_link
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import ContentAccessRow
 from cognis.store.queries import create_deliverable, get_artifact_record
+from tests.unit.no_apps import NoApps
 from tests.unit.test_artifact_revisions import OUTSIDER, OWNER, _seed, _tool
 
 CONTENT_PREFIXES = (
@@ -240,6 +241,8 @@ NOT_RECORDING_TOOLS = {
     "artifact_search",
     "artifact_list_recent",
     "artifact_write",
+    # Stores the source's bytes under a new purpose; the agent gets only the new ID.
+    "artifact_copy",
     "artifact_share",
     "artifact_set_labels",
     # Trash, restore, deletion, lifecycle rules and storage statistics work on
@@ -345,6 +348,7 @@ async def content_env(tmp_path: Path):
     app = FastAPI()
     app.state.session_factory = factory
     app.state.artifact_store = store
+    app.state.package_service = NoApps()
     for router in (
         artifacts_router,
         library_router,

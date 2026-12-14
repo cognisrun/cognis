@@ -88,10 +88,13 @@ artifact purpose on each block as `image_purpose`, for example
 image column of a `data_table`: every reader of the document (including link
 readers) may load the document owner's raster images of that purpose (PNG,
 JPEG, GIF, WebP, up to 10 MiB). Images of other purposes or other owners never
-load; their cards show the neutral silhouette. Upload photos with that purpose
-(for example through an action with a file input that saves them with
-`purpose: "family_photo"`; an input accepting `image/jpeg` also takes iPhone
-photos, HEIC arrives as JPEG). The viewer requests downsized copies (160–320 px for
+load; their cards show the neutral silhouette. Action uploads keep the purpose
+`action_input` and never show as photos: an action with a file input copies the
+upload with `artifact_copy` (`source_artifact_id: "{{ inputs.photo[0].artifact_id }}"`,
+`purpose: "family_photo"`, `allow_side_effects: true`) and a following `data_sql`
+step stores `{{ steps.copy.outputs.artifact_id }}` in the `photo` column (bind it
+through `params`). An input accepting `image/jpeg` also takes iPhone photos, HEIC
+arrives as JPEG. Documents work the same way with the `document_purpose`. The viewer requests downsized copies (160–320 px for
 cards, the original in the lightbox), so large scans are fine.
 
 Documents of a `person_profile` (register entries, marriage certificates,

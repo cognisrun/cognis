@@ -453,6 +453,18 @@ def _validate_program_schema(value: dict[str, Any], *, field_name: str) -> dict[
     return value
 
 
+def normalize_program_tool_id(value: str) -> str:
+    """Normalize one tool ID using the workflow program allowlist rules."""
+    namespace, separator, identifier = value.strip().partition(":")
+    if (
+        not separator
+        or namespace not in {"builtin", "controller", "mcp", "skill"}
+        or not identifier
+    ):
+        raise ValueError("program.tools must contain canonical tool IDs")
+    return f"{namespace}:{identifier}"
+
+
 class ProgramStepConfig(BaseModel):
     """Literal Python source and separately rendered, typed workflow data."""
 
@@ -492,16 +504,7 @@ class ProgramStepConfig(BaseModel):
     @field_validator("tools")
     @classmethod
     def _validate_tool_ids(cls, value: list[str]) -> list[str]:
-        allowed_namespaces = {"builtin", "controller", "mcp", "skill"}
-        normalized = [tool_id.strip() for tool_id in value]
-        if any(
-            not tool_id
-            or ":" not in tool_id
-            or tool_id.split(":", 1)[0] not in allowed_namespaces
-            or not tool_id.split(":", 1)[1]
-            for tool_id in normalized
-        ):
-            raise ValueError("program.tools must contain canonical tool IDs")
+        normalized = [normalize_program_tool_id(tool_id) for tool_id in value]
         if len(normalized) != len(set(normalized)):
             raise ValueError("program.tools must not contain duplicate tool IDs")
         return normalized
@@ -919,6 +922,14 @@ class DeliverableActionContext(BaseModel):
     sources: dict[str, str] = Field(default_factory=dict)
 
 
+class PinnedPackageRelease(BaseModel):
+    """The app release a configured-work task runs, captured once when it starts."""
+
+    configuration_id: str
+    package_id: str
+    version: str
+
+
 class WorkflowState(BaseModel):
     """Runtime workflow state persisted on the Task entity."""
 
@@ -950,6 +961,7 @@ class WorkflowState(BaseModel):
     current_step_status: Literal["running", "paused"] | None = None
     resume_failed_step: bool = False
     action_context: DeliverableActionContext | None = None
+    package_release: PinnedPackageRelease | None = None
 
     @field_validator("current_step_status", mode="before")
     @classmethod

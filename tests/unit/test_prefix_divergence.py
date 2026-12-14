@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 
 import pytest
+from prometheus_client import REGISTRY
 
 from cognis.providers.llm.prefix_divergence import (
     PromptPrefixTracker,
@@ -349,6 +351,70 @@ def test_anthropic_thinking_or_effort_change_is_a_head_change(
     with caplog.at_level(logging.INFO, logger="cognis.providers.llm.prefix_divergence"):
         observe("low")
     assert "LLM prompt prefix head changed" in caplog.text
+
+
+def test_alternating_system_block_is_logged_and_named(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A system block that flips back and forth rewrites the cache each time;
+    returning to an earlier head must not be silent, and the log names the
+    block without its text."""
+
+    tracker = PromptPrefixTracker()
+    messages = [{"role": "user", "content": [{"type": "text", "text": "q"}]}]
+
+    def checks() -> dict[str, float]:
+        return {
+            outcome: REGISTRY.get_sample_value(
+                "cognis_llm_prompt_prefix_checks_total",
+                {
+                    "provider_id": "anthropic-alt",
+                    "channel": "anthropic_messages",
+                    "outcome": outcome,
+                },
+            )
+            or 0.0
+            for outcome in ("no_baseline", "head_changed", "extended", "diverged")
+        }
+
+    def observe(memory: str) -> object:
+        return tracker.observe_anthropic_payload(
+            session_id="sess_1",
+            provider_id="anthropic-alt",
+            model="claude-sonnet-5-5",
+            llm_request_id="llmr_1",
+            payload={
+                "system": [
+                    {"type": "text", "text": "identity"},
+                    {"type": "text", "text": memory},
+                ],
+                "messages": messages,
+            },
+        )
+
+    before = checks()
+    with caplog.at_level(logging.INFO, logger="cognis.providers.llm.prefix_divergence"):
+        observe("memory secret one")
+        observe("memory secret two")
+        observe("memory secret one")
+
+    # One check outcome per request, even when the returning head compares items.
+    assert {key: value - before[key] for key, value in checks().items()} == {
+        "no_baseline": 1,
+        "head_changed": 2,
+        "extended": 0,
+        "diverged": 0,
+    }
+    records = [record.extra_data for record in caplog.records]  # type: ignore[attr-defined]
+    assert [record.get("reason") for record in records] == ["no_baseline", None, None]
+    assert [record.get("changed_head_fields") for record in records[1:]] == [
+        ["system[1]"],
+        ["system[1]"],
+    ]
+    assert [record["returned_to_known_head"] for record in records[1:]] == [False, True]
+    # The first block is identical in every log, so logs of two replicas compare.
+    assert len({record["head_parts"]["system"][0] for record in records}) == 1
+    assert "secret" not in json.dumps(records)
 
 
 def test_inline_media_is_compared_by_size_and_sample() -> None:

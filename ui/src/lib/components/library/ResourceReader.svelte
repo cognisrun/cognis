@@ -45,6 +45,7 @@
   import Eye from 'lucide-svelte/icons/eye';
   import Pencil from 'lucide-svelte/icons/pencil';
   import Info from 'lucide-svelte/icons/info';
+  import AppWindow from 'lucide-svelte/icons/app-window';
   import X from 'lucide-svelte/icons/x';
   import Search from 'lucide-svelte/icons/search';
   import { requestFind } from '$lib/find';
@@ -357,6 +358,11 @@
             <!-- The toolbar's Details toggle is the control; this row is only for a phone's capsule, which drops it.
                  A window has neither: its title bar carries the one sidebar toggle. -->
             {#if !inWindow}<span class="contents" data-menu-close><Button variant="ghost" size="sm" type="button" class="details-menu-item" aria-pressed={detailsOpen} onclick={toggleDetails}><Info size={18} />{detailsOpen ? 'Hide details' : 'Show details'}</Button></span>{/if}
+            <!-- The server names the configuration only for the entry document of an app the reader can open. -->
+            {#if item.app_configuration_id}
+              {@const appPage = `/apps/${encodeURIComponent(item.app_configuration_id)}`}
+              <span class="contents" data-menu-close><Button variant="ghost" size="sm" type="button" data-testid="reader-app-details" onclick={() => void goto(appPage)}><AppWindow size={18} />App details</Button></span>
+            {/if}
             {@render deleteActions('sm')}
           {/snippet}
         </RichView>

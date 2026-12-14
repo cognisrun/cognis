@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from typing import Any
 
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from cognis.core.followups import parse_follow_up_metadata
+from cognis.core.followups import (
+    FollowUpMetadata,
+    TaskResultFollowUp,
+    parse_follow_up_metadata,
+)
 from cognis.core.task_execution import assert_task_execution_fence
 from cognis.store.models import (
     Conversation,
@@ -214,6 +219,59 @@ async def pending_task_follow_ups(
             }
         )
     return items
+
+
+BLOCKED_PAUSE_OUTCOME_PREFIX = "blocked:"
+
+
+def blocked_pause_outcome_key(occurrence_id: str) -> str:
+    """Name one recovery-blocked pause; the task stores the same occurrence."""
+    return f"{BLOCKED_PAUSE_OUTCOME_PREFIX}{occurrence_id}"
+
+
+def blocked_pause_follow_up_check(
+    session_factory: Callable[[], AsyncSession],
+) -> Callable[[str, FollowUpMetadata], Awaitable[bool]]:
+    """Drop a blocked-pause notice once that pause has ended.
+
+    The notice asks the owner to resume; after a resume, cancel, or a newer
+    block it would be wrong, so it is current only while the task is still
+    paused on the same occurrence. Other task result follow-ups are not owned.
+    """
+
+    async def is_current(_conversation_id: str, follow_up: FollowUpMetadata) -> bool:
+        if not isinstance(follow_up, TaskResultFollowUp) or not (
+            follow_up.outcome_key or ""
+        ).startswith(BLOCKED_PAUSE_OUTCOME_PREFIX):
+            return True
+        async with session_factory() as db:
+            task = await db.get(Task, follow_up.task_id)
+        if task is None or task.status != "paused":
+            return False
+        blocked = (task.result_data or {}).get("recovery_blocked") or {}
+        occurrence = blocked.get("occurrence_id") if isinstance(blocked, dict) else None
+        return isinstance(occurrence, str) and follow_up.outcome_key == (
+            blocked_pause_outcome_key(occurrence)
+        )
+
+    return is_current
+
+
+async def end_blocked_pause(db: AsyncSession, task_id: str) -> None:
+    """Retire the current blocked-pause occurrence in the caller's resume transaction.
+
+    Keeps the recorded reason; only the occurrence that names the open pause is
+    removed, so its queued notice stays stale even if the task pauses again.
+    """
+    task = await db.get(Task, task_id)
+    result_data = (task.result_data if task is not None else None) or {}
+    blocked = result_data.get("recovery_blocked")
+    if task is None or not isinstance(blocked, dict) or "occurrence_id" not in blocked:
+        return
+    task.result_data = {
+        **result_data,
+        "recovery_blocked": {k: v for k, v in blocked.items() if k != "occurrence_id"},
+    }
 
 
 async def acknowledge_task_follow_up(db: AsyncSession, item: dict[str, Any]) -> None:

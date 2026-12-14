@@ -6,6 +6,7 @@ import {
   nativeInspectionToolPresentation,
   skillLoadDisplayName,
   stepTodoWriteStatusSummary,
+  packagePlanToolPresentation,
   toolOutputHelperPresentation,
   webToolPresentation,
   workflowToolPresentation,
@@ -47,6 +48,7 @@ export function toolDetailsStartExpanded(item: ToolCallTimelineItem): boolean {
   return (['steprequestquestions', 'requestuserinput'].includes(name) && item.status !== 'started')
     || (name === 'pythonexecute' && (isActiveToolStatus(item.status) || item.isError === true))
     || ['requestauthchallenge', 'requestcredential'].includes(name)
+    || (name === 'packageplan' && packagePlanToolPresentation(item) !== null)
     || (['writedeliverable', 'stepcomplete'].includes(name) && workflowToolPresentation(item) !== null)
     || (isDelegationTool(item) && (isActiveToolStatus(item.status) || delegationIsActive(item)))
     || (name.startsWith('agentconversation') && isActiveToolStatus(item.status));
@@ -61,6 +63,8 @@ export function toolCallSubtitle(item: ToolCallTimelineItem): string {
   }
   const output = toolOutputHelperPresentation(item);
   if (output) return truncate(output.summary, 120);
+  const packagePlan = packagePlanToolPresentation(item);
+  if (packagePlan) return truncate(packagePlan.summary, 120);
   const memory = memoryToolPresentation(item);
   if (memory) return truncate(memory.summary, 120);
   const workflow = workflowToolPresentation(item);

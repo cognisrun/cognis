@@ -328,8 +328,10 @@ describe('RichDeliverable data/dashboard rendering', () => {
 
     await screen.findByText('Stock');
     const reading = container.querySelector('.metric-reading')!;
-    expect(reading.querySelector('.rich-metric-value')?.textContent).toBe('12.00');
-    expect(reading.textContent).toContain('widgets');
+    // The unit is the smaller suffix inside the value, so the two never wrap apart.
+    const value = reading.querySelector('.rich-metric-value')!;
+    expect(value.textContent).toBe('12.00 widgets');
+    expect(value.querySelector('.rich-metric-unit')?.textContent).toBe(' widgets');
   });
 
   it('renders a typed delta with direction colour, a tap-to-open detail and a sparkline', async () => {
@@ -405,16 +407,16 @@ describe('RichDeliverable data/dashboard rendering', () => {
     expect(container.querySelector('.metric-reading > em.metric-delta')).toHaveTextContent('up vs last week');
   });
 
-  it('keeps a plain numeric delta without delta_unit as text', async () => {
+  it('reads a numeric delta without delta_unit in the metric unit and passes no judgment', async () => {
     const { container } = render(RichDeliverable, {
-      payload: { blocks: [{ type: 'metric', title: 'Stock', value: 3, delta: 1.0 }] },
+      payload: { blocks: [{ type: 'metric', title: 'Spent', value: 1425, unit: 'suffix: EUR', delta: 86 }] },
     });
 
-    await screen.findByText('Stock');
+    await screen.findByText('Spent');
     const delta = container.querySelector('.metric-delta')!;
-    expect(delta.tagName).toBe('EM');
-    expect(delta.textContent).toBe('+1');
-    expect(delta).not.toHaveAttribute('data-delta-tone');
+    expect(delta.textContent).toBe('▲+86\u00a0EUR');
+    // Only an author's delta_unit or delta_polarity says whether an increase is good news.
+    expect(delta).toHaveAttribute('data-delta-tone', 'neutral');
     expect(container.querySelector('.metric-sparkline')).toBeNull();
   });
 });

@@ -1,0 +1,4192 @@
+{
+ "plans": {
+  "new": {
+   "plan_id": "pplan_cbab305c3c6c4d848c244fdfcbe01b75",
+   "package_id": "cognis.journal",
+   "package_version": "1.0.0",
+   "configuration_id": null,
+   "project_id": null,
+   "action": "configure",
+   "config": {
+    "collector": {
+     "agent_id": "atlas",
+     "cron": "*/30 7-21 * * *",
+     "enabled": true,
+     "extra_vars": {}
+    },
+    "handlers": [
+     {
+      "agent_id": "atlas",
+      "active_days": [
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7
+      ],
+      "cron": "0 7-21 * * *",
+      "enabled": true,
+      "extra_vars": {}
+     },
+     {
+      "agent_id": "brook",
+      "active_days": [
+       1,
+       2,
+       3,
+       4,
+       5
+      ],
+      "cron": "0 7-21 * * *",
+      "enabled": true,
+      "extra_vars": {}
+     }
+    ],
+    "timezone": "Europe/Prague",
+    "review": {
+     "agent_id": "cedar",
+     "enabled": true,
+     "cron": "0 18 * * 0",
+     "extra_vars": {}
+    },
+    "triage_interval_minutes": 60,
+    "quiet_hours": "22-7",
+    "triage_rules": "",
+    "export": null,
+    "dashboard": true
+   },
+   "operations": [
+    {
+     "index": 0,
+     "resource_key": "journal",
+     "kind": "duckdb_artifact",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal data",
+     "summary": "Create a file to keep the app’s data in your Library.",
+     "payload": {
+      "alias": "j",
+      "version_key": "schema_version",
+      "filename": "dataset.duckdb",
+      "create_sql": [
+       "-- Journal schema v2. Types and NOT NULL only: identity, enums, ownership and\n-- dedup ...",
+       "INSERT INTO meta VALUES ('schema_version', '2'), ('timezone', $timezone), ('quiet_hours..."
+      ],
+      "create_params": {
+       "timezone": "Europe/Prague",
+       "quiet_hours": "22-7"
+      },
+      "meta": {
+       "table": "meta",
+       "key_column": "key",
+       "value_column": "value"
+      },
+      "maintain": [
+       {
+        "name": "guard",
+        "digest_row": "guard_digest",
+        "digest": "e46a5ce8f910",
+        "sql": [
+         "-- cognis_guard: data_sql evaluates this view after every batch that writes the\n-- jour..."
+        ]
+       },
+       {
+        "name": "views",
+        "digest_row": "views_digest",
+        "digest": "0cbebae4fa20",
+        "sql": [
+         "-- v_export_markdown: the open journal as one Markdown document (one row, column\n-- mar...",
+         "-- v_notice: every open item with when each output channel first and last showed\n-- it,..."
+        ]
+       }
+      ]
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 1,
+     "resource_key": "grant[atlas]",
+     "kind": "artifact_grant",
+     "action": "create",
+     "resource_id": null,
+     "title": "Access for Research helper",
+     "summary": "Let the selected agent view and edit this data.",
+     "payload": {
+      "artifact_id": {
+       "$new": "journal",
+       "slice": null,
+       "prefix": "",
+       "suffix": ""
+      },
+      "agent_id": "atlas",
+      "permission": "write"
+     },
+     "diff": null,
+     "risk": "grants_access",
+     "detail": "created",
+     "expect": {}
+    },
+    {
+     "index": 2,
+     "resource_key": "grant[brook]",
+     "kind": "artifact_grant",
+     "action": "create",
+     "resource_id": null,
+     "title": "Access for Inbox helper",
+     "summary": "Let the selected agent view and edit this data.",
+     "payload": {
+      "artifact_id": {
+       "$new": "journal",
+       "slice": null,
+       "prefix": "",
+       "suffix": ""
+      },
+      "agent_id": "brook",
+      "permission": "write"
+     },
+     "diff": null,
+     "risk": "grants_access",
+     "detail": "created",
+     "expect": {}
+    },
+    {
+     "index": 3,
+     "resource_key": "grant[cedar]",
+     "kind": "artifact_grant",
+     "action": "create",
+     "resource_id": null,
+     "title": "Access for Weekly planner",
+     "summary": "Let the selected agent view and edit this data.",
+     "payload": {
+      "artifact_id": {
+       "$new": "journal",
+       "slice": null,
+       "prefix": "",
+       "suffix": ""
+      },
+      "agent_id": "cedar",
+      "permission": "write"
+     },
+     "diff": null,
+     "risk": "grants_access",
+     "detail": "created",
+     "expect": {}
+    },
+    {
+     "index": 4,
+     "resource_key": "workflow.handler",
+     "kind": "workflow",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal handler",
+     "summary": "Add the steps the app will follow.",
+     "payload": {
+      "workflow_id": "journal-handler-7a64adf28737",
+      "definition": {
+       "workflow_id": "journal-handler-7a64adf28737",
+       "name": "Journal handler",
+       "description": "An agent handles the journal items it handles (agent_id = the schedule's agent) when th...",
+       "tags": [
+        "journal",
+        "cognis-journal",
+        "llm-gated"
+       ],
+       "interaction": {
+        "mode": "none"
+       },
+       "steps": [
+        {
+         "name": "due",
+         "type": "tool_call",
+         "tool_call": {}
+        },
+        {
+         "name": "has_due",
+         "type": "condition",
+         "condition": {}
+        },
+        {
+         "name": "idle",
+         "type": "complete",
+         "complete": {}
+        }
+       ]
+      },
+      "derived": {},
+      "digest_tag": "cognis-journal:"
+     },
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 5,
+     "resource_key": "workflow.collect",
+     "kind": "workflow",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal collect",
+     "summary": "Add the steps the app will follow.",
+     "payload": {
+      "workflow_id": {
+       "$new": "journal",
+       "slice": [
+        4,
+        16
+       ],
+       "prefix": "journal-collect-",
+       "suffix": ""
+      },
+      "definition": {
+       "workflow_id": {
+        "$new": "journal",
+        "slice": [
+         4,
+         16
+        ],
+        "prefix": "journal-collect-",
+        "suffix": ""
+       },
+       "name": "Journal collect",
+       "description": "Runs the journal's due checks and commits each check's changes on its own. Deterministi...",
+       "tags": [
+        "journal",
+        "cognis-journal",
+        "deterministic"
+       ],
+       "interaction": {
+        "mode": "none"
+       },
+       "steps": [
+        {
+         "name": "collect",
+         "type": "program",
+         "program": {}
+        },
+        {
+         "name": "done",
+         "type": "complete",
+         "complete": {}
+        }
+       ]
+      },
+      "derived": {
+       "/steps/0/program/tools": {
+        "derive": "check_tools",
+        "artifact": {
+         "$new": "journal",
+         "slice": null,
+         "prefix": "",
+         "suffix": ""
+        }
+       }
+      },
+      "digest_tag": "cognis-journal:"
+     },
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 6,
+     "resource_key": "workflow.review",
+     "kind": "workflow",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal review",
+     "summary": "Add the steps the app will follow.",
+     "payload": {
+      "workflow_id": {
+       "$new": "journal",
+       "slice": [
+        4,
+        16
+       ],
+       "prefix": "journal-review-",
+       "suffix": ""
+      },
+      "definition": {
+       "workflow_id": {
+        "$new": "journal",
+        "slice": [
+         4,
+         16
+        ],
+        "prefix": "journal-review-",
+        "suffix": ""
+       },
+       "name": "Journal review",
+       "description": "Weekly improvement review of a journal. Collects the last 7 days of evidence with SQL (...",
+       "tags": [
+        "journal",
+        "cognis-journal",
+        "llm-gated"
+       ],
+       "interaction": {
+        "mode": "none"
+       },
+       "steps": [
+        {
+         "name": "signals",
+         "type": "tool_call",
+         "tool_call": {}
+        },
+        {
+         "name": "has_signals",
+         "type": "condition",
+         "condition": {}
+        },
+        {
+         "name": "idle",
+         "type": "complete",
+         "complete": {}
+        }
+       ]
+      },
+      "derived": {},
+      "digest_tag": "cognis-journal:"
+     },
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 7,
+     "resource_key": "dashboard",
+     "kind": "rich_document",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal",
+     "summary": "Add a document to your Library.",
+     "payload": {
+      "document": {
+       "type": "dashboard",
+       "title": "Journal",
+       "timezone": "Europe/Prague",
+       "number_format": {
+        "locale": "en-US"
+       },
+       "metadata": {
+        "viewer_identity": {
+         "label": "Journal",
+         "icon": {},
+         "accent": "teal"
+        }
+       },
+       "data_sources": {
+        "journal": {
+         "artifact": {}
+        }
+       },
+       "params": {
+        "search": {
+         "type": "text",
+         "default": "",
+         "max_length": 120
+        },
+        "agent": {
+         "type": "enum",
+         "multiple": true,
+         "options": [],
+         "default": []
+        }
+       },
+       "actions": {
+        "done": {
+         "label": "Done",
+         "inputs": {},
+         "workflow": {}
+        },
+        "snooze": {
+         "label": "Snooze",
+         "inputs": {},
+         "workflow": {}
+        },
+        "drop": {
+         "label": "Drop",
+         "confirm": true,
+         "inputs": {},
+         "workflow": {}
+        },
+        "remind": {
+         "label": "New reminder",
+         "inputs": {},
+         "workflow": {}
+        }
+       },
+       "pages": [
+        {
+         "id": "overview",
+         "title": "For you",
+         "blocks": []
+        },
+        {
+         "id": "agents",
+         "title": "Agents",
+         "blocks": []
+        },
+        {
+         "id": "history",
+         "title": "History",
+         "blocks": []
+        }
+       ]
+      },
+      "execution_agent": "atlas",
+      "digest_source": {
+       "template": "89bba30bafd676ddd53011c27b6b4de75e9d0f4fba845fae511c8f5b9daa07af",
+       "labels": "b001cafbc64b71eeddfbbf501d9a42d5cfd75aa65e6edbe626c810be733a0902",
+       "bindings": {
+        "journal": {
+         "$new": "journal",
+         "slice": null,
+         "prefix": "",
+         "suffix": ""
+        },
+        "timezone": "Europe/Prague"
+       }
+      }
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 8,
+     "resource_key": "settings",
+     "kind": "duckdb_rows",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal settings",
+     "summary": "Save the app’s settings.",
+     "payload": {
+      "artifact_id": {
+       "$new": "journal",
+       "slice": null,
+       "prefix": "",
+       "suffix": ""
+      },
+      "alias": "j",
+      "table": "meta",
+      "key_column": "key",
+      "value_column": "value",
+      "rows": {
+       "owner": "user:alice@example.org",
+       "collector": "atlas",
+       "collect_workflow": {
+        "$new": "journal",
+        "slice": [
+         4,
+         16
+        ],
+        "prefix": "journal-collect-",
+        "suffix": ""
+       },
+       "dashboard": {
+        "$new": "dashboard",
+        "slice": null,
+        "prefix": "",
+        "suffix": ""
+       },
+       "triage_rules": null
+      },
+      "event_sql": "INSERT INTO j.events VALUES (now(), NULL, current_actor(), 'setup', 'cognis.journal')"
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 9,
+     "resource_key": "schedule.collect",
+     "kind": "schedule",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal collect",
+     "summary": "Every 30 minutes, 7:00–21:30 (Europe/Prague), as Research helper. Runs a quick check first (approved by you).",
+     "payload": {
+      "name": "Journal collect",
+      "workflow_id": {
+       "$new": "journal",
+       "slice": [
+        4,
+        16
+       ],
+       "prefix": "journal-collect-",
+       "suffix": ""
+      },
+      "agent_id": "atlas",
+      "schedule_type": "cron",
+      "cron_expr": "*/30 7-21 * * *",
+      "timezone": "Europe/Prague",
+      "vars": {
+       "journal": {
+        "$new": "journal",
+        "slice": null,
+        "prefix": "",
+        "suffix": ""
+       }
+      },
+      "task_title": "Journal collect",
+      "task_description": {
+       "$new": "journal",
+       "slice": [
+        4,
+        16
+       ],
+       "prefix": "Run journal-collect-",
+       "suffix": {
+        "$new": "journal",
+        "slice": null,
+        "prefix": " for journal ",
+        "suffix": "."
+       }
+      },
+      "trigger_lineages": [],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": true,
+      "match": [
+       "workflow_id",
+       "agent_id",
+       "vars.journal"
+      ]
+     },
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 10,
+     "resource_key": "schedule.handler[atlas]",
+     "kind": "schedule",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal handler for Research helper",
+     "summary": "Every hour, 7:00–21:00 (Europe/Prague), as Research helper. Runs a quick check first (approved by you). Also runs when its data changes.",
+     "payload": {
+      "name": "Journal handler - atlas",
+      "workflow_id": "journal-handler-7a64adf28737",
+      "agent_id": "atlas",
+      "schedule_type": "cron",
+      "cron_expr": "0 7-21 * * *",
+      "timezone": "Europe/Prague",
+      "vars": {
+       "journal": {
+        "$new": "journal",
+        "slice": null,
+        "prefix": "",
+        "suffix": ""
+       },
+       "active_days": [
+        1,
+        2,
+        3
+       ]
+      },
+      "task_title": "Journal handler - atlas",
+      "task_description": {
+       "$new": "journal",
+       "slice": null,
+       "prefix": "Run journal-handler-7a64adf28737 for journal ",
+       "suffix": "."
+      },
+      "trigger_lineages": [
+       {
+        "$new": "journal",
+        "slice": null,
+        "prefix": "",
+        "suffix": ""
+       }
+      ],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": true,
+      "match": [
+       "workflow_id",
+       "agent_id",
+       "vars.journal"
+      ]
+     },
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 11,
+     "resource_key": "schedule.handler[brook]",
+     "kind": "schedule",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal handler for Inbox helper",
+     "summary": "Every hour, 7:00–21:00 (Europe/Prague), as Inbox helper. Runs a quick check first (approved by you). Also runs when its data changes.",
+     "payload": {
+      "name": "Journal handler - brook",
+      "workflow_id": "journal-handler-7a64adf28737",
+      "agent_id": "brook",
+      "schedule_type": "cron",
+      "cron_expr": "0 7-21 * * *",
+      "timezone": "Europe/Prague",
+      "vars": {
+       "journal": {
+        "$new": "journal",
+        "slice": null,
+        "prefix": "",
+        "suffix": ""
+       },
+       "active_days": [
+        1,
+        2,
+        3
+       ]
+      },
+      "task_title": "Journal handler - brook",
+      "task_description": {
+       "$new": "journal",
+       "slice": null,
+       "prefix": "Run journal-handler-7a64adf28737 for journal ",
+       "suffix": "."
+      },
+      "trigger_lineages": [
+       {
+        "$new": "journal",
+        "slice": null,
+        "prefix": "",
+        "suffix": ""
+       }
+      ],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": true,
+      "match": [
+       "workflow_id",
+       "agent_id",
+       "vars.journal"
+      ]
+     },
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 12,
+     "resource_key": "schedule.review",
+     "kind": "schedule",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal review",
+     "summary": "Every Sunday at 18:00 (Europe/Prague), as Weekly planner. Runs a quick check first (approved by you).",
+     "payload": {
+      "name": "Journal review",
+      "workflow_id": {
+       "$new": "journal",
+       "slice": [
+        4,
+        16
+       ],
+       "prefix": "journal-review-",
+       "suffix": ""
+      },
+      "agent_id": "cedar",
+      "schedule_type": "cron",
+      "cron_expr": "0 18 * * 0",
+      "timezone": "Europe/Prague",
+      "vars": {
+       "journal": {
+        "$new": "journal",
+        "slice": null,
+        "prefix": "",
+        "suffix": ""
+       }
+      },
+      "task_title": "Journal review",
+      "task_description": {
+       "$new": "journal",
+       "slice": [
+        4,
+        16
+       ],
+       "prefix": "Run journal-review-",
+       "suffix": {
+        "$new": "journal",
+        "slice": null,
+        "prefix": " for journal ",
+        "suffix": "."
+       }
+      },
+      "trigger_lineages": [],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": true,
+      "match": [
+       "workflow_id",
+       "agent_id",
+       "vars.journal"
+      ]
+     },
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    }
+   ],
+   "plan_hash": "a9034d5d931aff41f4f689d109715656b689b241ceb3508032b171d478d174e6",
+   "status": "pending",
+   "created_by_agent_id": null,
+   "applied_by_agent_id": null,
+   "created_at": "2026-12-11T00:19:21.036972Z",
+   "expires_at": "2026-12-12T00:19:21.036972Z",
+   "warnings": [],
+   "operation_results": []
+  },
+  "applied": {
+   "plan_id": "pplan_cbab305c3c6c4d848c244fdfcbe01b75",
+   "package_id": "cognis.journal",
+   "package_version": "1.0.0",
+   "configuration_id": "pcfg_cbab305c3c6c4d848c244fdfcbe01b75",
+   "project_id": null,
+   "action": "configure",
+   "config": {
+    "collector": {
+     "agent_id": "atlas",
+     "cron": "*/30 7-21 * * *",
+     "enabled": true,
+     "extra_vars": {}
+    },
+    "handlers": [
+     {
+      "agent_id": "atlas",
+      "active_days": [
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7
+      ],
+      "cron": "0 7-21 * * *",
+      "enabled": true,
+      "extra_vars": {}
+     },
+     {
+      "agent_id": "brook",
+      "active_days": [
+       1,
+       2,
+       3,
+       4,
+       5
+      ],
+      "cron": "0 7-21 * * *",
+      "enabled": true,
+      "extra_vars": {}
+     }
+    ],
+    "timezone": "Europe/Prague",
+    "review": {
+     "agent_id": "cedar",
+     "enabled": true,
+     "cron": "0 18 * * 0",
+     "extra_vars": {}
+    },
+    "triage_interval_minutes": 60,
+    "quiet_hours": "22-7",
+    "triage_rules": "",
+    "export": null,
+    "dashboard": true
+   },
+   "operations": [
+    {
+     "index": 0,
+     "resource_key": "journal",
+     "kind": "duckdb_artifact",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal data",
+     "summary": "Create a file to keep the app’s data in your Library.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 1,
+     "resource_key": "grant[atlas]",
+     "kind": "artifact_grant",
+     "action": "create",
+     "resource_id": null,
+     "title": "Access for Research helper",
+     "summary": "Let the selected agent view and edit this data.",
+     "payload": {},
+     "diff": null,
+     "risk": "grants_access",
+     "detail": "created",
+     "expect": {}
+    },
+    {
+     "index": 2,
+     "resource_key": "grant[brook]",
+     "kind": "artifact_grant",
+     "action": "create",
+     "resource_id": null,
+     "title": "Access for Inbox helper",
+     "summary": "Let the selected agent view and edit this data.",
+     "payload": {},
+     "diff": null,
+     "risk": "grants_access",
+     "detail": "created",
+     "expect": {}
+    },
+    {
+     "index": 3,
+     "resource_key": "grant[cedar]",
+     "kind": "artifact_grant",
+     "action": "create",
+     "resource_id": null,
+     "title": "Access for Weekly planner",
+     "summary": "Let the selected agent view and edit this data.",
+     "payload": {},
+     "diff": null,
+     "risk": "grants_access",
+     "detail": "created",
+     "expect": {}
+    },
+    {
+     "index": 4,
+     "resource_key": "workflow.handler",
+     "kind": "workflow",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal handler",
+     "summary": "Add the steps the app will follow.",
+     "payload": {},
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 5,
+     "resource_key": "workflow.collect",
+     "kind": "workflow",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal collect",
+     "summary": "Add the steps the app will follow.",
+     "payload": {},
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 6,
+     "resource_key": "workflow.review",
+     "kind": "workflow",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal review",
+     "summary": "Add the steps the app will follow.",
+     "payload": {},
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 7,
+     "resource_key": "dashboard",
+     "kind": "rich_document",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal",
+     "summary": "Add a document to your Library.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 8,
+     "resource_key": "settings",
+     "kind": "duckdb_rows",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal settings",
+     "summary": "Save the app’s settings.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 9,
+     "resource_key": "schedule.collect",
+     "kind": "schedule",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal collect",
+     "summary": "Every 30 minutes, 7:00–21:30 (Europe/Prague), as Research helper. Runs a quick check first (approved by you).",
+     "payload": {},
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 10,
+     "resource_key": "schedule.handler[atlas]",
+     "kind": "schedule",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal handler for Research helper",
+     "summary": "Every hour, 7:00–21:00 (Europe/Prague), as Research helper. Runs a quick check first (approved by you). Also runs when its data changes.",
+     "payload": {},
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 11,
+     "resource_key": "schedule.handler[brook]",
+     "kind": "schedule",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal handler for Inbox helper",
+     "summary": "Every hour, 7:00–21:00 (Europe/Prague), as Inbox helper. Runs a quick check first (approved by you). Also runs when its data changes.",
+     "payload": {},
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 12,
+     "resource_key": "schedule.review",
+     "kind": "schedule",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal review",
+     "summary": "Every Sunday at 18:00 (Europe/Prague), as Weekly planner. Runs a quick check first (approved by you).",
+     "payload": {},
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    }
+   ],
+   "plan_hash": "a9034d5d931aff41f4f689d109715656b689b241ceb3508032b171d478d174e6",
+   "status": "applied",
+   "created_by_agent_id": null,
+   "applied_by_agent_id": null,
+   "created_at": "2026-12-11T00:19:21.036972",
+   "expires_at": "2026-12-12T00:19:21.036972",
+   "warnings": [],
+   "operation_results": [
+    {
+     "index": 0,
+     "status": "done",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:21.161926+00:00",
+     "finished_at": "2026-12-11T00:19:23.275402+00:00"
+    },
+    {
+     "index": 1,
+     "status": "done",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58:atlas",
+     "detail": "created",
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:23.318670+00:00",
+     "finished_at": "2026-12-11T00:19:23.420651+00:00"
+    },
+    {
+     "index": 2,
+     "status": "done",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58:brook",
+     "detail": "created",
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:23.456634+00:00",
+     "finished_at": "2026-12-11T00:19:23.540867+00:00"
+    },
+    {
+     "index": 3,
+     "status": "done",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58:cedar",
+     "detail": "created",
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:23.575037+00:00",
+     "finished_at": "2026-12-11T00:19:23.660667+00:00"
+    },
+    {
+     "index": 4,
+     "status": "done",
+     "resource_id": "journal-handler-7a64adf28737",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:23.697681+00:00",
+     "finished_at": "2026-12-11T00:19:23.791914+00:00",
+     "digest": "2e28880d49566824cb2eafbc409f79f4dc80608e9072c83d5a47104ce4ef0f71"
+    },
+    {
+     "index": 5,
+     "status": "done",
+     "resource_id": "journal-collect-aba3a8867311",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:23.828586+00:00",
+     "finished_at": "2026-12-11T00:19:23.960553+00:00",
+     "digest": "30402c1c3c2a0349950d0c3930dd9e3ccb319db9b77b3b63d25af9f8ba696476"
+    },
+    {
+     "index": 6,
+     "status": "done",
+     "resource_id": "journal-review-aba3a8867311",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:23.997529+00:00",
+     "finished_at": "2026-12-11T00:19:24.088693+00:00",
+     "digest": "54450af7ca5dbdb211880db4087fd6bcc8101130554c440a61aefb58987f3de9"
+    },
+    {
+     "index": 7,
+     "status": "done",
+     "resource_id": "dlv_a1ea70395c015a5ea21fc1b9cd7f659f",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:24.120249+00:00",
+     "finished_at": "2026-12-11T00:19:25.019787+00:00",
+     "revision": "dlv_a1ea70395c015a5ea21fc1b9cd7f659f"
+    },
+    {
+     "index": 8,
+     "status": "done",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:25.056161+00:00",
+     "finished_at": "2026-12-11T00:19:25.405980+00:00"
+    },
+    {
+     "index": 9,
+     "status": "done",
+     "resource_id": "sched_4c77efd1fe14521e88b0a2fd7e28f8f3",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:25.444238+00:00",
+     "finished_at": "2026-12-11T00:19:25.599236+00:00"
+    },
+    {
+     "index": 10,
+     "status": "done",
+     "resource_id": "sched_37dde87b1d6153bf8918bce68763b18d",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:25.635250+00:00",
+     "finished_at": "2026-12-11T00:19:25.763288+00:00"
+    },
+    {
+     "index": 11,
+     "status": "done",
+     "resource_id": "sched_0b4c6621f1a95d20924b383f88df54ca",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:25.803980+00:00",
+     "finished_at": "2026-12-11T00:19:25.929089+00:00"
+    },
+    {
+     "index": 12,
+     "status": "done",
+     "resource_id": "sched_72bbc3333ae15350a7f0380253c8f374",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:25.961619+00:00",
+     "finished_at": "2026-12-11T00:19:26.059328+00:00"
+    }
+   ]
+  },
+  "update": {
+   "plan_id": "pplan_9bcd459fe18e471d9132268fd19e373c",
+   "package_id": "cognis.journal",
+   "package_version": "1.0.0",
+   "configuration_id": "pcfg_cbab305c3c6c4d848c244fdfcbe01b75",
+   "project_id": null,
+   "action": "configure",
+   "config": {
+    "collector": {
+     "agent_id": "atlas",
+     "cron": "5 8-20 * * *",
+     "enabled": true,
+     "extra_vars": {}
+    },
+    "handlers": [
+     {
+      "agent_id": "atlas",
+      "active_days": [
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7
+      ],
+      "cron": "0 7-21 * * *",
+      "enabled": true,
+      "extra_vars": {}
+     },
+     {
+      "agent_id": "brook",
+      "active_days": [
+       1,
+       2,
+       3,
+       4,
+       5
+      ],
+      "cron": "0 7-21 * * *",
+      "enabled": true,
+      "extra_vars": {}
+     }
+    ],
+    "timezone": "Europe/Prague",
+    "review": {
+     "agent_id": "cedar",
+     "enabled": true,
+     "cron": "0 18 * * 0",
+     "extra_vars": {}
+    },
+    "triage_interval_minutes": 60,
+    "quiet_hours": "22-7",
+    "triage_rules": "",
+    "export": null,
+    "dashboard": true
+   },
+   "operations": [
+    {
+     "index": 0,
+     "resource_key": "journal",
+     "kind": "duckdb_artifact",
+     "action": "noop",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+     "title": "Journal data",
+     "summary": "Up to date.",
+     "payload": {
+      "artifact_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+      "alias": "j",
+      "version_key": "schema_version",
+      "meta": {
+       "table": "meta",
+       "key_column": "key",
+       "value_column": "value"
+      },
+      "maintain": []
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 1,
+     "resource_key": "grant[atlas]",
+     "kind": "artifact_grant",
+     "action": "noop",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58:atlas",
+     "title": "Access for Research helper",
+     "summary": "The selected agent can already view and edit this data.",
+     "payload": {
+      "artifact_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+      "agent_id": "atlas",
+      "permission": "write"
+     },
+     "diff": null,
+     "risk": null,
+     "detail": "created",
+     "expect": {}
+    },
+    {
+     "index": 2,
+     "resource_key": "grant[brook]",
+     "kind": "artifact_grant",
+     "action": "noop",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58:brook",
+     "title": "Access for Inbox helper",
+     "summary": "The selected agent can already view and edit this data.",
+     "payload": {
+      "artifact_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+      "agent_id": "brook",
+      "permission": "write"
+     },
+     "diff": null,
+     "risk": null,
+     "detail": "created",
+     "expect": {}
+    },
+    {
+     "index": 3,
+     "resource_key": "grant[cedar]",
+     "kind": "artifact_grant",
+     "action": "noop",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58:cedar",
+     "title": "Access for Weekly planner",
+     "summary": "The selected agent can already view and edit this data.",
+     "payload": {
+      "artifact_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+      "agent_id": "cedar",
+      "permission": "write"
+     },
+     "diff": null,
+     "risk": null,
+     "detail": "created",
+     "expect": {}
+    },
+    {
+     "index": 4,
+     "resource_key": "workflow.handler",
+     "kind": "workflow",
+     "action": "noop",
+     "resource_id": "journal-handler-7a64adf28737",
+     "title": "Journal handler",
+     "summary": "Up to date.",
+     "payload": {
+      "workflow_id": "journal-handler-7a64adf28737",
+      "definition": {
+       "workflow_id": "journal-handler-7a64adf28737",
+       "name": "Journal handler",
+       "description": "An agent handles the journal items it handles (agent_id = the schedule's agent) when th...",
+       "tags": [
+        "journal",
+        "cognis-journal",
+        "llm-gated"
+       ],
+       "interaction": {
+        "mode": "none"
+       },
+       "steps": [
+        {
+         "name": "due",
+         "type": "tool_call",
+         "tool_call": {}
+        },
+        {
+         "name": "has_due",
+         "type": "condition",
+         "condition": {}
+        },
+        {
+         "name": "idle",
+         "type": "complete",
+         "complete": {}
+        }
+       ]
+      },
+      "derived": {},
+      "digest_tag": "cognis-journal:"
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 5,
+     "resource_key": "workflow.collect",
+     "kind": "workflow",
+     "action": "noop",
+     "resource_id": "journal-collect-aba3a8867311",
+     "title": "Journal collect",
+     "summary": "Up to date.",
+     "payload": {
+      "workflow_id": "journal-collect-aba3a8867311",
+      "definition": {
+       "workflow_id": "journal-collect-aba3a8867311",
+       "name": "Journal collect",
+       "description": "Runs the journal's due checks and commits each check's changes on its own. Deterministi...",
+       "tags": [
+        "journal",
+        "cognis-journal",
+        "deterministic"
+       ],
+       "interaction": {
+        "mode": "none"
+       },
+       "steps": [
+        {
+         "name": "collect",
+         "type": "program",
+         "program": {}
+        },
+        {
+         "name": "done",
+         "type": "complete",
+         "complete": {}
+        }
+       ]
+      },
+      "derived": {
+       "/steps/0/program/tools": {
+        "derive": "check_tools",
+        "artifact": "art_aba3a886731148d0aeed5a87e8b23e58"
+       }
+      },
+      "digest_tag": "cognis-journal:"
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 6,
+     "resource_key": "workflow.review",
+     "kind": "workflow",
+     "action": "noop",
+     "resource_id": "journal-review-aba3a8867311",
+     "title": "Journal review",
+     "summary": "Up to date.",
+     "payload": {
+      "workflow_id": "journal-review-aba3a8867311",
+      "definition": {
+       "workflow_id": "journal-review-aba3a8867311",
+       "name": "Journal review",
+       "description": "Weekly improvement review of a journal. Collects the last 7 days of evidence with SQL (...",
+       "tags": [
+        "journal",
+        "cognis-journal",
+        "llm-gated"
+       ],
+       "interaction": {
+        "mode": "none"
+       },
+       "steps": [
+        {
+         "name": "signals",
+         "type": "tool_call",
+         "tool_call": {}
+        },
+        {
+         "name": "has_signals",
+         "type": "condition",
+         "condition": {}
+        },
+        {
+         "name": "idle",
+         "type": "complete",
+         "complete": {}
+        }
+       ]
+      },
+      "derived": {},
+      "digest_tag": "cognis-journal:"
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 7,
+     "resource_key": "dashboard",
+     "kind": "rich_document",
+     "action": "noop",
+     "resource_id": "dlv_a1ea70395c015a5ea21fc1b9cd7f659f",
+     "title": "Journal",
+     "summary": "Up to date.",
+     "payload": {
+      "lineage_id": "dlv_a1ea70395c015a5ea21fc1b9cd7f659f",
+      "head": "dlv_a1ea70395c015a5ea21fc1b9cd7f659f",
+      "execution_agent": "atlas",
+      "adopted": false,
+      "digest_source": {
+       "template": "89bba30bafd676ddd53011c27b6b4de75e9d0f4fba845fae511c8f5b9daa07af",
+       "labels": "b001cafbc64b71eeddfbbf501d9a42d5cfd75aa65e6edbe626c810be733a0902",
+       "bindings": {
+        "journal": "art_aba3a886731148d0aeed5a87e8b23e58",
+        "timezone": "Europe/Prague"
+       }
+      }
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 8,
+     "resource_key": "settings",
+     "kind": "duckdb_rows",
+     "action": "noop",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+     "title": "Journal settings",
+     "summary": "Up to date.",
+     "payload": {
+      "artifact_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+      "alias": "j",
+      "table": "meta",
+      "key_column": "key",
+      "value_column": "value",
+      "rows": {
+       "owner": "user:alice@example.org",
+       "collector": "atlas",
+       "collect_workflow": "journal-collect-aba3a8867311",
+       "dashboard": "dlv_a1ea70395c015a5ea21fc1b9cd7f659f",
+       "triage_rules": null
+      },
+      "event_sql": "INSERT INTO j.events VALUES (now(), NULL, current_actor(), 'setup', 'cognis.journal')"
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 9,
+     "resource_key": "schedule.collect",
+     "kind": "schedule",
+     "action": "update",
+     "resource_id": "sched_4c77efd1fe14521e88b0a2fd7e28f8f3",
+     "title": "Journal collect",
+     "summary": "Every hour, 8:05–20:05 (Europe/Prague), as Research helper. Runs a quick check first (approved by you).",
+     "payload": {
+      "name": "Journal collect",
+      "workflow_id": "journal-collect-aba3a8867311",
+      "agent_id": "atlas",
+      "schedule_type": "cron",
+      "cron_expr": "5 8-20 * * *",
+      "timezone": "Europe/Prague",
+      "vars": {
+       "journal": "art_aba3a886731148d0aeed5a87e8b23e58"
+      },
+      "task_title": "Journal collect",
+      "task_description": "Run journal-collect-aba3a8867311 for journal art_aba3a886731148d0aeed5a87e8b23e58.",
+      "trigger_lineages": [],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": true
+     },
+     "diff": [
+      {
+       "path": "/cron_expr",
+       "from": "*/30 7-21 * * *",
+       "to": "5 8-20 * * *"
+      }
+     ],
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 10,
+     "resource_key": "schedule.handler[atlas]",
+     "kind": "schedule",
+     "action": "noop",
+     "resource_id": "sched_37dde87b1d6153bf8918bce68763b18d",
+     "title": "Journal handler for Research helper",
+     "summary": "Every hour, 7:00–21:00 (Europe/Prague), as Research helper. Runs a quick check first (approved by you). Also runs when its data changes.",
+     "payload": {
+      "name": "Journal handler - atlas",
+      "workflow_id": "journal-handler-7a64adf28737",
+      "agent_id": "atlas",
+      "schedule_type": "cron",
+      "cron_expr": "0 7-21 * * *",
+      "timezone": "Europe/Prague",
+      "vars": {
+       "journal": "art_aba3a886731148d0aeed5a87e8b23e58",
+       "active_days": [
+        1,
+        2,
+        3
+       ]
+      },
+      "task_title": "Journal handler - atlas",
+      "task_description": "Run journal-handler-7a64adf28737 for journal art_aba3a886731148d0aeed5a87e8b23e58.",
+      "trigger_lineages": [
+       "art_aba3a886731148d0aeed5a87e8b23e58"
+      ],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": true
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 11,
+     "resource_key": "schedule.handler[brook]",
+     "kind": "schedule",
+     "action": "noop",
+     "resource_id": "sched_0b4c6621f1a95d20924b383f88df54ca",
+     "title": "Journal handler for Inbox helper",
+     "summary": "Every hour, 7:00–21:00 (Europe/Prague), as Inbox helper. Runs a quick check first (approved by you). Also runs when its data changes.",
+     "payload": {
+      "name": "Journal handler - brook",
+      "workflow_id": "journal-handler-7a64adf28737",
+      "agent_id": "brook",
+      "schedule_type": "cron",
+      "cron_expr": "0 7-21 * * *",
+      "timezone": "Europe/Prague",
+      "vars": {
+       "journal": "art_aba3a886731148d0aeed5a87e8b23e58",
+       "active_days": [
+        1,
+        2,
+        3
+       ]
+      },
+      "task_title": "Journal handler - brook",
+      "task_description": "Run journal-handler-7a64adf28737 for journal art_aba3a886731148d0aeed5a87e8b23e58.",
+      "trigger_lineages": [
+       "art_aba3a886731148d0aeed5a87e8b23e58"
+      ],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": true
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 12,
+     "resource_key": "schedule.review",
+     "kind": "schedule",
+     "action": "noop",
+     "resource_id": "sched_72bbc3333ae15350a7f0380253c8f374",
+     "title": "Journal review",
+     "summary": "Every Sunday at 18:00 (Europe/Prague), as Weekly planner. Runs a quick check first (approved by you).",
+     "payload": {
+      "name": "Journal review",
+      "workflow_id": "journal-review-aba3a8867311",
+      "agent_id": "cedar",
+      "schedule_type": "cron",
+      "cron_expr": "0 18 * * 0",
+      "timezone": "Europe/Prague",
+      "vars": {
+       "journal": "art_aba3a886731148d0aeed5a87e8b23e58"
+      },
+      "task_title": "Journal review",
+      "task_description": "Run journal-review-aba3a8867311 for journal art_aba3a886731148d0aeed5a87e8b23e58.",
+      "trigger_lineages": [],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": true
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    }
+   ],
+   "plan_hash": "e38df6112d2a388b1c40f9fc4631c4a9467dcebb68964c318ec8ecd4dd7ec52b",
+   "status": "pending",
+   "created_by_agent_id": null,
+   "applied_by_agent_id": null,
+   "created_at": "2026-12-11T00:19:26.721982Z",
+   "expires_at": "2026-12-12T00:19:26.721982Z",
+   "warnings": [],
+   "operation_results": []
+  },
+  "remove": {
+   "plan_id": "pplan_6abedd9e5e5e4a3f83bc6bbf08be0d0d",
+   "package_id": "cognis.journal",
+   "package_version": "1.0.0",
+   "configuration_id": "pcfg_cbab305c3c6c4d848c244fdfcbe01b75",
+   "project_id": null,
+   "action": "remove",
+   "config": {
+    "collector": {
+     "agent_id": "atlas",
+     "cron": "*/30 7-21 * * *",
+     "enabled": true,
+     "extra_vars": {}
+    },
+    "handlers": [
+     {
+      "agent_id": "atlas",
+      "active_days": [
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7
+      ],
+      "cron": "0 7-21 * * *",
+      "enabled": true,
+      "extra_vars": {}
+     },
+     {
+      "agent_id": "brook",
+      "active_days": [
+       1,
+       2,
+       3,
+       4,
+       5
+      ],
+      "cron": "0 7-21 * * *",
+      "enabled": true,
+      "extra_vars": {}
+     }
+    ],
+    "timezone": "Europe/Prague",
+    "review": {
+     "agent_id": "cedar",
+     "enabled": true,
+     "cron": "0 18 * * 0",
+     "extra_vars": {}
+    },
+    "triage_interval_minutes": 60,
+    "quiet_hours": "22-7",
+    "triage_rules": "",
+    "export": null,
+    "dashboard": true
+   },
+   "operations": [
+    {
+     "index": 0,
+     "resource_key": "schedule.collect",
+     "kind": "schedule",
+     "action": "delete",
+     "resource_id": "sched_4c77efd1fe14521e88b0a2fd7e28f8f3",
+     "title": "Journal collect",
+     "summary": "Stop future runs and delete this schedule. Any current run can finish.",
+     "payload": {
+      "schedule_id": "sched_4c77efd1fe14521e88b0a2fd7e28f8f3"
+     },
+     "diff": null,
+     "risk": "deletes",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 1,
+     "resource_key": "schedule.handler[atlas]",
+     "kind": "schedule",
+     "action": "delete",
+     "resource_id": "sched_37dde87b1d6153bf8918bce68763b18d",
+     "title": "Journal handler",
+     "summary": "Stop future runs and delete this schedule. Any current run can finish.",
+     "payload": {
+      "schedule_id": "sched_37dde87b1d6153bf8918bce68763b18d"
+     },
+     "diff": null,
+     "risk": "deletes",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 2,
+     "resource_key": "schedule.handler[brook]",
+     "kind": "schedule",
+     "action": "delete",
+     "resource_id": "sched_0b4c6621f1a95d20924b383f88df54ca",
+     "title": "Journal handler",
+     "summary": "Stop future runs and delete this schedule. Any current run can finish.",
+     "payload": {
+      "schedule_id": "sched_0b4c6621f1a95d20924b383f88df54ca"
+     },
+     "diff": null,
+     "risk": "deletes",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 3,
+     "resource_key": "schedule.review",
+     "kind": "schedule",
+     "action": "delete",
+     "resource_id": "sched_72bbc3333ae15350a7f0380253c8f374",
+     "title": "Journal review",
+     "summary": "Stop future runs and delete this schedule. Any current run can finish.",
+     "payload": {
+      "schedule_id": "sched_72bbc3333ae15350a7f0380253c8f374"
+     },
+     "diff": null,
+     "risk": "deletes",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 4,
+     "resource_key": "workflow.collect",
+     "kind": "workflow",
+     "action": "delete",
+     "resource_id": "journal-collect-aba3a8867311",
+     "title": "Journal collect",
+     "summary": "Delete the workflow.",
+     "payload": {
+      "workflow_id": "journal-collect-aba3a8867311",
+      "after_schedules": [
+       "sched_0b4c6621f1a95d20924b383f88df54ca",
+       "sched_37dde87b1d6153bf8918bce68763b18d",
+       "sched_4c77efd1fe14521e88b0a2fd7e28f8f3"
+      ]
+     },
+     "diff": null,
+     "risk": "deletes",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 5,
+     "resource_key": "workflow.handler",
+     "kind": "workflow",
+     "action": "delete",
+     "resource_id": "journal-handler-7a64adf28737",
+     "title": "Journal handler",
+     "summary": "Delete the workflow.",
+     "payload": {
+      "workflow_id": "journal-handler-7a64adf28737",
+      "after_schedules": [
+       "sched_0b4c6621f1a95d20924b383f88df54ca",
+       "sched_37dde87b1d6153bf8918bce68763b18d",
+       "sched_4c77efd1fe14521e88b0a2fd7e28f8f3"
+      ]
+     },
+     "diff": null,
+     "risk": "deletes",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 6,
+     "resource_key": "workflow.review",
+     "kind": "workflow",
+     "action": "delete",
+     "resource_id": "journal-review-aba3a8867311",
+     "title": "Journal review",
+     "summary": "Delete the workflow.",
+     "payload": {
+      "workflow_id": "journal-review-aba3a8867311",
+      "after_schedules": [
+       "sched_0b4c6621f1a95d20924b383f88df54ca",
+       "sched_37dde87b1d6153bf8918bce68763b18d",
+       "sched_4c77efd1fe14521e88b0a2fd7e28f8f3"
+      ]
+     },
+     "diff": null,
+     "risk": "deletes",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 7,
+     "resource_key": "grant[atlas]",
+     "kind": "artifact_grant",
+     "action": "kept",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58:atlas",
+     "title": "Agent access",
+     "summary": "Keep this access: the agent still uses a document from this setup.",
+     "payload": {
+      "artifact_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+      "agent_id": "atlas"
+     },
+     "diff": null,
+     "risk": null,
+     "detail": "in_use",
+     "expect": {}
+    },
+    {
+     "index": 8,
+     "resource_key": "grant[brook]",
+     "kind": "artifact_grant",
+     "action": "delete",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58:brook",
+     "title": "Agent access",
+     "summary": "Remove the access added by the app.",
+     "payload": {
+      "artifact_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+      "agent_id": "brook",
+      "restore": null,
+      "after_schedules": [
+       "sched_0b4c6621f1a95d20924b383f88df54ca",
+       "sched_37dde87b1d6153bf8918bce68763b18d",
+       "sched_4c77efd1fe14521e88b0a2fd7e28f8f3"
+      ],
+      "workflow_ids": [
+       "journal-collect-aba3a8867311",
+       "journal-handler-7a64adf28737",
+       "journal-review-aba3a8867311"
+      ],
+      "documents": [
+       "dlv_a1ea70395c015a5ea21fc1b9cd7f659f"
+      ]
+     },
+     "diff": null,
+     "risk": "deletes",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 9,
+     "resource_key": "grant[cedar]",
+     "kind": "artifact_grant",
+     "action": "delete",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58:cedar",
+     "title": "Agent access",
+     "summary": "Remove the access added by the app.",
+     "payload": {
+      "artifact_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+      "agent_id": "cedar",
+      "restore": null,
+      "after_schedules": [
+       "sched_0b4c6621f1a95d20924b383f88df54ca",
+       "sched_37dde87b1d6153bf8918bce68763b18d",
+       "sched_4c77efd1fe14521e88b0a2fd7e28f8f3"
+      ],
+      "workflow_ids": [
+       "journal-collect-aba3a8867311",
+       "journal-handler-7a64adf28737",
+       "journal-review-aba3a8867311"
+      ],
+      "documents": [
+       "dlv_a1ea70395c015a5ea21fc1b9cd7f659f"
+      ]
+     },
+     "diff": null,
+     "risk": "deletes",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 10,
+     "resource_key": "dashboard",
+     "kind": "rich_document",
+     "action": "kept",
+     "resource_id": "dlv_a1ea70395c015a5ea21fc1b9cd7f659f",
+     "title": "Journal document",
+     "summary": "Keep this in place without managing it through the app.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": "detached",
+     "expect": {}
+    },
+    {
+     "index": 11,
+     "resource_key": "journal",
+     "kind": "duckdb_artifact",
+     "action": "kept",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+     "title": "Journal data",
+     "summary": "Keep this in place without managing it through the app.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": "detached",
+     "expect": {}
+    },
+    {
+     "index": 12,
+     "resource_key": "settings",
+     "kind": "duckdb_rows",
+     "action": "kept",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+     "title": "Journal settings",
+     "summary": "Keep this in place without managing it through the app.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": "detached",
+     "expect": {}
+    }
+   ],
+   "plan_hash": "0bdb1b80c49c79078d3f481191c09f8a8a74ea1ae053e07a59cf9e3c9ee93f23",
+   "status": "pending",
+   "created_by_agent_id": null,
+   "applied_by_agent_id": null,
+   "created_at": "2026-12-11T00:19:26.973950Z",
+   "expires_at": "2026-12-12T00:19:26.973950Z",
+   "warnings": [],
+   "operation_results": []
+  },
+  "adopt": {
+   "plan_id": "pplan_d927871e2537477b8ac80783b41f8fa9",
+   "package_id": "cognis.journal",
+   "package_version": "1.0.0",
+   "configuration_id": null,
+   "project_id": null,
+   "action": "adopt",
+   "config": {
+    "collector": {
+     "agent_id": "brook",
+     "cron": "15 * * * *",
+     "enabled": true,
+     "extra_vars": {}
+    },
+    "handlers": [
+     {
+      "agent_id": "atlas",
+      "active_days": [
+       1,
+       2,
+       3,
+       4,
+       5
+      ],
+      "cron": "0 8-20 * * 1-5",
+      "enabled": true,
+      "extra_vars": {
+       "note": "handler atlas"
+      }
+     },
+     {
+      "agent_id": "brook",
+      "active_days": [
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7
+      ],
+      "cron": "0 7-21 * * *",
+      "enabled": true,
+      "extra_vars": {
+       "note": "handler brook"
+      }
+     }
+    ],
+    "timezone": "Europe/Prague",
+    "triage_interval_minutes": 60,
+    "quiet_hours": "22-7",
+    "triage_rules": "",
+    "review": {
+     "agent_id": "cedar",
+     "cron": "0 17 * * 5",
+     "enabled": false,
+     "extra_vars": {
+      "note": "review"
+     }
+    },
+    "export": {
+     "target": "art_a32bae6077044c7da194e57e66185c6b",
+     "agent_id": "atlas",
+     "cron": "0 5 * * *",
+     "enabled": true,
+     "extra_vars": {
+      "note": "export"
+     }
+    },
+    "dashboard": true
+   },
+   "operations": [
+    {
+     "index": 0,
+     "resource_key": "journal",
+     "kind": "duckdb_artifact",
+     "action": "adopt",
+     "resource_id": "art_5b5a610afaa14816a70c8382fa8499bc",
+     "title": "Journal data",
+     "summary": "Already as the app needs it. The app starts managing it.",
+     "payload": {
+      "artifact_id": "art_5b5a610afaa14816a70c8382fa8499bc",
+      "alias": "j",
+      "version_key": "schema_version",
+      "meta": {
+       "table": "meta",
+       "key_column": "key",
+       "value_column": "value"
+      },
+      "maintain": []
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 1,
+     "resource_key": "grant[atlas]",
+     "kind": "artifact_grant",
+     "action": "adopt",
+     "resource_id": "art_5b5a610afaa14816a70c8382fa8499bc:atlas",
+     "title": "Access for Research helper",
+     "summary": "The selected agent already owns this data.",
+     "payload": {
+      "artifact_id": "art_5b5a610afaa14816a70c8382fa8499bc",
+      "agent_id": "atlas",
+      "permission": "write"
+     },
+     "diff": null,
+     "risk": null,
+     "detail": "observed",
+     "expect": {}
+    },
+    {
+     "index": 2,
+     "resource_key": "grant[brook]",
+     "kind": "artifact_grant",
+     "action": "adopt",
+     "resource_id": "art_5b5a610afaa14816a70c8382fa8499bc:brook",
+     "title": "Access for Inbox helper",
+     "summary": "The selected agent can already view and edit this data.",
+     "payload": {
+      "artifact_id": "art_5b5a610afaa14816a70c8382fa8499bc",
+      "agent_id": "brook",
+      "permission": "write"
+     },
+     "diff": null,
+     "risk": null,
+     "detail": "observed",
+     "expect": {}
+    },
+    {
+     "index": 3,
+     "resource_key": "workflow.handler",
+     "kind": "workflow",
+     "action": "adopt",
+     "resource_id": "journal-handler-7a64adf28737",
+     "title": "Journal handler",
+     "summary": "Already as the app needs it. The app starts managing it.",
+     "payload": {
+      "workflow_id": "journal-handler-7a64adf28737",
+      "definition": {
+       "workflow_id": "journal-handler-7a64adf28737",
+       "name": "Journal handler",
+       "description": "An agent handles the journal items it handles (agent_id = the schedule's agent) when th...",
+       "tags": [
+        "journal",
+        "cognis-journal",
+        "llm-gated"
+       ],
+       "interaction": {
+        "mode": "none"
+       },
+       "steps": [
+        {
+         "name": "due",
+         "type": "tool_call",
+         "tool_call": {}
+        },
+        {
+         "name": "has_due",
+         "type": "condition",
+         "condition": {}
+        },
+        {
+         "name": "idle",
+         "type": "complete",
+         "complete": {}
+        }
+       ]
+      },
+      "derived": {},
+      "digest_tag": "cognis-journal:"
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 4,
+     "resource_key": "workflow.collect",
+     "kind": "workflow",
+     "action": "adopt",
+     "resource_id": "journal-collect-5b5a610afaa1",
+     "title": "Journal collect",
+     "summary": "Already as the app needs it. The app starts managing it.",
+     "payload": {
+      "workflow_id": "journal-collect-5b5a610afaa1",
+      "definition": {
+       "workflow_id": "journal-collect-5b5a610afaa1",
+       "name": "Journal collect",
+       "description": "Runs the journal's due checks and commits each check's changes on its own. Deterministi...",
+       "tags": [
+        "journal",
+        "cognis-journal",
+        "deterministic"
+       ],
+       "interaction": {
+        "mode": "none"
+       },
+       "steps": [
+        {
+         "name": "collect",
+         "type": "program",
+         "program": {}
+        },
+        {
+         "name": "done",
+         "type": "complete",
+         "complete": {}
+        }
+       ]
+      },
+      "derived": {
+       "/steps/0/program/tools": {
+        "derive": "check_tools",
+        "artifact": "art_5b5a610afaa14816a70c8382fa8499bc"
+       }
+      },
+      "digest_tag": "cognis-journal:"
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 5,
+     "resource_key": "workflow.export",
+     "kind": "workflow",
+     "action": "adopt",
+     "resource_id": "journal-export-5b5a610afaa1",
+     "title": "Journal export",
+     "summary": "Already as the app needs it. The app starts managing it.",
+     "payload": {
+      "workflow_id": "journal-export-5b5a610afaa1",
+      "definition": {
+       "workflow_id": "journal-export-5b5a610afaa1",
+       "name": "Journal export",
+       "description": "Writes the open journal as Markdown to a document that only this export owns. Determini...",
+       "tags": [
+        "journal",
+        "cognis-journal",
+        "deterministic"
+       ],
+       "interaction": {
+        "mode": "none"
+       },
+       "steps": [
+        {
+         "name": "export",
+         "type": "program",
+         "program": {}
+        },
+        {
+         "name": "done",
+         "type": "complete",
+         "complete": {}
+        }
+       ]
+      },
+      "derived": {},
+      "digest_tag": "cognis-journal:"
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 6,
+     "resource_key": "workflow.review",
+     "kind": "workflow",
+     "action": "adopt",
+     "resource_id": "journal-review-5b5a610afaa1",
+     "title": "Journal review",
+     "summary": "Already as the app needs it. The app starts managing it.",
+     "payload": {
+      "workflow_id": "journal-review-5b5a610afaa1",
+      "definition": {
+       "workflow_id": "journal-review-5b5a610afaa1",
+       "name": "Journal review",
+       "description": "Weekly improvement review of a journal. Collects the last 7 days of evidence with SQL (...",
+       "tags": [
+        "journal",
+        "cognis-journal",
+        "llm-gated"
+       ],
+       "interaction": {
+        "mode": "none"
+       },
+       "steps": [
+        {
+         "name": "signals",
+         "type": "tool_call",
+         "tool_call": {}
+        },
+        {
+         "name": "has_signals",
+         "type": "condition",
+         "condition": {}
+        },
+        {
+         "name": "idle",
+         "type": "complete",
+         "complete": {}
+        }
+       ]
+      },
+      "derived": {},
+      "digest_tag": "cognis-journal:"
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 7,
+     "resource_key": "dashboard",
+     "kind": "rich_document",
+     "action": "adopt",
+     "resource_id": "dlv_1dc6634dbf024f9093a25a6406119c8b",
+     "title": "Journal",
+     "summary": "Keep using the existing document without changing it.",
+     "payload": {
+      "lineage_id": "dlv_1dc6634dbf024f9093a25a6406119c8b",
+      "head": "dlv_bdd8757f70cc4e148508c825fadf00ba",
+      "execution_agent": "atlas",
+      "adopted": true,
+      "digest_source": {
+       "template": "89bba30bafd676ddd53011c27b6b4de75e9d0f4fba845fae511c8f5b9daa07af",
+       "labels": "b001cafbc64b71eeddfbbf501d9a42d5cfd75aa65e6edbe626c810be733a0902",
+       "bindings": {
+        "journal": "art_5b5a610afaa14816a70c8382fa8499bc",
+        "timezone": "Europe/Prague"
+       }
+      }
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 8,
+     "resource_key": "settings",
+     "kind": "duckdb_rows",
+     "action": "update",
+     "resource_id": "art_5b5a610afaa14816a70c8382fa8499bc",
+     "title": "Journal settings",
+     "summary": "Save the app’s settings.",
+     "payload": {
+      "artifact_id": "art_5b5a610afaa14816a70c8382fa8499bc",
+      "alias": "j",
+      "table": "meta",
+      "key_column": "key",
+      "value_column": "value",
+      "rows": {
+       "owner": "user:alice@example.org",
+       "collector": "brook",
+       "collect_workflow": "journal-collect-5b5a610afaa1",
+       "dashboard": "dlv_1dc6634dbf024f9093a25a6406119c8b",
+       "triage_rules": null
+      },
+      "event_sql": "INSERT INTO j.events VALUES (now(), NULL, current_actor(), 'setup', 'cognis.journal')"
+     },
+     "diff": [
+      {
+       "path": "/rows/collector",
+       "from": "atlas",
+       "to": "brook"
+      }
+     ],
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 9,
+     "resource_key": "schedule.collect",
+     "kind": "schedule",
+     "action": "update",
+     "resource_id": "sched_ba663a6e2d0148e0a20d17c545b114db",
+     "title": "Journal collect",
+     "summary": "15 minutes past every hour (Europe/Prague), as Inbox helper. Runs a quick check first (approved by you).",
+     "payload": {
+      "name": "Journal collect",
+      "workflow_id": "journal-collect-5b5a610afaa1",
+      "agent_id": "brook",
+      "schedule_type": "cron",
+      "cron_expr": "15 * * * *",
+      "timezone": "Europe/Prague",
+      "vars": {
+       "journal": "art_5b5a610afaa14816a70c8382fa8499bc"
+      },
+      "task_title": "Journal collect",
+      "task_description": "Run journal-collect-5b5a610afaa1 for journal art_5b5a610afaa14816a70c8382fa8499bc.",
+      "trigger_lineages": [],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": true
+     },
+     "diff": [
+      {
+       "path": "/name",
+       "from": "Journal collect (copy)",
+       "to": "Journal collect"
+      }
+     ],
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 10,
+     "resource_key": "schedule.handler[atlas]",
+     "kind": "schedule",
+     "action": "adopt",
+     "resource_id": "sched_8bba00f6e1234376b6c105b76233c6b0",
+     "title": "Journal handler for Research helper",
+     "summary": "Every hour on weekdays, 8:00–20:00 (Europe/Prague), as Research helper. Runs a quick check first (approved by you). Also runs when its data changes.",
+     "payload": {
+      "name": "Journal handler - atlas",
+      "workflow_id": "journal-handler-7a64adf28737",
+      "agent_id": "atlas",
+      "schedule_type": "cron",
+      "cron_expr": "0 8-20 * * 1-5",
+      "timezone": "Europe/Prague",
+      "vars": {
+       "note": "handler atlas",
+       "journal": "art_5b5a610afaa14816a70c8382fa8499bc",
+       "active_days": [
+        1,
+        2,
+        3
+       ]
+      },
+      "task_title": "Journal handler - atlas",
+      "task_description": "Run journal-handler-7a64adf28737 for journal art_5b5a610afaa14816a70c8382fa8499bc.",
+      "trigger_lineages": [
+       "art_5b5a610afaa14816a70c8382fa8499bc"
+      ],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": true
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 11,
+     "resource_key": "schedule.handler[brook]",
+     "kind": "schedule",
+     "action": "update",
+     "resource_id": "sched_ba8c76a7dd2d46ada02d93d7654bc99b",
+     "title": "Journal handler for Inbox helper",
+     "summary": "Restore your approval to check for work before running.",
+     "payload": {
+      "name": "Journal handler - brook",
+      "workflow_id": "journal-handler-7a64adf28737",
+      "agent_id": "brook",
+      "schedule_type": "cron",
+      "cron_expr": "0 7-21 * * *",
+      "timezone": "Europe/Prague",
+      "vars": {
+       "note": "handler brook",
+       "journal": "art_5b5a610afaa14816a70c8382fa8499bc",
+       "active_days": [
+        1,
+        2,
+        3
+       ]
+      },
+      "task_title": "Journal handler - brook",
+      "task_description": "Run journal-handler-7a64adf28737 for journal art_5b5a610afaa14816a70c8382fa8499bc.",
+      "trigger_lineages": [
+       "art_5b5a610afaa14816a70c8382fa8499bc"
+      ],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": true
+     },
+     "diff": [
+      {
+       "path": "/creation_origin",
+       "from": "agent_composed",
+       "to": "owner_configured"
+      }
+     ],
+     "risk": "grants_access",
+     "detail": "repair_provenance",
+     "expect": {}
+    },
+    {
+     "index": 12,
+     "resource_key": "schedule.export",
+     "kind": "schedule",
+     "action": "adopt",
+     "resource_id": "sched_4c09a438bd0348129620b3ceff833219",
+     "title": "Journal export",
+     "summary": "Every day at 05:00 (Europe/Prague), as Research helper. Runs a quick check first (approved by you).",
+     "payload": {
+      "name": "Journal export",
+      "workflow_id": "journal-export-5b5a610afaa1",
+      "agent_id": "atlas",
+      "schedule_type": "cron",
+      "cron_expr": "0 5 * * *",
+      "timezone": "Europe/Prague",
+      "vars": {
+       "note": "export",
+       "journal": "art_5b5a610afaa14816a70c8382fa8499bc",
+       "export": "art_a32bae6077044c7da194e57e66185c6b"
+      },
+      "task_title": "Journal export",
+      "task_description": "Run journal-export-5b5a610afaa1 for journal art_5b5a610afaa14816a70c8382fa8499bc.",
+      "trigger_lineages": [],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": true
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 13,
+     "resource_key": "schedule.review",
+     "kind": "schedule",
+     "action": "adopt",
+     "resource_id": "sched_caec1e49b82947759cff30061d3106e7",
+     "title": "Journal review",
+     "summary": "Every Friday at 17:00 (Europe/Prague), as Weekly planner. Runs a quick check first (approved by you). Turned off.",
+     "payload": {
+      "name": "Journal review",
+      "workflow_id": "journal-review-5b5a610afaa1",
+      "agent_id": "cedar",
+      "schedule_type": "cron",
+      "cron_expr": "0 17 * * 5",
+      "timezone": "Europe/Prague",
+      "vars": {
+       "note": "review",
+       "journal": "art_5b5a610afaa14816a70c8382fa8499bc"
+      },
+      "task_title": "Journal review",
+      "task_description": "Run journal-review-5b5a610afaa1 for journal art_5b5a610afaa14816a70c8382fa8499bc.",
+      "trigger_lineages": [],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": false
+     },
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 14,
+     "resource_key": "kept.collect.sched_b923b32993814239a3c9852557f956c5",
+     "kind": "schedule",
+     "action": "kept",
+     "resource_id": "sched_b923b32993814239a3c9852557f956c5",
+     "title": "Journal collect",
+     "summary": "Leave this schedule alone. You chose another one for this job.",
+     "payload": {
+      "schedule_id": "sched_b923b32993814239a3c9852557f956c5",
+      "name": "Journal collect",
+      "workflow_id": "journal-collect-5b5a610afaa1",
+      "agent_id": "atlas",
+      "schedule_type": "cron",
+      "cron_expr": "*/20 8-20 * * *",
+      "timezone": "Europe/Prague",
+      "enabled": true,
+      "vars": {
+       "journal": "art_5b5a610afaa14816a70c8382fa8499bc",
+       "note": "collect"
+      },
+      "task_title": "Journal collect",
+      "task_description": "Run journal-collect-5b5a610afaa1 for journal art_5b5a610afaa14816a70c8382fa8499bc.",
+      "trigger_lineages": [],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "project_id": null,
+      "creation_origin": "owner_delegated",
+      "created_at": "2026-12-11T00:19:34.010419"
+     },
+     "diff": null,
+     "risk": null,
+     "detail": "unselected",
+     "expect": {}
+    }
+   ],
+   "plan_hash": "6e5d7ee654c7a03ad7bdf5990f9d019d071372352fc779dae67e11697aaa420d",
+   "status": "pending",
+   "created_by_agent_id": null,
+   "applied_by_agent_id": null,
+   "created_at": "2026-12-11T00:19:35.370298Z",
+   "expires_at": "2026-12-12T00:19:35.370298Z",
+   "warnings": [],
+   "operation_results": []
+  },
+  "stale": {
+   "plan_id": "pplan_26b251cf86364148828ac2b972d5869c",
+   "package_id": "cognis.journal",
+   "package_version": "1.0.0",
+   "configuration_id": null,
+   "project_id": null,
+   "action": "adopt",
+   "config": {
+    "collector": {
+     "agent_id": "atlas",
+     "cron": "*/20 8-20 * * *",
+     "enabled": true,
+     "extra_vars": {
+      "note": "collect"
+     }
+    },
+    "handlers": [
+     {
+      "agent_id": "atlas",
+      "active_days": [
+       1,
+       2,
+       3,
+       4,
+       5
+      ],
+      "cron": "0 8-20 * * 1-5",
+      "enabled": true,
+      "extra_vars": {
+       "note": "handler atlas"
+      }
+     },
+     {
+      "agent_id": "brook",
+      "active_days": [
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7
+      ],
+      "cron": "0 7-21 * * *",
+      "enabled": true,
+      "extra_vars": {
+       "note": "handler brook"
+      }
+     }
+    ],
+    "timezone": "Europe/Prague",
+    "triage_interval_minutes": 60,
+    "quiet_hours": "22-7",
+    "triage_rules": "",
+    "review": {
+     "agent_id": "cedar",
+     "cron": "0 17 * * 5",
+     "enabled": false,
+     "extra_vars": {
+      "note": "review"
+     }
+    },
+    "export": {
+     "target": "art_7b98d7ca850948ca915257b21ae05be8",
+     "agent_id": "atlas",
+     "cron": "0 5 * * *",
+     "enabled": true,
+     "extra_vars": {
+      "note": "export"
+     }
+    },
+    "dashboard": true
+   },
+   "operations": [
+    {
+     "index": 0,
+     "resource_key": "journal",
+     "kind": "duckdb_artifact",
+     "action": "adopt",
+     "resource_id": "art_2d309467d97149dd9bed2970202357f7",
+     "title": "Journal data",
+     "summary": "Already as the app needs it. The app starts managing it.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 1,
+     "resource_key": "grant[atlas]",
+     "kind": "artifact_grant",
+     "action": "adopt",
+     "resource_id": "art_2d309467d97149dd9bed2970202357f7:atlas",
+     "title": "Access for Research helper",
+     "summary": "The selected agent already owns this data.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": "observed",
+     "expect": {}
+    },
+    {
+     "index": 2,
+     "resource_key": "grant[brook]",
+     "kind": "artifact_grant",
+     "action": "adopt",
+     "resource_id": "art_2d309467d97149dd9bed2970202357f7:brook",
+     "title": "Access for Inbox helper",
+     "summary": "The selected agent can already view and edit this data.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": "observed",
+     "expect": {}
+    },
+    {
+     "index": 3,
+     "resource_key": "workflow.handler",
+     "kind": "workflow",
+     "action": "adopt",
+     "resource_id": "journal-handler-7a64adf28737",
+     "title": "Journal handler",
+     "summary": "Already as the app needs it. The app starts managing it.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 4,
+     "resource_key": "workflow.collect",
+     "kind": "workflow",
+     "action": "adopt",
+     "resource_id": "journal-collect-2d309467d971",
+     "title": "Journal collect",
+     "summary": "Already as the app needs it. The app starts managing it.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 5,
+     "resource_key": "workflow.export",
+     "kind": "workflow",
+     "action": "adopt",
+     "resource_id": "journal-export-2d309467d971",
+     "title": "Journal export",
+     "summary": "Already as the app needs it. The app starts managing it.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 6,
+     "resource_key": "workflow.review",
+     "kind": "workflow",
+     "action": "adopt",
+     "resource_id": "journal-review-2d309467d971",
+     "title": "Journal review",
+     "summary": "Already as the app needs it. The app starts managing it.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 7,
+     "resource_key": "dashboard",
+     "kind": "rich_document",
+     "action": "adopt",
+     "resource_id": "dlv_5975d469d5a8469b8b7ec07eafdd3021",
+     "title": "Journal",
+     "summary": "Keep using the existing document without changing it.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 8,
+     "resource_key": "settings",
+     "kind": "duckdb_rows",
+     "action": "adopt",
+     "resource_id": "art_2d309467d97149dd9bed2970202357f7",
+     "title": "Journal settings",
+     "summary": "Already as the app needs it. The app starts managing it.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 9,
+     "resource_key": "schedule.collect",
+     "kind": "schedule",
+     "action": "adopt",
+     "resource_id": "sched_4f0f99dbe9c64adda0b9be5fb86aa6ac",
+     "title": "Journal collect",
+     "summary": "Every 20 minutes, 8:00–20:40 (Europe/Prague), as Research helper. Runs a quick check first (approved by you).",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 10,
+     "resource_key": "schedule.handler[atlas]",
+     "kind": "schedule",
+     "action": "adopt",
+     "resource_id": "sched_f869ee21e6964150a664e9b86ad7acfd",
+     "title": "Journal handler for Research helper",
+     "summary": "Every hour on weekdays, 8:00–20:00 (Europe/Prague), as Research helper. Runs a quick check first (approved by you). Also runs when its data changes.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 11,
+     "resource_key": "schedule.handler[brook]",
+     "kind": "schedule",
+     "action": "update",
+     "resource_id": "sched_1877cbece85f4c4087864c2cddf6394f",
+     "title": "Journal handler for Inbox helper",
+     "summary": "Restore your approval to check for work before running.",
+     "payload": {},
+     "diff": [
+      {
+       "path": "/creation_origin",
+       "from": "agent_composed",
+       "to": "owner_configured"
+      }
+     ],
+     "risk": "grants_access",
+     "detail": "repair_provenance",
+     "expect": {}
+    },
+    {
+     "index": 12,
+     "resource_key": "schedule.export",
+     "kind": "schedule",
+     "action": "adopt",
+     "resource_id": "sched_5770c116615242198c72077327f661d8",
+     "title": "Journal export",
+     "summary": "Every day at 05:00 (Europe/Prague), as Research helper. Runs a quick check first (approved by you).",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 13,
+     "resource_key": "schedule.review",
+     "kind": "schedule",
+     "action": "adopt",
+     "resource_id": "sched_26a6e16bc9cf4a0499ad308c5403d8f9",
+     "title": "Journal review",
+     "summary": "Every Friday at 17:00 (Europe/Prague), as Weekly planner. Runs a quick check first (approved by you). Turned off.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    }
+   ],
+   "plan_hash": "4f9856200f14357aa9f5d2f17df45c984fa4430bdb2c5e544a4cea2eb9e71237",
+   "status": "stale",
+   "created_by_agent_id": null,
+   "applied_by_agent_id": null,
+   "created_at": "2026-12-11T00:19:44.393362",
+   "expires_at": "2026-12-12T00:19:44.393362",
+   "warnings": [],
+   "operation_results": []
+  },
+  "failed": {
+   "plan_id": "pplan_b0ef14d7deeb47c58e1ddab83b57727d",
+   "package_id": "cognis.journal",
+   "package_version": "1.0.0",
+   "configuration_id": "pcfg_b0ef14d7deeb47c58e1ddab83b57727d",
+   "project_id": null,
+   "action": "configure",
+   "config": {
+    "collector": {
+     "agent_id": "atlas",
+     "cron": "*/30 7-21 * * *",
+     "enabled": true,
+     "extra_vars": {}
+    },
+    "handlers": [
+     {
+      "agent_id": "atlas",
+      "active_days": [
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7
+      ],
+      "cron": "0 7-21 * * *",
+      "enabled": true,
+      "extra_vars": {}
+     },
+     {
+      "agent_id": "brook",
+      "active_days": [
+       1,
+       2,
+       3,
+       4,
+       5
+      ],
+      "cron": "0 7-21 * * *",
+      "enabled": true,
+      "extra_vars": {}
+     }
+    ],
+    "timezone": "Europe/Prague",
+    "review": {
+     "agent_id": "cedar",
+     "enabled": true,
+     "cron": "0 18 * * 0",
+     "extra_vars": {}
+    },
+    "triage_interval_minutes": 60,
+    "quiet_hours": "22-7",
+    "triage_rules": "",
+    "export": null,
+    "dashboard": true
+   },
+   "operations": [
+    {
+     "index": 0,
+     "resource_key": "journal",
+     "kind": "duckdb_artifact",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal data",
+     "summary": "Create a file to keep the app’s data in your Library.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 1,
+     "resource_key": "grant[atlas]",
+     "kind": "artifact_grant",
+     "action": "create",
+     "resource_id": null,
+     "title": "Access for Research helper",
+     "summary": "Let the selected agent view and edit this data.",
+     "payload": {},
+     "diff": null,
+     "risk": "grants_access",
+     "detail": "created",
+     "expect": {}
+    },
+    {
+     "index": 2,
+     "resource_key": "grant[brook]",
+     "kind": "artifact_grant",
+     "action": "create",
+     "resource_id": null,
+     "title": "Access for Inbox helper",
+     "summary": "Let the selected agent view and edit this data.",
+     "payload": {},
+     "diff": null,
+     "risk": "grants_access",
+     "detail": "created",
+     "expect": {}
+    },
+    {
+     "index": 3,
+     "resource_key": "grant[cedar]",
+     "kind": "artifact_grant",
+     "action": "create",
+     "resource_id": null,
+     "title": "Access for Weekly planner",
+     "summary": "Let the selected agent view and edit this data.",
+     "payload": {},
+     "diff": null,
+     "risk": "grants_access",
+     "detail": "created",
+     "expect": {}
+    },
+    {
+     "index": 4,
+     "resource_key": "workflow.handler",
+     "kind": "workflow",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal handler",
+     "summary": "Add the steps the app will follow.",
+     "payload": {},
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 5,
+     "resource_key": "workflow.collect",
+     "kind": "workflow",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal collect",
+     "summary": "Add the steps the app will follow.",
+     "payload": {},
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 6,
+     "resource_key": "workflow.review",
+     "kind": "workflow",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal review",
+     "summary": "Add the steps the app will follow.",
+     "payload": {},
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 7,
+     "resource_key": "dashboard",
+     "kind": "rich_document",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal",
+     "summary": "Add a document to your Library.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 8,
+     "resource_key": "settings",
+     "kind": "duckdb_rows",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal settings",
+     "summary": "Save the app’s settings.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 9,
+     "resource_key": "schedule.collect",
+     "kind": "schedule",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal collect",
+     "summary": "Every 30 minutes, 7:00–21:30 (Europe/Prague), as Research helper. Runs a quick check first (approved by you).",
+     "payload": {},
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 10,
+     "resource_key": "schedule.handler[atlas]",
+     "kind": "schedule",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal handler for Research helper",
+     "summary": "Every hour, 7:00–21:00 (Europe/Prague), as Research helper. Runs a quick check first (approved by you). Also runs when its data changes.",
+     "payload": {},
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 11,
+     "resource_key": "schedule.handler[brook]",
+     "kind": "schedule",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal handler for Inbox helper",
+     "summary": "Every hour, 7:00–21:00 (Europe/Prague), as Inbox helper. Runs a quick check first (approved by you). Also runs when its data changes.",
+     "payload": {},
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    },
+    {
+     "index": 12,
+     "resource_key": "schedule.review",
+     "kind": "schedule",
+     "action": "create",
+     "resource_id": null,
+     "title": "Journal review",
+     "summary": "Every Sunday at 18:00 (Europe/Prague), as Weekly planner. Runs a quick check first (approved by you).",
+     "payload": {},
+     "diff": null,
+     "risk": "runs_code",
+     "detail": null,
+     "expect": {}
+    }
+   ],
+   "plan_hash": "a9034d5d931aff41f4f689d109715656b689b241ceb3508032b171d478d174e6",
+   "status": "failed",
+   "created_by_agent_id": null,
+   "applied_by_agent_id": null,
+   "created_at": "2026-12-11T00:19:49.211472",
+   "expires_at": "2026-12-12T00:19:49.211472",
+   "warnings": [],
+   "operation_results": [
+    {
+     "index": 0,
+     "status": "done",
+     "resource_id": "art_9c216a3ca3ea4e0f9b85f0045eac9242",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:49.337402+00:00",
+     "finished_at": "2026-12-11T00:19:51.457902+00:00"
+    },
+    {
+     "index": 1,
+     "status": "done",
+     "resource_id": "art_9c216a3ca3ea4e0f9b85f0045eac9242:atlas",
+     "detail": "created",
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:51.497400+00:00",
+     "finished_at": "2026-12-11T00:19:51.592183+00:00"
+    },
+    {
+     "index": 2,
+     "status": "done",
+     "resource_id": "art_9c216a3ca3ea4e0f9b85f0045eac9242:brook",
+     "detail": "created",
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:51.623397+00:00",
+     "finished_at": "2026-12-11T00:19:51.698711+00:00"
+    },
+    {
+     "index": 3,
+     "status": "done",
+     "resource_id": "art_9c216a3ca3ea4e0f9b85f0045eac9242:cedar",
+     "detail": "created",
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:51.729463+00:00",
+     "finished_at": "2026-12-11T00:19:51.805652+00:00"
+    },
+    {
+     "index": 4,
+     "status": "failed",
+     "resource_id": "journal-handler-7a64adf28737",
+     "detail": null,
+     "error_code": "unexpected_error",
+     "error": "Something went wrong while saving the changes.",
+     "started_at": "2026-12-11T00:19:51.837283+00:00",
+     "finished_at": "2026-12-11T00:19:51.925503+00:00"
+    }
+   ]
+  }
+ },
+ "apply": {
+  "done": {
+   "plan_id": "pplan_cbab305c3c6c4d848c244fdfcbe01b75",
+   "status": "applied",
+   "configuration_id": "pcfg_cbab305c3c6c4d848c244fdfcbe01b75",
+   "applied_by_agent_id": null,
+   "operation_results": [
+    {
+     "index": 0,
+     "status": "done",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:21.161926+00:00",
+     "finished_at": "2026-12-11T00:19:23.275402+00:00"
+    },
+    {
+     "index": 1,
+     "status": "done",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58:atlas",
+     "detail": "created",
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:23.318670+00:00",
+     "finished_at": "2026-12-11T00:19:23.420651+00:00"
+    },
+    {
+     "index": 2,
+     "status": "done",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58:brook",
+     "detail": "created",
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:23.456634+00:00",
+     "finished_at": "2026-12-11T00:19:23.540867+00:00"
+    },
+    {
+     "index": 3,
+     "status": "done",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58:cedar",
+     "detail": "created",
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:23.575037+00:00",
+     "finished_at": "2026-12-11T00:19:23.660667+00:00"
+    },
+    {
+     "index": 4,
+     "status": "done",
+     "resource_id": "journal-handler-7a64adf28737",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:23.697681+00:00",
+     "finished_at": "2026-12-11T00:19:23.791914+00:00",
+     "digest": "2e28880d49566824cb2eafbc409f79f4dc80608e9072c83d5a47104ce4ef0f71"
+    },
+    {
+     "index": 5,
+     "status": "done",
+     "resource_id": "journal-collect-aba3a8867311",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:23.828586+00:00",
+     "finished_at": "2026-12-11T00:19:23.960553+00:00",
+     "digest": "30402c1c3c2a0349950d0c3930dd9e3ccb319db9b77b3b63d25af9f8ba696476"
+    },
+    {
+     "index": 6,
+     "status": "done",
+     "resource_id": "journal-review-aba3a8867311",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:23.997529+00:00",
+     "finished_at": "2026-12-11T00:19:24.088693+00:00",
+     "digest": "54450af7ca5dbdb211880db4087fd6bcc8101130554c440a61aefb58987f3de9"
+    },
+    {
+     "index": 7,
+     "status": "done",
+     "resource_id": "dlv_a1ea70395c015a5ea21fc1b9cd7f659f",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:24.120249+00:00",
+     "finished_at": "2026-12-11T00:19:25.019787+00:00",
+     "revision": "dlv_a1ea70395c015a5ea21fc1b9cd7f659f"
+    },
+    {
+     "index": 8,
+     "status": "done",
+     "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:25.056161+00:00",
+     "finished_at": "2026-12-11T00:19:25.405980+00:00"
+    },
+    {
+     "index": 9,
+     "status": "done",
+     "resource_id": "sched_4c77efd1fe14521e88b0a2fd7e28f8f3",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:25.444238+00:00",
+     "finished_at": "2026-12-11T00:19:25.599236+00:00"
+    },
+    {
+     "index": 10,
+     "status": "done",
+     "resource_id": "sched_37dde87b1d6153bf8918bce68763b18d",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:25.635250+00:00",
+     "finished_at": "2026-12-11T00:19:25.763288+00:00"
+    },
+    {
+     "index": 11,
+     "status": "done",
+     "resource_id": "sched_0b4c6621f1a95d20924b383f88df54ca",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:25.803980+00:00",
+     "finished_at": "2026-12-11T00:19:25.929089+00:00"
+    },
+    {
+     "index": 12,
+     "status": "done",
+     "resource_id": "sched_72bbc3333ae15350a7f0380253c8f374",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:25.961619+00:00",
+     "finished_at": "2026-12-11T00:19:26.059328+00:00"
+    }
+   ]
+  },
+  "failed": {
+   "plan_id": "pplan_b0ef14d7deeb47c58e1ddab83b57727d",
+   "status": "failed",
+   "configuration_id": "pcfg_b0ef14d7deeb47c58e1ddab83b57727d",
+   "applied_by_agent_id": null,
+   "operation_results": [
+    {
+     "index": 0,
+     "status": "done",
+     "resource_id": "art_9c216a3ca3ea4e0f9b85f0045eac9242",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:49.337402+00:00",
+     "finished_at": "2026-12-11T00:19:51.457902+00:00"
+    },
+    {
+     "index": 1,
+     "status": "done",
+     "resource_id": "art_9c216a3ca3ea4e0f9b85f0045eac9242:atlas",
+     "detail": "created",
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:51.497400+00:00",
+     "finished_at": "2026-12-11T00:19:51.592183+00:00"
+    },
+    {
+     "index": 2,
+     "status": "done",
+     "resource_id": "art_9c216a3ca3ea4e0f9b85f0045eac9242:brook",
+     "detail": "created",
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:51.623397+00:00",
+     "finished_at": "2026-12-11T00:19:51.698711+00:00"
+    },
+    {
+     "index": 3,
+     "status": "done",
+     "resource_id": "art_9c216a3ca3ea4e0f9b85f0045eac9242:cedar",
+     "detail": "created",
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-11T00:19:51.729463+00:00",
+     "finished_at": "2026-12-11T00:19:51.805652+00:00"
+    },
+    {
+     "index": 4,
+     "status": "failed",
+     "resource_id": "journal-handler-7a64adf28737",
+     "detail": null,
+     "error_code": "unexpected_error",
+     "error": "Something went wrong while saving the changes.",
+     "started_at": "2026-12-11T00:19:51.837283+00:00",
+     "finished_at": "2026-12-11T00:19:51.925503+00:00"
+    }
+   ]
+  }
+ },
+ "errors": {
+  "invalid_config": {
+   "status": 422,
+   "body": {
+    "error": {
+     "code": "invalid_config",
+     "message": "Check the setup choices and try again.",
+     "details": {
+      "errors": [
+       {
+        "path": "/timezone",
+        "message": "Choose a valid time zone."
+       }
+      ]
+     }
+    }
+   }
+  },
+  "invalid_config_required": {
+   "status": 422,
+   "body": {
+    "error": {
+     "code": "invalid_config",
+     "message": "Check the setup choices and try again.",
+     "details": {
+      "errors": [
+       {
+        "path": "/collector/agent_id",
+        "message": "is required"
+       },
+       {
+        "path": "/handlers",
+        "message": "needs at least 1 items"
+       }
+      ]
+     }
+    }
+   }
+  },
+  "plan_not_pending": {
+   "status": 409,
+   "body": {
+    "error": {
+     "code": "plan_not_pending",
+     "message": "These changes are no longer waiting for approval.",
+     "details": null
+    }
+   }
+  },
+  "adopt_ambiguous": {
+   "status": 422,
+   "body": {
+    "error": {
+     "code": "adopt_ambiguous",
+     "message": "Several schedules do the same job. Choose one for each job.",
+     "details": {
+      "candidates": {
+       "collect": [
+        {
+         "schedule_id": "sched_b923b32993814239a3c9852557f956c5",
+         "name": "Journal collect",
+         "workflow_id": "journal-collect-5b5a610afaa1",
+         "agent_id": "atlas",
+         "schedule_type": "cron",
+         "cron_expr": "*/20 8-20 * * *",
+         "timezone": "Europe/Prague",
+         "enabled": true,
+         "vars": {
+          "journal": "art_5b5a610afaa14816a70c8382fa8499bc",
+          "note": "collect"
+         },
+         "task_title": "Journal collect",
+         "task_description": "Run journal-collect-5b5a610afaa1 for journal art_5b5a610afaa14816a70c8382fa8499bc.",
+         "trigger_lineages": [],
+         "precheck": true,
+         "allow_silent_completion": true,
+         "project_id": null,
+         "creation_origin": "owner_delegated",
+         "created_at": "2026-12-11T00:19:34.010419"
+        },
+        {
+         "schedule_id": "sched_ba663a6e2d0148e0a20d17c545b114db",
+         "name": "Journal collect (copy)",
+         "workflow_id": "journal-collect-5b5a610afaa1",
+         "agent_id": "brook",
+         "schedule_type": "cron",
+         "cron_expr": "15 * * * *",
+         "timezone": "Europe/Prague",
+         "enabled": true,
+         "vars": {
+          "journal": "art_5b5a610afaa14816a70c8382fa8499bc"
+         },
+         "task_title": "Journal collect",
+         "task_description": "Run journal-collect-5b5a610afaa1 for journal art_5b5a610afaa14816a70c8382fa8499bc.",
+         "trigger_lineages": [],
+         "precheck": true,
+         "allow_silent_completion": true,
+         "project_id": null,
+         "creation_origin": "owner_delegated",
+         "created_at": "2026-12-11T00:19:34.234221"
+        }
+       ]
+      }
+     }
+    }
+   }
+  },
+  "adopt_invalid": {
+   "status": 422,
+   "body": {
+    "error": {
+     "code": "adopt_invalid",
+     "message": "Choose one of your own documents for existing journal.",
+     "details": null
+    }
+   }
+  },
+  "plan_stale": {
+   "status": 409,
+   "body": {
+    "error": {
+     "code": "plan_stale",
+     "message": "Something changed since your review. Review the changes again before continuing.",
+     "details": {
+      "operations": [
+       9
+      ]
+     }
+    }
+   }
+  },
+  "plan_not_pending_stale": {
+   "status": 409,
+   "body": {
+    "error": {
+     "code": "plan_not_pending",
+     "message": "These changes are no longer waiting for approval.",
+     "details": null
+    }
+   }
+  },
+  "forbidden": {
+   "status": 403,
+   "body": {
+    "error": {
+     "code": "forbidden",
+     "message": "Only the plan's owner can apply it.",
+     "details": null
+    }
+   }
+  }
+ },
+ "catalog": [
+  {
+   "id": "cognis.journal",
+   "name": "Journal",
+   "summary": "Open loops (commitments, waiting-for, reminders, decisions) handled by your agents.",
+   "version": "1.0.0",
+   "app": {
+    "icon": {
+     "name": "check",
+     "asset": null
+    },
+    "accent": "amber",
+    "category": "work",
+    "entry": "dashboard"
+   },
+   "skills": [
+    "cognis-journal"
+   ],
+   "configuration_count": 0
+  }
+ ],
+ "package": {
+  "id": "cognis.journal",
+  "name": "Journal",
+  "summary": "Open loops (commitments, waiting-for, reminders, decisions) handled by your agents.",
+  "version": "1.2.1",
+  "app": {
+   "icon": {
+    "name": "check",
+    "asset": null
+   },
+   "accent": "amber",
+   "category": "work",
+   "entry": "dashboard"
+  },
+  "skills": [
+   "cognis-journal"
+  ],
+  "configuration_count": 0,
+  "description": "# Journal\n\nThe journal keeps your open loops in one place: commitments, things you wait\nfor, reminders, deadlines, watches and decisions. Your agents add items from\nchats, mail, calendars and checks, handle them when they are due, and ask you\nonly when something needs you.\n\nSetting it up creates:\n\n- the journal itself (a data artifact you own),\n- write access to it for the agents that handle items,\n- the handler, collect and optional export and review workflows,\n- one schedule per handler agent, a collect schedule and the optional ones,\n- a dashboard with what waits for you, what you wait for and what is coming.\n\nAn existing journal set up earlier with the cognis-journal skill can be adopted\nas it is: its schedules keep their times, working days and on/off state, and\nits dashboard stays as you know it.\n\nRemoving the setup deletes its schedules and workflows. The journal and the\ndashboard stay in your Library.\n",
+  "config_schema": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "collector",
+    "handlers",
+    "timezone"
+   ],
+   "properties": {
+    "collector": {
+     "type": "object",
+     "title": "Journal checks",
+     "description": "Choose who checks for updates to your journal and when.",
+     "additionalProperties": false,
+     "required": [
+      "agent_id"
+     ],
+     "properties": {
+      "agent_id": {
+       "type": "string",
+       "title": "Agent",
+       "x-cognis": "agent"
+      },
+      "cron": {
+       "type": "string",
+       "title": "Schedule",
+       "x-cognis": "cron",
+       "default": "*/30 7-21 * * *"
+      },
+      "enabled": {
+       "type": "boolean",
+       "title": "Run journal checks",
+       "default": true
+      },
+      "extra_vars": {
+       "type": "object",
+       "title": "Extra settings",
+       "default": {}
+      }
+     }
+    },
+    "handlers": {
+     "type": "array",
+     "title": "Agents who follow up",
+     "description": "Choose who works on journal items when they are due.",
+     "minItems": 1,
+     "items": {
+      "type": "object",
+      "title": "agent",
+      "additionalProperties": false,
+      "required": [
+       "agent_id"
+      ],
+      "properties": {
+       "agent_id": {
+        "type": "string",
+        "title": "Agent",
+        "x-cognis": "agent"
+       },
+       "active_days": {
+        "type": "array",
+        "title": "Working days",
+        "description": "Days this agent can work on journal items (1 is Monday, 7 is Sunday).",
+        "minItems": 1,
+        "items": {
+         "type": "integer",
+         "enum": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+         ]
+        },
+        "default": [
+         1,
+         2,
+         3,
+         4,
+         5,
+         6,
+         7
+        ]
+       },
+       "cron": {
+        "type": "string",
+        "title": "Regular check for due items",
+        "x-cognis": "cron",
+        "default": "0 7-21 * * *"
+       },
+       "enabled": {
+        "type": "boolean",
+        "title": "Follow up on journal items",
+        "default": true
+       },
+       "extra_vars": {
+        "type": "object",
+        "title": "Extra settings",
+        "default": {}
+       }
+      }
+     }
+    },
+    "timezone": {
+     "type": "string",
+     "title": "Time zone",
+     "x-cognis": "timezone",
+     "x-cognis-create-only": true
+    },
+    "quiet_hours": {
+     "type": "string",
+     "title": "Quiet hours",
+     "description": "Enter the start and end hours, such as 22-7 for 10 pm to 7 am.",
+     "pattern": "^([01]?[0-9]|2[0-3])-([01]?[0-9]|2[0-3])$",
+     "x-cognis-create-only": true,
+     "default": "22-7"
+    },
+    "triage_rules": {
+     "type": "string",
+     "title": "What to follow up on",
+     "description": "Tell your agents what to look for in new emails, chats and tasks.",
+     "maxLength": 4000,
+     "x-cognis-agent": true,
+     "default": ""
+    },
+    "triage_interval_minutes": {
+     "type": "integer",
+     "title": "Follow up on new mail and events every",
+     "description": "Minutes between agent runs for new mail, chats, tasks and calendar events. Reminders and your decisions are handled right away.",
+     "enum": [
+      15,
+      30,
+      60,
+      120,
+      240
+     ],
+     "default": 60
+    },
+    "review": {
+     "type": [
+      "object",
+      "null"
+     ],
+     "title": "Weekly review",
+     "additionalProperties": false,
+     "required": [
+      "enabled"
+     ],
+     "properties": {
+      "agent_id": {
+       "type": "string",
+       "title": "Agent",
+       "description": "Leave blank to use the agent who runs your journal checks.",
+       "x-cognis": "agent"
+      },
+      "cron": {
+       "type": "string",
+       "title": "Schedule",
+       "x-cognis": "cron",
+       "default": "0 18 * * 0"
+      },
+      "enabled": {
+       "type": "boolean",
+       "title": "Run the weekly review",
+       "default": true
+      },
+      "extra_vars": {
+       "type": "object",
+       "title": "Extra settings",
+       "default": {}
+      }
+     },
+     "default": null
+    },
+    "export": {
+     "type": [
+      "object",
+      "null"
+     ],
+     "title": "Save a text copy",
+     "additionalProperties": false,
+     "required": [
+      "target"
+     ],
+     "properties": {
+      "target": {
+       "type": "string",
+       "title": "Where to save the copy",
+       "x-cognis": "artifact"
+      },
+      "agent_id": {
+       "type": "string",
+       "title": "Agent",
+       "description": "Leave blank to use the agent who runs your journal checks.",
+       "x-cognis": "agent"
+      },
+      "cron": {
+       "type": "string",
+       "title": "Schedule",
+       "x-cognis": "cron",
+       "default": "0 6 * * *"
+      },
+      "enabled": {
+       "type": "boolean",
+       "title": "Save a copy on this schedule",
+       "default": true
+      },
+      "extra_vars": {
+       "type": "object",
+       "title": "Extra settings",
+       "default": {}
+      }
+     },
+     "default": null
+    },
+    "dashboard": {
+     "type": "boolean",
+     "title": "Dashboard",
+     "default": true
+    }
+   }
+  },
+  "agent_brief": "# Setting up the Journal with the person\n\nYou help the person fill in the Journal setup form. You do not apply anything:\nyou compute a plan with `package_plan` (package `cognis.journal`) and the\nperson reviews and applies it in the app.\n\nAgree on these values, in the person's words:\n\n- **collector**: the agent that runs the checks (often their main agent), with\n  its schedule (default every 30 minutes, 7:00 to 21:59).\n- **handlers**: the agents that handle items, each with its working days and\n  safety poll. The collector is usually one of them.\n- **timezone** and **quiet hours** (default 22-7): fixed once the journal exists.\n- **triage_rules**: the person's own rules for new mail, chats and tasks, for\n  example which senders matter, the language of item titles, which calendar to\n  use and what stays private. Write them as short, direct instructions.\n- **review**: the optional weekly improvement review and its agent.\n- **export**: the optional Markdown export and its target document.\n- **language** of a new dashboard (`en` or `cs`).\n\nAn existing journal is adopted with `action` `adopt` and `adopt.journal` set to\nits artifact ID; leave `config` out to keep everything as it is. When the plan\nreports `adopt_ambiguous`, show the candidates and ask which schedule to keep.\n\nChecks are added later with `journal_add_check`.\n",
+  "adopt_inputs": {
+   "journal": {
+    "title": "Existing journal",
+    "x-cognis": "artifact",
+    "x-cognis-filter": {
+     "mime_type": "application/x-duckdb"
+    }
+   }
+  },
+  "resources": [
+   {
+    "key": "journal",
+    "kind": "duckdb_artifact",
+    "title": "Journal data",
+    "repeated": false,
+    "conditional": false
+   },
+   {
+    "key": "grant",
+    "kind": "artifact_grant",
+    "title": "grant",
+    "repeated": true,
+    "conditional": false
+   },
+   {
+    "key": "workflow.handler",
+    "kind": "workflow",
+    "title": "workflow.handler",
+    "repeated": false,
+    "conditional": false
+   },
+   {
+    "key": "workflow.collect",
+    "kind": "workflow",
+    "title": "workflow.collect",
+    "repeated": false,
+    "conditional": false
+   },
+   {
+    "key": "workflow.export",
+    "kind": "workflow",
+    "title": "workflow.export",
+    "repeated": false,
+    "conditional": true
+   },
+   {
+    "key": "workflow.review",
+    "kind": "workflow",
+    "title": "workflow.review",
+    "repeated": false,
+    "conditional": true
+   },
+   {
+    "key": "dashboard",
+    "kind": "rich_document",
+    "title": "dashboard",
+    "repeated": false,
+    "conditional": true
+   },
+   {
+    "key": "settings",
+    "kind": "duckdb_rows",
+    "title": "settings",
+    "repeated": false,
+    "conditional": false
+   },
+   {
+    "key": "schedule.collect",
+    "kind": "schedule",
+    "title": "schedule.collect",
+    "repeated": false,
+    "conditional": false
+   },
+   {
+    "key": "schedule.handler",
+    "kind": "schedule",
+    "title": "schedule.handler",
+    "repeated": true,
+    "conditional": false
+   },
+   {
+    "key": "schedule.export",
+    "kind": "schedule",
+    "title": "schedule.export",
+    "repeated": false,
+    "conditional": true
+   },
+   {
+    "key": "schedule.review",
+    "kind": "schedule",
+    "title": "schedule.review",
+    "repeated": false,
+    "conditional": true
+   }
+  ],
+  "permissions": [
+   "Creates a data artifact you own. It is never deleted by the package.",
+   "Gives your agents access to its data.",
+   "Adds workflows your agents run.",
+   "Runs those workflows on schedules, with your approval for their prechecks.",
+   "Publishes a document run by one of your agents.",
+   "Stores its settings in its data."
+  ],
+  "configurations": []
+ },
+ "configurations": [
+  {
+   "id": "pcfg_cbab305c3c6c4d848c244fdfcbe01b75",
+   "package_id": "cognis.journal",
+   "package_name": "Journal",
+   "package_version": "1.0.0",
+   "title": "Journal",
+   "status": "active",
+   "status_detail": null,
+   "app": {
+    "icon": {
+     "name": "check",
+     "asset": null
+    },
+    "accent": "amber",
+    "category": "work",
+    "entry": "dashboard"
+   },
+   "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.0.0/media/media/icon.svg",
+   "entry": {
+    "kind": "deliverable",
+    "id": "dlv_a1ea70395c015a5ea21fc1b9cd7f659f",
+    "title": null
+   },
+   "badge": null,
+   "updated_at": "2026-12-11T00:19:26.104593",
+   "health_status": "ok",
+   "health_issue_count": 0,
+   "project_id": null,
+   "owner_email": "alice@example.org",
+   "owner_name": "Alice",
+   "can_manage": true
+  }
+ ],
+ "configuration": {
+  "id": "pcfg_cbab305c3c6c4d848c244fdfcbe01b75",
+  "package_id": "cognis.journal",
+  "package_name": "Journal",
+  "package_version": "1.0.0",
+  "title": "Journal",
+  "status": "active",
+  "status_detail": null,
+  "app": {
+   "icon": {
+    "name": "check",
+    "asset": null
+   },
+   "accent": "amber",
+   "category": "work",
+   "entry": "dashboard"
+  },
+  "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.0.0/media/media/icon.svg",
+  "entry": {
+   "kind": "deliverable",
+   "id": "dlv_a1ea70395c015a5ea21fc1b9cd7f659f",
+   "title": null
+  },
+  "badge": null,
+  "updated_at": "2026-12-11T00:19:26.104593",
+  "health_status": "ok",
+  "health_issue_count": 0,
+  "project_id": null,
+  "owner_email": "alice@example.org",
+  "owner_name": "Alice",
+  "can_manage": true,
+  "config": {
+   "collector": {
+    "agent_id": "atlas",
+    "cron": "*/30 7-21 * * *",
+    "enabled": true,
+    "extra_vars": {}
+   },
+   "handlers": [
+    {
+     "agent_id": "atlas",
+     "active_days": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+     ],
+     "cron": "0 7-21 * * *",
+     "enabled": true,
+     "extra_vars": {}
+    },
+    {
+     "agent_id": "brook",
+     "active_days": [
+      1,
+      2,
+      3,
+      4,
+      5
+     ],
+     "cron": "0 7-21 * * *",
+     "enabled": true,
+     "extra_vars": {}
+    }
+   ],
+   "timezone": "Europe/Prague",
+   "review": {
+    "agent_id": "cedar",
+    "enabled": true,
+    "cron": "0 18 * * 0",
+    "extra_vars": {}
+   },
+   "triage_interval_minutes": 60,
+   "quiet_hours": "22-7",
+   "triage_rules": "",
+   "export": null,
+   "dashboard": true
+  },
+  "resources": [
+   {
+    "key": "dashboard",
+    "kind": "rich_document",
+    "resource_id": "dlv_a1ea70395c015a5ea21fc1b9cd7f659f",
+    "title": "Journal"
+   },
+   {
+    "key": "grant[atlas]",
+    "kind": "artifact_grant",
+    "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58:atlas",
+    "title": "atlas"
+   },
+   {
+    "key": "grant[brook]",
+    "kind": "artifact_grant",
+    "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58:brook",
+    "title": "brook"
+   },
+   {
+    "key": "grant[cedar]",
+    "kind": "artifact_grant",
+    "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58:cedar",
+    "title": "cedar"
+   },
+   {
+    "key": "journal",
+    "kind": "duckdb_artifact",
+    "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+    "title": "Journal data"
+   },
+   {
+    "key": "schedule.collect",
+    "kind": "schedule",
+    "resource_id": "sched_4c77efd1fe14521e88b0a2fd7e28f8f3",
+    "title": "Journal collect"
+   },
+   {
+    "key": "schedule.handler[atlas]",
+    "kind": "schedule",
+    "resource_id": "sched_37dde87b1d6153bf8918bce68763b18d",
+    "title": "Journal handler - atlas"
+   },
+   {
+    "key": "schedule.handler[brook]",
+    "kind": "schedule",
+    "resource_id": "sched_0b4c6621f1a95d20924b383f88df54ca",
+    "title": "Journal handler - brook"
+   },
+   {
+    "key": "schedule.review",
+    "kind": "schedule",
+    "resource_id": "sched_72bbc3333ae15350a7f0380253c8f374",
+    "title": "Journal review"
+   },
+   {
+    "key": "settings",
+    "kind": "duckdb_rows",
+    "resource_id": "art_aba3a886731148d0aeed5a87e8b23e58",
+    "title": "settings"
+   },
+   {
+    "key": "workflow.collect",
+    "kind": "workflow",
+    "resource_id": "journal-collect-aba3a8867311",
+    "title": "Journal collect"
+   },
+   {
+    "key": "workflow.handler",
+    "kind": "workflow",
+    "resource_id": "journal-handler-7a64adf28737",
+    "title": "Journal handler"
+   },
+   {
+    "key": "workflow.review",
+    "kind": "workflow",
+    "resource_id": "journal-review-aba3a8867311",
+    "title": "Journal review"
+   }
+  ],
+  "created_at": "2026-12-11T00:19:21.110094",
+  "health": {
+   "status": "ok",
+   "issues": []
+  }
+ },
+ "adopt_input": {
+  "journal": "art_5b5a610afaa14816a70c8382fa8499bc"
+ },
+ "adopt_selection": {
+  "collect": "sched_ba663a6e2d0148e0a20d17c545b114db"
+ },
+ "configuration_failed": {
+  "id": "pcfg_b0ef14d7deeb47c58e1ddab83b57727d",
+  "package_id": "cognis.journal",
+  "package_name": "Journal",
+  "package_version": "1.0.0",
+  "title": "Journal",
+  "status": "needs_attention",
+  "status_detail": "Something went wrong while saving the changes.",
+  "app": {
+   "icon": {
+    "name": "check",
+    "asset": null
+   },
+   "accent": "amber",
+   "category": "work",
+   "entry": "dashboard"
+  },
+  "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.0.0/media/media/icon.svg",
+  "entry": null,
+  "badge": null,
+  "updated_at": "2026-12-11T00:19:51.968213",
+  "health_status": "error",
+  "health_issue_count": 1,
+  "project_id": null,
+  "owner_email": "alice@example.org",
+  "owner_name": "Alice",
+  "can_manage": true,
+  "config": {
+   "collector": {
+    "agent_id": "atlas",
+    "cron": "*/30 7-21 * * *",
+    "enabled": true,
+    "extra_vars": {}
+   },
+   "handlers": [
+    {
+     "agent_id": "atlas",
+     "active_days": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+     ],
+     "cron": "0 7-21 * * *",
+     "enabled": true,
+     "extra_vars": {}
+    },
+    {
+     "agent_id": "brook",
+     "active_days": [
+      1,
+      2,
+      3,
+      4,
+      5
+     ],
+     "cron": "0 7-21 * * *",
+     "enabled": true,
+     "extra_vars": {}
+    }
+   ],
+   "timezone": "Europe/Prague",
+   "review": {
+    "agent_id": "cedar",
+    "enabled": true,
+    "cron": "0 18 * * 0",
+    "extra_vars": {}
+   },
+   "triage_interval_minutes": 60,
+   "quiet_hours": "22-7",
+   "triage_rules": "",
+   "export": null,
+   "dashboard": true
+  },
+  "resources": [
+   {
+    "key": "grant[atlas]",
+    "kind": "artifact_grant",
+    "resource_id": "art_9c216a3ca3ea4e0f9b85f0045eac9242:atlas",
+    "title": "atlas"
+   },
+   {
+    "key": "grant[brook]",
+    "kind": "artifact_grant",
+    "resource_id": "art_9c216a3ca3ea4e0f9b85f0045eac9242:brook",
+    "title": "brook"
+   },
+   {
+    "key": "grant[cedar]",
+    "kind": "artifact_grant",
+    "resource_id": "art_9c216a3ca3ea4e0f9b85f0045eac9242:cedar",
+    "title": "cedar"
+   },
+   {
+    "key": "journal",
+    "kind": "duckdb_artifact",
+    "resource_id": "art_9c216a3ca3ea4e0f9b85f0045eac9242",
+    "title": "Journal data"
+   },
+   {
+    "key": "workflow.handler",
+    "kind": "workflow",
+    "resource_id": "journal-handler-7a64adf28737",
+    "title": "Journal handler"
+   }
+  ],
+  "created_at": "2026-12-11T00:19:49.287201",
+  "health": {
+   "status": "error",
+   "issues": [
+    {
+     "severity": "error",
+     "code": "apply_failed",
+     "title": "Changes didn’t finish",
+     "message": "The last change did not finish. Review the changes again to fix the setup.",
+     "resource_key": null,
+     "schedule_id": null,
+     "task_id": null
+    }
+   ]
+  }
+ },
+ "_comment": "Recorded from the real package service on synthetic data (tests/unit/test_package_ui_fixtures.py validates every entry against cognis/api/package_models.py). Payloads are shortened."
+}

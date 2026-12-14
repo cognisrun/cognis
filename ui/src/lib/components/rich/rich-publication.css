@@ -30,6 +30,8 @@
     --rich-accent: #00649a;
     --rich-accent-soft: #00649a;
     --rich-control-active: rgba(13,31,56,.07);
+    --rich-shadow: color-mix(in srgb, var(--rich-text) 8%, transparent);
+    --rich-shadow-lg: color-mix(in srgb, var(--rich-text) 16%, transparent);
   }
 
   &[data-rich-density="dense"] {
@@ -69,10 +71,13 @@
     padding: 0; margin: 0; box-shadow: none;
   }
   & .rich-hero:not(.has-media) .rich-hero-content { padding: 0; }
+  & .rich-hero.has-aside { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 24rem); align-items: end; gap: 24px; }
+  &.dashboard .rich-block-list { gap: var(--rich-gap-blocks); }
+  @media (max-width: 700px) { & .rich-hero.has-aside { display: block; } }
   & .rich-hero-badges { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 26px; }
   & .rich-hero-badges > span {
-    font: 500 11.5px/1.4 var(--rich-font-mono); letter-spacing: .04em;
-    border: 1px solid var(--rich-tone-border, var(--rich-line)); border-radius: 5px;
+    font: 550 12.5px/1.4 var(--rich-font-sans); letter-spacing: 0;
+    border: 1px solid var(--rich-tone-border, var(--rich-line)); border-radius: var(--rich-radius-pill);
     padding: 5px 9px; color: var(--rich-tone-fg, var(--rich-muted));
     background: var(--rich-tone-bg, transparent);
   }
@@ -105,17 +110,21 @@
     display: flex; align-items: baseline; flex-wrap: wrap; gap: 16px;
     margin: 0 0 26px; padding: 0;
   }
-  & .rich-section-heading > span { font: 500 12px/1.6 var(--rich-font-mono); color: var(--rich-accent); letter-spacing: .06em; }
+  & .rich-section-heading > span { font: var(--rich-fw-label) var(--rich-fs-label)/1.6 var(--rich-font-sans); color: var(--rich-text-secondary); }
   & .rich-section-heading h3 { margin: 0; font: 600 27px/1.3 var(--rich-font-sans); letter-spacing: -.018em; }
+  &.dashboard :is(.rich-section-heading h3, .rich-section-header h3) { font: 600 var(--rich-fs-section)/1.3 var(--rich-font-sans); letter-spacing: -.015em; }
   & .rich-section-header { padding: 24px 0 0; margin: 8px 0 0; border-top: 1px solid var(--rich-line); border-bottom: 0; }
   & .rich-section-header h3 { font: 600 23px/1.3 var(--rich-font-sans); text-transform: none; letter-spacing: -.018em; }
   & .rich-section-header p { font: 400 14px/1.6 var(--rich-font-sans); overflow-wrap: anywhere; }
-  & .rich-section-header > div > span { font: 500 10.5px/1.6 var(--rich-font-mono); letter-spacing: .12em; }
+  & .rich-section-header > div > span { font: 600 11px/1.6 var(--rich-font-sans); letter-spacing: .12em; }
+  /* A dashboard spaces blocks by the list gap alone: no divider and no extra space above a section. */
+  &.dashboard [data-rich-block-type="section"].rich-panel { margin: 0; padding: 0; border-top: 0; }
+  &.dashboard .rich-section-header { margin: 0; padding: 0; border-top: 0; }
   & :is(.rich-table-card,.rich-table-wrap) { border: 0; border-radius: 0; padding: 0; box-shadow: none; background: transparent; margin: 0; }
   & .rich-table-numbered th:first-child { width: 56px; }
   & .rich-table-numbered th:nth-child(2) { width: 234px; }
   & table { font: 400 15px/1.6 var(--rich-font-sans); width: 100%; border-collapse: collapse; }
-  & th { font: 500 10.5px/1.4 var(--rich-font-mono); text-transform: uppercase; letter-spacing: normal; padding: 0 14px 11px; }
+  & th { font: var(--rich-fw-label) var(--rich-fs-label)/1.4 var(--rich-font-sans); color: var(--rich-muted); letter-spacing: normal; padding: 0 14px 11px; }
   & .rich-table-sort-button { color: var(--rich-muted); font: inherit; letter-spacing: inherit; text-transform: inherit; }
   & td { padding: 16px 14px; vertical-align: top; }
   &[data-rich-density="dense"] td { padding: 12px 14px; }
@@ -124,7 +133,7 @@
   & tbody tr:last-child :is(th, td) { border-bottom: 0; }
   /* Sources are a plain list under a heading, not another framed card. */
   & .rich-sources { border: 0; border-radius: 0; background: transparent; box-shadow: none; padding: 0; margin: 0; }
-  & .rich-sources h4 { margin: 0 0 12px; color: var(--rich-muted); font: 500 10.5px/1.4 var(--rich-font-mono); letter-spacing: .12em; text-transform: uppercase; }
+  & .rich-sources h4 { margin: 0 0 12px; color: var(--rich-muted); font: var(--rich-fw-label) var(--rich-fs-label)/1.4 var(--rich-font-sans); }
   & .rich-sources ol { margin: 0; }
   /* A divider already above a heading block must not repeat on the section that follows it. */
   & .rich-block-anchor:has([data-rich-block-type="section_header"]) + .rich-block-anchor [data-rich-block-type="section"].rich-panel { border-top: 0; margin-top: 0; padding-top: 0; }
@@ -164,7 +173,7 @@
   & .rich-kv-summary, & .rich-kv-summary dl > div { box-shadow: none; }
   & .rich-kv-summary dl > div:last-child { border-right: 0; }
   & .rich-kv-summary code { background: transparent; padding: 0; font-size: inherit; }
-  & .rich-kv-summary dt { font: 500 10.5px/1.4 var(--rich-font-mono); letter-spacing: .12em; margin: 0 0 9px; }
+  & .rich-kv-summary dt { font: var(--rich-fw-label) var(--rich-fs-label)/1.4 var(--rich-font-sans); margin: 0 0 6px; }
   & .rich-kv-summary dd { font: 500 13.5px/1.4 var(--rich-font-sans); }
   & .rich-kv dd { overflow-wrap: anywhere; }
   & :is(.rich-table-card, .rich-kv, .rich-chart-card, .rich-dashboard) > h4 {
@@ -179,6 +188,8 @@
     border: 0; border-top: 1px solid var(--rich-line); border-radius: 0;
     padding: 12px 0; background: transparent; box-shadow: none;
   }
+  /* The divider separates items; with no title above the first, it would be an empty rule. */
+  & .rich-kv:not(.rich-kv-summary) > dl:first-child > div:first-child { border-top: 0; padding-top: 0; }
   & .rich-kv:not(.rich-kv-summary) dd { font: 500 14px/1.6 var(--rich-font-sans); }
   & .rich-dashboard[data-rich-block-type="status_grid"] .rich-dashboard-grid {
     grid-template-columns: repeat(auto-fit,minmax(min(100%, 22rem),1fr)); gap: 12px 24px;
@@ -201,11 +212,11 @@
   & .rich-kv .tone-warning dd { color: var(--rich-tone-warning-fg); }
   & .rich-kv :is(.tone-critical,.tone-danger) dd { color: var(--rich-tone-danger-fg); }
   & .rich-metric { min-height: 0; }
-  &[data-rich-density="dense"] .rich-metric { padding: 16px; }
-  &[data-rich-density="dense"] .rich-metric-value { font-size: 32px; line-height: 1.15; margin-top: 8px; }
+  /* A dashboard's tables are cards on the canvas like every other block. */
+  &.dashboard .rich-table-card { padding: var(--rich-space-4) 1.125rem; border-radius: var(--rich-radius-card); background: var(--rich-surface-raised); box-shadow: var(--rich-shadow-surface); }
   & .rich-toc { top: 18px; padding: 10px 10px 0 0; }
   & .rich-toc > header { padding: 0 0 14px 12px; height: 24px; box-sizing: content-box; }
-  & .rich-toc > header strong { font: 500 10.5px/1 var(--rich-font-mono); letter-spacing: .16em; text-transform: uppercase; }
+  & .rich-toc > header strong { font: var(--rich-fw-label) var(--rich-fs-label)/1 var(--rich-font-sans); }
   & .rich-toc > header button { position: relative; width: 24px; height: 24px; border: 1px solid var(--rich-line); border-radius: 6px; }
   & .rich-toc > header button::after { content: ''; position: absolute; width: 44px; height: 44px; }
   & .rich-toc nav { padding: 0; max-height: calc(100dvh - 82px); border-left: 1px solid var(--rich-line); }

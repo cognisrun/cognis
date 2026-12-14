@@ -75,6 +75,7 @@ from cognis.api.routes.mcp_oauth import (
 )
 from cognis.api.routes.notifications import attention_router
 from cognis.api.routes.notifications import router as notifications_router
+from cognis.api.routes.packages import router as packages_router
 from cognis.api.routes.palette import router as palette_router
 from cognis.api.routes.profiling import router as profiling_router
 from cognis.api.routes.projects import router as projects_router
@@ -85,6 +86,7 @@ from cognis.api.routes.secrets import router as secrets_router
 from cognis.api.routes.sessions import router as sessions_router
 from cognis.api.routes.settings import router as settings_router
 from cognis.api.routes.skills import router as skills_router
+from cognis.api.routes.store import router as store_router
 from cognis.api.routes.stt import router as stt_router
 from cognis.api.routes.system import router as system_router
 from cognis.api.routes.tasks import router as tasks_router
@@ -1075,6 +1077,11 @@ def create_app(
             providers.executor.websocket.register_tool_catalog_changed_callback(
                 executor_catalog_cache.executor_catalog_changed
             )
+
+        def _package_service() -> Any:
+            # Created once the scheduler exists (below); until then tools say so.
+            return getattr(app.state, "package_service", None)
+
         step_runtime_factory = build_step_runtime_factory(
             executor_catalog_cache=executor_catalog_cache,
             providers=providers,
@@ -1085,6 +1092,7 @@ def create_app(
             usage_query_service=usage_query_service,
             artifact_store=artifact_store,
             knowledgebase_service=knowledgebase_service if knowledgebase_backend_enabled else None,
+            package_service_ref=_package_service,
         )
         async with session_factory() as session:
             step_timeout_seconds = await get_setting_value(
@@ -1349,6 +1357,12 @@ def create_app(
         # Features with cancellable follow-up turns (/goal, /loop) register
         # their admission checks here before follow-up recovery runs.
         follow_up_currency = FollowUpCurrencyRegistry()
+        from cognis.core.followups import FollowUpOriginKind
+        from cognis.core.task_followups import blocked_pause_follow_up_check
+
+        blocked_pause_check = blocked_pause_follow_up_check(session_factory)
+        for origin_kind in (FollowUpOriginKind.TASK_RESULT, FollowUpOriginKind.SCHEDULE):
+            follow_up_currency.register(origin_kind, blocked_pause_check)
         turn_scheduler = TurnScheduler(
             follow_up_currency=follow_up_currency,
             initial_profile_selector=InitialProfileSelector(
@@ -1602,8 +1616,30 @@ def create_app(
             interval_seconds=follow_up_recovery_interval_seconds
         )
         await managed_conversation_maintenance.start()
+        from cognis.core.packages.catalog import StoreCatalogService
+        from cognis.core.packages.service import PackageRuntime, PackageService
+        from cognis.core.packages.store_client import OfficialStoreClient, StoreTransport
+
+        official_store = OfficialStoreClient(session_factory, StoreTransport(session_factory))
+        package_service = PackageService(
+            PackageRuntime(
+                session_factory=session_factory,
+                artifact_store=artifact_store,
+                official_store=official_store,
+                scheduler=scheduler,
+                notification_service=notification_service,
+                controller_owner_id=controller_runtime.owner_id,
+            )
+        )
+        # Plans claimed by a controller that is gone can never finish.
+        await package_service.recover_dead_controllers(controller_directory)
+        from cognis.core.invariants.package_releases import reap_withdrawn_release_payloads
+
+        await reap_withdrawn_release_payloads(session_factory, artifact_store)
 
         app.state.config = config_runtime
+        app.state.package_service = package_service
+        app.state.store_catalog_service = StoreCatalogService(package_service)
         app.state.engine = engine
         app.state.session_factory = session_factory
         app.state.storage_stats = StorageStatsService(session_factory)
@@ -2340,6 +2376,7 @@ def create_app(
         await provider_monitor.stop()
         await managed_conversation_maintenance.stop()
         await content_access.stop()
+        await official_store.aclose()
         video_stop.set()
         untitled_title_stop.set()
         untitled_title_worker.cancel()
@@ -2559,6 +2596,8 @@ def create_app(
     app.include_router(tasks_router)
     app.include_router(schedules_router)
     app.include_router(workflows_router)
+    app.include_router(packages_router)
+    app.include_router(store_router)
     app.include_router(secrets_router)
     app.include_router(search_router)
     app.state.palette_admission = PaletteAdmission()

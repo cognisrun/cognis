@@ -13,6 +13,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +76,14 @@ def _sources(directory: Path) -> dict[str, dict[str, str]]:
          ['a'], {'code': 'Z9', 'ok': true}, 'Open', false)
         """
     )
+    # The catalog carries views as evaluation sees them: a view on a view, and none
+    # of a view evaluation leaves out (it reads a setting).
+    connection.execute(
+        "CREATE VIEW open_entries AS SELECT id, owner, amount, region FROM entries "
+        "WHERE status = 'Open'"
+    )
+    connection.execute("CREATE VIEW open_total AS SELECT sum(amount) AS amount FROM open_entries")
+    connection.execute("CREATE VIEW session_zone AS SELECT current_setting('TimeZone') AS tz")
     connection.close()
     return {
         "facts": {"path": str(directory / "facts.json"), "format": "json"},
@@ -173,11 +182,19 @@ def test_the_pinned_catalog_holds_every_source_table(tmp_path: Path) -> None:
     connection = duckdb.connect(str(catalog), read_only=True)
     try:
         tables = connection.execute(
-            "SELECT table_schema, table_name FROM information_schema.tables "
+            "SELECT table_schema, table_name, table_type FROM information_schema.tables "
             "WHERE table_catalog = 'catalog' ORDER BY 1, 2"
         ).fetchall()
         rows = connection.execute("SELECT count(*) FROM ledger.entries").fetchone()
+        total = connection.execute("SELECT amount FROM ledger.open_total").fetchone()
     finally:
         connection.close()
-    assert tables == [("ledger", "entries"), ("main", "facts")]
+    assert tables == [
+        ("ledger", "entries", "BASE TABLE"),
+        ("ledger", "open_entries", "VIEW"),
+        ("ledger", "open_total", "VIEW"),
+        ("main", "facts", "BASE TABLE"),
+    ]
     assert rows == (5,)
+    # Dana 10.10 + Ann 120.50 + Anna 99.99
+    assert total == (Decimal("230.59"),)

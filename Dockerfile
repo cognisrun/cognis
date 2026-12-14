@@ -6,6 +6,7 @@ RUN npm ci
 
 COPY ui/ ./
 COPY docs/ ../docs/
+COPY cognis/rendering/assets/custom-library-pins.json ../cognis/rendering/assets/custom-library-pins.json
 RUN npm run build && npm run build:standalone
 
 

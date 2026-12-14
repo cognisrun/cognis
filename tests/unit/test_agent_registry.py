@@ -204,5 +204,5 @@ def test_agent_manager_system_skill_is_seeded_as_guidance_only() -> None:
 
     assert skill is not None
     assert skill["auto_load"] is False
-    assert skill["linked_tool_ids"] == ["builtin:manage_agents"]
+    assert skill["linked_tool_ids"] == ["builtin:manage_agents", "builtin:skill_share"]
     assert "Shared agents are use-only" in str(skill["instructions"])

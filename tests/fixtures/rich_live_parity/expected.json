@@ -55,6 +55,13 @@
      },
      "status": "empty"
     },
+    "$.pages[0].blocks[1].blocks[4]": {
+     "error": null,
+     "fields": {
+      "value": 230.59
+     },
+     "status": "fresh"
+    },
     "$.pages[0].blocks[2]": {
      "error": null,
      "fields": {
@@ -161,6 +168,87 @@
      "error": "binding_failed",
      "fields": {},
      "status": "failed"
+    },
+    "$.pages[1].blocks[4]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "id": 1,
+        "owner": "Ann"
+       },
+       {
+        "amount": 10.1,
+        "id": 4,
+        "owner": "Dana"
+       },
+       {
+        "amount": 99.99,
+        "id": 5,
+        "owner": "Anna"
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[5]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[6]": {
+     "error": null,
+     "fields": {
+      "items": [
+       {
+        "badge": "Open",
+        "caption": "2025-12-30",
+        "id": 1,
+        "image": null,
+        "status": "Open",
+        "title": "Ann",
+        "tone": "positive"
+       },
+       {
+        "badge": "Closed",
+        "caption": "2026-01-14",
+        "id": 2,
+        "image": null,
+        "status": "Closed",
+        "title": "O'Brien",
+        "tone": "positive"
+       },
+       {
+        "badge": "Closed",
+        "caption": "2026-02-20",
+        "id": 3,
+        "image": null,
+        "status": "Closed",
+        "title": "Ben",
+        "tone": "neutral"
+       },
+       {
+        "badge": "Open",
+        "caption": "2026-03-01",
+        "id": 4,
+        "image": null,
+        "status": "Open",
+        "title": "Dana",
+        "tone": "positive"
+       },
+       {
+        "badge": "Open",
+        "caption": "2026-03-14",
+        "id": 5,
+        "image": null,
+        "status": "Open",
+        "title": "Anna",
+        "tone": "positive"
+       }
+      ]
+     },
+     "status": "fresh"
     }
    },
    "default_params": {
@@ -264,6 +352,13 @@
      },
      "status": "empty"
     },
+    "$.pages[0].blocks[1].blocks[4]": {
+     "error": null,
+     "fields": {
+      "value": 230.59
+     },
+     "status": "fresh"
+    },
     "$.pages[0].blocks[2]": {
      "error": null,
      "fields": {
@@ -352,6 +447,64 @@
      "error": "binding_failed",
      "fields": {},
      "status": "failed"
+    },
+    "$.pages[1].blocks[4]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "id": 1,
+        "owner": "Ann"
+       },
+       {
+        "amount": 99.99,
+        "id": 5,
+        "owner": "Anna"
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[5]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[6]": {
+     "error": null,
+     "fields": {
+      "items": [
+       {
+        "badge": "Open",
+        "caption": "2025-12-30",
+        "id": 1,
+        "image": null,
+        "status": "Open",
+        "title": "Ann",
+        "tone": "positive"
+       },
+       {
+        "badge": "Open",
+        "caption": "2026-03-01",
+        "id": 4,
+        "image": null,
+        "status": "Open",
+        "title": "Dana",
+        "tone": "positive"
+       },
+       {
+        "badge": "Open",
+        "caption": "2026-03-14",
+        "id": 5,
+        "image": null,
+        "status": "Open",
+        "title": "Anna",
+        "tone": "positive"
+       }
+      ]
+     },
+     "status": "fresh"
     }
    },
    "default_params": {
@@ -465,6 +618,13 @@
      },
      "status": "empty"
     },
+    "$.pages[0].blocks[1].blocks[4]": {
+     "error": null,
+     "fields": {
+      "value": 230.59
+     },
+     "status": "fresh"
+    },
     "$.pages[0].blocks[2]": {
      "error": null,
      "fields": {
@@ -566,6 +726,87 @@
      "error": "binding_failed",
      "fields": {},
      "status": "failed"
+    },
+    "$.pages[1].blocks[4]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "id": 1,
+        "owner": "Ann"
+       },
+       {
+        "amount": 10.1,
+        "id": 4,
+        "owner": "Dana"
+       },
+       {
+        "amount": 99.99,
+        "id": 5,
+        "owner": "Anna"
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[5]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[6]": {
+     "error": null,
+     "fields": {
+      "items": [
+       {
+        "badge": "Open",
+        "caption": "2025-12-30",
+        "id": 1,
+        "image": null,
+        "status": "Open",
+        "title": "Ann",
+        "tone": "positive"
+       },
+       {
+        "badge": "Closed",
+        "caption": "2026-01-14",
+        "id": 2,
+        "image": null,
+        "status": "Closed",
+        "title": "O'Brien",
+        "tone": "positive"
+       },
+       {
+        "badge": "Closed",
+        "caption": "2026-02-20",
+        "id": 3,
+        "image": null,
+        "status": "Closed",
+        "title": "Ben",
+        "tone": "neutral"
+       },
+       {
+        "badge": "Open",
+        "caption": "2026-03-01",
+        "id": 4,
+        "image": null,
+        "status": "Open",
+        "title": "Dana",
+        "tone": "positive"
+       },
+       {
+        "badge": "Open",
+        "caption": "2026-03-14",
+        "id": 5,
+        "image": null,
+        "status": "Open",
+        "title": "Anna",
+        "tone": "positive"
+       }
+      ]
+     },
+     "status": "fresh"
     }
    },
    "default_params": {
@@ -676,6 +917,13 @@
      },
      "status": "empty"
     },
+    "$.pages[0].blocks[1].blocks[4]": {
+     "error": null,
+     "fields": {
+      "value": 230.59
+     },
+     "status": "fresh"
+    },
     "$.pages[0].blocks[2]": {
      "error": "no_data_for_selection",
      "fields": {},
@@ -731,6 +979,69 @@
      "error": "binding_failed",
      "fields": {},
      "status": "failed"
+    },
+    "$.pages[1].blocks[4]": {
+     "error": "no_data_for_selection",
+     "fields": {},
+     "status": "empty"
+    },
+    "$.pages[1].blocks[5]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[6]": {
+     "error": null,
+     "fields": {
+      "items": [
+       {
+        "badge": "Open",
+        "caption": "2025-12-30",
+        "id": 1,
+        "image": null,
+        "status": "Open",
+        "title": "Ann",
+        "tone": "positive"
+       },
+       {
+        "badge": "Closed",
+        "caption": "2026-01-14",
+        "id": 2,
+        "image": null,
+        "status": "Closed",
+        "title": "O'Brien",
+        "tone": "positive"
+       },
+       {
+        "badge": "Closed",
+        "caption": "2026-02-20",
+        "id": 3,
+        "image": null,
+        "status": "Closed",
+        "title": "Ben",
+        "tone": "neutral"
+       },
+       {
+        "badge": "Open",
+        "caption": "2026-03-01",
+        "id": 4,
+        "image": null,
+        "status": "Open",
+        "title": "Dana",
+        "tone": "positive"
+       },
+       {
+        "badge": "Open",
+        "caption": "2026-03-14",
+        "id": 5,
+        "image": null,
+        "status": "Open",
+        "title": "Anna",
+        "tone": "positive"
+       }
+      ]
+     },
+     "status": "fresh"
     }
    },
    "default_params": {
@@ -845,6 +1156,13 @@
      },
      "status": "empty"
     },
+    "$.pages[0].blocks[1].blocks[4]": {
+     "error": null,
+     "fields": {
+      "value": 230.59
+     },
+     "status": "fresh"
+    },
     "$.pages[0].blocks[2]": {
      "error": null,
      "fields": {
@@ -935,6 +1253,51 @@
      "error": "binding_failed",
      "fields": {},
      "status": "failed"
+    },
+    "$.pages[1].blocks[4]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "id": 1,
+        "owner": "Ann"
+       },
+       {
+        "amount": 10.1,
+        "id": 4,
+        "owner": "Dana"
+       },
+       {
+        "amount": 99.99,
+        "id": 5,
+        "owner": "Anna"
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[5]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[6]": {
+     "error": null,
+     "fields": {
+      "items": [
+       {
+        "badge": "Closed",
+        "caption": "2026-01-14",
+        "id": 2,
+        "image": null,
+        "status": "Closed",
+        "title": "O'Brien",
+        "tone": "positive"
+       }
+      ]
+     },
+     "status": "fresh"
     }
    },
    "default_params": {
@@ -1051,6 +1414,13 @@
      },
      "status": "empty"
     },
+    "$.pages[0].blocks[1].blocks[4]": {
+     "error": null,
+     "fields": {
+      "value": 230.59
+     },
+     "status": "fresh"
+    },
     "$.pages[0].blocks[2]": {
      "error": null,
      "fields": {
@@ -1157,6 +1527,87 @@
      "error": "binding_failed",
      "fields": {},
      "status": "failed"
+    },
+    "$.pages[1].blocks[4]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "id": 1,
+        "owner": "Ann"
+       },
+       {
+        "amount": 10.1,
+        "id": 4,
+        "owner": "Dana"
+       },
+       {
+        "amount": 99.99,
+        "id": 5,
+        "owner": "Anna"
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[5]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[6]": {
+     "error": null,
+     "fields": {
+      "items": [
+       {
+        "badge": "Open",
+        "caption": "2025-12-30",
+        "id": 1,
+        "image": null,
+        "status": "Open",
+        "title": "Ann",
+        "tone": "positive"
+       },
+       {
+        "badge": "Closed",
+        "caption": "2026-01-14",
+        "id": 2,
+        "image": null,
+        "status": "Closed",
+        "title": "O'Brien",
+        "tone": "positive"
+       },
+       {
+        "badge": "Closed",
+        "caption": "2026-02-20",
+        "id": 3,
+        "image": null,
+        "status": "Closed",
+        "title": "Ben",
+        "tone": "neutral"
+       },
+       {
+        "badge": "Open",
+        "caption": "2026-03-01",
+        "id": 4,
+        "image": null,
+        "status": "Open",
+        "title": "Dana",
+        "tone": "positive"
+       },
+       {
+        "badge": "Open",
+        "caption": "2026-03-14",
+        "id": 5,
+        "image": null,
+        "status": "Open",
+        "title": "Anna",
+        "tone": "positive"
+       }
+      ]
+     },
+     "status": "fresh"
     }
    },
    "default_params": {
@@ -1265,6 +1716,13 @@
      },
      "status": "empty"
     },
+    "$.pages[0].blocks[1].blocks[4]": {
+     "error": null,
+     "fields": {
+      "value": 230.59
+     },
+     "status": "fresh"
+    },
     "$.pages[0].blocks[2]": {
      "error": null,
      "fields": {
@@ -1371,6 +1829,87 @@
      "error": "binding_failed",
      "fields": {},
      "status": "failed"
+    },
+    "$.pages[1].blocks[4]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "id": 1,
+        "owner": "Ann"
+       },
+       {
+        "amount": 10.1,
+        "id": 4,
+        "owner": "Dana"
+       },
+       {
+        "amount": 99.99,
+        "id": 5,
+        "owner": "Anna"
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[5]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[6]": {
+     "error": null,
+     "fields": {
+      "items": [
+       {
+        "badge": "Open",
+        "caption": "2025-12-30",
+        "id": 1,
+        "image": null,
+        "status": "Open",
+        "title": "Ann",
+        "tone": "positive"
+       },
+       {
+        "badge": "Closed",
+        "caption": "2026-01-14",
+        "id": 2,
+        "image": null,
+        "status": "Closed",
+        "title": "O'Brien",
+        "tone": "positive"
+       },
+       {
+        "badge": "Closed",
+        "caption": "2026-02-20",
+        "id": 3,
+        "image": null,
+        "status": "Closed",
+        "title": "Ben",
+        "tone": "neutral"
+       },
+       {
+        "badge": "Open",
+        "caption": "2026-03-01",
+        "id": 4,
+        "image": null,
+        "status": "Open",
+        "title": "Dana",
+        "tone": "positive"
+       },
+       {
+        "badge": "Open",
+        "caption": "2026-03-14",
+        "id": 5,
+        "image": null,
+        "status": "Open",
+        "title": "Anna",
+        "tone": "positive"
+       }
+      ]
+     },
+     "status": "fresh"
     }
    },
    "default_params": {
@@ -1479,6 +2018,13 @@
      },
      "status": "empty"
     },
+    "$.pages[0].blocks[1].blocks[4]": {
+     "error": null,
+     "fields": {
+      "value": 230.59
+     },
+     "status": "fresh"
+    },
     "$.pages[0].blocks[2]": {
      "error": null,
      "fields": {
@@ -1585,6 +2131,87 @@
      "error": "binding_failed",
      "fields": {},
      "status": "failed"
+    },
+    "$.pages[1].blocks[4]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "id": 1,
+        "owner": "Ann"
+       },
+       {
+        "amount": 10.1,
+        "id": 4,
+        "owner": "Dana"
+       },
+       {
+        "amount": 99.99,
+        "id": 5,
+        "owner": "Anna"
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[5]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[6]": {
+     "error": null,
+     "fields": {
+      "items": [
+       {
+        "badge": "Open",
+        "caption": "2025-12-30",
+        "id": 1,
+        "image": null,
+        "status": "Open",
+        "title": "Ann",
+        "tone": "positive"
+       },
+       {
+        "badge": "Closed",
+        "caption": "2026-01-14",
+        "id": 2,
+        "image": null,
+        "status": "Closed",
+        "title": "O'Brien",
+        "tone": "positive"
+       },
+       {
+        "badge": "Closed",
+        "caption": "2026-02-20",
+        "id": 3,
+        "image": null,
+        "status": "Closed",
+        "title": "Ben",
+        "tone": "neutral"
+       },
+       {
+        "badge": "Open",
+        "caption": "2026-03-01",
+        "id": 4,
+        "image": null,
+        "status": "Open",
+        "title": "Dana",
+        "tone": "positive"
+       },
+       {
+        "badge": "Open",
+        "caption": "2026-03-14",
+        "id": 5,
+        "image": null,
+        "status": "Open",
+        "title": "Anna",
+        "tone": "positive"
+       }
+      ]
+     },
+     "status": "fresh"
     }
    },
    "default_params": {
@@ -1660,6 +2287,11 @@
      "fields": {},
      "status": "failed"
     },
+    "$.pages[0].blocks[1].blocks[4]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    },
     "$.pages[0].blocks[2]": {
      "error": "invalid_parameters",
      "fields": {},
@@ -1681,6 +2313,21 @@
      "status": "failed"
     },
     "$.pages[1].blocks[3]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[4]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[5]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[6]": {
      "error": "invalid_parameters",
      "fields": {},
      "status": "failed"
@@ -1797,6 +2444,13 @@
      "value": []
     }
    },
+   "$.pages[0].blocks[1].blocks[4]": {
+    "binds": [],
+    "depends": [],
+    "queries": {
+     "value": []
+    }
+   },
    "$.pages[0].blocks[2]": {
     "binds": [],
     "depends": [
@@ -1843,19 +2497,52 @@
     "queries": {
      "rows": []
     }
+   },
+   "$.pages[1].blocks[4]": {
+    "binds": [],
+    "depends": [
+     "region"
+    ],
+    "queries": {
+     "rows": [
+      "region"
+     ]
+    }
+   },
+   "$.pages[1].blocks[5]": {
+    "binds": [],
+    "depends": [],
+    "queries": {
+     "rows": []
+    }
+   },
+   "$.pages[1].blocks[6]": {
+    "binds": [],
+    "depends": [
+     "search"
+    ],
+    "queries": {
+     "items": [
+      "search"
+     ]
+    }
    }
   },
   "pages": {
    "entries": [
     "$.pages[1].blocks[1]",
     "$.pages[1].blocks[2]",
-    "$.pages[1].blocks[3]"
+    "$.pages[1].blocks[3]",
+    "$.pages[1].blocks[4]",
+    "$.pages[1].blocks[5]",
+    "$.pages[1].blocks[6]"
    ],
    "overview": [
     "$.pages[0].blocks[1].blocks[0]",
     "$.pages[0].blocks[1].blocks[1]",
     "$.pages[0].blocks[1].blocks[2]",
     "$.pages[0].blocks[1].blocks[3]",
+    "$.pages[0].blocks[1].blocks[4]",
     "$.pages[0].blocks[2]",
     "$.pages[0].blocks[3]"
    ]

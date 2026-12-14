@@ -27,6 +27,8 @@ from cognis.tools.native_validation import (
 )
 
 _REGISTRATION_AUDIT_LIMIT = 512
+# Largest full multi-operation descriptor returned without an operation.
+FULL_DESCRIPTOR_MAX_BYTES = 256_000
 _registration_audits: OrderedDict[bytes, None] = OrderedDict()
 _registration_audit_lock = threading.Lock()
 
@@ -164,7 +166,8 @@ def describe_available_tool(
             "descriptor": descriptor,
             **correction,
         }
-    return {
+    full_descriptor = tool.descriptor.model_dump(mode="json")
+    described = {
         "valid": True,
         "tool_id": stable_tool_id(tool),
         "name": tool_display_name(tool),
@@ -173,8 +176,33 @@ def describe_available_tool(
         "source": tool.source.model_dump(mode="json"),
         "category": tool.category,
         "read_only": tool.read_only,
-        "descriptor": tool.descriptor.model_dump(mode="json"),
+        "descriptor": full_descriptor,
     }
+    if (
+        len(tool.descriptor.operations) > 1
+        and len(json_codec.encode(full_descriptor)) > FULL_DESCRIPTOR_MAX_BYTES
+    ):
+        # A tool result must stay recordable and readable; the operation
+        # union of a large multi-operation tool is neither.
+        slim: dict[str, Any] = {
+            "schema_version": tool.descriptor.schema_version,
+            "schema_hash": tool.descriptor.schema_hash,
+            "authority": tool.descriptor.authority,
+        }
+        extensions = full_descriptor.get("extensions")
+        if (
+            extensions is not None
+            and len(json_codec.encode(extensions)) <= FULL_DESCRIPTOR_MAX_BYTES // 4
+        ):
+            slim["extensions"] = extensions
+        described["descriptor"] = slim
+        described["operation_required"] = True
+        described["message"] = (
+            "This descriptor is too large to return whole. Call describe_tool again "
+            "with one exact operation name from operations."
+        )
+        described.update(tool_operation_index(tool, limit=len(tool.descriptor.operations)))
+    return described
 
 
 def tool_operation_index(

@@ -32,6 +32,36 @@ describe('AttentionPanel', () => {
     expect(screen.getByRole('button', { name: 'Reject' })).toBeInTheDocument();
   });
 
+  it('shows the documents the gate reviews with a link to open them', () => {
+    render(AttentionPanel, {
+      pause: {
+        pause_type: 'gate',
+        step_name: 'approve',
+        question: 'Apply the prepared changes?',
+        options: [{ action: 'continue', label: 'Approve' }],
+        context: {
+          review: {
+            summary: 'Five changes are ready.',
+            deliverable_id: 'dlv_report',
+            deliverable_title: 'Weekly report'
+          },
+          has_changes: { summary: 'Selected the then branch.', deliverable_id: null }
+        }
+      },
+      onGate: vi.fn(),
+      onQuestion: vi.fn()
+    });
+
+    const evidence = screen.getAllByTestId('task-attention-evidence');
+    expect(evidence).toHaveLength(1);
+    expect(within(evidence[0]).getByText('Weekly report')).toBeInTheDocument();
+    expect(within(evidence[0]).getByText('Five changes are ready.')).toBeInTheDocument();
+    expect(within(evidence[0]).getByRole('link', { name: 'Open report' })).toHaveAttribute(
+      'href',
+      '/library/deliverable/dlv_report'
+    );
+  });
+
   it('preserves revise-first gate labels and their action pairs', async () => {
     const onGate = vi.fn();
     render(AttentionPanel, {

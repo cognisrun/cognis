@@ -49,7 +49,7 @@ it('uses native disclosures with visible state and keeps signed deltas beside th
   expect(details).not.toHaveAttribute('open');
   expect(details.querySelector('summary')).toHaveTextContent('Sources');
   expect(details.querySelector('.when-closed')).toHaveTextContent('Collapsed');
-  expect(container.querySelector('.metric-reading')).toHaveTextContent(/2043.13\s*\+28.89/);
+  expect(container.querySelector('.metric-reading')).toHaveTextContent(/2043.13\s*▲\s*\+28.89/);
 });
 
 const key = `media_${'a'.repeat(24)}`;
@@ -99,7 +99,7 @@ it('shows a newly evaluated action upload without replacing the document payload
   const { rerender } = render(RichDeliverable, { props: {
     surface: 'standalone', payload, mediaUrlFor: () => '/document-media/action-upload',
   } });
-  await screen.findByRole('table');
+  expect(await screen.findByRole('status')).toHaveTextContent('Nothing here yet');
   expect(screen.queryByRole('img')).not.toBeInTheDocument();
   const evaluated = applyEvaluation(payload, {
     deliverable_id: 'dlv_bags', params: {}, source_vector: {}, options: {}, invalid_params: [],

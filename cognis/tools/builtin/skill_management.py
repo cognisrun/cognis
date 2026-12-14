@@ -66,6 +66,7 @@ def skill_management_tools() -> list[ToolDefinition]:
         SKILL_IMPORT_URL_TOOL,
         SKILL_RESTORE_VERSION_TOOL,
         SKILL_EXPORT_TOOL,
+        SKILL_SHARE_TOOL,
     ]
 
 
@@ -182,6 +183,39 @@ SKILL_VERSIONS_TOOL = ToolDefinition(
     source=_SKILL_SOURCE,
     category="skill",
     read_only=True,
+    timeout_seconds=15,
+)
+
+SKILL_SHARE_TOOL = ToolDefinition(
+    name="skill_share",
+    description=(
+        "List, add or remove shares of a skill. A share lets a person, a project's "
+        "members and their agents (in that project's work), or everyone (admins only) "
+        "read and use the skill; it never grants edit. Only the skill owner can add a "
+        "share; a project share needs the manager or owner role in the project."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["list", "add", "remove"]},
+            "skill_id": {"type": "string", "description": "The skill to share"},
+            "audience_type": {
+                "type": "string",
+                "enum": ["user", "project", "instance"],
+                "description": "For add: share with a person, a project, or everyone",
+            },
+            "audience_id": {
+                "type": "string",
+                "description": "For add: the user's email or the project ID; omit for instance",
+            },
+            "share_id": {"type": "string", "description": "For remove: the share to revoke"},
+        },
+        "required": ["action", "skill_id"],
+    },
+    source=_SKILL_SOURCE,
+    category="skill",
+    read_only=False,
+    non_bypassable=True,
     timeout_seconds=15,
 )
 
@@ -479,6 +513,7 @@ _SKILL_TOOL_NAMES = {
     "skill_import_url",
     "skill_restore_version",
     "skill_export",
+    "skill_share",
 }
 
 
@@ -766,8 +801,13 @@ async def handle_skill_management_tool(
     expected_version_id: str | None = None,
     before_asset_prepare: Any = None,
     session_id: str | None = None,
+    planned_skill_versions: dict[str, str] | None = None,
 ) -> ToolResult:
-    """Handle a skill management tool call."""
+    """Handle a skill management tool call.
+
+    ``planned_skill_versions`` is the turn's runtime skill plan (skill ID to
+    version ID); ``skill_load`` serves a package skill only in that version.
+    """
     from cognis.core.direct_turn_runtime import StaleDirectTurnOwner
     from cognis.core.task_execution import StaleTaskExecutionOwner
 
@@ -796,6 +836,7 @@ async def handle_skill_management_tool(
             executor=executor,
             expected_version_id=expected_version_id,
             before_asset_prepare=before_asset_prepare,
+            planned_skill_versions=planned_skill_versions,
         )
         if agent_id and not result.is_error:
             await _record_agent_skill_effect(
@@ -830,6 +871,7 @@ async def _dispatch_skill_tool(
     executor: Any | None,
     expected_version_id: str | None,
     before_asset_prepare: Any,
+    planned_skill_versions: dict[str, str] | None = None,
 ) -> ToolResult:
     if tool_name == "skill_list":
         return await _handle_skill_list(session_factory, user_email)
@@ -842,9 +884,12 @@ async def _dispatch_skill_tool(
             artifact_store=artifact_store,
             expected_version_id=expected_version_id,
             before_asset_prepare=before_asset_prepare,
+            planned_skill_versions=planned_skill_versions,
         )
     if tool_name == "skill_versions":
         return await _handle_skill_versions(session_factory, user_email, arguments)
+    if tool_name == "skill_share":
+        return await _handle_skill_share(session_factory, user_email, arguments)
     if tool_name == "skill_write":
         return await _handle_skill_write(
             session_factory,
@@ -1081,11 +1126,13 @@ async def _handle_skill_load(
     artifact_store: Any = None,
     expected_version_id: str | None = None,
     before_asset_prepare: Any = None,
+    planned_skill_versions: dict[str, str] | None = None,
 ) -> ToolResult:
     """Load a skill's full instructions, templates, and asset manifest.
 
-    This is the primary way the model accesses skill content.  Always
-    returns the latest published version.
+    This is the primary way the model accesses skill content.  Returns the
+    latest published version, except that a package skill is served only in
+    the version the turn's skill plan pinned (the reader's release).
     """
     from cognis import json_codec as json
     from cognis.core.skill_access import list_readable_skills
@@ -1094,8 +1141,16 @@ async def _handle_skill_load(
     if not skill_id:
         return ToolResult(output="skill_id is required", is_error=True)
 
+    planned = planned_skill_versions or {}
     async with session_factory() as session:
-        rows = await list_readable_skills(session, actor_email=user_email, skill_id=skill_id)
+        from cognis.store.models import SkillRow
+
+        pinned_row = await session.get(SkillRow, skill_id) if skill_id in planned else None
+        if pinned_row is not None and pinned_row.package_id is not None:
+            # The turn's plan already resolved the reader's release of this app skill.
+            rows = [pinned_row]
+        else:
+            rows = await list_readable_skills(session, actor_email=user_email, skill_id=skill_id)
         row = rows[0] if rows else None
         if row is None and not skill_id.startswith("skill_"):
             candidates = [
@@ -1108,7 +1163,21 @@ async def _handle_skill_load(
         if row is None:
             return ToolResult(output=f"Skill '{skill_id}' not found", is_error=True)
 
-        version_row = await resolve_current_skill_version(session, row)
+        if row.package_id is not None:
+            from cognis.store.queries import get_skill_version
+
+            pinned_version = planned.get(row.skill_id)
+            version_row = (
+                await get_skill_version(session, pinned_version) if pinned_version else None
+            )
+            if version_row is None or version_row.skill_id != row.skill_id:
+                return ToolResult(
+                    output=f"Skill '{row.skill_id}' is not available in this turn.",
+                    is_error=True,
+                    metadata={"code": "package_skill_not_planned"},
+                )
+        else:
+            version_row = await resolve_current_skill_version(session, row)
         if expected_version_id is not None:
             from cognis.store.queries import get_skill_version
 
@@ -1315,15 +1384,15 @@ async def _handle_skill_versions(
     session_factory: Any, user_email: str, arguments: dict[str, Any]
 ) -> ToolResult:
     from cognis import json_codec as json
-    from cognis.store.queries import get_skill_scoped, list_skill_versions
+    from cognis.core.skill_access import list_readable_skills
+    from cognis.store.queries import list_skill_versions
 
     skill_id = str(arguments.get("skill_id", "")).strip()
     if not skill_id:
         return ToolResult(output="skill_id is required", is_error=True)
 
     async with session_factory() as session:
-        row = await get_skill_scoped(session, skill_id, owner_email=user_email)
-        if row is None:
+        if not await list_readable_skills(session, actor_email=user_email, skill_id=skill_id):
             return ToolResult(output=f"Skill '{skill_id}' not found", is_error=True)
         versions = await list_skill_versions(session, skill_id)
         payload = []
@@ -2043,6 +2112,58 @@ async def _handle_skill_asset_delete(
     )
 
 
+async def _handle_skill_share(
+    session_factory: Any, user_email: str, arguments: dict[str, Any]
+) -> ToolResult:
+    from cognis import json_codec as json
+    from cognis.core.skill_sharing import (
+        SkillSharingError,
+        add_skill_share,
+        list_skill_shares,
+        remove_skill_share,
+    )
+    from cognis.core.tool_arguments import validate_tool_arguments
+    from cognis.models.tool import tool_input_schema
+
+    validation_error = validate_tool_arguments(
+        SKILL_SHARE_TOOL.name, arguments, schema=tool_input_schema(SKILL_SHARE_TOOL)
+    )
+    if validation_error is not None:
+        return ToolResult(
+            output=json.dumps(validation_error.as_tool_result()),
+            is_error=True,
+            metadata={"code": "invalid_tool_arguments"},
+        )
+    action = arguments["action"]
+    skill_id = str(arguments["skill_id"]).strip()
+    async with session_factory() as session:
+        try:
+            if action == "list":
+                shares = await list_skill_shares(session, skill_id, user_email)
+                return ToolResult(
+                    output=json.dumps(
+                        {"shares": [share.model_dump(mode="json") for share in shares]}
+                    )
+                )
+            if action == "add":
+                audience_type = arguments.get("audience_type")
+                if not audience_type:
+                    return ToolResult(output="audience_type is required for add", is_error=True)
+                share = await add_skill_share(
+                    session, skill_id, audience_type, arguments.get("audience_id"), user_email
+                )
+                await session.commit()
+                return ToolResult(output=json.dumps({"share": share.model_dump(mode="json")}))
+            share_id = str(arguments.get("share_id") or "").strip()
+            if not share_id:
+                return ToolResult(output="share_id is required for remove", is_error=True)
+            await remove_skill_share(session, skill_id, share_id, user_email)
+            await session.commit()
+            return ToolResult(output=json.dumps({"removed": share_id}))
+        except SkillSharingError as exc:
+            return ToolResult(output=f"{exc.code}: {exc}", is_error=True)
+
+
 async def _handle_skill_delete(
     session_factory: Any, user_email: str, arguments: dict[str, Any]
 ) -> ToolResult:
@@ -2219,8 +2340,8 @@ async def _handle_skill_export(
     *,
     artifact_store: Any | None,
 ) -> ToolResult:
+    from cognis.core.skill_access import list_readable_skills
     from cognis.models.skill import SkillExportData
-    from cognis.store.queries import get_skill_scoped
     from cognis.tools.skill_parser import export_cognis_yaml, export_skill_md
 
     if artifact_store is None:
@@ -2235,9 +2356,10 @@ async def _handle_skill_export(
         return ToolResult(output="Unsupported export format", is_error=True)
 
     async with session_factory() as session:
-        row = await get_skill_scoped(session, skill_id, owner_email=user_email)
-        if row is None:
+        rows = await list_readable_skills(session, actor_email=user_email, skill_id=skill_id)
+        if not rows:
             return ToolResult(output=f"Skill '{skill_id}' not found", is_error=True)
+        row = rows[0]
 
         version_row = await resolve_current_skill_version(session, row)
         asset_manifest: list[SkillAssetRef] = []

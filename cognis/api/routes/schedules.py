@@ -23,9 +23,10 @@ from cognis.api.models import (
 from cognis.api.serializers import agent_to_response
 from cognis.core.agent_profiles import resolve_agent_profile
 from cognis.core.schedule_management import (
-    next_fire_for_update,
-    timing_changed,
+    delete_user_schedule,
+    schedule_update_committed,
     validated_trigger_lineages,
+    write_schedule_update,
 )
 from cognis.core.step_profile_management import require_step_profile
 from cognis.core.workflow_management import (
@@ -39,7 +40,6 @@ from cognis.models.workflow import CompletionDeliveryPolicy
 from cognis.store.document_locks import ContentUnavailableError
 from cognis.store.queries import (
     create_schedule,
-    delete_schedule,
     get_agent,
     get_latest_schedule_task_runs,
     get_project,
@@ -375,9 +375,10 @@ async def create_schedule_route(
         try:
             await get_attached_skill_workflow_source(
                 session_factory=request.app.state.session_factory,
-                owner_email=agent.owner_email,
+                owner_email=user.email,
                 agent=agent,
                 skill_id=body.skill_id,
+                project_id=body.project_id,
             )
         except ValueError as exc:
             message = str(exc)
@@ -587,9 +588,10 @@ async def update_schedule_route(
             try:
                 await get_attached_skill_workflow_source(
                     session_factory=request.app.state.session_factory,
-                    owner_email=agent.owner_email,
+                    owner_email=user.email,
                     agent=agent,
                     skill_id=existing.skill_id,
+                    project_id=effective_project_id,
                 )
             except ValueError as exc:
                 message = str(exc)
@@ -610,25 +612,6 @@ async def update_schedule_route(
             del fields["precheck"]  # null leaves the setting unchanged
         if "trigger_lineages" in fields and fields["trigger_lineages"] is None:
             del fields["trigger_lineages"]
-        try:
-            fields["trigger_lineages"] = await validated_trigger_lineages(
-                db,
-                fields.get("trigger_lineages", existing.trigger_lineages),
-                schedule_type=body.schedule_type or existing.schedule_type,
-                precheck=bool(fields.get("precheck", existing.precheck)),
-                owner_email=user.email,
-                agent_id=body.agent_id or existing.agent_id,
-            )
-        except ValueError as exc:
-            raise api_exception(400, "validation_error", str(exc)) from exc
-        if fields.get("enabled") is False:
-            fields["disabled_reason"] = "disabled_by_user"
-        elif fields.get("enabled") is True:
-            fields["disabled_reason"] = None
-            fields["consecutive_errors"] = 0
-            fields["consecutive_check_errors"] = 0
-        if body.agent_id is not None and "agent_profile_id" not in body.model_fields_set:
-            fields["agent_profile_id"] = None
         if body.skill_id is not None:
             agent_id = body.agent_id or existing.agent_id
             agent = await request.app.state.agent_registry.get(agent_id, owner_email=user.email)
@@ -637,9 +620,10 @@ async def update_schedule_route(
             try:
                 await get_attached_skill_workflow_source(
                     session_factory=request.app.state.session_factory,
-                    owner_email=agent.owner_email,
+                    owner_email=user.email,
                     agent=agent,
                     skill_id=body.skill_id,
+                    project_id=effective_project_id,
                 )
             except ValueError as exc:
                 message = str(exc)
@@ -659,28 +643,19 @@ async def update_schedule_route(
             task_template = dict(fields.get("task_template") or existing.task_template or {})
             task_template["session_policy"] = body.session_policy.model_dump()
             fields["task_template"] = task_template
-        if not fields:
-            return _row_to_response(
-                existing,
-                await _load_latest_task_run(request, schedule_id, created_by=user.email),
-            )
-
-        if timing_changed(existing, fields):
-            fields["next_fire_at"] = next_fire_for_update(existing, fields)
         try:
-            row = await update_schedule(db, schedule_id, **fields)
+            row = await write_schedule_update(db, existing, fields, owner_email=user.email)
         except ValueError as exc:
             raise api_exception(400, "validation_error", str(exc)) from exc
         await db.commit()
 
-    # The edit committed its next fire; the timer only needs to re-evaluate.
-    scheduler = getattr(request.app.state, "scheduler", None)
-    if scheduler is not None:
-        scheduler.wake()
-    if fields.get("enabled") is False:
-        await request.app.state.notification_service.resolve_schedule_action(
-            schedule_id, user_email=user.email, reason="schedule_decommissioned"
-        )
+    await schedule_update_committed(
+        scheduler=getattr(request.app.state, "scheduler", None),
+        notification_service=request.app.state.notification_service,
+        schedule_id=schedule_id,
+        owner_email=user.email,
+        disabled=fields.get("enabled") is False,
+    )
 
     return _row_to_response(
         row,
@@ -697,24 +672,23 @@ async def delete_schedule_route(
     user = require_current_user(request)
     forbid_mutation_for_viewer(request)
 
-    async with request.app.state.session_factory() as db:
-        existing = await get_schedule(db, schedule_id)
-        if existing is None or existing.created_by != user.email:
-            raise api_exception(404, "schedule_not_found", "Schedule not found")
+    async def check(db: Any, existing: Any) -> None:
         agent = await get_agent(db, existing.agent_id)
         if agent is None:
             raise api_exception(404, "agent_not_found", "Agent not found")
         await check_agent_access(request, agent, required="use", project_id=existing.project_id)
-        await delete_schedule(db, schedule_id)
-        await db.commit()
-    await request.app.state.notification_service.resolve_schedule_action(
-        schedule_id, user_email=user.email, reason="schedule_deleted"
-    )
 
-    # Notify scheduler
-    scheduler = getattr(request.app.state, "scheduler", None)
-    if scheduler is not None:
-        scheduler.wake()
+    try:
+        await delete_user_schedule(
+            session_factory=request.app.state.session_factory,
+            scheduler=getattr(request.app.state, "scheduler", None),
+            notification_service=request.app.state.notification_service,
+            owner_email=user.email,
+            schedule_id=schedule_id,
+            check=check,
+        )
+    except LookupError as exc:
+        raise api_exception(404, "schedule_not_found", "Schedule not found") from exc
 
 
 @router.post("/api/v1/schedules/{schedule_id}/trigger", response_model=ScheduleTriggerResponse)

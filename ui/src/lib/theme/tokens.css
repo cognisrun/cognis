@@ -155,6 +155,7 @@
   --color-syntax-punctuation: var(--color-secondary);
   --color-scrim: 2 6 23;
   --shadow-card: 0 12px 32px -20px rgb(20 40 50 / 0.22), 0 0 0 1px rgb(20 40 50 / 0.05);
+  --shadow-surface: 0 1px 2px rgb(var(--color-foreground) / 0.05), 0 6px 18px -8px rgb(var(--color-foreground) / 0.14);
   --shadow-overlay: 0 20px 60px -20px rgb(20 40 50 / 0.28);
   --theme-void: rgb(var(--color-canvas));
   --theme-obsidian: rgb(var(--color-chrome));
@@ -227,6 +228,7 @@
   --color-fuchsia-subtle: 74 4 78;
   --color-fuchsia-border: 192 38 211;
   --shadow-card: 0 18px 48px -24px rgb(2 6 23 / 0.6), 0 0 0 1px rgb(56 189 248 / 0.05);
+  --shadow-surface: 0 1px 2px color-mix(in srgb, black 30%, transparent), 0 8px 24px -10px color-mix(in srgb, black 50%, transparent);
   --shadow-overlay: 0 24px 64px -20px rgb(0 0 0 / 0.65);
 }
 

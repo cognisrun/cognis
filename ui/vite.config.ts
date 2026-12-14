@@ -20,7 +20,10 @@ export default defineConfig({
   })],
   server: {
     fs: {
-      allow: [fileURLToPath(new URL('../docs', import.meta.url))]
+      allow: [
+        fileURLToPath(new URL('../docs', import.meta.url)),
+        fileURLToPath(new URL('../cognis/rendering/assets/custom-library-pins.json', import.meta.url)),
+      ]
     },
     proxy: {
       '/api': {

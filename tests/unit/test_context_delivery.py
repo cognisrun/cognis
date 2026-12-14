@@ -541,7 +541,7 @@ class _Turns:
         )
         await self.store.record_events(
             events=[SessionEvent(type="assistant_message", data={"content": response})],
-            idempotency_key=f"response_{turn_id}",
+            idempotency_key=f"response_{turn_id}_{len(self.store.events)}",
         )
         return _anthropic_wire([*result.messages, {"role": "assistant", "content": response}])
 
@@ -605,10 +605,11 @@ async def test_follow_up_notices_stay_turn_local_while_the_setting_is_off(
 
 
 @pytest.mark.asyncio
-async def test_task_control_context_never_outlives_its_turn(replay_setting) -> None:
-    """Task-control snapshots and interruption recovery are refreshed per turn
-    and are not transcript history."""
-    await replay_setting.set_enabled(True)
+async def test_turn_local_context_keeps_its_wire_place_in_later_turns(replay_setting) -> None:
+    """Production: an interruption-recovery notice that every request of its turn
+    carried was missing from the next turn's replay, so every later message moved
+    up and the provider cache was rewritten from there. Later turns now extend the
+    previous turn's last request byte for byte and read the notice as history."""
     turns = await _Turns.start(replay_setting)
     recovery = "The previous attempt of this same turn was interrupted because shutdown."
 
@@ -622,22 +623,88 @@ async def test_task_control_context_never_outlives_its_turn(replay_setting) -> N
             "2026-01-01T09:00:00Z",
             prior_context=[*snapshot(1), {"role": "system", "content": recovery}],
         )
-        assert _count(_anthropic_wire(first.messages), "state 1") == 1
-        await turns.deliver("turn_1", first, "Running.")
+        live_1 = await turns.deliver("turn_1", first, "Running.")
+
+        resumed = await turns.user(
+            "turn_1",
+            "Status?",
+            "2026-01-01T09:00:00Z",
+            prior_context=[*snapshot(1), {"role": "system", "content": recovery}],
+        )
+        assert _anthropic_wire(resumed.messages)[: len(live_1)] == live_1
+        assert not [i for i in resumed.audit_messages if i["source"] == "workflow_step_context"]
 
         second = await turns.user(
             "turn_2", "And now?", "2026-01-01T10:00:00Z", prior_context=snapshot(2)
         )
-        wire_2 = _anthropic_wire(second.messages)
-        await turns.deliver("turn_2", second, "Still running.")
+        assert _anthropic_wire(second.messages)[: len(live_1)] == live_1
+        live_2 = await turns.deliver("turn_2", second, "Still running.")
 
         third = await turns.user("turn_3", "Done?", "2026-01-01T11:00:00Z")
     finally:
         await turns.aclose()
 
-    assert [_count(wire_2, text) for text in ("state 2", "state 1", recovery)] == [1, 0, 0]
     wire_3 = _anthropic_wire(third.messages)
-    assert [_count(wire_3, text) for text in ("state 1", "state 2", recovery)] == [0, 0, 0]
+    assert wire_3[: len(live_2)] == live_2
+    assert [_count(wire_3, text) for text in ("state 1", "state 2", recovery)] == [1, 1, 1]
+    assert _count(wire_3, "Turn-local context: applies only to its associated user request.") == 3
+
+
+@pytest.mark.asyncio
+async def test_resumed_turn_appends_a_changed_snapshot_after_the_delivered_ones(
+    replay_setting,
+) -> None:
+    """A snapshot that changes back on a later resume of the same turn is the
+    current one again; earlier deliveries keep their bytes."""
+    turns = await _Turns.start(replay_setting)
+
+    def snapshot(priority: str) -> list[dict]:
+        return [{"role": "system", "content": f"<task_control>{priority}</task_control>"}]
+
+    async def resume(priority: str):
+        return await turns.user(
+            "turn_1", "Status?", "2026-01-01T09:00:00Z", prior_context=snapshot(priority)
+        )
+
+    def notices(wire: list[dict]) -> list[str]:
+        return [_text(m) for m in wire if "<task_control>" in _text(m)]
+
+    try:
+        live_a = await turns.deliver("turn_1", await resume("normal"), "Running.")
+        live_b = await turns.deliver("turn_1", await resume("high"), "Raised.")
+        again = await resume("normal")
+    finally:
+        await turns.aclose()
+
+    final = notices(_anthropic_wire(again.messages))
+    assert final[:2] == notices(live_b) == [*notices(live_a), final[1]]
+    assert [("normal" in n, "high" in n) for n in final] == [
+        (True, False),
+        (False, True),
+        (True, False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_turn_local_context_stays_in_its_turn_while_the_setting_is_off(
+    replay_setting,
+) -> None:
+    await replay_setting.set_enabled(False)
+    turns = await _Turns.start(replay_setting)
+    try:
+        first = await turns.user(
+            "turn_1",
+            "Status?",
+            "2026-01-01T09:00:00Z",
+            prior_context=[{"role": "system", "content": "<task_control>state 1</task_control>"}],
+        )
+        assert _count(_anthropic_wire(first.messages), "state 1") == 1
+        await turns.deliver("turn_1", first, "Running.")
+        second = await turns.user("turn_2", "And now?", "2026-01-01T10:00:00Z")
+    finally:
+        await turns.aclose()
+
+    assert _count(_anthropic_wire(second.messages), "state 1") == 0
 
 
 @pytest.mark.asyncio

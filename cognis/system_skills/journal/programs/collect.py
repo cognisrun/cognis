@@ -9,7 +9,8 @@
 # below the guardrail limit whatever the checks return together. Statements are
 # keyed by item id, guarded by state and write only on real change, so an
 # unchanged check or tick publishes no revision (last_run_at marks the last
-# status change, not every run) and a rebase replays correctly. No temp tables
+# run that wrote or changed the status, not every run) and a rebase replays
+# correctly. No temp tables
 # and no ON CONFLICT: the same batch runs on DuckDB and DuckLake.
 #
 # A check runs with the collector's authority, but anyone who can write the
@@ -34,6 +35,12 @@ journal = inputs["journal"]
 sources = {"j": journal}
 
 _PLACEHOLDER = re.compile(r"\{now(?:([+-])(\d+)([hd]))?\}")
+# {exclude:gmail}: the gmail exclude rules of j.source_rules as Gmail search terms.
+EXCLUDE_GMAIL = "{exclude:gmail}"
+GMAIL_EXCLUDES = (
+    "SELECT coalesce(string_agg(' -' || key, '' ORDER BY key), '') AS terms "
+    "FROM j.source_rules WHERE source = 'gmail' AND policy = 'exclude'"
+)
 _CHECK_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 # Tools that are not read-only as a whole: the argument and values that select a read.
 READ_OPERATIONS = {"manage_schedules": ("action", {"list", "status"})}
@@ -79,8 +86,9 @@ ITEM_COLUMNS = (
 )
 
 
-def expand(value):
-    """Replace {now}, {now+8d}, {now-3h} in string arguments with UTC RFC 3339 times."""
+def expand(value, excludes=""):
+    """Replace {now}, {now+8d}, {now-3h} in string arguments with UTC RFC 3339 times
+    and {exclude:gmail} with the exclude search terms."""
     if isinstance(value, str):
 
         def repl(m):
@@ -91,11 +99,11 @@ def expand(value):
                 t = t + delta if m.group(1) == "+" else t - delta
             return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        return _PLACEHOLDER.sub(repl, value)
+        return _PLACEHOLDER.sub(repl, value).replace(EXCLUDE_GMAIL, excludes)
     if isinstance(value, dict):
-        return {k: expand(v) for k, v in value.items()}
+        return {k: expand(v, excludes) for k, v in value.items()}
     if isinstance(value, list):
-        return [expand(v) for v in value]
+        return [expand(v, excludes) for v in value]
     return value
 
 
@@ -163,6 +171,11 @@ def check_statements(check):
         # A one-shot watch stops after its first hit.
         "UPDATE j.checks SET enabled = false, last_status = 'fired', last_run_at = now() "
         f"WHERE id = '{cid}' AND one_shot AND enabled AND EXISTS (SELECT 1 FROM {t} t)"
+    )
+    stmts.append(
+        # A run that wrote items logged them in events with this batch's time.
+        f"UPDATE j.checks SET last_run_at = now() WHERE id = '{cid}' "
+        "AND EXISTS (SELECT 1 FROM j.events WHERE ts = now())"
     )
     return stmts
 
@@ -274,6 +287,11 @@ while True:
     if not page.data.get("truncated"):
         break
 
+gmail_excludes = ""
+if any(EXCLUDE_GMAIL in json.dumps(check["args"]) for check in due_checks):
+    rules = await cognis.tools.data_sql(sources=sources, sql=GMAIL_EXCLUDES)
+    gmail_excludes = rules.data["rows"][0]["terms"]
+
 
 async def read_call(tool, args):
     """The check's tool, refused unless this call is a read."""
@@ -330,7 +348,7 @@ for check in due_checks:
         fields = args.pop("_fields", None)
         empty_pattern = args.pop("_empty_pattern", None)
         # checks.tool is a canonical tool ID (or a callable name of older checks).
-        result = await (await read_call(check["tool"], args))(**expand(args))
+        result = await (await read_call(check["tool"], args))(**expand(args, gmail_excludes))
         data = result.data
         # A cut-off answer is not the full set: apply it, but drop nothing.
         check["incomplete"] = bool(result.truncated)

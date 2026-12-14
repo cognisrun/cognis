@@ -7,6 +7,7 @@ import base64
 from typing import Any
 
 from fastapi import APIRouter, Request
+from sqlalchemy import select
 
 from cognis.api.common import (
     api_exception,
@@ -22,12 +23,22 @@ from cognis.api.models import (
     SkillImportRequest,
     SkillPatchRequest,
     SkillResponse,
+    SkillShareCreateRequest,
     SkillUpdateRequest,
     SkillVersionResponse,
 )
+from cognis.core.packages.pins import resolve_package_skills
+from cognis.core.skill_access import skill_visibility_clause
+from cognis.core.skill_sharing import (
+    SkillSharingError,
+    add_skill_share,
+    list_skill_shares,
+    remove_skill_share,
+)
 from cognis.core.system_skills import get_system_skill_default
 from cognis.logging import get_logger
-from cognis.models.skill import ImportProvenance, SkillExportData
+from cognis.models.skill import ImportProvenance, SkillExportData, SkillShare
+from cognis.store.models import SkillRow, SkillVersionRow
 from cognis.store.queries import (
     create_skill,
     delete_skill,
@@ -35,7 +46,6 @@ from cognis.store.queries import (
     get_next_version_number,
     get_skill_scoped,
     list_skill_versions,
-    list_skills,
     reset_skill_to_defaults,
     set_current_version,
     set_current_version_if_matches,
@@ -225,9 +235,19 @@ def _resolve_attach_to_all_agents(
     return bool(legacy) if legacy is not None else False
 
 
-async def _load_skill_response(request: Request, session: Any, row: Any) -> SkillResponse:
+async def _reader_version(session: Any, row: Any, pins: dict[str, str]) -> Any:
+    """The version a reader sees: a package skill's pinned release, else the head."""
+    if row.package_id is not None:
+        return await session.get(SkillVersionRow, pins[row.skill_id])
+    return await resolve_current_skill_version(session, row)
+
+
+async def _load_skill_response(
+    request: Request, session: Any, row: Any, pins: dict[str, str] | None = None
+) -> SkillResponse:
+    """``pins`` comes from ``_readable_skills``; writers of their own skills omit it."""
     artifact_store = request.app.state.artifact_store
-    version_row = await resolve_current_skill_version(session, row)
+    version_row = await _reader_version(session, row, pins or {})
     asset_refs = []
     if version_row is not None:
         asset_refs = await load_skill_asset_refs(
@@ -318,23 +338,57 @@ def _export_warnings(format_name: str, export_data: SkillExportData) -> list[str
     return warnings
 
 
+async def _readable_skills(
+    session: Any, user_email: str, *, project_id: str | None, skill_id: str | None = None
+) -> tuple[list[SkillRow], dict[str, str]]:
+    """Skills the person may read, and the version each package skill is pinned to.
+
+    ``project_id`` adds that project's shared skills. A package skill is readable
+    only in the release the person resolves to, never at the row's head.
+    """
+    visible = await skill_visibility_clause(
+        session, actor_email=user_email, work_project_id=project_id
+    )
+    stmt = select(SkillRow).where(visible).order_by(SkillRow.name)
+    if skill_id is not None:
+        stmt = stmt.where(SkillRow.skill_id == skill_id)
+    return await resolve_package_skills(
+        session,
+        list((await session.scalars(stmt)).all()),
+        reader=user_email,
+        work_project_id=project_id,
+        configured=None,
+    )
+
+
+async def _readable_skill(
+    session: Any, user_email: str, skill_id: str, *, project_id: str | None = None
+) -> tuple[SkillRow, dict[str, str]]:
+    rows, pins = await _readable_skills(
+        session, user_email, project_id=project_id, skill_id=skill_id
+    )
+    if not rows:
+        raise api_exception(404, "not_found", "Skill not found")
+    return rows[0], pins
+
+
 @router.get("/api/v1/skills", response_model=list[SkillResponse])
-async def list_skills_route(request: Request) -> list[SkillResponse]:
+async def list_skills_route(request: Request, project_id: str | None = None) -> list[SkillResponse]:
     user = require_current_user(request)
     async with request.app.state.session_factory() as session:
-        rows = await list_skills(session, owner_email=user.email)
-        responses = [await _load_skill_response(request, session, row) for row in rows]
+        rows, pins = await _readable_skills(session, user.email, project_id=project_id)
+        responses = [await _load_skill_response(request, session, row, pins) for row in rows]
     return responses
 
 
 @router.get("/api/v1/skills/{skill_id}", response_model=SkillResponse)
-async def get_skill_route(request: Request, skill_id: str) -> SkillResponse:
+async def get_skill_route(
+    request: Request, skill_id: str, project_id: str | None = None
+) -> SkillResponse:
     user = require_current_user(request)
     async with request.app.state.session_factory() as session:
-        row = await get_skill_scoped(session, skill_id, owner_email=user.email)
-        if row is None:
-            raise api_exception(404, "not_found", "Skill not found")
-        return await _load_skill_response(request, session, row)
+        row, pins = await _readable_skill(session, user.email, skill_id, project_id=project_id)
+        return await _load_skill_response(request, session, row, pins)
 
 
 @router.post("/api/v1/skills", response_model=SkillResponse, status_code=201)
@@ -896,7 +950,7 @@ async def reset_skill_route(request: Request, skill_id: str) -> SkillResponse:
         row = await get_skill_scoped(session, skill_id, owner_email=user.email)
         if row is None:
             raise api_exception(404, "not_found", "Skill not found")
-        if not row.is_system:
+        if not row.is_system or row.package_id is not None:
             raise api_exception(403, "forbidden", "Only system skills can be reset")
         defaults = get_system_skill_default(skill_id)
         if defaults is None:
@@ -1027,13 +1081,17 @@ async def reset_skill_route(request: Request, skill_id: str) -> SkillResponse:
 
 
 @router.get("/api/v1/skills/{skill_id}/versions", response_model=list[SkillVersionResponse])
-async def list_skill_versions_route(request: Request, skill_id: str) -> list[SkillVersionResponse]:
+async def list_skill_versions_route(
+    request: Request, skill_id: str, project_id: str | None = None
+) -> list[SkillVersionResponse]:
     user = require_current_user(request)
     async with request.app.state.session_factory() as session:
-        row = await get_skill_scoped(session, skill_id, owner_email=user.email)
-        if row is None:
-            raise api_exception(404, "not_found", "Skill not found")
-        versions = await list_skill_versions(session, skill_id)
+        row, pins = await _readable_skill(session, user.email, skill_id, project_id=project_id)
+        versions = (
+            [await _reader_version(session, row, pins)]
+            if row.package_id is not None
+            else await list_skill_versions(session, skill_id)
+        )
         return [
             _version_to_response(
                 version,
@@ -1054,6 +1112,7 @@ async def list_skill_versions_route(request: Request, skill_id: str) -> list[Ski
 async def decompose_skill_preview_route(
     request: Request,
     skill_id: str,
+    project_id: str | None = None,
 ) -> SkillDecompositionPreviewResponse:
     user = require_current_user(request)
     from cognis.core.workflow_composition import decompose_skill_material
@@ -1063,10 +1122,8 @@ async def decompose_skill_preview_route(
         raise api_exception(503, "service_unavailable", "LLM provider is not available")
 
     async with request.app.state.session_factory() as session:
-        row = await get_skill_scoped(session, skill_id, owner_email=user.email)
-        if row is None:
-            raise api_exception(404, "not_found", "Skill not found")
-        version_row = await resolve_current_skill_version(session, row)
+        row, pins = await _readable_skill(session, user.email, skill_id, project_id=project_id)
+        version_row = await _reader_version(session, row, pins)
         instructions = version_row.instructions if version_row is not None else row.instructions
         tools = (
             _coerce_tools_list(version_row.tools if version_row is not None else row.tools) or []
@@ -1270,15 +1327,14 @@ async def export_skill_route(
     request: Request,
     skill_id: str,
     format: str = "skill_md",
+    project_id: str | None = None,
 ) -> SkillExportResponse:
     user = require_current_user(request)
     if format not in {"skill_md", "cognis_yaml", "cognis_package"}:
         raise api_exception(400, "validation_error", "Unsupported export format")
     async with request.app.state.session_factory() as session:
-        row = await get_skill_scoped(session, skill_id, owner_email=user.email)
-        if row is None:
-            raise api_exception(404, "not_found", "Skill not found")
-        version_row = await resolve_current_skill_version(session, row)
+        row, pins = await _readable_skill(session, user.email, skill_id, project_id=project_id)
+        version_row = await _reader_version(session, row, pins)
         asset_refs: list[Any] = []
         asset_bytes: dict[str, bytes] = {}
         if version_row is not None:
@@ -1352,3 +1408,42 @@ async def export_skill_route(
         filename=filename,
         warnings=warnings,
     )
+
+
+@router.get("/api/v1/skills/{skill_id}/shares", response_model=list[SkillShare])
+async def list_skill_shares_route(request: Request, skill_id: str) -> list[SkillShare]:
+    user = require_current_user(request)
+    async with request.app.state.session_factory() as session:
+        try:
+            return await list_skill_shares(session, skill_id, user.email)
+        except SkillSharingError as exc:
+            raise api_exception(exc.status, exc.code, str(exc)) from exc
+
+
+@router.post("/api/v1/skills/{skill_id}/shares", response_model=SkillShare)
+async def add_skill_share_route(
+    request: Request, skill_id: str, body: SkillShareCreateRequest
+) -> SkillShare:
+    forbid_mutation_for_viewer(request)
+    user = require_current_user(request)
+    async with request.app.state.session_factory() as session:
+        try:
+            share = await add_skill_share(
+                session, skill_id, body.audience_type, body.audience_id, user.email
+            )
+        except SkillSharingError as exc:
+            raise api_exception(exc.status, exc.code, str(exc)) from exc
+        await session.commit()
+    return share
+
+
+@router.delete("/api/v1/skills/{skill_id}/shares/{share_id}", status_code=204)
+async def remove_skill_share_route(request: Request, skill_id: str, share_id: str) -> None:
+    forbid_mutation_for_viewer(request)
+    user = require_current_user(request)
+    async with request.app.state.session_factory() as session:
+        try:
+            await remove_skill_share(session, skill_id, share_id, user.email)
+        except SkillSharingError as exc:
+            raise api_exception(exc.status, exc.code, str(exc)) from exc
+        await session.commit()

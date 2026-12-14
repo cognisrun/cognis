@@ -1,4 +1,4 @@
-const tabs = new Set(['overview', 'conversations', 'tasks', 'schedules', 'agents', 'resources', 'knowledge', 'settings', 'sharing']);
+const tabs = new Set(['overview', 'conversations', 'tasks', 'schedules', 'agents', 'resources', 'knowledge', 'skills', 'apps', 'settings', 'sharing']);
 const key = (email: string) => `cognis.projects.lastOpened:${email}`;
 
 /** Store only project identity and tab, never arbitrary URLs or modal contents. */

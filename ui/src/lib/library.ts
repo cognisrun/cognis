@@ -73,6 +73,8 @@ export interface LibraryItem {
   recording?: RecordingSummary | null;
   /** The deliverable's identity icon; it replaces the type icon or thumbnail. */
   icon?: DeliverableIcon | null;
+  /** Exact reads only: the app configuration the reader can open whose entry document this is. */
+  app_configuration_id?: string | null;
 }
 export type LibrarySharing = 'project' | 'people' | 'link';
 export type LibraryGroupBy = 'project' | 'conversation' | 'run' | 'agent' | 'format';

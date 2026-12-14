@@ -3,22 +3,45 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any
 
+import sqlalchemy as sa
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.management import (
     count_active_task_references_for_workflow,
     validate_workflow_definition,
 )
-from cognis.models.workflow import StepDefinition
+from cognis.models.workflow import StepDefinition, Workflow, canonical_workflow_digest
+from cognis.store.models import WorkflowRow
 from cognis.store.queries import (
     create_workflow,
     delete_workflow,
-    get_skill_scoped,
     get_workflow,
     update_workflow,
 )
+
+WorkflowFence = Callable[[AsyncSession], Awaitable[None]]
+# Workflows app setups create (docs/specs/apps-store.md, B1); nothing else may use it.
+PACKAGE_WORKFLOW_PREFIX = "pkg-"
+
+
+class WorkflowDigestConflict(ValueError):
+    """The stored definition is not the one the caller read (``expected_digest``)."""
+
+    def __init__(self, current: str) -> None:
+        super().__init__(
+            "Workflow changed since it was read; read it again and retry. "
+            f"Current definition_digest: {current}"
+        )
+        self.current = current
+
+
+def workflow_definition_digest(definition: dict[str, Any]) -> str:
+    """Digest of a stored definition, as ``WorkflowResponse.definition_digest`` reports it."""
+    return canonical_workflow_digest(Workflow.model_validate(definition))
 
 
 class SkillWorkflowSource(BaseModel):
@@ -89,12 +112,14 @@ async def get_skill_workflow_source(
 ) -> SkillWorkflowSource:
     """Load a decomposed skill visible to the user as a workflow source."""
 
+    from cognis.core.skill_access import list_readable_skills
     from cognis.tools.skill_service import resolve_current_skill_version
 
     async with session_factory() as session:
-        row = await get_skill_scoped(session, skill_id, owner_email=owner_email)
-        if row is None:
+        rows = await list_readable_skills(session, actor_email=owner_email, skill_id=skill_id)
+        if not rows:
             raise ValueError("Skill not found")
+        row = rows[0]
         version_row = await resolve_current_skill_version(session, row)
         instructions = version_row.instructions if version_row is not None else row.instructions
         steps = [
@@ -123,8 +148,13 @@ async def get_attached_skill_workflow_source(
     owner_email: str,
     agent: Any,
     skill_id: str,
+    project_id: str | None,
 ) -> SkillWorkflowSource:
-    """Load a decomposed skill only if it is attached to the agent."""
+    """Load a decomposed skill only if it is attached to the agent.
+
+    ``owner_email`` is the person the work runs for and ``project_id`` its
+    project; both decide which skills that person may use with the agent.
+    """
 
     from cognis.tools.skills import resolve_skills_for_agent
 
@@ -133,6 +163,7 @@ async def get_attached_skill_workflow_source(
             session,
             agent,
             owner_email=owner_email,
+            project_id=project_id,
         )
     for skill in resolved_skills.skills:
         if skill.skill_id != skill_id:
@@ -242,10 +273,20 @@ async def create_user_workflow(
     owner_email: str,
     payload: dict[str, Any],
     allow_ephemeral: bool = False,
+    fence: WorkflowFence | None = None,
+    package_workflow: bool = False,
 ) -> Any:
-    """Create a user-owned workflow after validation."""
+    """Create a user-owned workflow after validation.
+
+    ``fence(session)`` runs in the creating transaction right after the insert, so it
+    can read the new row, and may raise to abort the creation. IDs starting with
+    ``pkg-`` are reserved for the workflows app setups create (``package_workflow``),
+    so such an ID always names one an app made.
+    """
 
     workflow_id = payload.get("workflow_id") or f"wf_{uuid.uuid4().hex[:12]}"
+    if str(workflow_id).startswith(PACKAGE_WORKFLOW_PREFIX) and not package_workflow:
+        raise ValueError("Workflow IDs starting with pkg- are reserved for apps")
     definition = {
         "workflow_id": workflow_id,
         "name": payload["name"],
@@ -279,6 +320,8 @@ async def create_user_workflow(
             owner_email=owner_email,
             lifecycle=str(definition.get("lifecycle", "persistent")),
         )
+        if fence is not None:
+            await fence(session)
         await session.commit()
         await session.refresh(row)
         return row
@@ -293,6 +336,8 @@ async def update_user_workflow(
     allow_ephemeral: bool = False,
     editing_agent_id: str | None = None,
     editor_origin: str | None = None,
+    expected_digest: str | None = None,
+    fence: WorkflowFence | None = None,
 ) -> Any:
     """Update a user-owned workflow after validation and active-run checks.
 
@@ -300,6 +345,10 @@ async def update_user_workflow(
     and schedule that references the workflow: ``editor_origin`` of
     ``owner_delegated`` keeps granting dependents granting and names the agent,
     anything else demotes them to ``agent_composed``.
+
+    ``expected_digest`` is a compare-and-set on the stored definition, checked
+    under the row lock: a different digest raises :class:`WorkflowDigestConflict`
+    and writes nothing. ``fence(session)`` runs in the same transaction.
     """
 
     async with session_factory() as session:
@@ -317,10 +366,23 @@ async def update_user_workflow(
         raise ValueError("Cannot modify a workflow referenced by active tasks")
 
     async with session_factory() as session:
-        # Locked so concurrent step patches cannot both read the same definition
-        # and lose one edit.
+        if fence is not None:
+            await fence(session)
+        # Write-locked before it is read, so concurrent edits cannot both build on
+        # the same definition and lose one: a no-op write takes the row lock on
+        # PostgreSQL and the database write lock on SQLite, which ignores FOR UPDATE.
+        await session.execute(
+            sa.update(WorkflowRow)
+            .where(WorkflowRow.workflow_id == workflow_id)
+            .values(workflow_id=WorkflowRow.workflow_id)
+            .execution_options(synchronize_session=False)
+        )
         row = await get_workflow(session, workflow_id, for_update=True)
         assert row is not None
+        if expected_digest is not None:
+            current = workflow_definition_digest(dict(row.definition or {}))
+            if current != expected_digest:
+                raise WorkflowDigestConflict(current)
         definition = dict(row.definition or {})
         step_patches = payload.get("step_patches")
         payload = {key: value for key, value in payload.items() if key != "step_patches"}
@@ -470,8 +532,12 @@ async def delete_user_workflow(
     session_factory: Any,
     workflow_id: str,
     owner_email: str,
+    fence: WorkflowFence | None = None,
 ) -> bool:
-    """Delete a user-owned workflow if it is safe to do so."""
+    """Delete a user-owned workflow if it is safe to do so.
+
+    ``fence(session)`` runs in the deleting transaction and may raise to keep it.
+    """
 
     async with session_factory() as session:
         row = await get_workflow(session, workflow_id)
@@ -488,6 +554,8 @@ async def delete_user_workflow(
         raise ValueError("Cannot delete a workflow referenced by active tasks")
 
     async with session_factory() as session:
+        if fence is not None:
+            await fence(session)
         ok = await delete_workflow(session, workflow_id)
         await session.commit()
         return ok

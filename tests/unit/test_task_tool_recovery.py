@@ -735,6 +735,41 @@ async def test_missing_identity_without_non_delivery_evidence_stays_ambiguous(
 
 
 @pytest.mark.asyncio
+async def test_interrupted_discovery_call_settles_without_executor_dispatch(monkeypatch) -> None:
+    # Discovery tools run in the controller; routing their replay to an executor
+    # returned "not available on this executor" after an owner resume.
+    loop, ctx, batches, pairs = _recovery()
+    call_id = next(iter(pairs))
+    descriptor = next(iter(batches.values()))["tool_calls"][0]
+    descriptor.update(tool_name="validate_tool_call", dispatch_state="pending")
+    descriptor.pop("executor_instance_id")
+    # Large proposed arguments are recorded only as a bounded preview.
+    pairs[call_id][0]["data"].update(
+        name="validate_tool_call", arguments={"tool": "write_deliverable", "_truncated": True}
+    )
+    loop.execute_controller_tool = AsyncMock()
+    monkeypatch.setattr(
+        "cognis.core.task_tool_recovery.read_canonical_tool_pairs", AsyncMock(return_value=pairs)
+    )
+    append = AsyncMock(
+        return_value=SimpleNamespace(
+            event={"type": "tool_result", "data": {}}, append_result=object()
+        )
+    )
+    monkeypatch.setattr("cognis.core.task_tool_recovery.append_tool_result_once", append)
+
+    await recover_task_tools(loop, ctx, batches)
+
+    loop.execute_controller_tool.assert_not_awaited()
+    loop._reconcile_accepted_tool_call.assert_not_awaited()
+    recorded = append.await_args.kwargs["event"].data
+    assert recorded["is_error"] is True
+    assert recorded["metadata"]["retryable"] is True
+    assert "Call it again" in recorded["output"]
+    ctx.execution_fence.complete_tool_dispatch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_already_settled_result_is_not_duplicated(monkeypatch) -> None:
     loop, ctx, batches, pairs = _recovery()
     call_id = next(iter(pairs))

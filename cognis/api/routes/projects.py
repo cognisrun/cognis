@@ -46,10 +46,13 @@ from cognis.api.serializers import (
 )
 from cognis.core.deliverable_icon import deliverable_icon
 from cognis.core.image_variants import avatar_image_url
+from cognis.core.packages.planner import PackageError
 from cognis.core.project_access import append_project_instructions
 from cognis.core.project_knowledge import project_knowledgebase_metadata, set_project_knowledgebase
 from cognis.core.project_management import ProjectManagementError
+from cognis.core.skill_sharing import SkillSharingError, list_project_skills
 from cognis.models.knowledgebase import KnowledgebaseModel
+from cognis.models.skill import ProjectSkill
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.project_knowledge import list_project_knowledgebases
 from cognis.store.project_queries import (
@@ -97,7 +100,12 @@ async def _require_project(request: Request, project_id: str, *, required: str =
 
 
 async def _project_response(
-    request: Request, project: Any, *, include_grants: bool = False
+    request: Request,
+    project: Any,
+    *,
+    include_grants: bool = False,
+    include_skills: bool = False,
+    include_apps: bool = False,
 ) -> ProjectResponse:
     user = require_current_user(request)
     if getattr(project, "caller_role", None) is None:
@@ -120,9 +128,19 @@ async def _project_response(
                 else await list_active_project_grants(session, project.project_id)
             )
         agents = await list_project_agents(session, project.project_id, viewer_email=user.email)
+        skills = (
+            await list_project_skills(session, project.project_id, user.email)
+            if include_skills
+            else []
+        )
         disabled = await disabled_user_emails(
             session, [project.owner_email, *(grant.grantee_user_email for grant in grants)]
         )
+    apps = (
+        await request.app.state.package_service.project_apps(user.email, project.project_id)
+        if include_apps
+        else []
+    )
     return project_to_response(
         project,
         disabled=disabled,
@@ -134,6 +152,8 @@ async def _project_response(
             project_agent_to_response(assignment, agent, viewer_email=user.email)
             for assignment, agent in agents
         ],
+        skills=skills,
+        apps=apps,
     )
 
 
@@ -226,7 +246,19 @@ async def create_project_route(request: Request, payload: ProjectCreateRequest) 
 @router.get("/{project_id}", response_model=ProjectResponse)
 async def get_project_route(request: Request, project_id: str) -> ProjectResponse:
     project = await _require_project(request, project_id)
-    return await _project_response(request, project, include_grants=True)
+    return await _project_response(
+        request, project, include_grants=True, include_skills=True, include_apps=True
+    )
+
+
+@router.get("/{project_id}/skills", response_model=list[ProjectSkill])
+async def list_project_skills_route(request: Request, project_id: str) -> list[ProjectSkill]:
+    user = require_current_user(request)
+    async with request.app.state.session_factory() as session:
+        try:
+            return await list_project_skills(session, project_id, user.email)
+        except SkillSharingError as exc:
+            raise api_exception(exc.status, exc.code, str(exc)) from exc
 
 
 @router.patch("/{project_id}", response_model=ProjectResponse)
@@ -265,7 +297,11 @@ async def update_project_route(
             project.instructions, fields["instructions"]
         )
     async with request.app.state.session_factory() as session:
-        row = await update_project(session, project_id, **fields)
+        try:
+            row = await update_project(session, project_id, **fields)
+        except PackageError as exc:
+            # Deleting a project ends its app audiences, which a setup may still need.
+            raise api_exception(exc.status, exc.code, exc.message, details=exc.details) from exc
         await session.commit()
         if row is None:
             raise api_exception(404, "not_found", "Project not found")

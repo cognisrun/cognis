@@ -554,6 +554,7 @@
             {canonicalDeliverableId}
             view="deliverable"
             deliverableCollapsedByDefault={false}
+            showLatestStepOutput
             />
             {/if}
         {/if}

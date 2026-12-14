@@ -13,7 +13,9 @@
     question?: string | null;
     questions?: QuestionSetQuestion[] | null;
     options?: PauseOption[] | null;
+    context?: Record<string, unknown> | null;
   };
+  type Evidence = { step: string; deliverableId: string; title: string; summary: string | null };
 
   let {
     pause,
@@ -35,6 +37,22 @@
   let answers = $state<Record<string, { selected: string[]; custom: string }>>({});
   const questions = $derived(pause.questions ?? []);
   const gateOptions = $derived(pause.options ?? []);
+  // A gate's context carries the outputs of the steps it reviews; show the
+  // documents they produced so the decision does not require finding them.
+  const evidence = $derived.by((): Evidence[] => {
+    if (pause.pause_type !== 'gate' || !pause.context) return [];
+    return Object.entries(pause.context).flatMap(([step, value]) => {
+      if (!value || typeof value !== 'object') return [];
+      const output = value as Record<string, unknown>;
+      const deliverableId = output.deliverable_id;
+      if (typeof deliverableId !== 'string' || !deliverableId) return [];
+      const title = typeof output.deliverable_title === 'string' && output.deliverable_title.trim()
+        ? output.deliverable_title.trim()
+        : step;
+      const summary = typeof output.summary === 'string' && output.summary.trim() ? output.summary.trim() : null;
+      return [{ step, deliverableId, title, summary }];
+    });
+  });
 
   onDestroy(() => { alive = false; });
 
@@ -120,6 +138,16 @@
 
     <div class={`border-t border-warning-border ${compact ? 'space-y-3 px-4 py-3' : 'space-y-4 px-5 py-5'}`}>
       {#if pause.pause_type === 'gate'}
+        {#each evidence as item (item.deliverableId)}
+          <div class="rounded-xl border border-separator bg-inset px-3 py-3" data-testid="task-attention-evidence">
+            <p class="text-xs font-semibold uppercase tracking-[0.18em] text-muted">From step {item.step}</p>
+            <p class="mt-1 text-sm font-medium text-strong">{item.title}</p>
+            {#if item.summary}
+              <p class="mt-1 line-clamp-4 text-xs text-muted">{item.summary}</p>
+            {/if}
+            <a class="mt-2 inline-flex min-h-11 items-center text-sm font-medium text-accent underline" href={`/library/deliverable/${encodeURIComponent(item.deliverableId)}`}>Open report</a>
+          </div>
+        {/each}
         <label class="block space-y-2 text-sm text-foreground">
           <span>Optional instruction</span>
           <textarea bind:value={instruction} class={`w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm ${compact ? 'min-h-20' : 'min-h-28'}`} placeholder="Add guidance for the next attempt."></textarea>

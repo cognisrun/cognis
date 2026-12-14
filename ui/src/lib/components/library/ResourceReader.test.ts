@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { goto } from '$app/navigation';
 import type { LibraryItem } from '$lib/library';
 import ResourceReader from './ResourceReader.svelte';
 
@@ -132,6 +133,25 @@ describe('Library reader fullscreen and panels', () => {
     render(ResourceReader, { item: { ...file, revision_count: null, lineage_original_bytes: null }, sidebarOpen: true });
     await screen.findByTestId('document-sidebar');
     expect(screen.queryByTestId('document-sidebar-storage')).toBeNull();
+  });
+
+  it.each([
+    ['the entry document of an app', 'pcfg_1', true],
+    ['any other document', undefined, false],
+  ])('%s: App details in the ⋯ menu is %s', async (_name, configuration, shown) => {
+    const document = { ...item('markdown'), app_configuration_id: configuration };
+    mocks.content.mockResolvedValue({
+      deliverable_id: document.id, title: document.title, format: 'markdown',
+      content: '# Reader document', metadata: {}, revision: 1, latest_revision: 1, is_latest: true,
+    });
+    render(ResourceReader, { item: document });
+    await fireEvent.click((await screen.findAllByLabelText(/^More (document )?actions$/))[0]);
+    const entry = screen.queryByRole('button', { name: 'App details' });
+    expect(entry !== null).toBe(shown);
+    if (entry) {
+      await fireEvent.click(entry);
+      expect(goto).toHaveBeenCalledWith('/apps/pcfg_1');
+    }
   });
 
   it('opens a document with Details collapsed and stores nothing for the default', async () => {

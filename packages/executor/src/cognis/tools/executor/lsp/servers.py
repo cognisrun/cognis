@@ -362,7 +362,7 @@ GOPLS = LSPServerDefinition(
     language_id_map={".go": "go"},
     install_strategy=ToolchainInstall(
         # renovate: datasource=go depName=golang.org/x/tools/gopls
-        command=["go", "install", "golang.org/x/tools/gopls@v0.24.0"],
+        command=["go", "install", "golang.org/x/tools/gopls@v0.25.0"],
         binary_name="gopls",
         env_overrides={"GOBIN": "{cache_dir}"},
     ),
@@ -510,7 +510,7 @@ SVELTE = LSPServerDefinition(
     install_strategy=NpmInstall(
         package="svelte-language-server",
         # renovate: datasource=npm depName=svelte-language-server
-        version="0.18.8",
+        version="0.19.0",
         entry_point="node_modules/svelte-language-server/bin/server.js",
     ),
     npm_run=True,

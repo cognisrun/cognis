@@ -39,6 +39,21 @@ final class ContractTests: XCTestCase {
         }
     }
 
+    func testKeepAwakeAcceptsOnlyAJSONBoolean() throws {
+        func message(_ payload: [String: Any]) -> [String: Any] {
+            ["version": 1, "generation": generation, "type": "keep-awake", "payload": payload]
+        }
+        for on in [true, false] {
+            guard case .keepAwake(let decoded) = try BridgeMessage.decode(message(["on": on]), generation: generation, trustedMainFrame: true)
+            else { return XCTFail("Expected typed keep-awake") }
+            XCTAssertEqual(decoded, on)
+        }
+        for payload: [String: Any] in [[:], ["on": 1], ["on": "true"], ["on": NSNull()], ["on": true, "reason": "timer"]] {
+            XCTAssertThrowsError(try BridgeMessage.decode(message(payload), generation: generation, trustedMainFrame: true), "\(payload)")
+        }
+        XCTAssertThrowsError(try BridgeMessage.decode(message(["on": true]), generation: generation, trustedMainFrame: false))
+    }
+
     func testSnapshotLimitsAndAccountReset() throws {
         let pin: [String: Any] = [
             "conversationId": "conv_m1", "agentId": "agent_m1", "title": "Chat", "agentName": "Agent", "attention": "idle"

@@ -2643,18 +2643,24 @@ async def test_evaluation_context_summarizes_tool_classification_and_parameters(
 
 @pytest.mark.asyncio
 async def test_tool_router_passes_skill_load_metadata_to_guardrails(monkeypatch) -> None:
-    async def _fake_get_skill_scoped(db, skill_id: str, *, owner_email=None):
-        del db, owner_email
-        return SimpleNamespace(
-            skill_id=skill_id,
-            name="sample-loki-query",
-            description="Query a fictional service's Loki logs.",
-            tags=["observability"],
-        )
+    readers: list[str] = []
 
-    import cognis.store.queries as queries
+    async def _fake_list_readable_skills(db, *, actor_email, skill_id, access_context):
+        del db, access_context
+        readers.append(actor_email)
+        return [
+            SimpleNamespace(
+                skill_id=skill_id,
+                name="sample-loki-query",
+                description="Query a fictional service's Loki logs.",
+                tags=["observability"],
+            )
+        ]
 
-    monkeypatch.setattr(queries, "get_skill_scoped", _fake_get_skill_scoped)
+    import cognis.core.skill_access as skill_access
+    from cognis.runtime_context import RuntimeAccessContext, scoped_runtime_context
+
+    monkeypatch.setattr(skill_access, "list_readable_skills", _fake_list_readable_skills)
     guardrails = _Guardrails()
     router = ToolRouter(
         guardrails=guardrails,
@@ -2662,16 +2668,21 @@ async def test_tool_router_passes_skill_load_metadata_to_guardrails(monkeypatch)
         session_factory=_session_factory(),
     )
 
-    await router.evaluate_tool_call(
-        ToolCall(
-            call_id="skill-1",
-            name="skill_load",
-            arguments={"skill_id": "skill_111111111111"},
-        ),
-        _agent({"*": Permission.EVALUATE}),
-        _session(),
-        _registry(),
-    )
+    with scoped_runtime_context(
+        access_context=RuntimeAccessContext(user_email="user@example.com", agent_id="agent-1")
+    ):
+        await router.evaluate_tool_call(
+            ToolCall(
+                call_id="skill-1",
+                name="skill_load",
+                arguments={"skill_id": "skill_111111111111"},
+            ),
+            _agent({"*": Permission.EVALUATE}),
+            _session(),
+            _registry(),
+        )
+
+    assert readers == ["user@example.com"]
 
     assert guardrails.last_evaluate_call is not None
     _session_id, _tool_name, _arguments, context = guardrails.last_evaluate_call

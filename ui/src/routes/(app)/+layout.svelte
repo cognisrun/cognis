@@ -72,6 +72,7 @@ import X from 'lucide-svelte/icons/x';
   export const snapshot = usageHistory;
 
   function navigationItemActive(href: string, pathname: string): boolean {
+    if (href === '/apps') return pathname.startsWith('/apps') || pathname.startsWith('/store');
     return href === '/' ? pathname === '/' : pathname.startsWith(href);
   }
 

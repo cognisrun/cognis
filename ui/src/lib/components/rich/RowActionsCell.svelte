@@ -9,6 +9,8 @@
   export let rowAction: RowAction | undefined = undefined;
   export let rowActions: TableRowAction[] = [];
   export let iconOnly = false;
+  /** Declared `row_actions` show their label next to the icon (picture cards) instead of the icon alone. */
+  export let labelled = false;
 
   const state = getActionsContext()?.state;
   const live = getLiveContext()?.state;
@@ -25,7 +27,7 @@
     {#each shown as action, index (index)}
       {#await actionIcon(action.icon) then icon}
         <svelte:component this={module.default} name={action.run} rowValues={rowActionValues($state?.definitions[action.run], action, row, $live?.result?.action_options?.[action.run])}
-          {rowLabel} compact iconOnly icon={icon.default} triggerLabel={action.label ?? ''} />
+          {rowLabel} compact iconOnly={!labelled} icon={icon.default} triggerLabel={action.label ?? ''} />
       {/await}
     {/each}
   {/await}

@@ -447,6 +447,83 @@ describe('TaskWorkPanel', () => {
     expect(await screen.findByText('Loaded through the step.')).toBeInTheDocument();
   });
 
+  it('shows the newest current step document while a branching task has no result', async () => {
+    const document = (id: string, title: string) => ({
+      deliverable_id: id, step_run_id: id, version: 1, attempt_number: 1, format: 'markdown',
+      title, content: '', target: 'none', outputs: {}, status: 'ready', evaluator_feedback: null,
+      created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z',
+    });
+    const current = { state: 'current', replacement_status: null, label: 'Current output' };
+    const loadWork = vi.fn();
+    const loadDeliverableForStepRun = vi.fn().mockResolvedValue({
+      ...document('dlv-review', 'Weekly report'), content: '# Weekly report\n\nFive changes are ready.',
+    });
+    render(TaskWorkPanel, {
+      stepRuns: [
+        { ...run, step_run_id: 'run-review', step_name: 'review', superseded_by_step_run_id: null,
+          completed_at: '2026-01-01T01:00:00Z', deliverable_id: 'dlv-review',
+          deliverables: [document('dlv-review', 'Weekly report')],
+          deliverable_freshness: { 'dlv-review': current } },
+        { ...run, step_run_id: 'run-old', step_name: 'draft', superseded_by_step_run_id: null,
+          completed_at: '2026-01-01T00:30:00Z', deliverable_id: 'dlv-draft',
+          deliverables: [document('dlv-draft', 'Draft')],
+          deliverable_freshness: { 'dlv-draft': current } },
+        { ...run, step_run_id: 'run-stale', step_name: 'later', superseded_by_step_run_id: null,
+          completed_at: '2026-01-01T02:00:00Z', deliverable_id: 'dlv-stale',
+          deliverables: [document('dlv-stale', 'Stale')],
+          deliverable_freshness: { 'dlv-stale': { ...current, state: 'stale' } } },
+      ],
+      outputPresentation: { deliverable_id: null, step_run_id: null, freshness: null, format: 'markdown', title: null },
+      loadWork,
+      loadOverview: vi.fn(),
+      loadDeliverableForStepRun,
+      view: 'deliverable',
+      deliverableCollapsedByDefault: false,
+      showLatestStepOutput: true,
+    });
+
+    const result = await screen.findByTestId('task-final-result');
+    expect(result).toHaveAccessibleName('Latest step output · review');
+    expect(await screen.findByText('Five changes are ready.')).toBeInTheDocument();
+    expect(loadDeliverableForStepRun).toHaveBeenCalledWith('run-review', 'dlv-review');
+    expect(loadWork).not.toHaveBeenCalled();
+  });
+
+  it('shows the partial step output of a failed task with its partial label', async () => {
+    const document = {
+      deliverable_id: 'dlv-execute', step_run_id: 'run-execute', version: 1, attempt_number: 1,
+      format: 'markdown', title: 'Execution log', content: '', target: 'none', outputs: {},
+      status: 'ready', evaluator_feedback: null,
+      created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z',
+    };
+    const loadDeliverableForStepRun = vi.fn().mockResolvedValue({
+      ...document, content: '# Execution log\n\nThree of five changes applied.',
+    });
+    render(TaskWorkPanel, {
+      stepRuns: [
+        { ...run, step_run_id: 'run-execute', step_name: 'execute', status: 'failed',
+          superseded_by_step_run_id: null, completed_at: '2026-01-01T01:00:00Z',
+          deliverable_id: 'dlv-execute', deliverables: [document],
+          deliverable_freshness: { 'dlv-execute': {
+            state: 'stale', replacement_status: 'failed', label: 'Partial output — task failed',
+          } } },
+      ],
+      outputPresentation: { deliverable_id: null, step_run_id: null, freshness: null, format: 'markdown', title: null },
+      loadWork: vi.fn(),
+      loadOverview: vi.fn(),
+      loadDeliverableForStepRun,
+      view: 'deliverable',
+      deliverableCollapsedByDefault: false,
+      showLatestStepOutput: true,
+    });
+
+    const result = await screen.findByTestId('task-final-result');
+    expect(result).toHaveAccessibleName('Latest step output · execute');
+    expect(await screen.findByText('Partial output — task failed')).toBeVisible();
+    await fireEvent.click(await screen.findByRole('button', { name: 'Expand document' }));
+    expect(await screen.findByText('Three of five changes applied.')).toBeVisible();
+  });
+
   it('renders a task-detail result without waiting for work or document reads', async () => {
     const loadWork = vi.fn();
     const loadOverview = vi.fn();

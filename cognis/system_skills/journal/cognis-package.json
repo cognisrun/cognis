@@ -1,0 +1,409 @@
+{
+  "schema_version": 1,
+  "id": "cognis.journal",
+  "name": "Journal",
+  "version": "1.2.1",
+  "publisher": "cognis",
+  "license": "BSL-1.1",
+  "summary": "Open loops (commitments, waiting-for, reminders, decisions) handled by your agents.",
+  "description_asset": "README.md",
+  "changelog_asset": "CHANGELOG.md",
+  "store": {
+    "tagline": "Keep track of commitments, reminders, and decisions with your agents.",
+    "category": "productivity",
+    "keywords": ["journal", "commitments", "reminders", "decisions"],
+    "icon": "media/icon.svg",
+    "banner": "media/banner.webp",
+    "screenshots": [
+      {"src": "media/screenshot-1.webp", "caption": "Dashboard overview"},
+      {"src": "media/screenshot-2.webp", "caption": "What was added and closed"},
+      {"src": "media/screenshot-3.webp", "caption": "What your agents carry"},
+      {"src": "media/screenshot-garden.webp", "caption": "Finished items bloom in the Garden"}
+    ]
+  },
+  "requires_cognis": null,
+  "skills": ["cognis-journal"],
+  "app": {
+    "icon": {"name": "check"},
+    "accent": "amber",
+    "category": "work",
+    "entry": "dashboard"
+  },
+  "default_language": "en",
+  "agent_brief_asset": "setup.md",
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["collector", "handlers", "timezone"],
+    "properties": {
+      "collector": {
+        "type": "object",
+        "title": "Journal checks",
+        "description": "Choose who checks for updates to your journal and when.",
+        "additionalProperties": false,
+        "required": ["agent_id"],
+        "properties": {
+          "agent_id": {"type": "string", "title": "Agent", "x-cognis": "agent"},
+          "cron": {"type": "string", "title": "Schedule", "x-cognis": "cron", "default": "*/30 7-21 * * *"},
+          "enabled": {"type": "boolean", "title": "Run journal checks", "default": true},
+          "extra_vars": {"type": "object", "title": "Extra settings", "default": {}}
+        }
+      },
+      "handlers": {
+        "type": "array",
+        "title": "Agents who follow up",
+        "description": "Choose who works on journal items when they are due.",
+        "minItems": 1,
+        "items": {
+          "type": "object",
+          "title": "agent",
+          "additionalProperties": false,
+          "required": ["agent_id"],
+          "properties": {
+            "agent_id": {"type": "string", "title": "Agent", "x-cognis": "agent"},
+            "active_days": {
+              "type": "array",
+              "title": "Working days",
+              "description": "Days this agent can work on journal items (1 is Monday, 7 is Sunday).",
+              "minItems": 1,
+              "items": {"type": "integer", "enum": [1, 2, 3, 4, 5, 6, 7]},
+              "default": [1, 2, 3, 4, 5, 6, 7]
+            },
+            "cron": {"type": "string", "title": "Regular check for due items", "x-cognis": "cron", "default": "0 7-21 * * *"},
+            "enabled": {"type": "boolean", "title": "Follow up on journal items", "default": true},
+            "extra_vars": {"type": "object", "title": "Extra settings", "default": {}}
+          }
+        }
+      },
+      "timezone": {
+        "type": "string",
+        "title": "Time zone",
+        "x-cognis": "timezone",
+        "x-cognis-create-only": true
+      },
+      "quiet_hours": {
+        "type": "string",
+        "title": "Quiet hours",
+        "description": "Enter the start and end hours, such as 22-7 for 10 pm to 7 am.",
+        "pattern": "^([01]?[0-9]|2[0-3])-([01]?[0-9]|2[0-3])$",
+        "x-cognis-create-only": true,
+        "default": "22-7"
+      },
+      "triage_rules": {
+        "type": "string",
+        "title": "What to follow up on",
+        "description": "Tell your agents what to look for in new emails, chats and tasks.",
+        "maxLength": 4000,
+        "x-cognis-agent": true,
+        "default": ""
+      },
+      "triage_interval_minutes": {
+        "type": "integer",
+        "title": "Follow up on new mail and events every",
+        "description": "Minutes between agent runs for new mail, chats, tasks and calendar events. Reminders and your decisions are handled right away.",
+        "enum": [15, 30, 60, 120, 240],
+        "default": 60
+      },
+      "review": {
+        "type": ["object", "null"],
+        "title": "Weekly review",
+        "additionalProperties": false,
+        "required": ["enabled"],
+        "properties": {
+          "agent_id": {"type": "string", "title": "Agent", "description": "Leave blank to use the agent who runs your journal checks.", "x-cognis": "agent"},
+          "cron": {"type": "string", "title": "Schedule", "x-cognis": "cron", "default": "0 18 * * 0"},
+          "enabled": {"type": "boolean", "title": "Run the weekly review", "default": true},
+          "extra_vars": {"type": "object", "title": "Extra settings", "default": {}}
+        },
+        "default": null
+      },
+      "export": {
+        "type": ["object", "null"],
+        "title": "Save a text copy",
+        "additionalProperties": false,
+        "required": ["target"],
+        "properties": {
+          "target": {"type": "string", "title": "Where to save the copy", "x-cognis": "artifact"},
+          "agent_id": {"type": "string", "title": "Agent", "description": "Leave blank to use the agent who runs your journal checks.", "x-cognis": "agent"},
+          "cron": {"type": "string", "title": "Schedule", "x-cognis": "cron", "default": "0 6 * * *"},
+          "enabled": {"type": "boolean", "title": "Save a copy on this schedule", "default": true},
+          "extra_vars": {"type": "object", "title": "Extra settings", "default": {}}
+        },
+        "default": null
+      },
+      "dashboard": {"type": "boolean", "title": "Dashboard", "default": true}
+    }
+  },
+  "adopt": {
+    "inputs": {
+      "journal": {
+        "title": "Existing journal",
+        "x-cognis": "artifact"
+      }
+    },
+    "discover": {
+      "meta": {
+        "kind": "duckdb_rows",
+        "artifact": {"$eval": "input.journal"},
+        "alias": "j",
+        "table": "meta",
+        "key_column": "key",
+        "value_column": "value"
+      },
+      "collect": {
+        "kind": "schedule",
+        "where": {
+          "workflow_id": {"$text": "journal-collect-{{ input.journal[4:16] }}"},
+          "vars.journal": {"$eval": "input.journal"}
+        },
+        "known_vars": ["journal"]
+      },
+      "handler": {
+        "kind": "schedule",
+        "where": {
+          "workflow_id": {"$text": "journal-handler-{{ owner_email | sha256_12 }}"},
+          "vars.journal": {"$eval": "input.journal"}
+        },
+        "many": "agent_id",
+        "known_vars": ["journal", "active_days"]
+      },
+      "export": {
+        "kind": "schedule",
+        "where": {
+          "workflow_id": {"$text": "journal-export-{{ input.journal[4:16] }}"},
+          "vars.journal": {"$eval": "input.journal"}
+        },
+        "known_vars": ["journal", "export"]
+      },
+      "review": {
+        "kind": "schedule",
+        "where": {
+          "workflow_id": {"$text": "journal-review-{{ input.journal[4:16] }}"},
+          "vars.journal": {"$eval": "input.journal"}
+        },
+        "known_vars": ["journal"]
+      },
+      "dashboard": {
+        "kind": "rich_document",
+        "lineage": {"$eval": "matched.meta.dashboard | default(none)"},
+        "template": "dashboard/dashboard.rich.json"
+      }
+    },
+    "config": {
+      "collector": {"$eval": "{'agent_id': matched.collect.agent_id, 'cron': matched.collect.cron_expr, 'enabled': matched.collect.enabled, 'extra_vars': matched.collect.extra_vars} if matched.collect else {'agent_id': matched.meta.collector | default(matched.handler[0].agent_id if matched.handler else '')}"},
+      "handlers": {
+        "$map": "matched.handler",
+        "as": {
+          "agent_id": {"$eval": "item.agent_id"},
+          "active_days": {"$eval": "item.vars.active_days | default([1, 2, 3, 4, 5, 6, 7])"},
+          "cron": {"$eval": "item.cron_expr"},
+          "enabled": {"$eval": "item.enabled"},
+          "extra_vars": {"$eval": "item.extra_vars"}
+        }
+      },
+      "timezone": {"$eval": "matched.meta.timezone | default('UTC')"},
+      "language": {"$eval": "(matched.dashboard.language or 'en') if matched.dashboard else 'en'"},
+      "quiet_hours": {"$eval": "matched.meta.quiet_hours | default('22-7')"},
+      "triage_rules": {"$eval": "matched.meta.triage_rules | default('')"},
+      "triage_interval_minutes": {"$eval": "{'15': 15, '30': 30, '60': 60, '120': 120, '240': 240}[matched.meta.triage_interval_minutes | default('60')]"},
+      "review": {"$eval": "{'agent_id': matched.review.agent_id, 'cron': matched.review.cron_expr, 'enabled': matched.review.enabled, 'extra_vars': matched.review.extra_vars} if matched.review else none"},
+      "export": {"$eval": "{'target': matched.export.vars.export, 'agent_id': matched.export.agent_id, 'cron': matched.export.cron_expr, 'enabled': matched.export.enabled, 'extra_vars': matched.export.extra_vars} if matched.export else none"},
+      "dashboard": {"$eval": "matched.dashboard is not none"}
+    }
+  },
+  "resources": [
+    {
+      "key": "journal",
+      "kind": "duckdb_artifact",
+      "title": "Journal data",
+      "alias": "j",
+      "adopt_input": "journal",
+      "create_sql": [
+        {"$asset": "schema/v2.sql"},
+        "INSERT INTO meta VALUES ('schema_version', '2'), ('timezone', $timezone), ('quiet_hours', $quiet_hours), ('check_failure_limit', '5'), ('allowed_tools', '[]')"
+      ],
+      "create_params": {
+        "timezone": {"$eval": "config.timezone"},
+        "quiet_hours": {"$eval": "config.quiet_hours"}
+      },
+      "meta": {"table": "meta", "key_column": "key", "value_column": "value"},
+      "version": {
+        "key": "schema_version",
+        "value": "2",
+        "message": "This journal uses an older format. Ask your agent to update it before setting up the app."
+      },
+      "maintain": [
+        {"name": "guard", "sql": {"$asset": "schema/guard.sql"}, "digest_row": "guard_digest"},
+        {
+          "name": "views",
+          "sql": [{"$asset": "schema/export.sql"}, {"$asset": "schema/notice.sql"}],
+          "digest_row": "views_digest"
+        }
+      ]
+    },
+    {
+      "key": "grant",
+      "kind": "artifact_grant",
+      "distinct": true,
+      "for_each": {"$eval": "config.handlers + [config.collector] + ([{'agent_id': config.review.agent_id | default(config.collector.agent_id)}] if config.review and config.review.enabled else [])"},
+      "for_each_key": {"$eval": "item.agent_id"},
+      "artifact": {"$eval": "res.journal.id"},
+      "agent_id": {"$eval": "item.agent_id"},
+      "permission": "write"
+    },
+    {
+      "key": "workflow.handler",
+      "kind": "workflow",
+      "shared": true,
+      "digest_tag": "cognis-journal:",
+      "workflow_id": {"$text": "journal-handler-{{ owner_email | sha256_12 }}"},
+      "definition": {"$asset": "workflows/journal-handler.json", "as": "json"}
+    },
+    {
+      "key": "workflow.collect",
+      "kind": "workflow",
+      "digest_tag": "cognis-journal:",
+      "workflow_id": {"$text": "journal-collect-{{ res.journal.id[4:16] }}"},
+      "definition": {"$asset": "workflows/journal-collect.json", "as": "json"},
+      "overrides": {"/steps/0/program/code": {"$asset": "programs/collect.py"}},
+      "derived": {
+        "/steps/0/program/tools": {"derive": "check_tools", "artifact": {"$eval": "res.journal.id"}}
+      }
+    },
+    {
+      "key": "workflow.export",
+      "kind": "workflow",
+      "when": {"$eval": "config.export is not none"},
+      "digest_tag": "cognis-journal:",
+      "workflow_id": {"$text": "journal-export-{{ res.journal.id[4:16] }}"},
+      "definition": {"$asset": "workflows/journal-export.json", "as": "json"},
+      "overrides": {"/steps/0/program/code": {"$asset": "tools/journal_export.cognis.py"}}
+    },
+    {
+      "key": "workflow.review",
+      "kind": "workflow",
+      "when": {"$eval": "config.review is not none"},
+      "digest_tag": "cognis-journal:",
+      "workflow_id": {"$text": "journal-review-{{ res.journal.id[4:16] }}"},
+      "definition": {"$asset": "workflows/journal-review.json", "as": "json"}
+    },
+    {
+      "key": "dashboard",
+      "kind": "rich_document",
+      "when": {"$eval": "config.dashboard"},
+      "adopt_slot": "dashboard",
+      "template": "dashboard/dashboard.rich.json",
+      "bindings": {
+        "journal": {"$eval": "res.journal.id"},
+        "timezone": {"$eval": "config.timezone"}
+      },
+      "patches": [
+        {
+          "op": "replace",
+          "path": "/params/agent/options",
+          "distinct": true,
+          "value": {"$map": "config.handlers + [config.collector]", "as": {"$eval": "item.agent_id"}}
+        }
+      ],
+      "execution_agent": {"$eval": "config.collector.agent_id"}
+    },
+    {
+      "key": "settings",
+      "kind": "duckdb_rows",
+      "artifact": {"$eval": "res.journal.id"},
+      "alias": "j",
+      "table": "meta",
+      "key_column": "key",
+      "value_column": "value",
+      "rows": {
+        "owner": {"$text": "user:{{ owner_email }}"},
+        "collector": {"$eval": "config.collector.agent_id"},
+        "collect_workflow": {"$eval": "res.workflow.collect.id"},
+        "dashboard": {"$eval": "res.dashboard.id if config.dashboard else none"},
+        "triage_rules": {"$eval": "(config.triage_rules | trim) or none"},
+        "triage_interval_minutes": {"$eval": "none if config.triage_interval_minutes == 60 else config.triage_interval_minutes"}
+      },
+      "event_sql": "INSERT INTO j.events VALUES (now(), NULL, current_actor(), 'setup', 'cognis.journal')"
+    },
+    {
+      "key": "schedule.collect",
+      "kind": "schedule",
+      "adopt_slot": "collect",
+      "match": ["workflow_id", "agent_id", "vars.journal"],
+      "name": "Journal collect",
+      "workflow_id": {"$eval": "res.workflow.collect.id"},
+      "agent_id": {"$eval": "config.collector.agent_id"},
+      "cron_expr": {"$eval": "config.collector.cron"},
+      "timezone": {"$eval": "config.timezone"},
+      "vars": {"journal": {"$eval": "res.journal.id"}},
+      "extra_vars": {"$eval": "config.collector.extra_vars | default({})"},
+      "task_title": "Journal collect",
+      "task_description": {"$text": "Run {{ res.workflow.collect.id }} for journal {{ res.journal.id }}."},
+      "trigger_lineages": [],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": {"$eval": "config.collector.enabled"}
+    },
+    {
+      "key": "schedule.handler",
+      "kind": "schedule",
+      "adopt_slot": "handler",
+      "for_each": {"$eval": "config.handlers"},
+      "for_each_key": {"$eval": "item.agent_id"},
+      "match": ["workflow_id", "agent_id", "vars.journal"],
+      "name": {"$text": "Journal handler - {{ item.agent_id }}"},
+      "workflow_id": {"$eval": "res.workflow.handler.id"},
+      "agent_id": {"$eval": "item.agent_id"},
+      "cron_expr": {"$eval": "item.cron"},
+      "timezone": {"$eval": "config.timezone"},
+      "vars": {"journal": {"$eval": "res.journal.id"}, "active_days": {"$eval": "item.active_days"}},
+      "extra_vars": {"$eval": "item.extra_vars"},
+      "task_title": {"$text": "Journal handler - {{ item.agent_id }}"},
+      "task_description": {"$text": "Run {{ res.workflow.handler.id }} for journal {{ res.journal.id }}."},
+      "trigger_lineages": [{"$eval": "res.journal.id"}],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": {"$eval": "item.enabled"}
+    },
+    {
+      "key": "schedule.export",
+      "kind": "schedule",
+      "when": {"$eval": "config.export is not none"},
+      "adopt_slot": "export",
+      "match": ["workflow_id", "agent_id", "vars.journal"],
+      "name": "Journal export",
+      "workflow_id": {"$eval": "res.workflow.export.id"},
+      "agent_id": {"$eval": "config.export.agent_id | default(config.collector.agent_id)"},
+      "cron_expr": {"$eval": "config.export.cron"},
+      "timezone": {"$eval": "config.timezone"},
+      "vars": {"journal": {"$eval": "res.journal.id"}, "export": {"$eval": "config.export.target"}},
+      "extra_vars": {"$eval": "config.export.extra_vars | default({})"},
+      "task_title": "Journal export",
+      "task_description": {"$text": "Run {{ res.workflow.export.id }} for journal {{ res.journal.id }}."},
+      "trigger_lineages": [],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": {"$eval": "config.export.enabled"}
+    },
+    {
+      "key": "schedule.review",
+      "kind": "schedule",
+      "when": {"$eval": "config.review is not none"},
+      "adopt_slot": "review",
+      "match": ["workflow_id", "agent_id", "vars.journal"],
+      "name": "Journal review",
+      "workflow_id": {"$eval": "res.workflow.review.id"},
+      "agent_id": {"$eval": "config.review.agent_id | default(config.collector.agent_id)"},
+      "cron_expr": {"$eval": "config.review.cron"},
+      "timezone": {"$eval": "config.timezone"},
+      "vars": {"journal": {"$eval": "res.journal.id"}},
+      "extra_vars": {"$eval": "config.review.extra_vars | default({})"},
+      "task_title": "Journal review",
+      "task_description": {"$text": "Run {{ res.workflow.review.id }} for journal {{ res.journal.id }}."},
+      "trigger_lineages": [],
+      "precheck": true,
+      "allow_silent_completion": true,
+      "enabled": {"$eval": "config.review.enabled"}
+    }
+  ]
+}

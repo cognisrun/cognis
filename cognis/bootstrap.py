@@ -293,6 +293,23 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         from cognis.store.project_agent_sharing_schema import ensure_project_agent_sharing
 
         await conn.run_sync(ensure_project_agent_sharing)
+        from cognis.store.packages_schema import (
+            ensure_package_picks,
+            ensure_package_plan_callers,
+            ensure_package_plan_project,
+            ensure_packages,
+        )
+
+        await conn.run_sync(ensure_packages)
+        await conn.run_sync(ensure_package_plan_callers)
+        await conn.run_sync(ensure_package_plan_project)
+        await conn.run_sync(ensure_package_picks)
+        from cognis.store.skill_shares_schema import ensure_skill_shares_and_store
+
+        await conn.run_sync(ensure_skill_shares_and_store)
+        from cognis.store.package_publishing_schema import ensure_package_publishing
+
+        await conn.run_sync(ensure_package_publishing)
         from cognis.store.palette_indexes import (
             ensure_palette_indexes,
             ensure_palette_task_run_index,
@@ -3625,7 +3642,7 @@ async def seed_builtin_management_skills(session: AsyncSession) -> None:
             select(SkillRow).where(SkillRow.skill_id == skill_id).with_for_update()
         )
         existing = result.scalar_one()
-        if existing.owner_email is not None:
+        if existing.owner_email is not None or existing.package_id is not None:
             continue
         updates: dict[str, object] = {
             "is_system": True,
@@ -3751,6 +3768,9 @@ async def bootstrap_runtime(
         await seed_step_profiles(session)
         await seed_system_agents(session)
         await seed_builtin_management_skills(session)
+        from cognis.core.packages.service import seed_bundled_packages
+
+        await seed_bundled_packages(session)
         config = await maybe_seed_initial_admin(session, config, password_hasher)
         await session.commit()
 

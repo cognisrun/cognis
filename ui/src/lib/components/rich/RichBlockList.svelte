@@ -60,12 +60,12 @@
 </div>
 
 {#snippet annotated(block: RichBlock, index: number)}
-    {#if typeof block.__legacy_anchor === 'string'}
-      <span class="rich-legacy-anchor" id={block.__legacy_anchor} aria-hidden="true"></span>
-    {/if}
     <RichAnnotations {block} {index} semantic={typeof block.id === 'string' && blocks.filter(b => b.id === block.id).length === 1}
       anchorId={block.type === 'markdown' ? undefined : typeof block.__publication_anchor === 'string' ? block.__publication_anchor : undefined}
       gridColumn={spanStyle(block)}>
+      {#if typeof block.__legacy_anchor === 'string'}
+        <span class="rich-legacy-anchor" id={block.__legacy_anchor} aria-hidden="true"></span>
+      {/if}
       <RichBlockView {block} {sources} {mediaUrlFor} />
     </RichAnnotations>
 {/snippet}
@@ -73,8 +73,14 @@
 <style>
   .snapshot-filters { grid-column: 1 / -1; margin: 0; color: var(--rich-text-secondary); font-size: var(--rich-fs-sm); overflow-wrap: anywhere; }
 
+  /* An anchor target at the top of its own block's wrapper. As a sibling in the list it would be a
+     flex/grid item of its own and add a second gap between every pair of blocks. */
   .rich-legacy-anchor {
+    position: absolute;
+    top: 0;
+    left: 0;
     display: block;
+    width: 0;
     height: 0;
     scroll-margin-top: 1rem;
   }

@@ -681,6 +681,49 @@ def format_value(
     return _format_spec(number, spec, decimals, data, fmt, compact, time_zone, now)
 
 
+# Unit kinds whose text ends in the unit, set off from the number by a space.
+_SUFFIX_UNIT_KINDS = frozenset(
+    {
+        "fixed",
+        "count",
+        "currency",
+        "symbol",
+        "percent",
+        "percentunit",
+        "si",
+        "bin",
+        "ladder",
+        "time",
+    }
+)
+_SUFFIX_SPLIT = re.compile(r"^(.*?\d)([\u00a0\u202f ]+\D+)$", re.DOTALL)
+
+
+def format_value_parts(
+    value: Any,
+    unit: str | UnitSpec | None = None,
+    *,
+    decimals: int | None = None,
+    number_format: NumberFormat | None = None,
+) -> tuple[str, str]:
+    """``format_value`` split into the number and a trailing unit with its leading space.
+
+    The unit is empty when it comes first or inside the number (``€1,425``) or the value
+    is not a number. Mirrors ``formatValueParts`` in ``ui/src/lib/rich-value-format.ts``.
+    """
+
+    text = format_value(value, unit, decimals=decimals, number_format=number_format)
+    spec = parse_unit(unit) if isinstance(unit, str) else unit or ("none",)
+    if (
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or spec[0] not in _SUFFIX_UNIT_KINDS
+    ):
+        return text, ""
+    match = _SUFFIX_SPLIT.match(text)
+    return (match.group(1), match.group(2)) if match else (text, "")
+
+
 def aggregate_numbers(values: list[Any], aggregate: str) -> float | None:
     """Aggregate the numeric values (sum, avg, min, max, count); text is skipped.
 
@@ -776,12 +819,23 @@ def format_metric_value(block: Mapping[str, Any], number_format: NumberFormat) -
     """Format a numeric metric value with a known ``unit`` ID or ``decimals``;
     ``None`` leaves the raw value as is."""
 
+    parts = format_metric_value_parts(block, number_format)
+    return None if parts is None else "".join(parts)
+
+
+def format_metric_value_parts(
+    block: Mapping[str, Any], number_format: NumberFormat
+) -> tuple[str, str] | None:
+    """``format_metric_value`` as the number and its trailing unit, for a smaller unit."""
+
     value = block.get("value")
     spec = metric_unit_spec(block)
     is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
     if not is_number or (spec is None and "decimals" not in block):
         return None
-    return format_value(value, spec, decimals=_column_decimals(block), number_format=number_format)
+    return format_value_parts(
+        value, spec, decimals=_column_decimals(block), number_format=number_format
+    )
 
 
 DELTA_UNITS = ("percent", "value")
@@ -802,18 +856,60 @@ class MetricDelta:
     """``positive``, ``critical`` or ``neutral``: the colour the direction earns."""
 
 
+# Unit kinds a bare numeric delta reads in: plain numbers with a fixed label and currencies.
+# Any other unit (booleans, states, dates, clocks, scaled units) would not describe a change.
+_BARE_DELTA_UNIT_KINDS = frozenset(
+    {"none", "short", "fixed", "count", "prefix", "percent", "currency", "symbol"}
+)
+
+
+def _fraction_digits(number: float) -> int:
+    """The fraction digits of ``number``'s shortest round-trip text, at most ``_MAX_DECIMALS``."""
+
+    exponent = Decimal(repr(number)).normalize().as_tuple().exponent
+    return min(_MAX_DECIMALS, max(0, -exponent)) if isinstance(exponent, int) else 0
+
+
+def _bare_delta_amount(
+    block: Mapping[str, Any], magnitude: float, decimals: int | None, number_format: NumberFormat
+) -> str:
+    """A numeric delta without ``delta_unit``, with its own precision, in the metric's unit
+    when that unit is a plain number or a currency."""
+
+    spec = metric_unit_spec(block)
+    kind = spec[0] if spec is not None else "none"
+    if kind not in _BARE_DELTA_UNIT_KINDS:
+        spec = None
+    if decimals is None:
+        if 0 < magnitude < 5 * 10 ** -(_MAX_DECIMALS + 1):
+            # Too small for the decimals a formatter allows: the shortest exact text (``1e-12``,
+            # the same in JS) keeps the change from reading as zero.
+            return repr(magnitude)
+        decimals = _fraction_digits(magnitude)
+        if kind == "currency" and spec is not None:
+            # A currency keeps its own minor units unless the delta is finer than them.
+            decimals = None if decimals <= get_currency_precision(spec[1]) else decimals
+    amount = format_value(magnitude, spec, decimals=decimals, number_format=number_format)
+    unit = block.get("unit")
+    if metric_unit_spec(block) is None and isinstance(unit, str) and unit.strip():
+        amount = f"{amount} {unit.strip()}"
+    return amount
+
+
 def metric_delta(block: Mapping[str, Any], number_format: NumberFormat) -> MetricDelta | None:
-    """The typed delta of a metric with a numeric ``delta`` and ``delta_unit``.
+    """The typed delta of a metric with a numeric ``delta``.
 
     ``delta_unit: "percent"`` reads the delta in percent (``12.5`` is 12,5 %);
-    ``"value"`` formats it in the metric's ``unit``. ``delta_polarity`` (default
-    ``higher_is_better``) decides which direction is good. Returns ``None`` for a
-    text delta or one without ``delta_unit``, which render as plain text.
+    ``"value"`` (the default) formats it in the metric's ``unit``. ``delta_polarity``
+    (default ``higher_is_better``, or ``neutral`` when the author gave no ``delta_unit``
+    either) decides which direction is good. Returns ``None`` for a text delta, which
+    renders as plain text.
     Mirrors ``metricDelta`` in ``ui/src/lib/rich-value-format.ts``.
     """
 
     delta = block.get("delta")
-    mode = block.get("delta_unit")
+    # A number without ``delta_unit`` is a change in the metric's own unit.
+    mode = block.get("delta_unit", "value")
     if not isinstance(delta, (int, float)) or isinstance(delta, bool) or mode not in DELTA_UNITS:
         return None
     number = float(delta)
@@ -824,6 +920,8 @@ def metric_delta(block: Mapping[str, Any], number_format: NumberFormat) -> Metri
         amount = format_value(
             abs(number), "percent", decimals=decimals, number_format=number_format
         )
+    elif "delta_unit" not in block:
+        amount = _bare_delta_amount(block, abs(number), decimals, number_format)
     else:
         spec = metric_unit_spec(block)
         if decimals is None:
@@ -833,7 +931,11 @@ def metric_delta(block: Mapping[str, Any], number_format: NumberFormat) -> Metri
         if spec is None and isinstance(unit, str) and unit.strip():
             amount = f"{amount} {unit.strip()}"
     direction = "up" if number > 0 else "down" if number < 0 else "flat"
-    polarity = block.get("delta_polarity", "higher_is_better")
+    # A delta typed only by default passes no judgment: an increase is not good news unless the
+    # author says so.
+    polarity = block.get(
+        "delta_polarity", "neutral" if "delta_unit" not in block else "higher_is_better"
+    )
     good = {"higher_is_better": "up", "lower_is_better": "down"}.get(polarity)
     tone = (
         "neutral"

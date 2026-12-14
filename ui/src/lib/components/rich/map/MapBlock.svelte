@@ -16,7 +16,7 @@
   import { isCompactViewport } from '$lib/stores/viewport';
   import { blockTitle, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
   import { getActionsContext, rowActionValues, rowActionVisible, type TableRowAction } from '../actions';
-  import { getLiveContext } from '../live-data';
+  import { getLiveContext, linkTarget } from '../live-data';
   import { getRichViewerContext } from '../viewer-context';
   import ProfileAction from '../genealogy/ProfileAction.svelte';
   import ActionControl from '../ActionControl.svelte';
@@ -208,9 +208,8 @@
     hidden = next;
     if (selected && next.has(selected.kind)) close();
   }
-  function setParam(name: string, value: unknown) {
-    if (name && (typeof value === 'string' || typeof value === 'number')) live?.change(name, String(value));
-  }
+  // A text param link takes any string or number, including '' to clear the param.
+  const textLink = (value: unknown) => typeof value === 'string' || typeof value === 'number';
 
   function startAdd() {
     if (pending) return;
@@ -423,8 +422,11 @@
     {#if photo}<img class="map-details-photo" src={photo} alt={point.label} loading="lazy" />{/if}
     {#if point.detail}<p class="map-details-text">{point.detail}</p>{/if}
     <div class="map-details-actions">
-      {#if link?.param && link.value && point.row[link.value] !== null && point.row[link.value] !== undefined}
-        <Button variant="primary" size="sm" onclick={() => setParam(link.param ?? '', point.row[link.value ?? ''])}>{link.label || copy.open}</Button>
+      {#if link?.param && link.value}
+        {@const target = linkTarget($liveState, link.param, point.row[link.value], textLink)}
+        {#if target !== null}
+          <Button variant="primary" size="sm" onclick={() => live?.change(link.param ?? '', target)}>{link.label || copy.open}</Button>
+        {/if}
       {/if}
       {#if canRun(moveAction) && located(point) && rowActionVisible(moveAction, point.row)}
         <Button class="gap-1.5" variant="secondary" size="sm" onclick={() => startMove(point)}><Move size={16} aria-hidden="true" /><span>{moveAction.label ?? copy.move}</span></Button>

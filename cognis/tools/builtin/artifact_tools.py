@@ -631,6 +631,50 @@ ARTIFACT_WRITE_TOOL = ToolDefinition(
     max_result_size=20_000,
 )
 
+ARTIFACT_COPY_TOOL = ToolDefinition(
+    name="artifact_copy",
+    examples=[
+        {"source_artifact_id": "art_0123456789abcdef0123456789abcdef", "purpose": "family_photo"}
+    ],
+    description=(
+        "Save a copy of a file you can read (an action upload, chat file or artifact) as a "
+        "new document of the user under an app purpose, without an executor. Use it to keep "
+        "an action upload as a photo or document that blocks with image_purpose or "
+        "document_purpose show: copy {{ inputs.<file>[0].artifact_id }} to that purpose, then "
+        "record the returned artifact_id. The source is unchanged; MIME type and file name "
+        "are kept. Purposes Cognis reserves (action_input, chat_input, tool_output, ...), "
+        "Rich documents, trashed or expired sources and files over 20 MB are refused."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "source_artifact_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "description": "ID of the file to copy, for example an action upload's art_ ID.",
+            },
+            "purpose": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                "description": "Purpose of the copy, a lowercase identifier such as family_photo.",
+            },
+        },
+        "required": ["source_artifact_id", "purpose"],
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="artifact",
+    read_only=False,
+    mutation_kind="create",
+    side_effects=[
+        "Creates a new persistent Cognis artifact owned by the user; the source is unchanged.",
+        "Does not attach the artifact to a reply or notify anyone.",
+    ],
+    timeout_seconds=60,
+    max_result_size=20_000,
+)
+
 ARTIFACT_TOOL_NAMES = frozenset(
     {
         ARTIFACT_READ_TOOL.name,
@@ -640,6 +684,7 @@ ARTIFACT_TOOL_NAMES = frozenset(
         ARTIFACT_GET_URL_TOOL.name,
         ARTIFACT_GET_CONTENT_TOOL.name,
         ARTIFACT_WRITE_TOOL.name,
+        ARTIFACT_COPY_TOOL.name,
     }
 )
 
@@ -969,6 +1014,7 @@ def artifact_tools() -> list[ToolDefinition]:
         ARTIFACT_GET_URL_TOOL,
         ARTIFACT_GET_CONTENT_TOOL,
         ARTIFACT_WRITE_TOOL,
+        ARTIFACT_COPY_TOOL,
         ARTIFACT_SHARE_TOOL,
         ARTIFACT_SET_LABELS_TOOL,
         *ARTIFACT_LIFECYCLE_TOOLS,
@@ -1158,6 +1204,16 @@ async def handle_artifact_tool(
             runtime_metadata=runtime_metadata,
             write_participant=write_participant,
             write_fence=write_fence,
+            source_tool_call_id=source_tool_call_id,
+        )
+    if tool_name == ARTIFACT_COPY_TOOL.name:
+        return await _handle_artifact_copy(
+            arguments,
+            artifact_store=artifact_store,
+            session_factory=session_factory,
+            user_email=user_email,
+            runtime_metadata=runtime_metadata,
+            write_participant=write_participant,
             source_tool_call_id=source_tool_call_id,
         )
     if tool_name == ARTIFACT_SET_LABELS_TOOL.name:
@@ -4410,6 +4466,72 @@ async def _handle_artifact_get_content(
         "content": value,
     }
     return ToolResult(output=json.dumps(payload, ensure_ascii=False), metadata=payload)
+
+
+async def _handle_artifact_copy(
+    arguments: dict[str, Any],
+    *,
+    artifact_store: Any | None,
+    session_factory: Any | None,
+    user_email: str | None,
+    runtime_metadata: dict[str, Any] | None,
+    write_participant: ArtifactWriteParticipant | None = None,
+    source_tool_call_id: str | None = None,
+) -> ToolResult:
+    """Save a readable file as a new document under an app purpose."""
+
+    from cognis.core.artifact_revisions import ContentActor, copy_artifact_document
+    from cognis.core.tool_arguments import validate_tool_arguments
+    from cognis.models.tool import tool_input_schema
+
+    if artifact_store is None or session_factory is None:
+        return ToolResult(output="Artifact support is not available.", is_error=True)
+    validation_error = validate_tool_arguments(
+        ARTIFACT_COPY_TOOL.name, arguments, schema=tool_input_schema(ARTIFACT_COPY_TOOL)
+    )
+    if validation_error is not None:
+        return ToolResult(output=json.dumps(validation_error.as_tool_result()), is_error=True)
+    owner_email = _require_user_email(user_email)
+    accessor_conversation_id, accessor_agent_id = _deliverable_accessor(runtime_metadata)
+    if owner_email is None or not accessor_agent_id:
+        return ToolResult(output="Artifact access context is unavailable.", is_error=True)
+    session_id = (runtime_metadata or {}).get("session_id")
+    source_id = str(arguments["source_artifact_id"])
+    try:
+        row, view = await copy_artifact_document(
+            session_factory=session_factory,
+            artifact_store=artifact_store,
+            actor=ContentActor(
+                owner_email, accessor_agent_id, accessor_conversation_id, session_id
+            ),
+            source_artifact_id=source_id,
+            purpose=str(arguments["purpose"]),
+            source_tool_call_id=source_tool_call_id,
+            transaction_participant=write_participant,
+        )
+    except DeliverableRevisionError as exc:
+        if exc.code == "source_not_found":
+            return await _unavailable_content(
+                session_factory,
+                source_id,
+                user_email=owner_email,
+                accessor_agent_id=accessor_agent_id,
+                accessor_conversation_id=accessor_conversation_id,
+                accessor_session_id=session_id,
+            )
+        payload = exc.to_tool_result()
+        return ToolResult(output=json.dumps(payload), is_error=True, metadata=payload)
+    payload = {
+        "status": "saved",
+        **view.as_dict(),
+        "source_artifact_id": source_id,
+        "purpose": row.purpose,
+        "filename": row.filename,
+        "mime_type": row.mime_type,
+        "size_bytes": int(row.size_bytes or 0),
+        "content_hash": row.content_hash,
+    }
+    return ToolResult(output=json.dumps(payload), metadata=payload)
 
 
 async def _handle_artifact_write(

@@ -329,9 +329,9 @@ def test_agent_authored_acceptance_validates_explicit_generic_fallback() -> None
 
 def test_descriptor_example_and_live_validator_use_the_same_pulse_contract() -> None:
     described = describe_available_tool([WRITE_DELIVERABLE_TOOL], "write_deliverable")
-    operation = next(
-        item for item in described["descriptor"]["operations"] if item["operation"] == "rich:pulse"
-    )
+    operation = describe_available_tool(
+        [WRITE_DELIVERABLE_TOOL], "write_deliverable", "rich:pulse"
+    )["descriptor"]["operation"]
     example = operation["examples"][0]
 
     assert (

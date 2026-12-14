@@ -166,6 +166,23 @@ async def test_collect_adds_items_and_an_unchanged_tick_publishes_nothing(
     ]
 
 
+async def test_a_tick_that_writes_items_stamps_the_last_run_of_its_check(
+    store: JournalStore,
+) -> None:
+    add_recipe_check(store, "crew-health", "crew-health", "manage_schedules")
+    failing_one = [schedule(schedule_id="sched_2", name="Backup", consecutive_errors=3)]
+    await collect(store, manage_schedules=static(failing_one))
+    [first] = store.query("SELECT last_run_at, last_status FROM j.checks")
+
+    # Still ok, but a new failing schedule becomes an item.
+    failing_two = [*failing_one, schedule(schedule_id="sched_3", consecutive_errors=4)]
+    await collect(store, manage_schedules=static(failing_two))
+    [second] = store.query("SELECT last_run_at, last_status FROM j.checks")
+
+    assert second["last_status"] == first["last_status"]
+    assert second["last_run_at"] > first["last_run_at"]
+
+
 async def test_retention_keeps_old_notices_of_open_items(store: JournalStore) -> None:
     # Without its notice an open item would count as new again for that channel.
     store.sql(

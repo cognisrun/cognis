@@ -477,3 +477,24 @@ describe('canonical rich chart data', () => {
     ]);
   });
 });
+
+describe('bar chart highlight', () => {
+  const bars = (overrides: Record<string, unknown>) => chart({
+    chart_type: 'bar',
+    x_axis: { type: 'category', label: null, unit: null, min: null, max: null },
+    series: [{ id: 'cost', label: 'Cost', points: ['2023', '2024', '2025'].map((x, index) => ({ x, y: 10 + index })) }],
+    ...overrides,
+  });
+
+  it('tints every bar before the last and keeps the last solid', () => {
+    const colors = neutralChartConfig(bars({ highlight: 'last' }))!.data.datasets[0].backgroundColor as string[];
+
+    expect(colors).toHaveLength(3);
+    expect(colors[0]).toBe(colors[1]);
+    expect(colors[0]).not.toBe(colors[2]);
+  });
+
+  it('draws one colour without a highlight', () => {
+    expect(typeof neutralChartConfig(bars({}))!.data.datasets[0].backgroundColor).toBe('string');
+  });
+});

@@ -411,6 +411,8 @@ Destination = Annotated[
     | TaskRevisionDestination,
     Field(discriminator="kind"),
 ]
+# Recorded only; it does not restrict the agent. Frozen (hashed) manifests and installed
+# clients carry it; remove once neither does.
 UpdateMode = Literal["follow_request", "revise_source", "answer_only", "separate_result"]
 
 

@@ -114,7 +114,11 @@ waiting loop for it.
 ## Handling due items
 
 The handler workflow wakes you when one of your items is due and hands you the
-list. Handle only those items. Every item that is not done or dropped leaves
+list. Handle only those items. `triage` items and `event` items that are not
+`immediate` wake you at most once per `triage_interval_minutes` (journal
+setting, default 60); everything else (reminders, decisions you were handed,
+waiting-for, crew health) wakes you right away. Every run gets all due items,
+so judge each triage and event item in the list, one by one. Every item that is not done or dropped leaves
 the step with `next_at` in the future, or NULL when nothing needs to happen
 later; a new state alone is not enough, because a due `next_at` brings the
 item back.
@@ -159,7 +163,19 @@ item back.
   json_merge_patch(data, '{"choice": null, "decided_at": null,
   "decided_digest": null}')`, `owner` = the journal owner) with a note naming
   who chose what, so the owner's buttons work again.
+- An `event` item comes due 48 hours before it starts. It gets preparation
+  only when it involves an external person, a place to travel to, a payment
+  or cash, or a document to bring. The preparation is one short notice card,
+  published now: what to bring, pay or confirm, and by when, with a reply
+  draft when someone waits for an answer (for a move: the cash to have ready,
+  the time, the address of the collection yard, the reply to the mover). Log
+  it in `j.notify_log` and set the item `prepared` with its `dlv_id` and
+  `next_at` NULL. A routine event of the person's own (focus time, a
+  recurring internal meeting, their own reminder) gets no preparation and no
+  notice: set its `next_at` NULL. A changed event comes back by itself.
 - A watch past `due_at` without a hit: a `decision` to extend or drop it.
+- An item that duplicates another: close it with `notes` starting
+  `duplicate of <id>`; the dashboard counts these.
 - Items untouched for 30 days come due only for this check against the source.
 - Never act on another agent's item. To hand one over, change `agent_id` and
   write an events row with `action = 'handoff'` in the same batch.
@@ -244,6 +260,11 @@ Todoist; empty means everything in the check's window, see its recipe),
   policy stored in the item, which may be older. An `exclude` room is not read:
   drop the item. In a `mentions` room only messages that mention the user or
   reply to the user's own messages count; the rest of the room is ignored.
+- Mail from a sender or mailing list the person excluded never becomes an
+  item: `gmail-triage` leaves out every `j.source_rules` row with
+  `source='gmail'`, `policy='exclude'` and `key` `from:<address>` or
+  `list:<list-id>`. Add such a row only when the person asks for it; there
+  are no default rules.
 - A `gmail-triage` item with `data.more = true` (`source_ref='more-mail'`)
   means one sweep listed more new mail than it could read. Search with
   `data.query` for messages older than `data.before_message` and newer than
@@ -279,8 +300,8 @@ later touch, or NULL when none is needed. Never delete rows; retention is automa
 - `silent`: journal only.
 
 One item has one living deliverable; revise it with `supersedes`. Never send a
-"nothing new" message. Respect `j.meta` `immediate_daily_cap` and
-`quiet_hours`, and log every notice in `j.notify_log`. Acting on the person's
+"nothing new" message. Respect `j.meta` `quiet_hours`, and log every notice
+in `j.notify_log`. Acting on the person's
 behalf (sending, buying, booking) needs approval unless the item holds an
 explicit instruction for exactly that action.
 
@@ -361,7 +382,7 @@ so snapshot items stay. Fix the transform as above.
 
 ## Improvement review
 
-With `journal_setup` `review` enabled, the `journal-review` workflow looks
+With the weekly review turned on in the Journal app, the `journal-review` workflow looks
 back over the last 7 days once a week. Its first step reads the journal with
 SQL only: `check_gap` events, checks with failures, enabled checks set up at
 least 7 days ago that made no item in 7 days, open items pushed 3 or more
@@ -386,24 +407,36 @@ the recent proposals and:
 - changes nothing else: no check, setting, rule or other item.
 
 When the owner approves a proposal in chat, apply it there: a check with
-`journal_add_check` (test it as usual), a triage rule with `journal_setup`
-`triage_rules` (read the current `j.meta` `triage_rules` and pass the whole new
-text), a source rule as a `j.source_rules` row, a tool or skill with the
-owner's go-ahead for that work. Then close the decision `done` with a one-line
-note. A rejected proposal is `dropped` with the reason in `notes`.
+`journal_add_check` (test it as usual), a source rule as a `j.source_rules`
+row, a tool or skill with the owner's go-ahead for that work. Then close the
+decision `done` with a one-line note. A triage rule goes through the Journal
+app (mechanics in the `cognis-packages` skill): plan a change of the journal's
+setup that sets `triage_rules` to the whole new text, apply it, then tell the
+owner what changed. Close the decision `done` only when the apply returned
+status `applied`; `package_get` with the journal's `configuration_id` then
+shows the new text in `config.triage_rules`. A plan that went stale changed
+nothing: plan again. A plan whose apply failed may have changed part of the
+setup, the new rules included, before it stopped: the configuration then needs
+attention and `package_get` still shows the old configuration. A discarded
+plan changed nothing. In those cases the decision stays open, with the plan ID
+in its notes; tell the owner what happened and, when they ask, compute a new
+plan, which starts from the live state. A rejected proposal is `dropped` with
+the reason in `notes`.
 
-## Setup and maintenance tools
+## Setup and maintenance
 
-- `journal_setup`: creates or reconciles a journal, its workflows, schedules,
-  write grants and dashboard. Schedules act with the authority of the
-  conversation that calls it, so call it in the owner's own chat, after a
-  `dry_run` (also for a new journal). An omitted input keeps the current
-  value; give one only to change it. `precheck_bypassed` lists schedules that
-  still need a run from the owner's chat. `language` (`en`, `cs`) sets the
-  dashboard labels; item titles stay as written. `triage_rules` sets the user's
-  own triage rules. `review` (`enabled`, `cron`, `agent_id`) turns the weekly
-  improvement review on or off. Re-running it also installs newer views and
-  the guard.
+The Journal app (package `cognis.journal`) sets up a journal and owns its
+workflows, schedules, write grants, settings and dashboard: handlers and their
+working days, the collect, review and export schedules, `triage_rules`,
+`triage_interval_minutes`, time zone and dashboard language. Setup, reconfiguration, removal and taking over a
+journal created earlier all go through it. Load the `cognis-packages` skill for
+the mechanics: planning, applying, discarding and the app's health. It makes
+the package tools available; they are search-only, so without it find them
+with `search_tools`. Journal specifics: `package_get` of `cognis.journal`
+gives the agent brief with the values to agree on, and an existing journal is
+taken over with `action` `adopt` and `adopt.journal`. Applying a plan also
+installs newer views and the guard.
+
 - `journal_migrate`: brings an older journal to the current schema in one
   commit; `dry_run` first, and pass `expected_head`.
 - `journal_add_check`: adds or changes one check.

@@ -2369,8 +2369,10 @@ def test_standalone_html_renders_metric_context() -> None:
         )
     )
 
-    # `s` is a unit ID, so the value is unit-formatted instead of a separate suffix.
-    assert '<p class="metric-value">4.2\u00a0s</p>' in rendered
+    # `s` is a unit ID, so the value is unit-formatted; the unit is a smaller suffix.
+    assert (
+        '<p class="metric-value">4.2<span class="metric-unit joined">\u00a0s</span></p>' in rendered
+    )
     assert '<p class="metric-delta">-0.6 s</p>' in rendered
     assert "Improved after queue backpressure tuning." in rendered
 
@@ -2409,7 +2411,10 @@ def test_standalone_html_metric_uses_content_fallback_and_value_precedence() -> 
 
     assert '<p class="metric-value">Fallback value</p>' in content_only
     assert "Fallback metric context." in content_only
-    assert '<p class="metric-value">0\u00a0ms</p>' in explicit_value
+    assert (
+        '<p class="metric-value">0<span class="metric-unit joined">\u00a0ms</span></p>'
+        in explicit_value
+    )
     assert '<p class="metric-delta">stable</p>' in explicit_value
     assert "Must not render" not in explicit_value
 
@@ -2556,6 +2561,35 @@ async def test_pdf_grid_block_with_explicit_columns_renders_without_error() -> N
         rendered = render_standalone_html(_row(rich_payload={"blocks": [block]}))
         pdf = await render_pdf_bytes(rendered)
         assert pdf.content.startswith(b"%PDF")
+
+
+async def test_pdf_product_comparison_renders_without_error() -> None:
+    """WeasyPrint aborts on the nested min() of the screen card grid; print overrides it."""
+
+    block = {
+        "type": "product_comparison",
+        "criteria": [{"key": "colour", "label": "Colour"}],
+        "products": [
+            {
+                "id": "a",
+                "title": "Product A",
+                "href": "https://example.org/a",
+                "values": {"colour": "Red"},
+            },
+            {
+                "id": "b",
+                "title": "Product B",
+                "href": "https://example.org/b",
+                "values": {"colour": "Blue"},
+            },
+        ],
+    }
+    rendered = render_standalone_html(_row(rich_payload={"blocks": [block]}))
+    pdf = await render_pdf_bytes(rendered)
+    text = "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(pdf.content)).pages)
+
+    assert "Product A" in text
+    assert "Product B" in text
 
 
 def test_standalone_html_typed_cells_use_display_labels_once() -> None:
@@ -3637,7 +3671,7 @@ async def test_pdf_export_is_multi_page_a4_with_repeated_headers_and_clickable_l
         page.extract_text() or "" for page in reader.pages if "Row " in (page.extract_text() or "")
     ]
     assert len(table_pages) >= 2
-    assert all("ITEM" in text and "DETAIL" in text for text in table_pages)
+    assert all("Item" in text and "Detail" in text for text in table_pages)
     assert any("/Annots" in page for page in reader.pages)
 
 
@@ -3937,7 +3971,12 @@ async def test_single_html_preserves_evaluated_filter_blocks(
         }
     )
     evaluation = SimpleNamespace(
-        params={"rating": "Rated"}, blocks={}, source_vector={}, media_manifest={}, series_colors={}
+        params={"rating": "Rated"},
+        blocks={},
+        source_vector={},
+        media_manifest={},
+        series_colors={},
+        option_labels={},
     )
     monkeypatch.setattr(deliverable_routes, "_authorized_deliverable", AsyncMock(return_value=row))
     monkeypatch.setattr(
@@ -5663,6 +5702,7 @@ def test_normalize_chart_has_frozen_fields_and_orders_temporal_multi_series() ->
         "grid",
         "time_fill",
         "time_zone",
+        "highlight",
     ]
     assert [field.name for field in fields(ChartAxis)] == [
         "type",

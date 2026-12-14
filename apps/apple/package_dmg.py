@@ -77,8 +77,8 @@ def package(app: Path, output: Path, architecture: str, env: dict[str, str]) -> 
     web_version = json.loads((ROOT / "ui/package.json").read_text())["version"]
     built = inspect(app, architecture, mode, team, web_version=web_version)
     tag = env.get("COGNIS_MACOS_RELEASE_TAG")
-    if (mode == "adhoc" or tag is not None) and tag != f"macos-v{built['version']}":
-        raise ValueError("Mac distribution requires matching macos-v<canonical version> tag")
+    if (mode == "adhoc" or tag is not None) and tag != f"v{built['version']}":
+        raise ValueError("Mac distribution requires the matching v<project version> release tag")
     suffix = "-development" if mode == "development" else ""
     name = f"cognis-{built['version']}-macos-{architecture}{suffix}"
     output.mkdir(parents=True, exist_ok=True)

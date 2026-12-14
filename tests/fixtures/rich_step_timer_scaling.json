@@ -1,0 +1,33 @@
+{
+  "scale_text": [
+    {"factor": 1.3333333333333333, "unit": "g", "decimal": ".", "text": "50 g, swirl gently", "expected": "66.7 g, swirl gently"},
+    {"factor": 1.3333333333333333, "unit": "g", "decimal": ".", "text": "+50 g in circles until 1:00", "expected": "+66.7 g in circles until 1:00"},
+    {"factor": 1.3333333333333333, "unit": "g", "decimal": ".", "text": "pour 50–60 g", "expected": "pour 66.7–80 g"},
+    {"factor": 1.3333333333333333, "unit": "g", "decimal": ".", "text": "50g", "expected": "66.7g"},
+    {"factor": 1.3333333333333333, "unit": "g", "decimal": ".", "text": "wait 45 s, ratio 1:16", "expected": "wait 45 s, ratio 1:16"},
+    {"factor": 2, "unit": "g", "decimal": ".", "text": "50 grams", "expected": "50 grams"},
+    {"factor": 2, "unit": "g", "decimal": ".", "text": "150 g and 250.5 g", "expected": "300 g and 501 g"},
+    {"factor": 1.5, "unit": "g", "decimal": ",", "text": "dávka 7,5 g", "expected": "dávka 11,3 g"},
+    {"factor": 1, "unit": "g", "decimal": ".", "text": "dose 7,5 g", "expected": "dose 7,5 g"},
+    {"factor": 0.5, "unit": "g", "decimal": ".", "text": "100-150 g", "expected": "50-75 g"},
+    {"factor": 2, "unit": "ml", "decimal": ".", "text": "300 ml of water, 30 g", "expected": "600 ml of water, 30 g"},
+    {"factor": 2, "unit": "g", "decimal": ".", "text": "V60: 15 g", "expected": "V60: 30 g"},
+    {"factor": 2, "unit": "g", "decimal": ".", "text": "20g/250g", "expected": "40g/500g"},
+    {"factor": 2, "unit": "g", "decimal": ",", "text": "10 gramů", "expected": "10 gramů"}
+  ],
+  "format_clock": [
+    {"seconds": 0, "expected": "0:00"},
+    {"seconds": 59, "expected": "0:59"},
+    {"seconds": 60, "expected": "1:00"},
+    {"seconds": 185.9, "expected": "3:05"},
+    {"seconds": 3600, "expected": "1:00:00"},
+    {"seconds": 3725, "expected": "1:02:05"}
+  ],
+  "format_amount": [
+    {"value": 66.666, "decimal": ".", "expected": "66.7"},
+    {"value": 80, "decimal": ".", "expected": "80"},
+    {"value": 0.04, "decimal": ".", "expected": "0"},
+    {"value": 1234.56, "decimal": ",", "expected": "1234,6"},
+    {"value": 2.5, "decimal": ",", "expected": "2,5"}
+  ]
+}

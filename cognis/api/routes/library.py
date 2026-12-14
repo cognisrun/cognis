@@ -53,6 +53,16 @@ from cognis.store.queries import get_deliverable, get_deliverable_lineage_summar
 router = APIRouter(prefix="/api/v1/library", tags=["library"])
 
 
+async def _with_app(request: Request, email: str, item: library.LibraryItem) -> library.LibraryItem:
+    """Name the app configuration the reader can open whose entry document ``item`` is."""
+    if item.kind != "deliverable":
+        return item
+    configuration_id = await request.app.state.package_service.entry_configuration_id(
+        email, item.lineage_id or item.id
+    )
+    return item.model_copy(update={"app_configuration_id": configuration_id})
+
+
 class FavoriteRequest(BaseModel):
     """Desired personal bookmark state."""
 
@@ -110,7 +120,8 @@ async def library_favorite(
             raise api_exception(404, "not_found", "Item unavailable or no longer accessible")
         await set_favorite(session, user.email, kind, item.lineage_id or item.id, body.favorite)
         await session.commit()
-        return item.model_copy(update={"is_favorite": body.favorite})
+        favorite = item.model_copy(update={"is_favorite": body.favorite})
+    return await _with_app(request, user.email, favorite)
 
 
 @router.put("/items/{kind}/{ref}/labels", response_model=library.LibraryItem)
@@ -147,7 +158,7 @@ async def library_labels(
         item = await library.item(session, user.email, kind, ref)
     if item is None:
         raise api_exception(404, "not_found", "Item unavailable or no longer accessible")
-    return item
+    return await _with_app(request, user.email, item)
 
 
 @router.get("/items", response_model=library.LibraryPage)
@@ -200,7 +211,7 @@ async def library_item(
             user.email,
             message="Item unavailable or no longer accessible",
         )
-    return item
+    return await _with_app(request, user.email, item)
 
 
 _SCOPE = Query(default="mine", max_length=160, description="mine, project:<id> or instance")

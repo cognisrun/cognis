@@ -47,7 +47,7 @@ from cognis.models.rich_actions import (
     ActionRunResponse,
     ActionRunsResponse,
 )
-from cognis.models.rich_custom import CustomAssetResponse, CustomSourceResponse
+from cognis.models.rich_custom import CustomSourceResponse
 from cognis.models.rich_data import DeliverableDataResponse, RichDefinitionResponse
 from cognis.models.rich_details import RichDetailsResponse
 from cognis.rendering.deliverables import render_standalone_shell
@@ -237,14 +237,22 @@ async def public_custom_source(artifact_id: str, request: Request) -> CustomSour
     return CustomSourceResponse(artifact_id=artifact_id, source=source)
 
 
-@public_router.get("/custom-assets/{artifact_id}", response_model=CustomAssetResponse)
-async def public_custom_asset(artifact_id: str, request: Request) -> CustomAssetResponse:
+@public_router.get(
+    "/custom-assets/{artifact_id}",
+    response_class=Response,
+    responses={200: {"content": {"application/octet-stream": {}}}},
+)
+async def public_custom_asset(artifact_id: str, request: Request) -> Response:
     """A link reader gets only assets the shared document itself declares."""
-    import base64
+    from cognis.core.rich_custom import (
+        CUSTOM_ASSET_HEADERS,
+        CustomSourceUnavailable,
+        document_custom_asset,
+    )
 
-    from cognis.core.rich_custom import CustomSourceUnavailable, document_custom_asset
-
-    actor, share = await public_source(request)
+    # A view loads its assets in bursts; they get their own budget, as signed-link tiles do.
+    actor, share = await public_source(request, rate=False)
+    await service(request).public.rate(actor, "public_custom_asset", 600)
     _, head, _ = await service(request).sources.rich_document(actor, share.subject_id)
     try:
         mime_type, content = await document_custom_asset(
@@ -253,11 +261,7 @@ async def public_custom_asset(artifact_id: str, request: Request) -> CustomAsset
     except CustomSourceUnavailable as exc:
         raise FeedbackError(404, "not_found", "Custom block asset unavailable") from exc
     note_content_access("artifact", artifact_id, "public")
-    return CustomAssetResponse(
-        artifact_id=artifact_id,
-        mime_type=mime_type,
-        data=base64.b64encode(content).decode("ascii"),
-    )
+    return Response(content, media_type=mime_type, headers=CUSTOM_ASSET_HEADERS)
 
 
 @public_router.get("/events")

@@ -282,10 +282,25 @@
               {
                 "step": "2",
                 "title": "Verify",
-                "content": "Wait for lap occupancy; do not move."
-              }
-            ]
-          },
+                 "content": "Wait for lap occupancy; do not move."
+               }
+             ]
+           },
+           {
+             "type": "step_timer",
+             "title": "Brew a V60 while the cat judges",
+             "steps": [
+               {"at": 0, "label": "Bloom", "sub": "50 g, swirl gently", "target": 50},
+               {"at": 45, "label": "Second pour", "sub": "+50 g in circles until 1:00", "target": 100},
+               {"at": 90, "label": "Final pour", "sub": "+150 g, slowly", "target": 250},
+               {"at": 180, "label": "Drawdown", "sub": "Done by 3:30", "end": true}
+             ],
+             "summary": [
+               {"label": "Coffee", "value": "15 g"},
+               {"label": "Water", "value": "250 g"},
+               {"label": "Temperature", "value": "96 °C"}
+             ]
+           },
           {
             "type": "day_agenda",
             "eyebrow": "Thursday, July 16",

@@ -278,6 +278,50 @@ _ITEM_TYPES = frozenset(
 _CONTROLLER_KEY_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
 
 
+def _part(value: Any) -> str:
+    digest, size = _digest(value)
+    return f"{digest[:8]}:{size}"
+
+
+# Head fields of the native Anthropic request; any other head is one opaque label.
+_HEAD_FIELDS = ("system", "tools", "thinking", "effort")
+
+
+def _head_parts(head: Any) -> dict[str, Any]:
+    """Return content-free ``hash:size`` labels per head field, per block for the system."""
+
+    if not isinstance(head, Mapping) or set(head) != set(_HEAD_FIELDS):
+        return {"head": _part(head)}
+    system = head["system"]
+    return {
+        "system": [_part(block) for block in system] if isinstance(system, list) else _part(system),
+        **{field: _part(head[field]) for field in _HEAD_FIELDS[1:]},
+    }
+
+
+def _head_difference(previous: Mapping[str, Any], current: Mapping[str, Any]) -> list[str]:
+    """Name the head fields that changed; the system also names its first changed block."""
+
+    changed: list[str] = []
+    for key in sorted(set(previous) | set(current)):
+        before, after = previous.get(key), current.get(key)
+        if before == after:
+            continue
+        if isinstance(before, list) and isinstance(after, list):
+            index = next(
+                (
+                    i
+                    for i, (left, right) in enumerate(zip(before, after, strict=False))
+                    if left != right
+                ),
+                min(len(before), len(after)),
+            )
+            changed.append(f"{key}[{index}]")
+        else:
+            changed.append(key)
+    return changed
+
+
 def _safe_key(key: Any, depth: int) -> str:
     if isinstance(key, str) and key in _STRUCTURAL_KEYS:
         return key
@@ -356,8 +400,11 @@ class PromptPrefixTracker:
         self._snapshots: OrderedDict[tuple[str, str, str, str, str | None], _Snapshot] = (
             OrderedDict()
         )
-        # Head of the latest request per (session, channel, provider, model).
-        self._last_heads: OrderedDict[tuple[str, str, str, str], str | None] = OrderedDict()
+        # Head of the latest request per (session, channel, provider, model):
+        # its hash and content-free per-field digests.
+        self._last_heads: OrderedDict[
+            tuple[str, str, str, str], tuple[str | None, dict[str, Any] | None]
+        ] = OrderedDict()
         self._lock = threading.Lock()
 
     def observe(
@@ -470,6 +517,7 @@ class PromptPrefixTracker:
         items: list[Any],
     ) -> dict[str, Any] | None:
         head_hash = _digest(head)[0] if head is not None else None
+        head_parts = _head_parts(head) if head is not None else None
         items = [_without_cache_markers(item) for item in items]
         digests = [_digest(item) for item in items]
         snapshot = _Snapshot(
@@ -485,13 +533,15 @@ class PromptPrefixTracker:
             while len(self._snapshots) > self._max_tracked:
                 self._snapshots.popitem(last=False)
             seen_route = route_key in self._last_heads
-            previous_head = self._last_heads.pop(route_key, None)
-            self._last_heads[route_key] = head_hash
+            previous_head, previous_parts = self._last_heads.pop(route_key, (None, None))
+            self._last_heads[route_key] = (head_hash, head_parts)
             while len(self._last_heads) > self._max_tracked:
                 self._last_heads.popitem(last=False)
-        if previous is None and seen_route and previous_head != head_hash:
+        head_changed = seen_route and previous_head != head_hash
+        if head_changed:
             # A new head rewrites the whole cached prefix. Returning to a head
-            # seen before (after an auxiliary request) compares its items.
+            # seen before (after an auxiliary request) still compares its items;
+            # the request's one check outcome stays ``head_changed``.
             PROMPT_PREFIX_CHECKS_TOTAL.labels(provider_id, channel, "head_changed").inc()
             logger.info(
                 "LLM prompt prefix head changed",
@@ -504,11 +554,17 @@ class PromptPrefixTracker:
                         "llm_request_id": llm_request_id,
                         "previous_head_hash": previous_head,
                         "head_hash": head_hash,
+                        "returned_to_known_head": previous is not None,
+                        "changed_head_fields": _head_difference(
+                            previous_parts or {}, head_parts or {}
+                        ),
+                        "head_parts": head_parts,
                         "item_count": len(snapshot.hashes),
                     }
                 },
             )
-            return None
+            if previous is None:
+                return None
         if previous is None:
             PROMPT_PREFIX_CHECKS_TOTAL.labels(provider_id, channel, "no_baseline").inc()
             logger.info(
@@ -521,6 +577,8 @@ class PromptPrefixTracker:
                         "model": model,
                         "llm_request_id": llm_request_id,
                         "reason": "no_baseline",
+                        # Compared across replicas and restarts after the fact.
+                        "head_parts": head_parts,
                         "item_count": len(snapshot.hashes),
                     }
                 },
@@ -538,10 +596,12 @@ class PromptPrefixTracker:
         )
         if divergence is None:
             if len(snapshot.hashes) >= len(previous.hashes):
-                PROMPT_PREFIX_CHECKS_TOTAL.labels(provider_id, channel, "extended").inc()
+                if not head_changed:
+                    PROMPT_PREFIX_CHECKS_TOTAL.labels(provider_id, channel, "extended").inc()
                 return None
             divergence = len(snapshot.hashes)
-        PROMPT_PREFIX_CHECKS_TOTAL.labels(provider_id, channel, "diverged").inc()
+        if not head_changed:
+            PROMPT_PREFIX_CHECKS_TOTAL.labels(provider_id, channel, "diverged").inc()
         before = previous.items[divergence] if divergence < len(previous.items) else None
         after = snapshot.items[divergence] if divergence < len(snapshot.items) else None
         kind = item_kind(before if before is not None else after)

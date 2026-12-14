@@ -60,6 +60,7 @@ import Info from 'lucide-svelte/icons/info';
   import { confirmAction } from '$lib/stores/confirm';
   import { addToast } from '$lib/stores/toasts';
   import { taskAgentDock } from '$lib/stores/taskAgentDock.svelte';
+  import { auth } from '$lib/stores/auth';
   import {
     isTaskRerunnable,
     loadTaskPageData,
@@ -1255,6 +1256,15 @@ import Info from 'lucide-svelte/icons/info';
     return pause;
   });
 
+  let showStoppedPanel = $derived(Boolean(
+    !(activePause && taskAgentDock.state === 'minimized') && stoppedSummary
+    && task?.pending_pause?.pause_type !== 'auth_challenge'
+    && taskEscalations.length === 0 && !taskCredentialRequest
+  ));
+  // The failure banner carries the retry next to its reason; the header
+  // must not offer the same action a second time.
+  let retryInStoppedPanel = $derived(showStoppedPanel && task?.status === 'failed' && isRerunnable);
+
   let activeStepQuestions = $derived.by(() => {
     if (!activePause || activePause.pause_type === 'gate') return [] as QuestionSetQuestion[];
     return activePause.questions ?? [];
@@ -1853,9 +1863,11 @@ import Info from 'lucide-svelte/icons/info';
           {#if completedDeliveryLabel(task)}<span class="text-xs text-muted">{completedDeliveryLabel(task)}</span>{/if}
         </div>
         <div class="flex w-full flex-wrap gap-2 sm:w-auto sm:justify-end">
-          <Button class="flex-1 justify-center sm:flex-none lg:hidden" size="sm" disabled={rerunBusy} onclick={openMobilePrimaryAction}>
-            {mobilePrimaryActionLabel()}
-          </Button>
+          {#if !retryInStoppedPanel}
+            <Button class="flex-1 justify-center sm:flex-none lg:hidden" size="sm" disabled={rerunBusy} onclick={openMobilePrimaryAction}>
+              {mobilePrimaryActionLabel()}
+            </Button>
+          {/if}
           <Button class="lg:hidden" aria-label="More task actions" size="sm" variant="secondary" onclick={() => (taskActionsOpen = true)}>
             <MoreVertical class="h-3.5 w-3.5" />
           </Button>
@@ -1867,7 +1879,7 @@ import Info from 'lucide-svelte/icons/info';
             <Button class="hidden lg:inline-flex" size="sm" variant="secondary" disabled={lifecycleBusy} onclick={() => void changeLifecycle('pause')}>Pause task</Button>
           {:else if task.status === 'paused'}
             <Button class="hidden lg:inline-flex" size="sm" disabled={lifecycleBusy} onclick={handlePausedPrimaryAction}>{activePause ? 'Review decision' : 'Resume task'}</Button>
-          {:else if task.status === 'failed' && isRerunnable}
+          {:else if task.status === 'failed' && isRerunnable && !retryInStoppedPanel}
             <Button class="hidden lg:inline-flex" size="sm" disabled={rerunBusy} onclick={() => void rerunTask(true)}>Retry from failed step</Button>
           {:else if task.status === 'completed' && task.workflow_id}
             <Button class="hidden lg:inline-flex" size="sm" onclick={openRevisionComposer}>Revise result</Button>
@@ -1906,7 +1918,7 @@ import Info from 'lucide-svelte/icons/info';
         onGate={(action, instruction) => { gateFeedback = instruction; return respondToGate(action); }}
         onQuestion={(answers) => respondToStepQuestion(answers)}
       />
-    {:else if stoppedSummary && task.pending_pause?.pause_type !== 'auth_challenge' && taskEscalations.length === 0 && !taskCredentialRequest}
+    {:else if showStoppedPanel && stoppedSummary}
       <TaskStoppedPanel
         summary={stoppedSummary}
         actionLabel={isRerunnable ? (task.status === 'paused' ? 'Resume task' : 'Retry from failed step') : null}
@@ -2073,6 +2085,7 @@ import Info from 'lucide-svelte/icons/info';
             canonicalDeliverableId={typeof task.result_data?.final_deliverable_id === 'string' ? task.result_data.final_deliverable_id : null}
             onViewSession={(sessionId, node) => { void openSessionLogsById(sessionId, node); }}
             onViewWork={(scope, category) => { taskAgentDock.openWork(scope, category); }}
+            showLatestStepOutput={task.created_by === $auth.user?.email}
           />
         </div>
 

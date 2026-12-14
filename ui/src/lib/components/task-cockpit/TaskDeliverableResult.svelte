@@ -6,6 +6,7 @@
 
   let {
     result, inline = null, stepRunId = null, collapsedByDefault = true, taskFreshness = null,
+    heading = 'Task result',
     loadDeliverableForStepRun = (step: string, id: string) => api.deliverables.getForStepRun(step, id),
   } = $props<{
     result: Pick<AssistantDeliverableTimelineItem,
@@ -14,6 +15,7 @@
     stepRunId?: string | null;
     collapsedByDefault?: boolean;
     taskFreshness?: Deliverable['task_freshness'];
+    heading?: string;
     loadDeliverableForStepRun?: (step: string, id: string) => Promise<Deliverable>;
   }>();
   const documentId = $derived(result.deliverable_id);
@@ -35,8 +37,8 @@
   }
 </script>
 
-<section class="mt-4 border-t border-separator pt-4" aria-label="Task result" data-testid="task-final-result">
-  <p class="mb-2 text-[10px] font-semibold uppercase tracking-widest text-success">Task result</p>
+<section class="mt-4 border-t border-separator pt-4" aria-label={heading} data-testid="task-final-result">
+  <p class="mb-2 text-xs font-semibold uppercase tracking-widest text-success">{heading}</p>
   <AssistantDeliverableBlock {item} {collapsedByDefault} inlineDisclosure
     taskFreshness={taskFreshness ?? inline?.task_freshness ?? null}
     loadDeliverable={stepRunId ? load : undefined} displayOnly={!inline && !stepRunId} />

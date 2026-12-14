@@ -1,15 +1,72 @@
-"""Read/use visibility for skills assigned to a currently shared agent."""
+"""Which skills a person, or an agent acting for them, may read and use.
+
+``skill_visibility_clause`` is the single visibility predicate; every reader of
+skills goes through it. Mutations stay owner-only and never consult it: a share
+grants read and use, never edit.
+"""
 
 from __future__ import annotations
 
-from sqlalchemy import or_, select
+from collections.abc import Collection
+
+import sqlalchemy as sa
+from sqlalchemy import ColumnElement, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from cognis.core.content_projects import work_project
-from cognis.core.project_access import resolve_agent_use_grant
-from cognis.runtime_context import current_runtime_access_context
-from cognis.store.models import SkillRow
+from cognis.core.content_projects import WorkProject, work_project
+from cognis.core.project_access import (
+    resolve_agent_use_grant,
+    resolve_project_role_by_id,
+    role_satisfies,
+)
+from cognis.runtime_context import RuntimeAccessContext, current_runtime_access_context
+from cognis.store.models import SkillRow, SkillShareRow
 from cognis.store.queries import get_agent
+
+
+async def skill_visibility_clause(
+    session: AsyncSession,
+    *,
+    actor_email: str,
+    work_project_id: str | None,
+    shared_agent_skill_ids: Collection[str] = (),
+    shared_agent_owner: str | None = None,
+) -> ColumnElement[bool]:
+    """Return the predicate over ``SkillRow`` for skills visible to ``actor_email``.
+
+    A skill is visible when the actor owns it; it is a system or instance skill
+    (no owner, not from a package); it has an active share with the actor, with
+    the whole instance, or with ``work_project_id`` while the actor has at least
+    the viewer role there; or it is one of the shared agent's assigned skills.
+    The project role is resolved once here, not per row.
+    """
+
+    audiences: list[ColumnElement[bool]] = [
+        (SkillShareRow.audience_type == "user") & (SkillShareRow.audience_id == actor_email),
+        SkillShareRow.audience_type == "instance",
+    ]
+    if work_project_id is not None:
+        _, resolution = await resolve_project_role_by_id(session, work_project_id, actor_email)
+        if role_satisfies(resolution.role, "view"):
+            audiences.append(
+                (SkillShareRow.audience_type == "project")
+                & (SkillShareRow.audience_id == work_project_id)
+            )
+    visible: list[ColumnElement[bool]] = [
+        SkillRow.owner_email == actor_email,
+        SkillRow.owner_email.is_(None) & SkillRow.package_id.is_(None),
+        sa.exists().where(
+            SkillShareRow.skill_id == SkillRow.skill_id,
+            SkillShareRow.revoked_at.is_(None),
+            or_(*audiences),
+        ),
+    ]
+    if shared_agent_owner is not None and shared_agent_skill_ids:
+        visible.append(
+            (SkillRow.owner_email == shared_agent_owner)
+            & SkillRow.skill_id.in_(list(shared_agent_skill_ids))
+        )
+    return or_(*visible)
 
 
 async def list_readable_skills(
@@ -18,20 +75,72 @@ async def list_readable_skills(
     actor_email: str,
     agent_id: str | None = None,
     skill_id: str | None = None,
+    access_context: RuntimeAccessContext | None = None,
+    agent_owner_email: str | None = None,
+    project_id: str | None = None,
 ) -> list[SkillRow]:
-    """Add enabled, assigned owner skills only under a fresh agent-use grant.
+    """List skills an agent acting for ``actor_email`` may read, in its work project.
 
-    This policy grants no mutation or general artifact entitlement.
+    See ``list_readable_skills_in_work_project`` for the arguments.
+    """
+    rows, _, _ = await list_readable_skills_in_work_project(
+        session,
+        actor_email=actor_email,
+        agent_id=agent_id,
+        skill_id=skill_id,
+        access_context=access_context,
+        agent_owner_email=agent_owner_email,
+        project_id=project_id,
+    )
+    return rows
+
+
+async def list_readable_skills_in_work_project(
+    session: AsyncSession,
+    *,
+    actor_email: str,
+    agent_id: str | None = None,
+    skill_id: str | None = None,
+    access_context: RuntimeAccessContext | None = None,
+    agent_owner_email: str | None = None,
+    project_id: str | None = None,
+) -> tuple[list[SkillRow], set[str], dict[str, str]]:
+    """Readable skills, the ids of those shared with the work project, and package pins.
+
+    A package skill is readable only in the release the reader resolves to (see
+    ``cognis.core.packages.pins``); the third item maps it to that skill version.
+
+    The work project comes from ``access_context`` (the turn being planned) or
+    the current tool call's context; work that has no session yet (a task or
+    schedule being created) passes its ``project_id`` instead. A shared agent's assigned skills are added
+    only under a fresh agent-use grant. ``agent_owner_email`` lets a caller that
+    already knows the agent is the actor's own skip loading it. This grants no
+    mutation or general artifact entitlement.
     """
     from cognis.tools.skills import extract_agent_skill_refs, is_agent_assignable_skill
 
-    context = current_runtime_access_context.get()
+    context = access_context or current_runtime_access_context.get()
     if context is not None and context.user_email != actor_email:
         context = None
     if agent_id is None and context is not None:
         agent_id = context.agent_id
-    visible = or_(SkillRow.owner_email == actor_email, SkillRow.owner_email.is_(None))
-    agent = await get_agent(session, agent_id) if agent_id else None
+    if project_id is not None:
+        scope = WorkProject(project_id=project_id, shared=True)
+    else:
+        scope = await work_project(
+            session,
+            user_email=actor_email,
+            agent_id=agent_id,
+            conversation_id=context.conversation_id if context else None,
+            session_id=context.session_id if context else None,
+        )
+    shared_agent_owner: str | None = None
+    shared_agent_skill_ids: list[str] = []
+    agent = (
+        await get_agent(session, agent_id)
+        if agent_id and agent_owner_email != actor_email
+        else None
+    )
     if (
         agent is not None
         and agent.status == "active"
@@ -43,13 +152,6 @@ async def list_readable_skills(
             or context.agent_owner_email == agent.owner_email
         )
     ):
-        scope = await work_project(
-            session,
-            user_email=actor_email,
-            agent_id=agent.agent_id,
-            conversation_id=context.conversation_id if context else None,
-            session_id=context.session_id if context else None,
-        )
         grant = await resolve_agent_use_grant(
             session,
             agent_id=agent.agent_id,
@@ -57,16 +159,61 @@ async def list_readable_skills(
             project_id=scope.project_id,
         )
         if grant is not None:
-            assigned = [
+            shared_agent_owner = agent.owner_email
+            shared_agent_skill_ids = [
                 ref.skill_id
                 for ref in extract_agent_skill_refs(agent)
                 if ref.enabled and is_agent_assignable_skill(ref.skill_id)
             ]
-            visible = or_(
-                visible,
-                (SkillRow.owner_email == agent.owner_email) & SkillRow.skill_id.in_(assigned),
-            )
+    visible = await skill_visibility_clause(
+        session,
+        actor_email=actor_email,
+        work_project_id=scope.project_id,
+        shared_agent_skill_ids=shared_agent_skill_ids,
+        shared_agent_owner=shared_agent_owner,
+    )
     stmt = select(SkillRow).where(visible).order_by(SkillRow.name)
     if skill_id is not None:
         stmt = stmt.where(SkillRow.skill_id == skill_id)
-    return list((await session.scalars(stmt)).all())
+    rows = list((await session.scalars(stmt)).all())
+    from cognis.core.packages.pins import (
+        configured_release,
+        configured_skill_rows,
+        resolve_package_skills,
+    )
+
+    configured = await configured_release(
+        session, context.task_id if context is not None else None, actor_email
+    )
+    if configured is not None:
+        extra = await configured_skill_rows(
+            session,
+            configured,
+            exclude={row.skill_id for row in rows},
+            skill_id=skill_id,
+        )
+        if extra:
+            rows = sorted([*rows, *extra], key=lambda row: row.name)
+    rows, pins = await resolve_package_skills(
+        session,
+        rows,
+        reader=actor_email,
+        work_project_id=scope.project_id,
+        configured=configured,
+    )
+    project_skill_ids: set[str] = set()
+    if scope.project_id is None or not rows:
+        return rows, project_skill_ids, pins
+    _, resolution = await resolve_project_role_by_id(session, scope.project_id, actor_email)
+    if role_satisfies(resolution.role, "view"):
+        project_skill_ids = set(
+            await session.scalars(
+                select(SkillShareRow.skill_id).where(
+                    SkillShareRow.skill_id.in_([row.skill_id for row in rows]),
+                    SkillShareRow.audience_type == "project",
+                    SkillShareRow.audience_id == scope.project_id,
+                    SkillShareRow.revoked_at.is_(None),
+                )
+            )
+        )
+    return rows, project_skill_ids, pins

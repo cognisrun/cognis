@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing macos-v<canonical version> tag
+        description: Existing project release tag v<version>
         required: true
         type: string
       mode:
-        description: Intentional distribution class (never inferred from project tags)
+        description: Intentional distribution class (never inferred from the tag)
         required: true
         type: choice
         options: [adhoc, release]
@@ -48,7 +48,7 @@ jobs:
           python3 - <<'PY'
           import os, re
           tag, mode = os.environ["RELEASE_TAG"], os.environ["MODE"]
-          assert re.fullmatch(r"macos-v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", tag)
+          assert re.fullmatch(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", tag)
           assert mode in {"adhoc", "release"}
           skip_gui = os.environ.get("SKIP_GUI_TESTS", "false")
           assert skip_gui in {"true", "false"}
@@ -100,13 +100,12 @@ jobs:
           python3 - <<'PY'
           import json, os, pathlib, re, tomllib
           web_version = json.loads(pathlib.Path("ui/package.json").read_text())["version"]
-          companion_version = pathlib.Path("apps/apple/VERSION")
-          version = companion_version.read_text().strip() if companion_version.exists() else web_version
+          version = pathlib.Path("apps/apple/VERSION").read_text().strip()
           assert re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", version)
-          if os.environ["RELEASE_TAG"]:
-              for name in ("pyproject.toml", "packages/common/pyproject.toml", "packages/executor/pyproject.toml"):
-                  assert tomllib.loads(pathlib.Path(name).read_text())["project"]["version"] == web_version
-              assert os.environ["RELEASE_TAG"] == f"macos-v{version}", "Tag and companion version differ"
+          assert version == web_version, "Companion and web versions differ"
+          for name in ("pyproject.toml", "packages/common/pyproject.toml", "packages/executor/pyproject.toml"):
+              assert tomllib.loads(pathlib.Path(name).read_text())["project"]["version"] == version
+          assert os.environ["RELEASE_TAG"] == f"v{version}", "Tag and project version differ"
           with open(os.environ["GITHUB_ENV"], "a") as stream:
               stream.write(f"COGNIS_APP_VERSION={version}\n")
           PY
@@ -253,7 +252,7 @@ jobs:
           # Never create or publish a release here. Parent reviews the draft.
           found=false
           for _attempt in $(seq 1 40); do
-            if gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json isDraft,isPrerelease,tagName --jq '.isDraft == true and .isPrerelease == true and .tagName == env.RELEASE_TAG' 2>/dev/null | grep -qx true; then
+            if gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json isDraft,isPrerelease,tagName --jq '.isDraft == true and .tagName == env.RELEASE_TAG' 2>/dev/null | grep -qx true; then
               found=true
               break
             fi

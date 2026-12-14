@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -145,6 +146,153 @@ async def validated_trigger_lineages(
     return list(dict.fromkeys(roots.get(lineage) or lineage for lineage in unique))
 
 
+async def write_schedule_update(
+    db: Any, existing: Any, fields: dict[str, Any], *, owner_email: str
+) -> Any:
+    """Write one validated edit of ``existing`` in the caller's transaction.
+
+    Adds what the edit implies: validated trigger lineages, the disabled
+    bookkeeping of an enable or disable, a cleared agent profile when the agent
+    changes without one, and the next fire when the timing changes. Raises
+    ``ValueError`` for an invalid edit. The caller commits, then calls
+    :func:`schedule_update_committed`.
+    """
+    from cognis.store.queries import update_schedule
+
+    fields = dict(fields)
+    fields["trigger_lineages"] = await validated_trigger_lineages(
+        db,
+        fields.get("trigger_lineages", existing.trigger_lineages),
+        schedule_type=fields.get("schedule_type") or existing.schedule_type,
+        precheck=bool(fields.get("precheck", existing.precheck)),
+        owner_email=owner_email,
+        agent_id=fields.get("agent_id") or existing.agent_id,
+    )
+    if fields.get("enabled") is False:
+        fields["disabled_reason"] = "disabled_by_user"
+    elif fields.get("enabled") is True:
+        fields["disabled_reason"] = None
+        fields["consecutive_errors"] = 0
+        fields["consecutive_check_errors"] = 0
+    if fields.get("agent_id") is not None and "agent_profile_id" not in fields:
+        fields["agent_profile_id"] = None
+    if timing_changed(existing, fields):
+        fields["next_fire_at"] = next_fire_for_update(existing, fields)
+    return await update_schedule(db, existing.schedule_id, **fields)
+
+
+async def schedule_update_committed(
+    *,
+    scheduler: Any,
+    notification_service: Any,
+    schedule_id: str,
+    owner_email: str,
+    disabled: bool,
+) -> None:
+    """Side effects of a committed schedule edit.
+
+    The edit committed its next fire, so the timer only re-evaluates; a
+    disabled schedule's pending notifications are resolved.
+    """
+    if scheduler is not None:
+        scheduler.wake()
+    if disabled and notification_service is not None:
+        await notification_service.resolve_schedule_action(
+            schedule_id, user_email=owner_email, reason="schedule_decommissioned"
+        )
+
+
+async def update_user_schedule(
+    *,
+    session_factory: Any,
+    scheduler: Any,
+    notification_service: Any,
+    owner_email: str,
+    schedule_id: str,
+    prepare: Callable[[Any, Any], Awaitable[dict[str, Any]]],
+    fence: Callable[[Any], Awaitable[None]] | None = None,
+) -> Any:
+    """Update one of the owner's schedules under its row lock.
+
+    ``fence(db)`` runs first in the update's transaction, before the schedule row
+    is locked (callers lock rows that come earlier in the lock order there).
+    ``prepare(db, row)`` runs on the locked row and returns the fields to change;
+    either may raise to keep the row. Raises ``LookupError`` when the owner has no
+    such schedule and ``ValueError`` for an invalid edit.
+    """
+    import sqlalchemy as sa
+
+    from cognis.store.models import Schedule
+
+    async with session_factory() as db:
+        if fence is not None:
+            await fence(db)
+        existing = await db.scalar(
+            sa.select(Schedule)
+            .where(Schedule.schedule_id == schedule_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if existing is None or existing.created_by != owner_email:
+            raise LookupError("Schedule not found")
+        fields = await prepare(db, existing)
+        row = await write_schedule_update(db, existing, fields, owner_email=owner_email)
+        await db.commit()
+    await schedule_update_committed(
+        scheduler=scheduler,
+        notification_service=notification_service,
+        schedule_id=schedule_id,
+        owner_email=owner_email,
+        disabled=fields.get("enabled") is False,
+    )
+    return row
+
+
+async def delete_user_schedule(
+    *,
+    session_factory: Any,
+    scheduler: Any,
+    notification_service: Any,
+    owner_email: str,
+    schedule_id: str,
+    check: Callable[[Any, Any], Awaitable[None]] | None = None,
+    fence: Callable[[Any], Awaitable[None]] | None = None,
+) -> None:
+    """Delete one of the owner's schedules.
+
+    ``fence(db)`` runs first in the delete's transaction, before the row is
+    locked; ``check(db, row)`` runs on the locked row before it goes. Either may
+    raise to keep it. Raises ``LookupError`` when the owner has no such schedule.
+    Running tasks of the schedule finish on their own.
+    """
+    import sqlalchemy as sa
+
+    from cognis.store.models import Schedule
+    from cognis.store.queries import delete_schedule
+
+    async with session_factory() as db:
+        if fence is not None:
+            await fence(db)
+        existing = await db.scalar(
+            sa.select(Schedule)
+            .where(Schedule.schedule_id == schedule_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if existing is None or existing.created_by != owner_email:
+            raise LookupError("Schedule not found")
+        if check is not None:
+            await check(db, existing)
+        await delete_schedule(db, schedule_id)
+        await db.commit()
+    if notification_service is not None:
+        await notification_service.resolve_schedule_action(
+            schedule_id, user_email=owner_email, reason="schedule_deleted"
+        )
+    if scheduler is not None:
+        scheduler.wake()
+
+
 async def create_user_schedule(
     *,
     session_factory: Any,
@@ -153,9 +301,19 @@ async def create_user_schedule(
     owner_email: str,
     payload: dict[str, Any],
     creation_origin: str,
-    configured_by_agent_id: str,
+    configured_by_agent_id: str | None,
+    schedule_id: str | None = None,
+    project_id: str | None = None,
+    fence: Callable[[Any], Awaitable[None]] | None = None,
 ) -> Any:
-    """Create a user-owned schedule an agent configured, after validation."""
+    """Create a user-owned schedule after validation.
+
+    ``project_id`` puts it in a project; the caller has checked the owner's access.
+
+    ``configured_by_agent_id`` names the agent that configured it (None for the
+    owner). ``schedule_id`` is a caller-chosen identity; ``fence(db)`` runs in the
+    creating transaction and may raise to abort it.
+    """
 
     try:
         request_model = CreateScheduleRequest.model_validate(payload)
@@ -191,7 +349,7 @@ async def create_user_schedule(
         )
     if isinstance(workflow_id, str) and workflow_id.strip():
         workflow = await workflow_registry.get(
-            workflow_id, owner_email=owner_email, include_disabled=True
+            workflow_id, owner_email=owner_email, include_disabled=True, project_id=project_id
         )
         if workflow is None:
             raise ValueError("Workflow not found")
@@ -236,8 +394,11 @@ async def create_user_schedule(
         task_template["session_policy"] = request_model.session_policy.model_dump()
 
     async with session_factory() as db:
+        if fence is not None:
+            await fence(db)
         created_row = await create_schedule(
             db,
+            schedule_id=schedule_id,
             name=request_model.name,
             description=request_model.description,
             schedule_type=request_model.schedule_type,
@@ -248,6 +409,7 @@ async def create_user_schedule(
             agent_id=request_model.agent_id,
             agent_profile_id=request_model.agent_profile_id,
             workflow_id=request_model.workflow_id,
+            project_id=project_id,
             task_template=task_template,
             enabled=bool(request_model.enabled),
             max_concurrent_runs=int(request_model.max_concurrent_runs),

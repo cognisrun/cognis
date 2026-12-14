@@ -649,7 +649,7 @@ def test_skill_management_tool_count() -> None:
     from cognis.tools.builtin.skill_management import skill_management_tools
 
     tools = skill_management_tools()
-    assert len(tools) == 13
+    assert len(tools) == 14
 
 
 def test_skill_load_asset_manifest_strips_internal_references() -> None:

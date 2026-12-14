@@ -492,6 +492,23 @@ export function formatValue(value: unknown, options: FormatValueOptions = {}): s
   );
 }
 
+// Unit kinds whose text ends in the unit, set off from the number by a space.
+const SUFFIX_UNIT_KINDS = new Set(['fixed', 'count', 'currency', 'symbol', 'percent', 'percentunit', 'si', 'bin', 'ladder', 'time']);
+const SUFFIX_SPLIT = /^(.*?\d)([\u00a0\u202f ]+\D+)$/su;
+
+/**
+ * `formatValue` split into the number and a trailing unit (with its leading space), so a metric can
+ * draw the unit smaller. `suffix` is empty when the unit comes first or inside the number
+ * (`€1,425`), or the value is not a number. Mirrors `format_value_parts` in value_format.py.
+ */
+export function formatValueParts(value: unknown, options: FormatValueOptions = {}): { number: string; suffix: string } {
+  const text = formatValue(value, options);
+  const spec = typeof options.unit === 'string' ? (parseUnit(options.unit) ?? ['none']) : (options.unit ?? ['none']);
+  if (typeof value !== 'number' || !SUFFIX_UNIT_KINDS.has(spec[0] as string)) return { number: text, suffix: '' };
+  const match = SUFFIX_SPLIT.exec(text);
+  return match ? { number: match[1], suffix: match[2] } : { number: text, suffix: '' };
+}
+
 export { FOOTER_AGGREGATES, FOOTER_LABELS, isFooterAggregate, type FooterAggregate } from './rich-value-footers';
 
 /**
@@ -586,9 +603,47 @@ export interface MetricDelta {
 const wholeDecimals = (value: unknown): number | null =>
   Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 10 ? (value as number) : null;
 
+// Unit kinds a bare numeric delta reads in: plain numbers with a fixed label and currencies.
+// Any other unit (booleans, states, dates, clocks, scaled units) would not describe a change.
+const BARE_DELTA_UNIT_KINDS = new Set(['none', 'short', 'fixed', 'count', 'prefix', 'percent', 'currency', 'symbol']);
+
+/** The fraction digits of `value`'s shortest round-trip text, at most 10. */
+function fractionDigits(value: number): number {
+  const [mantissa, exponent = '0'] = String(value).split('e');
+  const fraction = (mantissa.split('.')[1] ?? '').replace(/0+$/, '').length;
+  return Math.min(10, Math.max(0, fraction - Number(exponent)));
+}
+
 /**
- * The typed delta of a metric with a numeric `delta` and `delta_unit`; null for a
- * text delta or one without `delta_unit`, which render as plain text. Mirrors
+ * A numeric delta without `delta_unit`, with its own precision, in the metric's unit when that
+ * unit is a plain number or a currency. Mirrors `_bare_delta_amount` in value_format.py.
+ */
+function bareDeltaAmount(
+  block: Record<string, unknown>,
+  magnitude: number,
+  decimals: number | null,
+  numberFormat: ResolvedNumberFormat,
+): string {
+  const metricSpec = unitSpec(block.unit);
+  const kind = metricSpec === null ? 'none' : (metricSpec[0] as string);
+  const spec = BARE_DELTA_UNIT_KINDS.has(kind) ? metricSpec : null;
+  let digits = decimals;
+  if (digits === null) {
+    // Too small for the decimals a formatter allows: the shortest exact text (`1e-12`, the same in Python) keeps the
+    // change from reading as zero.
+    if (magnitude > 0 && magnitude < 5 * 10 ** -(MAX_DECIMALS + 1)) return String(magnitude);
+    digits = fractionDigits(magnitude);
+    // A currency keeps its own minor units unless the delta is finer than them.
+    if (kind === 'currency' && spec !== null && digits <= currencyPrecision(spec[1] as string)) digits = null;
+  }
+  let amount = formatValue(magnitude, { unit: spec, decimals: digits, numberFormat });
+  if (metricSpec === null && typeof block.unit === 'string' && block.unit.trim()) amount = `${amount} ${block.unit.trim()}`;
+  return amount;
+}
+
+/**
+ * The typed delta of a metric with a numeric `delta` (read as `delta_unit: "value"` when
+ * the unit is omitted); null for a text delta, which renders as plain text. Mirrors
  * `metric_delta` in value_format.py.
  */
 export function metricDelta(
@@ -596,12 +651,15 @@ export function metricDelta(
   numberFormat: ResolvedNumberFormat = DEFAULT_NUMBER_FORMAT,
 ): MetricDelta | null {
   const delta = block.delta;
-  const mode = block.delta_unit;
+  // A number without `delta_unit` is a change in the metric's own unit.
+  const mode = block.delta_unit ?? 'value';
   if (typeof delta !== 'number' || !Number.isFinite(delta) || !(DELTA_UNITS as readonly unknown[]).includes(mode)) return null;
   let decimals = wholeDecimals(block.delta_decimals);
   let amount: string;
   if (mode === 'percent') {
     amount = formatValue(Math.abs(delta), { unit: 'percent', decimals, numberFormat });
+  } else if (block.delta_unit === undefined) {
+    amount = bareDeltaAmount(block, Math.abs(delta), decimals, numberFormat);
   } else {
     const spec = unitSpec(block.unit);
     if (decimals === null) decimals = wholeDecimals(block.decimals);
@@ -609,7 +667,8 @@ export function metricDelta(
     if (spec === null && typeof block.unit === 'string' && block.unit.trim()) amount = `${amount} ${block.unit.trim()}`;
   }
   const direction = delta > 0 ? 'up' : delta < 0 ? 'down' : 'flat';
-  const polarity = block.delta_polarity ?? 'higher_is_better';
+  // A delta typed only by default passes no judgment: an increase is not good news unless the author says so.
+  const polarity = block.delta_polarity ?? (block.delta_unit === undefined ? 'neutral' : 'higher_is_better');
   const good = polarity === 'higher_is_better' ? 'up' : polarity === 'lower_is_better' ? 'down' : null;
   const tone = good === null || direction === 'flat' ? 'neutral' : direction === good ? 'positive' : 'critical';
   const sign = direction === 'up' ? '+' : direction === 'down' ? '−' : '';

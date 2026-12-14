@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 import unicodedata
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cache
@@ -30,7 +31,13 @@ from markdown.inlinepatterns import InlineProcessor  # type: ignore[import-untyp
 from cognis import json_codec as json
 from cognis.core.svg_sanitizer import sanitize_svg
 from cognis.rendering.chart_colors import SERIES_COLORS_KEY, SeriesColor
-from cognis.rendering.rich_pages import LIVE_BLOCK_STATIC_NOTES, live_block_static_note
+from cognis.rendering.rich_pages import (
+    LIVE_BLOCK_STATIC_NOTES,
+    is_query_gallery,
+    live_block_static_note,
+    section_link_href,
+)
+from cognis.rendering.rich_step_timer import describe_step_timer
 from cognis.rendering.rich_video import parse_video_source, video_empty_note, video_link_label
 from cognis.rendering.rich_visuals import (
     DEFAULT_CHART_WIDTH,
@@ -49,10 +56,17 @@ from cognis.rendering.rich_visuals import (
     render_chart_svg,
     render_metric_sparkline_svg,
 )
+from cognis.rendering.table_cards import (
+    card_plan,
+    column_definitions,
+    has_image_column,
+    undeclared_keys,
+)
 from cognis.rendering.value_format import (
     TONE_ALIASES,
+    NumberFormat,
     format_column_value,
-    format_metric_value,
+    format_metric_value_parts,
     metric_delta,
     metric_unit_spec,
     resolve_number_format,
@@ -61,7 +75,7 @@ from cognis.rendering.value_format import (
 )
 from cognis.ui_assets import resolve_standalone_manifest, standalone_asset_url
 
-RENDERER_VERSION = "standalone-deliverable-v34"
+RENDERER_VERSION = "standalone-deliverable-v36"
 HTML_CACHE_FILENAME = "render.html"
 PDF_CACHE_FILENAME = "render.pdf"
 PDF_INPUT_MAX_BYTES = 20 * 1024 * 1024
@@ -348,6 +362,7 @@ class PublicationContext:
         *,
         media_resolver: MediaResolver | None = None,
         render_target: RenderTarget = "html",
+        phone_cards: bool | None = None,
     ) -> None:
         metadata = payload.get("metadata")
         self.metadata = metadata if isinstance(metadata, dict) else {}
@@ -378,6 +393,9 @@ class PublicationContext:
         )
         self.media_resolver = media_resolver
         self.render_target = render_target
+        # Whether an image table also ships its phone cards. A PDF is never a phone (its images
+        # are embedded once); a hosted page that embeds media serves phones too.
+        self.phone_cards = render_target != "pdf" if phone_cards is None else phone_cards
         # CSS pixel width of the block being rendered; containers narrow it per child.
         self.block_width = (
             PRINT_CONTENT_WIDTH - _PULSE_PAGE_INSET
@@ -635,6 +653,7 @@ def render_standalone_html(
         row,
         media_resolver=media_resolver,
         render_target=render_target,
+        phone_cards=render_target != "pdf" or page_media_resolver is not None,
     )
     pdf_link = (
         f'<a class="action" data-download-pdf href="{html.escape(download_pdf_url, quote=True)}" '
@@ -1258,6 +1277,7 @@ def _render_document(
     *,
     media_resolver: MediaResolver | None = None,
     render_target: RenderTarget = "html",
+    phone_cards: bool | None = None,
 ) -> tuple[str, str, bool]:
     format_name = str(getattr(row, "format", "") or "markdown").lower()
     content = str(getattr(row, "content", "") or "")
@@ -1280,6 +1300,7 @@ def _render_document(
                     payload,
                     media_resolver=media_resolver,
                     render_target=render_target,
+                    phone_cards=phone_cards,
                 )
                 first = valid_blocks[0] if valid_blocks else None
                 if first and str(first.get("type") or "") == "hero":
@@ -1336,9 +1357,17 @@ def _render_intro(
     viewer_identity_html = _render_viewer_identity(meta.get("viewer_identity"), context)
     subtitle_html = f'<p class="subtitle">{html.escape(subtitle)}</p>' if subtitle else ""
     eyebrow_html = f'<p class="eyebrow">{html.escape(eyebrow)}</p>' if eyebrow else ""
+    # Only an `aside` image sits in the intro, beside the title; the lead hero has never printed
+    # its other placements, and those documents keep their output.
+    media = block.get("media")
+    aside_html = (
+        _render_card_media(block, context=context)
+        if isinstance(media, dict) and media.get("placement") == "aside"
+        else ""
+    )
     return (
-        f"{viewer_identity_html}{eyebrow_html}{badge_html}<h1>{html.escape(title)}</h1>"
-        f"{subtitle_html}"
+        f"{aside_html}{viewer_identity_html}{eyebrow_html}{badge_html}"
+        f"<h1>{html.escape(title)}</h1>{subtitle_html}"
     )
 
 
@@ -1370,7 +1399,18 @@ def _render_block_content(
     title = _block_title(block)
     content = _block_content(block)
     child_html = _render_children(block, sources=available_sources, context=context)
+    if (
+        "empty" in block
+        and block_type in {"columns", "grid", "card_grid", "dashboard"}
+        and not child_html.strip()
+        and not _child_blocks(block)
+        and not (block_type == "dashboard" and _render_dashboard_items(block))
+    ):
+        # A layout container with no content stays blank unless the author wrote `empty`.
+        child_html = _render_empty_state(block["empty"], context)
     heading = context.heading(block, title) if context else _heading(title)
+    if block_type in {"section", "section_header"}:
+        heading = _with_section_link(heading, block.get("link"))
     if block_type == "markdown":
         if context:
             markdown_html = _markdown_with_publication_heading(content, block, context)
@@ -1421,7 +1461,7 @@ def _render_block_content(
             f'<section class="block block-{html.escape(block_type)}"{columns_style}>'
             f"{preamble}{child_html}</section>"
         )
-    if block_type in {"tabs", "accordion", "modal", "gallery"}:
+    if block_type in {"tabs", "accordion", "modal", "gallery"} and not is_query_gallery(block):
         return _render_item_container(
             block,
             block_type=block_type,
@@ -1488,10 +1528,17 @@ def _render_block_content(
         metric_format = resolve_number_format(
             context.number_format if context else None, block.get("number_format")
         )
-        formatted = format_metric_value(block, metric_format)
-        value = formatted if formatted is not None else _scalar_text(block.get("value")) or content
+        formatted = format_metric_value_parts(block, metric_format)
+        value = (
+            formatted[0] if formatted is not None else _scalar_text(block.get("value")) or content
+        )
+        suffix = formatted[1] if formatted is not None else ""
         if metric_unit_spec(block) is not None:
             unit = ""
+        # The formatted unit keeps its own space, so the text still reads "1,425 EUR".
+        suffix_html = (
+            f'<span class="metric-unit joined">{html.escape(suffix)}</span>' if suffix else ""
+        )
         tone = _class_token(block.get("tone"), fallback="")
         tone = TONE_ALIASES.get(tone, tone)
         tone_class = f" tone-{tone}" if tone in _METRIC_TONES else ""
@@ -1512,7 +1559,7 @@ def _render_block_content(
         return (
             f'<section class="block block-metric{tone_class}">'
             f'<p class="metric-label">{html.escape(label)}{tone_html}</p>'
-            f'<p class="metric-value">{html.escape(value)}{unit_html}</p>'
+            f'<p class="metric-value">{html.escape(value)}{suffix_html}{unit_html}</p>'
             f"{delta_html}{sparkline_html}{progress_html}{description_html}{child_html}</section>"
         )
     if block_type == "quote":
@@ -1612,10 +1659,12 @@ def _render_block_content(
         )
     if block_type in {"table", "data_table"}:
         number = context.table_numbers.get(id(block)) if context else None
-        return (
-            f'<section class="block block-{html.escape(block_type)}">{heading}'
-            f"{_render_table(block, number=number, context=context)}{child_html}</section>"
+        table_html = (
+            _render_data_table(block, number=number, context=context)
+            if block_type == "data_table"
+            else _render_table(block, number=number, context=context)
         )
+        return f'<section class="block block-{html.escape(block_type)}">{heading}{table_html}{child_html}</section>'
     if block_type == "chart":
         return (
             '<section class="block block-chart">'
@@ -1649,6 +1698,8 @@ def _render_block_content(
         )
     if block_type == "video":
         return _render_video(block, heading=heading, context=context)
+    if block_type == "step_timer":
+        return _render_step_timer(block, heading=heading, context=context)
     if block_type == "divider":
         return f'<section class="block block-divider"><hr>{child_html}</section>'
     if block_type == "custom":
@@ -1679,6 +1730,29 @@ def _render_block_content(
 
 def _heading(title: str) -> str:
     return f"<h2>{html.escape(title)}</h2>" if title else ""
+
+
+def _with_section_link(heading: str, link: Any) -> str:
+    """A section's trailing action link, inside its heading so it stays on the title's line."""
+
+    closing = re.search(r"</h[1-6]>$", heading)
+    anchor = _section_link_html(link)
+    if not (closing and anchor):
+        return heading
+    return f"{heading[: closing.start()]}{anchor}{closing.group(0)}"
+
+
+def _section_link_html(link: Any) -> str:
+    """The anchor of a section's action link, or nothing when it has no usable label and href."""
+
+    if not isinstance(link, dict):
+        return ""
+    label, href = link.get("label"), section_link_href(link.get("href"))
+    if not (isinstance(label, str) and href):
+        return ""
+    return (
+        f'<a class="section-link" href="{html.escape(href, quote=True)}">{html.escape(label)}</a>'
+    )
 
 
 def _text(mapping: dict[str, Any], key: str) -> str:
@@ -1956,6 +2030,15 @@ def _render_card(
         context=context,
         placement_override="top" if variant == "visual" else None,
     )
+    if block_type == "callout" and variant == "focus":
+        return _render_focus_callout(
+            block,
+            heading=heading,
+            body=body,
+            icon=icon,
+            context=context,
+            child_html=child_html,
+        )
     rendered_variant = variant if variant != "visual" or media_html else "feature"
     return (
         f'<section class="block block-{html.escape(block_type)} '
@@ -1991,7 +2074,7 @@ def _render_card_media(
         f' width="{width}" height="{height}"' if width is not None and height is not None else ""
     )
     placement = placement_override or _class_token(media.get("placement"), fallback="top")
-    if placement not in {"top", "background", "leading"}:
+    if placement not in {"top", "background", "leading", "aside"}:
         placement = "top"
     caption = f"<figcaption>{html.escape(credit)}</figcaption>" if credit else ""
     return (
@@ -2864,21 +2947,29 @@ def _render_item_container(
             item_block.setdefault("type", "section")
         label = _block_title(item_block) or f"Item {index}"
         summary = _text(item_block, "summary") or _text(item_block, "dek")
+        # The item's title moves to the replacement heading below, and its link with it.
+        link = (
+            item_block.pop("link", None)
+            if item_block.get("type") in {"section", "section_header"}
+            else None
+        )
         for key in ("title", "label", "name", "summary", "dek"):
             item_block.pop(key, None)
         rendered = _render_block(item_block, sources=sources, context=context)
         if block_type == "accordion":
             open_attribute = " open" if context and context.render_target == "pdf" else ""
+            # A summary is the disclosure's own control and cannot hold a link: it leads the body.
+            anchor = _section_link_html(link)
+            link_row = f'<p class="section-link-row">{anchor}</p>' if anchor else ""
             rendered_items.append(
                 f'<details class="container-item accordion-item"{open_attribute}>'
                 f"<summary><span>{html.escape(label)}</span>"
                 f"{f'<small>{html.escape(summary)}</small>' if summary else ''}</summary>"
-                f"{rendered}</details>"
+                f"{link_row}{rendered}</details>"
             )
         else:
-            rendered_items.append(
-                f'<section class="container-item"><h3>{html.escape(label)}</h3>{rendered}</section>'
-            )
+            heading = _with_section_link(f"<h3>{html.escape(label)}</h3>", link)
+            rendered_items.append(f'<section class="container-item">{heading}{rendered}</section>')
     return (
         f'<section class="block block-{html.escape(block_type)}">'
         f"{context.heading(block, _block_title(block)) if context else _heading(_block_title(block))}"
@@ -2990,6 +3081,31 @@ def _render_video(
     return f'<section class="block block-video">{heading}{body}{caption_html}</section>'
 
 
+def _render_step_timer(
+    block: dict[str, Any], *, heading: str, context: PublicationContext | None
+) -> str:
+    """Exports cannot run a timer: the steps as a numbered list with times and targets."""
+    text = describe_step_timer(block, context.language if context else None)
+    items = [
+        f"<li><span>{index}</span><div><strong>{html.escape(line.label)}</strong>"
+        f"<small>{html.escape(line.meta)}</small>"
+        f"{_markdown_to_html(line.sub) if line.sub else ''}</div></li>"
+        for index, line in enumerate(text.lines, start=1)
+    ]
+    total_html = (
+        f'<p class="step-timer-total">{html.escape(text.total_label)} {html.escape(text.total)}</p>'
+        if text.total
+        else ""
+    )
+    summary_html = (
+        f'<p class="step-timer-summary">{html.escape(text.summary)}</p>' if text.summary else ""
+    )
+    return (
+        '<section class="block block-timeline block-steps block-step-timer">'
+        f"{heading}{summary_html}<ol>{''.join(items)}</ol>{total_html}</section>"
+    )
+
+
 def _eyebrow(block: dict[str, Any]) -> str:
     eyebrow = _text(block, "eyebrow")
     return f'<p class="eyebrow">{html.escape(eyebrow)}</p>' if eyebrow else ""
@@ -3073,9 +3189,12 @@ def _render_viewer_identity(value: object, context: PublicationContext | None = 
 
 def _render_dashboard_items(block: dict[str, Any]) -> str:
     values: list[Any] = []
+    # The first list that holds an item: an empty `metrics` does not hide populated `items`.
     for key in ("metrics", "items", "cards", "data"):
         candidate_values = block.get(key)
-        if isinstance(candidate_values, list):
+        if isinstance(candidate_values, list) and any(
+            isinstance(item, dict) for item in candidate_values
+        ):
             values = candidate_values
             break
     cards = []
@@ -3365,7 +3484,11 @@ def _static_run_action(
 
 
 def _render_table_image(
-    value: object, column: dict[str, Any], context: PublicationContext | None
+    value: object,
+    column: dict[str, Any],
+    context: PublicationContext | None,
+    *,
+    class_name: str = "table-image",
 ) -> str:
     """Embed an image cell only through the authorized manifest and media resolver."""
     images = column.get("images")
@@ -3384,10 +3507,262 @@ def _render_table_image(
             return ""
         alt = _scalar_text(image.get("alt")) or _scalar_text(column.get("label")) or "Image"
         return (
-            f'<img class="table-image" src="{html.escape(source, quote=True)}" '
+            f'<img class="{class_name}" src="{html.escape(source, quote=True)}" '
             f'alt="{html.escape(alt, quote=True)}" loading="eager" decoding="sync">'
         )
     return ""
+
+
+# Lucide "inbox", stroked with explicit attributes: WeasyPrint ignores CSS colours in inline SVG.
+_EMPTY_STATE_ICON = (
+    '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" '
+    'stroke="#174f7a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+    '<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/>'
+    '<path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 '
+    '16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>'
+)
+_LIVE_ACTION_NOTE = "Available in the live document."
+
+
+def _action_note(run: object, context: PublicationContext | None) -> str:
+    """Static output cannot run an action: name it and say where it works."""
+
+    definition = context.actions.get(run) if context and isinstance(run, str) else None
+    label = _text(definition, "label") if isinstance(definition, dict) else ""
+    text = f"{label} · {_LIVE_ACTION_NOTE}" if label else _LIVE_ACTION_NOTE
+    return f'<p class="action-note">{html.escape(text)}</p>'
+
+
+def _render_empty_state(empty: object, context: PublicationContext | None) -> str:
+    """What a block shows instead of nothing: the author's `empty` text or a neutral line."""
+
+    spec = empty if isinstance(empty, dict) else {}
+    title, body = _text(spec, "title"), _text(spec, "body")
+    if not title and not body:
+        title = "Nothing here yet"
+    note = _action_note(spec["run"], context) if "run" in spec else ""
+    return (
+        '<div class="empty-state" role="status">'
+        f'<span class="empty-state-icon">{_EMPTY_STATE_ICON}</span>'
+        f'<div class="empty-state-text">{f"<strong>{html.escape(title)}</strong>" if title else ""}'
+        f"{f'<p>{html.escape(body)}</p>' if body else ''}{note}</div></div>"
+    )
+
+
+def _render_focus_callout(
+    block: dict[str, Any],
+    *,
+    heading: str,
+    body: str,
+    icon: str,
+    context: PublicationContext | None,
+    child_html: str,
+) -> str:
+    """The single "what needs me" strip: an icon tile, a title, one line and its action."""
+
+    named = _class_token(block.get("tone"), fallback="info")
+    tone = TONE_ALIASES.get(named, named)
+    tone = tone if tone in _METRIC_TONES else "info"
+    locale = _document_locale(context)
+    spoken = tone_label(tone, locale)
+    spoken_html = (
+        f'<span class="sr-only" lang="{html.escape(spoken[0])}">{html.escape(spoken[1])}</span>'
+        if spoken
+        else ""
+    )
+    tile = (
+        f'<span class="focus-tile"><span aria-hidden="true">{html.escape(icon)}</span>{spoken_html}</span>'
+        if icon
+        else f'<span class="focus-tile">{_tone_marker(tone, locale)}</span>'
+    )
+    note = _action_note(block["run"], context) if "run" in block else ""
+    return (
+        f'<section class="block block-callout card-variant-focus tone-{tone}">'
+        f'{tile}<div class="focus-text">{heading}{body}{note}</div>{child_html}</section>'
+    )
+
+
+def _layout_cell(cell: object, column: Mapping[str, Any], number_format: NumberFormat) -> str:
+    """One value as escaped text, formatted by its column the way the table formats it."""
+
+    formatted = format_column_value(cell, dict(column), number_format)
+    if formatted is not None:
+        return html.escape(formatted)
+    if isinstance(cell, dict) and "type" in cell:
+        return html.escape(_text(cell, "label") or _scalar_text(cell.get("value")))
+    return html.escape(_scalar_text(cell))
+
+
+def _render_table_layout(
+    block: dict[str, Any],
+    rows: list[Any],
+    *,
+    layout: str,
+    number_format: NumberFormat,
+    context: PublicationContext | None,
+) -> str:
+    """Picture cards or list rows for a data_table, matching the web viewer's DataTableCards."""
+
+    columns = column_definitions(block)
+    keys = [str(column["key"]) for column in columns]
+    plan = card_plan({**block, "layout": layout}, columns)
+    locale = _document_locale(context)
+    # Columns with no part of their own stay available, as the viewer's "More details".
+    played = {
+        id(column)
+        for column in (
+            plan.image,
+            plan.title,
+            plan.subtitle,
+            plan.status,
+            plan.trailing,
+            *plan.chips,
+        )
+        if column is not None
+    }
+    details = (
+        [
+            column
+            for column in columns
+            if id(column) not in played and column.get("format") != "image"
+        ]
+        if layout == "cards"
+        else []
+    )
+
+    def cell_of(record: dict[str, Any], column: Mapping[str, Any] | None) -> str:
+        return _layout_cell(record.get(column["key"]), column, number_format) if column else ""
+
+    items = []
+    for row in rows:
+        if not isinstance(row, (dict, list)):
+            continue  # The viewer drops null and scalar rows, so there is no blank card.
+        record = row if isinstance(row, dict) else dict(zip(keys, row, strict=False))
+        # Exactly as the viewer's `statusTone`: no trimming or case folding.
+        named = _scalar_text(record.get(plan.tone_key))
+        tone = TONE_ALIASES.get(named, named)
+        tone = tone if tone in _METRIC_TONES else "neutral"
+        # A card's badge names its tone; a list row's tile does, so the badge stays quiet.
+        spoken = tone_label(tone, locale) if layout == "cards" else None
+        spoken_html = (
+            f'<span class="sr-only" lang="{html.escape(spoken[0])}"> {html.escape(spoken[1])}</span>'
+            if spoken
+            else ""
+        )
+        badge_text = cell_of(record, plan.status)
+        badge = (
+            f'<span class="table-badge-pill tone-{tone}">{badge_text}{spoken_html}</span>'
+            if badge_text
+            else ""
+        )
+        title = f'<strong class="layout-title">{cell_of(record, plan.title)}</strong>'
+        subtitle_text = cell_of(record, plan.subtitle)
+        subtitle = f'<span class="layout-subtitle">{subtitle_text}</span>' if subtitle_text else ""
+        if layout == "list":
+            marker = _tone_marker(tone, locale) or '<span class="layout-dot"></span>'
+            when = cell_of(record, plan.trailing)
+            items.append(
+                f'<li class="table-list-row"><span class="layout-tile tone-{tone}">{marker}</span>'
+                f'<div class="layout-text"><span class="layout-line">{title}{badge}</span>{subtitle}</div>'
+                f"{f'<span class=layout-when>{when}</span>' if when else ''}</li>"
+            )
+            continue
+        cover = ""
+        if plan.image:
+            cell = record.get(plan.image["key"])
+            image = _render_table_image(
+                cell, dict(plan.image), context, class_name="table-card-image"
+            )
+            if not image and cell not in (None, ""):
+                image = '<span class="table-image-missing">Image unavailable</span>'
+            on_cover = (
+                badge.replace("table-badge-pill", "table-badge-pill on-cover") if badge else ""
+            )
+            cover = f'<div class="table-card-cover">{image}{on_cover}</div>'
+            badge = ""
+
+        def pairs(shown: Sequence[Mapping[str, Any]], record: dict[str, Any] = record) -> str:
+            return "".join(
+                f"<div><dt>{html.escape(_scalar_text(column.get('label')) or str(column['key']))}</dt>"
+                f"<dd>{value}</dd></div>"
+                for column in shown
+                if (value := cell_of(record, column))
+            )
+
+        facts, more = pairs(plan.chips), pairs(details)
+        items.append(
+            f'<li class="table-card">{cover}<div class="table-card-body">{badge}{title}{subtitle}'
+            f"{f'<dl class=layout-facts>{facts}</dl>' if facts else ''}"
+            f"{f'<dl class=layout-facts>{more}</dl>' if more else ''}</div></li>"
+        )
+    css = "table-list" if layout == "list" else "table-cards"
+    footer = table_footer(
+        columns,
+        [
+            [
+                (row if isinstance(row, dict) else dict(zip(keys, row, strict=False))).get(key)
+                for key in keys
+            ]
+            for row in rows
+            if isinstance(row, (dict, list))
+        ],
+        number_format,
+    )
+    totals = "".join(
+        f"<div><dt>{html.escape(_scalar_text(column.get('label')) or str(column['key']))}</dt>"
+        f"<dd>{html.escape(text)}</dd></div>"
+        for column, text in zip(columns, footer or [], strict=False)
+        if text and column.get("footer")
+    )
+    totals_html = f"<dl class=layout-totals>{totals}</dl>" if totals else ""
+    return f'<ul class="{css}">{"".join(items)}</ul>{totals_html}'
+
+
+def _render_data_table(
+    block: dict[str, Any], *, number: int | None, context: PublicationContext | None
+) -> str:
+    """A data_table as a table, cards or list rows; an empty one shows its empty state.
+
+    A table with an image column and no explicit `layout` prints as a table and shows
+    cards on a phone-width screen, like the web viewer (CSS picks, so a print never does).
+    """
+
+    rows = block.get("rows") or block.get("data")
+    # Rows that are declared but empty, null or unusable (an evaluated binding that found
+    # nothing) show the empty state, as in the viewer; a table with no rows field keeps its
+    # legacy key/value rendering.
+    if (not isinstance(rows, list) or not rows) and ("rows" in block or "data" in block):
+        return _render_empty_state(block.get("empty"), context)
+    layout = block.get("layout")
+    # Cards and list rows, like the viewer, drop null and scalar rows: none left is empty.
+    if (
+        layout in {"cards", "list"}
+        and isinstance(rows, list)
+        and not any(isinstance(row, (dict, list)) for row in rows)
+    ):
+        return _render_empty_state(block.get("empty"), context)
+    table = _render_table(block, number=number, context=context)
+    # A PDF is never a phone: it keeps the table, so its images are embedded once.
+    phone_default = (
+        layout is None and has_image_column(block) and (context is None or context.phone_cards)
+    )
+    if not isinstance(rows, list) or not (layout in {"cards", "list"} or phone_default):
+        return table
+    number_format = resolve_number_format(
+        context.number_format if context else None, block.get("number_format")
+    )
+    cards = _render_table_layout(
+        block,
+        rows,
+        layout="list" if layout == "list" else "cards",
+        number_format=number_format,
+        context=context,
+    )
+    if layout in {"cards", "list"}:
+        return cards
+    return (
+        f'<div class="table-phone-cards">{table}<div class="table-cards-phone">{cards}</div></div>'
+    )
 
 
 def _render_table(
@@ -3415,7 +3790,7 @@ def _render_table(
             for item in headers
         ]
     elif isinstance(rows[0], dict):
-        header_values = [str(key) for key in rows[0]]
+        header_values = undeclared_keys(rows)
         header_labels = [value.replace("_", " ").title() for value in header_values]
     else:
         header_values = []
@@ -4204,7 +4579,11 @@ _CSS = """
   --rich-fs-lg: 1.18rem;
   --rich-fs-xl: 1.3rem;
   --rich-fs-2xl: 1.45rem;
+  --rich-fs-label: 0.875rem;
+  --rich-fs-section: 1.3125rem;
+  --rich-fs-metric-value: clamp(1.75rem, 8vw, 2rem);
   --rich-fs-display: clamp(1.85rem, 4vw, 2.8rem);
+  --rich-fw-label: 550;
   --rich-fw-medium: 500;
   --rich-fw-semibold: 700;
   --rich-fw-bold: 800;
@@ -4241,10 +4620,11 @@ _CSS = """
   --rich-density-page-pad: clamp(1.25rem, 3vw, 2.25rem);
 }
 body[data-rich-density="dense"], body[data-rich-density="compact"] {
-  --rich-density-block-gap: 1.15rem;
+  --rich-density-block-gap: 1.75rem;
   --rich-density-page-pad: clamp(1rem, 2.4vw, 1.7rem);
 }
-:root[data-resolved-theme="dark"] {
+/* Paper is light: a dark reader prints with the light palette above. */
+@media not print { :root[data-resolved-theme="dark"] {
   color-scheme: dark;
   --page-bg: #020617; --surface: #081525; --text: #e5f4ff; --muted: #a8bdd0;
   --subtle: #89a4bb; --line: #263d52; --strong-line: #4f6f87; --accent: #67e8f9;
@@ -4257,7 +4637,7 @@ body[data-rich-density="dense"], body[data-rich-density="compact"] {
   --warning: #fdba74; --chart-1: #67e8f9; --chart-2: #c4b5fd; --chart-3: #f9a8d4; --chart-4: #86efac;
   --rich-surface: var(--surface); --rich-surface-raised: var(--surface-raised);
   --rich-text: var(--text); --rich-muted: var(--subtle); --rich-line: var(--line); --rich-accent: var(--accent);
-}
+} }
 * { box-sizing: border-box; }
 html, body { max-width: 100%; }
 body { margin: 0; background: var(--page-bg); color: var(--text); overflow-wrap: anywhere; transition: background-color .18s ease, color .18s ease; }
@@ -4295,7 +4675,7 @@ h1 { max-width: 48rem; margin: 0; font-family: inherit; font-size: var(--rich-fs
 .document-content { min-width: 0; }
 .toc-action, .toc-backdrop, .toc-drawer-header { display: none; }
 .document-toc { position: sticky; top: 1rem; align-self: start; min-width: 0; max-height: calc(100vh - 2rem); overflow: auto; margin: 0; border-left: 1px solid var(--line); padding: 0 0 0 .7rem; }
-.toc-title { margin: 0 0 .5rem; color: var(--label); font-family: inherit; font-size: var(--rich-fs-xs); font-weight: var(--rich-fw-bold); letter-spacing: var(--rich-ls-wide); text-transform: uppercase; }
+.toc-title { margin: 0 0 .5rem; color: var(--muted); font-family: inherit; font-size: var(--rich-fs-label); font-weight: var(--rich-fw-label); }
 .document-toc ol { margin: 0; padding: 0; list-style: none; }
 .document-toc li { margin: .08rem 0; }
 .document-toc li > ol { margin-left: .45rem; border-left: 1px solid var(--line); padding-left: .55rem; }
@@ -4313,7 +4693,9 @@ h1 { max-width: 48rem; margin: 0; font-family: inherit; font-size: var(--rich-fs
 [data-span="3"] { grid-column: span 3; }
 [data-span="4"] { grid-column: span 4; }
 .block-section-header { border-bottom: 1px solid var(--line); padding-bottom: var(--rich-space-3); }
-.block > h2, .block > .grid-preamble > h2 { margin: 0 0 .7rem; font-family: inherit; font-size: var(--rich-fs-2xl); line-height: var(--rich-lh-snug); }
+.section-link { float: right; margin-left: 1rem; font-size: var(--rich-fs-label); font-weight: var(--rich-fw-label); text-decoration: none; }
+.section-link-row { overflow: hidden; margin: .35rem 0 0; }
+.block > h2, .block > .grid-preamble > h2 { margin: 0 0 .7rem; font-family: inherit; font-size: var(--rich-fs-section); font-weight: 600; line-height: var(--rich-lh-snug); }
 .block-callout, .block-status { border-left: .25rem solid var(--decorative); background: var(--soft); padding: var(--rich-space-3) var(--rich-space-4); }
 .block-callout.tone-positive, .block-callout.tone-success { --decorative: var(--positive); background: color-mix(in srgb, var(--positive) 12%, var(--surface)); }
 .block-callout.tone-warning { --decorative: var(--warning); background: color-mix(in srgb, var(--warning) 16%, var(--surface)); }
@@ -4356,6 +4738,8 @@ h1 { max-width: 48rem; margin: 0; font-family: inherit; font-size: var(--rich-fs
 .card-media figcaption { margin: 0; padding: .35rem .55rem; background: var(--soft); color: var(--subtle); font-size: var(--rich-fs-2xs); }
 .card-media.media-placement-leading { float: left; width: min(9rem, 38%); margin: 0 .9rem .5rem 0; border-radius: var(--rich-radius-sm); }
 .card-media.media-placement-background { opacity: .82; }
+.card-media.media-placement-aside { float: right; width: min(22rem, 38%); margin: 0 0 1rem 1.5rem; border-radius: var(--rich-radius-md); }
+.card-media.media-placement-aside img { aspect-ratio: auto; max-height: 12rem; object-fit: contain; }
 .card-icon { display: inline-grid; min-width: 2rem; min-height: 2rem; place-items: center; margin: 0 0 .55rem; border-radius: var(--rich-radius-xs); background: var(--soft); font-size: 1.2rem; }
 .card-dek { margin: -.25rem 0 .7rem; color: var(--muted); font-size: var(--rich-fs-sm-plus); line-height: var(--rich-lh-snug); }
 .card-headline-link { color: inherit; text-decoration: none; }
@@ -4366,8 +4750,15 @@ h1 { max-width: 48rem; margin: 0; font-family: inherit; font-size: var(--rich-fs
 .block-quote { margin-right: 0; margin-left: 0; border-left: .2rem solid var(--strong-line); background: var(--soft); padding: .75rem 1.1rem; color: var(--text); }
 .block-quote p { margin: 0; font-family: inherit; font-size: var(--rich-fs-md); }
 .block-quote footer { margin-top: .45rem; color: var(--muted); font-size: var(--rich-fs-sm); }
-.block-metric { display: inline-block; min-width: 10rem; margin-right: 1rem; border-top: 2px solid var(--strong-line); padding-top: .55rem; vertical-align: top; }
-.metric-label, .metric-delta { margin: 0; color: var(--subtle); font-size: var(--rich-fs-xs); }
+.block-metric { display: inline-block; min-width: 10rem; margin-right: 1rem; border-radius: var(--rich-radius-md); background: var(--surface-raised); box-shadow: 0 1px 2px var(--shadow), 0 6px 18px -8px var(--shadow); padding: .9rem 1.1rem; vertical-align: top; }
+.block-grid > .block-metric, .block-columns > .block-metric { margin-right: 0; }
+.metric-label { display: flex; align-items: center; gap: .5rem; margin: 0; color: var(--muted); font-size: var(--rich-fs-label); font-weight: var(--rich-fw-label); }
+.metric-label::before { content: ""; flex: none; width: .5rem; height: .5rem; border-radius: 50%; background: var(--subtle); }
+.block-metric.tone-positive .metric-label::before { background: var(--positive); }
+.block-metric.tone-warning .metric-label::before { background: var(--warning); }
+.block-metric.tone-critical .metric-label::before { background: var(--danger); }
+.block-metric.tone-info .metric-label::before { background: var(--accent); }
+.metric-delta { margin: 0; color: var(--subtle); font-size: var(--rich-fs-xs); }
 .metric-delta.typed .metric-delta-change { font-weight: var(--rich-fw-semibold); font-variant-numeric: tabular-nums; }
 .metric-delta-arrow { margin-right: .25em; font-size: .85em; }
 .metric-delta[data-delta-tone="positive"] .metric-delta-change { color: var(--positive); }
@@ -4384,13 +4775,9 @@ h1 { max-width: 48rem; margin: 0; font-family: inherit; font-size: var(--rich-fs
   .block-metric.tone-critical .metric-sparkline polyline { stroke: var(--danger); }
   .block-metric.tone-critical .metric-sparkline :is(polygon, circle) { fill: var(--danger); }
 }
-.metric-value { margin: .18rem 0; font-size: 1.8rem; font-weight: var(--rich-fw-bold); letter-spacing: var(--rich-ls-tighter); }
-.block-metric.tone-positive { border-top-color: var(--positive); }
+.metric-value { margin: .3rem 0 .15rem; font-size: var(--rich-fs-metric-value); font-weight: var(--rich-fw-bold); letter-spacing: var(--rich-ls-snug); line-height: 1.1; overflow-wrap: normal; word-break: normal; }
 .block-metric.tone-positive .metric-value { color: var(--positive); }
-.block-metric.tone-warning { border-top-color: var(--warning); }
-.block-metric.tone-critical { border-top-color: var(--danger); }
 .block-metric.tone-critical .metric-value { color: var(--danger); }
-.block-metric.tone-info { border-top-color: var(--accent); }
 .tone-marker { display: inline-block; margin-right: .35em; vertical-align: -.12em; line-height: 0; }
 .metric-label .tone-marker { margin: 0 0 0 .5em; }
 .tone-marker[data-tone="positive"], .tone-positive > dd { color: var(--positive); }
@@ -4402,13 +4789,64 @@ h1 { max-width: 48rem; margin: 0; font-family: inherit; font-size: var(--rich-fs
 td.cell-number, tfoot td { font-variant-numeric: tabular-nums; }
 td.cell-number { text-align: right; white-space: nowrap; }
 tfoot td { border-top: 2px solid var(--strong-line); font-weight: var(--rich-fw-bold); }
-.metric-unit, .dashboard-value span { margin-left: .25rem; font-size: .48em; font-weight: var(--rich-fw-semibold); letter-spacing: 0; }
-.metric-description { max-width: 22rem; margin: .45rem 0 0; color: var(--muted); font-size: var(--rich-fs-sm); }
+.metric-unit, .dashboard-value span { margin-left: .25rem; font-size: .53em; font-weight: var(--rich-fw-semibold); letter-spacing: 0; }
+.metric-value .metric-unit { color: var(--muted); }
+.metric-unit.joined { margin-left: 0; }
+.metric-description { max-width: 22rem; margin: .25rem 0 0; color: var(--muted); font-size: var(--rich-fs-label); line-height: var(--rich-lh-normal); }
 .metric-progress, .table-progress { display: grid; gap: .25rem; color: var(--subtle); font-size: var(--rich-fs-xs); }
 .metric-progress progress, .table-progress progress { width: 100%; accent-color: var(--accent); }
 .table-badge { display: inline-block; border: 1px solid var(--badge-line); border-radius: var(--rich-radius-pill); padding: .1rem .45rem; }
 .table-image { display: block; width: 3.5rem; height: 3.5rem; object-fit: cover; border-radius: var(--rich-radius-xs); }
 .table-image-missing, .action-note { color: var(--subtle); font-size: var(--rich-fs-xs); }
+/* Picture cards, list rows, empty states and the focus callout (data_table layouts). */
+.table-badge-pill, .layout-tile, .block-callout.card-variant-focus { --tone-fg: var(--label); --tone-bg: var(--soft); }
+:is(.table-badge-pill, .layout-tile, .block-callout.card-variant-focus).tone-positive { --tone-fg: var(--positive); --tone-bg: color-mix(in srgb, var(--positive) 14%, var(--surface-raised)); }
+:is(.table-badge-pill, .layout-tile, .block-callout.card-variant-focus).tone-warning { --tone-fg: var(--warning); --tone-bg: color-mix(in srgb, var(--warning) 16%, var(--surface-raised)); }
+:is(.table-badge-pill, .layout-tile, .block-callout.card-variant-focus).tone-critical { --tone-fg: var(--danger); --tone-bg: color-mix(in srgb, var(--danger) 12%, var(--surface-raised)); }
+:is(.table-badge-pill, .layout-tile, .block-callout.card-variant-focus).tone-info { --tone-fg: var(--accent); --tone-bg: color-mix(in srgb, var(--accent) 12%, var(--surface-raised)); }
+.table-cards, .table-list { margin: 0; padding: 0; list-style: none; }
+.table-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr)); gap: var(--rich-space-4); }
+.table-card, .table-list, .empty-state { border: 1px solid var(--line); border-radius: var(--rich-radius-sm-plus); background: var(--surface-raised); box-shadow: 0 1px 3px var(--shadow); }
+.table-card { overflow: hidden; break-inside: avoid; }
+.table-card-cover { position: relative; aspect-ratio: 16 / 8.5; background: var(--soft); }
+.table-card-image { display: block; width: 100%; height: 100%; object-fit: cover; }
+.table-card-body { display: flex; flex-direction: column; align-items: flex-start; gap: .15rem; padding: .85rem 1rem 1rem; }
+.layout-title { font-size: var(--rich-fs-lg); }
+.layout-subtitle { color: var(--subtle); font-size: var(--rich-fs-sm-plus); }
+.layout-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(5.5rem, 1fr)); gap: .4rem; width: 100%; margin: .6rem 0 0; }
+.layout-facts > div { margin: 0; padding: .4rem .55rem; border-radius: var(--rich-radius-xs); background: var(--soft); }
+.layout-totals { display: flex; flex-wrap: wrap; gap: .35rem 1.25rem; margin: .75rem 0 0; font-size: var(--rich-fs-sm-plus); }
+.layout-totals > div { display: flex; gap: .5rem; }
+.layout-totals dt, .layout-totals dd { margin: 0; font-size: inherit; font-weight: 400; letter-spacing: normal; text-transform: none; }
+.layout-facts dt { font-size: var(--rich-fs-2xs); font-weight: 400; letter-spacing: normal; text-transform: none; }
+.layout-facts dd { margin: .1rem 0 0; font-size: var(--rich-fs-sm-plus); font-weight: var(--rich-fw-bold); }
+.table-badge-pill { display: inline-block; align-self: flex-start; padding: .1rem .6rem; border-radius: var(--rich-radius-pill); background: var(--tone-bg); color: var(--tone-fg); font-size: var(--rich-fs-xs); font-weight: var(--rich-fw-semibold); white-space: nowrap; }
+.table-badge-pill.on-cover { position: absolute; top: .65rem; left: .65rem; }
+.table-list { overflow: hidden; }
+.table-list-row { display: flex; align-items: center; gap: .75rem; padding: .7rem 1rem; break-inside: avoid; }
+.table-list-row + .table-list-row { border-top: 1px solid var(--row-line); }
+.layout-tile, .focus-tile, .empty-state-icon { display: flex; flex: none; align-items: center; justify-content: center; border-radius: var(--rich-radius-xs); }
+.layout-tile { width: 2.25rem; height: 2.25rem; background: var(--tone-bg); color: var(--tone-fg); }
+.layout-tile .tone-marker, .focus-tile .tone-marker { margin: 0; }
+.layout-dot { display: block; flex: none; width: .5rem; height: .5rem; border-radius: 50%; background: currentColor; }
+.layout-text { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+.layout-line { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .5rem; }
+.layout-when { color: var(--muted); font-size: var(--rich-fs-sm-plus); white-space: nowrap; }
+.empty-state { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem 1rem; padding: 1rem; break-inside: avoid; }
+.empty-state-icon { width: 2.75rem; height: 2.75rem; background: color-mix(in srgb, var(--accent) 14%, var(--surface-raised)); color: var(--accent); }
+@media screen { .empty-state-icon svg { stroke: currentColor; } }
+.empty-state-text { flex: 1 1 14rem; min-width: 0; }
+.empty-state-text > p { margin: .15rem 0 0; color: var(--muted); }
+.block-callout.card-variant-focus { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem 1rem; border: 1px solid var(--tone-fg); border-radius: var(--rich-radius-sm-plus); background: var(--tone-bg); padding: 1rem 1.25rem; break-inside: avoid; }
+.focus-tile { width: 2.75rem; height: 2.75rem; background: color-mix(in srgb, var(--tone-fg) 18%, transparent); color: var(--tone-fg); }
+.focus-text { flex: 1 1 14rem; min-width: 0; }
+.focus-text > :is(h2, h3, h4) { margin: 0; }
+.focus-text > p { margin: .15rem 0 0; }
+.table-phone-cards > .table-cards-phone { display: none; }
+@media screen and (max-width: 639px) {
+  .table-phone-cards > table { display: none; }
+  .table-phone-cards > .table-cards-phone { display: block; }
+}
 td[data-align="center"] { text-align: center; }
 td[data-align="end"] { text-align: right; }
 td.emphasis-strong { font-weight: var(--rich-fw-bold); }
@@ -4425,7 +4863,7 @@ td.emphasis-muted { color: var(--muted); }
 .dashboard-item ul { margin: .35rem 0 0; padding-left: 1rem; font-size: var(--rich-fs-xs); }
 .block-description { color: var(--muted); }
 .research-sources { margin-top: 1rem; border-top: 1px solid var(--line); padding-top: .7rem; }
-.research-sources h3, .semantic-list h3, .container-item > h3, .incident-checklist h3 { margin: 0 0 .45rem; font-size: var(--rich-fs-xs); letter-spacing: var(--rich-ls-wide); text-transform: uppercase; }
+.research-sources h3, .semantic-list h3, .container-item > h3, .incident-checklist h3 { margin: 0 0 .45rem; color: var(--muted); font-size: var(--rich-fs-label); font-weight: var(--rich-fw-label); }
 .citation-links { display: inline; margin-left: .22em; font-size: .78em; white-space: normal; }
 .citation { display: inline-block; margin-right: .12em; font-weight: var(--rich-fw-semibold); text-decoration: none; }
 .source-list { color: var(--text); }
@@ -4454,6 +4892,8 @@ td.emphasis-muted { color: var(--muted); }
 .block-figure { margin-right: 0; margin-left: 0; }
 .block-figure img { display: block; margin: 0 auto; }
 .block-video .card-media img { display: block; width: 100%; max-width: 42rem; height: auto; border-radius: 6px; }
+.block-step-timer small { display: block; color: var(--muted); font-size: var(--rich-fs-sm); font-variant-numeric: tabular-nums; }
+.block-step-timer .step-timer-summary, .block-step-timer .step-timer-total { color: var(--muted); font-size: var(--rich-fs-sm); font-variant-numeric: tabular-nums; }
 .block-video .video-url { display: block; color: var(--muted); font-size: var(--rich-fs-xs); overflow-wrap: anywhere; }
 .block-figure figcaption, caption { margin-top: .45rem; color: var(--muted); font-size: var(--rich-fs-sm); line-height: var(--rich-lh-relaxed); text-align: left; }
 .block-figure figcaption, .block-figure .figure-source { margin-top: .3rem; text-align: center; }
@@ -4484,7 +4924,7 @@ td.emphasis-muted { color: var(--muted); }
 .citation-backref-item { display: inline-flex; white-space: nowrap; }
 .citation-backref { text-decoration: none; }
 dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: .8rem 1.25rem; margin: 0; }
-dt { color: var(--subtle); font-size: var(--rich-fs-2xs); font-weight: var(--rich-fw-bold); letter-spacing: var(--rich-ls-wide); text-transform: uppercase; }
+dt { color: var(--muted); font-size: var(--rich-fs-label); font-weight: var(--rich-fw-label); }
 dd { margin: .18rem 0 0; font-weight: var(--rich-fw-semibold); }
 .block-kv[data-variant="summary"] dl { grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: 0; overflow: hidden; border: 1px solid var(--line); border-radius: var(--rich-radius-sm); }
 .block-kv[data-variant="summary"] dl > div { min-width: 0; padding: var(--rich-space-3) var(--rich-space-4); border-right: 1px solid var(--line); }
@@ -4545,7 +4985,7 @@ dd { margin: .18rem 0 0; font-weight: var(--rich-fw-semibold); }
 .agenda-range { display: inline-flex; gap: .18rem; align-items: baseline; white-space: nowrap; }
 .block-day-agenda[data-variant="compact"] .agenda-timeline li { grid-template-columns: 13mm 1fr; padding: 1mm 0; }
 .block-day-agenda[data-variant="list"] .agenda-timeline li { border-top: 0; border-bottom: 1px solid var(--row-line); }
-.agenda-timeline li > div > small { display: block; margin-bottom: .12rem; color: var(--accent); font-size: .62rem; font-weight: var(--rich-fw-bold); letter-spacing: .04em; text-transform: uppercase; }
+.agenda-timeline li > div > small { display: block; margin-bottom: .12rem; color: var(--muted); font-size: var(--rich-fs-xs); font-weight: var(--rich-fw-label); }
 .agenda-timeline p { margin: .5mm 0 0; font-size: var(--rich-fs-2xs); }
 .agenda-tasks { display: grid; grid-template-columns: 24mm 1fr; gap: 3mm; border-top: 1px solid var(--row-line); padding-top: 2mm; font-size: var(--rich-fs-2xs); }
 .agenda-tasks ul { display: flex; flex-wrap: wrap; gap: 1mm 4mm; margin: 0; padding: 0; list-style: none; }
@@ -4558,7 +4998,7 @@ pre { max-width: 100%; overflow: auto; white-space: pre-wrap; overflow-wrap: any
 code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 table { width: 100%; border-collapse: collapse; margin: .8rem 0; color: var(--text); font-size: var(--rich-fs-sm); line-height: var(--rich-lh-normal); }
 th, td { border-bottom: 1px solid var(--line); padding: .45rem .5rem; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
-th { border-bottom: 1.5px solid var(--strong-line); background: var(--soft); font-size: var(--rich-fs-xs); font-weight: var(--rich-fw-bold); letter-spacing: .03em; text-transform: uppercase; }
+th { border-bottom: 1.5px solid var(--strong-line); background: var(--soft); color: var(--muted); font-size: var(--rich-fs-label); font-weight: var(--rich-fw-label); }
 img, svg { max-width: 100%; height: auto; }
 .emoji { display: inline-block; min-width: 1.1em; height: 1.1em; vertical-align: -.16em; }
 .emoji-glyph { display: inline-block; font-family: "Noto Emoji Vendored" !important; font-size: 1em; font-weight: 400; line-height: 1; white-space: nowrap; }
@@ -4619,7 +5059,7 @@ img, svg { max-width: 100%; height: auto; }
 .presentation-pulse .block-grid > .block, .presentation-pulse .block-columns > .block, .presentation-pulse .block-card_grid > .block { min-width: 0; margin-bottom: 0; }
   .presentation-pulse .block-card { padding: .8rem; }
 .presentation-pulse .block-card > h2 { border: 0; padding: 0; font-size: 1.06rem; }
-.presentation-pulse .block-metric { min-width: 0; margin: 0; }
+.presentation-pulse .block-metric { min-width: 0; margin: 0; border-radius: 0; background: transparent; box-shadow: none; border-top: 2px solid var(--strong-line); padding: .55rem 0 0; }
 .presentation-pulse .metric-value { font-size: 1.5rem; }
 .presentation-pulse .block-figure img { display: block; width: 100%; max-height: 88mm; object-fit: cover; }
 .presentation-pulse .block-chart table { font-size: .72rem; }
@@ -4646,6 +5086,11 @@ img, svg { max-width: 100%; height: auto; }
   .block-timeline li { grid-template-columns: 1fr; gap: .25rem; }
   .block-metric { display: block; margin-right: 0; }
   .claim-grid { grid-template-columns: 1fr; }
+  .block > h2, .block > .grid-preamble > h2 { font-size: var(--rich-fs-section); }
+  /* Only a hero's aside illustration gives way on a phone (the lead hero in the header, a later hero as a
+     section); a card keeps its aside image and credit. */
+  .document-header > div > .card-media.media-placement-aside,
+  .block-section > .card-media.media-placement-aside { display: none; }
   .incident-timeline li { grid-template-columns: 1fr; gap: .25rem; }
   .bibliography li { grid-template-columns: 2rem minmax(0, 1fr); }
   table { display: block; width: 100%; max-width: 100%; overflow-x: auto; }
@@ -4678,7 +5123,7 @@ img, svg { max-width: 100%; height: auto; }
   .document-layout { display: block; }
   .toc-backdrop, .toc-drawer-header { display: none; }
   .document-toc { position: static; display: block; max-height: none; overflow: visible; margin: 0 0 5mm; border: 0; border-bottom: .5pt solid #d8dee7; padding: 0 0 3mm; font-size: 8pt; }
-  .toc-title { display: block; margin: 0 0 2mm; color: #52627a; font-family: "JetBrains Print", monospace; font-size: 8pt; letter-spacing: .08em; text-transform: none; bookmark-level: none; }
+  .toc-title { display: block; margin: 0 0 2mm; color: #52627a; font-size: 8pt; text-transform: none; bookmark-level: none; }
   .document-toc li { line-height: 1.25; }
   .document-toc li > ol { border-left: .5pt solid #bbb; }
   h1 { bookmark-level: 1; }
@@ -4689,6 +5134,8 @@ img, svg { max-width: 100%; height: auto; }
   .block > h2, h2, h3, h4 { break-after: avoid; page-break-after: avoid; orphans: 3; widows: 3; }
   .block-callout, .block-status { break-inside: avoid; border-left-color: #555; background: #f2f2f2; }
   .block-card { break-inside: avoid; }
+  /* WeasyPrint cannot compute a nested min() inside a track list and aborts the whole PDF. */
+  .product-cards, .table-cards { grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr)); }
   .block-code { break-inside: avoid; }
   .block-quote { break-inside: avoid; border-left-color: #666; }
   .claim-card, .container-item, .incident-timeline li, .incident-checklist li { break-inside: avoid; }
@@ -4729,6 +5176,10 @@ img, svg { max-width: 100%; height: auto; }
   .bibliography-compact { margin-top: 5mm; padding-top: 3mm; }
   .bibliography-compact ol { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 7mm; }
   th { background: #f1f5f9; color: #52627a; }
+  /* Paper has no shadow: the metric keeps its palette fill and gets a hairline outline instead. */
+  .block-metric { border: .5pt solid var(--line); }
+  .presentation-pulse .block-metric { border-width: .5pt 0 0; border-top-color: var(--strong-line); }
+  .metric-value { font-size: 20pt; }
   th, td { overflow-wrap: normal; word-break: normal; hyphens: none; padding: 2mm; }
   tbody tr:nth-child(even) { background: #f7f9fb; }
   table.short-table, .block:has(> table.short-table) { break-inside: avoid; }
@@ -4742,7 +5193,7 @@ img, svg { max-width: 100%; height: auto; }
   .block-callout.tone-critical, .block-callout.tone-danger { border-left-color: #b42318; background: #fbeceb; }
   .block-quote { border-left-color: #777; background: #f2f2f2; color: #111; }
   .block-quote footer { color: #444; }
-  code, dt, .eyebrow { font-family: "JetBrains Print", monospace; }
+  code { font-family: "JetBrains Print", monospace; }
   .block-kv[data-variant="summary"] dl { grid-template-columns: repeat(3, minmax(0, 1fr)); break-inside: avoid; }
   .block-timeline li { padding: 2mm 0; break-inside: avoid; }
   .block-timeline li div p { margin: 1mm 0 0; }
@@ -4751,10 +5202,10 @@ img, svg { max-width: 100%; height: auto; }
   .block-kv[data-variant="summary"] .tone-positive dd { color: #006649; }
   .block-kv[data-variant="summary"] .tone-warning dd { color: #92400e; }
   .block-kv[data-variant="summary"] .tone-critical dd { color: #ad1616; }
-  .block-kv[data-variant="summary"] dt { font-size: 7pt; line-height: 1.4; }
+  .block-kv[data-variant="summary"] dt { font-size: 8pt; line-height: 1.4; }
   .block-kv[data-variant="summary"] dd { font-size: 10pt; }
   .badges { display: block; margin: 0 0 4mm; }
-  .badges span { display: inline-block; margin: 0 1mm 1mm 0; font-family: "JetBrains Print", monospace; font-size: 7pt; border-radius: 2pt; box-shadow: none; outline: none; }
+  .badges span { display: inline-block; margin: 0 1mm 1mm 0; font-size: 7.5pt; border-radius: 9pt; box-shadow: none; outline: none; }
   .badges .tone-success, .badges .tone-positive { color: #006649; background: #ddf7ec; }
   .badges .tone-warning { color: #92400e; background: #fff3cd; }
   .badges .tone-info { color: #005a85; background: #e0f2fe; }
@@ -4797,5 +5248,18 @@ img, svg { max-width: 100%; height: auto; }
   .presentation-pulse .bibliography-compact > h2 { margin-bottom: 2mm; font-size: 11pt; }
   .presentation-pulse .bibliography-compact ol { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 6mm; }
   .presentation-pulse .bibliography-compact li { margin-bottom: 1.5mm; font-size: 6.8pt; line-height: 1.32; }
+  /* WeasyPrint has neither auto-fill tracks, color-mix nor box-shadow: two columns, literal tints, borders. */
+  .table-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3mm; }
+  .table-card, .table-list, .empty-state { box-shadow: none; border: .5pt solid #bbb; }
+  .table-badge-pill, .layout-tile, .block-callout.card-variant-focus { --tone-fg: #333; --tone-bg: #eef1f3; }
+  :is(.table-badge-pill, .layout-tile, .block-callout.card-variant-focus).tone-positive { --tone-fg: #006649; --tone-bg: #e3f3ea; }
+  :is(.table-badge-pill, .layout-tile, .block-callout.card-variant-focus).tone-warning { --tone-fg: #92400e; --tone-bg: #fdf3e6; }
+  :is(.table-badge-pill, .layout-tile, .block-callout.card-variant-focus).tone-critical { --tone-fg: #ad1616; --tone-bg: #fbeceb; }
+  :is(.table-badge-pill, .layout-tile, .block-callout.card-variant-focus).tone-info { --tone-fg: #005a85; --tone-bg: #e0f2fe; }
+  .block-callout.card-variant-focus { border: .5pt solid var(--tone-fg); background: var(--tone-bg); }
+  .focus-tile { background: transparent; border: .5pt solid var(--tone-fg); }
+  .empty-state-icon { background: #e8f4f8; }
+  .layout-facts dt { font-size: 7pt; }
+  .table-card-body { padding: 2.5mm 3mm 3mm; }
 }
 """

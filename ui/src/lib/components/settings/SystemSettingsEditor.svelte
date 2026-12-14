@@ -16,6 +16,8 @@
   import SystemSettingRow from './SystemSettingRow.svelte';
 
   const REFRESH_INTERVAL_MS = 30_000;
+  // Sections whose key-derived name is not how people know them.
+  const SECTION_TITLES: Record<string, string> = { 'packages:official_store': 'Cognis Store' };
 
   let {
     settings,
@@ -214,7 +216,7 @@
         {#each category.sections as section (`${category.name}:${section.name}`)}
           <section aria-labelledby={sectionId(category.name, section.name)} class="space-y-3">
             <div class="border-b border-separator pb-2">
-              <h4 id={sectionId(category.name, section.name)} class="text-sm font-semibold text-foreground">{section.name}</h4>
+              <h4 id={sectionId(category.name, section.name)} class="text-sm font-semibold text-foreground">{SECTION_TITLES[`${category.name}:${section.name}`] ?? section.name}</h4>
             </div>
             <div class="grid gap-3 xl:grid-cols-2">
               {#each section.items as setting (setting.key)}

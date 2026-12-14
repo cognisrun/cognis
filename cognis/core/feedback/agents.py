@@ -10,7 +10,7 @@ from typing import Any, Literal, cast
 from sqlalchemy import false, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from cognis.core.feedback.authoring import permits_source_revision, result_relation
+from cognis.core.feedback.authoring import result_relation
 from cognis.core.feedback.lifecycle import child_work
 from cognis.core.feedback.primitives import (
     Actor,
@@ -192,14 +192,17 @@ class FeedbackAgents:
         delegated = bool(session.parent_session_id and session.delegation_mode)
         if scope.task_id is not None:
             task = await db.get(Task, scope.task_id)
-            step = await db.scalar(select(StepRun).where(StepRun.session_id == scope.session_id))
-            if not (
-                task
-                and step
-                and task.attempt_number == scope.attempt_number
-                and step.attempt_number == scope.attempt_number
-                and step.task_id == scope.task_id
-            ):
+            # A session can hold step runs of several attempts or tasks; match this one.
+            step = await db.scalar(
+                select(StepRun.step_run_id)
+                .where(
+                    StepRun.session_id == scope.session_id,
+                    StepRun.task_id == scope.task_id,
+                    StepRun.attempt_number == scope.attempt_number,
+                )
+                .limit(1)
+            )
+            if not (task and step and task.attempt_number == scope.attempt_number):
                 return None
             if (
                 not delegated
@@ -513,27 +516,30 @@ class FeedbackAgents:
         return found is not None
 
     async def followup_comments(self, scope: ExecutionScope) -> dict[str, str]:
-        """States of visible comments this agent answered in earlier turns of its own chat.
+        """States of visible comments ever delivered to this agent's chat or task.
 
-        A reply with resolve=false asks the author a question, and the author often answers
-        in chat rather than in the thread. Later direct turns of the same conversation may
-        follow up on the open ones: sent by the conversation owner in a packet admitted to
-        one of its turns and replied to by this agent. Tasks and delegated children never
-        inherit them.
+        Comments are not bound to the turn or attempt that received them: a failed or
+        interrupted turn, a later chat message, or a task retry can still answer them.
+        Delegated children never inherit them.
         """
-        if scope.task_id is not None or scope.conversation_id is None:
+        if scope.task_id is None and scope.conversation_id is None:
             return {}
         submission = rows.FeedbackSubmissionRow
         thread = rows.FeedbackThreadRow
-        replied = select(rows.FeedbackEntryRow.thread_id).where(
-            rows.FeedbackEntryRow.author_id == f"agent:{scope.agent_id}"
+        destination = (
+            submission.destination_task_id == scope.task_id
+            if scope.task_id is not None
+            else (
+                (submission.destination_conversation_id == scope.conversation_id)
+                & (submission.destination_agent_id == scope.agent_id)
+                & submission.destination_task_id.is_(None)
+            )
         )
         async with self.factory() as db:
             session = await db.get(Session, scope.session_id)
             if (
                 session is None
-                or session.parent_session_id
-                or session.conversation_id != scope.conversation_id
+                or (session.parent_session_id and session.delegation_mode)
                 or session.agent_id != scope.agent_id
                 or session.user_email != scope.user_email
             ):
@@ -541,10 +547,6 @@ class FeedbackAgents:
             found = (
                 await db.execute(
                     select(submission, thread.thread_id, thread.state)
-                    .join(
-                        DirectTurnRequestRow,
-                        DirectTurnRequestRow.request_id == submission.request_id,
-                    )
                     .join(
                         rows.FeedbackSubmissionItemRow,
                         rows.FeedbackSubmissionItemRow.submission_id == submission.submission_id,
@@ -562,14 +564,9 @@ class FeedbackAgents:
                     .where(
                         submission.delivery == "accepted",
                         submission.sender_email == scope.user_email,
-                        submission.destination_conversation_id == scope.conversation_id,
-                        submission.destination_agent_id == scope.agent_id,
-                        submission.destination_task_id.is_(None),
-                        DirectTurnRequestRow.conversation_id == scope.conversation_id,
-                        DirectTurnRequestRow.turn_id == submission.turn_id,
+                        destination,
                         rows.FeedbackSubmissionItemRow.role == "instruction",
                         thread.hidden.is_(False),
-                        thread.thread_id.in_(replied),
                     )
                 )
             ).all()
@@ -579,48 +576,27 @@ class FeedbackAgents:
                 try:
                     await self.require_disclosure(db, row)
                 except FeedbackError:
-                    continue  # Revoked source access withdraws the follow-up, not the turn.
+                    continue  # Revoked source access withdraws the comment, not the turn.
                 disclosed.add(row.submission_id)
         return {
             thread_id: state for row, thread_id, state in found if row.submission_id in disclosed
         }
 
-    async def _may_follow_up(
-        self, scope: ExecutionScope, request: CommentReplyArguments, creation_key: str
-    ) -> bool:
-        """Allow an open follow-up, or a retry of the call that already closed it."""
-        state = (await self.followup_comments(scope)).get(request.comment_id)
-        if state is None:
-            return False
-        # Resolving an already resolved comment without a reply writes nothing.
-        if state == "open" or request.reply is None:
-            return True
-        async with self.factory() as db:
-            applied = await db.scalar(
-                select(rows.FeedbackEntryRow.entry_id).where(
-                    rows.FeedbackEntryRow.thread_id == request.comment_id,
-                    rows.FeedbackEntryRow.author_id == f"agent:{scope.agent_id}",
-                    rows.FeedbackEntryRow.creation_key == creation_key,
-                )
-            )
-        return applied is not None
-
     async def comment_reply(
         self, scope: ExecutionScope, request: CommentReplyArguments, *, creation_key: str
     ) -> dict[str, Any]:
-        """Answer a comment sent to this exact execution, or follow up on an open question."""
+        """Answer any comment delivered to this agent's chat or task."""
         if self._threads is None:
             raise FeedbackError(503, "feedback_unavailable", "Comment replies are unavailable")
         creation_key = creation_key or digest(encode(request.model_dump(mode="json")))
         sent = {item.entry.thread_id for item in await self.sent_comments(scope)}
-        if request.comment_id not in sent and not await self._may_follow_up(
-            scope, request, creation_key
+        if request.comment_id not in sent and request.comment_id not in (
+            await self.followup_comments(scope)
         ):
             raise FeedbackError(
                 404,
                 "not_found",
-                "Only comments sent with this request, or open comments you already answered "
-                "in this conversation, can be answered; use their fbt_ id",
+                "Only comments sent to this chat or task can be answered; use their fbt_ id",
             )
         async with self.factory() as db:
             agent = await db.get(Agent, scope.agent_id)
@@ -640,54 +616,6 @@ class FeedbackAgents:
             "replied": replied,
             "remaining_comments": remaining,
         }
-
-    async def before_write(self, scope: ExecutionScope, supersedes: str | None) -> None:
-        if not supersedes:
-            return
-        for _, manifest in await self.scope_packets(scope):
-            selected = {
-                source.source.content_ref
-                for source in manifest.sources
-                if isinstance(source.source, dto.DocumentSourceRef)
-            }
-            evidence = await self.sources.load(
-                scope.user_email, dto.DocumentSourceRef(kind="document", content_ref=supersedes)
-            )
-            selected_lineage = any(
-                source.source.kind == "document"
-                and source.lineage_id == evidence.lineage_id
-                and source.source.content_ref.startswith("dlv_") == supersedes.startswith("dlv_")
-                for source in manifest.sources
-            )
-            if not selected_lineage:
-                continue
-            if not permits_source_revision(manifest):
-                raise FeedbackError(
-                    403,
-                    "update_mode_forbidden",
-                    "This packet does not authorize revising its source",
-                )
-            if evidence.producer_agent_id != scope.agent_id:
-                raise FeedbackError(
-                    403,
-                    "revision_owner_mismatch",
-                    "Only the producing agent can revise this source",
-                )
-            if supersedes not in selected:
-                try:
-                    relation = await self.result_proof(scope, manifest, supersedes)
-                except FeedbackError:
-                    relation = None
-                if relation != "revises_source":
-                    raise FeedbackError(
-                        409,
-                        "source_head_changed",
-                        "The source changed outside this admitted execution",
-                    )
-            if evidence.latest_content_ref != supersedes:
-                raise FeedbackError(
-                    409, "source_head_changed", "The reviewed source is no longer the lineage head"
-                )
 
     async def result_proof(
         self,
@@ -814,10 +742,6 @@ class FeedbackAgents:
                 "result_relation_mismatch",
                 "Claimed result relation is not canonical provenance",
             )
-        if relation == "revises_source" and not permits_source_revision(manifest):
-            raise FeedbackError(
-                409, "update_mode_mismatch", "Result does not match the confirmed update mode"
-            )
         async with self.factory() as db:
             await insert_absent(
                 db,
@@ -870,21 +794,6 @@ class FeedbackAgents:
         if request.entry_version_id not in selected:
             raise FeedbackError(
                 404, "not_found", "Disposition is limited to selected instruction entries"
-            )
-        relation = (
-            await self.result_proof(scope, manifest, request.result_ref)
-            if request.result_ref
-            else None
-        )
-        if (
-            request.disposition == "addressed"
-            and manifest.update_mode == "revise_source"
-            and relation != "revises_source"
-        ):
-            raise FeedbackError(
-                409,
-                "result_required",
-                "Addressing a revision requires an actual source revision result",
             )
         if request.result_ref:
             await self.register_result(scope, row, manifest, request.result_ref)

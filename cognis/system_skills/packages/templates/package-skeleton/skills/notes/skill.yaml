@@ -1,0 +1,6 @@
+schema_version: 1
+name: Notes
+description: Take a short note when the user asks for one.
+instructions: |
+  When the user asks you to take a note, call the `note_record` tool with the
+  note text and tell the user it was recorded. Do not invent notes.

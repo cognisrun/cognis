@@ -8,8 +8,15 @@
   import ChevronRight from 'lucide-svelte/icons/chevron-right';
   import ChevronDown from 'lucide-svelte/icons/chevron-down';
   import ChevronUp from 'lucide-svelte/icons/chevron-up';
-  import type { DashboardIssuesResponse, ProviderMonitor, Project } from '$lib/types/api';
+  import type { DashboardIssuesResponse, PackageConfigurationSummary, ProviderMonitor, Project } from '$lib/types/api';
+  import AppIcon from '$lib/components/packages/AppIcon.svelte';
+  import AppTile from '$lib/components/packages/AppTile.svelte';
+  import HealthDot from '$lib/components/packages/HealthDot.svelte';
+  import '$lib/components/store/store.css';
+  import { safeText } from '$lib/packages';
+  import { packageStatusPresentation } from '$lib/status';
   import ProjectAvatar from '$lib/components/projects/ProjectAvatar.svelte';
+  import Badge from '$lib/components/ui/Badge.svelte';
   import AccessibleTabs from '$lib/components/ui/AccessibleTabs.svelte';
   import ProviderHealthLine from '$lib/components/ProviderHealthLine.svelte';
   import IssuesStrip from './IssuesStrip.svelte';
@@ -17,8 +24,10 @@
   import { inbox } from '$lib/stores/inbox';
   import { useSectionConnectivity } from '$lib/connectivity-section.svelte';
 
-  let { issues, projects = [], loading = false, error = null, onRetry, onDismiss, onMonitorChange = () => {} }: {
+  let { issues, projects = [], apps = [], loading = false, error = null, onRetry, onDismiss, onMonitorChange = () => {} }: {
     projects?: Project[];
+    /** The caller's package configurations; those with an app get a tile. */
+    apps?: PackageConfigurationSummary[];
     issues: DashboardIssuesResponse | null; loading?: boolean; error?: string | null;
     onRetry: () => void; onDismiss: () => void | Promise<void>;
     onMonitorChange?: () => void;
@@ -36,9 +45,11 @@
   const cards = $derived(providerCards(providers.map((provider) => $providerMonitoring[provider.provider_id] ?? provider)));
   const hasNotifications = $derived(Boolean(error || issues?.issues.length || $inbox.unreadCount || $inbox.error));
   const hasProviders = $derived(providers.length > 0 || Boolean(providerError));
+  const appTiles = $derived(apps.filter((item) => item.app && item.status !== 'removed'));
   const tabs = $derived([
     ...(hasNotifications ? [{ id: 'notifications', label: 'Notifications', count: (issues?.issues.length ?? 0) + $inbox.unreadCount }] : []),
     ...(projects.length ? [{ id: 'projects', label: 'Projects', count: projects.length }] : []),
+    ...(appTiles.length ? [{ id: 'apps', label: 'Apps', count: appTiles.length }] : []),
     ...(hasProviders ? [{ id: 'providers', label: 'Providers', count: providers.length }] : [])
   ]);
   const active = $derived(tabs.some((tab) => tab.id === selected) ? selected! : tabs[0]?.id);
@@ -107,7 +118,7 @@
 </script>
 
 {#if tabs.length}
-  <section class="min-w-0" aria-label="Notifications, projects and provider health" data-testid="dashboard-health-strip">
+  <section class="min-w-0" aria-label="Notifications, projects, apps and provider health" data-testid="dashboard-health-strip">
     <div class="flex min-w-0 items-center border-b border-separator">
       <div class="min-w-0 flex-1">
         <AccessibleTabs {tabs} activeId={active ?? tabs[0].id} idPrefix="dashboard-health" ariaLabel="Dashboard health" onChange={selectTab} onReselect={(id) => { const next = !collapsed; selectTab(id); setCollapsed(next); }} edgeFade={false} />
@@ -134,6 +145,25 @@
               <ProjectAvatar name={project.name} avatarUrl={project.avatar_url} icon={project.metadata?.icon} color={project.color} class="h-10 w-10" />
               <span class="w-full truncate text-xs text-secondary">{project.name}</span>
             </a>
+          {/each}
+        </nav>
+      {:else if active === 'apps'}
+        <nav class="flex min-w-0 gap-3 overflow-x-auto overscroll-x-contain border-b border-separator py-3"
+          aria-label="Apps" data-testid="dashboard-app-strip">
+          {#each appTiles as item (item.id)}
+            {@const attention = item.status === 'needs_attention'}
+            <AppTile id={item.id} title={item.title} entry={item.entry} class="w-24 shrink-0" moreClass="left-0 top-0"
+              anchorProps={{ title: item.status_detail ? safeText(item.status_detail) : item.title, 'data-testid': 'app-tile' }}
+              linkClass="relative flex w-full flex-col items-center gap-1.5 rounded-xl p-2 text-center hover:bg-raised/60 focus-visible:outline focus-visible:outline-accent">
+              <span class="relative">
+                <AppIcon app={item.app} src={item.icon_url} class="store-icon h-10 w-10" />
+                {#if item.health_status && item.health_status !== 'ok'}<HealthDot status={item.health_status} class="absolute -bottom-0.5 -right-0.5" />{/if}
+              </span>
+              {#if item.badge !== null && item.badge !== undefined}<Badge class="absolute right-2 top-0 min-w-5 justify-center border-transparent bg-accent px-1.5 py-0 tabular-nums text-on-accent">{item.badge} <span class="sr-only">need you</span></Badge>{/if}
+              <span class="w-full truncate text-xs text-secondary">{item.title}</span>
+              {#if item.status !== 'active'}<span class={`w-full truncate text-xs ${packageStatusPresentation(item.status).textClass}`}>{packageStatusPresentation(item.status).icon} {packageStatusPresentation(item.status).label}</span>{/if}
+              {#if item.status === 'active'}<span class="sr-only">Active</span>{/if}
+            </AppTile>
           {/each}
         </nav>
       {:else}

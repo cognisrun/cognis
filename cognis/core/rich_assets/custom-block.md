@@ -42,32 +42,94 @@ exports; a custom block shows only its fallback there.
 - `links`: up to 16 lowercase host names (`kofio.cz`, not a URL) that
   `cognis.openLink` may open; each covers its subdomains, so `youtube.com` also
   covers `www.youtube.com`.
-- `libraries`: `chartjs` (Chart.js 4, global `Chart`) and `d3` (d3 7, global
-  `d3`), served by Cognis with integrity checks. Nothing else loads.
-- `assets`: images and fonts by reference, `{"logo": "art_…", "brand": "art_…"}`.
+- `libraries`: `chartjs` (Chart.js 4, global `Chart`), `d3` (d3 7, global `d3`)
+  and `three` (see below). Cognis serves only the declared libraries, with
+  integrity checks.
+- `assets`: images and fonts by reference, `{"logo": "art_…", "day_1": "art_…"}`.
   Publish each file with `artifact_publish` and name its exact revision; do
-  not inline base64 into the source. PNG, JPEG, GIF, WebP, AVIF, SVG and WOFF2,
-  recognized from the bytes; at most 1 MiB each, 4 MiB per block, 32 names
-  (identifiers). Like `data_sources`, every read is authorized for the
-  authoring agent and conversation, so link readers see the assets whenever
-  they see the document; a new revision keeps the references. The view gets
-  `cognis.assets.logo` as a `data:` URL (`img.src = cognis.assets.logo`),
-  CSS `var(--cognis-asset-logo)` as its `url(…)` (`background-image:
-  var(--cognis-asset-logo)`), and each font as `font-family: brand`, loaded
-  before the source runs. Exports show the fallback, as for every custom block.
+  not inline base64 into the source or pack images into sprites. PNG, JPEG,
+  GIF, WebP, AVIF, SVG and WOFF2, recognized from the bytes. There is no limit
+  on the number of assets or their size: one image per item across hundreds of
+  items is fine. Names are identifiers. Like `data_sources`, every read is
+  authorized for the authoring agent and conversation, so link readers see the
+  assets whenever they see the document; a new revision keeps the references.
+  Assets load on first use, so the view pays only for what it shows:
+  `await cognis.asset('logo')` resolves to a `blob:` URL (`img.src = await
+  cognis.asset('logo')`, or a CSS `url(…)` you set from script) and rejects an
+  undeclared or unavailable asset with a readable message. Calls in the same
+  task load together, and each asset loads once. Load a font before drawing
+  text with it: `document.fonts.add(await new FontFace('brand', 'url(' +
+  await cognis.asset('brand') + ')').load())`. Exports show the fallback,
+  as for every custom block.
 - `fallback` (Markdown) and optional `media` image: what exports, channels and
   any viewer that cannot run the view show.
 - At most eight custom blocks per document; prefer one.
+
+Declare `libraries: ["three"]` for interactive 3D. `THREE` and
+`THREE.OrbitControls` are ready before your `source` runs, with no imports or
+network access. This rotating cube preserves vertical scrolling, caps pixel
+density at 2, and stops animating offscreen, in a hidden tab or with reduced
+motion. Use this fragment as `source` with `height: 240` and a text fallback.
+
+```html
+<canvas id="cube" aria-label="Rotating cube" style="display:block;width:100%;height:240px"></canvas>
+<script>
+(() => {
+  const canvas = document.querySelector('#cube');
+  const context = canvas.getContext('webgl2', { alpha: true, antialias: true });
+  if (!context) { canvas.replaceWith('A 3D cube (WebGL2 unavailable).'); return; }
+  const renderer = new THREE.WebGLRenderer({ canvas, context, alpha: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
+  camera.position.set(2, 1.5, 3);
+  const orbit = new THREE.OrbitControls(camera, canvas);
+  canvas.style.touchAction = 'pan-y'; // OrbitControls sets 'none' when connected.
+  orbit.enableZoom = false; // Do not capture the scroll wheel.
+  const cube = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshNormalMaterial());
+  scene.add(cube);
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  let visible = false, frame = 0, last;
+  const draw = () => { if (visible && !document.hidden) renderer.render(scene, camera); };
+  orbit.addEventListener('change', draw); // Still let the reader orbit with reduced motion.
+  function tick(time) {
+    if (last !== undefined) cube.rotation.y += Math.min(time - last, 50) * 0.001;
+    last = time;
+    draw();
+    frame = requestAnimationFrame(tick);
+  }
+  function sync() {
+    cancelAnimationFrame(frame);
+    last = undefined;
+    draw();
+    if (visible && !document.hidden && !reduced.matches) frame = requestAnimationFrame(tick);
+  }
+  new ResizeObserver(() => {
+    renderer.setSize(canvas.clientWidth, canvas.clientHeight, false);
+    camera.aspect = canvas.clientWidth / canvas.clientHeight;
+    camera.updateProjectionMatrix();
+    draw();
+  }).observe(canvas);
+  new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; sync(); }).observe(canvas);
+  document.addEventListener('visibilitychange', sync);
+  reduced.addEventListener('change', sync);
+})();
+</script>
+```
 
 ## Sandbox
 
 The source runs in an opaque-origin sandbox that blocks `fetch`, XHR,
 WebSocket, WebRTC, external scripts, stylesheets, images and fonts, nested
-frames, forms, popups, storage, cookies and navigation. Inline images as `data:`
-URLs. A navigation attempt closes the view, and `<a href>` or `window.open`
-do nothing; open external pages with `cognis.openLink`. The view never sees other data,
-credentials, artifact IDs or URLs. You are responsible for the code you write:
-declare only the data the view needs.
+frames, forms, popups, storage, cookies and navigation. Use `assets` for
+images and fonts; small inline `data:` URLs also work. A navigation attempt closes the view, and `<a href>` or `window.open`
+do nothing; open external pages with `cognis.openLink`. Only the `<script>`
+elements in `source` run, in document order while the view loads: inline event
+attributes (`onclick="…"`), `javascript:` links and scripts added later (with
+`createElement('script')`, `innerHTML`, `document.write` or from a `<template>`)
+do not. Attach handlers from your script, e.g. `button.onclick = () => …`.
+The view never sees other data, credentials, artifact IDs or URLs. You are
+responsible for the code you write: declare only the data the view needs.
 
 ## `window.cognis`
 
@@ -78,13 +140,29 @@ cognis.status          // "fresh", "stale", "loading", "failed" …
 cognis.canAct          // whether this reader may run the declared actions
 cognis.actions         // {name: {label, description, confirm, one_click, inputs}}
 cognis.theme           // {mode: "light"|"dark", tokens, series}
-cognis.assets          // {name: "data:image/png;base64,…"} for the declared assets
+cognis.assets          // ["logo", "day_1", …] names of the declared assets
+await cognis.asset('logo') // blob: URL of a declared asset, loaded on first use
 cognis.on('data' | 'params' | 'status' | 'theme' | 'action', listener) // returns unsubscribe
 await cognis.setParam('process', 'Washed')   // or setParams({...}); rejects what evaluation would
 await cognis.runAction('log_brew', {grams: 18}) // only from a click or key press in the view
 cognis.resize(640)     // fixed height; otherwise the frame follows the content
 await cognis.openLink('https://www.kofio.cz/kava/etiopie') // new tab; declared host, click/key press only
+cognis.canKeepAwake    // whether this viewer can keep the screen awake
+await cognis.keepAwake(true) // screen stays on while the view runs; on from a click/key press only
 ```
+
+`keepAwake(on)` keeps the reader's screen from dimming or locking while the
+view runs something interactive, such as a brew timer. Turn it on directly in a
+`click` or `keydown` handler of the view (Start) and off when the activity ends
+(Pause, Reset, finished); turning it off needs no gesture. It resolves `true`
+when the viewer keeps the screen awake for the view (in the Mac app: has asked
+the system to) and `false` when it cannot (`cognis.canKeepAwake` is false, the
+browser refused, the page is hidden); treat the value as a hint, not a guarantee;
+it rejects turning it on without a gesture with a readable message. The viewer
+requests the lock again when the page becomes visible and releases it when the
+view closes, so the view does not track visibility itself. The frame has no
+`navigator.wakeLock`; check `typeof cognis.keepAwake === 'function'` for older
+viewers, e.g. `start.onclick = () => { run(); cognis.keepAwake(true).catch(() => {}); }`.
 
 `openLink(url)` opens an `http`/`https` URL whose host is in `links` (or a
 subdomain of one) in a new tab, without opener or referrer. Call it directly in
@@ -125,6 +203,10 @@ Theme variables on `:root`: `--cognis-surface`, `--cognis-surface-raised`,
 `--cognis-info`, `--cognis-font-sans`, `--cognis-font-mono`, `--cognis-radius`
 and `--cognis-series-1` … `--cognis-series-8`. `html[data-theme]` is `light` or
 `dark`. Use them instead of fixed colours so the view matches the document.
+Archivo, the document's own face (weights 400 to 600), is already loaded in the
+view from the app's local font file: `font: var(--cognis-font-sans)` matches the
+document's type. No network font loads; the view's `font-src` is `data:` and
+`blob:` only.
 
 Background: the view's `html` and `body` are **transparent by default**, in light
 and dark, so the block sits on the document's own surface like a native block and
@@ -147,8 +229,12 @@ switch. Do not rely on a dark or light default behind transparent areas.
    project for a private document), open `artifact_get_url(mode="view")` with
    `&raw=1` appended in the executor browser, screenshot light and dark at
    320 px and desktop widths, and click the controls (they are in a nested
-   frame). Read `window.__cognisPreview.errors` and `.requests` on the top page:
-   each request shows what the viewer would get (params, action and inputs,
+   frame). Read `window.__cognisPreview.errors` and `.requests` on the top page
+   (it is the top page only with `&raw=1`), with `browser_eval` and no `args`,
+   e.g. `() => window.__cognisPreview.errors`. `errors` lists uncaught errors,
+   unhandled rejections (an asset or `FontFace` that did not load) and loads the
+   sandbox refused; the live viewer logs the same as console warnings
+   `Custom view "<title>": …`. Each request shows what the viewer would get (params, action and inputs,
    link) and whether a gesture was active. Nothing runs, data is not
    re-evaluated and input values are not checked in the preview; call the tool
    again with other `params`, use `__cognisPreview.setState({status: 'failed',

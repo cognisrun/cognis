@@ -37,8 +37,8 @@ export interface LiveContext {
   showPage?: () => void;
   /** HTML of a custom block's declared source artifact, authorized like the document's data. */
   customSource?: (artifactId: string) => Promise<string>;
-  /** A custom block's declared image or font as a data: URL, authorized like its source. */
-  customAsset?: (artifactId: string) => Promise<string>;
+  /** Bytes of a custom block's declared image or font, authorized like its source; `owner` ends the read. */
+  customAsset?: (artifactId: string, owner: AbortSignal) => Promise<Blob>;
   watchDocument?: DocumentWatcher;
   /**
    * Data source name → Library artifact ID for sources this viewer may open.
@@ -54,10 +54,8 @@ export interface DocumentDataClient {
   definition(): Promise<{ deliverable_id: string; rich_payload: RichDeliverablePayload }>;
   watch(changed: (event: DocumentChange) => void): () => void;
   customSource?(artifactId: string): Promise<{ artifact_id: string; source: string }>;
-  customAsset?(artifactId: string): Promise<CustomAsset>;
+  customAsset?(artifactId: string, signal: AbortSignal): Promise<Blob>;
 }
-/** One declared custom block asset: its type (from its bytes) and base64 bytes. */
-export interface CustomAsset { artifact_id: string; mime_type: string; data: string }
 export const DOCUMENT_DATA_CLIENT = Symbol('rich-data-client');
 export type DocumentWatcher = (
   viewId: string, id: string, mode: 'follow' | 'pinned', changed: (event: DocumentChange) => void, accessorConversationId?: string,
@@ -79,6 +77,36 @@ export function createLiveContext(definitions: Record<string, RichParameter> = {
   return context;
 }
 export function getLiveContext(): LiveContext | undefined { return getContext(key); }
+
+/**
+ * The value a row link (data_table column, map, calendar, gallery) sets `param` to, or null
+ * when the row offers no link. A text param takes the row value as text; a single-select
+ * enum only a value that is one of its current options, as the option itself so a number
+ * stays a number (an option may be ''). Pass the result to `LiveContext.change`, like a
+ * select change. `textEligible` is the block's own rule for which row values a text param
+ * link accepts; it defaults to a nonblank string or a finite number.
+ */
+export function linkTarget(
+  state: LiveState | undefined, param: string, value: unknown,
+  textEligible: (value: unknown) => boolean = nonblank,
+): string | number | null {
+  if (!state) return null;
+  const definition = state.definitions[param];
+  if (definition?.type === 'enum') {
+    if (definition.multiple || (typeof value !== 'string' && typeof value !== 'number')) return null;
+    const options = state.options[param] ?? (Array.isArray(definition.options) ? definition.options : []);
+    return options.includes(value) ? value : null;
+  }
+  return textEligible(value) ? String(value) : null;
+}
+
+function isQueryGallery(block: Record<string, unknown>): boolean {
+  return !!block.items && typeof block.items === 'object' && !Array.isArray(block.items);
+}
+
+function nonblank(value: unknown): boolean {
+  return (typeof value === 'string' && value.trim() !== '') || (typeof value === 'number' && Number.isFinite(value));
+}
 
 export function applyEvaluation(payload: unknown, result: RichDataResponse | null, error = ''): unknown {
   if (!payload || typeof payload !== 'object') return payload;
@@ -113,6 +141,11 @@ export function applyEvaluation(payload: unknown, result: RichDataResponse | nul
     if (fieldDefinition && ('bind' in value || 'query' in value)) return [null, true];
     const data = result?.blocks[path];
     const block: Record<string, unknown> = { ...value };
+    // The authored form decides a gallery's kind before evaluation replaces its items: data
+    // items (a bind or query, as `is_query_gallery` on the server) make picture cards; figures
+    // in `items`, `blocks` or `children` stay an authored gallery. Always derived, so an
+    // authored marker never decides it.
+    if (block.type === 'gallery') block.__gallery_rows = isQueryGallery(block);
     const dataSources = sourceNames.length ? blockSources(block) : [];
     if (dataSources.length) block.__data_sources = dataSources;
     if (data) Object.assign(block, data.fields, {
@@ -123,8 +156,10 @@ export function applyEvaluation(payload: unknown, result: RichDataResponse | nul
       if (data && Object.hasOwn(data.fields, key)) continue;
       const [resolved, unresolved] = visit(field, `${path}.${key}`);
       block[key] = resolved;
+      // A gallery's items are child blocks only when authored as a list; a bind or query
+      // is the gallery's own data.
       const childBlocks = key === 'blocks' || key === 'children'
-        || (key === 'items' && layouts.has(String(block.type)));
+        || (key === 'items' && layouts.has(String(block.type)) && Array.isArray(field));
       if (!childBlocks) pending ||= unresolved;
     }
     if (pending && !data) block.__data_status = error ? 'unavailable' : 'loading';

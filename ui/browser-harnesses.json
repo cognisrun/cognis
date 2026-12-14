@@ -20,6 +20,7 @@
   {"name":"data-table","config":"playwright.data-table.config.ts","specs":["rich-data-table-detail.spec.ts"],"projects":["chromium","webkit"]},
   {"name":"rich-charts","config":"playwright.rich-charts.config.ts","specs":["rich-charts.spec.ts","rich-chart-colors.spec.ts"],"projects":["chromium-390","webkit-iphone-390","chromium-1440"]},
   {"name":"rich-products","config":"playwright.rich-products.config.ts","specs":["rich-product-comparison.spec.ts"],"projects":["chromium","webkit"]},
+  {"name":"rich-layouts","config":"playwright.rich-layouts.config.ts","specs":["rich-layouts.spec.ts"],"projects":["chromium-390","chromium-1440","webkit-iphone"]},
   {"name":"row-action-pending","config":"playwright.row-action-pending.config.ts","specs":["rich-row-action-pending.spec.ts"],"projects":["chromium","webkit"]},
   {"name":"time-range","config":"playwright.time-range.config.ts","specs":["time-range-consumers.spec.ts"],"projects":["chromium","webkit","chromium-phone","webkit-phone"]},
   {"name":"revision-menu","config":"playwright.revision-menu.config.ts","specs":["deliverable-revision-menu.spec.ts"],"projects":["chromium","webkit-iphone","webkit-desktop"]},
@@ -27,7 +28,9 @@
   {"name":"standalone-lazy-blocks","config":"playwright.standalone-lazy-blocks.config.ts","specs":["standalone-lazy-blocks.spec.ts"],"projects":["chromium","webkit-iphone"]},
   {"name":"rich-map","config":"playwright.rich-map.config.ts","specs":["rich-map.spec.ts"],"projects":["chromium-1440","webkit-iphone-390"]},
   {"name":"rich-calendar","config":"playwright.rich-calendar.config.ts","specs":["rich-calendar.spec.ts"],"projects":["chromium-1440","webkit-iphone-390"]},
+  {"name":"rich-step-timer","config":"playwright.rich-step-timer.config.ts","specs":["rich-step-timer.spec.ts"],"projects":["chromium-1440","webkit-iphone-390"]},
   {"name":"document-chat","config":"playwright.document-chat.config.ts","specs":["document-chat.spec.ts"],"projects":["chromium-390","webkit-iphone-390","chromium-1440"]},
+  {"name":"packages","config":"playwright.packages.config.ts","specs":["apps-store.spec.ts"],"projects":["chromium","chromium-phone"]},
   {"name":"custom-frame","config":"playwright.custom-frame.config.ts","specs":["custom-frame-backdrop.spec.ts"],"projects":["chromium","webkit"]},
-  {"name":"standalone-custom-frame","config":"playwright.standalone-custom-frame.config.ts","specs":["standalone-custom-frame.spec.ts"],"projects":["chromium","webkit-iphone"]}
+  {"name":"standalone-custom-frame","config":"playwright.standalone-custom-frame.config.ts","specs":["standalone-custom-frame.spec.ts","standalone-custom-assets.spec.ts","standalone-custom-keep-awake.spec.ts","standalone-custom-three.spec.ts","standalone-custom-font.spec.ts","standalone-custom-frame-escape.spec.ts"],"projects":["chromium","webkit-iphone"]}
 ]

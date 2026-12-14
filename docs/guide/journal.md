@@ -77,61 +77,54 @@ still apply. See [guarded SQL writes](rich-deliverables.md).
 
 ## Set up a journal
 
-In each agent's editor, select **Cognis Journal** under **Skills** and save.
-Attach it to each agent that will write or handle journal items, including the
-collector. In the owner's own primary agent's root **web chat**, start a turn
-and ask that agent to discover and call `journal_setup`. This matters: schedules created there get
-owner-delegated authority and can run real prechecks. A setup call from a task
-step creates schedules whose prechecks are bypassed, so tasks run instead.
+The journal is the **Journal** app (package `cognis.journal`, see
+[Packages and apps](packages.md)). In each agent's editor, select **Cognis
+Journal** under **Skills** and save; attach it to every agent that writes or
+handles journal items, including the collector.
 
-First call with `dry_run: true`, inspect the proposed changes, then repeat
-with `dry_run: false`. This also works for a **new** journal (omit `journal`):
-the dry run lists what would be created and writes nothing. Save the journal
-ID that the real call returns.
-Provisioning has several steps. If a later step fails after the journal is
-initialized, obtain its ID and re-run setup with that ID to reconcile it.
-An early initialization failure may leave an artifact without schema metadata
-and without returning its ID; an ordinary re-run with that artifact cannot
-reconcile it. Inspect the partial state before deciding how to proceed.
+Open **Packages**, choose **Journal** and **Set up**. You can also ask one of
+your agents: it reads the package with `package_get`, computes a plan with
+`package_plan` and, when you asked for the setup or change, applies it with
+`package_apply` and tells you what changed. Ask only what would change and it
+shows you the plan instead. Nothing changes until a plan is applied.
 
-The important inputs are:
+The settings are:
 
-| Input | Meaning |
+| Setting | Meaning |
 |---|---|
-| `owner_email` | Journal and schedule owner's email. Required. |
-| `handlers` | Required nonempty array of `{ "agent_id": "..." }`. Optional `active_days` is an array of ISO weekdays, 1 Monday through 7 Sunday. |
-| `collector` | Agent that runs collection; defaults to the journal's current collector, else the first handler. |
-| `journal` | Existing journal lineage ID; omit to create one. |
-| `timezone` | IANA timezone for a new journal; existing journals keep theirs. |
-| `language` | `en` or `cs` for a new dashboard's labels, default `en`; item titles are unchanged. |
-| `dashboard` | Create a dashboard if none exists; default `true`. |
-| `handler_cron`, `collect_cron` | Handler safety poll and collector cadence. New schedules default to hourly and every 30 minutes respectively, from 07:00 through the 21st hour, in the journal timezone. |
-| `export_target`, `export_cron` | Optional existing Markdown export artifact and its schedule; a new export schedule defaults to 06:00. |
-| `disable_schedules` | IDs of schedules to disable, such as old hand-built ones or the export schedule. |
-| `triage_rules` | Your own rules for triaging new mail, chats and tasks, as free text: the language of item titles, which calendar to use, what to keep private. They are added to the handler's instructions. Omit to keep the current rules; an empty string removes them. |
-| `review` | The optional weekly improvement review (see Improvement review below): `{"enabled": true, "cron": "...", "agent_id": "..."}`. A new review schedule defaults to `0 18 * * 0` (Sundays 18:00 in the journal timezone) and to the current review agent, else the collector. `enabled: false` disables it. Omit to keep the review as it is; it is off until you enable it. |
+| Collector | The agent that runs the checks, and its schedule (default every 30 minutes, 07:00 through the 21st hour). |
+| Handlers | The agents that handle items, each with its working days (ISO weekdays, 1 Monday through 7 Sunday), safety poll (default hourly, 07:00 through the 21st hour) and on/off state. |
+| Time zone, quiet hours | Fixed when the journal is created. |
+| Dashboard language | `en` or `cs`, used only when the dashboard is created; item titles stay as written. |
+| Triage rules | Your own rules for triaging new mail, chats and tasks, as free text: the language of item titles, which calendar to use, what to keep private. They are added to the handler's instructions. |
+| Weekly review | The optional improvement review (see Improvement review below), its agent and schedule (default `0 18 * * 0`). |
+| Markdown export | An optional export document, its agent and schedule (default 06:00). |
 
-For example, provide `owner_email`, `handlers: [{"agent_id": "assistant",
-"active_days": [1, 2, 3, 4, 5]}]`, `collector: "assistant"` and
-`language: "en"`. Use your actual agent ID and email. Setup creates the
-workflows, schedules, grants and optional dashboard; it does not add checks.
-Add those separately below.
+Applying creates the journal, write access for the handlers, the collector and
+the review agent, the workflows, the schedules and the dashboard. The
+dashboard runs as the collector, so its buttons write the journal. Checks are
+added separately (below). Schedules the app creates or changes act with your
+approval, so their prechecks run.
 
-Re-run `journal_setup` after updating the skill: the collector program is copied
-into the stored workflow, so updating the skill alone does not update that
-workflow. The same re-run installs newer journal views (`v_export_markdown`,
-`v_notice`) and guard; no manual SQL is needed. A re-run needs only `journal`, `owner_email` and `handlers` (agent
-IDs). **An omitted input keeps the current value**: existing schedules keep
-their cron, active days, collector and enabled state, and an existing export
-schedule stays as it is and gets the new export program. Give an input only
-to change it. A schedule that is disabled stays disabled; the result lists it
-in `disabled_schedules`. Review the dry-run changes before applying.
+**Reconfigure** in the app the same way: change a setting, review the plan
+(only the changed schedules, grants or settings appear as changes) and apply.
+Removing a handler deletes its schedule. Applying a plan after a Cognis update
+also installs the newer collector program, journal views (`v_export_markdown`,
+`v_notice`) and guard; no manual SQL is needed.
 
-Setup also reports `precheck_bypassed`: the journal's schedules whose
-prechecks are bypassed because they were created or last changed outside the
-owner's own chat. A run from the owner's primary agent's root web chat repairs
-them (the dry run shows `repair_provenance` for each); the list is then empty.
-A run from anywhere else cannot repair them and lists them again.
+**A journal set up earlier** with the retired `journal_setup` tool is adopted
+in place: choose **Adopt existing** and pick the journal. The plan keeps every
+schedule's cron, working days and on/off state, the dashboard and its
+revisions, and the installed checks. A schedule that was created or last
+changed outside your own chat (its prechecks are bypassed) appears as an
+update with `repair_provenance`; applying the plan lets its prechecks run
+again. When two schedules fill the same place (for example two collect
+schedules), the plan asks which one to keep; the other stays as it is,
+unmanaged.
+
+**Removing** the setup deletes its schedules and workflows and the write
+access it added. The journal and the dashboard stay in your Library.
+
 
 ## Checks and recipes
 
@@ -189,10 +182,27 @@ event when a calendar tool is configured (checked for duplicates first, with
 no attendees or invitations); an unsettled time becomes a decision or reminder.
 Your own rules come from setup's `triage_rules`.
 
+Triage items, and event items that are not `immediate`, wake a handler at most
+once per `triage_interval_minutes` (a setup setting, default 60 minutes); that
+run judges every due triage and event item at once. Reminders, decisions you
+just made, waiting-for replies and crew health wake the handler right away,
+and every run takes all due items, triage included. Quiet hours still hold.
+
+An event comes due 48 hours before it starts. It gets a short preparation
+notice (what to bring, pay or confirm, and by when) only when it involves
+someone from outside, a place to travel to, a payment or cash, or a document
+to bring; your own routine events get none.
+
 Chat rooms follow the journal's source rules (`j.source_rules`, source
 `matrix`, key = room ID): `include` (the default), `mentions` (the handler acts
 only on messages that mention you or reply to you) and `exclude` (no new item,
-and the handler drops a queued one without reading the room). A sweep reads at
+and the handler drops a queued one without reading the room). Mail can be
+excluded the same way, and only when you add a rule: a row with source
+`gmail`, policy `exclude` and key `from:<address>` or `list:<list-id>` keeps
+that sender's or mailing list's mail out of the `gmail-triage` search, so it
+never becomes an item. There are no default rules. A `gmail-triage` check
+added before recipe version 2 has no exclusions until it is added again. A
+sweep reads at
 most one page of mail; when more new mail arrived than fits on it, one extra
 triage item asks the handler to read the rest. A sweep never triages content older than its floor in `j.cursors`:
 `(todoist, activity)` and `(matrix, <room ID>)` hold a UTC time, `(gmail,
@@ -226,7 +236,9 @@ FROM (SELECT unnest(regexp_extract_all(payload, '- thing (\w+)', 1)) AS name
       FROM raw WHERE check_id = 'things' AND error IS NULL)
 ```
 
-`args` supports `{now}`, `{now+8d}` and `{now-3h}` placeholders; `_fields` can
+`args` supports `{now}`, `{now+8d}` and `{now-3h}` placeholders, and
+`{exclude:gmail}`, which becomes the Gmail search terms of the mail exclude
+rules (empty without rules); `_fields` can
 reduce a list-of-objects result before the transform. When the Journal tool
 cannot call the tool itself, call the tool yourself with the same arguments,
 then pass its canonical tool ID (with `:`) as `tool` and the output as
@@ -323,7 +335,7 @@ changes `data.choice`, `data.decided_at`, `owner`, `next_at`, `state` and
 another option of a decided or closed item reports that it is already
 decided. The dashboard's Done, Snooze and Drop buttons work on decisions as
 before. The action is documented in the skill under "Decision buttons on a
-notice card"; re-run `journal_setup` on an existing journal to install the
+notice card"; apply a Journal plan on an existing journal to install the
 guard and the handler instructions.
 
 ### New once, again when due
@@ -381,10 +393,10 @@ already covers or that you dropped in the last 30 days.
 
 The review changes nothing by itself. To accept a proposal, tell the agent in
 chat. It applies the change with `journal_add_check` (a check, tested as
-usual), `journal_setup` `triage_rules` (the whole new rule text), a source
-rule row, or the tool or skill work you approve, and then closes the
+usual), a Journal plan with the new triage rules (you apply it in the app), a
+source rule row, or the tool or skill work you approve, and then closes the
 decision. A proposal you reject is dropped with your reason. The review agent
-must have the Cognis Journal skill; setup grants it write access to the
+must have the Cognis Journal skill; the app grants it write access to the
 journal.
 
 ## Migrate a v1 journal
@@ -396,8 +408,9 @@ Review counts and owner mappings, then apply with the same expected head and
 `dry_run: false`. A moved head fails rather than mixing revisions. Migration
 preserves legacy checks as custom checks; convert one to a recipe by calling
 `journal_add_check` with its existing ID. It does not update schedules or
-workflows: run `journal_setup` afterward and verify the new schedules before
-retiring the old ones. Version 2 is a no-op; other versions are unsupported.
+workflows: adopt the journal in the Journal app afterward and verify the
+schedules before retiring the old ones. Version 2 is a no-op; other versions
+are unsupported.
 
 ## Troubleshooting
 
@@ -414,8 +427,8 @@ retiring the old ones. Version 2 is a no-op; other versions are unsupported.
   transform does not parse. Call `journal_add_check` with the check's `tool`
   and `args` and no `transform_sql` to see the current output, fix the
   transform, and store the check again. Nothing was dropped meanwhile.
-- **Precheck bypassed:** Re-run `journal_setup` in the owner's primary agent's
-  root web chat; `precheck_bypassed` in its result must be empty afterwards.
+- **Precheck bypassed:** Open the Journal app and review a plan: each such
+  schedule appears as an update with `repair_provenance`. Apply it.
 - **Schedule disabled after precheck failures:** Inspect the last failure,
   correct its cause, then re-enable the schedule. The disable reason is
   `auto_precheck_failures:N`; see “Checking before a task starts” in

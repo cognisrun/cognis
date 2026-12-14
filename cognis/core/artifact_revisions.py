@@ -371,8 +371,14 @@ async def write_artifact_document(
     transaction_participant: ArtifactWriteParticipant | None = None,
     transaction_fence: DocumentWriteFence | None = None,
     document_id: str | None = None,
+    copied_file: bool = False,
 ) -> tuple[ArtifactRecordRow, ArtifactRevisionView]:
-    """Persist a new artifact document or the next revision of one."""
+    """Persist a new artifact document or the next revision of one.
+
+    ``copied_file`` marks bytes of an existing file the actor may read: they
+    skip the authoring checks (draft references, text/JSON validity), which an
+    uploaded photo or PDF is not subject to.
+    """
 
     from cognis.core.document_drafts import reject_draft_references
 
@@ -387,7 +393,8 @@ async def write_artifact_document(
     )
     kind = kind or "file"
     if content is not None:
-        reject_draft_references(content)
+        if not copied_file:
+            reject_draft_references(content)
     elif staged is not None and staged.size_bytes:
         tail = b""
         async for chunk in artifact_store.async_read_range(
@@ -398,7 +405,8 @@ async def write_artifact_document(
     if staged is None:
         if content is None:
             raise ValueError("Artifact content is required")
-        validate_document_content(content, mime_type)
+        if not copied_file:
+            validate_document_content(content, mime_type)
     else:
         filename, mime_type, namespace = staged.filename, staged.mime_type, staged.namespace
     if (supersedes is not None and supersedes.startswith("dlv_")) or (
@@ -559,6 +567,117 @@ async def write_artifact_document(
     return row, view
 
 
+async def copy_artifact_document(
+    *,
+    session_factory: Any,
+    artifact_store: Any,
+    actor: ContentActor,
+    source_artifact_id: str,
+    purpose: str,
+    source_tool_call_id: str | None = None,
+    transaction_participant: ArtifactWriteParticipant | None = None,
+) -> tuple[ArtifactRecordRow, ArtifactRevisionView]:
+    """Save the bytes of an artifact the actor may read as a new document of the actor.
+
+    Typical use: an action upload (``action_input``) becomes a photo of an
+    app-owned purpose that ``image_purpose`` blocks show. The source is never
+    changed. Storage objects are not reference counted (one row's purge deletes
+    its object), so the bytes are stored again under the new ``art_`` ID.
+    Refused: a purpose Cognis reserves, a source the actor cannot read (other
+    owners, Trash, expired uploads), Rich documents, and files over the upload
+    limit. The source's liveness is checked again under its row lock in the
+    publishing transaction, so a concurrent Trash or expiry wins.
+    """
+    from cognis.core.artifact_access import artifact_authorized_for_conversation
+    from cognis.core.artifact_authoring import UPLOAD_MAX_BYTES
+    from cognis.models.artifact import published_artifact_purpose
+    from cognis.store.content_liveness import DELIVERABLE_MIRROR_PURPOSE
+    from cognis.store.document_locks import lock_content_rows
+
+    try:
+        purpose = published_artifact_purpose(purpose)
+    except ValueError as exc:
+        raise ArtifactRevisionError("invalid_purpose", str(exc), path="$.purpose") from exc
+    not_found = ArtifactRevisionError(
+        "source_not_found",
+        "The artifact to copy was not found or is not accessible.",
+        path="$.source_artifact_id",
+    )
+
+    async def readable_source(session: AsyncSession) -> ArtifactRecordRow:
+        row = await session.scalar(
+            sa.select(ArtifactRecordRow)
+            .where(ArtifactRecordRow.artifact_id == source_artifact_id)
+            .execution_options(populate_existing=True)
+        )
+        if (
+            row is None
+            or row.purpose == DELIVERABLE_MIRROR_PURPOSE
+            or not await artifact_authorized_for_conversation(
+                session,
+                artifact=row,
+                owner_email=actor.user_email,
+                conversation_id=actor.conversation_id,
+                agent_id=actor.agent_id,
+                session_id=actor.session_id,
+            )
+        ):
+            raise not_found
+        return row
+
+    async with session_factory() as session:
+        source = await readable_source(session)
+        session.expunge(source)
+    mime_type = source.mime_type.split(";", 1)[0].strip().lower()
+    if mime_type == "application/vnd.cognis.rich+json":
+        raise ArtifactRevisionError(
+            "unsupported_source",
+            "Rich documents cannot be copied as files.",
+            path="$.source_artifact_id",
+        )
+    if int(source.size_bytes or 0) > UPLOAD_MAX_BYTES:
+        raise ArtifactRevisionError(
+            "file_too_large",
+            f"Files over {UPLOAD_MAX_BYTES} bytes cannot be copied.",
+            path="$.source_artifact_id",
+        )
+    try:
+        content, _ = await artifact_store.async_load(
+            source.namespace, source.object_id, source.filename
+        )
+    except FileNotFoundError as exc:
+        raise not_found from exc
+    if len(content) > UPLOAD_MAX_BYTES or (
+        source.content_hash and hashlib.sha256(content).hexdigest() != source.content_hash
+    ):
+        raise ArtifactRevisionError(
+            "source_integrity",
+            "The artifact to copy failed its integrity check.",
+            path="$.source_artifact_id",
+        )
+
+    async def source_still_readable(session: AsyncSession) -> None:
+        # Trash and upload expiry lock the source row exclusively; whichever
+        # commits first decides, and a copy never outlives a trashed source.
+        await lock_content_rows(session, ArtifactRecordRow, [source.artifact_id], shared=True)
+        await readable_source(session)
+
+    return await write_artifact_document(
+        session_factory=session_factory,
+        artifact_store=artifact_store,
+        actor=actor,
+        content=content,
+        filename=source.filename,
+        mime_type=source.mime_type,
+        kind=source.kind,
+        purpose=purpose,
+        source_tool_call_id=source_tool_call_id,
+        transaction_participant=transaction_participant,
+        transaction_fence=source_still_readable,
+        copied_file=True,
+    )
+
+
 async def resolve_artifact_reference(
     session: AsyncSession,
     artifact_id: str,
@@ -636,8 +755,12 @@ async def write_artifact_batch(
     fence: DocumentWriteFence | None = None,
     session_ref: str | None = None,
     session_commit: bool = False,
+    project_id: str | None = None,
 ) -> tuple[dict[str, ArtifactRecordRow], dict[str, str]]:
-    """Publish all SQL outputs or none; the caller supplies the authorized CAS vector."""
+    """Publish all SQL outputs or none; the caller supplies the authorized CAS vector.
+
+    ``project_id`` is the project of outputs that start a new lineage; revisions keep theirs.
+    """
     from sqlalchemy.dialects.postgresql import insert as pg_insert
     from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -743,6 +866,7 @@ async def write_artifact_batch(
                     stored_bytes=stored_bytes,
                     mime_type=mime,
                     content_hash=content_hash,
+                    project_id=None if target else project_id,
                     source_tool_call_id=call_id,
                     source_anchor=f"data_sql:{digest}:{len(outputs)}:{alias}"
                     + (f":{session_ref}" if session_ref else ""),

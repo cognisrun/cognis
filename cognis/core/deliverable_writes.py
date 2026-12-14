@@ -13,7 +13,10 @@ from __future__ import annotations
 import hashlib
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.artifact_revisions import (
     ArtifactRevisionView,
@@ -138,7 +141,6 @@ async def write_deliverable_document(
     feedback_write = None
     if feedback_agents is not None:
         feedback_scope = await feedback_agents.scope(actor.session_id, turn_id)
-        await feedback_agents.before_write(feedback_scope, authoring.supersedes)
         feedback_write = await prepare_result_write(feedback_agents, feedback_scope)
     if authoring.source_artifact_id is not None:
         presentation = (
@@ -350,6 +352,146 @@ async def write_deliverable_document(
                 },
             )
             raise DeliverablePersistenceError(f"{type(exc).__name__}: {str(exc)[:500]}") from exc
+    return row
+
+
+async def publish_human_rich_document(
+    *,
+    session_factory: Any,
+    artifact_store: Any,
+    owner_email: str,
+    execution_agent_id: str,
+    payload: dict[str, Any],
+    deliverable_id: str,
+    supersedes: str | None = None,
+    project_id: str | None = None,
+    fence: Callable[[AsyncSession], Awaitable[None]] | None = None,
+) -> DeliverableRow:
+    """Publish a Rich document a person authors, run by an agent they name.
+
+    No conversation is involved or impersonated: the person is the author and
+    owner, ``execution_agent_id`` the document's owner agent, as whom its data
+    sources are read and its actions run. The agent must be the person's own
+    active primary agent and must be able to read every declared data source
+    (authoring resolves them with its authority). A revision keeps its lineage's
+    execution agent, so ``execution_agent_id`` must be that agent.
+
+    ``deliverable_id`` is the caller's recoverable identity: when a row with it
+    exists, that row is returned and nothing is written. ``fence(session)`` runs
+    in the publishing transaction and may raise to abort it.
+    """
+    from cognis.core.deliverable_authoring import DeliverableAuthoringError
+    from cognis.store.models import Agent
+    from cognis.store.queries import get_deliverable
+
+    async with session_factory() as db_session:
+        existing = await get_deliverable(db_session, deliverable_id)
+        if existing is not None:
+            if existing.owner_email != owner_email:
+                raise DeliverableRevisionError(
+                    "invalid_context", "This deliverable ID belongs to another document."
+                )
+            return existing
+        agent = await db_session.get(Agent, execution_agent_id)
+        if (
+            agent is None
+            or agent.owner_email != owner_email
+            or agent.status != "active"
+            or agent.agent_id.startswith("system:")
+            or agent.agent_type != "primary"
+        ):
+            raise DeliverableAuthoringError(
+                "invalid_execution_agent",
+                "$.execution_agent",
+                "The execution agent must be the owner's own active primary agent.",
+            )
+        if supersedes is not None:
+            target = await get_deliverable(db_session, supersedes)
+            if (
+                target is None
+                or target.owner_email != owner_email
+                or target.owner_agent_id != execution_agent_id
+            ):
+                raise DeliverableRevisionError(
+                    "supersedes_not_found",
+                    "The deliverable to supersede was not found or is run by another agent.",
+                )
+    if "chat" in payload:
+        raise DeliverableAuthoringError(
+            "invalid_rich_chat_target", "$.chat", "A published document declares no chat."
+        )
+    authoring = await resolve_deliverable_authoring(
+        {
+            "action": "rich",
+            "payload": payload,
+            **({"supersedes": supersedes} if supersedes else {}),
+            **({"project_id": project_id} if project_id else {}),
+        },
+        session_factory=session_factory,
+        artifact_store=artifact_store,
+        owner_email=owner_email,
+        conversation_id=None,
+        agent_id=execution_agent_id,
+    )
+    assert authoring.rich is not None
+    from cognis import json_codec as json
+    from cognis.core.document_drafts import reject_draft_references
+
+    reject_draft_references(json.dumps(authoring.rich).encode())
+    if authoring.rich.get("actions"):
+        from cognis.core.rich_actions import resolve_action_workflow
+        from cognis.core.workflow_registry import WorkflowRegistry
+        from cognis.models.rich_actions import ACTION_ADAPTER
+
+        registry = WorkflowRegistry(session_factory)
+        try:
+            for name, action in ACTION_ADAPTER.validate_python(authoring.rich["actions"]).items():
+                await resolve_action_workflow(
+                    registry, action, owner=owner_email, action_name=name, origin="owner_configured"
+                )
+        except ValueError as exc:
+            raise RichPayloadValidationError(
+                reason="invalid_rich_action_target", path="$.actions", expected=str(exc)
+            ) from exc
+    async with session_factory() as db_session:
+        try:
+            if fence is not None:
+                await fence(db_session)
+            previous = await get_deliverable(db_session, deliverable_id)
+            if previous is not None:
+                return previous
+            if supersedes is not None:
+                await authorize_supersedes_target(
+                    db_session,
+                    supersedes,
+                    user_email=owner_email,
+                    accessor_conversation_id=None,
+                    accessor_agent_id=execution_agent_id,
+                    lock=True,
+                )
+            row = await create_deliverable(
+                db_session,
+                content=authoring.content,
+                format=authoring.format,
+                title=authoring.title,
+                outputs=authoring.outputs,
+                rich=authoring.rich,
+                artifact_store=artifact_store,
+                published_owner_email=owner_email,
+                execution_agent_id=execution_agent_id,
+                supersedes_deliverable_id=supersedes,
+                project_id=project_id,
+                deliverable_id=deliverable_id,
+            )
+            if authoring.rich.get("actions"):
+                # A person's own publication: its actions act with the owner's approval.
+                row.render_metadata = {
+                    **(row.render_metadata or {}),
+                    "actions_origin": "owner_configured",
+                }
+            await db_session.commit()
+        except DeliverableRevisionError as exc:
+            raise await complete_revision_conflict(db_session, exc) from None
     return row
 
 

@@ -28,6 +28,7 @@ from cognis.core.trusted_evidence import (
     marker_is_valid,
     marker_matches_event,
     observe_queue_age,
+    rebind_evidence_admission,
     serialize_evidence_admission,
     serialize_evidence_origin,
     sha256_hex,
@@ -408,6 +409,119 @@ def test_admission_mac_allows_exact_replay_but_rejects_event_substitution() -> N
             attachment_refs_value=[{"artifact_id": "artifact-1", "mime_type": "text/plain"}],
             admission=admission,
             admission_key=ADMISSION_KEY,
+        )
+
+
+def test_rebinding_moves_only_the_recording_session_of_a_verified_admission() -> None:
+    admission = build_evidence_admission(
+        key=ADMISSION_KEY,
+        admitted=True,
+        owner_id="owner@example.com",
+        policy_fingerprint="0123456789abcdef",
+        event_binding=_event_binding(content="bound content"),
+        admitted_at="2026-08-01T10:15:00+00:00",
+        max_attempts=5,
+        max_age_seconds=900,
+    )
+
+    rebound = rebind_evidence_admission(
+        admission,
+        key=ADMISSION_KEY,
+        intaris_session_id="intaris-2",
+        cognis_session_id="session-2",
+    )
+
+    assert rebound is not None
+    assert rebound.event_binding == build_evidence_event_binding(
+        intaris_session_id="intaris-2",
+        cognis_session_id="session-2",
+        conversation_id="conversation-1",
+        turn_id="turn-1",
+        user_id="user@example.com",
+        owner_id="owner@example.com",
+        source="user_input",
+        role="user",
+        prompt_visibility="user_visible",
+        prompt_provenance={"kind": "user_authored"},
+        content_hash=hashlib.sha256(b"bound content").hexdigest(),
+        attachment_refs_value=[{"artifact_id": "artifact-1", "mime_type": "text/plain"}],
+    )
+    assert (
+        rebound.admitted,
+        rebound.owner_id,
+        rebound.policy_fingerprint,
+        rebound.admitted_at,
+        rebound.max_attempts,
+        rebound.max_age_seconds,
+    ) == (True, "owner@example.com", "0123456789abcdef", "2026-08-01T10:15:00+00:00", 5, 900)
+    marker = build_marker(
+        content="bound content",
+        source="user_input",
+        role="user",
+        prompt_visibility="user_visible",
+        prompt_provenance={"kind": "user_authored"},
+        user_id="user@example.com",
+        owner_id="owner@example.com",
+        intaris_session_id="intaris-2",
+        cognis_session_id="session-2",
+        conversation_id="conversation-1",
+        turn_id="turn-1",
+        attachment_refs_value=[{"artifact_id": "artifact-1", "mime_type": "text/plain"}],
+        admission=rebound,
+        admission_key=ADMISSION_KEY,
+    )
+    event = {
+        "source": "user_input",
+        "role": "user",
+        "prompt_visibility": "user_visible",
+        "prompt_provenance": {"kind": "user_authored"},
+        "user_visible_content": "bound content",
+        "attachments": [{"artifact_id": "artifact-1", "mime_type": "text/plain"}],
+        "turn_id": "turn-1",
+    }
+    assert marker_matches_event(
+        marker, admission_key=ADMISSION_KEY, intaris_session_id="intaris-2", event_data=event
+    )
+    assert not marker_matches_event(
+        marker, admission_key=ADMISSION_KEY, intaris_session_id="intaris-1", event_data=event
+    )
+    assert (
+        rebind_evidence_admission(
+            admission,
+            key=ADMISSION_KEY,
+            intaris_session_id="intaris-1",
+            cognis_session_id="session-1",
+        )
+        is admission
+    )
+
+
+def test_rebinding_never_signs_an_admission_that_does_not_verify() -> None:
+    forged = build_evidence_admission(
+        key=b"another-controller-key",
+        admitted=True,
+        owner_id="owner@example.com",
+        policy_fingerprint="0123456789abcdef",
+        event_binding=_event_binding(),
+    )
+    negative = build_evidence_admission(
+        key=ADMISSION_KEY,
+        admitted=False,
+        owner_id=None,
+        policy_fingerprint="",
+        event_binding=_event_binding(),
+    )
+
+    for admission in (forged, negative, None):
+        rebound = rebind_evidence_admission(
+            admission,
+            key=ADMISSION_KEY,
+            intaris_session_id="intaris-2",
+            cognis_session_id="session-2",
+        )
+        assert rebound is admission
+        assert not evidence_admission_authorizes(
+            rebound, key=ADMISSION_KEY, owner_id="owner@example.com"
         )
 
 

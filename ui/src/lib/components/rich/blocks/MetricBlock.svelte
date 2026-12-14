@@ -6,7 +6,7 @@
   import RichProgressBar from '../RichProgressBar.svelte';
   import { changedCell } from '../data-motion';
   import { getRichViewerContext } from '../viewer-context';
-  import { formatValue, metricDelta, resolveNumberFormat, unitSpec } from '$lib/rich-value-format';
+  import { formatValueParts, metricDelta, resolveNumberFormat, unitSpec } from '$lib/rich-value-format';
   import { metricSparkline } from '$lib/rich-data';
   import { tweened } from 'svelte/motion';
   import { cubicOut } from 'svelte/easing';
@@ -30,13 +30,20 @@
   $: metricUnit = unitSpec(block.unit);
   $: formatted = numeric !== null && (metricUnit !== null || typeof block.decimals === 'number');
   $: numberFormat = resolveNumberFormat(viewer?.numberFormat(), block.number_format);
+  // While tweening toward an integer, format whole intermediate values so digits do not
+  // flicker; the final value uses the same automatic precision as the static exports.
+  // A trailing unit keeps its own space and is drawn smaller than the number.
+  $: parts = numeric !== null && formatted
+    ? formatValueParts(Number.isInteger(numeric) ? Math.round($animated) : $animated, { unit: metricUnit, decimals: typeof block.decimals === 'number' ? block.decimals : null, numberFormat })
+    : null;
   $: displayed = numeric === null
     ? valueText(block.value ?? blockText(block))
-    : formatted
-      // While tweening toward an integer, format whole intermediate values so digits do not
-      // flicker; the final value uses the same automatic precision as the static exports.
-      ? formatValue(Number.isInteger(numeric) ? Math.round($animated) : $animated, { unit: metricUnit, decimals: typeof block.decimals === 'number' ? block.decimals : null, numberFormat })
+    : parts
+      ? parts.number
       : valueText(Number($animated.toFixed(Number.isInteger(numeric) ? 0 : 2)));
+  // The formatted unit when the value carries one, else a free-text `unit` label after a space.
+  $: freeUnit = metricUnit === null ? blockText(block, 'unit') : '';
+  $: unitText = parts?.suffix || (freeUnit ? ` ${freeUnit}` : '');
   $: delta = deltaText(block.delta);
   $: hasDelta = block.delta !== undefined && block.delta !== null && block.delta !== '';
   // A numeric delta with delta_unit reads like Grafana Stat: arrow, sign and the colour its direction earns.
@@ -72,8 +79,7 @@
       <strong class="rich-metric-value rich-value-placeholder" aria-label="Loading value">&nbsp;</strong>
     {:else}
     <RichToneMarker {tone} size={18} />
-    <strong class="rich-metric-value" use:changedCell={block.value}>{#if formatted}{displayed}{:else}{@html renderInlineMarkdown(displayed)}{/if}</strong>
-    {#if metricUnit === null && blockText(block, 'unit')}<span>{blockText(block, 'unit')}</span>{/if}
+    <strong class="rich-metric-value" class:numeric={numeric !== null} use:changedCell={block.value}>{#if formatted}{displayed}{:else}{@html renderInlineMarkdown(displayed)}{/if}{#if unitText}<small class="rich-metric-unit">{unitText}</small>{/if}</strong>
     {#if hasDelta && !typed && !detail}
       <em class="metric-delta">{@html renderInlineMarkdown(delta)}</em>
     {:else if hasDelta}
@@ -123,10 +129,6 @@
   .rich-metric .metric-reading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-start; gap: .5rem; }
   .rich-metric .metric-delta { margin: 0; font-style: normal; color: var(--rich-muted); }
   .rich-metric .metric-delta-wrap { position: relative; display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: .375rem; }
-  /* rich-blocks.css styles every metric span as a label; the delta is not one. */
-  .rich-metric .metric-delta-wrap, .rich-metric .metric-delta-wrap span {
-    color: inherit; font-size: inherit; font-weight: inherit; letter-spacing: normal; text-transform: none;
-  }
   .rich-metric :global(.metric-delta.has-detail) { font: inherit; cursor: help; text-decoration: underline dotted; text-underline-offset: .2em; }
   .rich-metric :global(.metric-delta.has-detail.typed) { font-weight: 600; font-variant-numeric: tabular-nums; }
   .rich-metric :global(.metric-delta.has-detail:not([data-delta-tone])),

@@ -174,6 +174,18 @@
   --rich-ls-wide: 0.08em;
   --rich-ls-wider: 0.16em;
 
+  /* Labels read as sentence case in the secondary text colour; the accent stays on eyebrows, tabs,
+     links, buttons and the header wash. The app's root is 14px, so the floor keeps 14px there too. */
+  --rich-fs-label: max(0.875rem, 14px);
+  --rich-fw-label: 550;
+  --rich-fs-section: max(1.3125rem, 21px);
+  --rich-fs-metric-value: clamp(1.25rem, 14cqi, 2.3rem);
+  --rich-gap-blocks: 28px;
+  --rich-radius-card: 1.125rem;
+  /* The app's soft elevation (`--shadow-surface`, set by every theme family); the reader palette without
+     one derives it from the reader's own shadow colours. */
+  --rich-shadow-surface: var(--shadow-surface, 0 1px 2px var(--rich-shadow), 0 8px 24px -12px var(--rich-shadow-lg));
+
   /* Spacing scale, 0.25rem base multiple. Applied to the structural rhythm
      of the layout (list/grid gaps, card/section padding, list-item
      padding, heading margins). Card/hero container padding stays fluid via
@@ -389,11 +401,9 @@
 
 .rich-day-agenda > header span,
 .rich-agenda-next {
-  color: var(--rich-accent);
-  font-size: var(--rich-fs-3xs);
-  font-weight: var(--rich-fw-bold);
-  letter-spacing: var(--rich-ls-wide);
-  text-transform: uppercase;
+  color: var(--rich-text-secondary);
+  font-size: var(--rich-fs-xs);
+  font-weight: var(--rich-fw-label);
 }
 
 .rich-day-agenda h2 { margin: var(--rich-space-1) 0 0; color: var(--rich-text); font: var(--rich-fw-semibold) var(--rich-fs-xl)/var(--rich-lh-snug) Georgia, serif; }
@@ -533,18 +543,12 @@
 }
 
 :is(.rich-deliverable.pulse, .rich-full.pulse) .rich-metric {
+  border: 1px solid var(--rich-line);
   border-width: 1px 0 0;
   border-radius: 0;
   background: transparent;
-  padding: .65rem .15rem .35rem 0;
-}
-
-:is(.rich-deliverable.pulse, .rich-full.pulse) .rich-metric::before {
-  right: .2rem;
-  top: .75rem;
-  width: .42rem;
-  height: .42rem;
   box-shadow: none;
+  padding: .65rem .15rem .35rem 0;
 }
 
 :is(.rich-deliverable.pulse, .rich-full.pulse) .rich-metric strong {
@@ -708,15 +712,15 @@
   }
 }
 
-/* Dashboard presentation is a deliberately flat technical canvas. Generic
-   blocks retain their semantics; only this presentation removes nested
-   container chrome and tightens the operational scan rhythm. */
+/* Dashboard presentation: surface cards on the canvas, no nested borders. Generic
+   blocks retain their semantics; only this presentation drops the container
+   chrome of sections and sets the scan rhythm: 28px between blocks. */
 :is(.rich-deliverable.dashboard, .rich-full.dashboard) {
-  --rich-density-gap: clamp(1.3rem, 2.4vw, 2.2rem);
+  --rich-density-gap: var(--rich-space-4);
 }
 
 :is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-block-list {
-  gap: var(--rich-density-gap);
+  gap: var(--rich-gap-blocks);
 }
 
 :is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-dashboard {
@@ -727,8 +731,15 @@
   padding: 0;
 }
 
+:is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-panel {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+}
+
 :is(.rich-deliverable.dashboard, .rich-full.dashboard) :is(
-  .rich-panel,
   .rich-table-card,
   .rich-chart-card,
   .rich-kv,
@@ -736,58 +747,23 @@
   .rich-sources,
   .rich-dashboard-card
 ) {
-  border-width: 1px 0 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  padding: 1.1rem 0 0;
-}
-
-:is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-metric {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  border: 1px solid var(--rich-line);
-  border-radius: var(--rich-radius-md);
+  border: 0;
+  border-radius: var(--rich-radius-card);
   background: var(--rich-surface-raised);
-  box-shadow: none;
-  padding: 1rem 1.05rem .9rem;
+  box-shadow: var(--rich-shadow-surface);
+  padding: var(--rich-space-4) 1.125rem;
 }
 
-:is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-metric::before {
-  display: none;
+:is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-table-card .rich-table-wrap {
+  border: 0;
+  border-radius: 0;
 }
 
-/* Metric tone accent: the dashboard hides the ::before dot, so the card gets a top rule. */
+/* Metric tone: the dot before the label (`.rich-metric-heading > span::before`). */
 .rich-metric:is(.tone-success, .tone-positive) { --rich-metric-accent: var(--rich-tone-success-accent); }
 .rich-metric.tone-warning { --rich-metric-accent: var(--rich-tone-warning-accent); }
 .rich-metric:is(.tone-danger, .tone-critical) { --rich-metric-accent: var(--rich-tone-danger-accent); }
 .rich-metric.tone-info { --rich-metric-accent: var(--rich-tone-info-fg); }
-.rich-metric:is(.tone-success, .tone-positive, .tone-warning, .tone-danger, .tone-critical, .tone-info) {
-  border-color: color-mix(in srgb, var(--rich-metric-accent) 28%, transparent);
-}
-.rich-metric:is(.tone-success, .tone-positive, .tone-warning, .tone-danger, .tone-critical, .tone-info)::before {
-  background: var(--rich-metric-accent);
-}
-:is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-metric:is(.tone-success, .tone-positive, .tone-warning, .tone-danger, .tone-critical, .tone-info) {
-  box-shadow: inset 0 3px 0 var(--rich-metric-accent);
-}
-
-:is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-metric strong {
-  margin-top: .55rem;
-  font-family: var(--rich-font-sans);
-  font-size: clamp(1.75rem, 2.5vw, 2.35rem);
-  font-variant-numeric: tabular-nums;
-  letter-spacing: var(--rich-ls-tighter);
-}
-
-:is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-metric p {
-  margin-top: .65rem;
-  min-height: 0;
-  order: 1;
-  font-size: var(--rich-fs-xs);
-  line-height: 1.45;
-}
 
 :is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-metric .rich-progress {
   order: 2;
@@ -796,14 +772,14 @@
 
 :is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-section-header {
   align-items: center;
-  border-bottom-width: 1px;
-  padding-bottom: .75rem;
+  border-bottom-width: 0;
+  padding-bottom: 0;
 }
 
 :is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-section-header h3 {
-  font-size: var(--rich-fs-sm);
-  letter-spacing: .12em;
-  text-transform: uppercase;
+  font-size: var(--rich-fs-section);
+  font-weight: 600;
+  letter-spacing: var(--rich-ls-snug);
 }
 
 :is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-block-list > .rich-block-anchor:first-of-type .rich-section-header {
@@ -878,19 +854,25 @@
   font-variant-numeric: tabular-nums;
 }
 
-:is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-card:not(.rich-card-status):not(.rich-card-action) {
-  border-width: 1px 0 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  padding: .75rem 0 0;
+:is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-card:not(.rich-card-status, .rich-card-action, .has-media) {
+  border: 0;
+  border-radius: var(--rich-radius-card);
+  background: var(--rich-surface-raised);
+  box-shadow: var(--rich-shadow-surface);
+  padding: var(--rich-space-4) 1.125rem;
+}
+
+:is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-card.has-media {
+  border: 0;
+  border-radius: var(--rich-radius-card);
+  box-shadow: var(--rich-shadow-surface);
 }
 
 :is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-card-status,
 :is(.rich-deliverable.dashboard, .rich-full.dashboard) .rich-card-action {
-  border-radius: .9rem;
+  border-radius: var(--rich-radius-card);
   box-shadow: none;
-  padding: 1rem 1.05rem;
+  padding: 1rem 1.125rem;
 }
 
 @container rich-inline (max-width: 430px) {
@@ -995,6 +977,32 @@
   min-width: 0;
 }
 
+/* Hero `media.placement: aside`: an illustration beside the title; a phone hides it. */
+.rich-hero.has-aside {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 24rem);
+  align-items: end;
+  gap: var(--rich-space-6);
+}
+
+.rich-hero-aside .rich-media {
+  margin: 0;
+  background: transparent;
+  border-radius: var(--rich-radius-card);
+}
+
+.rich-hero-aside .rich-media img {
+  width: 100%;
+  max-height: 12rem;
+  margin-inline-start: auto;
+  object-fit: contain;
+}
+
+@media (max-width: 700px) {
+  .rich-hero.has-aside { display: block; }
+  .rich-hero-aside { display: none; }
+}
+
 .rich-hero.has-media .rich-hero-content {
   z-index: 1;
   width: 100%;
@@ -1047,14 +1055,76 @@
 }
 
 .rich-eyebrow,
-.rich-section-heading span,
-.rich-link-preview span,
-.rich-metric span {
+.rich-link-preview span {
   color: var(--rich-accent-soft);
   font-size: var(--rich-fs-2xs);
   font-weight: var(--rich-fw-bold);
   letter-spacing: var(--rich-ls-wider);
   text-transform: uppercase;
+}
+
+/* Pill tabs, for document pages and authored `tabs` alike: the selected tab is a raised pill in the document's
+   accent ink, outlined in that ink so it stays visible where the raised surface is the page colour (the light
+   themes); no underline, no rule under the row. */
+.rich-pill-tabs .tabs-track { gap: .375rem; }
+.rich-pill-tabs [role='tab'] {
+  display: flex; align-items: center; gap: .25rem;
+  min-height: 2.5rem; padding: 0 1rem; border: 1px solid transparent; border-radius: var(--rich-radius-pill);
+  background: transparent; color: var(--rich-text-secondary);
+  font-size: var(--rich-fs-label); font-weight: 600; box-shadow: none;
+}
+.rich-pill-tabs [role='tab']:hover { background: color-mix(in srgb, var(--rich-text) 7%, transparent); color: var(--rich-text); }
+.rich-pill-tabs [role='tab'][aria-selected='true'] {
+  background: var(--rich-surface-raised); color: color-mix(in srgb, var(--rich-accent) 80%, var(--rich-text));
+  border-color: currentColor;
+  box-shadow: var(--rich-shadow-surface);
+}
+/* A row that scrolls sideways fades where more tabs wait (AccessibleTabs sets the data attributes). */
+.rich-pill-tabs .tabs-scroll[data-more-after='true'] {
+  -webkit-mask-image: linear-gradient(to right, black calc(100% - 2rem), transparent);
+  mask-image: linear-gradient(to right, black calc(100% - 2rem), transparent);
+}
+.rich-pill-tabs .tabs-scroll[data-more-before='true'] {
+  -webkit-mask-image: linear-gradient(to left, black calc(100% - 2rem), transparent);
+  mask-image: linear-gradient(to left, black calc(100% - 2rem), transparent);
+}
+.rich-pill-tabs .tabs-scroll[data-more-before='true'][data-more-after='true'] {
+  -webkit-mask-image: linear-gradient(to right, transparent, black 2rem, black calc(100% - 2rem), transparent);
+  mask-image: linear-gradient(to right, transparent, black 2rem, black calc(100% - 2rem), transparent);
+}
+
+/* A section's trailing action link, on the title's line. */
+.rich-section-link-row { display: flex; margin: 0 0 .75rem; }
+.rich-section-link-row:empty { display: none; }
+.rich-section-link {
+  margin-left: auto;
+  align-self: baseline;
+  color: var(--rich-accent);
+  font-size: var(--rich-fs-label);
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.rich-section-link:hover { text-decoration: underline; }
+
+/* Labels: sentence case, secondary colour, no tracking. */
+.rich-section-heading span,
+.rich-metric-heading > span {
+  color: var(--rich-text-secondary);
+  font-size: var(--rich-fs-label);
+  font-weight: var(--rich-fw-label);
+}
+
+.rich-metric-heading > span::before {
+  content: '';
+  display: inline-block;
+  width: .5rem;
+  height: .5rem;
+  margin-right: .5rem;
+  border-radius: var(--rich-radius-pill);
+  background: var(--rich-metric-accent, var(--rich-muted));
+  vertical-align: .05em;
 }
 
 .rich-lede,
@@ -1187,7 +1257,8 @@
   padding: var(--rich-density-pad);
 }
 
-.rich-metric-heading { align-items: center; justify-content: space-between; flex-wrap: wrap; }
+/* The icon and its label sit together at the start; only the timestamp goes to the far end. */
+.rich-metric-heading { align-items: center; justify-content: flex-start; flex-wrap: wrap; }
 .rich-metric-heading .rich-icon { width: 1.7rem; height: 1.7rem; margin-right: -.25rem; }
 .rich-metric-heading time { margin-left: auto; color: var(--rich-muted); font-size: var(--rich-fs-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
@@ -1300,11 +1371,9 @@
 }
 
 .rich-markdown h6 {
-  color: var(--rich-muted);
-  font-size: var(--rich-fs-xs);
-  font-weight: var(--rich-fw-bold);
-  letter-spacing: var(--rich-ls-wide);
-  text-transform: uppercase;
+  color: var(--rich-text-secondary);
+  font-size: var(--rich-fs-label);
+  font-weight: var(--rich-fw-label);
 }
 
 .rich-markdown p {
@@ -1501,11 +1570,9 @@
 
 .rich-markdown th {
   background: color-mix(in srgb, var(--rich-surface-wash) 74%, transparent);
-  color: var(--rich-text);
+  color: var(--rich-text-secondary);
   font-size: var(--rich-fs-xs);
   font-weight: var(--rich-fw-bold);
-  letter-spacing: var(--rich-ls-wide);
-  text-transform: uppercase;
   white-space: nowrap;
 }
 
@@ -1575,39 +1642,59 @@
   font-size: var(--rich-fs-md);
 }
 
+/* A surface card with a soft shadow; the tone is the dot before the label. The card is the container
+   its value is sized against, so a narrow card shrinks the value instead of wrapping it. */
 .rich-metric {
   position: relative;
+  container: rich-metric / inline-size;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
-  border: 1px solid var(--rich-line);
-  border-radius: var(--rich-radius-lg);
+  border: 0;
+  border-radius: var(--rich-radius-card);
   background: var(--rich-surface-raised);
-  padding: var(--rich-space-4);
+  box-shadow: var(--rich-shadow-surface);
+  padding: var(--rich-space-4) 1.125rem;
 }
 
-.rich-metric::before {
-  content: '';
-  position: absolute;
-  right: var(--rich-space-4);
-  top: var(--rich-space-4);
-  width: .7rem;
-  height: .7rem;
-  border-radius: var(--rich-radius-pill);
-  background: var(--rich-accent);
-  box-shadow: 0 0 24px currentColor;
+@media (forced-colors: active) {
+  .rich-metric { border: 1px solid CanvasText; }
 }
 
 .rich-metric strong {
   display: block;
-  margin-top: .35rem;
+  margin-top: .4rem;
   color: var(--rich-text);
-  font-size: var(--rich-fs-metric);
-  letter-spacing: var(--rich-ls-tightest);
-  line-height: var(--rich-lh-tight);
+  font-size: var(--rich-fs-metric-value);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: var(--rich-ls-snug);
+  line-height: var(--rich-lh-snug);
+  overflow-wrap: anywhere;
+}
+
+/* A number and its unit stay on one line; the size follows the card, and only a number too long for
+   even the smallest size scrolls inside the card instead of being cut off. Text readings wrap. */
+.rich-metric strong.numeric {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-wrap: normal;
+  scrollbar-width: none;
+  white-space: nowrap;
+}
+
+.rich-metric .rich-metric-unit {
+  margin-left: 0;
+  color: var(--rich-text-secondary);
+  font-size: .53em;
+  font-weight: var(--rich-fw-semibold);
+  letter-spacing: 0;
 }
 
 .rich-metric p {
-  margin: var(--rich-space-3) 0 0;
+  margin: .25rem 0 0;
   color: var(--rich-muted);
+  font-size: var(--rich-fs-label);
+  line-height: var(--rich-lh-normal);
 }
 
 .rich-metric .rich-progress {
@@ -1714,11 +1801,9 @@
 }
 
 .rich-kv dt {
-  color: var(--rich-muted);
-  font-size: var(--rich-fs-xs);
-  font-weight: var(--rich-fw-semibold);
-  text-transform: uppercase;
-  letter-spacing: var(--rich-ls-wide);
+  color: var(--rich-text-secondary);
+  font-size: var(--rich-fs-label);
+  font-weight: var(--rich-fw-label);
 }
 
 .rich-kv dd {
@@ -1811,11 +1896,10 @@
   position: sticky;
   top: 0;
   background: color-mix(in srgb, var(--rich-surface-wash) 96%, transparent);
-  color: var(--rich-accent-soft);
-  font-size: var(--rich-fs-2xs);
-  /* Header labels are words, not codes: wide tracking spreads accented text into single letters. */
+  color: var(--rich-text-secondary);
+  font-size: var(--rich-fs-xs);
+  font-weight: var(--rich-fw-label);
   letter-spacing: normal;
-  text-transform: uppercase;
 }
 
 .rich-table-card tbody tr:hover {
@@ -2109,11 +2193,9 @@ th.row-action-cell {
 .rich-claim-card header span,
 .rich-confidence span,
 .rich-recommendation {
-  color: var(--rich-accent-soft);
-  font-size: var(--rich-fs-2xs);
-  font-weight: var(--rich-fw-bold);
-  letter-spacing: var(--rich-ls-wide);
-  text-transform: uppercase;
+  color: var(--rich-text-secondary);
+  font-size: var(--rich-fs-xs);
+  font-weight: var(--rich-fw-label);
 }
 
 .rich-claim-card p,
@@ -2202,8 +2284,7 @@ th.row-action-cell {
   color: inherit;
   padding: .1rem .2rem;
   font: inherit;
-  font-weight: var(--rich-fw-bold);
-  text-transform: uppercase;
+  font-weight: var(--rich-fw-label);
   letter-spacing: normal;
   cursor: pointer;
 }
@@ -2286,10 +2367,8 @@ th.row-action-cell {
   background: var(--rich-tone-bg, var(--rich-tone-neutral-bg));
   color: var(--rich-tone-fg, var(--rich-tone-neutral-fg));
   padding: .18rem .55rem;
-  font-size: var(--rich-fs-2xs);
+  font-size: var(--rich-fs-xs);
   font-weight: var(--rich-fw-bold);
-  letter-spacing: var(--rich-ls-wide);
-  text-transform: uppercase;
   white-space: nowrap;
 }
 
@@ -2748,10 +2827,6 @@ th.row-action-cell {
     padding: .85rem;
   }
 
-  .rich-metric strong {
-    font-size: var(--rich-fs-metric-sm);
-  }
-
   .rich-timeline li {
     grid-template-columns: 1fr;
   }
@@ -2831,11 +2906,9 @@ th.row-action-cell {
     content: attr(data-label);
     overflow-wrap: anywhere;
     min-width: 0;
-    color: var(--rich-accent-soft);
-    font-size: var(--rich-fs-2xs);
-    font-weight: var(--rich-fw-bold);
-    letter-spacing: var(--rich-ls-wide);
-    text-transform: uppercase;
+    color: var(--rich-text-secondary);
+    font-size: var(--rich-fs-xs);
+    font-weight: var(--rich-fw-label);
   }
 
   .rich-table-card .align-right {
@@ -2860,15 +2933,15 @@ th.row-action-cell {
   }
 }
 
-:is(.rich-deliverable, .rich-full) :is(code, pre, th, .rich-hero-badges, .rich-kv-summary dt) {
+:is(.rich-deliverable, .rich-full) :is(code, pre) {
   font-family: var(--rich-font-mono);
 }
 .rich-hero-badges { margin-block: .5rem 1.5rem; }
-.rich-hero-badges > span { border-radius: .3rem; text-transform: uppercase; letter-spacing: .08em; }
+.rich-hero-badges > span { border-radius: var(--rich-radius-pill); }
 .rich-kv.rich-kv-summary { padding: 0; border: 1px solid var(--rich-line); border-radius: .65rem; background: var(--rich-surface-raised); }
 .rich-kv-summary dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: 0; margin: 0; }
 .rich-kv-summary dl > div { display: block; min-width: 0; padding: 1rem 1.25rem; border: 0; border-right: 1px solid var(--rich-line); }
-.rich-kv-summary dt { text-transform: uppercase; letter-spacing: .1em; font-size: .72rem; margin-bottom: .5rem; }
+.rich-kv-summary dt { margin-bottom: .5rem; }
 .rich-kv-summary dd { margin: 0; overflow-wrap: anywhere; }
 [data-viewer-theme="dark"] { color-scheme: dark; }
 

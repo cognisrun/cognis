@@ -715,6 +715,53 @@ async def test_a_full_mail_page_with_a_gap_raises_one_item_to_read_the_rest(
     assert [row["state"] for row in gaps] == ["done"]
 
 
+async def test_excluded_senders_and_lists_are_left_out_of_the_mail_search(
+    tmp_path: Path,
+) -> None:
+    cursor = "INSERT INTO j.cursors VALUES ('gmail', 'gmail-triage', '19a0000000000001', now())"
+    store, calls = await run_recipe(
+        tmp_path,
+        "gmail-triage",
+        None,
+        gmail_listing(INBOX[:2], headers=True) + MORE_PAGES,
+        setup=[
+            cursor,
+            "INSERT INTO j.source_rules VALUES "
+            "('gmail', 'list:news.example.org', 'exclude', NULL), "
+            "('gmail', 'from:ci@example.org', 'exclude', NULL), "
+            "('matrix', '!muted:example.org', 'exclude', NULL)",
+        ],
+    )
+    (tmp_path / "plain").mkdir()
+    _, plain = await run_recipe(
+        tmp_path / "plain",
+        "gmail-triage",
+        None,
+        gmail_listing(INBOX[:2], headers=True),
+        setup=[cursor],
+    )
+
+    base = plain[0]["query"]
+    assert calls[0]["query"] == base + " -from:ci@example.org -list:news.example.org"
+    # The item that asks the handler to read the rest carries the same search.
+    [gap] = [row for row in triage_items(store) if row["source_ref"] == "more-mail"]
+    assert gap["data"]["query"] == calls[0]["query"]
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "('gmail', 'news.example.org', 'exclude', NULL)",
+        "('gmail', 'from:a@example.org OR x', 'exclude', NULL)",
+    ],
+)
+def test_the_guard_accepts_gmail_excludes_only_by_sender_or_list(tmp_path: Path, rule: str) -> None:
+    store = create_journal(tmp_path / "journal.duckdb")
+
+    with pytest.raises(SQLFailure):
+        store.sql(f"INSERT INTO j.source_rules VALUES {rule}", actor="riker", commit="rule")
+
+
 def close_gap(store: JournalStore, item_id: str, read_page_newest: str) -> None:
     """The handler's close of a gap it read, decided in the write against the current row."""
     same = "data->>'page_newest' = $read"

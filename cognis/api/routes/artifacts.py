@@ -99,6 +99,13 @@ ARTIFACT_VIEWER_CSP = (
     "script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
     "img-src 'self' data:; font-src 'self' data:; media-src 'self' data: https:; frame-src 'self'"
 )
+# An HTML artifact opened raw runs sandboxed without network. It may still show images and
+# fonts it builds itself as data: or blob: URLs (e.g. a custom block preview's assets).
+HTML_ARTIFACT_CSP = (
+    "sandbox allow-scripts; default-src 'none'; connect-src 'none'; img-src data: blob:; "
+    "style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data: blob:; "
+    "media-src data: blob:;"
+)
 
 
 def _kind_for_content_type(content_type: str) -> ArtifactKind:
@@ -223,16 +230,7 @@ def _artifact_response_headers(
         headers["Content-Disposition"] = f"inline; filename*=UTF-8''{quote(filename, safe='')}"
         headers["Referrer-Policy"] = "no-referrer"
         if artifact_preview.classify_artifact_preview(filename, content_type) == "html":
-            headers["Content-Security-Policy"] = (
-                "sandbox allow-scripts; "
-                "default-src 'none'; "
-                "connect-src 'none'; "
-                "img-src data: blob:; "
-                "style-src 'unsafe-inline'; "
-                "script-src 'unsafe-inline'; "
-                "font-src data:; "
-                "media-src data: blob:;"
-            )
+            headers["Content-Security-Policy"] = HTML_ARTIFACT_CSP
         return headers
     if not content_type.startswith("image/"):
         headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(filename, safe='')}"

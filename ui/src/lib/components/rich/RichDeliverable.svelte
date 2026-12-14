@@ -228,13 +228,17 @@
       window.removeEventListener('popstate', changed);
     };
   });
-  function choosePage(id: string) {
-    if (id === selectedPage) return;
+  /** Select a page and record it in the history, as its tab would, without moving the scroll position. */
+  function selectPage(id: string) {
     selectedPage = id;
     const url = new URL(window.location.href);
     url.hash = id;
     history.pushState(history.state, '', url);
     pageHash = id;
+  }
+  function choosePage(id: string) {
+    if (id === selectedPage) return;
+    selectPage(id);
     void showPage();
   }
   viewerContext.openPage = (id) => { if (pages.some(page => page.id === id)) choosePage(id); };
@@ -388,6 +392,37 @@
     targets[item.requestedAnchor] ??= item.anchor;
     return targets;
   }, {});
+  // Headings of the pages that are not shown, so a link such as #costs can open the page that holds it.
+  $: otherPageTargets = pages.reduce<Record<string, { page: string; anchor: string }>>((targets, page) => {
+    if (page.id === selectedPage) return targets;
+    const blocks = hoistedHeader && page.id === pages[0].id ? [...firstPageRest, ...page.blocks.slice(1)] : page.blocks;
+    for (const item of namespaceTocItems(buildTocItems(blocks, 4), `${instanceNamespace}-${page.id}`)) {
+      if (!(item.requestedAnchor in internalLinkTargets)) targets[item.requestedAnchor] ??= { page: page.id, anchor: item.anchor };
+    }
+    return targets;
+  }, {});
+  // Section links name a heading the way an export does: one id space over all pages in order, so of two
+  // "Costs" headings `#costs` is the first and `#costs-2` the second, whichever page is shown.
+  $: documentHeadingTargets = (() => {
+    const targets: Record<string, { page: string; anchor: string }> = {};
+    const sources = pages.length
+      ? pages.map(page => ({
+        id: page.id,
+        items: namespaceTocItems(
+          buildTocItems(hoistedHeader && page.id === pages[0].id ? [...firstPageRest, ...page.blocks.slice(1)] : page.blocks, 4),
+          `${instanceNamespace}-${page.id}`,
+        ),
+      }))
+      : [{ id: '', items: headingItems }];
+    for (const { id, items } of sources) {
+      for (const item of items) {
+        let key = item.requestedAnchor;
+        for (let suffix = 2; key in targets; suffix += 1) key = `${item.requestedAnchor}-${suffix}`;
+        targets[key] = { page: id, anchor: item.anchor };
+      }
+    }
+    return targets;
+  })();
   $: overviewAnchor = hoistedHeader ? `${instanceNamespace}-overview` : `${pageNamespace}-overview`;
   $: tocItems = [
     ...(heroOwnsIdentity && !headingItems.some(item => item.label === 'Overview') ? [{ anchor: overviewAnchor, requestedAnchor: 'overview', label: 'Overview', level: 2 as const, block: identityFirst }] : []),
@@ -565,27 +600,112 @@
     return [root, modalPanel].filter((el): el is HTMLDivElement => Boolean(el));
   }
 
+  /**
+   * The fragment an author wrote for a link. A link this viewer rewrote keeps it in `data-rich-fragment`, because the
+   * shared header stays mounted when the page changes and its rewritten address then points at a page that is gone.
+   */
+  function authoredFragment(link: HTMLAnchorElement): string {
+    const href = link.getAttribute('href') ?? '';
+    return link.dataset.richHref === href && link.dataset.richFragment !== undefined ? link.dataset.richFragment : href.slice(1);
+  }
+
   function rewriteInternalLinks() {
     for (const scope of scopedRoots()) {
       for (const link of scope.querySelectorAll<HTMLAnchorElement>('a[href^="#"]')) {
-        const fragment = link.getAttribute('href')?.slice(1) ?? '';
+        const fragment = authoredFragment(link);
         const target = internalLinkTargets[fragment];
-        if (target) link.setAttribute('href', `#${target}`);
+        const href = `#${target ?? fragment}`;
+        if (link.getAttribute('href') !== href) link.setAttribute('href', href);
+        if (target) {
+          link.dataset.richFragment = fragment;
+          link.dataset.richHref = href;
+        } else {
+          delete link.dataset.richFragment;
+          delete link.dataset.richHref;
+        }
       }
     }
   }
 
+  /** The element with this id inside `scope`. A fragment is any text, so it is not used as a CSS selector. */
+  function elementIn(scope: HTMLElement, id: string): HTMLElement | null {
+    if (!id) return null;
+    const element = document.getElementById(id);
+    if (element && scope.contains(element)) return element;
+    return [...scope.querySelectorAll<HTMLElement>('[id]')].find(candidate => candidate.id === id) ?? null;
+  }
+
+  /** The heading a fragment names: the anchor itself, or the first heading of the block it marks. */
+  function headingAt(anchor: HTMLElement): HTMLElement {
+    const headings = 'h1, h2, h3, h4, h5, h6';
+    return anchor.matches(headings) ? anchor : anchor.querySelector<HTMLElement>(headings) ?? anchor;
+  }
+
+  /** How far below the scroller's top a heading must stop so the sticky page bar does not cover it. */
+  function pageBarClearance(scope: HTMLElement): number {
+    const bar = scope.querySelector<HTMLElement>('.rich-page-navigation.sticky');
+    if (!bar || getComputedStyle(bar).position !== 'sticky') return 0;
+    return (parseFloat(getComputedStyle(bar).top) || 0) + bar.getBoundingClientRect().height;
+  }
+
+  /**
+   * Scroll a linked heading into view below the sticky page bar and move focus to it, so keyboard and screen-reader
+   * users keep their place after the page they came from unmounts.
+   */
+  function reveal(scope: HTMLElement, anchor: HTMLElement, fragment: string) {
+    const heading = headingAt(anchor);
+    const margin = parseFloat(getComputedStyle(heading).scrollMarginTop) || 0;
+    // The block's own scroll margin is smaller than the bar; 12 px keeps the heading clear of the bar's edge.
+    const clearance = pageBarClearance(scope);
+    if (clearance > 0) heading.style.scrollMarginTop = `${Math.max(margin, clearance + 12)}px`;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    heading.scrollIntoView?.({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+    if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1');
+    heading.focus({ preventScroll: true });
+    replaceFragment(fragment);
+  }
+
+  /** A heading on another page: show that page, then scroll to the heading. */
+  async function openHeading(scope: HTMLElement, page: string, anchor: string, fragment: string) {
+    selectPage(page);
+    await tick();
+    const target = elementIn(scope, anchor);
+    if (target) reveal(scope, target, fragment);
+  }
+
+  /** Follow an in-document `#fragment` link to its heading, on this page or another one. */
   function handleRootClick(event: MouseEvent) {
     const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>('a[href^="#"]') : null;
     if (!link) return;
     const scope = scopedRoots().find((candidate) => candidate.contains(link));
     if (!scope) return;
-    const target = scope.querySelector<HTMLElement>(link.getAttribute('href') ?? '');
-    if (!target) return;
+    const href = link.getAttribute('href') ?? '';
+    const fragment = authoredFragment(link);
+    if (link.classList.contains('rich-section-link')) {
+      // A section link names a heading only, in the document-wide id space an export uses; never a page id.
+      event.preventDefault();
+      const heading = documentHeadingTargets[fragment];
+      if (!heading) return;
+      if (!heading.page || heading.page === selectedPage) {
+        const target = elementIn(scope, heading.anchor);
+        if (target) reveal(scope, target, `#${fragment}`);
+      } else {
+        void openHeading(scope, heading.page, heading.anchor, `#${fragment}`);
+      }
+      return;
+    }
+    const target = elementIn(scope, href.slice(1));
+    if (target) {
+      event.preventDefault();
+      reveal(scope, target, href);
+      return;
+    }
+    // A page's own address wins over a heading of the same name on another page: the hash handler opens it.
+    if (pages.some(page => page.id === fragment)) return;
+    const elsewhere = otherPageTargets[fragment];
+    if (!elsewhere) return;
     event.preventDefault();
-    target.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
-    target.focus({ preventScroll: true });
-    replaceFragment(link.getAttribute('href') ?? '');
+    void openHeading(scope, elsewhere.page, elsewhere.anchor, `#${fragment}`);
   }
 
   /** Mirrors `root`'s click-to-navigate handling for the portaled modal

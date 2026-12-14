@@ -11,6 +11,7 @@
   } from '$lib/rich-custom/protocol';
   import { loadCustomLibrary, type CustomLibrary } from '$lib/rich-custom/libraries';
   import { customFrameTheme } from '$lib/rich-custom/theme';
+  import { canKeepAwake, keepAwake as holdScreen, releaseKeepAwake } from '$lib/rich-custom/wake-lock';
   import { getLiveContext, type LiveState } from '../live-data';
   import { ACTION_OVERLAY_TARGET, getActionsContext, type ActionDefinition, type ActionState } from '../actions';
   import { observeViewerTheme } from '../viewer-theme';
@@ -46,13 +47,19 @@
 
   let container: HTMLElement;
   let connection: CustomFrameConnection | null = null;
-  let prepared: { source: string; libraries: string[]; assets: Record<string, string> } | null = null;
+  let prepared: { source: string; libraries: string[] } | null = null;
+  // Asset bytes by artifact, fetched the first time the view asks for one; a failure is retried.
+  // Reads still running stop with the block.
+  const assetBytes = new Map<string, Promise<Blob>>();
+  const assetReads = new AbortController();
   let failure = '';
   let height = 0;
   let fillHeight = 0;
   let growth = { count: 0, since: 0 };
   let loads = 0;
   let stopTheme = () => {};
+  // This block's claim on the viewer's screen wake lock; one per connected frame.
+  let screenOwner: object | null = null;
   let confirmation: { label: string; fields: { label: string; value: string }[]; resolve: (confirmed: boolean) => void } | null = null;
   let run: { label: string; status: CustomFrameRun['status']; runId: string | null; error: string } | null = null;
   let statusLine: HTMLElement;
@@ -283,6 +290,18 @@
     window.open(href, '_blank', 'noopener,noreferrer');
   }
 
+  /** Keep the screen awake while the view asks; on from a gesture inside the view only. */
+  async function keepAwake(on: boolean, activated: boolean): Promise<boolean> {
+    if (!screenOwner) return false;
+    if (on && !activated) throw new Error('Keep the screen awake from a click or key press inside the view.');
+    return holdScreen(screenOwner, on);
+  }
+
+  function releaseScreen() {
+    if (screenOwner) releaseKeepAwake(screenOwner);
+    screenOwner = null;
+  }
+
   function measureFill() {
     if (!fill || !container) return;
     const scope = container.closest('.rich-full, .rich-deliverable');
@@ -295,24 +314,53 @@
 
   function bridge(node: HTMLIFrameElement) {
     loads = 0;
+    releaseScreen();
+    screenOwner = {};
     connection = connectCustomFrame(node, {
-      source: prepared!.source, libraries: prepared!.libraries, assets: prepared!.assets,
+      source: prepared!.source, libraries: prepared!.libraries,
+      assets: declaredAssets.map(([name]) => name), asset: loadAssets,
       // The document's own declarations: the action runtime is configured lazily and may not be yet.
       actions: frameActionMetadata(declaredActions, viewer?.actions() ?? $actionState.definitions, ownResult?.action_options ?? {}),
       state, theme: () => customFrameTheme(container), resize, setParams, runAction, openLink,
-      error: () => {}, navigated: () => close(LEFT),
+      canKeepAwake: canKeepAwake(), keepAwake,
+      // The view's own failures go to the reader's console, which is where an author debugging
+      // the live document looks; the view keeps running.
+      error: message => console.warn(`Custom view "${String(block.title ?? '')}": ${message}`),
+      navigated: () => close(LEFT),
     });
     // The shell loads once and the block cannot navigate it; a second load is not ours.
     const loaded = () => { if (++loads > 1) close(LEFT); };
     node.addEventListener('load', loaded);
     stopTheme = observeViewerTheme(container, () => connection?.theme());
-    return { destroy() { node.removeEventListener('load', loaded); } };
+    return { destroy() { node.removeEventListener('load', loaded); releaseScreen(); } };
+  }
+
+  async function loadAssets(names: string[]): Promise<Record<string, Blob | string>> {
+    const declared = new Map(declaredAssets);
+    return Object.fromEntries(await Promise.all(names.map(async name => {
+      const artifactId = declared.get(name);
+      if (!artifactId) return [name, `Asset ${name} is not declared for this view.`];
+      if (!live?.customAsset) return [name, 'Custom view assets are unavailable.'];
+      let bytes = assetBytes.get(artifactId);
+      if (!bytes) {
+        bytes = live.customAsset(artifactId, assetReads.signal);
+        assetBytes.set(artifactId, bytes);
+      }
+      try {
+        return [name, await bytes];
+      } catch {
+        if (assetBytes.get(artifactId) === bytes) assetBytes.delete(artifactId);
+        return [name, `Asset ${name} is unavailable.`];
+      }
+    })));
   }
 
   function close(message: string) {
+    assetReads.abort();
     for (const end of [...followers]) end();
     connection?.dispose();
     connection = null;
+    releaseScreen();
     prepared = null;
     failure = message;
     settleConfirmation(false);
@@ -325,7 +373,8 @@
   $: declaredAssets = block.assets && typeof block.assets === 'object' && !Array.isArray(block.assets)
     ? Object.entries(block.assets as Record<string, unknown>).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
     : [];
-  // An artifact source or asset loads through the live data endpoint, which starts after the viewer mounts.
+  // An artifact source or asset loads through the live data endpoint, which starts after the
+  // viewer mounts; the view may ask for an asset as soon as it runs.
   $: if (mounted && !requested && ((typeof block.source === 'string' && !declaredAssets.length) || ($liveState && live?.customSource))) {
     requested = true;
     void prepare();
@@ -336,15 +385,9 @@
         : typeof block.source_artifact === 'string' && live?.customSource ? await live.customSource(block.source_artifact)
           : null;
       if (source === null) throw new Error('The custom view source is unavailable.');
-      const [libraries, assets] = await Promise.all([
-        Promise.all(strings(block.libraries).map(name => loadCustomLibrary(name as CustomLibrary))),
-        Promise.all(declaredAssets.map(async ([name, artifactId]) => {
-          if (!live?.customAsset) throw new Error('A custom view asset is unavailable.');
-          return [name, await live.customAsset(artifactId)] as const;
-        })),
-      ]);
+      const libraries = await Promise.all(strings(block.libraries).map(name => loadCustomLibrary(name as CustomLibrary)));
       if (cancelled) return;
-      prepared = { source, libraries, assets: Object.fromEntries(assets) };
+      prepared = { source, libraries };
       await tick();
     } catch (caught) {
       if (!cancelled) failure = caught instanceof Error ? caught.message : 'The custom view could not be loaded.';
@@ -362,10 +405,12 @@
   });
 
   onDestroy(() => {
+    assetReads.abort();
     for (const end of [...followers]) end();
     connection?.dispose();
     // A run admitted after this point finds no connection and starts no follower.
     connection = null;
+    releaseScreen();
     stopTheme();
     confirmation?.resolve(false);
   });

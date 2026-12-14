@@ -1046,6 +1046,83 @@ async def test_a_bound_video_follows_its_param_and_exports_link_to_it(
     assert "76979871" in page.text
 
 
+async def test_a_step_timer_follows_a_recipe_query_and_a_dose_param(dashboard) -> None:
+    client, factory, actor, _source, _row, _service = dashboard
+    recipes, _ = await write_artifact_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        content=(
+            b"recipe,at,label,sub,target,end\n"
+            b"v60,0,Bloom,50 g swirl,50,\n"
+            b"v60,45,Pour,+50 g,100,\n"
+            b"v60,180,Drawdown,,250,true\n"
+            b"chemex,0,Wet filter,,,\n"
+        ),
+        filename="steps.csv",
+        mime_type="text/csv",
+        kind="file",
+        purpose="artifact_write",
+    )
+    authoring = await resolve_deliverable_authoring(
+        {
+            "action": "rich",
+            "payload": {
+                "title": "Brew",
+                "params": {
+                    "recipe": {"type": "text", "max_length": 40, "default": "v60"},
+                    "dose": {"type": "number", "min": 5, "max": 60, "default": 15},
+                },
+                "data_sources": {"steps": {"artifact": recipes.artifact_id}},
+                "blocks": [
+                    {
+                        "type": "step_timer",
+                        "steps": {
+                            "query": 'SELECT * FROM steps WHERE recipe = $recipe ORDER BY "at"'
+                        },
+                        "scale": {"bind": "{{ {'base': 15, 'value': params.dose} }}"},
+                    }
+                ],
+            },
+        },
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        owner_email=actor.user_email,
+        conversation_id=actor.conversation_id,
+        agent_id=actor.agent_id,
+    )
+    row = await write_deliverable_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        turn_id="brew",
+        step_run_id=None,
+        authoring=authoring,
+    )
+    url = f"/api/v1/deliverables/{row.deliverable_id}/data"
+
+    async def timer(**params: object) -> dict:
+        response = await client.get(url, params={"params": json.dumps(params)})
+        assert response.status_code == 200, response.text
+        return response.json()["blocks"]["$.blocks[0]"]
+
+    block = await timer(recipe="v60", dose=20)
+    assert block["status"] == "fresh", block
+    # Only the contract's columns, NULLs absent, in time order.
+    assert block["fields"]["steps"] == [
+        {"at": 0, "label": "Bloom", "sub": "50 g swirl", "target": 50},
+        {"at": 45, "label": "Pour", "sub": "+50 g", "target": 100},
+        {"at": 180, "label": "Drawdown", "target": 250, "end": True},
+    ]
+    assert block["fields"]["scale"] == {"base": 15, "value": 20}
+    # A recipe without steps is a state, not a failure.
+    assert (await timer(recipe="aeropress", dose=20))["status"] == "empty"
+    # A recipe whose steps are not ready for a timer (no target is fine) still evaluates.
+    assert (await timer(recipe="chemex", dose=20))["fields"]["steps"] == [
+        {"at": 0, "label": "Wet filter"}
+    ]
+
+
 @pytest.fixture
 def live_app_build(tmp_path, monkeypatch):
     """A minimal live app build: one script, one stylesheet and placeholder engine files."""
@@ -2397,8 +2474,9 @@ _CALENDAR = {
             "0.00001": 42,
             "1e+21": 7,
             "meta": {"source": "import"},
+            "tone": {"internal": "not a status"},
         },
-        {"day": 2, "day_s": "2", "name": "Kenya", "rating": None, "notes": None},
+        {"day": 2, "day_s": "2", "name": "Kenya", "rating": None, "notes": None, "tone": "warning"},
     ]
 }
 
@@ -2489,6 +2567,13 @@ async def test_bindings_over_an_empty_selection_write_and_render_empty(dashboard
                 "rows": {"bind": "{{ data.cal.days }}"},
             },
             {
+                "type": "data_table",
+                "row_key": "day",
+                "layout": "list",
+                "columns": [{"key": "name", "label": "Coffee"}],
+                "rows": {"bind": "{{ data.cal.days }}"},
+            },
+            {
                 "type": "metric",
                 "label": "Rating",
                 "value": {
@@ -2504,7 +2589,7 @@ async def test_bindings_over_an_empty_selection_write_and_render_empty(dashboard
     assert blocks[0].status == "empty"
     assert blocks[1].fields["content"] == "Pick a day"
     assert blocks[2].status == "fresh"
-    # Fields that are not columns (day_s, notes) never reach the viewer.
+    # Fields that are not columns (day_s, notes, tone) never reach the viewer of a plain table.
     assert blocks[2].fields["rows"] == [
         {"day": 1, "name": "Ethiopia", "rating": 4},
         {"day": 2, "name": "Kenya", "rating": None},
@@ -2514,7 +2599,12 @@ async def test_bindings_over_an_empty_selection_write_and_render_empty(dashboard
         {"day": 1, "name": "Ethiopia", "2025": 3, "0.00001": 42, "1e+21": 7},
         {"day": 2, "name": "Kenya"},
     ]
-    assert blocks[4].status == "empty"
+    # A list shows the tone of a row, but only a status tone: other values stay behind.
+    assert blocks[4].fields["rows"] == [
+        {"day": 1, "name": "Ethiopia"},
+        {"day": 2, "name": "Kenya", "tone": "warning"},
+    ]
+    assert blocks[5].status == "empty"
 
     chosen = list((await service.evaluate(document, {"day": "2"})).blocks.values())
     assert chosen[0].fields["content"] == "Kenya"

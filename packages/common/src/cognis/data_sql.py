@@ -92,7 +92,7 @@ _BINDING_SUMMARIES = tuple(
 )
 
 
-def _engine_error(exc: Exception, index: int | None, statement: str | None) -> SQLError:
+def engine_error(exc: Exception, index: int | None, statement: str | None) -> SQLError:
     """Describe a DuckDB failure of the ``statement`` text (None: it did not parse)."""
     import duckdb
 
@@ -142,7 +142,7 @@ def _statements(connection: Any, sql: str | list[str]) -> list[tuple[str, list[A
             try:
                 parsed = connection.extract_statements(part)
             except duckdb.Error as exc:
-                raise _engine_error(exc, len(statements), None) from exc
+                raise engine_error(exc, len(statements), None) from exc
             if not parsed:
                 continue
             if len(parsed) > 1 and not (
@@ -705,7 +705,7 @@ def run_statements(
         if (message := user_errors.message(exc)) is not None:
             raise SQLUserError(message) from exc
         failed = statements[index][0] if index is not None and index < len(statements) else None
-        raise _engine_error(exc, index, failed) from exc
+        raise engine_error(exc, index, failed) from exc
     except ValueError as exc:
         if index is None or isinstance(exc, SQLError) or str(exc) not in SQL_ERRORS:
             raise

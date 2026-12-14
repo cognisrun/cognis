@@ -1078,6 +1078,22 @@ These tools are useful in the main chat because completed/paused/failed task
 events may arrive while the conversation is active or idle. The chat agent can
 query the queue and answer naturally, instead of relying only on pushed events.
 
+## Built-in Package Tools
+
+`package_list` and `package_get` (read-only), `package_plan`, `package_apply`
+and `package_discard` act for the chat's user with the same owner scoping as the
+packages API ([packages.md](packages.md)). `package_plan` saves a pending plan
+with `created_by_agent_id`; the result lists the operations without payloads and
+the `plan_hash`. `package_apply(plan_id, plan_hash)` applies that exact plan
+through the same service path as REST and records `applied_by_agent_id`; the
+schedules it creates or changes get the turn's `agent_creation_origin`, which
+the agent loop passes in the call's runtime metadata as for `manage_schedules`.
+The mutating tools need an active, non-viewer user, are not read-only and go
+through normal Intaris admission; `package_apply` is also non-bypassable. All
+five are search-only through the seeded `deferred` list of `system:default`.
+The schemas live in `cognis/tools/builtin/workflow.py`, the handlers in
+`cognis/core/packages/tool_handler.py`.
+
 ## MCP Integration
 
 ### Global MCP Servers (DB-Managed)

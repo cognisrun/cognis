@@ -5,7 +5,7 @@
   import { DEFAULT_NUMBER_FORMAT, formatColumnValue, type ResolvedNumberFormat } from '$lib/rich-value-format';
   import Button from '../../ui/Button.svelte';
   import Badge from '../../ui/Badge.svelte';
-  import { getLiveContext } from '../live-data';
+  import { getLiveContext, linkTarget as rowLinkTarget } from '../live-data';
 
   export let column: ColumnDef;
   export let value: unknown;
@@ -16,8 +16,10 @@
   /** The row's value of `column.link.value`; a click sets the linked param to it. */
   export let linkValue: unknown = undefined;
   const live = getLiveContext();
-  $: linkTarget = column.link && (typeof linkValue === 'string' || typeof linkValue === 'number') && String(linkValue)
-    ? String(linkValue) : '';
+  const liveState = live?.state;
+  // A text param link takes any non-empty string or number, as before enum links.
+  const textLink = (value: unknown) => (typeof value === 'string' || typeof value === 'number') && String(value) !== '';
+  $: linkTarget = column.link ? rowLinkTarget($liveState, column.link.param, linkValue, textLink) : null;
   $: image = column.format === 'image' && typeof value === 'string' && value
     ? column.images?.find(image => image.ref === value && typeof image.url === 'string' && image.url) : null;
   // Column unit/decimals win over the legacy `formats` Intl options.
@@ -40,9 +42,9 @@
   {:else}
     <span role="img" aria-label={`${column.label}: ${value ? 'yes' : 'no'}`}>{value ? '✓' : '—'}</span>
   {/if}
-{:else if linkTarget && column.link && live}
+{:else if linkTarget !== null && column.link && live}
   <Button class={`cell-link${truncate ? ' truncate' : ''}`} variant="link" size="inline" title={text}
-    onclick={() => live?.change(column.link!.param, linkTarget)}>{text}</Button>
+    onclick={() => linkTarget !== null && live?.change(column.link!.param, linkTarget)}>{text}</Button>
 {:else}
   <span class="cell-text" class:truncate title={text}>{text}</span>
 {/if}

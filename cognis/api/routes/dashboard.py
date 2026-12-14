@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Request
 
 from cognis.api.common import api_exception, forbid_mutation_for_viewer, require_current_user
-from cognis.api.dashboard_issues import collect_dashboard_issues
+from cognis.api.dashboard_issues import collect_dashboard_issues, dismiss_app_issue
 from cognis.api.models import (
     DashboardIssueDismissRequest,
     DashboardIssuesResponse,
@@ -62,4 +62,26 @@ async def dismiss_schedule_issue(
         raise api_exception(404, "not_found", "Schedule issue not found")
     if result == "stale":
         raise api_exception(409, "stale_incident", "Schedule issue changed; refresh and try again")
+    return {"ok": True}
+
+
+@router.post("/issues/apps/{configuration_id}/dismiss", response_model=dict)
+async def dismiss_app_issue_route(
+    request: Request,
+    configuration_id: str,
+    payload: DashboardIssueDismissRequest,
+) -> dict[str, bool]:
+    forbid_mutation_for_viewer(request)
+    user = require_current_user(request)
+    async with request.app.state.session_factory() as session:
+        result = await dismiss_app_issue(
+            session,
+            user_email=user.email,
+            configuration_id=configuration_id,
+            incident=payload.incident_token,
+        )
+    if result == "not_found":
+        raise api_exception(404, "not_found", "App issue not found")
+    if result == "stale":
+        raise api_exception(409, "stale_incident", "App issue changed; refresh and try again")
     return {"ok": True}

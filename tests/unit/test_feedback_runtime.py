@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from collections.abc import AsyncIterator
@@ -49,7 +50,6 @@ from cognis.store.database import create_engine, create_session_factory
 from cognis.store.direct_turns import DirectTurnPayloadV1, DirectTurnStore
 from cognis.store.models import (
     ArtifactRecordRow,
-    Conversation,
     DirectTurnRequestRow,
     NotificationRow,
     Session,
@@ -957,6 +957,7 @@ async def _running_packet(
     *,
     body: str = "Please revise",
     thread: dto.FeedbackThread | None = None,
+    start: bool = True,
 ) -> tuple[dto.SubmissionReceipt, ExecutionScope, str]:
     thread = thread or await h.thread(source, body)
     entry = thread.entries[0]
@@ -1014,6 +1015,7 @@ async def _running_packet(
         standalone=False,
     )
     receipt = await h.service.submissions.dispatch(h.actor, pending.submission_id)
+    assert isinstance(receipt.admission, dto.ConversationAdmissionLink)
     session_id = uuid4().hex
     async with h.factory() as db:
         db.add(
@@ -1025,18 +1027,216 @@ async def _running_packet(
             )
         )
         await db.flush()
-        request = await db.scalar(
-            select(DirectTurnRequestRow).where(
-                DirectTurnRequestRow.turn_id == receipt.admission.turn_id
+        if start:
+            request = await db.scalar(
+                select(DirectTurnRequestRow).where(
+                    DirectTurnRequestRow.turn_id == receipt.admission.turn_id
+                )
             )
-        )
-        request.status, request.session_id = "running", session_id
+            assert request is not None
+            request.status, request.session_id = "running", session_id
         await db.commit()
     return (
         receipt,
         await h.service.agents.scope(session_id, receipt.admission.turn_id),
         entry.entry_version_id,
     )
+
+
+@pytest.mark.parametrize("resumed", [True, False], ids=["restart", "continuation"])
+async def test_claimed_turn_is_running_before_inference(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, resumed: bool
+) -> None:
+    from cognis.core.agent_loop import PauseWaiter
+    from cognis.core.artifact_revisions import ContentActor
+    from cognis.core.controller_runtime import ControllerRuntime
+    from cognis.core.deliverable_authoring import ResolvedDeliverableAuthoring
+    from cognis.core.deliverable_writes import (
+        DeliverablePersistenceError,
+        write_deliverable_document,
+    )
+    from cognis.core.followups import ContinuationFollowUp
+    from cognis.core.turn_scheduler import TurnScheduler
+    from cognis.models.agent import AgentDefinition
+    from cognis.models.session import ConversationContext, ConversationModel, SessionModel
+    from cognis.models.workflow import StepOutput
+    from cognis.store.coordination import DatabaseLeaseStore
+    from cognis.store.direct_turns import conversation_lease_key
+
+    h = harness
+    store = h.scheduler.store
+    original = None
+    submission_id = None
+    if resumed:
+        context = dto.ChatFeedbackContext(kind="chat", conversation_id=h.conversation_id)
+        receipt, scope, _ = await _running_packet(h, await h.source(context=context), start=False)
+        submission_id = receipt.submission_id
+        async with h.factory() as db:
+            original = (await db.scalars(select(DirectTurnRequestRow))).one()
+        assert original.turn_id == scope.turn_id
+        assert await h.service.agents.scope_packets(scope)
+        session_id = scope.session_id
+        leases = DatabaseLeaseStore(h.factory)
+        first_lease = await leases.acquire(
+            conversation_lease_key(h.conversation_id), "controller:before", ttl_seconds=60
+        )
+        assert first_lease is not None
+        try:
+            assert await store.claim(
+                original.request_id,
+                lease=first_lease,
+                controller_id="controller",
+                incarnation_id="before",
+                session_id=session_id,
+            )
+            assert await store.mark_running(original.request_id, lease=first_lease)
+            # Use the same durable outcome as a restart after canonical user append.
+            recoverable = await store.settle_transient_failure(
+                original.request_id,
+                lease=first_lease,
+                outcome={
+                    "phase": "user_appended",
+                    "user_append_phase": "user_appended",
+                    "user_append_session_id": session_id,
+                    "interruption_reason": "controller_restart",
+                },
+            )
+            assert recoverable is not None and recoverable.status == "recoverable"
+        finally:
+            await leases.release(first_lease)
+    else:
+        session_id = uuid4().hex
+
+    observed: asyncio.Future[tuple[DirectTurnRequestRow, str | None]] = (
+        asyncio.get_running_loop().create_future()
+    )
+
+    async def inference(**kwargs: Any) -> StepOutput:
+        try:
+            row = await store.get(kwargs["execution_fence"].request_id)
+            assert row is not None
+            result_id = None
+            if original is not None:
+                assert row.request_id == original.request_id
+                assert kwargs["turn_id"] == original.turn_id
+                assert kwargs["is_retry"]
+                assert "controller_restart" in kwargs["recovery_context"]
+                document = await write_deliverable_document(
+                    session_factory=h.factory,
+                    artifact_store=h.store,
+                    actor=ContentActor(OWNER, h.agent_id, h.conversation_id, session_id),
+                    turn_id=kwargs["turn_id"],
+                    step_run_id=None,
+                    feedback_agents=h.service.agents,
+                    execution_fence=kwargs["execution_fence"],
+                    authoring=ResolvedDeliverableAuthoring(
+                        content="Updated", format="markdown", title="Result", outputs={}, rich=None
+                    ),
+                )
+                result_id = document.deliverable_id
+            else:
+                assert isinstance(kwargs["follow_up"], ContinuationFollowUp)
+            observed.set_result((row, result_id))
+        except DeliverablePersistenceError as exc:
+            assert isinstance(exc.__cause__, FeedbackError)
+            observed.set_exception(exc.__cause__)
+        except Exception as exc:
+            observed.set_exception(exc)
+        return StepOutput(summary="Finished")
+
+    controller = ControllerRuntime("controller", incarnation_id="after", schema_compatible=True)
+    cache_entry = SimpleNamespace(initialized=True, last_event_seq=0)
+    controller.mark_ready()
+    scheduler = TurnScheduler(
+        session_factory=h.factory,
+        workflow_engine=SimpleNamespace(run_direct_turn=inference),
+        decision_engine=SimpleNamespace(decide=AsyncMock(return_value=None)),
+        task_queue=SimpleNamespace(),
+        session_manager=SimpleNamespace(),
+        session_cache=SimpleNamespace(
+            get_entry=Mock(return_value=cache_entry),
+            get_context_usage=Mock(return_value=None),
+        ),
+        compaction_strategy=SimpleNamespace(),
+        agent_loop=SimpleNamespace(),
+        pause_waiter=PauseWaiter(),
+        notification_service=SimpleNamespace(),
+        providers=SimpleNamespace(guardrails=SimpleNamespace()),
+        artifact_store=h.store,
+        workflow_registry=SimpleNamespace(),
+        event_bus=EventBus(),
+        controller_runtime=controller,
+    )
+    conversation = ConversationModel(
+        conversation_id=h.conversation_id,
+        title="Feedback",
+        user_email=OWNER,
+        agent_id=h.agent_id,
+        context=ConversationContext(type="web"),
+        status="active",
+    )
+    session = SessionModel(
+        session_id=session_id,
+        intaris_session_id=session_id,
+        conversation_id=h.conversation_id,
+        user_email=OWNER,
+        agent_id=h.agent_id,
+    )
+    agent = AgentDefinition(agent_id=h.agent_id, owner_email=OWNER, name="Feedback agent")
+    monkeypatch.setattr(
+        scheduler,
+        "_load_conversation_runtime",
+        AsyncMock(return_value=(conversation, session, agent, False)),
+    )
+    monkeypatch.setattr(
+        scheduler,
+        "_prepare_idle_checkpoint_turn_cancellation_safe",
+        AsyncMock(return_value=(conversation, session, False)),
+    )
+    append = AsyncMock(side_effect=AssertionError("Must not append a new user message"))
+    monkeypatch.setattr(scheduler, "_persist_admitted_user_message", append)
+    monkeypatch.setattr(scheduler, "_persist_retry_turn_notice", AsyncMock())
+    monkeypatch.setattr(scheduler, "_persist_retry_source_consumed", AsyncMock())
+    monkeypatch.setattr(scheduler, "_persist_follow_up_turn_notice", AsyncMock())
+    monkeypatch.setattr(
+        scheduler, "_prepare_tool_call_ledger_for_turn", AsyncMock(return_value=None)
+    )
+    if not resumed:
+        continuation = ContinuationFollowUp.model_validate(
+            {
+                "follow_up_id": "test-continuation",
+                "mode": "integrate",
+                "origin_kind": "continuation",
+                "relevance_hint": "same_thread",
+                "required_action": "integrate_result",
+                "status": "paused",
+                "reason": "max_tool_calls",
+                "attempt": 1,
+                "max_attempts": 2,
+            }
+        )
+        assert (
+            await scheduler.submit_turn(
+                h.conversation_id,
+                "",
+                user_email=OWNER,
+                system_initiated=True,
+                follow_up=continuation,
+            )
+            is None
+        )
+    await scheduler.start_direct_turn_runtime()
+    try:
+        row, result_id = await asyncio.wait_for(observed, timeout=10)
+    finally:
+        await scheduler.stop_direct_turn_runtime()
+    assert row.status == "running"
+    assert row.attempt_count == (2 if resumed else 1)
+    assert row.outcome is not None and row.outcome["phase"] == "model_wait"
+    if submission_id is not None:
+        assert result_id is not None and result_id.startswith("dlv_")
+        results = await h.service.agents.results(h.actor, submission_id)
+        assert [item.content_ref for item in results.items] == [result_id]
 
 
 @pytest.mark.asyncio
@@ -1151,16 +1351,13 @@ async def test_request_driven_feedback_allows_answers_and_scoped_results(
         item["content"] for item in notice if not item["message_metadata"].get("untrusted")
     )
     assert "answer questions" in guidance
-    assert "when edits are requested and authorized" in guidance
-    assert "Sending comments alone does not request a source revision" in guidance
-    assert "Requested update mode:" not in guidance
+    assert "does not by itself require a new revision" in guidance
     async with h.factory() as db:
         assert await db.scalar(select(func.count()).select_from(ArtifactRecordRow)) == 1
 
     result_ref = None
     if outcome != "answer":
         supersedes = source.source.content_ref if outcome == "revision" else None
-        await h.service.agents.before_write(scope, supersedes)
         participant = await prepare_result_write(h.service.agents, scope)
         result, _ = await write_artifact_document(
             session_factory=h.factory,
@@ -1215,57 +1412,37 @@ async def test_request_driven_feedback_allows_answers_and_scoped_results(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("change", "code"),
-    [
-        ("other_agent", "revision_owner_mismatch"),
-        ("new_head", "source_head_changed"),
-    ],
-)
-async def test_request_driven_revision_preserves_source_authority(
-    harness: Harness, change: str, code: str
-) -> None:
+@pytest.mark.parametrize("mode", ["answer_only", "separate_result"])
+async def test_any_feedback_packet_allows_revising_its_source(harness: Harness, mode: str) -> None:
     from cognis.core.artifact_revisions import ContentActor, write_artifact_document
+    from cognis.core.feedback.authoring import prepare_result_write
 
     h = harness
     source = await h.source(
         context=dto.ChatFeedbackContext(kind="chat", conversation_id=h.conversation_id)
     )
-    if change == "other_agent":
-        recipient = uuid4().hex
-        async with h.factory() as db:
-            await create_agent(
-                db, agent_id=recipient, owner_email=OWNER, name="Recipient", status="active"
-            )
-            await db.execute(
-                update(Conversation)
-                .where(Conversation.conversation_id == h.conversation_id)
-                .values(agent_id=recipient)
-            )
-            await db.commit()
-        h.agent_id = recipient
-    _, scope, _ = await _running_packet(h, source, "follow_request")
-    target = source.source.content_ref
-    if change == "new_head":
-        await write_artifact_document(
-            session_factory=h.factory,
-            artifact_store=h.store,
-            actor=ContentActor(
-                user_email=OWNER,
-                agent_id=h.agent_id,
-                conversation_id=h.conversation_id,
-                session_id=None,
-            ),
-            content=b"Concurrent revision",
-            filename="review.txt",
-            mime_type="text/plain",
-            kind="file",
-            purpose="artifact_write",
-            supersedes=target,
-        )
-    with pytest.raises(FeedbackError) as forbidden:
-        await h.service.agents.before_write(scope, target)
-    assert forbidden.value.code == code
+    receipt, scope, _ = await _running_packet(h, source, mode)
+    revised, _ = await write_artifact_document(
+        session_factory=h.factory,
+        artifact_store=h.store,
+        actor=ContentActor(
+            user_email=OWNER,
+            agent_id=h.agent_id,
+            conversation_id=h.conversation_id,
+            session_id=scope.session_id,
+        ),
+        content=b"Revised text",
+        filename="review.txt",
+        mime_type="text/plain",
+        kind="file",
+        purpose="artifact_write",
+        supersedes=source.source.content_ref,
+        transaction_participant=await prepare_result_write(h.service.agents, scope),
+    )
+    results = await h.service.agents.results(h.actor, receipt.submission_id)
+    assert [(item.content_ref, item.relation) for item in results.items] == [
+        (revised.artifact_id, "revises_source")
+    ]
 
 
 @pytest.mark.asyncio
@@ -1480,84 +1657,6 @@ async def test_unique_quote_mapping_persists_a_valid_new_anchor(harness: Harness
 
 
 @pytest.mark.asyncio
-async def test_addressed_revision_requires_an_actual_revised_source(harness: Harness) -> None:
-    from cognis.core.artifact_revisions import ContentActor, write_artifact_document
-    from cognis.core.feedback.authoring import prepare_result_write
-    from cognis.models.feedback_tools import FeedbackRecordArguments
-
-    h = harness
-    actor = ContentActor(
-        user_email=OWNER, agent_id=h.agent_id, conversation_id=h.conversation_id, session_id=None
-    )
-    original, _ = await write_artifact_document(
-        session_factory=h.factory,
-        artifact_store=h.store,
-        actor=actor,
-        content=b"Original source",
-        filename="source.txt",
-        mime_type="text/plain",
-        kind="file",
-        purpose="artifact_write",
-    )
-    source = await h.service.sources.resolve(
-        h.actor,
-        dto.ResolveSourceRequest(
-            source=dto.DocumentSourceRef(kind="document", content_ref=original.artifact_id),
-            context=dto.ChatFeedbackContext(kind="chat", conversation_id=h.conversation_id),
-        ),
-    )
-    receipt, scope, entry_version_id = await _running_packet(h, source, "revise_source")
-    participant = await prepare_result_write(h.service.agents, scope)
-    actor = ContentActor(
-        user_email=OWNER,
-        agent_id=h.agent_id,
-        conversation_id=h.conversation_id,
-        session_id=scope.session_id,
-    )
-    separate, _ = await write_artifact_document(
-        session_factory=h.factory,
-        artifact_store=h.store,
-        actor=actor,
-        content=b"Unrelated side result",
-        filename="result.txt",
-        mime_type="text/plain",
-        kind="file",
-        purpose="artifact_write",
-        transaction_participant=participant,
-    )
-    request = FeedbackRecordArguments(
-        submission_id=receipt.submission_id,
-        manifest_hash=receipt.manifest_hash,
-        action="disposition",
-        entry_version_id=entry_version_id,
-        disposition="addressed",
-        reason="Actual revision required",
-        result_ref=separate.artifact_id,
-    )
-    with pytest.raises(FeedbackError) as unrelated:
-        await h.service.agents.record(scope, request)
-    assert unrelated.value.code == "result_required"
-    async with h.factory() as db:
-        assert await db.scalar(select(func.count()).select_from(rows.FeedbackDispositionRow)) == 0
-    revised, _ = await write_artifact_document(
-        session_factory=h.factory,
-        artifact_store=h.store,
-        actor=actor,
-        content=b"Revised selected source",
-        filename="source.txt",
-        mime_type="text/plain",
-        kind="file",
-        purpose="artifact_write",
-        supersedes=original.artifact_id,
-        transaction_participant=participant,
-    )
-    value = await h.service.agents.record(
-        scope, request.model_copy(update={"result_ref": revised.artifact_id})
-    )
-    assert value["disposition"] == "addressed"
-
-
-@pytest.mark.asyncio
 async def test_library_send_of_guest_comment_leaves_nothing_ready_in_chat(
     harness: Harness,
 ) -> None:
@@ -1744,9 +1843,6 @@ async def test_chat_snapshot_is_atomic_immutable_and_replayable(harness: Harness
                 manifest_hash=receipt.manifest_hash,
             ),
         )
-    with pytest.raises(FeedbackError) as forbidden:
-        await h.service.agents.before_write(scope, source.source.content_ref)
-    assert forbidden.value.code == "update_mode_forbidden"
     with pytest.raises(FeedbackError) as unrelated:
         await h.service.agents.result_proof(scope, stored, source.source.content_ref)
     assert unrelated.value.code == "result_provenance_mismatch"
@@ -1833,27 +1929,30 @@ async def _assert_atomic_document_causality(
         with pytest.raises(FeedbackError) as replayed:
             await participant(db, manifest.sources[0].source.content_ref, False)
         assert replayed.value.code == "result_replay_mismatch"
-    async with h.factory() as db:
-        request = await db.scalar(
-            select(DirectTurnRequestRow).where(DirectTurnRequestRow.turn_id == scope.turn_id)
-        )
-        request.status = "cancelled"
-        request.cancel_requested_at = request.created_at
-        await db.commit()
-    with pytest.raises(FeedbackError) as cancelled:
-        await write_artifact_document(
-            session_factory=h.factory,
-            artifact_store=h.store,
-            actor=actor,
-            content=b"Must not commit",
-            filename="cancelled.txt",
-            mime_type="text/plain",
-            kind="file",
-            purpose="artifact_write",
-            transaction_participant=participant,
-            source_tool_call_id=uuid4().hex,
-        )
-    assert cancelled.value.code == "execution_changed"
+    # Pending cancellation and terminal settlement independently refuse writes.
+    for status, cancel_requested in (("running", True), ("completed", False)):
+        async with h.factory() as db:
+            request = await db.scalar(
+                select(DirectTurnRequestRow).where(DirectTurnRequestRow.turn_id == scope.turn_id)
+            )
+            assert request is not None
+            request.status = status
+            request.cancel_requested_at = request.created_at if cancel_requested else None
+            await db.commit()
+        with pytest.raises(FeedbackError) as refused:
+            await write_artifact_document(
+                session_factory=h.factory,
+                artifact_store=h.store,
+                actor=actor,
+                content=b"Must not commit",
+                filename="inactive.txt",
+                mime_type="text/plain",
+                kind="file",
+                purpose="artifact_write",
+                transaction_participant=participant,
+                source_tool_call_id=uuid4().hex,
+            )
+        assert refused.value.code == "execution_changed"
     async with h.factory() as db:
         assert await db.scalar(select(func.count()).select_from(ArtifactRecordRow)) == 2
 

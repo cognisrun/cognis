@@ -27,6 +27,10 @@ export type FrameMessage =
   /** `activated`: the frame shell saw a gesture inside the view (stamped by the shell). */
   | { type: 'run_action'; request: number; name: string; inputs: Record<string, unknown>; activated: boolean }
   | { type: 'open_link'; request: number; url: string; activated: boolean }
+  /** Keep the screen awake while the view runs something interactive; `activated` as above. */
+  | { type: 'keep_awake'; request: number; on: boolean; activated: boolean }
+  /** Declared asset names the view wants as blobs; the frame batches its calls. */
+  | { type: 'assets'; request: number; names: string[] }
   | { type: 'error'; message: string }
   | { type: 'navigated' };
 
@@ -36,6 +40,8 @@ const KEYS: Record<FrameMessage['type'], string> = {
   set_params: 'channel,instance,params,request,type',
   run_action: 'activated,channel,inputs,instance,name,request,type',
   open_link: 'activated,channel,instance,request,type,url',
+  keep_awake: 'activated,channel,instance,on,request,type',
+  assets: 'channel,instance,names,request,type',
   error: 'channel,instance,message,type',
   navigated: 'channel,instance,type',
 };
@@ -88,6 +94,13 @@ export function parseFrameMessage(data: unknown, instance: string | null): Frame
       return validRequest && typeof data.url === 'string' && data.url.length <= MAX_LINK_CHARS
         && typeof data.activated === 'boolean'
         ? { type, request: request as number, url: data.url, activated: data.activated } : null;
+    case 'keep_awake':
+      return validRequest && typeof data.on === 'boolean' && typeof data.activated === 'boolean'
+        ? { type, request: request as number, on: data.on, activated: data.activated } : null;
+    case 'assets':
+      return validRequest && Array.isArray(data.names) && data.names.length > 0
+        && data.names.every(name => typeof name === 'string' && NAME.test(name))
+        ? { type, request: request as number, names: data.names as string[] } : null;
     case 'error':
       return typeof data.message === 'string' && data.message.length <= 300 ? { type, message: data.message } : null;
     case 'navigated':

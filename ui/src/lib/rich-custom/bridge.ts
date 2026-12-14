@@ -7,8 +7,9 @@
  * under the protocol are handled.
  * The connection never forwards credentials or URLs; it sends the block's own
  * source, platform library code, declared data and params, declared action
- * metadata, theme tokens and replies.
+ * metadata, declared asset names and bytes, theme tokens and replies.
  */
+import archivoUrl from '../components/rich/fonts/archivo.woff2?url';
 import { CUSTOM_CHANNEL, parseFrameMessage } from './protocol';
 
 export interface CustomFrameState {
@@ -27,8 +28,10 @@ export interface CustomFrameRun {
 export interface CustomFrameHost {
   source: string;
   libraries: string[];
-  /** Declared asset name → data: URL. */
-  assets: Record<string, string>;
+  /** Declared asset names; their bytes load only on request. */
+  assets: string[];
+  /** Each requested declared name → its bytes, or a readable reason it is unavailable. */
+  asset(names: string[]): Promise<Record<string, Blob | string>>;
   actions: Record<string, unknown>;
   state(): CustomFrameState;
   theme(): CustomFrameTheme;
@@ -39,6 +42,13 @@ export interface CustomFrameHost {
     progress: (run: CustomFrameRun) => void): Promise<CustomFrameRun>;
   /** Open a declared external link in a new tab; `activated` as for `runAction`. */
   openLink(url: string, activated: boolean): void;
+  /** Whether this viewer can keep the screen awake; the view reads it as `cognis.canKeepAwake`. */
+  canKeepAwake: boolean;
+  /**
+   * Keep the screen awake for this view, or stop. `activated` as for `openLink`; turning it
+   * off needs no gesture. Resolves whether the screen is kept awake for this view now.
+   */
+  keepAwake(on: boolean, activated: boolean): Promise<boolean>;
   error(message: string): void;
   /** The block tried to navigate; the shell refused it and removed the block. */
   navigated(): void;
@@ -51,9 +61,28 @@ function reason(error: unknown): string {
   return error instanceof Error && error.message ? error.message.slice(0, 300) : 'The request was rejected.';
 }
 
+let archivo: Promise<ArrayBuffer | null> | null = null;
+/**
+ * The bundled Archivo, the same file the document loads. A sandboxed view has no network font, so the
+ * viewer hands it the bytes; a view without them keeps the system sans.
+ */
+function archivoBytes(): Promise<ArrayBuffer | null> {
+  archivo ??= fetch(archivoUrl)
+    .then(response => (response.ok ? response.arrayBuffer() : null))
+    .catch(() => null)
+    .then(bytes => {
+      // A failed fetch is not remembered: a later view tries again.
+      if (bytes === null) archivo = null;
+      return bytes;
+    });
+  return archivo;
+}
+
 export function connectCustomFrame(frame: HTMLIFrameElement, host: CustomFrameHost): CustomFrameConnection {
   const instance = crypto.randomUUID();
   let started = false, disposed = false, windowStart = 0, received = 0;
+  // Whether the view's last keep-awake request turned it on.
+  let awake = false;
   let sentState = '', sentTheme = '';
   const post = (message: Record<string, unknown>) => {
     if (!disposed && started) frame.contentWindow?.postMessage({ channel: CUSTOM_CHANNEL, instance, ...message }, '*');
@@ -64,17 +93,32 @@ export function connectCustomFrame(frame: HTMLIFrameElement, host: CustomFrameHo
     if (disposed || !frame.contentWindow || event.source !== frame.contentWindow || event.origin !== 'null') return;
     const now = performance.now();
     if (now - windowStart > 1000) { windowStart = now; received = 0; }
-    if (++received > MESSAGES_PER_SECOND) return;
+    // No burst of other messages may keep the screen wake lock held once the view is done
+    // with it: the shell's notice that it removed the view (the first one closes it) and the
+    // stop that follows a start always pass. Further stops count, as starts do.
+    const data = event.data as { type?: unknown; on?: unknown } | null;
+    const release = typeof data === 'object' && data !== null
+      && (data.type === 'navigated' || (awake && data.type === 'keep_awake' && data.on === false));
+    if (!release && ++received > MESSAGES_PER_SECOND) return;
     const message = parseFrameMessage(event.data, started ? instance : null);
     if (!message) return;
+    if (message.type === 'keep_awake') awake = message.on;
     switch (message.type) {
       case 'ready': {
         started = true;
         const state = host.state(), theme = host.theme();
         sentState = JSON.stringify(state); sentTheme = JSON.stringify(theme);
-        post({ type: 'init', source: host.source, libraries: host.libraries, assets: host.assets, actions: host.actions, state, theme });
+        post({
+          type: 'init', source: host.source, libraries: host.libraries, assets: host.assets, actions: host.actions,
+          state, theme, keep_awake: host.canKeepAwake,
+        });
+        // The view renders at once; Archivo follows when its bytes are in, and the view repaints with it.
+        void archivoBytes().then(bytes => { if (bytes) post({ type: 'fonts', fonts: [{ family: 'Archivo', bytes }] }); });
         return;
       }
+      case 'assets':
+        host.asset(message.names).then(result => reply(message.request, true, result), error => reply(message.request, false, reason(error)));
+        return;
       case 'resize': host.resize(message.height); return;
       case 'error': host.error(message.message); return;
       case 'navigated': host.navigated(); return;
@@ -92,6 +136,15 @@ export function connectCustomFrame(frame: HTMLIFrameElement, host: CustomFrameHo
         } catch (error) {
           reply(message.request, false, reason(error));
         }
+        return;
+      }
+      case 'keep_awake': {
+        // As for open_link; focus stays in the view, so the view's own controls keep
+        // working. A repeated request only confirms the same state.
+        const activated = message.activated && (navigator.userActivation?.isActive ?? false)
+          && document.activeElement === frame;
+        host.keepAwake(message.on, activated)
+          .then(held => reply(message.request, true, held), error => reply(message.request, false, reason(error)));
         return;
       }
       case 'run_action': {

@@ -45,6 +45,7 @@ class Events {
   }
 }
 let held: Promise<void> | null = null;
+let throttledOnce = false;
 let runs: Record<string, unknown>[] = [];
 let actionOptions: Record<string, Record<string, unknown[]>> | null = null;
 let dataDown = false;
@@ -70,10 +71,19 @@ beforeEach(() => {
   history.replaceState({}, '', '/brew');
   vi.stubGlobal('EventSource', Events);
   held = null;
+  throttledOnce = false;
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     if (String(input).endsWith('/definition')) return Response.json({ deliverable_id: revision, rich_payload: payload });
     const asset = /\/custom-assets\/(art_[0-9a-f]{32})/.exec(String(input))?.[1];
-    if (asset) return Response.json({ artifact_id: asset, mime_type: asset.endsWith('f') ? 'font/woff2' : 'image/png', data: 'AAAA' });
+    if (asset) {
+      if (asset.endsWith('0')) return new Response('', { status: 404 });
+      // The logo first hits the link's rate budget.
+      if (asset.endsWith('a') && !throttledOnce) {
+        throttledOnce = true;
+        return new Response('', { status: 429, headers: { 'Retry-After': '1' } });
+      }
+      return new Response(asset, { headers: { 'Content-Type': asset.endsWith('f') ? 'font/woff2' : 'image/png' } });
+    }
     await held;
     if (dataDown) return new Response('', { status: 503 });
     const params = JSON.parse(new URL(String(input), location.origin).searchParams.get('params') ?? '{}');
@@ -134,7 +144,10 @@ function activate() {
 async function connectedFrame() {
   const frame = await screen.findByTestId('rich-custom-frame') as HTMLIFrameElement;
   const target = frame.contentWindow!;
-  vi.spyOn(target, 'postMessage').mockImplementation(message => { posted.push(message as Record<string, unknown>); });
+  // The font follows init as its own message (covered by bridge.test.ts); these tests follow state.
+  vi.spyOn(target, 'postMessage').mockImplementation(message => {
+    if ((message as { type?: string }).type !== 'fonts') posted.push(message as Record<string, unknown>);
+  });
   // The frame shell stamps every run request with its own activation; tests model a gesture inside the view.
   const send = (data: Record<string, unknown>) => window.dispatchEvent(new MessageEvent('message', {
     data: { channel: CUSTOM_CHANNEL, ...(data.type === 'run_action' ? { activated: true } : {}), ...data }, source: target, origin: 'null',
@@ -574,16 +587,36 @@ describe('custom block in the viewer', { timeout: 15_000 }, () => {
     expect(posted[0]).toMatchObject({ type: 'init', source: '<p>planner v2</p>', actions: {} });
   });
 
-  it('delivers declared assets into the frame as data URLs', async () => {
-    const logo = 'art_' + 'a'.repeat(32), font = 'art_' + 'f'.repeat(32);
-    const withAssets = { ...payload, blocks: [{ ...payload.blocks[0], assets: { logo, brand: font } }, payload.blocks[1]] };
+  it('loads a declared asset only when the view asks for it', async () => {
+    const logo = 'art_' + 'a'.repeat(32), font = 'art_' + 'f'.repeat(32), gone = 'art_' + '0'.repeat(32);
+    // Many assets cost nothing until used.
+    const days = Object.fromEntries(Array.from({ length: 200 }, (_, index) => [`day_${index}`, 'art_' + index.toString(16).padStart(32, 'b')]));
+    const withAssets = { ...payload, blocks: [{ ...payload.blocks[0], assets: { ...days, logo, brand: font, gone } }, payload.blocks[1]] };
     render(RichDeliverable, { props: { payload: withAssets, instanceId: id, surface: 'standalone', standaloneUrl: `/api/v1/deliverables/${id}/view` } });
-    await connectedFrame();
-    expect(posted[0]).toMatchObject({
-      type: 'init', assets: { logo: 'data:image/png;base64,AAAA', brand: 'data:font/woff2;base64,AAAA' },
-    });
-    const reads = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
-    expect(reads).toContain(`/api/v1/deliverables/${id}/custom-assets/${logo}`);
+    const { send } = await connectedFrame();
+    expect(posted[0]).toMatchObject({ type: 'init' });
+    expect((posted[0].assets as string[]).slice(-3)).toEqual(['logo', 'brand', 'gone']);
+    expect((posted[0].assets as string[])).toHaveLength(203);
+    const reads = () => vi.mocked(fetch).mock.calls.map(([input]) => String(input)).filter(url => url.includes('/custom-assets/'));
+    expect(reads()).toEqual([]);
+
+    send({ type: 'assets', request: 1, names: ['logo', 'brand', 'gone', 'secret'] });
+    await waitFor(() => expect(posted).toContainEqual(expect.objectContaining({ type: 'reply', request: 1, ok: true })), { timeout: 4000 });
+    const result = (posted.find(item => item.type === 'reply' && item.request === 1)!.result) as Record<string, Blob | string>;
+    expect(typeof result.logo).toBe('object');
+    expect((result.logo as Blob).type).toBe('image/png');
+    expect(await (result.logo as Blob).text()).toBe(logo);
+    expect((result.brand as Blob).type).toBe('font/woff2');
+    expect(result.gone).toBe('Asset gone is unavailable.');
+    expect(result.secret).toBe('Asset secret is not declared for this view.');
+    // The throttled logo was read again after Retry-After instead of failing.
+    expect(reads()).toEqual([logo, font, gone, logo].map(ref => `/api/v1/deliverables/${id}/custom-assets/${ref}`));
+
+    // Each asset is fetched once; a failed one is fetched again.
+    send({ type: 'assets', request: 2, names: ['logo', 'gone'] });
+    await waitFor(() => expect(posted).toContainEqual(expect.objectContaining({ type: 'reply', request: 2, ok: true })));
+    expect(reads().filter(url => url.endsWith(logo))).toHaveLength(2);
+    expect(reads().filter(url => url.endsWith(gone))).toHaveLength(2);
   });
 
   it('lists the declared actions before the action runtime is configured', async () => {

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
@@ -215,7 +216,7 @@ def _rejecting_markers(
 
 @pytest.mark.asyncio
 async def test_effort_switch_keeps_the_cached_head_and_sends_the_change_in_place(
-    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     async with _anthropic(tmp_path, monkeypatch) as (service, sent):
         first = _record(HISTORY, "medium")
@@ -233,15 +234,16 @@ async def test_effort_switch_keeps_the_cached_head_and_sends_the_change_in_place
     assert _beta(after_beta)
 
     tracker = PromptPrefixTracker()
-    for index, body in enumerate((before, after)):
-        tracker.observe_anthropic_payload(
-            session_id="sess-1",
-            provider_id="anthropic",
-            model=OPUS,
-            llm_request_id=f"llmr_{index}",
-            payload=body,
-        )
-    assert len(set(tracker._last_heads.values())) == 1
+    with caplog.at_level(logging.INFO, logger="cognis.providers.llm.prefix_divergence"):
+        for index, body in enumerate((before, after)):
+            tracker.observe_anthropic_payload(
+                session_id="sess-1",
+                provider_id="anthropic",
+                model=OPUS,
+                llm_request_id=f"llmr_{index}",
+                payload=body,
+            )
+    assert [record.getMessage() for record in caplog.records] == ["LLM prompt prefix unverified"]
 
 
 def _setting_event(message: dict[str, Any]) -> SessionEvent:

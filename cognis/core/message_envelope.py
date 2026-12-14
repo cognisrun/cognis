@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from typing import Any
 from xml.sax.saxutils import escape, quoteattr
@@ -98,6 +99,84 @@ def render_message_envelope(content: str, metadata: dict[str, Any]) -> str:
     return f"<message{suffix}>{escape(content)}</message>"
 
 
+ATTACHMENT_CONTEXT_KEY = "attachment_context"
+# Recorded on the user message event. Intaris limits event data to 1 MiB of
+# ASCII-escaped JSON, so the budget counts escaped characters (a non-ASCII
+# character takes up to twelve). The builder keeps its content below this;
+# the cap also bounds context prepared by an older release and still queued.
+MAX_ATTACHMENT_CONTEXT_JSON_CHARS = 192 * 1024
+ATTACHMENT_CONTEXT_TRUNCATED = (
+    "\n[Attachment content truncated; use artifact_read with the attachment "
+    "artifact_id for the rest.]"
+)
+
+
+def truncate_to_json_chars(text: str, limit: int) -> str | None:
+    """Return the longest prefix whose ASCII-escaped JSON fits ``limit``, or None if all fits."""
+    if len(json.dumps(text)) - 2 <= limit:
+        return None
+    low, high = 0, min(len(text), limit)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if len(json.dumps(text[:middle])) - 2 <= limit:
+            low = middle
+        else:
+            high = middle - 1
+    return text[:low]
+
+
+def user_context_messages(
+    contextual_messages: list[dict[str, Any]] | None,
+    *,
+    attachment_context: str | None,
+    metadata: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Context rendered before a user message, recorded on its event as sent.
+
+    The attachment context (transcripts, extracted text) comes last, with the
+    message's own metadata, and is marked so summaries can leave it out.
+    """
+    items = list(contextual_messages or [])
+    if attachment_context:
+        truncated = truncate_to_json_chars(attachment_context, MAX_ATTACHMENT_CONTEXT_JSON_CHARS)
+        if truncated is not None:
+            attachment_context = truncated + ATTACHMENT_CONTEXT_TRUNCATED
+        items.append(
+            {
+                "content": attachment_context,
+                "message_metadata": metadata,
+                ATTACHMENT_CONTEXT_KEY: True,
+            }
+        )
+    return items
+
+
+# Intaris rejects event data above 1 MiB of ASCII-escaped JSON; the margin
+# covers fields added after this check (hash, receipts).
+_USER_EVENT_JSON_BUDGET = 1024 * 1024 - 32 * 1024
+
+
+def fit_attachment_context(event_data: dict[str, Any]) -> None:
+    """Leave the attachment context off a user event it would push over the limit.
+
+    Only a message that nearly fills the event by itself leaves too little
+    room. The turn then shows the context as for a message recorded without
+    it, and later turns do not replay it. A shortened copy would be a third
+    rendering that matches neither the sent nor the unrecorded form. Callers
+    pass the event a copy of the list they render this turn from.
+    """
+    items = event_data.get("context_messages")
+    if not isinstance(items, list) or len(json.dumps(event_data)) <= _USER_EVENT_JSON_BUDGET:
+        return
+    items[:] = [
+        item
+        for item in items
+        if not (isinstance(item, dict) and item.get(ATTACHMENT_CONTEXT_KEY) is True)
+    ]
+    if not items:
+        event_data.pop("context_messages", None)
+
+
 def render_user_message(
     content: str,
     metadata: Any,
@@ -161,10 +240,18 @@ def render_user_event_content(
     content = content_override if content_override is not None else data.get("content")
     if not isinstance(content, str):
         return ""
+    context_messages = data.get("context_messages")
     return render_user_message(
         content,
         data.get("message_metadata"),
-        data.get("context_messages"),
+        # Attachment transcripts and extracted text stay out of summaries.
+        [
+            item
+            for item in context_messages
+            if not (isinstance(item, dict) and item.get(ATTACHMENT_CONTEXT_KEY) is True)
+        ]
+        if isinstance(context_messages, list)
+        else context_messages,
         fallback_ts=fallback_ts,
         max_content_chars=max_content_chars,
     )

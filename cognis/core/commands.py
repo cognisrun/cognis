@@ -60,6 +60,7 @@ from cognis.providers.llm.reasoning import (
     normalize_reasoning_effort,
     reasoning_efforts_for_model,
 )
+from cognis.runtime_context import RuntimeAccessContext
 
 logger = get_logger(__name__)
 
@@ -1074,6 +1075,7 @@ class CommandDispatcher:
                     db_session,
                     agent,
                     owner_email=user_email,
+                    access_context=_skill_access_context(session, agent, user_email),
                 )
         except Exception:
             logger.debug("/skill suggestions: failed to resolve skills", exc_info=True)
@@ -3148,6 +3150,7 @@ class CommandDispatcher:
                     db_session,
                     agent,
                     owner_email=user_email,
+                    access_context=_skill_access_context(session, agent, user_email),
                 )
         except Exception:
             logger.exception(
@@ -4272,3 +4275,18 @@ def _infer_reasoning_efforts(model: str) -> list[str]:
 
 def _normalize_skill_command_name(value: str) -> str:
     return " ".join(value.casefold().split())
+
+
+def _skill_access_context(
+    session: SessionModel | None, agent: AgentDefinition, user_email: str
+) -> RuntimeAccessContext | None:
+    """The chat whose work project decides which project skills ``/skill`` sees."""
+    if session is None:
+        return None
+    return RuntimeAccessContext(
+        user_email=user_email,
+        agent_id=agent.agent_id,
+        agent_owner_email=agent.owner_email,
+        session_id=session.session_id,
+        conversation_id=session.conversation_id,
+    )

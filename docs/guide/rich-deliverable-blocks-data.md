@@ -167,6 +167,15 @@ identifier (`[a-z][a-z0-9_]{0,63}`). Purposes that Cognis assigns itself, such a
 `chat_input`, `action_input`, `tool_output` or `conversation_deliverable`, are rejected.
 Without a purpose the image is stored as `artifact_publish`.
 
+An action keeps a reader's upload under such a purpose without an executor: a
+`tool_call` step runs `artifact_copy` with
+`source_artifact_id: "{{ inputs.photo[0].artifact_id }}"` and
+`purpose: "coffee_image"` (and `allow_side_effects: true`), and the next step
+records `{{ steps.copy.outputs.artifact_id }}`, for example with `data_sql`. The
+copy is a new file of the document owner with the upload's type and name; the
+upload is unchanged. Reserved purposes, files you cannot read (another person's,
+in Trash or expired) and files over 20 MB are refused.
+
 Other owner artifacts, uploads from other documents, non-image files, and null
 values produce empty cells. Media uses the normal document media URL and access
 check. Thumbnails open the shared image viewer. URLs are not accepted as table

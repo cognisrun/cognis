@@ -1,4 +1,5 @@
 import AppKit
+import IOKit.pwr_mgt
 import WebKit
 import UniformTypeIdentifiers
 import CompanionContract
@@ -20,6 +21,33 @@ final class RailWebView: WKWebView {
     override func mouseEntered(with event: NSEvent) { super.mouseEntered(with: event); onPointerChange?() }
     override func mouseExited(with event: NSEvent) { super.mouseExited(with: event); onPointerChange?() }
     override func mouseMoved(with event: NSEvent) { super.mouseMoved(with: event); onPointerChange?() }
+}
+
+/// Keeps the display from idling to sleep while a document's custom view asks for it.
+/// WKWebView refuses the Screen Wake Lock API, so the web viewer asks the host instead.
+final class DisplaySleepAssertion {
+    private var id: IOPMAssertionID?
+
+    var isHeld: Bool { id != nil }
+
+    /// Hold or release the assertion; returns whether it is held afterwards.
+    @discardableResult
+    func hold(_ on: Bool) -> Bool {
+        if !on { release(); return false }
+        if id != nil { return true }
+        var assertion = IOPMAssertionID(0)
+        let result = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn), "Cognis custom view keeps the screen awake" as CFString, &assertion)
+        if result == kIOReturnSuccess { id = assertion }
+        return id != nil
+    }
+
+    func release() {
+        if let id { IOPMAssertionRelease(id) }
+        id = nil
+    }
+
+    deinit { release() }
 }
 
 @MainActor
@@ -78,6 +106,12 @@ final class BundleWebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
     private let diagnosticDestination: @MainActor (NSWindow, String, @escaping @MainActor (URL?) -> Void) -> Void
     private let downloads: DownloadCoordinator
     private var downloadAdmission: (action: WKNavigationAction, revision: Int)?
+    /// Held for the current document only: a new document, teardown or crash releases it.
+    let displayAwake = DisplaySleepAssertion()
+    /// The document asked to keep the display awake; honored only while its window is visible,
+    /// so a hidden window releases it even when the web process cannot answer.
+    private var keepAwakeRequested = false
+    private var documentVisible = false
 
     init(profile: ServerProfile, root: URL, surface: String = "main",
          externalOpener: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
@@ -161,6 +195,8 @@ final class BundleWebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
         documentRevision += 1
         downloadAdmission = nil
         downloads.invalidate()
+        keepAwakeRequested = false
+        displayAwake.release()
         initialURL = url
         trusted = true
         let ws = profile.origin.absoluteString.replacingOccurrences(of: "https://", with: "wss://")
@@ -183,6 +219,12 @@ final class BundleWebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
         web.loadSimulatedRequest(URLRequest(url: url), responseHTML: content)
     }
 
+    /// The app publishes the window's visibility here as it tells the document.
+    func setDocumentVisible(_ visible: Bool) {
+        documentVisible = visible
+        displayAwake.hold(keepAwakeRequested && visible)
+    }
+
     func send(_ payload: [String: Any]) {
         guard trusted else { return }
         var message = payload
@@ -198,6 +240,8 @@ final class BundleWebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
         documentRevision += 1
         downloadAdmission = nil
         downloads.invalidate()
+        keepAwakeRequested = false
+        displayAwake.release()
         onMessage = nil; onReady = nil; onFailure = nil; onReload = nil; onOwnedInteraction = nil; onOpenLink = nil
         web.stopLoading()
         web.configuration.userContentController.removeScriptMessageHandler(forName: "cognis")
@@ -217,6 +261,11 @@ final class BundleWebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
             let decoded = try BridgeMessage.decode(message.body, generation: generation, trustedMainFrame: validFrame)
             if case .saveDiagnostic(let file) = decoded {
                 saveDiagnostic(file)
+                return
+            }
+            if case .keepAwake(let on) = decoded {
+                keepAwakeRequested = on
+                displayAwake.hold(on && documentVisible)
                 return
             }
             if case .openReference(let path) = decoded {
@@ -299,11 +348,11 @@ final class BundleWebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
             return
         }
         // The custom view shell renders the view into a nested srcdoc frame, and video
-        // players create blank helper frames. Such a document inherits its creator's origin
-        // and policy, so it adds no authority.
+        // players create blank helper frames. The view runs untrusted code: frames it
+        // creates stay refused, like every frame it navigates.
         if trusted, webView === web, action.targetFrame?.isMainFrame == false,
-           action.navigationType == .other, !action.shouldPerformDownload,
-           ["about:srcdoc", "about:blank"].contains(action.request.url?.absoluteString) {
+           action.navigationType == .other, !action.shouldPerformDownload, let url = action.request.url,
+           RichFramePolicy.allowsLocalChildFrame(url, source: action.sourceFrame.request.url, profile: profile) {
             decisionHandler(.allow)
             return
         }
@@ -397,6 +446,8 @@ final class BundleWebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         downloadAdmission = nil
+        keepAwakeRequested = false
+        displayAwake.release()
         downloads.invalidate()
         onFailure?("The web process stopped. Reopen Cognis to restore the bundled app and saved drafts.")
     }

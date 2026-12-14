@@ -33,17 +33,49 @@
     tabLabel?: Snippet<[AccessibleTab]>;
   }>();
 
-  let scroller = $state<HTMLDivElement | null>(null);
+  // Room kept beside the selected tab so its neighbour shows and the row reads as scrollable.
+  const NEIGHBOUR_PEEK = 32;
 
-  // On a narrow screen the row scrolls sideways: keep the selected tab in view
-  // (this row only; the page itself does not move).
+  let scroller = $state<HTMLDivElement | null>(null);
+  // A row scrolled to the selected tab hides the first tabs; fade the left
+  // edge so the clipped label reads as more tabs, not a cut-off word.
+  let scrolledFromStart = $state(false);
+  let moreAfter = $state(false);
+
+  function measure(): void {
+    if (!scroller) return;
+    scrolledFromStart = scroller.scrollLeft > 1;
+    moreAfter = scroller.scrollLeft < scroller.scrollWidth - scroller.clientWidth - 1;
+  }
+
+  // On a narrow screen the row scrolls sideways: keep the selected tab fully in view
+  // (this row only; the page itself does not move). Both rects are viewport based, so
+  // the result holds however far the row is already scrolled.
+  function revealActive(): void {
+    const active = scroller?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!scroller || !active) return;
+    const tab = active.getBoundingClientRect();
+    const row = scroller.getBoundingClientRect();
+    const peek = Math.max(0, Math.min(NEIGHBOUR_PEEK, (row.width - tab.width) / 2));
+    if (tab.left < row.left + peek) scroller.scrollLeft += tab.left - row.left - peek;
+    else if (tab.right > row.right - peek) scroller.scrollLeft += tab.right - row.right + peek;
+    measure();
+  }
+
   $effect(() => {
-    const active = scroller?.querySelector<HTMLElement>(`[aria-selected="true"]`);
-    if (!scroller || !active || activeId === undefined) return;
-    const left = active.offsetLeft;
-    const right = left + active.offsetWidth;
-    if (left < scroller.scrollLeft) scroller.scrollLeft = left;
-    else if (right > scroller.scrollLeft + scroller.clientWidth) scroller.scrollLeft = right - scroller.clientWidth;
+    void activeId;
+    void tabs;
+    revealActive();
+  });
+
+  // Fonts and the viewport change tab widths after the first layout.
+  $effect(() => {
+    const row = scroller;
+    if (!row || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(revealActive);
+    observer.observe(row);
+    if (row.firstElementChild) observer.observe(row.firstElementChild);
+    return () => observer.disconnect();
   });
 
   function selectAt(index: number): void {
@@ -66,7 +98,9 @@
 </script>
 
 <div class={`${sticky ? 'sticky top-0 z-20 bg-chrome/95 material-chrome' : ''} relative ${divider ? 'border-b border-separator' : ''}`}>
-  <div bind:this={scroller} class="tabs-scroll overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label={ariaLabel}>
+  <div bind:this={scroller} class="tabs-scroll overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label={ariaLabel}
+    data-more-before={scrolledFromStart} data-more-after={moreAfter}
+    onscroll={measure}>
     <div class={`tabs-track flex min-w-max gap-1 ${edgeFade ? 'pr-8' : ''}`}>
       {#each tabs as tab, index (tab.id)}
         <button
@@ -90,6 +124,9 @@
       {/each}
     </div>
   </div>
+  {#if edgeFade && scrolledFromStart}
+    <div class="pointer-events-none absolute inset-y-0 left-0 w-8 bg-gradient-to-r from-chrome to-transparent" aria-hidden="true" data-testid="tabs-edge-fade-start"></div>
+  {/if}
   {#if edgeFade}
     <div class="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-chrome to-transparent" aria-hidden="true" data-testid="tabs-edge-fade"></div>
   {/if}

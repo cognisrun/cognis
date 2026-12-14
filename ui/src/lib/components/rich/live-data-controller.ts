@@ -1,7 +1,9 @@
 import { get } from 'svelte/store';
 import { resolveDataResponse, type RichDataResponse, type RichParameter } from '$lib/rich-deliverable';
 import type { RichDetails } from './details';
-import type { CustomAsset, DocumentChange, DocumentDataClient, LiveContext } from './live-data';
+import type { DocumentChange, DocumentDataClient, LiveContext } from './live-data';
+
+const ASSET_READ_MS = 5 * 60_000;
 
 /** One mounted view owns generations, aborts, parameters and its event subscription. */
 export function startLiveData(options: {
@@ -264,17 +266,40 @@ export function startLiveData(options: {
     if (!response.ok) throw new Error('The custom view source is unavailable.');
     return (await response.json()).source;
   };
-  context.customAsset = async artifactId => {
-    let asset: CustomAsset;
-    if (options.client) {
-      if (!options.client.customAsset) throw new Error('Custom block assets are unavailable.');
-      asset = await options.client.customAsset(artifactId);
-    } else {
-      const response = await fetch(scoped(`${endpoint}/custom-assets/${encodeURIComponent(artifactId)}`), { credentials: 'same-origin' });
-      if (!response.ok) throw new Error('A custom view asset is unavailable.');
-      asset = await response.json();
+  // A view may ask for hundreds of assets at once; reads past the link's rate budget wait for
+  // it (Retry-After, else a few seconds) instead of failing the asset.
+  // Reads and their waits stop when the requesting block or the viewer goes away, so they never
+  // spend the next view's budget. One stalled transfer fails after ASSET_READ_MS instead of
+  // holding the view's other assets.
+  const assetReads = new AbortController();
+  const throttled = (status: unknown, retryAfter: unknown) =>
+    status === 429 ? Math.min(60, Math.max(1, Number(retryAfter) || 3)) * 1000 : null;
+  context.customAsset = async (artifactId, owner) => {
+    const stopped = AbortSignal.any([assetReads.signal, owner]);
+    for (;;) {
+      stopped.throwIfAborted();
+      const signal = AbortSignal.any([stopped, AbortSignal.timeout(ASSET_READ_MS)]);
+      let wait: number | null;
+      if (options.client) {
+        if (!options.client.customAsset) throw new Error('Custom block assets are unavailable.');
+        try {
+          return await options.client.customAsset(artifactId, signal);
+        } catch (error) {
+          const { status, retryAfter } = error as { status?: unknown; retryAfter?: unknown };
+          wait = throttled(status, retryAfter);
+          if (wait === null) throw error;
+        }
+      } else {
+        const response = await fetch(scoped(`${endpoint}/custom-assets/${encodeURIComponent(artifactId)}`), { credentials: 'same-origin', signal });
+        if (response.ok) return response.blob();
+        wait = throttled(response.status, response.headers.get('Retry-After'));
+        if (wait === null) throw new Error('A custom view asset is unavailable.');
+      }
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, wait);
+        stopped.addEventListener('abort', () => { clearTimeout(timer); reject(stopped.reason); }, { once: true });
+      });
     }
-    return `data:${asset.mime_type};base64,${asset.data}`;
   };
   // Fetched once per shown revision, only when a reader opens a chart's provenance.
   let artifacts: { id: string; value: Promise<Record<string, string>> } | null = null;
@@ -344,6 +369,7 @@ export function startLiveData(options: {
     context.refresh = undefined;
     context.showPage = undefined;
     context.customSource = undefined;
+    assetReads.abort();
     context.customAsset = undefined;
     context.sourceArtifacts = undefined;
   };

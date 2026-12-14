@@ -132,6 +132,44 @@ httpd.serve_forever()
         XCTAssertTrue(blocked.contains { $0.contains("custom-frame-other") })
     }
 
+    /// The view runs untrusted code: a frame it creates must not load, whatever the frame's
+    /// document. In this WebKit its own script (listed in its policy) runs, an inline handler does not.
+    func testACustomViewCannotLoadAFrameOfItsOwn() async throws {
+        let host = try await openHost()
+        var rejected = 0
+        host.onNativeAction = { if case .childNavigationRejected = $0 { rejected += 1 } }
+        let report = try await run(host, """
+            const CHANNEL = 'cognis-custom/1';
+            const view = document.createElement('iframe');
+            view.setAttribute('sandbox', 'allow-scripts');
+            const heights = [];
+            const resized = new Promise(resolve => {
+              const timer = setTimeout(resolve, 10000);
+              addEventListener('message', event => {
+                const message = event.data;
+                if (event.source !== view.contentWindow || !message || message.channel !== CHANNEL) return;
+                if (message.type === 'ready') view.contentWindow.postMessage({
+                  channel: CHANNEL, type: 'init', instance: 'native-test',
+                  state: { data: null, params: {}, status: 'fresh', error: null, can_act: false },
+                  theme: { mode: 'light', tokens: {} }, actions: {}, assets: [], libraries: [],
+                  source: '<iframe srcdoc="<p>nested</p>"></iframe><img src="data:," onerror="cognis.resize(300)">'
+                    + '<script>cognis.resize(91); const made = document.createElement("iframe");'
+                    + ' made.srcdoc = "<p>created</p>"; document.body.append(made);</scr' + 'ipt>',
+                }, '*');
+                if (message.type === 'resize') { heights.push(message.height); clearTimeout(timer); resolve(); }
+              });
+            });
+            view.src = '/api/v1/deliverables/custom-frame';
+            document.body.append(view);
+            await resized;
+            await new Promise(resolve => setTimeout(resolve, 800));
+            return JSON.stringify({ heights });
+            """)
+        XCTAssertEqual(report["heights"] as? [Int], [91], "The view's script ran and its inline handler did not")
+        // Both frames the view made, from its markup and from its script, were refused natively.
+        XCTAssertGreaterThanOrEqual(rejected, 2, "The view's own frames were refused")
+    }
+
     /// Live providers: run with COGNIS_LIVE_PROVIDER_TESTS=1 when network access is expected.
     func testVideoPlayersPlay() async throws {
         guard ProcessInfo.processInfo.environment["COGNIS_LIVE_PROVIDER_TESTS"] == "1" else {

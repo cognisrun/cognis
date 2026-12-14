@@ -22,14 +22,16 @@
   $: children = blockChildren(block);
   $: tags = heroBadges(block.badges ?? block.tags);
   $: media = blockMedia(block);
-  $: hasMedia = Boolean(media);
+  // An `aside` image sits beside the title on a wide screen and is hidden on a phone; any other hero image is the background.
+  $: aside = Boolean(media) && (media as Record<string, unknown>).placement === 'aside';
+  $: hasMedia = Boolean(media) && !aside;
   // Only the document's own title block is tagged with a heading level (1 on its own page, 2 inside a host).
   $: lead = block.__document_heading_level === 1 || block.__document_heading_level === 2 ? $titleIcon : null;
   // Persisted authored dashboards also use `dek` for the hero summary.
   $: subtitle = blockText(block, 'subtitle') || blockText(block, 'dek');
 </script>
 
-<section class="rich-hero" class:has-media={hasMedia} data-rich-block-type="hero">
+<section class="rich-hero" class:has-media={hasMedia} class:has-aside={aside} data-rich-block-type="hero">
   {#if hasMedia}
     <!-- A hero image (e.g. an agent-generated banner) renders as a
          full-bleed background behind the identity block, with a legibility
@@ -48,4 +50,9 @@
     {#if subtitle}<p class="rich-lede">{@html renderInlineMarkdown(subtitle)}</p>{/if}
     {#if children.length > 0}<div class="rich-stack"><RichBlockList blocks={children} {sources} {mediaUrlFor} /></div>{/if}
   </div>
+  {#if aside}
+    <div class="rich-hero-aside">
+      <RichMedia {media} fallbackAlt={blockTitle(block)} {mediaUrlFor} placementOverride="cover" loading="eager" displayWidth={640} />
+    </div>
+  {/if}
 </section>

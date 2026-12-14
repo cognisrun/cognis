@@ -15,6 +15,7 @@
   import type { TimelineScope } from '$lib/chat-v2/types';
   import DeferredPrivateView from './ui/DeferredPrivateView.svelte';
   import { feedbackDiffViewer } from './feedback/diff-viewer-definition';
+  import { packagePlanCard } from './packages/plan-card-definition';
   import LiveDots from '$lib/components/LiveDots.svelte';
   import MessageAttachments from '$lib/components/MessageAttachments.svelte';
   import TodoProgressPopover from '$lib/components/TodoProgressPopover.svelte';
@@ -25,7 +26,7 @@
   import { highlightToolOutput, inferLanguageFromPath, isReadToolName, pathFromToolArguments } from '$lib/syntax/tool-output';
   import { formatAbsoluteTime, formatCompactTime } from '$lib/time';
   import { canOpenToolOutput, toolOutputOpenLabel } from '$lib/tool-output-status';
-  import { delegationToolCallDisplayTitle, managedConversationStatusIsRunning, managedConversationToolPresentation, memoryToolPresentation, nativeInspectionToolPresentation, skillLoadDisplayName, stepTodoWriteStatusSummary, toolOutputHelperPresentation, webToolPresentation, workflowToolPresentation } from '$lib/tool-call-summary';
+  import { delegationToolCallDisplayTitle, managedConversationStatusIsRunning, managedConversationToolPresentation, memoryToolPresentation, nativeInspectionToolPresentation, packagePlanToolPresentation, skillLoadDisplayName, stepTodoWriteStatusSummary, toolOutputHelperPresentation, webToolPresentation, workflowToolPresentation } from '$lib/tool-call-summary';
   import { formatStepQuestionResponse, normalizeStepQuestionAnswers, normalizeStepQuestions, type StepQuestionAnswer } from '$lib/tool-call-question-set';
   import { formatPatchPreparationProgressLabel, shouldShowPatchPreparationProgress } from '$lib/tool-call-progress';
   import { displayToolName } from '$lib/tools-display';
@@ -376,6 +377,10 @@
 
   function isRichNativeInspectionTool(): boolean {
     return nativeInspectionToolPresentation(item) !== null;
+  }
+
+  function isRichPackagePlan(): boolean {
+    return packagePlanToolPresentation(item) !== null;
   }
 
   function isRichWebTool(): boolean {
@@ -1538,6 +1543,11 @@
               {/if}
             </div>
           {/if}
+        {:else if isRichPackagePlan()}
+          {@const packagePlan = packagePlanToolPresentation(item)}
+          {#if packagePlan}
+            <DeferredPrivateView definition={packagePlanCard} viewProps={{ planId: packagePlan.planId }} label="package plan" />
+          {/if}
         {:else if isRichNativeInspectionTool()}
           {@const nativePresentation = nativeInspectionToolPresentation(item)}
           {#if nativePresentation}
@@ -2289,7 +2299,7 @@
           </div>
         {/if}
 
-        {#if !detailsContent && (!hasDiffs() || rawExpanded) && !isBashTool() && !isDelegateTool() && !isRichWorkflowTool() && !isRichToolOutputHelper() && !isRichMemoryTool() && !isRichManagedConversationTool() && !isRichNativeInspectionTool() && !isRichWebTool()}
+        {#if !detailsContent && (!hasDiffs() || rawExpanded) && !isBashTool() && !isDelegateTool() && !isRichWorkflowTool() && !isRichToolOutputHelper() && !isRichMemoryTool() && !isRichManagedConversationTool() && !isRichNativeInspectionTool() && !isRichWebTool() && !isRichPackagePlan()}
           {#if item.arguments && Object.keys(item.arguments).length > 0}
             {@const inputText = formattedArguments}
             {@const inputData = formattedArgumentsData}

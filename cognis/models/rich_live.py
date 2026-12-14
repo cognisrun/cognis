@@ -7,6 +7,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from cognis.rendering.rich_pages import is_query_gallery
+
 
 def _validate_genealogy(block_type: str, fields: dict[str, Any]) -> None:
     from cognis.models.rich_genealogy import validate_rows
@@ -22,6 +24,12 @@ def _validate_map(block_type: str, fields: dict[str, Any]) -> None:
 
 def _validate_calendar(block_type: str, fields: dict[str, Any]) -> None:
     from cognis.models.rich_calendar import validate_rows
+
+    validate_rows(block_type, fields)
+
+
+def _validate_gallery(block_type: str, fields: dict[str, Any]) -> None:
+    from cognis.models.rich_gallery import validate_rows
 
     validate_rows(block_type, fields)
 
@@ -55,6 +63,22 @@ LIVE_BLOCKS = {
     "person_grid": LiveBlock(("people",), _GENEALOGY_PHOTOS, ("open_param",), _validate_genealogy),
     "photo_grid": LiveBlock(("photos",), _GENEALOGY_PHOTOS, ("open_param",), _validate_genealogy),
 }
+# Contracts of every block whose rows stay in the live viewer: the live-only blocks above
+# plus the data form of a gallery (`items` from a bind or query; see `is_live_block`).
+LIVE_FORMS = {
+    **LIVE_BLOCKS,
+    "gallery": LiveBlock(("items",), {"items": "image"}, (), _validate_gallery),
+}
+
+
+def is_live_block(block: dict[str, Any]) -> bool:
+    """Whether a block's evaluated rows stay in the live viewer.
+
+    A gallery is live only in its data form; authored galleries hold figure blocks.
+    """
+    if block.get("type") == "gallery":
+        return is_query_gallery(block)
+    return block.get("type") in LIVE_BLOCKS
 
 
 def crop_region(value: Any) -> list[float]:
@@ -71,7 +95,7 @@ def crop_region(value: Any) -> list[float]:
 
 def check_photo_crops(block_type: str, fields: dict[str, Any]) -> None:
     """Check each photo column's optional ``<column>_crop``; raise ValueError when invalid."""
-    for name, column in LIVE_BLOCKS[block_type].photo_columns.items():
+    for name, column in LIVE_FORMS[block_type].photo_columns.items():
         rows = fields.get(name)
         if not isinstance(rows, list):
             continue
@@ -86,7 +110,7 @@ def check_photo_crops(block_type: str, fields: dict[str, Any]) -> None:
 def photo_refs(block_type: str, fields: dict[str, Any]) -> set[str]:
     """Return photo artifact references in evaluated live-only fields."""
     refs: set[str] = set()
-    for name, column in LIVE_BLOCKS[block_type].photo_columns.items():
+    for name, column in LIVE_FORMS[block_type].photo_columns.items():
         rows = fields.get(name)
         if isinstance(rows, list):
             refs.update(
@@ -101,7 +125,7 @@ def photo_refs(block_type: str, fields: dict[str, Any]) -> set[str]:
 
 def without_ungranted_photos(block_type: str, fields: dict[str, Any], granted: set[str]) -> None:
     """Clear photo references not covered by the document's purpose grant."""
-    for name, column in LIVE_BLOCKS[block_type].photo_columns.items():
+    for name, column in LIVE_FORMS[block_type].photo_columns.items():
         rows = fields.get(name)
         if isinstance(rows, list):
             for row in rows:

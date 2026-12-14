@@ -12,6 +12,7 @@
     selectedAgentProfileId = $bindable(''),
     selectedAgentProfileMode = $bindable(null),
     projects = [],
+    lockedProject = null,
     selectedProjectId = $bindable(''),
     title = 'New chat',
     description = 'Choose the primary agent for the new conversation.',
@@ -29,6 +30,8 @@
     selectedAgentProfileId?: string;
     selectedAgentProfileMode?: 'auto' | 'default' | null;
     projects?: Project[];
+    /** The chat starts in this project and the person cannot change it; the caller lists only agents that work in it. */
+    lockedProject?: Pick<Project, 'project_id' | 'name'> | null;
     selectedProjectId?: string;
     title?: string;
     description?: string;
@@ -64,6 +67,10 @@
   // agent changes to one that works everywhere.
   let forcedProjectId = '';
   $effect(() => {
+    if (lockedProject) {
+      selectedProjectId = lockedProject.project_id;
+      return;
+    }
     if (projectOnlyIds.length > 0) {
       if (!projectOnlyIds.includes(selectedProjectId)) {
         selectedProjectId = projectOnlyIds[0] ?? '';
@@ -119,7 +126,12 @@
           help={profileOnly ? '' : 'Auto selects once at startup and keeps the default unless confident. Default skips classification; named profiles are explicit selections.'}
         />
       </div>
-      {#if projects.length > 0 && !profileOnly}
+      {#if lockedProject && !profileOnly}
+        <div class="mt-4 space-y-1" data-testid="new-chat-project">
+          <p class="text-sm font-medium text-foreground">Project</p>
+          <p class="text-sm text-secondary [overflow-wrap:anywhere]">{lockedProject.name}</p>
+        </div>
+      {:else if projects.length > 0 && !profileOnly}
         <div class="mt-4" data-testid="new-chat-project">
           <ProjectSelect
             projects={projectChoices}

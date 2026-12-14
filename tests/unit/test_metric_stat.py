@@ -105,16 +105,17 @@ def test_markdown_keeps_a_zero_delta_that_a_detail_explains() -> None:
         payload, title="Stats", full_view_link=None, deliverable_id="dlv_x", fallback_text=""
     )
 
-    assert "**M: 10 — 0 (No change since Monday)**" in markdown
+    assert "**M: 10 — ● 0 (No change since Monday)**" in markdown
 
 
-def test_existing_metric_renders_unchanged() -> None:
+def test_a_text_delta_keeps_its_plain_markup_and_a_bare_number_gains_an_arrow() -> None:
     payload = _payload({"value": 3, "delta": 1.0}, {"value": 4, "delta": "+1 vs last week"})
 
     html = render_standalone_html(_row(rich_payload=payload))
 
-    assert '<p class="metric-delta">1.0</p>' in html
     assert '<p class="metric-delta">+1 vs last week</p>' in html
+    assert '<p class="metric-delta">1.0</p>' not in html
+    assert "\u25b2" in html and "+1" in html
     assert "metric-sparkline" not in html.split("<style")[0] + html.split("</style>")[-1]
 
 
@@ -122,12 +123,10 @@ def test_existing_metric_renders_unchanged() -> None:
     ("fields", "reason"),
     [
         ({"delta": 1, "delta_unit": "km"}, "invalid_metric_delta_unit"),
-        ({"delta": 1, "delta_polarity": "lower_is_better"}, "invalid_metric_delta_polarity"),
         (
             {"delta": 1, "delta_unit": "value", "delta_polarity": "up"},
             "invalid_metric_delta_polarity",
         ),
-        ({"delta": 1, "delta_decimals": 2}, "invalid_metric_delta_decimals"),
         ({"delta_detail": {"text": "x"}}, "invalid_metric_delta_detail"),
         ({"sparkline": {"x": 1, "y": 2}}, "invalid_metric_sparkline"),
         ({"sparkline": [{"x": "a", "y": "1"}]}, "invalid_metric_sparkline"),

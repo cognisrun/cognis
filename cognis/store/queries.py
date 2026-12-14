@@ -95,6 +95,7 @@ from cognis.store.models import (
     ModelRouting,
     NativeSession,
     NotificationRow,
+    PackageAudienceRow,
     ProjectGrantRow,
     ProjectRow,
     ProjectSourceRow,
@@ -106,6 +107,7 @@ from cognis.store.models import (
     Setting,
     SkillAssetRow,
     SkillRow,
+    SkillShareRow,
     SkillVersionRow,
     StepRun,
     SystemAgentOverride,
@@ -613,8 +615,12 @@ async def disable_user(
     return user
 
 
-async def lock_user(session: AsyncSession, email: str) -> User | None:
-    """Read a user under a row lock that serializes account state changes."""
+async def lock_user(session: AsyncSession, email: str, *, no_key: bool = False) -> User | None:
+    """Read a user under a row lock that serializes account state changes.
+
+    ``no_key`` takes PostgreSQL's ``FOR NO KEY UPDATE``: it still waits for and
+    blocks a purge, but not foreign-key checks of rows that reference the user.
+    """
     if session.get_bind().dialect.name == "sqlite":
         # SQLite ignores FOR UPDATE; take its writer lock before reading.
         await session.execute(
@@ -623,7 +629,7 @@ async def lock_user(session: AsyncSession, email: str) -> User | None:
     user: User | None = await session.scalar(
         select(User)
         .where(User.email == email)
-        .with_for_update()
+        .with_for_update(key_share=no_key)
         .execution_options(populate_existing=True)
     )
     return user
@@ -1935,6 +1941,44 @@ async def list_projects_for_user(
     return list(result.scalars().all())
 
 
+async def lock_skill(session: AsyncSession, skill_id: str) -> SkillRow | None:
+    """Read a skill under a row lock that serializes changes to its shares."""
+    if session.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE; take its writer lock before reading. The
+        # explicit updated_at keeps its onupdate from touching the row.
+        await session.execute(
+            update(SkillRow)
+            .where(SkillRow.skill_id == skill_id)
+            .values(updated_at=SkillRow.updated_at)
+        )
+    skill: SkillRow | None = await session.scalar(
+        select(SkillRow)
+        .where(SkillRow.skill_id == skill_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return skill
+
+
+async def lock_project(session: AsyncSession, project_id: str) -> ProjectRow | None:
+    """Read a project under a row lock that serializes deletion with new skill shares."""
+    if session.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE; take its writer lock before reading. The
+        # explicit updated_at keeps its onupdate from touching the row.
+        await session.execute(
+            update(ProjectRow)
+            .where(ProjectRow.project_id == project_id)
+            .values(updated_at=ProjectRow.updated_at)
+        )
+    project: ProjectRow | None = await session.scalar(
+        select(ProjectRow)
+        .where(ProjectRow.project_id == project_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return project
+
+
 async def update_project(
     session: AsyncSession, project_id: str, **fields: Any
 ) -> ProjectRow | None:
@@ -1950,6 +1994,60 @@ async def update_project(
         "avatar_url",
         "status",
     }
+    if fields.get("status") == "deleted" and row.status != "deleted":
+        # A deleted project's skill shares are revoked, not left to dangle. The
+        # row lock first waits for a share being added to this project to commit.
+        # Its app audiences end through the package removal path first: under their
+        # fences, which come before the project row (fence, then project), and
+        # refused (PackageError 409 in_use) while a setup still needs one.
+        from cognis.core.packages.audiences import end_audiences
+        from cognis.core.packages.planner import PackageError
+
+        class _Grew(Exception):
+            pass
+
+        def live_audiences() -> Any:
+            return select(PackageAudienceRow).where(
+                PackageAudienceRow.audience_type == "project",
+                PackageAudienceRow.audience_ref == project_id,
+                PackageAudienceRow.removed_at.is_(None),
+            )
+
+        # An install (fence, then project lock) can commit an audience after the
+        # enumeration and before the project lock. Its fence cannot be taken after the
+        # project lock, so recheck under the lock and retry from a savepoint whose
+        # rollback releases the locks taken in it. Installs after the lock see the
+        # deleted project and refuse.
+        if session.get_bind().dialect.name == "sqlite":
+            # The legacy SQLite driver has not begun a transaction for the reads so
+            # far, so releasing the first savepoint would commit it. Lock the project
+            # first: its write begins the transaction that every step below joins.
+            # SQLite serializes writers, so no install can interleave after it.
+            await lock_project(session, project_id)
+        for _attempt in range(3):
+            try:
+                async with session.begin_nested():
+                    audiences = list(await session.scalars(live_audiences()))
+                    await end_audiences(session, audiences)
+                    await lock_project(session, project_id)
+                    if list(await session.scalars(live_audiences())):
+                        raise _Grew
+                break
+            except _Grew:
+                continue
+        else:
+            raise PackageError(
+                409, "project_busy", "Apps are being added to this project. Try again."
+            )
+        await session.execute(
+            update(SkillShareRow)
+            .where(
+                SkillShareRow.audience_type == "project",
+                SkillShareRow.audience_id == project_id,
+                SkillShareRow.revoked_at.is_(None),
+            )
+            .values(revoked_at=_utcnow())
+        )
     for key, value in fields.items():
         if key == "metadata":
             row.metadata_json = value
@@ -8324,15 +8422,26 @@ async def create_deliverable(
     published_owner_email: str | None = None,
     supersedes_deliverable_id: str | None = None,
     project_id: str | None = None,
+    execution_agent_id: str | None = None,
 ) -> DeliverableRow:
     """Create a new versioned deliverable for a step or conversation scope.
 
     ``supersedes_deliverable_id`` makes the new row the next revision of that
     deliverable's lineage. Callers own access authorization for the target;
     this function enforces linear history and keeps the target payload.
+
+    A document a person publishes outside any conversation or step has neither
+    scope: ``published_owner_email`` is its author and owner, and the explicit
+    ``execution_agent_id`` its owner agent (callers validate it).
     """
 
-    if bool(step_run_id) == bool(conversation_id):
+    human_publication = (
+        step_run_id is None
+        and conversation_id is None
+        and published_owner_email is not None
+        and execution_agent_id is not None
+    )
+    if bool(step_run_id) == bool(conversation_id) and not human_publication:
         raise ValueError("deliverable must have exactly one owner scope")
     if artifact_store is None:
         raise ValueError("deliverable storage requires an artifact store")
@@ -8506,7 +8615,7 @@ async def create_deliverable(
         )
 
     content_owner_email = published_owner_email
-    content_owner_agent_id = None
+    content_owner_agent_id = execution_agent_id if human_publication else None
     if step_run_id is not None:
         from cognis.core.content_refs import task_for_step_run
 
@@ -8524,7 +8633,9 @@ async def create_deliverable(
             if creator_session is not None and creator_session.user_email == content_owner_email:
                 content_owner_agent_id = creator_session.agent_id
     author_email = media_owner_email or content_owner_email
-    author_agent_id = media_accessor_agent_id or content_owner_agent_id
+    author_agent_id = (
+        None if human_publication else media_accessor_agent_id or content_owner_agent_id
+    )
     if session_id:
         author_session = await session.get(Session, session_id)
         if author_session is not None and author_session.user_email == author_email:
@@ -9916,21 +10027,13 @@ async def get_latest_schedule_task_runs(
 # --- Skills ---
 
 
-async def list_skills(session: AsyncSession, owner_email: str | None = None) -> list[SkillRow]:
-    """List all skills, optionally filtered by owner."""
-    stmt = select(SkillRow).order_by(SkillRow.name)
-    if owner_email is not None:
-        stmt = stmt.where(
-            sa.or_(SkillRow.owner_email == owner_email, SkillRow.owner_email.is_(None))
-        )
-    result = await session.execute(stmt)
-    return list(result.scalars().all())
-
-
 async def get_skill(session: AsyncSession, skill_id: str) -> SkillRow | None:
     """Get a skill by ID."""
     result = await session.execute(select(SkillRow).where(SkillRow.skill_id == skill_id))
     return result.scalar_one_or_none()
+
+
+PACKAGE_SKILL_PREFIX = "pkg."
 
 
 async def create_skill(
@@ -9948,8 +10051,15 @@ async def create_skill(
     is_system: bool = False,
     source: str = "db",
     owner_email: str | None = None,
+    package_id: str | None = None,
 ) -> SkillRow:
-    """Create a skill record."""
+    """Create a skill record.
+
+    The ``pkg.`` ID prefix is reserved for skills an instance package installs
+    (``package_id`` set); every other creation and import path is refused.
+    """
+    if (skill_id or "").casefold().startswith(PACKAGE_SKILL_PREFIX) and package_id is None:
+        raise ValueError("skill IDs starting with pkg. are reserved for app skills")
     row = SkillRow(
         skill_id=skill_id or f"skill_{uuid.uuid4().hex[:12]}",
         name=name,
@@ -9963,6 +10073,7 @@ async def create_skill(
         is_system=is_system,
         source=source,
         owner_email=owner_email,
+        package_id=package_id,
     )
     session.add(row)
     await session.flush()
@@ -10061,15 +10172,19 @@ async def delete_skill(
 async def get_skill_scoped(
     session: AsyncSession, skill_id: str, *, owner_email: str | None = None
 ) -> SkillRow | None:
-    """Get a skill by ID with owner scoping.
+    """Look up a skill for a mutation by ``owner_email``.
 
     Returns the skill only if it belongs to the given owner or is global
-    (owner_email is None).  This fixes the original unscoped get_skill.
+    (owner_email is None), so mutation callers can refuse global skills with a
+    specific error. Shares never make a skill mutable, and skills installed
+    from a package are read-only for everyone, so neither is returned; readers
+    use ``cognis.core.skill_access`` instead.
     """
     stmt = select(SkillRow).where(SkillRow.skill_id == skill_id)
     if owner_email is not None:
         stmt = stmt.where(
-            sa.or_(SkillRow.owner_email == owner_email, SkillRow.owner_email.is_(None))
+            sa.or_(SkillRow.owner_email == owner_email, SkillRow.owner_email.is_(None)),
+            SkillRow.package_id.is_(None),
         )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()

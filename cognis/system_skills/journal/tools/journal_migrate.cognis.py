@@ -8,7 +8,8 @@
 # Plans on the current head and commits with expected = that head, so a concurrent write \
 # makes it fail instead of mixing revisions. The batch ends with error() when item counts \
 # per kind and state, events, checks or chat state differ. Workflows and schedules are \
-# not touched; run journal_setup afterwards. dry_run runs the whole batch without \
+# not touched; adopt the journal in the Journal app afterwards. dry_run runs the whole \
+# batch without \
 # publishing and reports the counts."""
 # side_effects = true
 # tools = ["builtin:data_sql"]

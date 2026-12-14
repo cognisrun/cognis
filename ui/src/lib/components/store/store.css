@@ -1,0 +1,214 @@
+/*
+ * Store and app surfaces. The chrome uses theme tokens only. Listing art (banners, the hero, the accent fallback)
+ * is the app's own colour from store-art.ts: it stays the same in every theme family and in light and dark, and its
+ * ink (white or near-black) is chosen for contrast against it, never from the theme.
+ */
+:root {
+  --art-ink-light: 255 255 255;
+  --art-ink-dark: 21 24 29;
+}
+
+.store-art {
+  --art-ink: var(--art-ink-light);
+  /* Ghost fills move the art away from the ink, so text on them has at least the contrast of text on the art. */
+  --art-veil: 0 0 0;
+  background: var(--art-bg);
+  color: rgb(var(--art-ink));
+}
+.store-art[data-ink='dark'] { --art-ink: var(--art-ink-dark); --art-veil: 255 255 255; }
+
+/* A pill action on listing art: ink fill with the art colour as text, or a translucent ghost. */
+.store-art-pill {
+  display: inline-flex;
+  min-height: 2.5rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  padding: 0 1.25rem;
+  font-size: .9375rem;
+  font-weight: 600;
+  background: rgb(var(--art-ink));
+  color: var(--art-bg);
+  transition: opacity .15s;
+}
+.store-art-pill:hover { opacity: .9; }
+.store-art-pill.ghost { background: rgb(var(--art-veil) / .2); color: rgb(var(--art-ink)); }
+.store-art :focus-visible { outline: 2px solid rgb(var(--art-ink)); outline-offset: 2px; }
+.store-art-tag {
+  display: inline-flex;
+  width: fit-content;
+  min-height: 1.625rem;
+  align-items: center;
+  border-radius: 999px;
+  padding: 0 .7rem;
+  font-size: .8125rem;
+  font-weight: 600;
+  background: rgb(var(--art-veil) / .2);
+}
+
+/* A pill action in the chrome: Get, Update, Open on cards and the product page. */
+.store-pill {
+  display: inline-flex;
+  min-height: 2rem;
+  min-width: 4.5rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  padding: 0 1rem;
+  font-size: .875rem;
+  font-weight: 650;
+  /* Same composition as Tailwind's bg-accent-subtle and text-accent: a palette may make the tint translucent and the text lighter. */
+  background: rgb(var(--color-accent-subtle) / var(--alpha-accent-subtle, 1));
+  color: rgb(var(--text-accent, var(--color-accent)));
+  white-space: nowrap;
+}
+.store-pill:hover { background: rgb(var(--color-accent) / .18); }
+.store-pill:focus-visible { outline: 2px solid rgb(var(--color-accent)); outline-offset: 2px; }
+.store-pill.strong { background: rgb(var(--color-accent)); color: rgb(var(--color-on-accent)); }
+.store-pill.strong:hover { background: rgb(var(--color-accent-hover)); }
+.store-pill.large { min-height: 2.75rem; padding: 0 1.75rem; font-size: 1rem; }
+.store-pill[aria-disabled='true'] { background: rgb(var(--color-inset)); color: rgb(var(--color-muted)); }
+@media (pointer: coarse) { .store-pill { min-height: 2.75rem; } }
+
+/* App icons sit on a soft shadow like a home screen. */
+.store-icon { box-shadow: 0 .4rem .9rem -.5rem rgb(var(--color-scrim) / .45); }
+
+/* Hero: text on the art colour, the banner beside it (below it on a phone). */
+.store-hero {
+  position: relative;
+  display: grid;
+  min-height: 18.75rem;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
+  overflow: hidden;
+  border-radius: 1.5rem;
+}
+.store-hero-text {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  justify-content: center;
+  gap: .75rem;
+  padding: 2.25rem 1.5rem 2.25rem 2.5rem;
+}
+.store-hero-title {
+  margin: 0;
+  font-size: 2.5rem;
+  font-weight: 650;
+  letter-spacing: -.03em;
+  line-height: 1.05;
+  overflow-wrap: anywhere;
+}
+.store-hero-tagline { margin: 0; max-width: 24em; font-size: 1.0625rem; opacity: .9; }
+.store-hero-art { position: relative; min-width: 0; }
+.store-hero-art img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  /* Banners put their art on the right; the hero text already names the app. */
+  object-position: right center;
+  /* The banner's edge meets the text's colour without a seam. */
+  mask-image: linear-gradient(to right, transparent, black 14%);
+}
+.store-hero-icon { display: grid; height: 100%; place-items: center; }
+@media (max-width: 639px) {
+  .store-hero { grid-template-columns: minmax(0, 1fr); min-height: 0; }
+  .store-hero-text { padding: 1.5rem 1.375rem 1.25rem; }
+  .store-hero-title { font-size: 2rem; }
+  .store-hero-tagline { font-size: 1rem; }
+  /* A banner below the text would repeat the name it carries at full width; the card below shows it. */
+  .store-hero-art:has(img) { display: none; }
+  .store-hero-icon { padding: 1.5rem 0; }
+}
+
+/* Banner cards: a 16:10 crop of the banner, or the art colour with the icon. */
+.store-card-banner { display: block; aspect-ratio: 16 / 10; overflow: hidden; }
+.store-card-banner img { width: 100%; height: 100%; object-fit: cover; }
+.store-card-banner .store-hero-icon { padding: 0; }
+
+/* A row of cards: a grid on wide screens, a swipe row at 84 % width on a phone. */
+.store-card-row { display: grid; gap: 1.125rem; grid-template-columns: repeat(auto-fill, minmax(17.5rem, 1fr)); }
+@media (max-width: 639px) {
+  .store-card-row {
+    display: flex;
+    margin-inline: -1rem;
+    padding-inline: 1rem;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: x mandatory;
+    scroll-padding-inline: 1rem;
+    scrollbar-width: none;
+  }
+  .store-card-row > li { flex: 0 0 84%; scroll-snap-align: start; }
+}
+
+/* Phone panels and the desktop capture on the product page. */
+.store-shots {
+  display: flex;
+  gap: 1rem;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  align-items: flex-start;
+  scroll-snap-type: x mandatory;
+  padding-bottom: .5rem;
+}
+.store-shots > li { flex: none; scroll-snap-align: start; }
+/* A card is as tall as its image: the image sets its own ratio (inline, from its natural size once loaded). */
+.store-shot { display: block; overflow: hidden; border-radius: 1.375rem; background: rgb(var(--color-inset)); box-shadow: var(--store-card-shadow); }
+.store-shot img { display: block; width: 100%; height: auto; }
+.store-shot-phone { width: 14.75rem; }
+/* A desktop capture sits in a 16:10 frame and is shown whole. */
+.store-shot-wide { width: 36rem; aspect-ratio: 16 / 10; }
+.store-shot-wide img { height: 100%; object-fit: contain; }
+.store-shot-computer { width: 100%; }
+/* On a narrow screen the strip holds only the phone panels; desktop captures follow it as full-width figures. */
+@media (max-width: 699px) {
+  .store-shot-phone { width: 14.5rem; }
+  .store-shots > li[data-shape='wide'], .store-shots-wide-only { display: none; }
+}
+@media (min-width: 700px) {
+  .store-shots-computer { display: none; }
+}
+
+/* Facts strip: four facts in sans, divided by the separator. */
+.store-facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-block: 1px solid rgb(var(--color-separator)); }
+.store-facts > div { min-width: 0; padding: .75rem 1rem; text-align: center; }
+.store-facts > div + div { border-left: 1px solid rgb(var(--color-separator)); }
+@media (max-width: 639px) { .store-facts > div { padding: .625rem .375rem; } }
+
+/* "What you get" from the README: its list items become cards, two to a row on wide screens. */
+.store-what-you-get ul {
+  display: grid;
+  gap: .75rem;
+  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.store-what-you-get li {
+  margin: 0;
+  padding: .875rem 1rem;
+  border: 1px solid rgb(var(--color-separator));
+  border-radius: 1rem;
+  background: rgb(var(--color-surface));
+  box-shadow: var(--store-card-shadow);
+}
+.store-what-you-get li::marker { content: none; }
+.store-what-you-get li strong { color: rgb(var(--color-foreground)); }
+
+:root { --store-card-shadow: 0 1px 2px rgb(var(--color-scrim) / .06), 0 .5rem 1.5rem -1rem rgb(var(--color-scrim) / .35); }
+
+/* Paper is matte and compact: no lifted art, tighter hero and rows. */
+[data-theme-family='paper'][data-resolved-theme] {
+  --store-card-shadow: none;
+}
+[data-theme-family='paper'][data-resolved-theme] .store-hero { min-height: 15rem; border-radius: 1rem; }
+[data-theme-family='paper'][data-resolved-theme] .store-hero-text { padding-block: 1.75rem; }
+[data-theme-family='paper'][data-resolved-theme] .store-hero-title { font-size: 2.125rem; }
+[data-theme-family='paper'][data-resolved-theme] .store-card-row { gap: .875rem; }
+[data-theme-family='paper'][data-resolved-theme] .store-icon { box-shadow: none; }
+[data-theme-family='paper'][data-resolved-theme] .store-shot { border-radius: 1rem; }
+@media (max-width: 639px) {
+  [data-theme-family='paper'][data-resolved-theme] .store-hero-title { font-size: 1.75rem; }
+}

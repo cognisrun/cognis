@@ -98,7 +98,7 @@ export class PublicFeedbackClient {
       details: () => this.request('details'),
       definition: () => this.request('definition'),
       customSource: artifactId => this.request(`custom-sources/${encodeURIComponent(artifactId)}`),
-      customAsset: artifactId => this.request(`custom-assets/${encodeURIComponent(artifactId)}`),
+      customAsset: async (artifactId, signal) => (await this.response(`custom-assets/${encodeURIComponent(artifactId)}`, { signal })).blob(),
       watch: changed => {
         const abort = new AbortController();
         void (async () => {

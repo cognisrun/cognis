@@ -5,7 +5,7 @@
 -- [cleanup_chat], schema/guard.sql, schema/export.sql. Sections in brackets
 -- run only when the journal has the v1 chat tables. The batch commits with
 -- expected = the head the migration was planned on, so it applies to exactly
--- that revision or not at all. Checks stay custom rows here; journal_setup
+-- that revision or not at all. Checks stay custom rows here; journal_add_check
 -- turns a check into a recipe row when it is given that recipe for the id.
 -- Parameters: $owner_email (the journal owner), $agents (agent IDs: owners with
 -- these values become agent:<id>, other non-user owners ext:<name>),

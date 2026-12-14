@@ -696,5 +696,73 @@
       },
       "expected": ""
     }
+  ],
+  "value_parts": [
+    {
+      "value": 1425,
+      "unit": "suffix: EUR",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": [
+        "1,425",
+        " EUR"
+      ]
+    },
+    {
+      "value": 1425,
+      "unit": "currencyEUR",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": [
+        "€1,425",
+        ""
+      ]
+    },
+    {
+      "value": 1425,
+      "unit": "currencyCZK",
+      "number_format": {
+        "locale": "cs-CZ"
+      },
+      "expected": [
+        "1 425",
+        " Kč"
+      ]
+    },
+    {
+      "value": 12.5,
+      "unit": "percent",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": [
+        "12.5%",
+        ""
+      ]
+    },
+    {
+      "value": 52000,
+      "unit": "suffix: km",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": [
+        "52,000",
+        " km"
+      ]
+    },
+    {
+      "value": 42,
+      "unit": "none",
+      "number_format": {
+        "locale": "en-US"
+      },
+      "expected": [
+        "42",
+        ""
+      ]
+    }
   ]
 }

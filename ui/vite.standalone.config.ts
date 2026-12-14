@@ -71,6 +71,7 @@ const singleFile = (mode: string) => mode === 'offline' || mode === 'live';
 
 export default defineConfig(({ mode }) => ({
   base: singleFile(mode) ? './' : standaloneBase,
+  define: { __COGNIS_APPLE_BUNDLE__: false },
   // Offline publications deliberately include lazy renderers (Mermaid,
   // charts, markdown) in one script; the hosted entry retains its budget.
   plugins: singleFile(mode)

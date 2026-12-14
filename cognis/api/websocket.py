@@ -4938,7 +4938,10 @@ async def _handle_document_watch(
     message: dict[str, Any],
 ) -> None:
     from cognis.core.content_access import note_content_access
-    from cognis.core.deliverable_reads import readable_deliverables
+    from cognis.core.deliverable_reads import (
+        DeliverablePayloadUnavailable,
+        load_readable_document,
+    )
     from cognis.models.rich_data import WatchDocument
     from cognis.store.queries import get_deliverable_lineage_head
 
@@ -4955,33 +4958,34 @@ async def _handle_document_watch(
         )
         return
 
-    async def resolve() -> Any:
-        # Authorize only; DocumentWatches loads the revision's immutable declarations.
-        async with app.state.session_factory() as session:
-            rows = await readable_deliverables(
-                session,
-                [definition.deliverable_id],
+    async def read(deliverable_id: str) -> Any:
+        # The view's /data and /definition requests read with the same policy and accessor.
+        try:
+            return await load_readable_document(
+                app.state.session_factory,
+                app.state.artifact_store,
+                deliverable_id,
                 connection.user_email,
                 accessor_conversation_id=definition.accessor_conversation_id,
             )
-            if not rows:
-                return None
-            row = rows[definition.deliverable_id].row
-            if definition.mode == "follow":
+        except DeliverablePayloadUnavailable:
+            return None
+
+    async def resolve() -> Any:
+        row = await read(definition.deliverable_id)
+        if row is None:
+            return None
+        if definition.mode == "follow":
+            async with app.state.session_factory() as session:
                 head = await get_deliverable_lineage_head(
                     session, row.lineage_id or row.deliverable_id
                 )
-                if head is None:
+            if head is None:
+                return None
+            if head.deliverable_id != row.deliverable_id:
+                row = await read(head.deliverable_id)
+                if row is None:
                     return None
-                heads = await readable_deliverables(
-                    session,
-                    [head.deliverable_id],
-                    connection.user_email,
-                    accessor_conversation_id=definition.accessor_conversation_id,
-                )
-                if not heads:
-                    return None
-                row = heads[head.deliverable_id].row
         note_content_access("deliverable", row.deliverable_id, "person")
         return row
 

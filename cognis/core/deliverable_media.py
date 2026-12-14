@@ -23,7 +23,7 @@ from cognis.models.rich_actions import ACTION_FILE_MAX_BYTES
 from cognis.models.rich_data import BlockData, DeliverableDataResponse
 from cognis.models.rich_genealogy import document_refs, with_granted_documents
 from cognis.models.rich_live import (
-    LIVE_BLOCKS,
+    is_live_block,
     photo_refs,
     without_ungranted_photos,
 )
@@ -45,7 +45,15 @@ SVG_MIME_TYPE = "image/svg+xml"
 SAFE_RICH_ICON_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", SVG_MIME_TYPE})
 RICH_ICON_MAX_BYTES = 2 * 1024 * 1024
 RICH_SVG_ICON_MAX_BYTES = 64 * 1024
-_MEDIA_FIELDS = ("alt", "credit", "source_url", "role", "aspect_ratio", "focal_point")
+_MEDIA_FIELDS = (
+    "alt",
+    "credit",
+    "source_url",
+    "placement",
+    "role",
+    "aspect_ratio",
+    "focal_point",
+)
 
 
 def _media_error(
@@ -599,7 +607,7 @@ async def action_input_images(
 
 
 def image_purposes(payload: Any) -> set[str]:
-    """Image purposes a payload's image columns grant to every viewer."""
+    """Image purposes a payload's image columns and live blocks grant to every viewer."""
     if not isinstance(payload, dict):
         return set()
     return {
@@ -613,7 +621,7 @@ def image_purposes(payload: Any) -> set[str]:
     } | {
         block["image_purpose"]
         for block, _path in _document_blocks(payload)
-        if block.get("type") in LIVE_BLOCKS and isinstance(block.get("image_purpose"), str)
+        if is_live_block(block) and isinstance(block.get("image_purpose"), str)
     }
 
 
@@ -718,7 +726,7 @@ async def resolve_table_images(
     genealogy = []
     for block, media_path in _document_blocks(deliverable.rich_payload):
         path = media_path.removesuffix(".media")
-        if block.get("type") in LIVE_BLOCKS:
+        if is_live_block(block):
             evaluated = response.blocks.get(path)
             if evaluated is not None:
                 photos.update(photo_refs(block["type"], evaluated.fields))

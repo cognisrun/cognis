@@ -23,9 +23,9 @@ properties, or outings. Its required `points` binding or query returns rows
 with a unique `id`, `lat`, and `lon`; both coordinates may be null for an
 unlocated place. Optional `label`, `kind`, `detail`, and photo artifact ID
 columns enrich the popup. At most 10,000 rows are accepted. `kinds` supplies
-category labels, chart-hue colours and icons; `link` opens a declared text
-parameter from a row column. An `image_purpose` grants the owner's matching
-photos to every document reader.
+category labels, chart-hue colours and icons; `link` sets a declared text
+parameter or single-select enum parameter from a row column. An `image_purpose`
+grants the owner's matching photos to every document reader.
 
 Optional `add_action`, `move_action`, and `point_actions` use ordinary document
 actions. Add and move must map both `lat` and `lon` to number inputs; every
@@ -39,6 +39,29 @@ Maps use Cognis-proxied, cached OpenStreetMap tiles, never direct third-party
 browser requests; attribution is shown. Operators can set `COGNIS_MAP_TILE_URL`
 or disable tiles with an empty value. Exports contain the authored Markdown
 `fallback` or a static note, not map rows or a map image.
+
+## Picture galleries from data
+
+A `gallery` whose `items` is a query or binding shows each row as a large
+picture card: a 4:3 picture (a neutral placeholder when it is missing), a
+`badge` pill coloured by `tone` (`neutral`, `positive`, `warning`, `critical`,
+`info`), and the `title` and `caption` below. Rows return `image` (an artifact
+ID or null) and `title`; at most 1,000 rows are accepted. `image_purpose` is
+required and grants the document owner's raster images of that purpose to every
+reader, including share links, exactly like an image column; `action_input` is
+refused. With `link: {"param", "value"}` a tap sets that text or single-select
+enum parameter to the row's column, as choosing it in the filter would; for an
+enum only rows whose value is one of its current options are tappable. Without
+`link` a tap enlarges the picture. `empty` is the text for no rows. PDF, HTML and
+Markdown exports show the authored `fallback` or a static note; a live app keeps
+the cards with the granted pictures. Galleries with a list of figures are
+unchanged.
+
+```json
+{"type": "gallery", "title": "Cars", "image_purpose": "car_picture",
+ "items": {"query": "SELECT id, photo AS image, name AS title, plate AS caption, next_service AS badge, CASE WHEN overdue THEN 'warning' END AS tone FROM garage.cars"},
+ "link": {"param": "car", "value": "id"}, "empty": "No cars yet."}
+```
 
 ## Videos
 
@@ -70,6 +93,36 @@ PDF, HTML, Markdown, channel and single-file exports never embed a player: they
 show the title, the `media` thumbnail when given, a "Watch on YouTube" link and
 the caption.
 
+## Step timers
+
+The `step_timer` block is a guided timer for timed steps: a coffee brew, a
+recipe, a workout. The reader presses Start and sees the clock, two progress
+rings (the whole run and the current step), the current step, the next step and
+the amount the scale should show. Tapping a step jumps the clock to it. Beeps
+and a vibration mark each step, and the screen stays awake while the timer runs.
+
+```json
+{
+  "type": "step_timer",
+  "title": "V60",
+  "steps": {"query": "SELECT * FROM steps WHERE recipe = $recipe ORDER BY \"at\""},
+  "target_unit": "g",
+  "scale": {"bind": "{{ {'base': 15, 'value': params.dose} }}"},
+  "summary": [{"label": "Water", "value": "250 g"}]
+}
+```
+
+`steps` is a list, a `{query}` or a `{bind}` of `{at, label, sub, target, end}`
+rows in time order: `at` is the start in seconds, `target` the cumulative
+amount to reach, `end` marks the finishing step. `scale` is `{base, value}` or a
+`{bind}` that yields it, so an action, select or number input can change the
+dose live: every `target`, the total and every amount written with
+`target_unit` in `sub` (`50 g`, `50–60 g`) scale by `value / base`; times never
+do. Changing the scale keeps the clock running; another recipe resets it.
+
+HTML, PDF, Markdown and channel exports print the steps as a numbered list with
+times and targets, scaled, and the total.
+
 ## Interactive calendars
 
 The `calendar` block shows dated events from a data source in a month view and
@@ -77,8 +130,8 @@ an agenda of upcoming events: anniversaries, trips, deadlines or bookings. Its
 required `events` binding or query returns at most 10,000 rows with a unique
 `id`, a `YYYY-MM-DD` `date` and a `title`; optional columns are an inclusive
 `end` (at most 366 days after `date`), `category`, `detail` and `repeat`.
-`categories` supplies labels and chart-hue colours; `link` opens a declared
-text parameter from a row column.
+`categories` supplies labels and chart-hue colours; `link` sets a declared
+text or single-select enum parameter from a row column.
 
 A row whose `repeat` is `yearly` (or that inherits the block's `repeat:
 "yearly"`) appears every year on its day from the original date on, with its
@@ -272,12 +325,28 @@ parameter values are accepted.
 Bindable fields are metric `value`/`delta`/`tone`, chart `series`, table/data_table
 `rows`, key_value `items`, status_grid `items`, and markdown `content`. Each takes
 one literal, `{"bind":"…"}`, or `{"query":"…"}`; status_grid and markdown allow
-bindings but not SQL. Chart axes, type and labels remain literal. A metric
+bindings but not SQL. Queries name a CSV, JSON or Parquet source as a table and
+a DuckDB or SQLite source as a schema of its tables (`ledger.entries`). Chart
+axes, type and labels remain literal. A metric
 `value` query that returns one row may also return `delta` and `tone` columns.
 `tone` is `neutral`, `positive`, `warning`, `critical` or `info`, and colors the
 value and the card accent. A NULL tone means neutral. A literal `delta` or `tone`
 wins over a column. Number formatting (`number_format`, `unit`, `decimals`) and
 column footers are described in [Rich Deliverable Data Blocks](rich-deliverable-blocks-data.md).
+
+A DuckDB source also brings the views stored in its file, so queries can share
+logic instead of repeating CTEs: `SELECT * FROM ledger.open_entries`. Cognis
+creates them only after file access is off and every source file is detached,
+and keeps a view only when it names its own source's tables and views without a
+schema, reads no table function other than `range`, `generate_series`,
+`unnest`, `json_each` and `json_tree`, calls no `current_setting`,
+`getvariable`, `getenv` or `error`, and uses no macro. A `cognis_guard` that
+calls `current_actor()` is therefore not readable here. DuckDB 1.4 writes a
+`CROSS JOIN` it read from a file back as a comma, which means another query next
+to a further join, so such a view is left out too; write `JOIN … ON true`
+instead. A query that reads a left-out view fails, and the document write error
+and the reader's details name the view and the reason. Live app exports carry
+the same views.
 
 A binding is a Jinja expression: `{% if %}` and `x if cond else y` work,
 `{% set %}`, `{% for %}` and `~` are refused. `first` and `last` of an empty
@@ -315,7 +384,23 @@ only numbers (integers up to 2^53), never text or lists.
 
 `select`, `segmented`, `date_range`, `toggle`, and `search` each name a declared
 parameter with `param`. Supported parameter types are enum (single/multiple,
-literal or bound options), date_range, bounded number, boolean, and bounded text.
+literal, bound or query options), date_range, bounded number, boolean, and bounded text.
+
+Enum options of a param or an action input can come from a query over the
+document's sources, for example a DuckDB source that `data.*` bindings cannot
+read: `"options": {"query": "SELECT id AS value, name AS label FROM garage.cars ORDER BY name"}`.
+The query runs like a block query, with the same sources and limits, and returns
+one column of values, or the columns `value` and `label`. Values are what a
+filter or a form sends; readers see the labels. Cognis drops NULL and repeated
+values and keeps the query's order, so give it an `ORDER BY`. More than 2000
+rows, other columns, or values that are not text or numbers fail the options:
+the document write names the param or input and the reason, and readers see
+"The choices could not be loaded." at that control only, while the rest of the
+page still evaluates. A param whose query returns no rows yet (an empty
+source) stays unset and its blocks show no data. An action input's query runs
+again when a run is submitted, so a value it does not return, including a
+label, is refused with `invalid_inputs`. Options queries of a param may read
+other params; a live app export accepts only those that do not.
 Date ranges resolve on the server to `[start,end)` in the document timezone.
 A date range value is an explicit `[start, end]` pair or a preset:
 `last_N_days`, `today`, `this_week`, `last_week`, `this_month`, `last_month`,
@@ -415,6 +500,55 @@ additional horizontal scrolling, including on tables without priorities.
 Boolean values display a check or dash with an accessible yes/no label.
 `"format": "flag"` displays true as a **Review** pill and false as a dash.
 Image thumbnails use the text-row height, including when other rows have no image.
+
+#### Cards and list rows
+
+A `data_table` can show its rows as picture cards or as list rows. Pick the
+shape by what the rows are: things you own get pictures, things you do get list
+rows, things you compare get tables.
+
+- `"layout": "cards"` shows each row as a card: the image column as a 16:8.5
+  cover, a title and a subtitle, a status badge, up to three fact chips and the
+  `row_actions` as labelled buttons. Columns that have no part stay in a **More
+  details** disclosure on the card; footers show as totals under the cards.
+- `"layout": "list"` shows to-do-like rows (needs attention, journal items, logs):
+  a tone icon tile, a title and a detail line, and a trailing date or value.
+- `"layout": "table"` keeps the table, also where cards would be the default.
+
+A table with an image column and no `layout` shows cards below 640 px of screen
+width (phones), so existing dashboards improve without a change; desktops keep
+the table. Static HTML and PDF exports print the table; the static page shows
+the same cards on a phone-width screen.
+
+Roles come from these fields, all keys of declared columns: `title_column`,
+`subtitle_column`, `status_column` (the badge text), `tone_column` (the row field
+that holds the tone, `tone` when omitted), `trailing_column` (list rows) and
+`chip_columns` (one to three keys). Without them, the first priority 1 columns
+that are not the image or the status become title and subtitle, a column keyed
+`status` is the badge, the row field `tone` colours it, and the other priority 1
+and 2 columns become chips (at most three; a list row's first one is its trailing
+value). An image column never plays a text role. Cards show images exactly as the
+table does: only images the document may show, through the same grant.
+
+#### Empty states
+
+`"empty": {"title": "No cars yet", "body": "Add your first car.", "run": "add_car"}`
+on a `data_table`, `grid`, `columns`, `card_grid` or `dashboard` replaces an empty
+block with an accent icon tile, the sentence and, when `run` names a declared
+action, a button that runs it (static exports name the action and say it works in
+the live document). A table with no rows, or whose binding found nothing, shows
+`empty` or else a short neutral line, never a header row over nothing. A metric grid
+whose metrics all have nothing to show reads as one empty state, too. A layout
+container (`grid` of other blocks, `columns`, `card_grid`, `dashboard`) with no
+content stays blank unless you wrote `empty`.
+
+#### Focus callout
+
+A `callout` with `"variant": "focus"` is the single "what needs me" moment at the
+top of a page: an icon tile (`icon`, or the `tone` icon), the title, one line of
+`content` and, with `"run": "<declared action>"`, one button. `tone` is
+`positive`, `warning`, `critical` or `info` (default). Use it for the one thing
+that needs attention, or a calm "All clear".
 
 `GET /api/v1/deliverables/{id}/data` authorizes before cache/ETag handling and
 evaluates one immutable source vector. `page=<id>` limits a `pages` document to
@@ -903,16 +1037,18 @@ and more than two custom blocks.
 
 **Assets.** Images and fonts are referenced, not inlined: `"assets": {"logo":
 "art_…", "brand": "art_…"}` names exact revisions of published PNG, JPEG, GIF,
-WebP, AVIF or SVG images and WOFF2 fonts (recognized from their bytes), at most
-1 MiB each, 4 MiB per block and 32 names. They are authorized like
-`data_sources`: for the authoring agent and conversation on every read, so
-anyone who may read the document, link readers included, gets them, and a new
-revision keeps the references. The viewer fetches each one as JSON
-(`/custom-assets/{artifact_id}` next to `/custom-sources/`) and hands it to the
-view before its source runs: `cognis.assets.<name>` is a `data:` URL, the CSS
-custom property `--cognis-asset-<name>` holds its `url(…)`, and every font is
-available as `font-family: <name>`. Exports show the fallback, so they need no
-assets.
+WebP, AVIF or SVG images and WOFF2 fonts (recognized from their bytes). There
+is no limit on their number or size beyond the normal artifact storage limits.
+They are authorized like `data_sources`: for the authoring agent and
+conversation on every read, so anyone who may read the document, link readers
+included, gets them, and a new revision keeps the references. Assets load
+lazily: `cognis.assets` lists the declared names, and `await
+cognis.asset(name)` makes the viewer fetch that asset's bytes
+(`/custom-assets/{artifact_id}`, served as the detected type with a sandboxing
+CSP) and resolves to a `blob:` URL inside the view. Calls made together share
+one request and each asset is fetched once, so a view with hundreds of images
+loads only the ones it shows. Fonts are loaded with `FontFace` from that URL.
+Exports show the fallback, so they need no assets.
 
 **What the view can use.** The script gets `window.cognis`:
 
@@ -925,6 +1061,8 @@ assets.
 | `status`, `on('status', fn)` | Evaluation status and error of the block's data |
 | `resize(height)` | A fixed height instead of following the content |
 | `openLink(url)` | Open an http(s) URL on a host declared in `links` in a new tab |
+| `canKeepAwake`, `keepAwake(on)` | Keep the reader's screen on while the view runs something interactive |
+| `assets`, `asset(name)` | Declared asset names; a `blob:` URL of one, loaded on first use |
 
 `data` uses the same evaluator, sources, params and stale/last-good rules as
 other bound blocks, capped at 1 MiB per block; while a reload is pending or has
@@ -959,10 +1097,28 @@ one tab per gesture. An undeclared host or a call without a gesture is refused
 with an error the view can show. The view's own links and `window.open` stay
 blocked.
 
-`libraries` loads Chart.js 4 (`chartjs`) or d3 7 (`d3`) from the Cognis origin
-with a pinned integrity hash. Chart.js already draws the built-in charts; d3
-covers scales, shapes and layouts for bespoke SVG. Nothing else loads, but
-agents can inline their own code.
+`keepAwake(on)` keeps the reader's screen from dimming or locking, for example
+while a timer runs. Turning it on needs a click or key press inside the view;
+turning it off does not. The viewer holds one screen wake lock for the page
+while any view asks for it, requests it again when the page becomes visible and
+releases it when the view closes. Browsers use the Screen Wake Lock API (on
+iPhone and iPad from iOS 18.4, also as a Home Screen app); the Mac app keeps the
+display awake natively. It resolves `true` while the screen is kept awake and
+`false` when the viewer cannot do it; `canKeepAwake` says whether it can at all.
+The frame itself has no screen wake lock.
+
+`libraries` loads only the declared libraries from the Cognis origin with
+pinned integrity hashes. Chart.js 4 (`chartjs`) already draws the built-in
+charts; d3 7 (`d3`) covers scales, shapes and layouts for bespoke SVG.
+Declare `libraries: ["three"]` for interactive 3D with `THREE` and
+`THREE.OrbitControls`. Use a WebGL2 renderer, cap pixel density at 2, leave
+vertical touch scrolling available, and stop animating when the view is
+hidden or the reader prefers reduced motion. Static and single-file live
+app exports still show the custom block's fallback.
+
+The Apple Companion fetches three.js from the connected server on demand.
+The server's web build must include the same pinned three.js asset as the
+Companion expects; if it is missing or different, the block shows its fallback.
 
 **Sandbox.** The viewer loads a static Cognis page,
 `/api/v1/deliverables/custom-frame`, in an iframe with `sandbox="allow-scripts"`
@@ -978,11 +1134,16 @@ workflow definitions or the data of other blocks. The viewer severs its own
 only messages from its own frame with exact fields, plain JSON under 64 KiB and
 at most 60 messages per second. A revision that changes a view's code or grants
 gets a new frame, and so does every followed revision of the document. Content
-Security Policy does not stop WebRTC connection setup in Chromium or WebKit, so
-the view starts without the WebRTC interfaces, and the frames that could restore
-them are refused. The author of a custom block is still responsible for its
-code: declare only the data the view needs. A view that loops can
-slow the page that shows it.
+Security Policy does not stop WebRTC connection setup in Chromium or WebKit.
+The view's own policy therefore lists by hash exactly the scripts it may run
+(the runtime, the declared libraries and the `<script>` elements of `source`),
+and each of them first removes the WebRTC interfaces from its window. Inline
+event attributes, `javascript:` links and scripts added after the view loads
+do not run. A frame the view creates, whatever its document, gets its own opaque
+origin and inherits that policy, so nothing runs there before the interfaces
+are gone; the Apple Companion also refuses to load such a frame. The author of
+a custom block is still responsible for its code: declare only the data the
+view needs. A view that loops can slow the page that shows it.
 
 **Background.** The view's `html` and `body` are transparent by default in light
 and dark, so a block blends with the document and rounded cards show the
@@ -1005,13 +1166,19 @@ the block in a nested sandboxed frame, as the viewer does, with the same
 person with those params, its libraries and its source. Open
 `artifact_get_url(mode="view")` with `&raw=1` appended in the executor browser,
 so the preview is the top page, and screenshot it or click through it. The page
-itself stands in for the viewer: `setParams`, `runAction` and `openLink` get the
+itself stands in for the viewer: `setParams`, `runAction`, `openLink` and `keepAwake` get the
 viewer's answers for declared names, a gesture and `canAct`, but nothing runs,
 data is not re-evaluated and no tab opens. Input and param values are not
 checked there; the viewer and `deliverable_action_run` check them.
 `window.__cognisPreview` exposes `requests` (each with `activated`, whether a
-gesture was active), `errors`, `height` and `state`, and `finishRun(run_id,
+gesture was active), `errors`, `height`, `state` and `keepAwake`, and `finishRun(run_id,
 status)` and `setState({...})` to try the run outcome, loading and error states.
+`errors` lists what the view did not handle itself: uncaught errors, unhandled
+promise rejections (such as an asset or `FontFace` that did not load) and loads
+the sandbox refused. It is on the top page only when the preview is opened with
+`&raw=1`; without it the preview sits in a cross-origin frame. In the live viewer
+the same failures appear as browser console warnings starting with
+`Custom view "<title>":`.
 Theme colours approximate the viewer's defaults, and the page's CSP has no
 `unsafe-eval`. Run real actions with `deliverable_action_run`.
 
@@ -1445,6 +1612,45 @@ the wider bounded dashboard canvas.
 The payload can include a top-level `title`. The stored deliverable title from
 the host takes precedence when both values exist.
 
+### Labels, cards and section titles
+
+Every presentation (report, dashboard, Pulse, app dashboards) and every export
+share one look:
+
+- Labels (metric labels, section eyebrows, key/value and table headers) are
+  sentence case, 14 px, in the secondary text colour, in the sans face. The
+  accent colours eyebrows, page tabs, links, buttons and the header wash, never
+  labels. Monospace is for code and identifiers only.
+- A `metric` is a surface card with a soft shadow. Its tone is a dot before the
+  label. The value never wraps; a trailing unit (`1,425 EUR`) is a smaller
+  suffix and the value shrinks with the card's width. `description` is the line
+  under the value. A numeric `delta` without `delta_unit` is a change in the
+  metric's own `unit` when that unit is a plain number or a currency (`+86 EUR`),
+  shown with the delta's own precision (`+0.0004`, not the value's decimals);
+  for any other unit (yes/no, states, dates, clocks, scaled units) it is a plain
+  signed number. Set `delta_unit: "percent"` for a share, and `delta_detail` for
+  what it compares with.
+- A dashboard puts 28 px between blocks, shows `section` and `section_header`
+  titles at 21 px semibold, and draws tables, charts and cards as surfaces on the
+  canvas without borders of their own. `section` and `section_header` accept
+   `link: {"label": "Add a car", "href": "#car"}` for a trailing action link on a
+   titled section. `href` is an `https:`, `mailto:` or `tel:` address or a
+   `#fragment`; anything else, `http:` included, is refused. A `#fragment` names a
+   heading, never a page id, the same in the viewer and in exports. The viewer opens
+   the page that holds the heading, scrolls it into view below the page bar and
+   moves focus to it. A section shown as a tab or an accordion item keeps its link
+   at the top of its panel. In exports, a heading that shares its name with its
+   page title, or uses non-ASCII letters, can get a different anchor than in the
+   viewer.
+- A `hero` takes `media.placement: "aside"`: the image sits beside the title on
+  a wide screen and is hidden on a phone. Its `dek` can be bound to a query
+  returning one row with a text `value`, so the line can say "Two cars, one
+  thing coming up".
+- A bar `chart` with `highlight: "last"` draws the categories before the last in
+  an accent tint and the last one solid. For four or fewer categories prefer a
+  split bar (one stacked bar) with values over a donut.
+- Page tabs are pills; nothing is drawn between them and the first block.
+
 ## Viewer shell
 
 On supported desktop platforms, the document's three-dot menu includes **Open in
@@ -1508,8 +1714,8 @@ down and returns going up. The inline chat card is unchanged.
 or an exact `#rrggbb`. Tokens are the chart hue tokens: every theme renders them
 in its own shade (`--chart-hue-*`), so the accent stays coherent in Paper, Classic,
 Gruvbox and the independent reader palette. An exact colour renders as written in
-every theme. The accent tints the header band and marks the active page, section
-eyebrows, KPI labels, links, buttons, focus rings and the first chart colour
+every theme. The accent tints the header band and marks the active page, eyebrows,
+links, buttons, focus rings and the first chart colour
 (unless series colours are pinned); the Library icon and the chat card carry it
 as a thin stripe.
 

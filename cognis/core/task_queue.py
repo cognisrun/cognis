@@ -31,6 +31,7 @@ from cognis.core.task_execution import (
     bind_task_execution_fence,
     reset_task_execution_fence,
 )
+from cognis.core.task_followups import end_blocked_pause
 from cognis.core.workflow_engine import (
     WorkflowEngine,
     reset_infrastructure_waits,
@@ -709,6 +710,7 @@ class TaskQueue:
                     # recovery continues from this persisted state.
                     if (state := await _start_fresh_outage_window(db_session, task_id)) is not None:
                         task.workflow_state = state
+                    await end_blocked_pause(db_session, task_id)
                     if not await update_task_status(db_session, task_id, "running"):
                         raise ValueError("Task could not be resumed")
                     await db_session.commit()
@@ -729,6 +731,7 @@ class TaskQueue:
                     raise ValueError("Task attempt changed; refresh before mutating")
                 if (state := await _start_fresh_outage_window(db_session, task_id)) is not None:
                     task.workflow_state = state
+                await end_blocked_pause(db_session, task_id)
                 ok = await update_task_status(db_session, task_id, "running")
                 if not ok:
                     await self._execution_store.release(claim)
@@ -1953,8 +1956,15 @@ class TaskQueue:
                 task.workflow_state = task.workflow_state or WorkflowState()
                 if state_was_absent:
                     pin_effective_workflow(task.workflow_state, workflow)
+                state = task.workflow_state
                 async with self._session_factory() as db_session:
                     await assert_task_execution_fence(db_session)
+                    if state.package_release is None:
+                        # Configured work runs the app release pinned when it starts,
+                        # whatever applies later.
+                        from cognis.core.packages.pins import release_at_start
+
+                        state.package_release = await release_at_start(db_session, task.task_id)
                     await update_task_workflow_state(
                         db_session,
                         task.task_id,

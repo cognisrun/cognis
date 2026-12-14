@@ -3,6 +3,7 @@ import Box from 'lucide-svelte/icons/box';
 import BookOpen from 'lucide-svelte/icons/book-open';
 import Clock from 'lucide-svelte/icons/clock';
 import FolderKanban from 'lucide-svelte/icons/folder-kanban';
+import Package from 'lucide-svelte/icons/package';
 import Library from 'lucide-svelte/icons/library';
 import Files from 'lucide-svelte/icons/files';
 import LayoutDashboard from 'lucide-svelte/icons/layout-dashboard';
@@ -26,6 +27,7 @@ export const navigationItems = [
   { href: '/workflows', label: 'Workflows', icon: Workflow, aliases: 'workflow' },
   { href: '/schedules', label: 'Schedules', icon: Clock, aliases: 'automations recurring' },
   { href: '/docs', label: 'Documentation', icon: BookOpen, aliases: 'help guide' },
+  { href: '/apps', label: 'Apps', icon: Package, aliases: 'store packages journal setup' },
   { href: '/tools', label: 'Tools', icon: Wrench, aliases: 'capabilities' },
   { href: '/channels', label: 'Channels', icon: Radio, aliases: 'messaging integrations' },
   { href: '/local-models', label: 'Local Models', icon: Box, aliases: 'ollama' },

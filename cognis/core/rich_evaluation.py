@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import string
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo
 
-from duckdb import OutOfMemoryException
+from duckdb import CatalogException, OutOfMemoryException
 
 from cognis.core.evaluation_runtime import LIVE_EXPORT_BOUND_PARAMETERS
 from cognis.core.workflow_rendering import AnalyticsRenderer, WorkflowRenderError
@@ -19,6 +22,7 @@ from cognis.data_sql import (
     SQL_ERRORS,
     UserErrors,
     copy_database,
+    engine_error,
     export_source,
     export_table,
     run_statements,
@@ -30,7 +34,14 @@ from cognis.models.deliverable import _normalize_block, _validate_canonical_char
 from cognis.models.rich_actions import action_datetime
 from cognis.models.rich_custom import CUSTOM_DATA_MAX_BYTES
 from cognis.models.rich_data import LAST_DAYS_PRESET, VIEWER_EMAIL_PARAM, block_definitions
-from cognis.models.rich_live import LIVE_BLOCKS, check_photo_crops, crop_region
+from cognis.models.rich_live import LIVE_FORMS, check_photo_crops, crop_region, is_live_block
+from cognis.models.rich_step_timer import (
+    STEP_KEYS,
+    SUMMARY_KEYS,
+    SUMMARY_PILLS_ADAPTER,
+    Scale,
+    project_rows,
+)
 
 MAX_ROWS = 20_000
 
@@ -108,22 +119,40 @@ def _connection_config(directory: str) -> dict[str, str | bool | int | float | l
     }
 
 
-def _sql_connection(sources: dict[str, Any], directory: str) -> Any:
+def _sql_connection(
+    sources: dict[str, Any], directory: str
+) -> tuple[Any, dict[tuple[str, str], str]]:
+    """Open the locked evaluation catalog; also return why views were left out of it."""
     import duckdb
 
     connection = duckdb.connect(config=_connection_config(directory))
     try:
-        _load_sources(connection, sources)
+        views = _load_sources(connection, sources)
         connection.execute("SET enable_external_access=false")
+        unavailable = _create_views(connection, views)
         connection.execute("SET lock_configuration=true")
-        return connection
+        return connection, unavailable
     except BaseException:
         connection.close()
         raise
 
 
-def _load_sources(connection: Any, sources: dict[str, Any]) -> None:
-    """Build the evaluation catalog: a table per file source, a schema per database."""
+class _StoredView(NamedTuple):
+    """A view of a DuckDB source, as DuckDB stored it, and its source's macro names."""
+
+    schema: str
+    name: str
+    sql: str
+    macros: frozenset[str]
+
+
+def _load_sources(connection: Any, sources: dict[str, Any]) -> list[_StoredView]:
+    """Build the evaluation catalog: a table per file source, a schema per database.
+
+    Returns the views of each DuckDB source. They are untrusted definitions: listing
+    them binds nothing, and they are created only by ``_create_views``.
+    """
+    views: list[_StoredView] = []
     if any(source["format"] == "sqlite" for source in sources.values()):
         connection.execute("LOAD sqlite")
     for name, source in sources.items():
@@ -153,9 +182,258 @@ def _load_sources(connection: Any, sources: dict[str, Any]) -> None:
                     f"CREATE TABLE {target}.{_quote(table)} AS SELECT * FROM "
                     f"{catalog}.{_quote(schema)}.{_quote(table)}"
                 )
+            if format == "duckdb":
+                # The catalog has no macros of the source, so a view calling one would
+                # silently get the builtin of the same name (abs) instead.
+                macros = frozenset(
+                    _fold(macro)
+                    for (macro,) in connection.execute(
+                        "SELECT function_name FROM duckdb_functions() WHERE database_name = ? "
+                        "AND function_type IN ('macro', 'table_macro')",
+                        ["attached_" + name],
+                    ).fetchall()
+                )
+                views.extend(
+                    _StoredView(name, view, sql, macros)
+                    for view, sql in connection.execute(
+                        "SELECT view_name, sql FROM duckdb_views() WHERE database_name = ? "
+                        "AND NOT internal AND NOT temporary ORDER BY schema_name, view_name",
+                        ["attached_" + name],
+                    ).fetchall()
+                )
             connection.execute(f"DETACH {catalog}")
         else:
             raise ValueError("unsupported source format")
+    return views
+
+
+# Table functions a document's view may read. The others read files, settings,
+# secrets or the catalog, or run SQL text (query, query_table).
+_VIEW_TABLE_FUNCTIONS = frozenset({"generate_series", "json_each", "json_tree", "range", "unnest"})
+# Settings, variables and the environment (getenv exists in the DuckDB CLI) belong to
+# the engine, not the document, and error() would carry row values into a block's
+# diagnostic (guards call it; dashboards need not).
+_VIEW_REFUSED_FUNCTIONS = frozenset({"current_setting", "error", "getenv", "getvariable"})
+# DuckDB folds only ASCII case in identifiers.
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def _fold(name: str) -> str:
+    return name.translate(_ASCII_LOWER)
+
+
+def _nodes(tree: Any) -> Iterator[dict[str, Any]]:
+    """Every object in a DuckDB JSON parse tree or plan."""
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, dict):
+            yield node
+            pending.extend(node.values())
+
+
+def _view_parts(sql: str) -> tuple[list[str], str] | None:
+    """Split DuckDB's ``CREATE VIEW name [(aliases)] AS body;`` into aliases and body."""
+    import duckdb
+
+    encoded = sql.encode()
+    tokens = duckdb.tokenize(sql)
+    ends = [start for start, _ in tokens[1:]] + [len(encoded)]
+    aliases: list[str] = []
+    in_aliases = False
+    for (start, kind), end in zip(tokens, ends, strict=True):
+        text = encoded[start:end].decode().strip()
+        operator = kind == duckdb.token_type.operator
+        if in_aliases:
+            if operator and text == ")":
+                in_aliases = False
+            elif kind in (duckdb.token_type.identifier, duckdb.token_type.keyword):
+                aliases.append(text[1:-1].replace('""', '"') if text.startswith('"') else text)
+            elif not (operator and text == ","):
+                return None
+        elif operator and text == "(":
+            in_aliases = True
+        elif kind == duckdb.token_type.keyword and text.upper() == "AS":
+            return aliases, encoded[end:].decode()
+    return None
+
+
+def _view_refusal(
+    connection: Any, body: str, macros: frozenset[str]
+) -> tuple[str | None, set[str]]:
+    """Why one view's own SQL may not run in a dashboard, and the relations it names."""
+    tree = json.loads(connection.execute("SELECT json_serialize_sql(?)", [body]).fetchone()[0])
+    if tree["error"] or len(tree["statements"]) != 1:
+        return "DuckDB does not read its stored definition back as one SELECT query", set()
+    names: set[str] = set()
+    for node in _nodes(tree["statements"]):
+        kind = node.get("type")
+        if kind == "JOIN":
+            # DuckDB 1.4 writes a CROSS JOIN it read from a file back as a comma, which
+            # binds looser than JOIN: next to another join the text means another query.
+            joins = {node["ref_type"]} | {
+                child["ref_type"]
+                for child in (node["left"], node["right"])
+                if child.get("type") == "JOIN"
+            }
+            if "CROSS" in joins and len(joins) > 1:
+                return (
+                    "DuckDB cannot reproduce a CROSS JOIN next to another join from the stored "
+                    "view; write JOIN … ON true instead"
+                ), names
+        elif kind == "BASE_TABLE":
+            if node["catalog_name"] or node["schema_name"]:
+                qualified = ".".join(
+                    part
+                    for part in (node["catalog_name"], node["schema_name"], node["table_name"])
+                    if part
+                )
+                return (
+                    f"it names {qualified} with a schema or database; name the source's own "
+                    "tables and views without one"
+                ), names
+            names.add(_fold(node["table_name"]))
+        elif kind == "SHOW_REF":
+            return "it describes or summarizes a table", names
+        elif kind == "TABLE_FUNCTION":
+            function = node["function"]
+            name = function.get("function_name", "")
+            if function.get("class") != "FUNCTION" or _fold(name) not in _VIEW_TABLE_FUNCTIONS:
+                return f"it reads the table function {name}", names
+        # Names only: the catalog has no macros but the builtin ones, and DuckDB itself
+        # writes some builtins qualified (main.struct_pack for a struct literal).
+        if "function_name" in node:
+            name = node["function_name"]
+            if _fold(name) in macros:
+                return f"it calls {name}, a macro of its source", names
+            if _fold(name) in _VIEW_REFUSED_FUNCTIONS:
+                return f"it calls {name}()", names
+    return None, names
+
+
+def _plan_refusal(connection: Any, schema: str, view: str) -> str | None:
+    """Why a created view may not stay: as DuckDB bound it, it reads outside its source.
+
+    A view binds its names in its own schema first, then in ``main``, ``temp`` and the
+    system catalog, so a name its source lacks can reach another source's table or a
+    system view such as ``pg_settings``.
+    """
+    [(database, plan)] = connection.execute(
+        "SELECT current_database(), json_serialize_plan(?)",
+        [f"SELECT * FROM {_quote(schema)}.{_quote(view)}"],
+    ).fetchall()
+    tree = json.loads(plan)
+    if tree["error"]:
+        return "its plan could not be checked"
+    for node in _nodes(tree["plans"]):
+        if node.get("type") != "LOGICAL_GET":
+            continue
+        name, data = node.get("name"), node.get("function_data") or {}
+        if name == "seq_scan":
+            if (_fold(data.get("catalog", "")), _fold(data.get("schema", ""))) != (
+                _fold(database),
+                _fold(schema),
+            ):
+                return (
+                    f"it reads {data.get('schema')}.{data.get('table')}, which is not a table "
+                    "of its source"
+                )
+        elif not isinstance(name, str) or _fold(name) not in _VIEW_TABLE_FUNCTIONS:
+            return f"it reads the table function {name}"
+    return None
+
+
+def _create_views(connection: Any, views: list[_StoredView]) -> dict[tuple[str, str], str]:
+    """Create the views that read only their own source; return why the others are not.
+
+    Call only when every source is detached and external access is off. DuckDB 1.4
+    keeps a database file attached at the time external access is turned off
+    readable (allowed_paths), even after DETACH, and binds a view's body when the
+    view is created. The returned messages are keyed by folded (schema, view).
+    """
+    import duckdb
+
+    unavailable: dict[tuple[str, str], str] = {}
+
+    def refuse(schema: str, view: str, reason: str) -> None:
+        unavailable[(_fold(schema), _fold(view))] = (
+            f"View {schema}.{view} is not available to dashboard queries: {reason}."
+        )
+
+    pending: list[tuple[str, str, str, set[str], Any]] = []
+    for schema, view, sql, macros in views:
+        parts = _view_parts(sql)
+        if parts is None:
+            refuse(schema, view, "its definition could not be read")
+            continue
+        aliases, body = parts
+        reason, names = _view_refusal(connection, body, macros)
+        if reason is not None:
+            refuse(schema, view, reason)
+            continue
+        columns = f" ({', '.join(map(_quote, aliases))})" if aliases else ""
+        statements = connection.extract_statements(
+            f"CREATE VIEW {_quote(schema)}.{_quote(view)}{columns} AS {body}"
+        )
+        if len(statements) != 1:
+            refuse(schema, view, "its definition could not be read")
+            continue
+        pending.append((schema, view, body, names, statements[0]))
+    # A view binds the views it reads when it is created, so it waits for them.
+    while pending:
+        waiting = []
+        failures: dict[tuple[str, str], Exception] = {}
+        for item in pending:
+            schema, view, body, names, statement = item
+            try:
+                connection.execute(statement)
+            except duckdb.CatalogException as exc:
+                waiting.append(item)
+                failures[(schema, view)] = exc
+                continue
+            except OutOfMemoryException:
+                raise
+            except duckdb.Error as exc:
+                refuse(schema, view, f"DuckDB could not bind it ({_bind_error(exc, body)})")
+                continue
+            reason = _plan_refusal(connection, schema, view)
+            if reason is not None:
+                connection.execute(f"DROP VIEW {_quote(schema)}.{_quote(view)}")
+                refuse(schema, view, reason)
+        if len(waiting) == len(pending):
+            for schema, view, body, names, _ in waiting:
+                missing = sorted(name for name in names if (_fold(schema), name) in unavailable)
+                refuse(
+                    schema,
+                    view,
+                    f"it reads the unavailable view {schema}.{missing[0]}"
+                    if missing
+                    else f"DuckDB could not bind it ({_bind_error(failures[(schema, view)], body)})",
+                )
+            break
+        pending = waiting
+    return unavailable
+
+
+def _bind_error(exc: Exception, body: str) -> str:
+    """DuckDB's text only when it names nothing but what the view's SQL says."""
+    return str(engine_error(exc, None, body).details["message"])
+
+
+def _unavailable_view(
+    connection: Any, queries: Iterable[str], unavailable: dict[tuple[str, str], str]
+) -> str | None:
+    """The message of a view left out of the catalog that one of the queries reads."""
+    for query in queries:
+        tree = json.loads(connection.execute("SELECT json_serialize_sql(?)", [query]).fetchone()[0])
+        for node in _nodes(tree.get("statements", [])):
+            if node.get("type") == "BASE_TABLE":
+                key = (_fold(node["schema_name"]), _fold(node["table_name"]))
+                if key in unavailable:
+                    return unavailable[key]
+    return None
 
 
 SOURCE_SAMPLE_ROWS = 20
@@ -164,11 +442,13 @@ SOURCE_SAMPLE_ROWS = 20
 def describe_source(job: dict[str, Any]) -> dict[str, Any]:
     """Tables, columns, row counts and a few rows of one staged tabular source."""
     name = job["name"]
-    connection = _sql_connection({name: job["source"]}, job["directory"])
+    connection, _ = _sql_connection({name: job["source"]}, job["directory"])
     try:
         columns = connection.execute(
             "SELECT table_schema, table_name, column_name, data_type "
-            "FROM information_schema.columns WHERE table_catalog = current_database() "
+            "FROM information_schema.columns JOIN information_schema.tables "
+            "USING (table_catalog, table_schema, table_name) "
+            "WHERE table_catalog = current_database() AND table_type = 'BASE TABLE' "
             "ORDER BY table_schema, table_name, ordinal_position"
         ).fetchall()
         tables: dict[str, dict[str, Any]] = {}
@@ -189,11 +469,11 @@ def describe_source(job: dict[str, Any]) -> dict[str, Any]:
 
 def find_strings(job: dict[str, Any]) -> dict[str, Any]:
     """Which needles occur in any value of any table of the staged sources."""
-    connection = _sql_connection(job["sources"], job["directory"])
+    connection, _ = _sql_connection(job["sources"], job["directory"])
     try:
         tables = connection.execute(
             "SELECT table_schema, table_name FROM information_schema.tables "
-            "WHERE table_catalog = current_database()"
+            "WHERE table_catalog = current_database() AND table_type = 'BASE TABLE'"
         ).fetchall()
         found: set[str] = set()
         for schema, table in tables:
@@ -227,7 +507,8 @@ def _reads_params(bind: str) -> bool:
 def export_catalog(job: dict[str, Any]) -> dict[str, Any]:
     """Write the evaluation catalog to a file a live export queries in the browser.
 
-    Also returns what the browser needs besides the payload: each block's query
+    The catalog holds the same tables and views as evaluation's. Also returns what
+    the browser needs besides the payload: each block's query
     parameters and parameter dependencies, the blocks of each page, the session
     time zone and the artifact references the data contains. Bindings run only
     here, so a definition whose bindings read parameters cannot be exported live.
@@ -240,14 +521,24 @@ def export_catalog(job: dict[str, Any]) -> dict[str, Any]:
     for definition in payload.get("params", {}).values():
         for key in ("options", "default"):
             value = definition.get(key)
-            if isinstance(value, dict) and _reads_params(value["bind"]):
+            if isinstance(value, dict) and "bind" in value and _reads_params(value["bind"]):
                 raise ValueError(LIVE_EXPORT_BOUND_PARAMETERS)
     directory = Path(job["directory"])
     connection = duckdb.connect(
         str(directory / LIVE_CATALOG), config=_connection_config(job["directory"])
     )
     try:
-        _load_sources(connection, job["sources"])
+        # The browser keeps the options of export time, like bound options.
+        if any(
+            isinstance(definition.get("options"), dict)
+            and "query" in definition["options"]
+            and _query_parameters(definition["options"]["query"], connection)
+            for definition in payload.get("params", {}).values()
+        ):
+            raise ValueError(LIVE_EXPORT_BOUND_PARAMETERS)
+        views = _load_sources(connection, job["sources"])
+        connection.execute("SET enable_external_access=false")
+        _create_views(connection, views)
         blocks: dict[str, Any] = {}
 
         def visit(items: list[Any], path: str, page: list[str]) -> None:
@@ -276,7 +567,7 @@ def export_catalog(job: dict[str, Any]) -> dict[str, Any]:
                             "depends": sorted(_parameter_dependencies(block, connection)),
                         }
                     page.append(address)
-                if block.get("type") in LIVE_BLOCKS:
+                if is_live_block(block):
                     continue
                 for key in ("blocks", "children", "items"):
                     if isinstance(block.get(key), list):
@@ -291,7 +582,7 @@ def export_catalog(job: dict[str, Any]) -> dict[str, Any]:
         refs: set[str] = set()
         for schema, table in connection.execute(
             "SELECT table_schema, table_name FROM information_schema.tables "
-            "WHERE table_catalog = current_database()"
+            "WHERE table_catalog = current_database() AND table_type = 'BASE TABLE'"
         ).fetchall():
             target = _quote(table) if schema == "main" else f"{_quote(schema)}.{_quote(table)}"
             refs.update(
@@ -417,15 +708,105 @@ def data_sql(job: dict[str, Any]) -> dict[str, Any]:
         connection.close()
 
 
+MAX_OPTIONS = 2000
+MAX_OPTION_CHARS = 2048
+
+
+class _OptionsFailed(Exception):
+    """An options query failed: its control shows the failure, the rest still evaluates."""
+
+    def __init__(self, diagnostic: str) -> None:
+        super().__init__(diagnostic)
+        self.diagnostic = diagnostic
+
+
+def _query_options(
+    connection: Any, sql: str, params: dict[str, Any], unavailable: dict[tuple[str, str], str]
+) -> tuple[list[Any], list[str | None] | None]:
+    """Distinct values of one column, or of ``value`` with its ``label``, in query order."""
+    import duckdb
+
+    try:
+        cursor = select_cursor(connection, sql, params)
+        columns = [item[0] for item in cursor.description]
+        rows = cursor.fetchmany(MAX_OPTIONS + 1)
+    except OutOfMemoryException:
+        raise
+    except (duckdb.Error, ValueError) as exc:
+        message = None
+        if isinstance(exc, CatalogException):
+            message = _unavailable_view(connection, [sql], unavailable)
+        raise _OptionsFailed(
+            message or f"{type(exc).__name__}: {str(exc).partition(chr(10))[0][:1000]}"
+        ) from exc
+    if len(columns) == 1:
+        labelled = False
+    elif sorted(columns) == ["label", "value"]:
+        labelled = True
+    else:
+        raise _OptionsFailed("an options query returns one column, or columns value and label")
+    if len(rows) > MAX_OPTIONS:
+        raise _OptionsFailed(f"an options query returns at most {MAX_OPTIONS} rows")
+    values: list[Any] = []
+    labels: list[str | None] = []
+    seen: set[Any] = set()
+    for row in rows:
+        record = dict(zip(columns, row, strict=True))
+        value = _json_value(record["value"] if labelled else row[0])
+        if value is not None and (
+            type(value) not in (str, int, float)
+            or (isinstance(value, float) and not math.isfinite(value))
+            or (isinstance(value, str) and len(value) > MAX_OPTION_CHARS)
+        ):
+            raise _OptionsFailed(
+                f"option values are text of at most {MAX_OPTION_CHARS} characters or numbers"
+            )
+        if value is None or value in seen:
+            continue
+        label = record.get("label")
+        text = None if label is None else str(_json_value(label))
+        if text is not None and len(text) > MAX_OPTION_CHARS:
+            raise _OptionsFailed(f"option labels have at most {MAX_OPTION_CHARS} characters")
+        seen.add(value)
+        values.append(value)
+        labels.append(text)
+    return values, labels if labelled else None
+
+
+class _Catalog(NamedTuple):
+    """One evaluation's SQL catalog and what it ran of options queries."""
+
+    connection: Any
+    unavailable: dict[tuple[str, str], str]
+    # The outcome of each options query by its SQL and parameter values, so the
+    # choices an evaluation offers are the choices it validates against.
+    options: dict[tuple[str, str], tuple[list[Any], list[str | None] | None] | _OptionsFailed]
+
+
 def _enum_options(
     definition: dict[str, Any],
     data: dict[str, Any],
     params: dict[str, Any],
     renderer: AnalyticsRenderer,
-) -> list[Any]:
-    # Options that cannot be produced are a source failure (stale/last-good),
-    # not invalid caller parameters, so these raise RuntimeError.
+    catalog: _Catalog,
+) -> tuple[list[Any], list[str | None] | None]:
+    """An enum's choices and, for a query with a label column, their labels."""
+    # Literal and bound options that cannot be produced are a source failure
+    # (stale/last-good), not invalid caller parameters, so these raise RuntimeError.
     choices = definition["options"]
+    if isinstance(choices, dict) and "query" in choices:
+        key = (choices["query"], json.dumps(params, sort_keys=True))
+        if key not in catalog.options:
+            try:
+                catalog.options[key] = _query_options(
+                    catalog.connection, choices["query"], params, catalog.unavailable
+                )
+            except _OptionsFailed as exc:
+                catalog.options[key] = exc
+        outcome = catalog.options[key]
+        if isinstance(outcome, _OptionsFailed):
+            raise _OptionsFailed(outcome.diagnostic)
+        return outcome
     if isinstance(choices, dict):
         try:
             choices = renderer.render_native(choices["bind"], {"data": data, "params": params})
@@ -440,7 +821,7 @@ def _enum_options(
         )
     ):
         raise RuntimeError("invalid enum options")
-    return choices
+    return choices, None
 
 
 def resolve_date_preset(value: str, now: datetime) -> tuple[datetime, datetime]:
@@ -493,6 +874,15 @@ def bound_default(
     return value if valid else None
 
 
+class _Parameters(NamedTuple):
+    values: dict[str, Any]
+    options: dict[str, list[Any]]
+    invalid: list[str]
+    labels: dict[str, list[str | None]]
+    # Why an options query failed, per enum; such a value is invalid.
+    errors: dict[str, str]
+
+
 def _parameters(
     definitions: dict[str, Any],
     supplied: dict[str, Any],
@@ -500,13 +890,17 @@ def _parameters(
     renderer: AnalyticsRenderer,
     now: str,
     timezone: str,
+    catalog: _Catalog,
     params_context: dict[str, Any] | None = None,
-) -> tuple[dict[str, Any], dict[str, list[Any]], list[str]]:
+) -> _Parameters:
+    """Canonical values of document params, or of one action's inputs (``params_context``)."""
     if supplied.keys() - definitions.keys():
         raise ValueError("unknown parameter")
     result: dict[str, Any] = {}
     options: dict[str, list[Any]] = {}
     invalid: list[str] = []
+    labels: dict[str, list[str | None]] = {}
+    errors: dict[str, str] = {}
     for name, definition in definitions.items():
         kind = definition["type"]
         value = (
@@ -520,20 +914,34 @@ def _parameters(
             )
         )
         if kind == "enum":
-            choices = _enum_options(
-                definition, data, result if params_context is None else params_context, renderer
-            )
+            try:
+                choices, choice_labels = _enum_options(
+                    definition,
+                    data,
+                    result if params_context is None else params_context,
+                    renderer,
+                    catalog,
+                )
+            except _OptionsFailed as exc:
+                choices, choice_labels = [], None
+                errors[name] = exc.diagnostic
             options[name] = choices
+            if choice_labels is not None:
+                labels[name] = choice_labels
             if value is None:
                 value = [] if definition.get("multiple") else (choices[0] if choices else None)
             selected = value if definition.get("multiple") else [value]
-            if (
+            # A document param with nothing to choose from yet (an empty source) is unset,
+            # not invalid; an action input still needs one of its choices. Null, supplied
+            # or not, is the omitted value: with choices it already became the first.
+            unset = value is None and params_context is None
+            if not unset and (
                 not isinstance(selected, list)
                 or len(selected) > 2000
                 or any(type(item) not in (str, int, float) for item in selected)
             ):
                 raise ValueError("invalid enum selection")
-            if any(item not in choices for item in selected):
+            if name in errors or (not unset and any(item not in choices for item in selected)):
                 invalid.append(name)
         elif kind == "date_range":
             zone = ZoneInfo(timezone)
@@ -602,10 +1010,23 @@ def _parameters(
             ):
                 raise ValueError("staged file references required")
         result[name] = value
-    return result, options, invalid
+    return _Parameters(result, options, invalid, labels, errors)
 
 
 def _mapped(rows: list[dict[str, Any]], kind: str, key: str) -> Any:
+    if kind == "step_timer" and key == "scale":
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise ValueError("step_timer scale query requires one row with base and value")
+        return {key: rows[0][key] for key in ("base", "value") if key in rows[0]}
+    if kind == "hero":
+        # The dek is one sentence: the `value` column of the first row.
+        if not rows:
+            return None
+        if len(rows) != 1 or not isinstance(rows[0].get("value"), str):
+            raise ValueError("hero dek query requires one row with a text value")
+        return rows[0]["value"]
     if kind == "metric" and key == "sparkline":
         if any(not {"x", "y"} <= row.keys() for row in rows):
             raise ValueError("metric sparkline query requires x and y columns")
@@ -660,35 +1081,40 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
             ]
     payload = job["payload"]
     connection = None
+    unavailable: dict[tuple[str, str], str] = {}
     try:
         # Tabular sources are made available to both engines, under the same caps.
         if any(source["format"] != "json" for source in job["sources"].values()) or _has_query(
             payload
         ):
-            connection = _sql_connection(job["sources"], job["directory"])
+            connection, unavailable = _sql_connection(job["sources"], job["directory"])
             for name, source in job["sources"].items():
                 if source["format"] in {"csv", "parquet", "ndjson"}:
                     count = connection.execute(f"SELECT count(*) FROM {_quote(name)}").fetchone()[0]
                     if count <= MAX_ROWS:
                         data[name] = execute_query(connection, f"SELECT * FROM {_quote(name)}", {})
+        catalog = _Catalog(connection, unavailable, {})
         try:
-            params, options, invalid = _parameters(
+            document = _parameters(
                 payload.get("params", {}),
                 job.get("params", {}),
                 data,
                 renderer,
                 job["now"],
                 payload.get("timezone", "UTC"),
+                catalog,
             )
+            params, options, invalid = document.values, document.options, document.invalid
             if job.get("operation") == "parameters":
-                defaults, _, _ = _parameters(
+                defaults = _parameters(
                     payload.get("params", {}),
                     {},
                     data,
                     renderer,
                     job["now"],
                     payload.get("timezone", "UTC"),
-                )
+                    catalog,
+                ).values
         except (TypeError, ValueError, KeyError) as exc:
             raise ValueError("invalid_parameters") from exc
         # A run needs only its own action; other actions' bound options must not
@@ -702,22 +1128,36 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
         # list is returned once and inputs refer to it by index. New field names,
         # so a viewer that expects choice lists in `action_options` never gets an index.
         action_choice_sets: list[list[Any]] = []
+        action_choice_labels: list[list[str | None] | None] = []
         set_indexes: dict[str, int] = {}
+        action_option_errors: dict[str, dict[str, str]] = {}
 
-        def option_set(choices: list[Any]) -> int:
-            key = json.dumps(choices, separators=(",", ":"))
-            if key not in set_indexes:
-                set_indexes[key] = len(action_choice_sets)
+        def option_set(action: str, key: str, definition: dict[str, Any]) -> int:
+            try:
+                choices, labels = _enum_options(definition, data, params, renderer, catalog)
+            except _OptionsFailed as exc:
+                choices, labels = [], None
+                action_option_errors.setdefault(action, {})[key] = exc.diagnostic
+            identity = json.dumps([choices, labels], separators=(",", ":"))
+            if identity not in set_indexes:
+                set_indexes[identity] = len(action_choice_sets)
                 action_choice_sets.append(choices)
-            return set_indexes[key]
+                action_choice_labels.append(labels)
+            return set_indexes[identity]
 
         action_choices = {
             name: {
-                key: option_set(_enum_options(definition, data, params, renderer))
+                key: option_set(name, key, definition)
                 for key, definition in action.get("inputs", {}).items()
                 if definition["type"] == "enum"
             }
             for name, action in actions.items()
+        }
+        choice_fields = {
+            "action_choices": action_choices,
+            "action_choice_sets": action_choice_sets,
+            "action_choice_labels": action_choice_labels,
+            "action_option_errors": action_option_errors,
         }
         action_defaults = {
             name: {
@@ -730,24 +1170,26 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
         }
         if job.get("action") is not None:
             try:
-                inputs, _, invalid_inputs = _parameters(
+                # Submitted values are checked against the choices this evaluation offers,
+                # so a value an options query does not return (or cannot return) is refused.
+                submitted = _parameters(
                     payload["actions"][job["action"]].get("inputs", {}),
                     job.get("inputs", {}),
                     data,
                     renderer,
                     job["now"],
                     payload.get("timezone", "UTC"),
+                    catalog,
                     params,
                 )
-                if invalid or invalid_inputs:
+                if invalid or submitted.invalid:
                     raise ValueError("invalid action selection")
             except (TypeError, ValueError, KeyError) as exc:
                 raise ValueError("invalid_parameters") from exc
             return {
                 "params": params,
-                "inputs": inputs,
-                "action_choices": action_choices,
-                "action_choice_sets": action_choice_sets,
+                "inputs": submitted.values,
+                **choice_fields,
                 "action_defaults": action_defaults,
                 "options": options,
                 "invalid_params": [],
@@ -757,8 +1199,9 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                 "params": params,
                 "default_params": defaults,
                 "options": options,
-                "action_choices": action_choices,
-                "action_choice_sets": action_choice_sets,
+                "option_labels": document.labels,
+                "option_errors": document.errors,
+                **choice_fields,
                 "action_defaults": action_defaults,
                 "invalid_params": invalid,
             }
@@ -777,7 +1220,7 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                                 block, data, params, renderer, connection
                             )
                         continue
-                    if block.get("type") in LIVE_BLOCKS:
+                    if is_live_block(block):
                         blocks[address] = _live_data(
                             block, data, params, renderer, connection, job.get("viewer_email", "")
                         )
@@ -811,6 +1254,22 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                                     and "delta_detail" not in block
                                 ):
                                     fields["delta_detail"] = detail
+                    if block.get("type") == "step_timer":
+                        if "scale" in fields:
+                            scale = fields["scale"]
+                            if "value" in block["scale"]:
+                                scale = {"base": block["scale"]["base"], "value": scale}
+                            fields["scale"] = (
+                                Scale.model_validate(scale).model_dump()
+                                if scale is not None
+                                else None
+                            )
+                        # Rows may carry other columns; the block takes the ones it names.
+                        for key, columns in (("steps", STEP_KEYS), ("summary", SUMMARY_KEYS)):
+                            if key in fields:
+                                fields[key] = project_rows(fields[key], columns)
+                        if "summary" in fields:
+                            SUMMARY_PILLS_ADAPTER.validate_python(fields["summary"], strict=True)
                     if fields:
                         if block["type"] == "data_table" and isinstance(fields.get("rows"), list):
                             fields["rows"] = _project_rows(block, fields["rows"])
@@ -823,6 +1282,8 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                             for key, value in fields.items()
                             if block["type"] != "video"
                             and (value is None or value == [] or value == "")
+                            # No scale is the original amounts; only steps make a timer empty.
+                            and not (block["type"] == "step_timer" and key != "steps")
                             and not (
                                 block["type"] == "metric"
                                 and key in {"delta", "tone", "delta_detail", "sparkline"}
@@ -838,7 +1299,7 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                         # An empty selection is a state, not a malformed block: the empty
                         # content fields stand in as their neutral value, every other field
                         # is still validated. Bound markdown has no other field.
-                        if block["type"] != "markdown" or not empty:
+                        if block["type"] not in {"markdown", "step_timer"} or not empty:
                             neutral = "" if block["type"] == "metric" else []
                             concrete = {
                                 **block,
@@ -858,6 +1319,10 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                                 if block["type"] == "video" and "video" in fields:
                                     # A blank bound video is no video (normalization gives None).
                                     fields["video"] = normalized["video"]
+                                if block["type"] == "step_timer":
+                                    # The viewer gets the contract's fields only, as numbers.
+                                    for key in fields:
+                                        fields[key] = normalized.get(key)
                         blocks[address] = {
                             "status": "empty" if empty else "fresh",
                             "fields": fields,
@@ -877,11 +1342,16 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                         if isinstance(exc, WorkflowRenderError) and exc.__cause__ is not None
                         else exc
                     )
+                    message = f"{type(diagnostic).__name__}: {str(diagnostic).partition(chr(10))[0][:1000]}"
+                    if unavailable and isinstance(exc, CatalogException):
+                        # The query reads a view the catalog left out: say why.
+                        queries = [d["query"] for _, d in block_definitions(block) if "query" in d]
+                        message = _unavailable_view(connection, queries, unavailable) or message
                     blocks[address] = {
                         "status": "failed",
                         "fields": {},
                         "error": "binding_failed",
-                        "diagnostic": f"{type(diagnostic).__name__}: {str(diagnostic).partition(chr(10))[0][:1000]}",
+                        "diagnostic": message,
                     }
                 for key in ("blocks", "children", "items"):
                     if isinstance(block.get(key), list):
@@ -975,17 +1445,31 @@ def _project_rows(block: dict[str, Any], rows: list[Any]) -> list[Any]:
             when = row_action.get("when")
             if isinstance(when, dict):
                 keep.add(when.get("column"))
+    # The tone field colours the badge and icon of cards and list rows (also the phone default
+    # of an image table). It is not a column, so only a status tone that is shown reaches a viewer.
+    tone_key = block.get("tone_column") if isinstance(block.get("tone_column"), str) else "tone"
+    shows_tone = block.get("layout") in {"cards", "list"} or (
+        block.get("layout") != "table"
+        and any(isinstance(c, dict) and c.get("format") == "image" for c in columns)
+    )
     return [
         {
             key: value
             for key, value in row.items()
             # A `values` array holds the row's positional cells.
-            if key in keep or (key == "values" and isinstance(value, list))
+            if key in keep
+            or (key == "values" and isinstance(value, list))
+            or (
+                shows_tone and key == tone_key and isinstance(value, str) and value in _STATUS_TONES
+            )
         }
         if isinstance(row, dict)
         else row
         for row in rows
     ]
+
+
+_STATUS_TONES = frozenset({"positive", "warning", "critical", "info", "success", "danger"})
 
 
 def _custom_data(
@@ -1031,7 +1515,7 @@ def _live_data(
             )
         else:
             fields[key] = execute_query(connection, definition["query"], params)
-    LIVE_BLOCKS[block["type"]].validate_rows(block["type"], fields)
+    LIVE_FORMS[block["type"]].validate_rows(block["type"], fields)
     check_photo_crops(block["type"], fields)
     return {"status": "fresh", "fields": fields, "error": None}
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Final, Literal
+from urllib.parse import urlsplit
 
 SettingValueType = Literal["boolean", "integer", "number", "string", "string_list"]
 SettingApplicationScope = Literal["hot", "next_operation", "next_runtime", "hidden"]
@@ -128,6 +129,8 @@ _DEFAULT_VALUES: Final[dict[str, tuple[str, object]]] = {
     "content.lifecycle_enabled": ("content", True),
     "content.lifecycle_sweep_minutes": ("content", 60),
     "content.lifecycle_max_trash_per_sweep": ("content", 500),
+    "packages.official_store.enabled": ("packages", True),
+    "packages.official_store.url": ("packages", "https://store.cognis.run"),
 }
 
 _HIDDEN_KEYS: Final[set[str]] = {
@@ -199,6 +202,8 @@ _NEXT_OPERATION_KEYS: Final[set[str]] = {
     "content.lifecycle_enabled",
     "content.lifecycle_sweep_minutes",
     "content.lifecycle_max_trash_per_sweep",
+    "packages.official_store.enabled",
+    "packages.official_store.url",
 }
 
 _NEXT_RUNTIME_KEYS: Final[set[str]] = {
@@ -281,10 +286,12 @@ _DESCRIPTIONS: Final[dict[str, str]] = {
         "once used, roll back by disabling it, not by downgrading below this version."
     ),
     "session.follow_up_context_replay_enabled": (
-        "Keep follow-up guidance in conversation history after its turn so the next turn "
-        "does not rewrite the provider prompt cache. Turn off only while upgrading several "
-        "replicas from a version without it; once used, roll back by disabling it, not by "
-        "downgrading below this version."
+        "Keep follow-up guidance and turn-local context (task-control snapshots, "
+        "interruption recovery) in conversation history after its turn so the next turn "
+        "does not rewrite the provider prompt cache. Turn off while old and new controllers "
+        "overlap during an upgrade from a version that does not replay turn-local context, "
+        "even if that version already has this setting; once used, roll back by disabling "
+        "it, not by downgrading below this version."
     ),
     "session.optional_recall_timeout_seconds": (
         "Total timeout for optional per-turn memory search. Core memory bootstrap uses its "
@@ -337,8 +344,21 @@ _DESCRIPTIONS: Final[dict[str, str]] = {
     ),
     "executors.allow_in_process": "Allow new tool runtimes to use the controller process.",
     "executors.allow_subprocess": "Allow new tool runtimes to use local subprocess executors.",
+    "packages.official_store.enabled": (
+        "Turning this off stops all contact with Cognis Store. Apps you already have keep working."
+    ),
+    "packages.official_store.url": (
+        "Address of Cognis Store: an https origin without a path. Everything fetched from it "
+        "must verify against the store keys built into Cognis."
+    ),
     "web.search_backend": "Default backend selected for subsequent web search runtimes.",
     "web.fetch_backend": "Default backend selected for subsequent web fetch runtimes.",
+}
+
+_LABELS: Final[dict[str, str]] = {
+    "usage.enabled": "Usage analytics",
+    "packages.official_store.enabled": "Use Cognis Store",
+    "packages.official_store.url": "Store address",
 }
 
 _NON_NEGATIVE_INT_KEYS: Final[set[str]] = {
@@ -372,6 +392,33 @@ _UNITS.update(
         "web.rate_limit.searxng_qps": "requests/second",
     }
 )
+
+
+OFFICIAL_STORE_ENABLED_KEY: Final = "packages.official_store.enabled"
+OFFICIAL_STORE_URL_KEY: Final = "packages.official_store.url"
+
+
+def validate_https_origin(key: str, value: str) -> None:
+    """Require an absolute ``https`` origin: no path, query, fragment or credentials."""
+    parsed = urlsplit(value)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Setting {key} has an invalid port") from exc
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or value != value.strip()
+        or (port is not None and not 0 < port < 65536)
+    ):
+        raise ValueError(
+            f"Setting {key} must be an https origin without path, query or credentials"
+        )
 
 
 def _value_type(value: object) -> SettingValueType:
@@ -412,7 +459,7 @@ def _build_spec(key: str, category: str, default: object) -> SettingSpec:
     section = parts[1] if len(parts) > 2 else category
     return SettingSpec(
         key=key,
-        label="Usage analytics" if key == "usage.enabled" else _humanize(parts[-1]),
+        label=_LABELS.get(key) or _humanize(parts[-1]),
         description=_DESCRIPTIONS.get(key, f"Controls {_humanize(key).lower()}."),
         category=category,
         section=section,
@@ -503,6 +550,8 @@ def validate_setting_value(key: str, value: Any) -> None:
     if isinstance(expected, str):
         if not isinstance(value, str):
             raise ValueError(f"Setting {key} must be a string")
+        if key == OFFICIAL_STORE_URL_KEY:
+            validate_https_origin(key, value)
         return
     if isinstance(expected, list):
         if not isinstance(value, list):
