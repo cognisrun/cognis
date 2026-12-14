@@ -1,5 +1,7 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import ChevronLeft from 'lucide-svelte/icons/chevron-left';
+  import ChevronRight from 'lucide-svelte/icons/chevron-right';
   export interface AccessibleTab {
     id: string;
     label: string;
@@ -17,6 +19,9 @@
     sticky = false,
     edgeFade = true,
     divider = true,
+    scrollCue = false,
+    cueLabelStart = 'Show earlier tabs',
+    cueLabelEnd = 'Show more tabs',
     testIdPrefix = 'tab',
     tabLabel,
   } = $props<{
@@ -29,9 +34,19 @@
     sticky?: boolean;
     edgeFade?: boolean;
     divider?: boolean;
+    /** A row that scrolls sideways shows a button at the edge where more tabs wait. */
+    scrollCue?: boolean;
+    cueLabelStart?: string;
+    cueLabelEnd?: string;
     testIdPrefix?: string;
     tabLabel?: Snippet<[AccessibleTab]>;
   }>();
+
+  function scrollByPage(direction: 1 | -1): void {
+    if (!scroller) return;
+    const reduce = typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    scroller.scrollBy({ left: direction * Math.max(120, scroller.clientWidth * 0.7), behavior: reduce ? 'auto' : 'smooth' });
+  }
 
   // Room kept beside the selected tab so its neighbour shows and the row reads as scrollable.
   const NEIGHBOUR_PEEK = 32;
@@ -41,9 +56,13 @@
   // edge so the clipped label reads as more tabs, not a cut-off word.
   let scrolledFromStart = $state(false);
   let moreAfter = $state(false);
+  let reserveCues = $state(false);
 
   function measure(): void {
     if (!scroller) return;
+    // Measure against the full row, not the narrowed scrollport. Keep both
+    // gutters stable while scrolling so a cue never covers an edge tab.
+    reserveCues = scrollCue && scroller.scrollWidth > scroller.parentElement!.clientWidth + 1;
     scrolledFromStart = scroller.scrollLeft > 1;
     moreAfter = scroller.scrollLeft < scroller.scrollWidth - scroller.clientWidth - 1;
   }
@@ -98,7 +117,7 @@
 </script>
 
 <div class={`${sticky ? 'sticky top-0 z-20 bg-chrome/95 material-chrome' : ''} relative ${divider ? 'border-b border-separator' : ''}`}>
-  <div bind:this={scroller} class="tabs-scroll overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label={ariaLabel}
+  <div bind:this={scroller} class:reserveCues class="tabs-scroll overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label={ariaLabel}
     data-more-before={scrolledFromStart} data-more-after={moreAfter}
     onscroll={measure}>
     <div class={`tabs-track flex min-w-max gap-1 ${edgeFade ? 'pr-8' : ''}`}>
@@ -124,6 +143,13 @@
       {/each}
     </div>
   </div>
+  <!-- The fade alone reads as a clipped label when a tab ends at the edge: a button says that more tabs wait. -->
+  {#if scrollCue && scrolledFromStart}
+    <button type="button" class="tabs-cue start" tabindex="-1" aria-label={cueLabelStart} data-testid="tabs-cue-start" onclick={() => scrollByPage(-1)}><ChevronLeft size={18} aria-hidden="true" /></button>
+  {/if}
+  {#if scrollCue && moreAfter}
+    <button type="button" class="tabs-cue end" tabindex="-1" aria-label={cueLabelEnd} data-testid="tabs-cue-end" onclick={() => scrollByPage(1)}><ChevronRight size={18} aria-hidden="true" /></button>
+  {/if}
   {#if edgeFade && scrolledFromStart}
     <div class="pointer-events-none absolute inset-y-0 left-0 w-8 bg-gradient-to-r from-chrome to-transparent" aria-hidden="true" data-testid="tabs-edge-fade-start"></div>
   {/if}
@@ -134,4 +160,13 @@
 
 <style>
   .tabs-scroll::-webkit-scrollbar { display: none; width: 0; height: 0; }
+  .tabs-cue {
+    position: absolute; top: 50%; z-index: 2; display: grid; place-items: center; width: 2.25rem; height: 2.25rem; margin-top: -1.125rem;
+    border: 1px solid rgb(var(--color-separator)); border-radius: 999px; background: rgb(var(--color-elevated)); color: rgb(var(--color-foreground));
+    box-shadow: var(--shadow-card);
+  }
+  .reserveCues { margin-inline: 2.75rem; }
+  .tabs-cue.end { right: .25rem; }
+  .tabs-cue.start { left: .25rem; }
+  @media (pointer: coarse) { .tabs-cue::after { content: ''; position: absolute; inset: -.3125rem; } }
 </style>

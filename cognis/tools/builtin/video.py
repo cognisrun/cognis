@@ -147,6 +147,10 @@ async def handle_video_tool(
             output = await service.models(owner, value.model, value.provider_id)
         elif name == "video_analyze":
             assert isinstance(value, VideoAnalysis)
+            current = await service.current_revisions([value.source_artifact_id])
+            value = value.model_copy(
+                update={"source_artifact_id": current[value.source_artifact_id]}
+            )
             output = await service.analyze(owner, conversation_id, value)
             note_content_access("artifact", value.source_artifact_id, "agent")
         elif name in {"video_generate", "video_edit", "video_extend"}:
@@ -154,6 +158,21 @@ async def handle_video_tool(
             operation = name.removeprefix("video_")
             if value.request.operation != operation:
                 raise ValueError(f"request.operation must equal {operation}")
+            # Edit/extend sources stay exact: the provider continues its recorded output.
+            request = value.request
+            if request.references:
+                current = await service.current_revisions(
+                    [ref.artifact_id for ref in request.references]
+                )
+                request = request.model_copy(
+                    update={
+                        "references": [
+                            ref.model_copy(update={"artifact_id": current[ref.artifact_id]})
+                            for ref in request.references
+                        ],
+                    }
+                )
+                value = value.model_copy(update={"request": request})
             output = await service.create(
                 owner, VideoJobCreate(conversation_id=conversation_id, **value.model_dump())
             )

@@ -52,14 +52,14 @@ describe('DocumentActions sharing', () => {
     writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
   });
-  it('offers a desktop popout in the more menu for authenticated deliverables only', async () => {
+  it('offers a desktop popout in the more menu for short deliverable links, not artifact links', async () => {
     const open = vi.spyOn(window, 'open').mockReturnValue(null);
-    const view = render(DocumentActions, { internalUrl: '/library/deliverable/dlv_revision' });
+    const view = render(DocumentActions, { internalUrl: '/d/dlv_revision' });
     await fireEvent.click(screen.getByLabelText('More document actions'));
     await fireEvent.click(screen.getByRole('button', { name: 'Open in new window' }));
     expect(open).toHaveBeenCalledWith(expect.stringContaining('/library/deliverable/dlv_revision?window=1'), expect.any(String), expect.stringContaining('noopener'));
     expect(view.container.querySelector('details')?.open).toBe(false);
-    await view.rerender({ internalUrl: '/library/artifact/art_image' });
+    await view.rerender({ internalUrl: '/d/art_image' });
     await fireEvent.click(screen.getByLabelText('More document actions'));
     expect(screen.queryByRole('button', { name: 'Open in new window' })).toBeNull();
     open.mockRestore();

@@ -1378,6 +1378,17 @@ _RICH_TABLE_LAYOUT_CONTRACT: dict[str, object] = {
             "tone (or tone_column); trailing_column defaults to the next column."
         ),
         "chip_columns": "1-3 keys of declared columns shown as label and value chips on a card.",
+        "list rows: expandable, icon_column, color_column, icon_label_column": (
+            "layout list only. expandable true shows a row as its text (wrapped, with the "
+            "status as one quiet marker) and opens the rest on tap: facts, long text, the "
+            "row_actions as labelled buttons. icon_column, color_column and icon_label_column "
+            "name row fields: an icon name, a hue token and the text naming the icon."
+        ),
+        "heading: icon, color, count, hide_when_empty": (
+            "data_table title extras: icon (icon name), color (hue token), count true shows "
+            "the number of rows, hide_when_empty true shows nothing, not the empty state, "
+            "when there are no rows (one list per kind)."
+        ),
         "empty": (
             "data_table and grid/columns/card_grid/dashboard: {title?, body?, run?} shown "
             "instead of an empty block, with an optional button for the declared action run."

@@ -16,11 +16,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from cognis.artifacts.store import sanitize_artifact_filename
 from cognis.core.content_projects import ContentAccess, content_project_ids
 from cognis.models.deliverable import DeliverableRevisionError
-from cognis.store.content_liveness import deliverable_row_is_readable
+from cognis.store.content_liveness import (
+    artifact_in_lineage,
+    deliverable_in_lineage,
+    deliverable_row_is_readable,
+)
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
-from cognis.store.models import AuditLog, DeliverableRow, DocumentDraftRow, StepRun, Task
+from cognis.store.models import (
+    ArtifactRecordRow,
+    AuditLog,
+    DeliverableRow,
+    DocumentDraftRow,
+    StepRun,
+    Task,
+)
 from cognis.store.queries import (
+    deliverable_lineage_key,
+    get_artifact_lineage_head,
+    get_artifact_record,
     get_deliverable,
+    get_deliverable_lineage_head,
     get_managed_conversation_ancestry,
     get_managed_conversation_link_for_target,
     get_task,
@@ -88,6 +103,104 @@ def is_deliverable_ref(ref_id: str) -> bool:
     """Return whether a content ref names a task deliverable."""
 
     return ref_id.startswith(DELIVERABLE_REF_PREFIX)
+
+
+# Persisted artifact and deliverable IDs; lazy tool refs and drafts are not documents.
+DOCUMENT_REF_PREFIXES = ("art_", "att_", "doc_", "img_", DELIVERABLE_REF_PREFIX)
+
+
+def is_document_ref(ref_id: str) -> bool:
+    """Return whether a content ref is a persisted artifact or deliverable ID."""
+
+    return ref_id.startswith(DOCUMENT_REF_PREFIXES)
+
+
+async def _reader_may_read(session: AsyncSession, ref_id: str, reader: ContentActor | None) -> bool:
+    from cognis.core.artifact_access import readable_artifact_ids, readable_deliverable_ids
+
+    if reader is None:
+        return True
+    readable = readable_deliverable_ids if is_deliverable_ref(ref_id) else readable_artifact_ids
+    allowed = await readable(
+        session,
+        [ref_id],
+        owner_email=reader.user_email,
+        agent_id=reader.agent_id,
+        conversation_id=reader.conversation_id,
+        session_id=reader.session_id,
+    )
+    return ref_id in allowed
+
+
+async def current_revision_ref(session: AsyncSession, ref_id: str) -> str:
+    """Return the revision an agent's reference names.
+
+    A document's ID is its first revision's ID (its lineage key), so that ID
+    names the document and resolves to its live head, even after the first
+    revision went to Trash or was purged. Every other revision ID stays exact.
+    A document without a live revision keeps the reference, so callers report
+    its real state. Callers authorize the returned revision as usual.
+    """
+    if not is_document_ref(ref_id):
+        return ref_id
+    # Only a lineage key has a lineage: a later revision's ID matches no rows.
+    if is_deliverable_ref(ref_id):
+        head = await get_deliverable_lineage_head(session, ref_id)
+        return head.deliverable_id if head is not None else ref_id
+    artifact_head = await get_artifact_lineage_head(session, ref_id)
+    return artifact_head.artifact_id if artifact_head is not None else ref_id
+
+
+async def readable_current_revision_ref(
+    session: AsyncSession, ref_id: str, reader: ContentActor
+) -> str:
+    """Return ``current_revision_ref`` for a consumer that checks only ownership.
+
+    Raises ``PermissionError`` naming only ``ref_id`` when the document ID resolves
+    to a revision ``reader`` may not read.
+    """
+    current = await current_revision_ref(session, ref_id)
+    if current != ref_id and not await _reader_may_read(session, current, reader):
+        raise PermissionError(f"{ref_id} is not available.")
+    return current
+
+
+async def document_revision_ref(
+    session: AsyncSession, ref_id: str, revision: int, *, reader: ContentActor
+) -> str | None:
+    """Return the ID of one numbered revision of the document ``ref_id`` belongs to.
+
+    Returns ``None`` when the revision does not exist or ``reader`` may not read it,
+    so revision numbers of unreadable documents stay undisclosed.
+    """
+    found = await _numbered_revision(session, ref_id, revision)
+    if found is None or not await _reader_may_read(session, found, reader):
+        return None
+    return found
+
+
+async def _numbered_revision(session: AsyncSession, ref_id: str, revision: int) -> str | None:
+    if is_deliverable_ref(ref_id):
+        deliverable = await get_deliverable(session, ref_id)
+        if deliverable is None:
+            return None
+        found = await session.scalar(
+            select(DeliverableRow.deliverable_id).where(
+                deliverable_in_lineage(deliverable_lineage_key(deliverable)),
+                DeliverableRow.revision == revision,
+            )
+        )
+        return str(found) if found is not None else None
+    artifact = await get_artifact_record(session, ref_id)
+    if artifact is None:
+        return None
+    found = await session.scalar(
+        select(ArtifactRecordRow.artifact_id).where(
+            artifact_in_lineage(artifact.lineage_id or artifact.artifact_id),
+            ArtifactRecordRow.revision == revision,
+        )
+    )
+    return str(found) if found is not None else None
 
 
 def continuation_scope_task_id(runtime_metadata: dict[str, Any] | None) -> str | None:

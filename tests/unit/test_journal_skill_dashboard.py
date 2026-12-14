@@ -172,7 +172,7 @@ def test_activity_page_counts_runs_idle_runs_noise_and_snoozes(tmp_path: Path) -
     connection.execute("SET TimeZone = 'UTC'")
     connection.execute(f"ATTACH '{journal.path}' AS journal (READ_ONLY)")
 
-    cursor = connection.execute(query)
+    cursor = connection.execute(query, {"period": "month"})
     names = [column[0] for column in cursor.description]
     rows = [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
 
@@ -180,6 +180,15 @@ def test_activity_page_counts_runs_idle_runs_noise_and_snoozes(tmp_path: Path) -
         {key: row[key] for key in ("agent", "runs", "idle_pct", "dropped", "duplicates", "snoozes")}
         for row in rows
     ] == [{"agent": "lumi", "runs": 4, "idle_pct": 50, "dropped": 1, "duplicates": 1, "snoozes": 1}]
+
+
+PARAMS = {"search": "", "agent": ["riker"], "period": "week", "garden_hide": ["weeds", "decision"]}
+
+
+def run(connection: Any, query: str, **params: Any) -> list[dict[str, Any]]:
+    """Run a template query with the params it names (the others are not bound)."""
+    wanted = {name: value for name, value in (PARAMS | params).items() if f"${name}" in query}
+    return execute_query(connection, query, wanted)
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
@@ -194,90 +203,406 @@ async def test_rendered_dashboard_has_no_placeholders_and_every_query_runs(
 
     assert not [text for text in strings(payload) if "${" in text]
     assert payload["params"]["agent"]["options"] == ["lumi", "riker"]
+    assert payload["params"]["period"]["default"] == "day"
     for query in found:
-        params = {
-            name: value
-            for name, value in {"search": "", "agent": ["riker"], "garden_period": "week"}.items()
-            if f"${name}" in query
-        }
-        connection.execute(query, params).fetchall()
-    assert len(found) >= 10
+        for period in ("day", "week", "month", "year"):
+            for agent, hide in ((["riker"], ["weeds"]), ([], [])):
+                run(connection, query, period=period, agent=agent, garden_hide=hide)
+    assert len(found) >= 20
 
 
-def test_garden_filters_accomplishments_and_groups_the_year_by_week() -> None:
-    page = rendered("en")["pages"][-1]
-    assert page["id"] == "garden"
-    _, _, garden, summary, table = page["blocks"]
+def block_of(payload: dict[str, Any], page: str, title: str) -> dict[str, Any]:
+    blocks = next(item for item in payload["pages"] if item["id"] == page)["blocks"]
+    return next(block for block in blocks if block.get("title") == title)
 
-    with duckdb.connect() as connection:
-        connection.execute("CREATE SCHEMA journal")
-        connection.execute(
-            "CREATE TABLE journal.items (id VARCHAR, kind VARCHAR, title VARCHAR, "
-            "closed_at TIMESTAMPTZ, state VARCHAR, notes VARCHAR, updated_by VARCHAR)"
-        )
-        connection.execute(
-            "CREATE TABLE journal.events (item_id VARCHAR, ts TIMESTAMPTZ, actor VARCHAR, action VARCHAR)"
-        )
-        connection.execute("BEGIN TRANSACTION")
-        # Freeze the evaluation clock in the queries to test local boundaries independently
-        # of the day the suite runs. In Prague it is Monday, December 7.
-        now = "TIMESTAMPTZ '2026-12-06 23:30:00+00'"
-        connection.execute(
-            "INSERT INTO journal.items VALUES "
-            "('old1', 'reminder', 'Old 1', '2025-11-29 12:00:00+00', 'done', '', 'lumi'), "
-            "('old2', 'reminder', 'Old 2', '2025-11-30 12:00:00+00', 'done', '', 'lumi'), "
-            "('old3', 'reminder', 'Old 3', '2025-12-01 12:00:00+00', 'done', '', 'lumi'), "
-            "('year', 'commitment', 'Year', '2026-10-12 12:00:00+00', 'done', '', 'lumi'), "
-            "('month1', 'handoff', 'Handoff', '2026-12-05 12:00:00+00', 'done', '', 'lumi'), "
-            "('month2', 'work', 'Work', '2026-12-06 22:59:00+00', 'done', '', 'lumi'), "
-            "('today', 'decision', '<Finished>', '2026-12-06 23:15:00+00', "
-            "'done', 'private note', 'lumi'), "
-            "('dropped', 'reminder', 'Dropped', '2026-12-06 23:20:00+00', 'dropped', '', 'lumi'), "
-            "('future', 'reminder', 'Future', '2026-12-06 23:45:00+00', 'done', '', 'lumi'), "
-            "('undated', 'reminder', 'Undated', NULL, 'done', '', 'lumi'); "
-            "INSERT INTO journal.items SELECT 'triage:' || i, 'triage', 'Triage', "
-            "'2026-12-06 23:05:00+00', 'done', '', 'lumi' FROM range(300) AS t(i); "
-            "INSERT INTO journal.items SELECT kind, kind, kind, '2026-12-04 20:00:00+00', "
-            "'done', '', 'lumi' FROM unnest(['mail','crew_health','watch','watch_hit','note','event']) AS t(kind); "
-            "INSERT INTO journal.events VALUES ('today', '2026-12-06 23:15:00+00', "
-            "'user:alice@example.org', 'close')"
-        )
 
-        def result(binding: dict[str, str], period: str, **params: str) -> list[dict[str, Any]]:
-            return execute_query(
-                connection,
-                binding["query"].replace("now()", now),
-                {"garden_period": period} | params,
-            )
+def test_pro_tebe_is_one_expandable_list_per_kind_in_the_order_that_needs_you_most() -> None:
+    payload = rendered("en")
+    lists = [block for block in payload["pages"][0]["blocks"] if block["type"] == "data_table"]
 
-        for period, ids in (
-            ("week", ["today"]),
-            ("month", ["today", "month2", "month1"]),
-            ("year", ["today", "month2", "month1", "year"]),
-        ):
-            listed = result(table["rows"], period, search="")
-            assert [row["id"] for row in listed] == ids
-            assert [row["closed_by"] for row in listed] == ["you"] + ["lumi"] * (len(ids) - 1)
-            plants = result(garden["data"]["plants"], period)
-            if period == "year":
-                assert [(row["id"], row["total"]) for row in plants] == [
-                    ("2026-10-12", 1),
-                    ("2026-11-30", 2),
-                    ("2026-12-07", 1),
-                ]
-                assert [item["title"] for item in plants[1]["items"]] == ["Work", "Handoff"]
-            else:
-                assert [row["id"] for row in plants] == sorted(ids)
-                assert [row["title"] for row in plants if row["bud"]] == ["<Finished>"]
-            assert result(summary["items"], period) == [
-                {"label": "Bloomed", "value": str(len(ids))},
-                {"label": "Best day", "value": "7 Dec · 1"},
-                {"label": "Longest streak (days)", "value": "3"},
-            ]
-        assert [row["id"] for row in result(table["rows"], "year", search="private NOTE")] == [
-            "today"
-        ]
-        assert [row["id"] for row in result(table["rows"], "year", search="12 Oct")] == ["year"]
+    assert [block["title"] for block in lists] == [
+        "Decide",
+        "Deadlines",
+        "You promised",
+        "Reminders",
+        "Other",
+        "You wait for others",
+        "Coming up (14 days)",
+    ]
+    assert all(
+        block["layout"] == "list" and block["expandable"] and block["hide_when_empty"]
+        for block in lists
+    )
+    assert [(block["icon"], block["color"]) for block in lists] == [
+        ("scale", "violet"),
+        ("alert", "rose"),
+        ("handshake", "teal"),
+        ("bell", "amber"),
+        ("info", "gray"),
+        ("hourglass", "blue"),
+        ("calendar", "sky"),
+    ]
+    # Snooze is the clock, not the archive box; every action is a labelled button in the row.
+    assert [action["icon"] for action in lists[0]["row_actions"]] == ["check", "clock", "trash"]
+
+
+def test_a_list_row_is_its_text_with_a_marker_and_the_rest_in_the_expansion() -> None:
+    connection = duckdb.connect()
+    connection.execute("SET TimeZone = 'UTC'")
+    connection.execute("CREATE SCHEMA journal")
+    connection.execute(
+        "CREATE TABLE journal.items (id VARCHAR, kind VARCHAR, title VARCHAR, agent_id VARCHAR, "
+        "owner VARCHAR, state VARCHAR, due_at TIMESTAMPTZ, next_at TIMESTAMPTZ, notes VARCHAR, "
+        "created_at TIMESTAMPTZ, created_by VARCHAR)"
+    )
+    # Monday 7 December 2026, 08:00 in Prague.
+    now = "TIMESTAMPTZ '2026-12-07 07:00:00+00'"
+    connection.execute(
+        "INSERT INTO journal.items VALUES "
+        "('late', 'decision', 'Renew the hosting?', 'riker', 'user:a@example.org', 'open', "
+        "'2026-12-04 10:00:00+00', NULL, 'Ends 31 December.', '2026-12-01 10:00:00+00', 'riker'), "
+        "('soon', 'decision', 'Pick the furniture', 'riker', 'user:a@example.org', 'open', "
+        "'2026-12-07 15:00:00+00', NULL, NULL, '2026-12-05 10:00:00+00', 'riker'), "
+        "('later', 'decision', 'Pick the lamp', 'riker', 'user:a@example.org', 'open', "
+        "'2026-12-20 15:00:00+00', NULL, NULL, '2026-12-06 10:00:00+00', 'user:a@example.org'), "
+        "('mine', 'decision', 'Not for you', 'riker', 'agent:riker', 'open', NULL, NULL, NULL, "
+        "'2026-12-06 10:00:00+00', 'riker'), "
+        "('old', 'waiting_for', 'Quote from the plumber', 'riker', 'ext:Plumber', 'open', NULL, "
+        "NULL, NULL, '2026-11-26 10:00:00+00', 'riker'), "
+        "('new', 'waiting_for', 'Parcel', 'riker', 'ext:Shop', 'open', NULL, NULL, NULL, "
+        "'2026-12-06 10:00:00+00', 'riker'), "
+        "('done', 'decision', 'Closed', 'riker', 'user:a@example.org', 'done', NULL, NULL, NULL, "
+        "'2026-12-01 10:00:00+00', 'riker')"
+    )
+    payload = rendered("en")
+
+    def rows(page: int, title: str) -> list[dict[str, Any]]:
+        query = block_of(payload, ["overview", "agents"][page], title)["rows"]["query"]
+        return run(connection, query.replace("now()", now), agent=[])
+
+    decide = rows(0, "Decide")
+    # Overdue first, then due today, then the rest; the agent's own item is not here.
+    assert [(row["id"], row["marker"], row["tone"]) for row in decide] == [
+        ("late", "overdue 3 d", "critical"),
+        ("soon", "today", "warning"),
+        ("later", "", ""),
+    ]
+    assert decide[0] | {"id": None} == {
+        "id": None,
+        "text": "Renew the hosting?",
+        "marker": "overdue 3 d",
+        "tone": "critical",
+        "kind_label": "Decide",
+        "kind_icon": "scale",
+        "kind_hue": "violet",
+        "who": "",
+        "due": "4 Dec",
+        "remind": "",
+        "by": "riker",
+        "since": "1 Dec · 6 d",
+        "notes": "Ends 31 December.",
+    }
+    # An unset value is empty text, never a dash.
+    assert decide[2]["by"] == "you" and decide[2]["due"] == "20 Dec" and decide[2]["notes"] == ""
+    waiting = rows(0, "You wait for others")
+    assert [(row["id"], row["who"], row["marker"]) for row in waiting] == [
+        ("old", "Plumber", "waiting 11 d"),
+        ("new", "Shop", ""),
+    ]
+    assert waiting[0]["kind_icon"] == "hourglass" and waiting[0]["kind_hue"] == "blue"
+
+
+def test_the_agent_filter_narrows_a_list_to_its_agents_items() -> None:
+    connection = duckdb.connect()
+    connection.execute("SET TimeZone = 'UTC'")
+    connection.execute("CREATE SCHEMA journal")
+    connection.execute(
+        "CREATE TABLE journal.items (id VARCHAR, kind VARCHAR, title VARCHAR, agent_id VARCHAR, "
+        "owner VARCHAR, state VARCHAR, due_at TIMESTAMPTZ, next_at TIMESTAMPTZ, notes VARCHAR, "
+        "created_at TIMESTAMPTZ, created_by VARCHAR)"
+    )
+    connection.execute(
+        "INSERT INTO journal.items VALUES "
+        "('a', 'commitment', 'Mine', 'riker', 'user:a@example.org', 'open', NULL, NULL, NULL, now(), 'riker'), "
+        "('b', 'commitment', 'Theirs', 'lumi', 'user:a@example.org', 'open', NULL, NULL, NULL, now(), 'lumi')"
+    )
+    query = block_of(rendered("en"), "overview", "You promised")["rows"]["query"]
+
+    assert [row["id"] for row in run(connection, query, agent=["lumi"])] == ["b"]
+    assert [row["id"] for row in run(connection, query, agent=[])] == ["a", "b"]
+    assert [row["id"] for row in run(connection, query, agent=["riker"], search="theirs")] == []
+
+
+def garden_connection() -> tuple[Any, str]:
+    connection = duckdb.connect()
+    connection.execute("SET TimeZone = 'UTC'")
+    connection.execute("CREATE SCHEMA journal")
+    connection.execute(
+        "CREATE TABLE journal.items (id VARCHAR, kind VARCHAR, title VARCHAR, agent_id VARCHAR, "
+        "state VARCHAR, due_at TIMESTAMPTZ, notes VARCHAR, created_at TIMESTAMPTZ, "
+        "created_by VARCHAR, updated_by VARCHAR, closed_at TIMESTAMPTZ)"
+    )
+    connection.execute(
+        "CREATE TABLE journal.events (item_id VARCHAR, ts TIMESTAMPTZ, actor VARCHAR, action VARCHAR)"
+    )
+    # Monday 7 December 2026, 00:30 in Prague: local midnight is just behind us.
+    now = "TIMESTAMPTZ '2026-12-06 23:30:00+00'"
+    done = [
+        # id, kind, closed (UTC)
+        ("today", "decision", "2026-12-06 23:15:00+00"),
+        ("yesterday", "reminder", "2026-12-06 12:00:00+00"),
+        ("five", "handoff", "2026-12-02 12:00:00+00"),
+        ("twenty", "work", "2026-11-17 12:00:00+00"),
+        ("halfyear", "commitment", "2026-06-12 12:00:00+00"),
+        ("ancient", "reminder", "2025-11-01 12:00:00+00"),
+        ("future", "reminder", "2026-12-06 23:45:00+00"),
+        ("triage", "triage", "2026-12-06 23:05:00+00"),
+        ("mail", "mail", "2026-12-06 23:05:00+00"),
+    ]
+    values = [
+        f"('{i}', '{kind}', 'Done {i}', 'riker', 'done', NULL, NULL, '2026-01-01 10:00:00+00', "
+        f"'riker', 'lumi', '{closed}')"
+        for i, kind, closed in done
+    ]
+    open_items = [
+        # id, kind, state, due (UTC), created (UTC)
+        ("overdue", "deadline", "open", "2026-12-04 10:00:00+00", "2026-12-06 10:00:00+00"),
+        ("dried", "commitment", "open", None, "2026-11-20 10:00:00+00"),
+        ("overgrown", "waiting_for", "delivered", None, "2026-11-28 10:00:00+00"),
+        ("growing", "prep", "prepared", None, "2026-12-02 10:00:00+00"),
+        ("fresh", "decision", "snoozed", None, "2026-12-06 10:00:00+00"),
+        ("event", "event", "open", None, "2026-12-06 10:00:00+00"),
+    ]
+    values += [
+        f"('{i}', '{kind}', 'Open {i}', 'riker', '{state}', "
+        f"{'NULL' if due is None else repr(due)}, 'note', '{created}', 'lumi', 'lumi', NULL)"
+        for i, kind, state, due, created in open_items
+    ]
+    values.append(
+        "('dropped', 'decision', 'Dropped', 'riker', 'dropped', NULL, NULL, "
+        "'2026-12-01 10:00:00+00', 'lumi', 'lumi', '2026-12-05 10:00:00+00')"
+    )
+    connection.execute("INSERT INTO journal.items VALUES " + ", ".join(values))
+    connection.execute(
+        "INSERT INTO journal.events VALUES ('today', '2026-12-06 23:15:00+00', 'user:a@example.org', 'close')"
+    )
+    return connection, now
+
+
+GARDEN_ORDER = ["today", "yesterday", "five", "twenty", "halfyear"]
+
+
+def test_the_garden_shows_what_finished_as_flowers_and_what_is_open_as_weeds() -> None:
+    page = rendered("en")
+    garden = block_of(page, "garden", "Garden")
+    connection, now = garden_connection()
+
+    def plants(**params: Any) -> list[dict[str, Any]]:
+        query = garden["data"]["plants"]["query"].replace("now()", now)
+        return run(connection, query, **params)
+
+    for period, flowers in (
+        ("day", ["today"]),
+        ("week", ["today", "yesterday", "five"]),
+        ("month", ["today", "yesterday", "five", "twenty"]),
+        ("year", GARDEN_ORDER),
+    ):
+        rows = plants(period=period, garden_hide=[], agent=[])
+        assert sorted(r["id"] for r in rows if r["type"] == "flower") == sorted(flowers), period
+        # Weeds show whatever the period is: only the period narrows the flowers.
+        assert sorted(r["id"] for r in rows if r["type"] == "weed") == [
+            "dried",
+            "fresh",
+            "growing",
+            "overdue",
+            "overgrown",
+        ], period
+    rows = plants(period="day", garden_hide=[], agent=[])
+    # Work and handoff are commitments; triage, mail and events are not in the garden.
+    kinds = {r["id"]: r["gkind"] for r in plants(period="year", garden_hide=[], agent=[])}
+    assert [kinds[i] for i in ("five", "twenty", "today")] == [
+        "commitment",
+        "commitment",
+        "decision",
+    ]
+    assert not {"triage", "mail", "event", "dropped", "ancient", "future"} & set(kinds)
+    assert {r["id"]: (r["age"], r["over"]) for r in rows if r["type"] == "weed"} == {
+        "overdue": (1, 3),
+        "dried": (17, None),
+        "overgrown": (9, None),
+        "growing": (5, None),
+        "fresh": (1, None),
+    }
+    # A finished day is the local one: 00:15 on the 7th in Prague.
+    assert [r["day"] for r in rows if r["id"] == "today"] == ["2026-12-07"]
+
+
+def test_the_legend_hides_kinds_stages_and_groups_in_the_lists_and_metrics() -> None:
+    page = rendered("en")
+    connection, now = garden_connection()
+
+    def listed(title: str, **params: Any) -> list[str]:
+        query = block_of(page, "garden", title)["rows"]["query"].replace("now()", now)
+        return [row["id"] for row in run(connection, query, agent=[], **params)]
+
+    def metric(index: int, **params: Any) -> int:
+        grid = next(block for block in page["pages"][5]["blocks"] if block["type"] == "grid")
+        query = grid["blocks"][index]["value"]["query"].replace("now()", now)
+        return run(connection, query, agent=[], **params)[0]["value"]
+
+    assert listed("Weeds, worst first", period="day", garden_hide=[]) == [
+        "overdue",
+        "dried",
+        "overgrown",
+        "growing",
+        "fresh",
+    ]
+    assert listed("Weeds, worst first", period="day", garden_hide=["dried", "decision"]) == [
+        "overdue",
+        "overgrown",
+        "growing",
+    ]
+    assert listed("Weeds, worst first", period="day", garden_hide=["weeds"]) == []
+    assert listed("What bloomed", period="week", garden_hide=[]) == ["today", "yesterday", "five"]
+    assert listed("What bloomed", period="week", garden_hide=["decision", "commitment"]) == [
+        "yesterday"
+    ]
+    assert listed("What bloomed", period="week", garden_hide=["flowers"]) == []
+    assert (
+        metric(0, period="week", garden_hide=[]),
+        metric(0, period="week", garden_hide=["decision"]),
+    ) == (3, 2)
+    assert (metric(1, garden_hide=[]), metric(1, garden_hide=["weeds"])) == (5, 0)
+    # The streak counts days with a finished item: 7 Dec, 6 Dec, 2 Dec.
+    assert metric(2, garden_hide=[]) == 2
+
+
+# What the synthetic garden holds in the week of 7 December, by hand: flowers are today's decision,
+# yesterday's reminder and the commitment (a handoff) of five days ago; weeds are one open item of each
+# stage. A legend row counts what turning it on would add, given every other choice.
+KINDS_IN_WEEK = {
+    "decision": 2,
+    "deadline": 1,
+    "commitment": 2,
+    "reminder": 1,
+    "waiting_for": 1,
+    "prep": 1,
+}
+STAGES_IN_WEEK = {"fresh": 1, "growing": 1, "overgrown": 1, "dried": 1, "overdue": 1}
+
+
+@pytest.mark.parametrize(
+    ("hide", "flowers", "weeds", "legend"),
+    [
+        (
+            [],
+            3,
+            5,
+            {"master": {"flowers": 3, "weeds": 5}, "kind": KINDS_IN_WEEK, "stage": STAGES_IN_WEEK},
+        ),
+        (
+            ["decision"],
+            2,
+            4,
+            {
+                "master": {"flowers": 2, "weeds": 4},
+                "kind": KINDS_IN_WEEK,
+                "stage": {**STAGES_IN_WEEK, "fresh": 0},
+            },
+        ),
+        (
+            ["weeds"],
+            3,
+            0,
+            {
+                "master": {"flowers": 3, "weeds": 5},
+                "kind": {
+                    "decision": 1,
+                    "deadline": 0,
+                    "commitment": 1,
+                    "reminder": 1,
+                    "waiting_for": 0,
+                    "prep": 0,
+                },
+                # With weeds off, no stage would add anything.
+                "stage": {stage: 0 for stage in STAGES_IN_WEEK},
+            },
+        ),
+        (
+            ["dried", "overdue", "flowers"],
+            0,
+            3,
+            {
+                "master": {"flowers": 3, "weeds": 3},
+                "kind": {
+                    "decision": 1,
+                    "deadline": 0,
+                    "commitment": 0,
+                    "reminder": 0,
+                    "waiting_for": 1,
+                    "prep": 1,
+                },
+                "stage": STAGES_IN_WEEK,
+            },
+        ),
+    ],
+)
+def test_every_garden_number_comes_from_one_set_and_reconciles(
+    hide: list[str], flowers: int, weeds: int, legend: dict[str, dict[str, int]]
+) -> None:
+    page = rendered("en")
+    connection, now = garden_connection()
+    params = {"period": "week", "garden_hide": hide, "agent": []}
+
+    def query(block: dict[str, Any]) -> str:
+        return block["query"].replace("now()", now)
+
+    garden = block_of(page, "garden", "Garden")
+    plants = run(connection, query(garden["data"]["plants"]), **params)
+    grid = next(block for block in page["pages"][5]["blocks"] if block["type"] == "grid")
+    metrics = [run(connection, query(m["value"]), **params)[0]["value"] for m in grid["blocks"][:2]]
+    weed_list = run(
+        connection,
+        block_of(page, "garden", "Weeds, worst first")["rows"]["query"].replace("now()", now),
+        **params,
+    )
+    flower_list = run(
+        connection,
+        block_of(page, "garden", "What bloomed")["rows"]["query"].replace("now()", now),
+        **params,
+    )
+    counted: dict[str, dict[str, int]] = {}
+    for row in run(connection, query(garden["data"]["legend"]), **params):
+        counted.setdefault(row["grp"], {})[row["key"]] = row["n"]
+
+    # The scene, the metric cards and the two lists show the same flowers and the same weeds.
+    assert (len(weed_list), metrics[1]) == (weeds, weeds)
+    assert (len(flower_list), metrics[0]) == (flowers, flowers)
+    assert [r["type"] for r in plants].count("flower") == flowers
+    assert [r["type"] for r in plants].count("weed") == weeds
+    # And the legend is the same set, counted for what each row would add.
+    assert counted == legend
+    # With nothing switched off the legend adds up to the scene: kinds to every plant, stages to the weeds.
+    if not hide:
+        assert sum(counted["kind"].values()) == len(plants)
+        assert sum(counted["stage"].values()) == weeds
+
+
+def test_the_period_chips_are_today_seven_days_thirty_days_and_a_year() -> None:
+    options = rendered("cs")["params"]["period"]["options"]["query"]
+
+    assert "'day', 'Dnes'" in options and "'week', '7 dní'" in options
+    assert "'month', '30 dní'" in options and "'year', 'Rok'" in options
+    assert [
+        block["param"]
+        for block in rendered("cs")["pages"][2]["blocks"]
+        if block["type"] == "select"
+    ] == ["period"]
+    assert [
+        block["param"]
+        for block in rendered("cs")["pages"][3]["blocks"]
+        if block["type"] == "select"
+    ] == ["period"]
 
 
 async def test_czech_dashboard_keeps_the_deník_wording(tmp_path: Path, store: JournalStore) -> None:
@@ -301,10 +626,13 @@ async def test_czech_dashboard_keeps_the_deník_wording(tmp_path: Path, store: J
     connection = duckdb.connect()
     connection.execute("SET TimeZone = 'UTC'")
     connection.execute(f"ATTACH '{store.path}' AS journal (READ_ONLY)")
-    waiting = payload["pages"][0]["blocks"][3]["rows"]["query"]
-    rows = connection.execute(waiting, {"search": ""}).fetchall()
-    # Labels are rendered, titles stay data as written.
-    assert [(row[1], row[2]) for row in rows] == [("Připomínka", "Call the bank")]
+    reminders = block_of(payload, "overview", "Připomínky")["rows"]["query"]
+    rows = run(connection, reminders, agent=[])
+    # Labels are rendered, titles stay data as written; the Czech marker and kind are words.
+    assert [(row["kind_label"], row["text"], row["marker"]) for row in rows] == [
+        ("Připomínka", "Call the bank", "dnes")
+    ]
+    assert block_of(payload, "overview", "Čekáš na ostatní")["icon"] == "hourglass"
 
 
 async def run_action(

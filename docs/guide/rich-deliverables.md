@@ -52,7 +52,9 @@ reader, including share links, exactly like an image column; `action_input` is
 refused. With `link: {"param", "value"}` a tap sets that text or single-select
 enum parameter to the row's column, as choosing it in the filter would; for an
 enum only rows whose value is one of its current options are tappable. Without
-`link` a tap enlarges the picture. `empty` is the text for no rows. PDF, HTML and
+`link` a tap enlarges the picture. `fallback_image` (a media declaration such as
+`{"ref": "art_…", "alt": "…"}`, authorized like figure media) is shown on cards
+whose row has no image instead of the placeholder. `empty` is the text for no rows. PDF, HTML and
 Markdown exports show the authored `fallback` or a static note; a live app keeps
 the cards with the granted pictures. Galleries with a list of figures are
 unchanged.
@@ -423,7 +425,7 @@ range inclusively (To is the last included day). Action inputs of type
 Filters that sit together form one compact bar that wraps only when it does not
 fit. A multiple enum is a dropdown with checkboxes (searchable above seven
 options) whose button reads the selection, such as "Původ: Etiopie +2", with a
-clear button. A single enum shows segmented buttons only for at most three short
+clear button. A single enum shows segmented buttons only for at most four short
 options (either block type); otherwise it is the same dropdown. Multiple enum
 action inputs use the dropdown too.
 Disappearing options remain selected and invalid; dependent blocks show no data.
@@ -448,6 +450,9 @@ and desktop, **2** on desktop only, and **3** in row detail only. Once any
 priority is declared, omitted priorities mean **3**; declare at least one
 priority **1** column. Phone layout applies below 640px of table width.
 Column order is unchanged. Without priorities, existing tables retain all columns.
+On screens narrower than 640px and on touch screens, tabs, sort buttons, row
+actions, row links and action buttons are at least 44px tall, so a finger hits
+them; with a mouse they keep their compact desktop size.
 Use the **Details** chevron in the first cell to expand the row as a
 label/value list: every declared column except images, the same on every
 viewport. Set `"detail_columns": ["coffee", "stars", "bought"]` to choose and
@@ -529,6 +534,34 @@ that are not the image or the status become title and subtitle, a column keyed
 and 2 columns become chips (at most three; a list row's first one is its trailing
 value). An image column never plays a text role. Cards show images exactly as the
 table does: only images the document may show, through the same grant.
+
+#### Expandable list rows and kind icons
+
+`"layout": "list"` with `"expandable": true` shows each row as its text, wrapped
+in full (no clipping, no sideways scroll), with the status as one quiet marker
+(`status_column`, coloured by the row's `tone`). Tapping the row opens the rest:
+every other column that has a value as a fact chip (a column without a value is
+left out, never shown as a dash), a value of 40 or more characters with
+whitespace, or with a line break, as a paragraph, and the `row_actions` as
+labelled buttons. `detail_columns` limits and orders the expansion. An
+expandable row needs no `subtitle_column`, `trailing_column` or `chip_columns`
+(they are ignored), and its title and marker are plain text, not links. The
+"Sort by" row of cards and lists is not shown; order the rows in the query.
+
+A list row shows the kind of its item with `icon_column` (a row field holding an
+icon name), `color_column` (a row field holding a hue token such as `violet`) and
+`icon_label_column` (a row field with the text that names the icon, for
+assistive technology and as a tooltip; without it the icon is decorative). These
+name row fields, not columns, so a query can return them without showing them.
+Icon names are the ones every block accepts: `activity`, `alert`, `arrow_up_right`,
+`bell`, `calendar`, `check`, `clock`, `external`, `eye`, `flag`, `flower`,
+`handshake`, `hourglass`, `image`, `info`, `people`, `place`, `scale`, `tree`,
+`trend_down` and `trend_up`. Without `icon_column` the tile shows the tone.
+
+A `data_table` heading can carry the kind too: `icon`, `color` (a hue token),
+`"count": true` (the number of rows beside the title) and `"hide_when_empty":
+true` (print nothing, not the empty state, when there are no rows). One block per
+kind, each hidden when empty, gives "one list per kind" with a count each.
 
 #### Empty states
 
@@ -754,7 +787,7 @@ the run. PDF and static exports list the actions without controls.
 ```
 
 `items` holds 1–12 declared actions; `label` (default: the action's label) and
-`icon` (`pencil`, `trash`, `play`, `check`, `plus`, `copy`, `archive`) are optional.
+`icon` (`pencil`, `trash`, `play`, `check`, `plus`, `copy`, `archive`, `clock`) are optional.
 
 Owners can act; project members can comment and act by default. Email recipients
 need **Can act**. Link visitors need **Allow actions**, even when signed in or
@@ -925,8 +958,8 @@ from a row.
 The person can edit every prefilled value; labels, help, advanced sections,
 `required` and `require_any` work as in any action form. A cell that does not
 fit the input (text in a number input, a value that is not one of the enum
-options) or is empty leaves the input at its declared default. `icon` is one of `pencil`, `trash`, `play`, `check`, `plus`,
-`copy` or `archive`; `label` names the button (the form keeps the action's
+options) or is empty leaves the input at its declared default. `icon` is one of `pencil`, `trash`, `play`, `check`, `plus`, `copy`,
+`archive` or `clock`; `label` names the button (the form keeps the action's
 label). `when` shows the button only on rows where `column` equals a string,
 number or boolean, or matches one value of `"in": [...]`, compared exactly.
 `when` only controls visibility. The submitted values are ordinary untrusted

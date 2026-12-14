@@ -38,6 +38,32 @@ describe('AccessibleTabs', () => {
     });
     expect(screen.queryByTestId('tabs-edge-fade')).toBeNull();
   });
+  it('shows a button where more tabs wait, only for a row that asks for the cue', async () => {
+    const overflowing = (cue: boolean) => {
+      const spy = vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockReturnValue(600);
+      vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(300);
+      const view = render(AccessibleTabs, {
+        tabs: [{ id: 'one', label: 'One' }, { id: 'two', label: 'Two' }],
+        activeId: 'one',
+        idPrefix: 'test',
+        ariaLabel: 'Example',
+        edgeFade: false,
+        scrollCue: cue,
+        cueLabelStart: 'Earlier pages',
+        cueLabelEnd: 'More pages',
+        onChange: vi.fn(),
+      });
+      return { view, spy };
+    };
+    const asked = overflowing(true);
+    const cue = await screen.findByRole('button', { name: 'More pages' });
+    expect(cue).toHaveAttribute('tabindex', '-1');
+    expect(screen.queryByTestId('tabs-cue-start')).toBeNull();
+    asked.view.unmount();
+    overflowing(false);
+    expect(screen.queryByRole('button', { name: 'More pages' })).toBeNull();
+    vi.restoreAllMocks();
+  });
   it('only invokes the optional reselect action on activation, not navigation', async () => {
     const onChange = vi.fn();
     const onReselect = vi.fn();

@@ -122,7 +122,7 @@ async def _outputs(factory, producer, *, step_run_id=None, project_id=None):
     return artifacts, deliverables
 
 
-async def _assert_surfaces(factory, actor, ref, *, allowed, user_email=OWNER):
+async def _assert_surfaces(factory, actor, ref, *, allowed, user_email=OWNER, presents=None):
     for surface in (
         "artifact_get_content",
         "artifact_read",
@@ -150,7 +150,9 @@ async def _assert_surfaces(factory, actor, ref, *, allowed, user_email=OWNER):
     )
     if allowed:
         attachment, deliverable = await loop._resolve_attachable_content_ref(context, ref)
-        assert (attachment.artifact_id if attachment else deliverable.deliverable_id) == ref
+        presented = attachment.artifact_id if attachment else deliverable.deliverable_id
+        # A document ID presents the document's newest revision.
+        assert presented == (presents or ref)
     else:
         with pytest.raises(ValueError, match="not found or is unavailable"):
             await loop._resolve_attachable_content_ref(context, ref)
@@ -299,7 +301,9 @@ async def test_project_descendant_outputs_do_not_require_parent_project_assignme
         await db.commit()
     for revisions in (artifacts, deliverables):
         for ref in revisions:
-            await _assert_surfaces(factory, rotated_parent, ref, allowed=True)
+            await _assert_surfaces(
+                factory, rotated_parent, ref, allowed=True, presents=revisions[-1]
+            )
         latest = await _tool(
             factory,
             rotated_parent,
@@ -381,9 +385,14 @@ async def test_descendant_revisions_survive_physical_session_rollover(
 
     for revisions in (artifacts, deliverables):
         for revision, ref in enumerate(revisions, 1):
-            await _assert_surfaces(factory, rotated_parent, ref, allowed=True)
+            await _assert_surfaces(
+                factory, rotated_parent, ref, allowed=True, presents=revisions[-1]
+            )
             exact = await _tool(
-                factory, rotated_parent, "artifact_get_content", {"artifact_id": ref}
+                factory,
+                rotated_parent,
+                "artifact_get_content",
+                {"artifact_id": revisions[-1], "revision": revision},
             )
             assert exact.metadata["content"] == f"Child result {revision}"
             assert exact.metadata["revision"] == revision
@@ -449,7 +458,33 @@ async def test_latest_revision_requires_its_own_provenance(task_continuation_db,
         )
         await db.commit()
     for revisions in (artifacts, deliverables):
-        await _assert_surfaces(factory, parent, revisions[0], allowed=True)
+        # The document ID names the newest revision, which needs its own access;
+        # it never falls back to the older readable revision.
+        by_document_id = await _tool(
+            factory, parent, "artifact_get_content", {"artifact_id": revisions[0]}
+        )
+        assert by_document_id.output.startswith(f"Access denied: {revisions[-1]} ")
+        hidden = await _tool(
+            factory,
+            parent,
+            "artifact_get_content",
+            {"artifact_id": revisions[0], "revision": 2},
+        )
+        missing = await _tool(
+            factory,
+            parent,
+            "artifact_get_content",
+            {"artifact_id": revisions[0], "revision": 3},
+        )
+        assert hidden.is_error and missing.is_error
+        assert hidden.output.replace(" 2 ", " 3 ") == missing.output
+        first = await _tool(
+            factory,
+            parent,
+            "artifact_get_content",
+            {"artifact_id": revisions[0], "revision": 1},
+        )
+        assert not first.is_error, first.output
         result = await _tool(
             factory, parent, "artifact_get_content", {"artifact_id": revisions[0], "latest": True}
         )

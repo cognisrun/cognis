@@ -98,6 +98,13 @@ export interface RichDeliverablePayload {
  */
 export type RichMediaUrlFor = (mediaKey: string, revisionId?: string) => string;
 
+/** A data gallery's picture for rows without one (`GalleryFallbackImage`); published documents carry `key`. */
+export interface RichGalleryFallbackImage {
+  ref?: string | null;
+  key?: string | null;
+  alt?: string | null;
+}
+
 export function privateDeliverableMediaUrl(
   deliverableId: string,
   mediaKey: string,

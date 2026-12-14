@@ -33,7 +33,10 @@
     onManagedTerminate?: () => void;
   }>();
   let ongoingWorkOpen = $state(false);
-  let timeline = $state<{ openSearch: (opener?: HTMLElement) => Promise<HTMLInputElement | null> } | null>(null);
+  let timeline = $state<ReturnType<typeof ScopedChatV2Timeline> | null>(null);
+  export function diagnosticStore() {
+    return timeline?.diagnosticStore() ?? null;
+  }
   let searchButton = $state<HTMLButtonElement | undefined>(undefined);
   const scope = $derived(childViewScope(view));
   const displayName = $derived(node.agent_display_name ?? agent?.display_name ?? agent?.name ?? node.agent_id);

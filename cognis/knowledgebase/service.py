@@ -23,6 +23,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from cognis import json_codec as json
 from cognis.artifacts.store import sanitize_artifact_filename
+from cognis.core.artifact_revisions import ContentActor
+from cognis.core.content_refs import readable_current_revision_ref
 from cognis.core.inbox import InboxService, stage_share_notification
 from cognis.core.json_utils import extract_json_object, extract_text_from_response
 from cognis.knowledgebase.access import (
@@ -904,10 +906,18 @@ class KnowledgebaseService:
         artifact_id: str,
         source_path: str | None = None,
         metadata: dict[str, Any],
+        reader: ContentActor | None = None,
     ) -> KnowledgebaseArtifactModel | None:
+        """Attach an owned artifact; with an agent ``reader``, a document ID attaches
+        the newest revision that agent may read. Other callers name exact revisions."""
         self.require_enabled()
         await self._require_index_ready()
         async with self._session_factory() as session:
+            if reader is not None:
+                try:
+                    artifact_id = await readable_current_revision_ref(session, artifact_id, reader)
+                except PermissionError as exc:
+                    raise KnowledgebaseRequestError(str(exc)) from exc
             artifact = await get_artifact_record(session, artifact_id)
             if (
                 artifact is not None

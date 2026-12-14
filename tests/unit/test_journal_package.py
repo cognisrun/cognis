@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -17,10 +19,12 @@ import pytest
 import sqlalchemy as sa
 
 from cognis.api.package_models import PackagePlan, PackagePlanRequest
+from cognis.core.packages import manifest as package_manifest
 from cognis.core.packages.manifest import bundled_packages
 from cognis.core.packages.planner import PackageError, canonical_hash
 from cognis.core.packages.service import PackageRuntime, PackageService, seed_bundled_packages
 from cognis.core.workflow_management import workflow_definition_digest
+from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.models import (
     Agent,
     ArtifactGrantRow,
@@ -28,7 +32,6 @@ from cognis.store.models import (
     DeliverableRow,
     PackageClaimRow,
     PackageLedgerRow,
-    PackageVersionRow,
     Schedule,
     WorkflowRow,
 )
@@ -213,13 +216,49 @@ async def test_a_journal_setup_deployment_adopts_in_place(tmp_path: Path) -> Non
 # re-renders every Journal dashboard, so this is meant to change only together with them
 # and a new Journal version.
 LABELS_DIGEST_0_24 = "4744d8f6ce0d73295222016e9eca1c9718a2ea02cf2e2f836bbf25c85bdad02b"
+JOURNAL_ROOT = Path(__file__).resolve().parents[2] / "cognis/system_skills/journal"
+JOURNAL_1_2_1 = Path(__file__).resolve().parents[1] / "fixtures/journal_1_2_1"
+
+
+def lay_journal_1_2_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Make the bundled Journal the 1.2.1 of Cognis 0.24 and 0.25; returns its dashboard template."""
+    root = tmp_path / "system_skills"
+    shutil.copytree(JOURNAL_ROOT, root / "journal")
+    shutil.copy(
+        JOURNAL_1_2_1 / "dashboard.rich.json", root / "journal/dashboard/dashboard.rich.json"
+    )
+    for language in ("cs", "en"):
+        shutil.copy(JOURNAL_1_2_1 / f"{language}.json", root / f"journal/locales/{language}.json")
+    manifest = root / "journal/cognis-package.json"
+    manifest.write_text(manifest.read_text().replace('"version": "1.3.0"', '"version": "1.2.1"', 1))
+    monkeypatch.setattr(package_manifest, "BUNDLED_ROOT", root)
+    bundled_packages.cache_clear()
+    return (root / "journal/dashboard/dashboard.rich.json").read_text()
+
+
+def restore_bundled_journal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.undo()
+    bundled_packages.cache_clear()
+
+
+@pytest.fixture
+def bundled_journal_1_2_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """The bundled Journal as 1.2.1, undone even when the test skips before it can restore."""
+    yield lay_journal_1_2_1(tmp_path, monkeypatch)
+    restore_bundled_journal(monkeypatch)
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 @pytest.mark.parametrize("language", ["en", "cs"])
-async def test_a_journal_adopted_on_0_24_is_not_rerendered_by_its_catalogs(
-    tmp_path: Path, language: str, backend: str
+async def test_a_journal_set_up_on_1_2_1_updates_to_the_new_dashboard_and_keeps_everything_else(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bundled_journal_1_2_1: str,
+    language: str,
+    backend: str,
 ) -> None:
+    template = bundled_journal_1_2_1
+    assert bundled_packages()[JOURNAL].manifest.version == "1.2.1"
     async with package_env(tmp_path, backend) as env:
         legacy = await build_legacy_journal(env, language=language)
         service = await make_service(env)
@@ -227,10 +266,6 @@ async def test_a_journal_adopted_on_0_24_is_not_rerendered_by_its_catalogs(
         assert adopted.config["language"] == language
         result = await service.apply_plan(OWNER, adopted.plan_id, adopted.plan_hash)
         assert result.status == "applied", result
-        template = (
-            Path(__file__).resolve().parents[2]
-            / "cognis/system_skills/journal/dashboard/dashboard.rich.json"
-        ).read_text()
         # The dashboard's ledger row exactly as Cognis 0.24 wrote it: its digest over the
         # labels file, and no language.
         digest_0_24 = canonical_hash(
@@ -247,39 +282,77 @@ async def test_a_journal_adopted_on_0_24_is_not_rerendered_by_its_catalogs(
             assert row is not None
             assert row.payload_digest == digest_0_24
             row.detail = {"adopted": True}
-            # The same Journal version as Cognis 0.24 stored it, with its own content.
-            bundled = bundled_packages()[JOURNAL]
-            version = await db.get(PackageVersionRow, (JOURNAL, bundled.manifest.version))
-            assert version is not None
-            version.manifest, version.content_hash = {"labels": "0.24"}, "0" * 64
             await db.commit()
-        # Starting this Cognis installs the bundle over it.
+        old_head = await dashboard_head(env, str(result.configuration_id))
+        quiet = await plan(service, action="configure", configuration_id=result.configuration_id)
+        assert {op.action for op in quiet.operations} == {"noop"}, actions(quiet)
+
+        # Starting the Cognis that ships 1.3.0 installs the new bundle next to the old one.
+        restore_bundled_journal(monkeypatch)
         async with env.factory() as db:
             await seed_bundled_packages(db)
             await db.commit()
-        async with env.factory() as db:
-            versions = list(
-                await db.scalars(
-                    sa.select(PackageVersionRow).where(PackageVersionRow.package_id == JOURNAL)
-                )
-            )
-        assert [(item.version, item.content_hash, item.manifest) for item in versions] == [
-            (bundled.manifest.version, bundled.content_hash, bundled.raw)
-        ]
         before = await snapshot(env)
 
-        again = await plan(service, action="configure", configuration_id=result.configuration_id)
+        update = await plan(service, action="configure", configuration_id=result.configuration_id)
 
-        assert {op.action for op in again.operations} == {"noop"}, actions(again)
-        assert again.config["language"] == language
-        applied = await service.apply_plan(OWNER, again.plan_id, again.plan_hash)
+        # Only the dashboard changes, and the person reviews exactly that; its language stays.
+        assert update.package_version == "1.3.0"
+        assert update.config["language"] == language
+        changed = {key: value for key, value in actions(update).items() if value[0] != "noop"}
+        assert list(changed) == ["dashboard"], actions(update)
+        assert changed["dashboard"][0] == "update"
+        applied = await service.apply_plan(OWNER, update.plan_id, update.plan_hash)
         assert applied.status == "applied", applied
-        assert await snapshot(env) == before
-        # Its settings keep the language it was set up with, and the app reads as usual.
         setup = await service.get_configuration(OWNER, str(result.configuration_id))
-        assert setup.config["language"] == language
-        app = await service.get_package(OWNER, JOURNAL)
-        assert app.config_schema["properties"]["language"]["enum"] == ["en", "cs"]
+        assert (setup.package_version, setup.config["language"]) == ("1.3.0", language)
+        after = await snapshot(env)
+        # Schedules, workflows and grants are as they were; the only new documents are the
+        # dashboard's next revision and its mirror, and nothing was removed.
+        for kept in ("schedules", "workflows"):
+            assert after[kept] == before[kept], kept
+        # The agents' access to the journal stays; the dashboard's new revision is granted as the old one was.
+        for kind in ("art_", "dlv_"):
+            assert {grant[1:] for grant in after["grants"] if grant[0].startswith(kind)} == {
+                grant[1:] for grant in before["grants"] if grant[0].startswith(kind)
+            }
+        assert [grant for grant in after["grants"] if grant[0].startswith("art_")] == [
+            grant for grant in before["grants"] if grant[0].startswith("art_")
+        ]
+        for grown in ("artifacts", "documents"):
+            assert set(before[grown]) < set(after[grown]), grown
+            assert len(after[grown]) - len(before[grown]) == 1, grown
+        new_head = await dashboard_head(env, str(result.configuration_id))
+        assert new_head["revision"] > old_head["revision"]
+        # The new dashboard: the same document with the new lists, Today first, and the garden.
+        assert new_head["payload"]["params"]["period"]["default"] == "day"
+        assert [page["id"] for page in new_head["payload"]["pages"]] == [
+            page["id"] for page in old_head["payload"]["pages"]
+        ]
+        assert new_head["payload"]["title"] == old_head["payload"]["title"]
+        assert set(new_head["payload"]["actions"]) == set(old_head["payload"]["actions"])
+        again = await plan(service, action="configure", configuration_id=result.configuration_id)
+        assert {op.action for op in again.operations} == {"noop"}, actions(again)
+
+
+async def dashboard_head(env: PackageEnv, configuration_id: str) -> dict[str, Any]:
+    """The live dashboard of a setup: its latest revision number and payload."""
+    async with env.factory() as db:
+        ledger = await db.scalar(
+            sa.select(PackageLedgerRow).where(
+                PackageLedgerRow.configuration_id == configuration_id,
+                PackageLedgerRow.resource_key == "dashboard",
+            )
+        )
+        assert ledger is not None
+        head = await db.scalar(
+            sa.select(DeliverableRow)
+            .where(DeliverableRow.lineage_id == ledger.resource_id)
+            .order_by(DeliverableRow.revision.desc())
+        )
+        assert head is not None
+        await hydrate_deliverable_payload(head, env.store)
+        return {"revision": head.revision, "payload": head.rich_payload}
 
 
 async def build_rollout_journal(env: PackageEnv) -> dict[str, Any]:

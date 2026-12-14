@@ -1073,6 +1073,12 @@
   background: transparent; color: var(--rich-text-secondary);
   font-size: var(--rich-fs-label); font-weight: 600; box-shadow: none;
 }
+/* A finger needs a 44px target (ui/DESIGN.md): pills and action buttons on a phone and on any touch screen. */
+@media (max-width: 639.98px), (pointer: coarse) {
+  .rich-pill-tabs [role='tab'] { min-height: 44px; min-width: 44px; justify-content: center; }
+  /* Launchers in action blocks, focus callouts and empty states alike. */
+  .action-launcher .primitive-button { min-height: 44px; min-width: 44px; }
+}
 .rich-pill-tabs [role='tab']:hover { background: color-mix(in srgb, var(--rich-text) 7%, transparent); color: var(--rich-text); }
 .rich-pill-tabs [role='tab'][aria-selected='true'] {
   background: var(--rich-surface-raised); color: color-mix(in srgb, var(--rich-accent) 80%, var(--rich-text));

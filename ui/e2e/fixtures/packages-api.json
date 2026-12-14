@@ -3511,7 +3511,7 @@
   "id": "cognis.journal",
   "name": "Journal",
   "summary": "Open loops (commitments, waiting-for, reminders, decisions) handled by your agents.",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "app": {
    "icon": {
     "name": "check",

@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.3.0] - 2026-12-14
+
+### Changed
+
+- The lists read as text: each item is its wrapped text with at most one marker (overdue, today, waiting for a while); tap it for the kind, dates, who added it, the details and the actions Done, Snooze and Drop.
+- One list per kind (Decide, Deadlines, You promised, Reminders, Other, You wait for others, Coming up), most urgent first, with a count; empty lists are hidden. Every kind has its own icon and colour on every page.
+- The Agents page and History list items the same way. History and Activity take the same period as the Garden: Today, 7 days, 30 days or Year.
+- Garden: finished items are flowers and open items are weeds that grow worse with age and turn red when overdue. A legend with counts shows or hides every kind and stage, the garden grows with what it holds, and it sways gently unless your device asks for reduced motion.
+
+### Added
+
+- Today as the first period of the Garden, History and Activity, and the default.
+
 ## [1.2.1] - 2026-12-13
 
 ### Fixed

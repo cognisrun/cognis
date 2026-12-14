@@ -2764,6 +2764,40 @@ _DATA_TABLE_COLUMN_FIELDS = (
     "tone_column",
     "trailing_column",
 )
+# Row fields (not columns) that give a list row its kind icon, hue and the icon's name.
+_DATA_TABLE_LIST_ROW_FIELDS = ("icon_column", "color_column", "icon_label_column")
+
+
+def _validate_data_table_extras(block: dict[str, Any], path: str) -> None:
+    """Validate the list-row and heading fields of a data_table."""
+
+    def fail(field: str, expected: str) -> RichPayloadValidationError:
+        return RichPayloadValidationError(
+            reason="invalid_rich_table_layout",
+            path=_json_path(path, field),
+            expected=expected,
+            received=block[field],
+        )
+
+    for field in ("expandable", *_DATA_TABLE_LIST_ROW_FIELDS):
+        if field in block and block.get("layout") != "list":
+            raise fail(field, 'only with layout "list"')
+    if "expandable" in block and not isinstance(block["expandable"], bool):
+        raise fail("expandable", "boolean")
+    for field in _DATA_TABLE_LIST_ROW_FIELDS:
+        if field in block and (not isinstance(block[field], str) or not block[field].strip()):
+            raise fail(field, "name of a row field")
+    for field in ("count", "hide_when_empty"):
+        if field in block and not isinstance(block[field], bool):
+            raise fail(field, "boolean")
+    if "icon" in block and not (
+        isinstance(block["icon"], str) and block["icon"] in RICH_ICON_SYMBOLS
+    ):
+        raise fail("icon", f"one of {sorted(RICH_ICON_SYMBOLS)}")
+    if "color" in block and not (
+        isinstance(block["color"], str) and block["color"] in CHART_HUE_TOKENS
+    ):
+        raise fail("color", f"a theme hue token ({', '.join(CHART_HUE_TOKENS)})")
 
 
 def _validate_data_table_layout(block: dict[str, Any], block_type: str, path: str) -> None:
@@ -2779,6 +2813,7 @@ def _validate_data_table_layout(block: dict[str, Any], block_type: str, path: st
             expected=f"one of {list(RICH_DATA_TABLE_LAYOUTS)} or omitted",
             received=layout,
         )
+    _validate_data_table_extras(block, path)
     columns = block.get("columns")
     declared = (
         {column.get("key") if isinstance(column, dict) else column for column in columns}
@@ -3757,16 +3792,17 @@ def _normalize_block(
             )
     if block_type == "day_agenda":
         normalized = _normalize_day_agenda(normalized)
-    # Custom source has its own byte cap; every other string keeps the shared one.
-    _validate_string_caps(
-        {key: value for key, value in normalized.items() if key != "source"}
-        if block_type == "custom"
-        else normalized,
-        path,
-    )
     child_keys = list(_CHILD_BLOCK_KEYS)
     if block_type in _ITEM_BACKED_BLOCK_TYPES and not query_gallery:
         child_keys.append("items")
+    # Child blocks are normalized, and their strings capped, by their own block type below; a custom
+    # block's source has its own byte cap. Every other string keeps the shared one.
+    own = {
+        key: value
+        for key, value in normalized.items()
+        if key not in child_keys and not (block_type == "custom" and key == "source")
+    }
+    _validate_string_caps(own, path)
     for key in child_keys:
         children = normalized.get(key)
         if children is None:
@@ -4441,6 +4477,7 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
         "datasets",
         "exports",
         "metadata",
+        "pages",
     }:
         raw = normalized.get(key)
         _validate_string_caps(raw, f"$.{key}")

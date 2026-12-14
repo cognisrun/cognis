@@ -316,7 +316,7 @@ class RowActionWhen(Definition):
         return self
 
 
-RowActionIcon = Literal["pencil", "trash", "play", "check", "plus", "copy", "archive"]
+RowActionIcon = Literal["pencil", "trash", "play", "check", "plus", "copy", "archive", "clock"]
 
 
 class TableRowAction(Definition):

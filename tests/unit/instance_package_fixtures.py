@@ -22,7 +22,9 @@ resources before the others. ``languages`` gives the package ``locales/`` catalo
 the default); the Rich document of ``config_actions`` titles itself with ``${t:heading}``.
 ``readmes`` adds ``README.<tag>.md`` files. ``legacy_labels`` gives that document a
 Cognis 0.24 per-resource ``labels`` file instead of catalogs, in that language (a literal
-or an expression).
+or an expression). ``images`` ships ``images/<file>`` files (name to file name and bytes)
+and declares them; ``app_icon`` makes the package an app whose entry is the
+``config_actions`` document, with that image as its icon.
 """
 
 from __future__ import annotations
@@ -155,6 +157,8 @@ def notes_release(
     patches: list[dict[str, Any]] | None = None,
     blocks: list[dict[str, Any]] | None = None,
     resources: list[dict[str, Any]] | None = None,
+    images: dict[str, tuple[str, bytes]] | None = None,
+    app_icon: str | None = None,
 ) -> bytes:
     """Pack one release of the synthetic notes package and return its bytes."""
     directory = root / f"{package_id}-{version}"
@@ -299,6 +303,19 @@ def notes_release(
                 json.dumps({"en": {"heading": "Notes"}, "cs": {"heading": "Poznámky"}})
             )
     manifest["resources"][:0] = resources or []
+    if images:
+        (directory / "images").mkdir(exist_ok=True)
+        manifest["images"] = []
+        for name, (file_name, content) in images.items():
+            (directory / "images" / file_name).write_bytes(content)
+            manifest["images"].append({"name": name, "path": f"images/{file_name}", "alt": name})
+    if app_icon is not None:
+        manifest["app"] = {
+            "icon": {"image": app_icon},
+            "accent": "teal",
+            "category": "productivity",
+            "entry": "document.notes",
+        }
     for tag, text in (readmes or {}).items():
         (directory / f"README.{tag}.md").write_text(text)
     if screenshots:

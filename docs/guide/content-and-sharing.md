@@ -523,9 +523,22 @@ routing, versioning, and revocation semantics.
 ### Revisions and stable IDs
 
 Artifacts use the same revision model as deliverables. Every revision is its
-own immutable artifact with its own `art_` ID, so an existing ID, attachment,
-or `$artifact:<id>.*` reference always means the same bytes. The first
-revision's ID is the document's stable `lineage_id`.
+own immutable artifact with its own `art_` ID. The first revision's ID is the
+document's stable ID (`lineage_id`).
+
+- For agents, the stable ID names the document: agent tools that read or copy
+  content and `$artifact:<id>.*` references resolve it to the newest live
+  revision. This holds after the first revision was revised, moved to Trash,
+  or purged. If the agent may not read the newest revision, the call is
+  denied; it never falls back to an older one. Video edit and extend keep the
+  exact source they name, because the provider continues that output.
+- The ID of any later revision always means that exact revision and its bytes.
+  To read an older revision by number, use `artifact_get_content` with
+  `revision`.
+- `supersedes` is always exact: pass the revision you last read, never the
+  stable ID of a document that has newer revisions.
+- In the web app, a link or the revision history opens the exact revision
+  whose ID it carries.
 
 - `artifact_write` saves text (for example JSON configuration or state)
   without an executor file. `artifact_publish` uploads an executor file. Both
@@ -539,8 +552,9 @@ revision's ID is the document's stable `lineage_id`.
   `supersedes_not_latest` and `latest_artifact_id`; re-read and retry. A JSON
   MIME type must contain valid JSON. A rejected write stores nothing.
 - `artifact_get_content` returns exact text, or parsed JSON, plus revision
-  facts. An ID returns that exact revision; `latest: true` returns the newest
-  revision of the document. It also accepts `dlv_` IDs.
+  facts. The stable ID returns the newest revision and a later revision's ID
+  returns that revision; `latest: true` returns the newest revision from any
+  revision ID, and `revision: N` returns revision N. It also accepts `dlv_` IDs.
 - `artifact_get_metadata` adds `lineage_id`, `revision`,
   `latest_artifact_id` (or `latest_deliverable_id`), `is_latest`, and the
   revisions the caller may read.

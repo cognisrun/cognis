@@ -99,6 +99,9 @@
   }>();
 
   let store = $state.raw(new ChatV2Store());
+  export function diagnosticStore() {
+    return store;
+  }
   let destroyed = false;
 
   setContext<FailedUserMessageActions>(failedUserMessageActionsContext, {

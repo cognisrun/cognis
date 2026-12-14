@@ -126,6 +126,10 @@
 </article>
 
 <style>
+  /* The value follows the card: a wide card reads big, a narrow one shrinks it instead of wrapping. */
+  .rich-metric { --rich-fs-metric-value: clamp(1.5rem, 13cqi, 3rem); }
+  /* The light themes keep the card on a surface the page nearly matches: a hairline separates it. */
+  :global([data-resolved-theme='light']) .rich-metric:not([data-rich-surface]) { box-shadow: 0 0 0 1px var(--rich-line), var(--rich-shadow-surface); }
   .rich-metric .metric-reading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-start; gap: .5rem; }
   .rich-metric .metric-delta { margin: 0; font-style: normal; color: var(--rich-muted); }
   .rich-metric .metric-delta-wrap { position: relative; display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: .375rem; }

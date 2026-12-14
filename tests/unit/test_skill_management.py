@@ -14,6 +14,7 @@ from cognis.tools.builtin.skill_management import (
     _handle_skill_load,
     _handle_skill_patch,
     _handle_skill_write,
+    handle_skill_management_tool,
     materialize_loaded_skill_context,
 )
 from cognis.tools.skill_service import load_skill_asset_refs, resolve_current_skill_version
@@ -462,6 +463,92 @@ async def test_skill_patch_cleans_new_asset_blob_after_publication_conflict(
         versions = await list_skill_versions(session, original["skill_id"])
         assert len(versions) == 3
 
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_skill_asset_tools_copy_the_newest_revision_of_a_document_id(tmp_path):
+    from cognis.core.artifact_revisions import ContentActor, write_artifact_document
+    from cognis.store.queries import create_agent, create_conversation
+
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/skills.db")
+    await run_schema_bootstrap(engine)
+    session_factory = create_session_factory(engine)
+    artifact_store = ArtifactStore(
+        ArtifactStoreConfig(backend="filesystem", path=str(tmp_path / "artifacts"))
+    )
+    async with session_factory() as session:
+        await create_user(session, email="user@example.com", name="User", password_hash="hashed")
+        await create_agent(
+            session,
+            agent_id="agent-a",
+            owner_email="user@example.com",
+            name="agent-a",
+            status="active",
+        )
+        await create_conversation(
+            session,
+            user_email="user@example.com",
+            agent_id="agent-a",
+            context_type="web",
+            conversation_id="conv-a",
+        )
+        await session.commit()
+    actor = ContentActor("user@example.com", "agent-a", "conv-a", None)
+    first, _ = await write_artifact_document(
+        session_factory=session_factory,
+        artifact_store=artifact_store,
+        actor=actor,
+        content=b"old",
+        filename="helper.py",
+        mime_type="text/x-python",
+        kind="file",
+        purpose="artifact_publish",
+    )
+    await write_artifact_document(
+        session_factory=session_factory,
+        artifact_store=artifact_store,
+        actor=actor,
+        content=b"newest revision",
+        filename="helper.py",
+        mime_type="text/x-python",
+        kind="file",
+        purpose="artifact_publish",
+        supersedes=first.artifact_id,
+    )
+    created = await _handle_skill_write(
+        session_factory,
+        "user@example.com",
+        {"name": "Assets", "instructions": "Use the helper."},
+        llm=None,
+        artifact_store=artifact_store,
+    )
+    skill_id = json.loads(created.output)["skill_id"]
+
+    async def asset_sizes() -> dict[str, int]:
+        async with session_factory() as session:
+            row = await get_skill_scoped(session, skill_id, owner_email="user@example.com")
+            assert row is not None
+            current = await resolve_current_skill_version(session, row)
+            assert current is not None
+            refs = await load_skill_asset_refs(session, current)
+        return {ref.filename: ref.size_bytes for ref in refs}
+
+    patched = await handle_skill_management_tool(
+        "skill_patch",
+        {
+            "skill_id": skill_id,
+            "assets": {
+                "upsert": [{"filename": "patched.py", "source_artifact_id": first.artifact_id}]
+            },
+        },
+        session_factory,
+        "user@example.com",
+        artifact_store=artifact_store,
+        current_agent_id="agent-a",
+    )
+    assert patched.is_error is False, patched.output
+    assert await asset_sizes() == {"patched.py": len(b"newest revision")}
     await engine.dispose()
 
 

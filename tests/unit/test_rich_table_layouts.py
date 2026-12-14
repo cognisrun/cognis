@@ -13,7 +13,7 @@ from bs4 import BeautifulSoup
 from cognis.models.deliverable import RichPayloadValidationError, normalize_required_rich_payload
 from cognis.rendering.deliverables import render_standalone_html
 from cognis.rendering.rich_visuals import ResolvedMedia
-from cognis.rendering.table_cards import card_plan, column_definitions
+from cognis.rendering.table_cards import card_plan, column_definitions, link_parts
 
 FIXTURE = Path(__file__).parent.parent / "fixtures" / "table_cards.json"
 PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"
@@ -24,6 +24,9 @@ ACTIONS = {
         "inputs": {"name": {"type": "text", "max_length": 40}},
     }
 }
+
+
+NO_ROW_ICON = {"icon_key": None, "color_key": None, "label_key": None, "expandable": False}
 
 
 def _key(column: Any) -> str | None:
@@ -42,7 +45,11 @@ def test_card_plan_assigns_columns_to_roles(case: dict[str, Any]) -> None:
         "tone_key": plan.tone_key,
         "chips": [column["key"] for column in plan.chips],
         "trailing": _key(plan.trailing),
-    } == case["plan"]
+        "icon_key": plan.icon_key,
+        "color_key": plan.color_key,
+        "label_key": plan.label_key,
+        "expandable": plan.expandable,
+    } == {**NO_ROW_ICON, **case["plan"]}
 
 
 def _table(**changes: Any) -> dict[str, Any]:
@@ -75,6 +82,20 @@ def _normalize(*blocks: dict[str, Any]) -> dict[str, Any]:
         {"layout": "list", "trailing_column": "km", "status_column": "status"},
         {"layout": "table"},
         {"empty": {"title": "No cars", "body": "Add the first.", "run": "add_car"}},
+        {
+            "layout": "list",
+            "expandable": True,
+            "icon_column": "kind_icon",
+            "color_column": "kind_hue",
+            "icon_label_column": "kind",
+        },
+        {
+            "title": "Cars",
+            "icon": "scale",
+            "color": "violet",
+            "count": True,
+            "hide_when_empty": True,
+        },
     ],
 )
 def test_layout_fields_survive_authoring(changes: dict[str, Any]) -> None:
@@ -94,6 +115,14 @@ def test_layout_fields_survive_authoring(changes: dict[str, Any]) -> None:
         ({"empty": {"title": "x", "run": "missing"}}, None),
         ({"empty": {"nothing": 1}}, "empty"),
         ({"empty": {}}, "empty"),
+        ({"expandable": True}, "expandable"),
+        ({"layout": "cards", "icon_column": "kind_icon"}, "icon_column"),
+        ({"layout": "list", "expandable": "yes"}, "expandable"),
+        ({"layout": "list", "color_column": ""}, "color_column"),
+        ({"icon": "teapot"}, "icon"),
+        ({"color": "mauve"}, "color"),
+        ({"count": "yes"}, "count"),
+        ({"hide_when_empty": 1}, "hide_when_empty"),
     ],
 )
 def test_invalid_layout_fields_fail_authoring(changes: dict[str, Any], path: str | None) -> None:
@@ -520,3 +549,183 @@ def test_focus_callout_shows_tile_title_line_and_action_note() -> None:
     assert focus.select_one(".focus-tile [role=img]")["aria-label"] == "Warning"
     assert "Inspection in 7 weeks" in focus.get_text() and "Due 31 January." in focus.get_text()
     assert "Add a car" in focus.select_one(".action-note").get_text()
+
+
+KINDS = [
+    {"key": "text", "label": "What"},
+    {"key": "marker", "label": "Marker"},
+    {"key": "kind", "label": "Kind"},
+    {"key": "due", "label": "Due"},
+    {"key": "by", "label": "Recorded by"},
+    {"key": "notes", "label": "Details"},
+]
+NOTES = "The contract ends on 31 December.\nOffer: 2,400 per year when paid in advance."
+
+
+def _decide(**changes: Any) -> dict[str, Any]:
+    return {
+        "type": "data_table",
+        "row_key": "id",
+        "layout": "list",
+        "expandable": True,
+        "title": "Decide",
+        "icon": "scale",
+        "color": "violet",
+        "count": True,
+        "title_column": "text",
+        "status_column": "marker",
+        "icon_column": "kind_icon",
+        "color_column": "kind_hue",
+        "icon_label_column": "kind",
+        "columns": KINDS,
+        "rows": [
+            {
+                "id": "a",
+                "text": "Renew the hosting contract?",
+                "marker": "overdue 3 d",
+                "tone": "critical",
+                "kind": "Decide",
+                "kind_icon": "scale",
+                "kind_hue": "violet",
+                "due": "11. 12.",
+                "by": "riker",
+                "notes": NOTES,
+            },
+            {"id": "b", "text": "Pick the furniture", "kind": "Decide", "kind_icon": "scale"},
+        ],
+        **changes,
+    }
+
+
+def test_an_expandable_row_prints_its_text_and_opens_on_the_rest() -> None:
+    page = _render(_decide())
+
+    first, second = page.select("ul.table-list > li.table-list-expandable")
+    assert first.select_one(".layout-row-text").get_text(strip=True).startswith("Renew the hosting")
+    assert first.select_one(".table-badge-pill").get_text(strip=True) == "overdue 3 d"
+    # The summary is the text and the marker; everything else is inside the disclosure.
+    summary = first.select_one("details > summary")
+    assert "riker" not in summary.get_text()
+    facts = {d.dt.get_text(): d.dd.get_text() for d in first.select(".layout-facts-inline > div")}
+    assert facts == {"Kind": "Decide", "Due": "11. 12.", "Recorded by": "riker"}
+    assert first.select_one(".layout-prose").get_text() == NOTES
+    # An unset value is left out, not shown as a dash.
+    assert {d.dt.get_text() for d in second.select(".layout-facts-inline > div")} == {"Kind"}
+    assert second.select(".layout-prose") == []
+
+
+def test_an_expandable_row_names_its_kind_icon_and_hue() -> None:
+    tile = _render(_decide()).select_one("li.table-list-expandable .kind-tile")
+
+    assert tile["role"] == "img"
+    assert tile["aria-label"] == "Decide"
+    assert "--kind-hue: #7c3aed" in tile["style"]
+    assert tile.get_text() == "\u2696"
+
+
+def test_a_pdf_opens_every_expandable_row() -> None:
+    printed = _render(_decide(), target="pdf").select("details")
+    assert len(printed) == 2 and all(d.has_attr("open") for d in printed)
+    shown = _render(_decide()).select("details")
+    assert len(shown) == 2 and not any(d.has_attr("open") for d in shown)
+
+
+def test_a_list_heading_shows_its_icon_and_row_count() -> None:
+    heading = _render(_decide()).select_one(".table-heading")
+
+    assert heading.select_one(".kind-tile").get_text() == "\u2696"
+    assert heading.find(["h2", "h3", "h4"]).get_text(strip=True) == "Decide"
+    assert heading.select_one(".table-count").get_text() == "2"
+
+
+def test_hide_when_empty_prints_nothing_where_an_empty_list_would_print_its_state() -> None:
+    empty = {"rows": [], "empty": {"title": "Nothing to decide"}}
+
+    assert "Nothing to decide" in _render(_decide(**empty)).get_text()
+    hidden = _render(_decide(hide_when_empty=True, **empty))
+    assert "Nothing to decide" not in hidden.get_text()
+    assert "Decide" not in hidden.get_text()
+    assert hidden.select("section.block-data_table") == []
+
+
+def test_an_expansion_follows_detail_columns_and_keeps_a_declared_subtitle_and_trailing_value() -> (
+    None
+):
+    page = _render(
+        _decide(
+            subtitle_column="by",
+            trailing_column="due",
+            detail_columns=["notes", "due", "by"],
+        )
+    )
+
+    first = page.select_one("li.table-list-expandable")
+    assert first.select_one(".layout-subtitle") is None and first.select_one(".layout-when") is None
+    # Named columns only (the kind is left out), in the order detail_columns gives them.
+    assert [d.dt.get_text() for d in first.select(".layout-facts-inline > div")] == [
+        "Due",
+        "Recorded by",
+    ]
+    assert first.select_one(".layout-prose").get_text() == NOTES
+
+
+def test_a_list_row_that_is_not_expandable_shows_its_kind_icon() -> None:
+    page = _render(_decide(expandable=False))
+
+    tile = page.select_one("li.table-list-row .kind-tile")
+    assert (tile["aria-label"], tile.get_text()) == ("Decide", "\u2696")
+    assert "--kind-hue: #7c3aed" in tile["style"]
+    assert page.select_one("li.table-list-row .layout-tile") is None
+
+
+def test_a_counted_heading_with_no_rows_says_zero_and_a_hidden_one_has_no_contents_entry() -> None:
+    zero = _render(_decide(rows=[], empty={"title": "Nothing"}))
+    assert zero.select_one(".table-heading .table-count").get_text() == "0"
+
+    row = SimpleNamespace(
+        deliverable_id="dlv_layouts",
+        owner_email=None,
+        version=1,
+        format="rich",
+        title="Lists",
+        content="",
+        content_hash="c",
+        rich_hash="r",
+        rich_payload={
+            "metadata": {"toc": True},
+            "blocks": [
+                _decide(rows=[], hide_when_empty=True),
+                {"type": "markdown", "content": "# Other"},
+            ],
+        },
+    )
+    page = BeautifulSoup(render_standalone_html(row), "html.parser")
+    contents = [link.get_text(strip=True) for link in page.select(".document-toc a")]
+    assert contents and "Decide" not in contents
+
+
+@pytest.mark.parametrize("icon", [["scale"], {"name": "scale"}, 5])
+def test_a_heading_icon_that_is_not_a_name_fails_authoring_not_with_a_type_error(icon: Any) -> None:
+    with pytest.raises(RichPayloadValidationError):
+        normalize_required_rich_payload({"blocks": [_decide(icon=icon)]})
+
+
+PROSE_LINKS = json.loads((FIXTURE.parent / "prose_links.json").read_text())
+
+
+@pytest.mark.parametrize("case", PROSE_LINKS, ids=[case["text"][:30] for case in PROSE_LINKS])
+def test_links_in_expanded_text_are_found_as_the_shared_cases_say(case: dict[str, Any]) -> None:
+    assert [list(part) for part in link_parts(case["text"])] == case["parts"]
+
+
+def test_an_expanded_row_prints_a_url_in_its_details_as_a_link_and_only_http() -> None:
+    notes = "Offer: https://example.org/hosting/offer, or javascript:alert(1) and <b>bold</b> text here."
+    row = {"id": "a", "text": "Renew", "kind": "Decide", "notes": notes}
+    page = _render(_decide(rows=[row]))
+
+    prose = page.select_one(".layout-prose")
+    assert [(a["href"], a.get_text()) for a in prose.select("a")] == [
+        ("https://example.org/hosting/offer", "https://example.org/hosting/offer")
+    ]
+    # Everything else, markup included, stays text.
+    assert prose.get_text() == notes and prose.select("b") == []

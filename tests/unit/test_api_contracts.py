@@ -359,6 +359,26 @@ def test_skill_share_contracts_match_ui_types() -> None:
     assert "skills" in ui_fields("Project") and "skills" in ProjectResponse.model_fields
 
 
+def test_gallery_fallback_image_ui_type_matches_the_model() -> None:
+    from pydantic import ValidationError
+
+    from cognis.models.rich_gallery import GalleryFallbackImage
+
+    source = Path("ui/src/lib/rich-deliverable.ts").read_text()
+    body = re.search(r"export interface RichGalleryFallbackImage \{(.*?)\n\}", source, re.S)
+    assert body is not None
+    assert set(re.findall(r"^\s+(\w+)\??:", body.group(1), re.M)) == {"ref", "key", "alt"}
+    assert set(GalleryFallbackImage.model_fields) == {"ref", "key", "alt"}
+    # Authored with a file ref, published with the manifest key; never both or neither.
+    assert (
+        GalleryFallbackImage.model_validate({"ref": "art_" + "1" * 32, "alt": "Cup"}).alt == "Cup"
+    )
+    assert GalleryFallbackImage.model_validate({"key": "media_" + "1" * 24}).ref is None
+    for invalid in ({}, {"ref": "art_" + "1" * 32, "key": "media_1"}, {"ref": "x", "src": "y"}):
+        with pytest.raises(ValidationError):
+            GalleryFallbackImage.model_validate(invalid)
+
+
 def test_action_run_ui_type_reads_only_response_fields() -> None:
     from pydantic import ValidationError
 

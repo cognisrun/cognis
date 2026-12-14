@@ -1,0 +1,13 @@
+[
+  {"text": "No link at all.", "parts": [["No link at all.", null]]},
+  {"text": "Offer: https://example.org/hosting/offer", "parts": [["Offer: ", null], ["https://example.org/hosting/offer", "https://example.org/hosting/offer"]]},
+  {"text": "See https://example.org/a, then https://example.org/b.", "parts": [["See ", null], ["https://example.org/a", "https://example.org/a"], [", then ", null], ["https://example.org/b", "https://example.org/b"], [".", null]]},
+  {"text": "(see https://example.org/x) and \"https://example.org/y\"!", "parts": [["(see ", null], ["https://example.org/x", "https://example.org/x"], [") and \"", null], ["https://example.org/y", "https://example.org/y"], ["\"!", null]]},
+  {"text": "Wiki https://example.org/wiki/Foo_(bar) done", "parts": [["Wiki ", null], ["https://example.org/wiki/Foo_(bar)", "https://example.org/wiki/Foo_(bar)"], [" done", null]]},
+  {"text": "Not a link: javascript:alert(1) or ftp://example.org/file or https:// alone", "parts": [["Not a link: javascript:alert(1) or ftp://example.org/file or https:// alone", null]]},
+  {"text": "Two lines\nhttps://example.org/line\nend", "parts": [["Two lines\n", null], ["https://example.org/line", "https://example.org/line"], ["\nend", null]]},
+  {"text": "Broken https://[bad/x here", "parts": [["Broken https://[bad/x here", null]]},
+  {"text": "Login https://user@ only", "parts": [["Login https://user@ only", null]]},
+  {"text": "Port https://example.org:443\\path here", "parts": [["Port https://example.org:443\\path here", null]]},
+  {"text": "Port https://example.org:abc/x here", "parts": [["Port https://example.org:abc/x here", null]]}
+]

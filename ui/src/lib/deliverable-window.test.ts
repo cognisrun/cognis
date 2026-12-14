@@ -3,12 +3,12 @@ import { canOpenDeliverableWindow, deliverableWindowUrl, openDeliverableWindow }
 
 afterEach(() => { delete window.__cognisNative; delete window.webkit; vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 describe('isolated deliverable windows', () => {
-  it('routes native deliverables through the identifier-only bridge, not window.open', () => {
+  it.each(['/d/dlv_revision', '/library/deliverable/dlv_revision?unrelated=ignored'])('routes %s through the identifier-only native bridge, not window.open', (internalUrl) => {
     const send = vi.fn(), open = vi.spyOn(window, 'open').mockReturnValue(null);
     const generation = '8d6feafb-2aac-4b41-ac82-42b2314563bb';
     window.__cognisNative = { version: 1, generation, server: window.location.origin };
     window.webkit = { messageHandlers: { cognis: { postMessage: send } } };
-    openDeliverableWindow('/library/deliverable/dlv_revision?unrelated=ignored');
+    openDeliverableWindow(internalUrl);
     expect(send).toHaveBeenCalledExactlyOnceWith({
       version: 1, generation, type: 'open-resource-window', payload: { kind: 'deliverable', id: 'dlv_revision' }
     });
@@ -21,7 +21,7 @@ describe('isolated deliverable windows', () => {
     expect(url?.origin).toBe(window.location.origin);
   });
   it('does not open public, cross-origin, artifact or unrelated routes', () => {
-    for (const url of ['/library/artifact/art_image', '/chat/conversation', '/shared/report', 'https://external.test/library/deliverable/report', '']) {
+    for (const url of ['/d/art_image', '/d/dlv_revision/extra', '/library/artifact/art_image', '/chat/conversation', '/s/share_token', '/shared/report', 'https://external.test/d/dlv_revision', 'https://external.test/library/deliverable/report', '']) {
       expect(deliverableWindowUrl(url)).toBeNull();
     }
   });

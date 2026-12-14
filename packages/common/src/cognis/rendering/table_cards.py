@@ -7,11 +7,59 @@ the cases both implementations must agree on.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 MAX_CARD_CHIPS = 3
+# A value this long, with whitespace, is a paragraph in an expanded row (as the table's free text).
+PROSE_LENGTH = 40
+
+
+_URL = re.compile(r"https?://[^\s<>\"'`]+")
+_OPENER = {")": "(", "]": "[", "}": "{"}
+
+
+def link_parts(text: str) -> list[tuple[str, str | None]]:
+    """Split text into plain runs and http(s) links, as (text, href or None).
+
+    Trailing sentence punctuation stays outside the link, and a closing bracket only
+    belongs to it when the link opened one. Mirrored by `linkParts` in table-cards.ts.
+    """
+
+    parts: list[tuple[str, str | None]] = []
+    position = 0
+    for found in _URL.finditer(text):
+        url = found.group(0)
+        if "\\" in url:
+            continue
+        while url and (
+            url[-1] in ".,;:!?\"'"
+            or (url[-1] in _OPENER and url.count(url[-1]) > url.count(_OPENER[url[-1]]))
+        ):
+            url = url[:-1]
+        try:
+            parsed = urlsplit(url)
+            host, _port = parsed.hostname, parsed.port
+        except ValueError:  # an unterminated "[" host or a non-numeric port: not a link
+            host = None
+        if not host:
+            continue
+        if found.start() > position:
+            parts.append((text[position : found.start()], None))
+        parts.append((url, url))
+        position = found.start() + len(url)
+    if position < len(text):
+        parts.append((text[position:], None))
+    return parts
+
+
+def is_prose(text: str) -> bool:
+    """Whether an expanded row shows this text as a paragraph rather than a fact chip."""
+
+    return "\n" in text or (len(text) >= PROSE_LENGTH and any(ch.isspace() for ch in text))
 
 
 @dataclass(frozen=True)
@@ -25,6 +73,11 @@ class CardPlan:
     tone_key: str = "tone"
     chips: list[Mapping[str, Any]] = field(default_factory=list)
     trailing: Mapping[str, Any] | None = None
+    # List rows: row fields (not columns) holding the kind icon, its hue and its accessible name.
+    icon_key: str | None = None
+    color_key: str | None = None
+    label_key: str | None = None
+    expandable: bool = False
 
 
 def table_layout(block: Mapping[str, Any]) -> str:
@@ -141,6 +194,13 @@ def card_plan(block: Mapping[str, Any], columns: Sequence[Mapping[str, Any]]) ->
         declared("subtitle_column"),
         declared("trailing_column"),
     )
+    list_rows = block.get("layout") == "list"
+    expandable = list_rows and block.get("expandable") is True
+    if expandable:
+        # An expandable row is its text and a marker; every other column, including a declared
+        # subtitle, trailing value or chip, is part of the expansion.
+        declared_chips = []
+        subtitle = trailing = None
     taken: list[Mapping[str, Any] | None] = [
         image,
         status,
@@ -161,11 +221,16 @@ def card_plan(block: Mapping[str, Any], columns: Sequence[Mapping[str, Any]]) ->
 
     lead = free(1)
     chosen_title = title or (lead.pop(0) if lead else None)
-    chosen_subtitle = subtitle or (lead.pop(0) if lead else None)
+    chosen_subtitle = subtitle or (lead.pop(0) if lead and not expandable else None)
     taken.extend([chosen_title, chosen_subtitle])
     rest = free(2)
-    chosen_trailing = trailing or (rest.pop(0) if block.get("layout") == "list" and rest else None)
+    chosen_trailing = trailing or (rest.pop(0) if list_rows and not expandable and rest else None)
     tone_column = block.get("tone_column")
+
+    def row_field(name: str) -> str | None:
+        value = block.get(name)
+        return value if isinstance(value, str) and value else None
+
     return CardPlan(
         image=image,
         title=chosen_title,
@@ -174,4 +239,8 @@ def card_plan(block: Mapping[str, Any], columns: Sequence[Mapping[str, Any]]) ->
         tone_key=tone_column if isinstance(tone_column, str) else "tone",
         chips=declared_chips if declared_chips is not None else rest[:MAX_CARD_CHIPS],
         trailing=chosen_trailing,
+        icon_key=row_field("icon_column") if list_rows else None,
+        color_key=row_field("color_column") if list_rows else None,
+        label_key=row_field("icon_label_column") if list_rows else None,
+        expandable=expandable,
     )

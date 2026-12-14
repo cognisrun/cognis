@@ -4,7 +4,8 @@ The authored form (``items`` as a list of figure blocks) is unchanged and is not
 validated here. In the data form ``items`` is a bind or query returning rows
 ``image`` (artifact ID or null), ``title`` and optional ``caption``, ``badge`` and
 ``tone``. ``image_purpose`` grants readers the owner's raster images of that
-purpose, exactly like an image column of a ``data_table``.
+purpose, exactly like an image column of a ``data_table``. ``fallback_image`` is an
+ordinary media declaration, shown on cards whose row has no image.
 """
 
 from __future__ import annotations
@@ -31,6 +32,26 @@ class GalleryLink(Definition):
     value: str = Field(min_length=1, max_length=128)
 
 
+class GalleryFallbackImage(Definition):
+    """The picture a data gallery shows on cards whose row has none.
+
+    Authored with ``ref`` (an image file); publication authorizes it like figure media
+    and stores the media manifest ``key`` in its place.
+    """
+
+    ref: str | None = Field(default=None, min_length=1, description="Image file ID (art_...).")
+    key: str | None = Field(
+        default=None, min_length=1, description="Media manifest key; set by publication."
+    )
+    alt: str | None = Field(default=None, description="Text alternative of the picture.")
+
+    @model_validator(mode="after")
+    def check_reference(self) -> GalleryFallbackImage:
+        if (self.ref is None) == (self.key is None):
+            raise ValueError("fallback_image needs exactly one of ref or key")
+        return self
+
+
 class GalleryQueryBlock(Definition):
     """Responsive grid of large picture cards from data rows."""
 
@@ -52,6 +73,13 @@ class GalleryQueryBlock(Definition):
         description=(
             "Tapping a card sets param (a text param or a single-select enum) to the row's "
             "value column; without link a tap enlarges the picture."
+        ),
+    )
+    fallback_image: GalleryFallbackImage | None = Field(
+        default=None,
+        description=(
+            "Picture ({ref} of an image file, optional alt; authorized like figure media) "
+            "shown on cards whose row has no image, instead of the empty picture frame."
         ),
     )
     title: str | None = Field(default=None, min_length=1, max_length=120, pattern=r"\S")

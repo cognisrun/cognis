@@ -22,6 +22,7 @@ from cognis import json_codec as json
 from cognis.core.feedback.primitives import FeedbackError
 from cognis.models.tool import NativeToolDefinition as ToolDefinition
 from cognis.models.tool import ToolResult, ToolSource
+from cognis.rendering.chart_colors import STATIC_HUE_COLORS
 from cognis.rendering.custom_frame import CUSTOM_FRAME_CHANNEL, CUSTOM_VIEW_DOCUMENT_SCRIPT
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.tools.builtin.document_action_tools import authorize_document_head, authorized_head
@@ -339,6 +340,7 @@ def preview_document(
                 **_THEMES[theme],
                 **_SHARED_TOKENS,
                 **{f"--cognis-series-{index}": color for index, color in enumerate(_SERIES, 1)},
+                **{f"--cognis-hue-{token}": color for token, color in STATIC_HUE_COLORS.items()},
             },
             "series": list(_SERIES),
         },

@@ -103,7 +103,7 @@ test('Apps → Store → search → product → Set up → review → app detail
     await expect(page.getByTestId('screenshots-computer').getByRole('figure')).toHaveCount(4);
     await expect(page.getByTestId('screenshots')).toBeHidden();
   }
-  await expect(page.getByTestId('whats-new')).toContainText('Garden counts only finished work');
+  await expect(page.getByTestId('whats-new')).toContainText('One list per kind');
   // What it can do reads in plain words; the raw identifiers wait behind Technical details.
   const abilities = page.getByRole('list', { name: 'What it can do' });
   await expect(abilities).toContainText('Add check');
@@ -117,7 +117,7 @@ test('Apps → Store → search → product → Set up → review → app detail
   await expect(page.getByText('Bundled')).toHaveCount(0);
   await expect(page.getByTestId('product-information')).toContainText('BSL-1.1');
   await expect(page.getByTestId('product-open')).toHaveAttribute('href', '/apps');
-  await expect(page.getByTestId('product-facts').getByRole('definition')).toHaveText(['Productivity', '1.2.1', 'Any', 'BSL-1.1']);
+  await expect(page.getByTestId('product-facts').getByRole('definition')).toHaveText(['Productivity', '1.3.0', 'Any', 'BSL-1.1']);
   const headings = await page.locator('h2, h3').allTextContents();
   expect(headings.filter((text) => ['What’s New', 'Information', 'What it can do'].includes(text))).toEqual(['What’s New', 'Information', 'What it can do']);
   await imagesLoaded(page);
@@ -145,7 +145,9 @@ test('Apps → Store → search → product → Set up → review → app detail
   expect(await overflow(page)).toBeLessThanOrEqual(0);
   await shot('11-review');
   await review.getByRole('button', { name: 'Apply' }).click();
-  await expect(review.getByText('Applied.')).toBeVisible();
+  // A complete setup takes the person into the app itself: the dashboard it created, not the Applied review.
+  await expect(page).toHaveURL(new RegExp(`/d/${packages.configuration.entry.id}$`));
+  await expect(page.getByText('Journal is ready')).toBeVisible();
   expect(mock.requests.find((item) => item.path.endsWith('/apply'))?.body).toEqual({ plan_hash: packages.plans.new.plan_hash });
   expect(mock.requests.find((item) => item.path === '/api/v1/package-plans')!.body).toMatchObject({
     package_id: PACKAGE_ID, action: 'configure',
@@ -153,7 +155,7 @@ test('Apps → Store → search → product → Set up → review → app detail
   });
 
   // App detail: a healthy app first, then the one that needs attention.
-  await review.getByRole('link', { name: 'Open app page' }).click();
+  await page.goto(`/apps/${CONFIGURATION_ID}`);
   await expect(page).toHaveURL(new RegExp(`/apps/${CONFIGURATION_ID}$`));
   await expect(page.getByTestId('health-card')).toContainText('No problems found');
   await imagesLoaded(page);
@@ -246,11 +248,29 @@ test('a failed apply names the failed operation and plans again for the configur
   await review.getByRole('button', { name: 'Apply' }).click();
   await expect(review.getByText('Applying stopped at the first failure.', { exact: false })).toBeVisible();
   await expect(review.getByRole('button', { name: 'Apply' })).toHaveCount(0);
+  // A failed setup never leaves the page: the review explains it and offers the recovery.
+  await expect(page).toHaveURL(new RegExp(`/store/${PACKAGE_ID}$`));
+  await expect(page.getByText(/is ready$/)).toHaveCount(0);
   await review.getByRole('button', { name: 'Plan again' }).click();
   await expect.poll(() => mock.requests.filter((item) => item.path === '/api/v1/package-plans').length).toBe(2);
   const again = mock.requests.filter((item) => item.path === '/api/v1/package-plans')[1].body;
   // The setup exists now, so the new plan changes it instead of creating a second one.
   expect(again).toMatchObject({ package_id: PACKAGE_ID, configuration_id: packages.apply.failed.configuration_id, action: 'configure' });
+});
+
+test('a setup that made no dashboard opens the app page, and Back skips the finished setup', async ({ page }) => {
+  await installLibraryFixture(page);
+  await installStoreMock(page, { withoutDashboard: true });
+  await page.goto('/store');
+  await page.goto(`/store/${PACKAGE_ID}`);
+  await page.getByRole('button', { name: 'Set up another' }).click();
+  await fillSetup(page);
+  await page.getByRole('button', { name: 'Review setup' }).click();
+  await page.getByTestId('plan-review').getByRole('button', { name: 'Apply' }).click();
+  await expect(page).toHaveURL(new RegExp(`/apps/${CONFIGURATION_ID}$`));
+  await expect(page.getByText('Journal is ready')).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL(/\/store$/);
 });
 
 test('Discover in the light theme', async ({ page }, info) => {

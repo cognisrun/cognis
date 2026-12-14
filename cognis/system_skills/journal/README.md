@@ -11,8 +11,9 @@ Setting it up creates:
 - write access to it for the agents that handle items,
 - the handler, collect and optional export and review workflows,
 - one schedule per handler agent, a collect schedule and the optional ones,
-- a dashboard with what waits for you, what you wait for and what is coming,
-  plus a Garden where finished items from the past year bloom as flowers.
+- a dashboard with one readable list per kind of item (what waits for you, what
+  you wait for and what is coming), plus a Garden where finished items bloom as
+  flowers and open ones grow as weeds.
 
 An existing journal set up earlier with the cognis-journal skill can be adopted
 as it is: its schedules keep their times, working days and on/off state, and

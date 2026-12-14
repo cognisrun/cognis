@@ -30,6 +30,8 @@ Ownership and ordering (docs/specs/packages.md, Apply lifecycle):
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 from collections.abc import Awaitable, Callable, Collection
@@ -50,6 +52,7 @@ from cognis.core.packages.expressions import (
     sha256_12,
     substitute,
 )
+from cognis.core.packages.files import PackageFiles
 from cognis.core.packages.live import (
     LiveReader,
     LiveReadError,
@@ -62,10 +65,13 @@ from cognis.core.packages.live import (
     share_written_at,
     workflow_in_use,
 )
+from cognis.core.packages.manifest import PackageImageSpec, read_package_image
 from cognis.core.packages.planner import (
     canonical_hash,
     created_schedule_ids,
     deliverable_identity,
+    image_identity,
+    image_revisions,
     schedule_identity,
     set_pointer,
 )
@@ -73,6 +79,7 @@ from cognis.core.packages.references import (
     document_paths,
     foreign_paths,
     foreign_purposes,
+    image_purpose,
     written_fields,
     written_schedule,
 )
@@ -153,6 +160,7 @@ class Applier:
         agent_id: str | None = None,
         creation_origin: str = "owner_configured",
         picked: frozenset[str] = frozenset(),
+        package_files: PackageFiles | None = None,
     ) -> None:
         self.runtime = runtime
         self.factory = runtime.session_factory
@@ -174,6 +182,8 @@ class Applier:
         self.primary_key = primary_key
         self.agent_id = agent_id
         self.creation_origin = creation_origin
+        # The package's files, which images are saved from (``_image``).
+        self.package_files = package_files
         self.reader = LiveReader(self.factory, runtime.artifact_store, plan.owner_email)
         self.results: list[dict[str, Any]] = [{} for _ in self.operations]
         self.created: dict[str, str] = {}
@@ -379,9 +389,15 @@ class Applier:
             in {
                 "duckdb_artifact",
                 "rich_document",
+                "package_image",
             }
         ):
             return None
+        if kind == "package_image":
+            if op["action"] != "update":
+                return None
+            image = await self.reader.artifact(payload["lineage_id"])
+            return {"head": image.artifact_id if image is not None else None}
         if kind == "duckdb_artifact":
             read = await self.reader.table(
                 payload["artifact_id"], payload["alias"], **payload["meta"]
@@ -545,9 +561,15 @@ class Applier:
         results = [dict(item or {}) for item in stored or []]
         results += [{} for _ in range(len(self.operations) - len(results))]
         created = {
-            op["resource_key"]: str(results[op["index"]]["resource_id"])
+            # Documents name the exact revision of an image (``_image``).
+            op["resource_key"]: str(
+                results[op["index"]]["revision" if op["kind"] == "package_image" else "resource_id"]
+            )
             for op in self.operations
-            if op["action"] == "create"
+            if (
+                op["action"] == "create"
+                or (op["kind"] == "package_image" and op["action"] == "update")
+            )
             and results[op["index"]].get("status") == "done"
             and results[op["index"]].get("resource_id")
         }
@@ -647,6 +669,17 @@ class Applier:
     ) -> tuple[str, Callable[[AsyncSession], Awaitable[None]]] | None:
         """The resource an unfinished operation provably made or upgraded, and its ledger."""
         receipt = item.get("committed")
+        if op["kind"] == "package_image" and op["action"] in {"create", "update"}:
+            from cognis.store.queries import get_artifact_record
+
+            async with self.factory() as db:
+                saved = await get_artifact_record(db, image_identity(self.plan_id, op["index"]))
+                await db.rollback()
+            if saved is None:
+                return None
+            return saved.lineage_id or saved.artifact_id, self._image_ledger(
+                op, op["payload"], saved.lineage_id or saved.artifact_id, saved.artifact_id
+            )
         if op["kind"] == "artifact_grant":
             if receipt is None:
                 return None
@@ -700,6 +733,7 @@ class Applier:
             "schedule": self._schedule,
             "rich_document": self._document,
             "duckdb_rows": self._rows,
+            "package_image": self._image,
         }[op["kind"]]
         if op["action"] == "kept":
             detached = op.get("detail") in {"detached", "in_use"}
@@ -723,7 +757,9 @@ class Applier:
         pending = {
             op["resource_key"]: f"pending:{op['resource_key']}"
             for op in self.operations
+            # A changed image is saved under a new revision ID, too.
             if op["action"] == "create"
+            or (op["kind"] == "package_image" and op["action"] == "update")
         }
         made = frozenset(pending.values())
         workflows: set[str] = set()
@@ -754,16 +790,20 @@ class Applier:
         """
         async with self.factory() as db:
             await self.fence(db)
-            ledger = {
-                resource_key: (ledger_kind, resource_id)
-                for resource_key, ledger_kind, resource_id in await db.execute(
-                    sa.select(
-                        PackageLedgerRow.resource_key,
-                        PackageLedgerRow.kind,
-                        PackageLedgerRow.resource_id,
-                    ).where(PackageLedgerRow.configuration_id == self.configuration_id)
-                )
-            }
+            ledger: dict[str, tuple[str, str]] = {}
+            # Every revision the setup saved of its images: its documents may show any.
+            images: set[str] = set()
+            for resource_key, ledger_kind, resource_id, detail in await db.execute(
+                sa.select(
+                    PackageLedgerRow.resource_key,
+                    PackageLedgerRow.kind,
+                    PackageLedgerRow.resource_id,
+                    PackageLedgerRow.detail,
+                ).where(PackageLedgerRow.configuration_id == self.configuration_id)
+            ):
+                ledger[resource_key] = (ledger_kind, resource_id)
+                if ledger_kind == "package_image":
+                    images.update(image_revisions(detail))
             # Only a change of an existing schedule needs its provenance.
             made = (
                 await created_schedule_ids(db, self.configuration_id)
@@ -775,9 +815,11 @@ class Applier:
         data = pending | {
             resource_id for held, resource_id in ledger.values() if held == "duckdb_artifact"
         }
-        documents = data | {
-            resource_id for held, resource_id in ledger.values() if held == "rich_document"
-        }
+        documents = (
+            data
+            | images
+            | {resource_id for held, resource_id in ledger.values() if held == "rich_document"}
+        )
         # ``ahead``: workflows earlier operations of this plan make (preflight); without
         # the ones this plan deletes, which nothing it writes may run.
         workflows = (
@@ -1469,7 +1511,99 @@ class Applier:
             self._ledger_upsert(op, row.schedule_id, digest=schedule_digest(row)),
         )
 
+    # -- package_image ------------------------------------------------------------------
+    # Images are only ever created or given a new revision here, never deleted: uninstall
+    # keeps them in the Library (``kept``) like the app's documents.
+
+    def _image_ledger(
+        self, op: dict[str, Any], payload: dict[str, Any], lineage: str, revision: str
+    ) -> Callable[[AsyncSession], Awaitable[None]]:
+        """Record an image and every revision a setup saved of it: documents may still
+        show an earlier one, so nothing of the app ever forgets (or removes) it."""
+        revisions = [*image_revisions(payload), revision]
+        return self._ledger_upsert(
+            op,
+            lineage,
+            digest=payload["sha256"],
+            observed=revision,
+            detail={"revisions": list(dict.fromkeys(revisions))},
+        )
+
+    async def _image(self, op: dict[str, Any], payload: dict[str, Any]) -> Outcome:
+        from cognis.core.artifact_revisions import write_artifact_document
+        from cognis.core.packages.live import owner_actor
+        from cognis.models.deliverable import ArtifactRevisionError
+
+        if op["action"] == "noop":
+            return Outcome({"resource_id": payload["lineage_id"]}, None)
+        if self.package_files is None:
+            raise RuntimeError("package images need the package's files")
+        image = PackageImageSpec(name=payload["name"], path=payload["path"])
+        content, mime_type = await asyncio.to_thread(
+            read_package_image, self.package_files, image, icon=bool(payload.get("icon"))
+        )
+        if (
+            hashlib.sha256(content).hexdigest() != payload["sha256"]
+            or mime_type != payload["mime_type"]
+        ):
+            raise OperationStale("The app’s image changed since your review.")
+        supersedes = payload.get("supersedes")
+        fence: Callable[[AsyncSession], Awaitable[None]] = self.fence
+        if op["action"] == "update":
+            expected = op["expect"]["head"]
+            lineage = payload["lineage_id"]
+            if supersedes not in {None, expected}:
+                raise OperationStale("The picture changed since your review.")
+
+            async def head_unchanged(db: AsyncSession) -> None:
+                from cognis.store.queries import get_artifact_lineage_head
+
+                head = await get_artifact_lineage_head(db, lineage)
+                if head is None or head.artifact_id != expected:
+                    raise OperationStale("The picture changed since your review.")
+
+            fence = self._fence_and(head_unchanged)
+        try:
+            row, _view = await write_artifact_document(
+                session_factory=self.factory,
+                artifact_store=self.runtime.artifact_store,
+                actor=owner_actor(self.owner),
+                content=content,
+                filename=image.path.removeprefix("images/"),
+                mime_type=mime_type,
+                kind="image",
+                purpose=image_purpose(self.package_id),
+                supersedes=supersedes,
+                project_id=self.project_id if supersedes is None else None,
+                transaction_fence=fence,
+                document_id=image_identity(self.plan_id, op["index"]),
+                copied_file=True,
+            )
+        except ArtifactRevisionError as exc:
+            raise OperationStale("The picture changed since your review.") from exc
+        lineage = row.lineage_id or row.artifact_id
+        self.created[op["resource_key"]] = row.artifact_id
+        return Outcome(
+            {"resource_id": lineage, "revision": row.artifact_id},
+            self._image_ledger(op, payload, lineage, row.artifact_id),
+        )
+
     # -- rich_document ------------------------------------------------------------------
+
+    async def _saved_images(self) -> frozenset[str]:
+        """Every revision of its own pictures the setup's ledger records: the only files
+        its documents may show (``publish_human_rich_document``). Images are applied
+        before documents, so this plan's pictures are recorded by now."""
+        async with self.factory() as db:
+            details = await db.scalars(
+                sa.select(PackageLedgerRow.detail).where(
+                    PackageLedgerRow.configuration_id == self.configuration_id,
+                    PackageLedgerRow.kind == "package_image",
+                )
+            )
+            return frozenset(
+                revision for detail in details.all() for revision in image_revisions(detail)
+            )
 
     async def _document(self, op: dict[str, Any], payload: dict[str, Any]) -> Outcome:
         from cognis.core.deliverable_writes import publish_human_rich_document
@@ -1509,6 +1643,7 @@ class Applier:
             supersedes=supersedes,
             project_id=self.project_id if op["action"] == "create" else None,
             fence=fence,
+            own_files=await self._saved_images(),
         )
         lineage = row.lineage_id or row.deliverable_id
         if op["action"] == "create":

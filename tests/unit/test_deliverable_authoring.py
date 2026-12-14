@@ -74,6 +74,10 @@ def artifact_access(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     async def no_denial_reason(*args: object, **kwargs: object) -> None:
         return None
 
+    async def same_revision(session: object, artifact_id: str, **_: object) -> str:
+        return artifact_id
+
+    monkeypatch.setattr("cognis.core.deliverable_authoring.current_revision_ref", same_revision)
     monkeypatch.setattr("cognis.core.deliverable_authoring.get_artifact_record", get_record)
     monkeypatch.setattr(
         "cognis.core.deliverable_authoring.artifact_authorized_for_conversation", authorize

@@ -7,6 +7,7 @@ type IconModule = Promise<{ default: ComponentType | undefined }>;
 const ICONS: Record<NonNullable<TableRowAction['icon']>, () => IconModule> = {
   archive: () => import('lucide-svelte/icons/archive'),
   check: () => import('lucide-svelte/icons/check'),
+  clock: () => import('lucide-svelte/icons/clock'),
   copy: () => import('lucide-svelte/icons/copy'),
   pencil: () => import('lucide-svelte/icons/pencil'),
   play: () => import('lucide-svelte/icons/play'),

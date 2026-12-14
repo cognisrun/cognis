@@ -7,7 +7,7 @@ import logging
 import os
 import secrets
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -8423,6 +8423,7 @@ async def create_deliverable(
     supersedes_deliverable_id: str | None = None,
     project_id: str | None = None,
     execution_agent_id: str | None = None,
+    own_media: Collection[str] = (),
 ) -> DeliverableRow:
     """Create a new versioned deliverable for a step or conversation scope.
 
@@ -8432,7 +8433,8 @@ async def create_deliverable(
 
     A document a person publishes outside any conversation or step has neither
     scope: ``published_owner_email`` is its author and owner, and the explicit
-    ``execution_agent_id`` its owner agent (callers validate it).
+    ``execution_agent_id`` its owner agent (callers validate it). Its media may be
+    only ``own_media``, files of that person the caller vouches for.
     """
 
     human_publication = (
@@ -8451,7 +8453,11 @@ async def create_deliverable(
         from cognis.core.deliverable_media import authorize_rich_media, rich_payload_has_media
 
         if rich_payload_has_media(rich_payload) or "media_manifest" in rich_payload:
-            if conversation_id is not None:
+            if human_publication:
+                # A person's own document shows only the files its publisher vouches for.
+                media_owner_email = published_owner_email
+                media_accessor_conversation_id = media_accessor_agent_id = None
+            elif conversation_id is not None:
                 creator = await get_conversation(session, conversation_id)
                 media_owner_email = media_owner_email or (
                     creator.user_email if creator is not None else None
@@ -8460,10 +8466,9 @@ async def create_deliverable(
                 media_accessor_agent_id = media_accessor_agent_id or (
                     creator.agent_id if creator is not None else None
                 )
-            if (
-                not media_owner_email
-                or not media_accessor_conversation_id
-                or not media_accessor_agent_id
+            if not media_owner_email or (
+                not human_publication
+                and (not media_accessor_conversation_id or not media_accessor_agent_id)
             ):
                 raise RichPayloadValidationError(
                     reason="missing_rich_media_access_context",
@@ -8481,6 +8486,7 @@ async def create_deliverable(
                 accessor_agent_id=media_accessor_agent_id,
                 retain=False,
                 base_revision_id=supersedes_deliverable_id,
+                own_files=own_media,
             )
     else:
         rich_payload, validation_warnings = None, []

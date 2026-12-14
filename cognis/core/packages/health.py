@@ -47,6 +47,7 @@ MISSING = {
     "duckdb_rows": "The file with the app’s settings is missing. Check Trash to restore it.",
     "rich_document": "An app document is missing. Restore it from Trash or review the setup.",
     "artifact_grant": "An agent lost access to the app’s data. Review the setup to restore access.",
+    "package_image": "A picture the app shows is missing. Restore it from Trash or review the setup.",
 }
 SCHEDULE_DISABLED = "A schedule is off. Open it to turn it back on."
 TASK_FAILED = "The last scheduled run failed. Open it to see what happened."
@@ -186,7 +187,7 @@ async def _check_owner_health(
     artifact = sa.func.coalesce(ArtifactRecordRow.lineage_id, ArtifactRecordRow.artifact_id)
     data_files = await _found(
         db,
-        ids("duckdb_artifact", "duckdb_rows"),
+        ids("duckdb_artifact", "duckdb_rows", "package_image"),
         lambda found: (
             sa.select(artifact)
             .where(
@@ -218,6 +219,7 @@ async def _check_owner_health(
         "duckdb_artifact": data_files,
         "duckdb_rows": data_files,
         "rich_document": documents,
+        "package_image": data_files,
     }
 
     results: dict[str, list[Finding]] = {}

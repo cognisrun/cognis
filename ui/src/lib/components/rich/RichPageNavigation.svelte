@@ -15,7 +15,7 @@
 <div class="rich-page-navigation rich-pill-tabs" class:sticky>
   <AccessibleTabs tabs={pages.map(page => ({ id: page.id, label: page.title }))}
     activeId={selected} idPrefix={prefix} ariaLabel="Document pages"
-    {onChange} {onReselect} edgeFade={false} divider={false}>
+    {onChange} {onReselect} edgeFade={false} divider={false} scrollCue cueLabelStart="Earlier pages" cueLabelEnd="More pages">
     {#snippet tabLabel(tab)}
       {#if pages.find(page => page.id === tab.id)?.icon}
         <RichIcon icon={pages.find(page => page.id === tab.id)?.icon} />

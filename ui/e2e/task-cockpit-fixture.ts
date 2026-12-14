@@ -637,7 +637,7 @@ export interface CockpitFixture {
 }
 
 export async function installTaskCockpitFixture(
-  page: Page,
+  page: Pick<Page, 'route'>,
   options: {
     dashboardWorkspaceWindows?: boolean;
     dashboardConversation?: boolean;

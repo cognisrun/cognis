@@ -42,8 +42,10 @@ from cognis.core.content_labels import LabelError, validate_labels
 from cognis.core.content_refs import (
     build_deliverable_public_url,
     continuation_scope_task_id,
+    current_revision_ref,
     get_accessible_deliverable_ref,
     is_deliverable_ref,
+    is_document_ref,
     record_deliverable_access,
 )
 from cognis.core.credential_grants import (
@@ -1774,6 +1776,10 @@ class ToolRouter:
                 call_id=cid,
                 runtime_metadata=tool_call.runtime_metadata,
             )
+        if route in (ToolRoute.LOCAL, ToolRoute.INTARIS_MCP):
+            # Only these routes interpret content-ref arguments (_prepare_local_tool_call,
+            # _prepare_intaris_mcp_tool_call); other tools receive argument bytes verbatim.
+            tool_call = await self._pin_document_refs(tool_call)
         workflow_decision: PermissionDecision | None = None
         program_decision: PermissionDecision | None = None
         program_evaluation: dict[str, Any] | None = None
@@ -4914,6 +4920,69 @@ class ToolRouter:
             if isinstance(raw.get("control_surface"), str)
             else None,
         )
+
+    async def _pin_document_refs(self, tool_call: ToolCall) -> ToolCall:
+        """Replace document IDs in content-ref arguments with their current revision.
+
+        A document ID names the document's newest revision (content_refs). Pinning it
+        once, before evaluation, makes guardrails and dispatch use the same revision
+        even when a new revision is published in between.
+        """
+        name = tool_call.name
+        source_tool = name in {"artifact_save", "document_generate"} or name.startswith("office_")
+        if self._session_factory is None or not (
+            source_tool
+            or name == "browser_upload"
+            or _ARTIFACT_VALUE_REF_PREFIX in json.dumps(tool_call.arguments, default=str)
+        ):
+            return tool_call
+        pinned: dict[str, str] = {}
+
+        async def pin(db: AsyncSession, raw: str) -> str:
+            ref_id = raw.strip()
+            if not is_document_ref(ref_id):
+                return raw
+            if ref_id not in pinned:
+                pinned[ref_id] = await current_revision_ref(db, ref_id)
+            return raw if pinned[ref_id] == ref_id else pinned[ref_id]
+
+        async def pin_value_refs(db: AsyncSession, value: Any) -> Any:
+            if isinstance(value, dict):
+                return {key: await pin_value_refs(db, item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [await pin_value_refs(db, item) for item in value]
+            if isinstance(value, str) and value.startswith(_ARTIFACT_VALUE_REF_PREFIX):
+                try:
+                    ref_id, field = self._parse_artifact_value_ref(value)
+                except ValueError:
+                    return value  # Resolution reports the malformed reference.
+                current = await pin(db, ref_id)
+                return (
+                    value if current == ref_id else f"{_ARTIFACT_VALUE_REF_PREFIX}{current}.{field}"
+                )
+            return value
+
+        arguments = dict(tool_call.arguments)
+        async with self._session_factory() as db:
+            if source_tool and isinstance(source := arguments.get("source_artifact_id"), str):
+                arguments["source_artifact_id"] = await pin(db, source)
+            if name == "browser_upload" and isinstance(
+                sources := arguments.get("source_artifact_ids"), list
+            ):
+                arguments["source_artifact_ids"] = [
+                    await pin(db, item) if isinstance(item, str) else item for item in sources
+                ]
+            if name == "document_generate" and isinstance(assets := arguments.get("assets"), list):
+                arguments["assets"] = [
+                    {**item, "artifact_id": await pin(db, item["artifact_id"])}
+                    if isinstance(item, dict) and isinstance(item.get("artifact_id"), str)
+                    else item
+                    for item in assets
+                ]
+            arguments = await pin_value_refs(db, arguments)
+        if arguments == tool_call.arguments:
+            return tool_call
+        return tool_call.model_copy(update={"arguments": arguments})
 
     async def _load_text_content_ref(
         self,

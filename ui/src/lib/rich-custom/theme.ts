@@ -1,4 +1,6 @@
 import { chartPaletteColors } from '$lib/rich-data';
+import { CHART_HUE_TOKENS } from '$lib/rich-chart-colors';
+import '$lib/components/rich/rich-chart-hues.css';
 import type { CustomFrameTheme } from './bridge';
 
 /** Stable `--cognis-*` names for the document tokens a custom view may use. */
@@ -16,6 +18,9 @@ const COLORS: Record<string, string> = {
   '--cognis-info': '--rich-tone-info-fg',
 };
 
+/** The theme's hue tokens (violet, rose, ...) as `--cognis-hue-<token>`, so a view marks a kind as the lists do. */
+const HUE_PREFIX = '--cognis-hue-';
+
 /** Resolve the viewer's current theme to concrete values; the frame cannot read the parent's CSS. */
 export function customFrameTheme(element: HTMLElement): CustomFrameTheme {
   const mode = element.closest('[data-viewer-theme]')?.getAttribute('data-viewer-theme') === 'light' ? 'light' : 'dark';
@@ -27,6 +32,10 @@ export function customFrameTheme(element: HTMLElement): CustomFrameTheme {
     for (const [name, source] of Object.entries(COLORS)) {
       probe.style.color = `var(${source})`;
       tokens[name] = getComputedStyle(probe).color;
+    }
+    for (const hue of CHART_HUE_TOKENS) {
+      probe.style.color = `rgb(var(--chart-hue-${hue}))`;
+      tokens[HUE_PREFIX + hue] = getComputedStyle(probe).color;
     }
     const style = getComputedStyle(element);
     for (const [name, source] of [['--cognis-font-sans', '--rich-font-sans'], ['--cognis-font-mono', '--rich-font-mono'], ['--cognis-radius', '--rich-radius-md']]) {

@@ -91,6 +91,52 @@ def test_inline_source_has_its_own_cap_above_the_shared_string_cap() -> None:
     assert payload["blocks"][0]["source"] == large
 
 
+def test_inline_source_keeps_its_own_cap_inside_a_page_and_a_container() -> None:
+    large = "<script>" + "x" * 40_000 + "</script>"
+    document = {
+        "pages": [
+            {
+                "id": "a",
+                "title": "A",
+                "blocks": [{"type": "section", "title": "S", "blocks": [custom(source=large)]}],
+            },
+            {"id": "b", "title": "B", "blocks": [{"type": "markdown", "content": "More"}]},
+        ]
+    }
+
+    payload, _ = normalize_required_rich_payload(copy.deepcopy(document))
+    assert payload["pages"][0]["blocks"][0]["blocks"][0]["source"] == large
+
+    document["pages"][0]["blocks"][0]["blocks"][0]["title"] = "x" * 17_000
+    with pytest.raises(RichPayloadValidationError):
+        normalize_required_rich_payload(document)
+
+
+@pytest.mark.parametrize("where", ["row", "row_under_a_block_array_key", "metadata"])
+def test_an_object_that_only_says_custom_cannot_carry_a_long_string(where: str) -> None:
+    # Only a real custom block is exempt: anything else that merely has type "custom" and a
+    # "source" keeps the shared cap, wherever it sits (including under a key a block array uses).
+    fake = {"type": "custom", "source": "x" * 17_000}
+
+    def table(row: dict) -> dict:
+        return {"type": "data_table", "row_key": "id", "columns": [{"key": "id"}], "rows": [row]}
+
+    shaped = {
+        "row": {"blocks": [table({"id": "1", **fake})]},
+        "row_under_a_block_array_key": {"blocks": [table({"id": "1", "blocks": [fake]})]},
+        "metadata": {
+            "blocks": [{"type": "markdown", "content": "Hi"}],
+            "metadata": {"items": [fake]},
+        },
+    }[where]
+
+    with pytest.raises(RichPayloadValidationError) as error:
+        normalize_required_rich_payload(shaped)
+    # It is the string cap that refuses it, at the fake's own source, not an unrelated shape error.
+    assert error.value.reason == "rich_string_too_long"
+    assert error.value.issues[0]["path"].endswith(".source")
+
+
 @pytest.mark.parametrize(
     ("block", "path"),
     [

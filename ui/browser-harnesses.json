@@ -20,7 +20,7 @@
   {"name":"data-table","config":"playwright.data-table.config.ts","specs":["rich-data-table-detail.spec.ts"],"projects":["chromium","webkit"]},
   {"name":"rich-charts","config":"playwright.rich-charts.config.ts","specs":["rich-charts.spec.ts","rich-chart-colors.spec.ts"],"projects":["chromium-390","webkit-iphone-390","chromium-1440"]},
   {"name":"rich-products","config":"playwright.rich-products.config.ts","specs":["rich-product-comparison.spec.ts"],"projects":["chromium","webkit"]},
-  {"name":"rich-layouts","config":"playwright.rich-layouts.config.ts","specs":["rich-layouts.spec.ts"],"projects":["chromium-390","chromium-1440","webkit-iphone"]},
+  {"name":"rich-layouts","config":"playwright.rich-layouts.config.ts","specs":["rich-layouts.spec.ts","rich-tap-targets.spec.ts"],"projects":["chromium-390","chromium-1440","webkit-iphone"]},
   {"name":"row-action-pending","config":"playwright.row-action-pending.config.ts","specs":["rich-row-action-pending.spec.ts"],"projects":["chromium","webkit"]},
   {"name":"time-range","config":"playwright.time-range.config.ts","specs":["time-range-consumers.spec.ts"],"projects":["chromium","webkit","chromium-phone","webkit-phone"]},
   {"name":"revision-menu","config":"playwright.revision-menu.config.ts","specs":["deliverable-revision-menu.spec.ts"],"projects":["chromium","webkit-iphone","webkit-desktop"]},

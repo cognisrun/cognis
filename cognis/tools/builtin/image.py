@@ -443,11 +443,14 @@ async def _resolve_image_artifact_to_b64(
     from cognis.store.queries import get_artifact_record
 
     avatar = None
+    from cognis.core.content_refs import current_revision_ref
+
+    metadata = runtime_metadata or {}
     async with session_factory() as session:
+        artifact_id = await current_revision_ref(session, artifact_id)
         row = await get_artifact_record(session, artifact_id)
         from cognis.core.artifact_access import artifact_authorized_for_conversation
 
-        metadata = runtime_metadata or {}
         allowed = await artifact_authorized_for_conversation(
             session,
             artifact=row,

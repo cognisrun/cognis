@@ -419,6 +419,20 @@ class LiveReader:
             )
             return live
 
+    async def artifact_revision_live(self, ref: str) -> bool:
+        """Whether this exact revision of one of the owner's files is still live."""
+        from cognis.store.content_liveness import artifact_live_clause
+
+        async with self.factory() as db:
+            found = await db.scalar(
+                sa.select(ArtifactRecordRow.artifact_id).where(
+                    ArtifactRecordRow.artifact_id == ref,
+                    ArtifactRecordRow.owner_email == self.owner,
+                    artifact_live_clause(),
+                )
+            )
+        return found is not None
+
     async def published_by_call(self, call_ids: list[str]) -> ArtifactRecordRow | None:
         """An artifact the owner published with one of these SQL call identities."""
         if not call_ids:

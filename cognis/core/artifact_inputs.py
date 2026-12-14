@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from cognis.core.artifact_access import artifact_authorized_for_conversation
+from cognis.core.content_refs import current_revision_ref
 from cognis.models.artifact import AttachmentRef
 from cognis.store.content_liveness import artifact_row_is_live
 from cognis.store.queries import (
@@ -72,7 +73,7 @@ async def resolve_owned_artifact_refs(
         for raw_id in artifact_ids:
             if not isinstance(raw_id, str) or not raw_id.strip():
                 raise ValueError("artifact_ids must contain persisted Cognis artifact IDs")
-            artifact_id = raw_id.strip()
+            artifact_id = await current_revision_ref(session, raw_id.strip())
             record = await get_artifact_record(session, artifact_id)
             expires_at = getattr(record, "expires_at", None)
             authorized = await artifact_authorized_for_conversation(
@@ -140,6 +141,8 @@ async def resolve_outbound_content_refs(
 
     if len(content_refs) > MAX_EXPLICIT_ARTIFACTS:
         raise ValueError(f"artifact_ids must contain at most {MAX_EXPLICIT_ARTIFACTS} IDs")
+    async with session_factory() as session:
+        content_refs = [await current_revision_ref(session, ref) for ref in content_refs]
     deliverable_refs = [ref for ref in content_refs if is_deliverable_ref(ref)]
     if len(set(deliverable_refs)) != len(deliverable_refs):
         raise ValueError("artifact_ids lists a deliverable more than once; send it once")

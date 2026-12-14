@@ -193,11 +193,59 @@
      "status": "fresh"
     },
     "$.pages[1].blocks[5]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 1,
+        "kind": "Open",
+        "owner": "Ann"
+       },
+       {
+        "amount": 80.0,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 2,
+        "kind": "Closed",
+        "owner": "O'Brien"
+       },
+       {
+        "amount": 42.25,
+        "hue": "gray",
+        "icon": "scale",
+        "id": 3,
+        "kind": "Closed",
+        "owner": "Ben"
+       },
+       {
+        "amount": 10.1,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 4,
+        "kind": "Open",
+        "owner": "Dana"
+       },
+       {
+        "amount": 99.99,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 5,
+        "kind": "Open",
+        "owner": "Anna"
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[6]": {
      "error": "binding_failed",
      "fields": {},
      "status": "failed"
     },
-    "$.pages[1].blocks[6]": {
+    "$.pages[1].blocks[7]": {
      "error": null,
      "fields": {
       "items": [
@@ -467,11 +515,43 @@
      "status": "fresh"
     },
     "$.pages[1].blocks[5]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 1,
+        "kind": "Open",
+        "owner": "Ann"
+       },
+       {
+        "amount": 42.25,
+        "hue": "gray",
+        "icon": "scale",
+        "id": 3,
+        "kind": "Closed",
+        "owner": "Ben"
+       },
+       {
+        "amount": 99.99,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 5,
+        "kind": "Open",
+        "owner": "Anna"
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[6]": {
      "error": "binding_failed",
      "fields": {},
      "status": "failed"
     },
-    "$.pages[1].blocks[6]": {
+    "$.pages[1].blocks[7]": {
      "error": null,
      "fields": {
       "items": [
@@ -751,11 +831,59 @@
      "status": "fresh"
     },
     "$.pages[1].blocks[5]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 1,
+        "kind": "Open",
+        "owner": "Ann"
+       },
+       {
+        "amount": 80.0,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 2,
+        "kind": "Closed",
+        "owner": "O'Brien"
+       },
+       {
+        "amount": 42.25,
+        "hue": "gray",
+        "icon": "scale",
+        "id": 3,
+        "kind": "Closed",
+        "owner": "Ben"
+       },
+       {
+        "amount": 10.1,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 4,
+        "kind": "Open",
+        "owner": "Dana"
+       },
+       {
+        "amount": 99.99,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 5,
+        "kind": "Open",
+        "owner": "Anna"
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[6]": {
      "error": "binding_failed",
      "fields": {},
      "status": "failed"
     },
-    "$.pages[1].blocks[6]": {
+    "$.pages[1].blocks[7]": {
      "error": null,
      "fields": {
       "items": [
@@ -986,11 +1114,16 @@
      "status": "empty"
     },
     "$.pages[1].blocks[5]": {
+     "error": "no_data_for_selection",
+     "fields": {},
+     "status": "empty"
+    },
+    "$.pages[1].blocks[6]": {
      "error": "binding_failed",
      "fields": {},
      "status": "failed"
     },
-    "$.pages[1].blocks[6]": {
+    "$.pages[1].blocks[7]": {
      "error": null,
      "fields": {
       "items": [
@@ -1278,11 +1411,59 @@
      "status": "fresh"
     },
     "$.pages[1].blocks[5]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 1,
+        "kind": "Open",
+        "owner": "Ann"
+       },
+       {
+        "amount": 80.0,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 2,
+        "kind": "Closed",
+        "owner": "O'Brien"
+       },
+       {
+        "amount": 42.25,
+        "hue": "gray",
+        "icon": "scale",
+        "id": 3,
+        "kind": "Closed",
+        "owner": "Ben"
+       },
+       {
+        "amount": 10.1,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 4,
+        "kind": "Open",
+        "owner": "Dana"
+       },
+       {
+        "amount": 99.99,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 5,
+        "kind": "Open",
+        "owner": "Anna"
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[6]": {
      "error": "binding_failed",
      "fields": {},
      "status": "failed"
     },
-    "$.pages[1].blocks[6]": {
+    "$.pages[1].blocks[7]": {
      "error": null,
      "fields": {
       "items": [
@@ -1552,11 +1733,59 @@
      "status": "fresh"
     },
     "$.pages[1].blocks[5]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 1,
+        "kind": "Open",
+        "owner": "Ann"
+       },
+       {
+        "amount": 80.0,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 2,
+        "kind": "Closed",
+        "owner": "O'Brien"
+       },
+       {
+        "amount": 42.25,
+        "hue": "gray",
+        "icon": "scale",
+        "id": 3,
+        "kind": "Closed",
+        "owner": "Ben"
+       },
+       {
+        "amount": 10.1,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 4,
+        "kind": "Open",
+        "owner": "Dana"
+       },
+       {
+        "amount": 99.99,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 5,
+        "kind": "Open",
+        "owner": "Anna"
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[6]": {
      "error": "binding_failed",
      "fields": {},
      "status": "failed"
     },
-    "$.pages[1].blocks[6]": {
+    "$.pages[1].blocks[7]": {
      "error": null,
      "fields": {
       "items": [
@@ -1854,11 +2083,59 @@
      "status": "fresh"
     },
     "$.pages[1].blocks[5]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 1,
+        "kind": "Open",
+        "owner": "Ann"
+       },
+       {
+        "amount": 80.0,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 2,
+        "kind": "Closed",
+        "owner": "O'Brien"
+       },
+       {
+        "amount": 42.25,
+        "hue": "gray",
+        "icon": "scale",
+        "id": 3,
+        "kind": "Closed",
+        "owner": "Ben"
+       },
+       {
+        "amount": 10.1,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 4,
+        "kind": "Open",
+        "owner": "Dana"
+       },
+       {
+        "amount": 99.99,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 5,
+        "kind": "Open",
+        "owner": "Anna"
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[6]": {
      "error": "binding_failed",
      "fields": {},
      "status": "failed"
     },
-    "$.pages[1].blocks[6]": {
+    "$.pages[1].blocks[7]": {
      "error": null,
      "fields": {
       "items": [
@@ -2156,11 +2433,59 @@
      "status": "fresh"
     },
     "$.pages[1].blocks[5]": {
+     "error": null,
+     "fields": {
+      "rows": [
+       {
+        "amount": 120.5,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 1,
+        "kind": "Open",
+        "owner": "Ann"
+       },
+       {
+        "amount": 80.0,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 2,
+        "kind": "Closed",
+        "owner": "O'Brien"
+       },
+       {
+        "amount": 42.25,
+        "hue": "gray",
+        "icon": "scale",
+        "id": 3,
+        "kind": "Closed",
+        "owner": "Ben"
+       },
+       {
+        "amount": 10.1,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 4,
+        "kind": "Open",
+        "owner": "Dana"
+       },
+       {
+        "amount": 99.99,
+        "hue": "violet",
+        "icon": "scale",
+        "id": 5,
+        "kind": "Open",
+        "owner": "Anna"
+       }
+      ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[6]": {
      "error": "binding_failed",
      "fields": {},
      "status": "failed"
     },
-    "$.pages[1].blocks[6]": {
+    "$.pages[1].blocks[7]": {
      "error": null,
      "fields": {
       "items": [
@@ -2328,6 +2653,11 @@
      "status": "failed"
     },
     "$.pages[1].blocks[6]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[7]": {
      "error": "invalid_parameters",
      "fields": {},
      "status": "failed"
@@ -2511,12 +2841,23 @@
    },
    "$.pages[1].blocks[5]": {
     "binds": [],
+    "depends": [
+     "region"
+    ],
+    "queries": {
+     "rows": [
+      "region"
+     ]
+    }
+   },
+   "$.pages[1].blocks[6]": {
+    "binds": [],
     "depends": [],
     "queries": {
      "rows": []
     }
    },
-   "$.pages[1].blocks[6]": {
+   "$.pages[1].blocks[7]": {
     "binds": [],
     "depends": [
      "search"
@@ -2535,7 +2876,8 @@
     "$.pages[1].blocks[3]",
     "$.pages[1].blocks[4]",
     "$.pages[1].blocks[5]",
-    "$.pages[1].blocks[6]"
+    "$.pages[1].blocks[6]",
+    "$.pages[1].blocks[7]"
    ],
    "overview": [
     "$.pages[0].blocks[1].blocks[0]",

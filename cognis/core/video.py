@@ -20,6 +20,7 @@ from cognis.core.attachment_compat import (
     native_video_slots,
     video_size_error,
 )
+from cognis.core.content_refs import current_revision_ref
 from cognis.core.project_access import resolve_agent_use_grant
 from cognis.models.usage import (
     UsageAttribution,
@@ -249,6 +250,13 @@ class VideoService:
             capabilities = await self.adapter(connection, client, binding).capabilities()
         capabilities.provider_error_messages &= self.diagnostic_provider(owner, binding)
         return {"binding": binding, "capabilities": capabilities.model_dump(mode="json")}
+
+    async def current_revisions(self, refs: list[str]) -> dict[str, str]:
+        """Map an agent's artifact references to the revisions they name (content_refs).
+
+        Analysis and generation authorize the returned revisions as usual."""
+        async with self.sessions() as session:
+            return {ref: await current_revision_ref(session, ref) for ref in refs}
 
     async def analyze(
         self, owner: str, conversation_id: str, request: VideoAnalysis

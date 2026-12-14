@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from copy import deepcopy
 from datetime import UTC, datetime
 from io import BytesIO
@@ -16,7 +16,11 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis import json_codec as json
-from cognis.core.artifact_access import artifact_authorized_for_conversation
+from cognis.core.artifact_access import (
+    artifact_authorized_for_conversation,
+    artifact_row_unavailable,
+)
+from cognis.core.packages.references import is_package_image_purpose
 from cognis.core.svg_sanitizer import sanitize_svg
 from cognis.models.deliverable import RICH_DELIVERABLE_MAX_BYTES, RichPayloadValidationError
 from cognis.models.rich_actions import ACTION_FILE_MAX_BYTES
@@ -163,6 +167,11 @@ def _iter_blocks(blocks: list[Any], path: str = "$.blocks") -> Iterator[tuple[di
                             {"media": image},
                             (f"{block_path}.columns[{column_index}].images[{image_index}]"),
                         )
+        if block.get("type") == "gallery" and isinstance(block.get("items"), dict):
+            # A data gallery's picture for rows without one.
+            fallback = block.get("fallback_image")
+            if fallback is not None:
+                yield {"media": fallback}, f"{block_path}.fallback_image"
         if block.get("type") == "product_comparison":
             for product_index, product in enumerate(block.get("products", [])):
                 media_list = product.get("media", []) if isinstance(product, dict) else []
@@ -220,12 +229,21 @@ async def authorize_rich_media(
     payload: dict[str, Any],
     *,
     owner_email: str,
-    accessor_conversation_id: str,
+    accessor_conversation_id: str | None,
     accessor_agent_id: str | None,
     retain: bool = True,
     base_revision_id: str | None = None,
+    own_files: Collection[str] = (),
 ) -> tuple[dict[str, Any], list[str]]:
-    """Validate and normalize media, optionally retaining referenced artifacts."""
+    """Validate and normalize media, optionally retaining referenced artifacts.
+
+    Without a conversation or agent, the person ``owner_email`` publishes their own
+    document: it may show only ``own_files``, live files of theirs the publisher
+    vouches for, and nothing is retained.
+    """
+    human = accessor_conversation_id is None and accessor_agent_id is None
+    if retain and accessor_conversation_id is None:
+        raise ValueError("retaining media needs the authoring conversation")
 
     if "media_manifest" in payload:
         raise _media_error(
@@ -240,13 +258,25 @@ async def authorize_rich_media(
         from cognis.core.content_refs import authorize_supersedes_target
         from cognis.store.deliverable_storage import hydrate_deliverable_payload
 
-        base = await authorize_supersedes_target(
-            session,
-            base_revision_id,
-            user_email=owner_email,
-            accessor_conversation_id=accessor_conversation_id,
-            accessor_agent_id=accessor_agent_id,
-        )
+        if human:
+            from cognis.store.queries import get_deliverable
+
+            base = await get_deliverable(session, base_revision_id)
+            if base is None or base.owner_email != owner_email:
+                raise _media_error(
+                    "$.supersedes",
+                    "the person's own document",
+                    base_revision_id,
+                    "rich_media_not_found",
+                )
+        else:
+            base = await authorize_supersedes_target(
+                session,
+                base_revision_id,
+                user_email=owner_email,
+                accessor_conversation_id=accessor_conversation_id,
+                accessor_agent_id=accessor_agent_id,
+            )
         await hydrate_deliverable_payload(base, artifact_store)
         base_manifest = (base.rich_payload or {}).get("media_manifest", {})
     retained: set[str] = set()
@@ -295,6 +325,14 @@ async def authorize_rich_media(
                     key,
                     "unsupported_rich_media_type",
                 )
+            if human and entry.get("artifact_ref") not in own_files:
+                # A person's own publication reuses only files its publisher vouches for now.
+                raise _media_error(
+                    f"{media_path}.key",
+                    "a file this document may show",
+                    key,
+                    "rich_media_not_found",
+                )
             from copy import deepcopy
 
             manifest[key] = deepcopy(entry)
@@ -316,12 +354,19 @@ async def authorize_rich_media(
                 "missing_rich_media_ref",
             )
         row = await get_artifact_record(session, ref)
-        if not await artifact_authorized_for_conversation(
-            session,
-            artifact=row,
-            owner_email=owner_email,
-            conversation_id=accessor_conversation_id,
-            agent_id=accessor_agent_id,
+        if (
+            ref not in own_files
+            or row is None
+            or row.owner_email != owner_email
+            or artifact_row_unavailable(row)
+            if human
+            else not await artifact_authorized_for_conversation(
+                session,
+                artifact=row,
+                owner_email=owner_email,
+                conversation_id=accessor_conversation_id,
+                agent_id=accessor_agent_id,
+            )
         ):
             raise _media_error(
                 f"{media_path}.ref",
@@ -464,7 +509,7 @@ async def authorize_rich_media(
         # the child conversation is purged while the deliverable survives.
         # Explicit deletion remains authoritative and the media resolver then
         # degrades to 404.
-        if retain:
+        if retain and accessor_conversation_id is not None:
             await mark_artifacts_attached(
                 session,
                 sorted(retained),
@@ -681,6 +726,9 @@ async def _purpose_media(
     mime_types: frozenset[str],
     max_bytes: int,
 ) -> dict[str, dict[str, Any]]:
+    # Package images are shown by their exact revision only (the setup's ledger),
+    # never through a label every setup of the package shares.
+    purposes = {purpose for purpose in purposes if not is_package_image_purpose(purpose)}
     if not refs or not purposes:
         return {}
     rows = await session.execute(

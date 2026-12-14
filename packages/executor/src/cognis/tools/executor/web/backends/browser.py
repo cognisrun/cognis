@@ -38,6 +38,8 @@ from cognis.tools.executor.web.quality import classify_provider_error_page
 
 logger = logging.getLogger(__name__)
 _MAX_RENDERED_HTML_CHARS = 64 * 1024 * 1024
+# Statuses anti-bot providers use for challenge or block pages.
+_CHALLENGE_STATUSES = frozenset({401, 403, 429})
 
 
 @dataclass
@@ -294,7 +296,11 @@ class BrowserFetchBackend:
                 navigation_error = (
                     None
                     if challenge_resolved
-                    else self._navigation_http_error(session, requested_url=url)
+                    else self._navigation_http_error(
+                        session,
+                        requested_url=url,
+                        challenge_attempted=challenge_attempted,
+                    )
                 )
                 if navigation_error is not None:
                     navigation_error.metadata = {
@@ -375,6 +381,7 @@ class BrowserFetchBackend:
         session: Any,
         *,
         requested_url: str,
+        challenge_attempted: bool = False,
     ) -> ToolResult | None:
         navigation_status = getattr(session, "navigation_status", None)
         if not isinstance(navigation_status, int) or navigation_status < 400:
@@ -382,12 +389,21 @@ class BrowserFetchBackend:
         navigation_url = str(getattr(session, "navigation_url", None) or requested_url)
         if _is_internal_browser_url(navigation_url):
             navigation_url = requested_url
-        return ToolResult(
-            output=(
+        if challenge_attempted or navigation_status in _CHALLENGE_STATUSES:
+            output = (
                 f"Browser fetch received HTTP {navigation_status} "
                 f"for {navigation_url} "
                 f"({self.mode})."
-            ),
+            )
+        else:
+            # No bot check was shown in the browser, so the status is the
+            # site's own answer (for example a removed page), not a block.
+            output = (
+                f"Browser loaded the page without a bot challenge, but the site "
+                f"returned HTTP {navigation_status} for {navigation_url} ({self.mode})."
+            )
+        return ToolResult(
+            output=output,
             is_error=True,
             metadata={
                 "browser_fetch": True,
@@ -496,7 +512,7 @@ class BrowserFetchBackend:
     ) -> tuple[bool, bool]:
         signal = await self._page_block_signal(session.page, requested_url=requested_url)
         navigation_status = getattr(session, "navigation_status", None)
-        challenge_status = navigation_status in {401, 403, 429}
+        challenge_status = navigation_status in _CHALLENGE_STATUSES
         if signal != "interstitial" and not challenge_status:
             return False, False
         if await self._wait_for_browser_unblock(

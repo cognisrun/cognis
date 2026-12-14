@@ -34098,6 +34098,11 @@ class AgentLoop:
     ) -> tuple[AttachmentRef | None, Deliverable | None]:
         """Resolve one authorized persisted content reference for final presentation."""
 
+        if content_ref.startswith(("art_", "att_", "doc_", "img_", "dlv_")):
+            from cognis.core.content_refs import current_revision_ref
+
+            async with self.session_manager.session_factory() as db_session:
+                content_ref = await current_revision_ref(db_session, content_ref)
         if content_ref.startswith(("art_", "att_", "doc_", "img_")):
             from cognis.core.artifact_access import artifact_authorized_for_conversation
 

@@ -74,7 +74,52 @@ const strip = {
     { type: 'metric', title: 'Checked today', value: 3, icon: 'check', tone: 'positive' },
   ],
 };
-const blocks = [...(query.get('metrics') ? [strip] : []), focus, garage, attention, empty];
+// ?targets=1: every native control the phone tap-target spec measures (use with ?pages=1 for page pills).
+const launchers = { type: 'actions', title: 'Quick actions', items: [{ run: 'add_car', icon: 'plus' }, { run: 'add_service', label: 'Log' }] };
+const tabs = { type: 'tabs', items: [
+  { type: 'markdown', title: 'Overview', content: 'Overview tab.' },
+  { type: 'markdown', title: 'History', content: 'History tab.' },
+  { type: 'markdown', title: 'Costs', content: 'Costs tab.' },
+  // A one-letter label, the narrowest a tab gets.
+  { type: 'markdown', title: 'Q', content: 'Questions tab.' },
+] };
+const services = {
+  type: 'data_table', title: 'Service log', row_key: 'id', layout: 'table',
+  // Dense: four actions per row (the narrow-phone check needs the pinned column to wrap).
+  row_actions: [
+    { run: 'add_service', label: 'Repeat', icon: 'copy', inputs: { car: 'car' } },
+    { run: 'add_service', label: 'Follow up', icon: 'plus', inputs: { car: 'car' } },
+    { run: 'add_service', label: 'Done', icon: 'check', inputs: { car: 'car' } },
+    { run: 'add_service', label: 'Again', icon: 'copy', inputs: { car: 'car' } },
+  ],
+  columns: [
+    { key: 'car', label: 'Car', link: { param: 'car', value: 'car' } },
+    { key: 'what', label: 'Work' },
+    { key: 'cost', label: 'Cost', unit: 'suffix: Kč' },
+    // A link clipped to a column narrower than a finger.
+    { key: 'shop', label: 'Shop', link: { param: 'car', value: 'car' }, max_width: 2 },
+  ],
+  rows: [
+    { id: 's1', car: 'wagon', what: 'Oil change', cost: 2400, shop: 'Corner Garage' },
+    { id: 's2', car: 'hatch', what: 'Tyres', cost: 8900, shop: 'Tyre Stop' },
+    { id: 's3', car: 'wagon', what: 'Brakes', cost: 5600, shop: 'Corner Garage' },
+  ],
+};
+// Expandable: the clipped link shares its first cell with the detail toggle.
+const workshops = {
+  type: 'data_table', title: 'Workshops', row_key: 'id', layout: 'table', detail_columns: ['shop', 'town'],
+  columns: [
+    { key: 'shop', label: 'Shop', link: { param: 'car', value: 'id' }, max_width: 2 },
+    { key: 'town', label: 'Town', link: { param: 'car', value: 'id' } },
+  ],
+  rows: [
+    { id: 'corner', shop: 'Corner Garage', town: 'Northfield' },
+    { id: 'tyre', shop: 'Tyre Stop', town: 'Eastbrook' },
+  ],
+};
+const blocks = query.get('targets')
+  ? [launchers, focus, tabs, garage, services, workshops, empty]
+  : [...(query.get('metrics') ? [strip] : []), focus, garage, attention, empty];
 const pageTitles = ['For you', 'Agents', 'History', 'Activity', 'Checks', 'Garden'];
 const pageIcons = ['alert', 'activity', 'clock', 'activity', 'check', 'calendar'];
 const pages = pageTitles.map((title, index) => ({
@@ -83,6 +128,7 @@ const pages = pageTitles.map((title, index) => ({
 }));
 const builtIn = {
   title: 'Garage', data_sources: { state: { artifact: 'art_' + 'b'.repeat(32) } }, actions,
+  ...(query.get('targets') ? { params: { car: { type: 'text', max_length: 40, default: '' } } } : {}),
   media_manifest: { ['media_' + 'a'.repeat(24)]: { artifact_ref: refs[0], mime_type: 'image/svg+xml' }, ['media_' + 'b'.repeat(24)]: { artifact_ref: refs[1], mime_type: 'image/svg+xml' } },
   ...(query.get('pages') ? { type: 'dashboard', pages } : { blocks }),
 };

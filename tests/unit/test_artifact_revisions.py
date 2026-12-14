@@ -820,12 +820,22 @@ async def test_write_read_revise_and_history(env) -> None:
     )
     assert (second["revision"], second["lineage_id"]) == (2, first["artifact_id"])
 
-    # Exact reference keeps its content; latest follows the stable ID.
-    exact = await _tool(
+    # The document ID names the newest revision; revision 1 is read by number.
+    by_document_id = await _tool(
         factory,
         store,
         "artifact_get_content",
         {"artifact_id": first["artifact_id"]},
+        user=OWNER,
+        agent="butler",
+        conv="conv_plain",
+    )
+    assert json.loads(by_document_id.output)["content"] == {"seen": ["a"]}
+    exact = await _tool(
+        factory,
+        store,
+        "artifact_get_content",
+        {"artifact_id": second["artifact_id"], "revision": 1},
         user=OWNER,
         agent="butler",
         conv="conv_plain",
@@ -1641,6 +1651,103 @@ async def test_deleted_intermediate_revision_does_not_reopen_older_revision(env)
     assert payload["reason"] == "supersedes_not_latest"
     assert payload["latest_artifact_id"] == r3["artifact_id"]
     assert await _artifact_count(factory) == before
+
+
+@pytest.mark.parametrize("first_revision", ["live", "trashed", "purged"])
+async def test_document_id_reads_newest_revision(env, first_revision) -> None:
+    factory, store = env
+
+    async def call(name: str, args: dict):
+        return await _tool(
+            factory, store, name, args, user=OWNER, agent="butler", conv="conv_plain"
+        )
+
+    _, r1 = await _write(factory, store, filename="journal.json", content='{"v": 1}')
+    _, r2 = await _write(
+        factory, store, filename="journal.json", content='{"v": 2}', supersedes=r1["artifact_id"]
+    )
+    _, r3 = await _write(
+        factory, store, filename="journal.json", content='{"v": 3}', supersedes=r2["artifact_id"]
+    )
+    document_id = r1["artifact_id"]
+    if first_revision != "live":
+        async with factory() as session:
+            row = await session.get(ArtifactRecordRow, document_id)
+            row.status = first_revision.replace("purged", "deleted")
+            await session.commit()
+
+    content = json.loads((await call("artifact_get_content", {"artifact_id": document_id})).output)
+    assert (content["artifact_id"], content["content"]) == (r3["artifact_id"], {"v": 3})
+    metadata = await call("artifact_get_metadata", {"artifact_id": document_id})
+    assert not metadata.is_error, metadata.output
+    assert metadata.metadata["artifact_id"] == r3["artifact_id"]
+    read = await call("artifact_read", {"artifact_id": document_id})
+    assert not read.is_error, read.output
+    assert '"v": 3' in read.output
+
+    # A later revision's ID stays that exact revision.
+    exact = json.loads(
+        (await call("artifact_get_content", {"artifact_id": r2["artifact_id"]})).output
+    )
+    assert (exact["artifact_id"], exact["content"]) == (r2["artifact_id"], {"v": 2})
+    second = json.loads(
+        (await call("artifact_get_content", {"artifact_id": document_id, "revision": 2})).output
+    )
+    assert second["content"] == {"v": 2}
+
+    first = await call("artifact_get_content", {"artifact_id": r3["artifact_id"], "revision": 1})
+    if first_revision == "live":
+        assert json.loads(first.output)["content"] == {"v": 1}
+    else:
+        assert first.is_error
+    missing = await call("artifact_get_content", {"artifact_id": document_id, "revision": 9})
+    assert missing.is_error and "Revision 9" in missing.output
+    draft = await call("artifact_get_content", {"artifact_id": "drf_unnumbered", "revision": 1})
+    assert draft.is_error and "revision applies only" in draft.output
+
+
+async def test_deliverable_document_id_reads_newest_revision(env) -> None:
+    factory, store = env
+
+    async def call(name: str, args: dict):
+        return await _tool(
+            factory, store, name, args, user=OWNER, agent="butler", conv="conv_plain"
+        )
+
+    def report(title: str) -> dict:
+        return {"title": title, "blocks": [{"type": "markdown", "content": title}]}
+
+    first = await call(
+        "artifact_write",
+        {
+            "filename": "report.rich.json",
+            "mime_type": "application/vnd.cognis.rich+json",
+            "content": json.dumps({"type": "report", **report("First")}),
+        },
+    )
+    document_id = first.metadata["deliverable_id"]
+    second = await call(
+        "artifact_write",
+        {
+            "filename": "report.rich.json",
+            "mime_type": "application/vnd.cognis.rich+json",
+            "content": json.dumps(report("Second")),
+            "supersedes": document_id,
+        },
+    )
+    assert not second.is_error, second.output
+    head_id = second.metadata["deliverable_id"]
+
+    content = json.loads((await call("artifact_get_content", {"artifact_id": document_id})).output)
+    assert content["deliverable_id"] == head_id
+    assert content["content"]["title"] == "Second"
+    metadata = await call("artifact_get_metadata", {"artifact_id": document_id})
+    assert metadata.metadata["deliverable_id"] == head_id
+    first_revision = json.loads(
+        (await call("artifact_get_content", {"artifact_id": head_id, "revision": 1})).output
+    )
+    assert first_revision["deliverable_id"] == document_id
+    assert first_revision["content"]["title"] == "First"
 
 
 # --- Chats in a project are shared by default; their documents follow them ---

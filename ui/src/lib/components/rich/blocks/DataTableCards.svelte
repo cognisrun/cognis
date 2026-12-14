@@ -8,12 +8,14 @@
   import TriangleAlert from 'lucide-svelte/icons/triangle-alert';
   import OctagonAlert from 'lucide-svelte/icons/octagon-alert';
   import Info from 'lucide-svelte/icons/info';
+  import ChevronRight from 'lucide-svelte/icons/chevron-right';
   import { richMediaDisplayUrl } from '$lib/rich-deliverable';
   import { resolveNumberFormat, statusTone, toneLabel, type ResolvedNumberFormat } from '$lib/rich-value-tone';
   import { valueText, type ColumnDef } from '../block-helpers';
   import { ACTIVE_PENDING_PHASES, type PendingAction, type RowAction, type TableRowAction } from '../actions';
-  import type { CardPlan } from '../table-cards';
+  import { isProse, linkParts, type CardPlan } from '../table-cards';
   import RichIconTile from '../RichIconTile.svelte';
+  import RichKindIcon from '../RichKindIcon.svelte';
   import RowActionsCell from '../RowActionsCell.svelte';
   import DataTableCell from './DataTableCell.svelte';
 
@@ -36,8 +38,22 @@
     discard: ((id: string) => void) | undefined;
   } = $props();
 
+  const uid = $props.id();
+  // Rows opened by the reader (an expandable list); a row that leaves the data closes with it.
+  let opened = $state(new Set<string>());
+  const toggle = (id: string) => {
+    const next = new Set(opened);
+    if (!next.delete(id)) next.add(id);
+    opened = next;
+  };
+  // What an opened row adds: short values as fact chips, long text as paragraphs, in column order.
+  const expansionOf = (row: Record<string, unknown>) => {
+    const shown = extras.map(column => ({ column, raw: text(row, column) })).filter(item => item.raw);
+    return { facts: shown.filter(item => !isProse(item.raw)), prose: shown.filter(item => isProse(item.raw)) };
+  };
   const toneIcons: Record<string, typeof Info> = { positive: CircleCheck, warning: TriangleAlert, critical: OctagonAlert, info: Info };
   const text = (row: Record<string, unknown>, column: ColumnDef | null) => column ? valueText(row[column.key]).trim() : '';
+  const field = (row: Record<string, unknown>, key: string) => valueText(row[key]).trim();
   const coverOf = (row: Record<string, unknown>) => {
     const value = plan.image ? row[plan.image.key] : null;
     return plan.image && typeof value === 'string' && value
@@ -129,14 +145,56 @@
     {/each}
   </ul>
 {:else}
-  <ul class="rich-table-list" data-rich-table-layout="list">
-    {#each items as item (item.id)}
+  <ul class="rich-table-list" class:expandable={plan.expandable} data-rich-table-layout="list">
+    {#each items as item, index (item.id)}
       {@const tone = statusTone(item.row[plan.toneKey])}
       {@const badge = text(item.row, plan.status)}
       {@const named = toneLabel(tone, locale)}
       {@const ToneIcon = toneIcons[tone ?? ''] ?? Circle}
+      {@const kind = plan.iconKey ? item.row[plan.iconKey] : undefined}
+      {#if plan.expandable}
+        {@const open = opened.has(item.id)}
+        {@const more = open ? expansionOf(item.row) : null}
+        <li class="row expandable-row" data-open={open} aria-busy={busy(item) ? 'true' : undefined}>
+          <Button variant="ghost" size="inline" class="row-head" aria-expanded={open} aria-controls={`${uid}-${index}`} onclick={() => toggle(item.id)}>
+            {#if plan.iconKey}
+              <RichKindIcon icon={kind} hue={plan.colorKey ? item.row[plan.colorKey] : ''} label={plan.labelKey ? field(item.row, plan.labelKey) : ''} size="sm" />
+            {:else}
+              <RichIconTile {tone} size="sm"><ToneIcon size={18} strokeWidth={2} /></RichIconTile>
+            {/if}
+            <span class="row-text">{text(item.row, plan.title)}{#if named}<span class="sr-only" lang={named.lang}> {named.label}</span>{/if}</span>
+            {#if badge}<span class="badge tone-{tone ?? 'neutral'}">{badge}</span>{/if}
+            <ChevronRight class="chevron" size={18} aria-hidden="true" />
+          </Button>
+          {#if open && more}
+            <div class="row-more" id={`${uid}-${index}`}>
+              {#if more.facts.length}
+                <dl class="facts">
+                  {#each more.facts as { column } (column.key)}
+                    <div><dt>{column.label}</dt><dd><DataTableCell {column} value={item.row[column.key]} {formats} {numberFormat} {openImage} linkValue={linkOf(item.row, column)} /></dd></div>
+                  {/each}
+                </dl>
+              {/if}
+              {#each more.prose as { column } (column.key)}
+                <p class="prose">
+                  {#if column.link}<DataTableCell {column} value={item.row[column.key]} {formats} {numberFormat} {openImage} linkValue={linkOf(item.row, column)} />
+                  {:else}{#each linkParts(text(item.row, column)) as part}{#if part.href}<a href={part.href} target="_blank" rel="noopener noreferrer">{part.text}</a>{:else}{part.text}{/if}{/each}{/if}
+                </p>
+              {/each}
+              {@render state(item)}
+              {@render actions(item, false)}
+            </div>
+          {:else}
+            {@render state(item)}
+          {/if}
+        </li>
+      {:else}
       <li class="row" aria-busy={busy(item) ? 'true' : undefined}>
-        <RichIconTile {tone} size="sm"><ToneIcon size={18} strokeWidth={2} /></RichIconTile>
+        {#if plan.iconKey}
+          <RichKindIcon icon={kind} hue={plan.colorKey ? item.row[plan.colorKey] : ''} label={plan.labelKey ? field(item.row, plan.labelKey) : ''} size="sm" />
+        {:else}
+          <RichIconTile {tone} size="sm"><ToneIcon size={18} strokeWidth={2} /></RichIconTile>
+        {/if}
         <div class="text">
           <span class="line">
             {#if plan.title}<strong class="title"><DataTableCell column={plan.title} value={item.row[plan.title.key]} {formats} {numberFormat} {openImage} linkValue={linkOf(item.row, plan.title)} /></strong>{/if}
@@ -153,6 +211,7 @@
         {/if}
         {@render actions(item, true)}
       </li>
+      {/if}
     {/each}
   </ul>
 {/if}
@@ -175,16 +234,38 @@
     color: var(--rich-tone-fg); font-size: var(--rich-fs-xs); font-weight: var(--rich-fw-semibold); white-space: nowrap;
   }
   .badge::before { content: ''; width: .4375rem; height: .4375rem; border-radius: 50%; background: currentColor; }
+  /* A neutral badge is information, not an alert: no fill, a hairline, the muted ink. Urgent tones carry
+     a stronger fill and weight, so overdue reads loudest in the light and the dark themes alike. */
+  .badge.tone-neutral:not(.on-cover) { background: none; box-shadow: inset 0 0 0 1px var(--rich-line); color: var(--rich-muted); font-weight: var(--rich-fw-medium); }
+  .badge.tone-critical, .badge.tone-warning {
+    background: color-mix(in srgb, var(--rich-tone-fg) 22%, var(--rich-surface-raised));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--rich-tone-fg) 45%, transparent); font-weight: 700;
+  }
   .row-state { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .75rem; font-size: var(--rich-fs-xs); color: var(--rich-muted); }
   .row-state.failed { color: var(--rich-tone-danger-fg); }
   .actions { display: flex; flex-wrap: wrap; gap: var(--rich-space-2); }
   .actions :global(.row-actions) { flex-wrap: wrap; gap: var(--rich-space-2); }
   .actions :global(.row-action-submit:not(.row-action-icon)) { min-height: 2.5rem; padding: 0 var(--rich-space-4); border-radius: var(--rich-radius-md); white-space: nowrap; }
+  /* In an opened row every action is a bordered button, the first (the one that finishes the item) filled. */
+  .row-more .actions { gap: var(--rich-space-2); }
+  .row-more .actions :global(.row-action-submit:not(.row-action-icon)) {
+    background: var(--rich-accent); color: rgb(var(--color-on-accent, 255 255 255)); font-weight: var(--rich-fw-semibold); text-decoration: none;
+  }
+  .row-more .actions :global(.row-action-menu summary:not(.row-action-icon)) {
+    display: inline-flex; align-items: center; min-height: 2.5rem; padding: 0 var(--rich-space-4); border-radius: var(--rich-radius-md);
+    background: var(--rich-surface-raised); box-shadow: inset 0 0 0 1px var(--rich-line); color: var(--rich-text); font-weight: var(--rich-fw-semibold); cursor: pointer; list-style: none;
+  }
   /* A row action that opens a form is a link-styled trigger in a table; on a card it is a button. */
   .actions :global(.row-action-trigger:not(.row-action-icon)) {
     min-height: 2.5rem; padding: 0 var(--rich-space-4); justify-content: center;
     border-radius: var(--rich-radius-md); background: var(--rich-surface-raised);
     box-shadow: inset 0 0 0 1px var(--rich-line); color: var(--rich-text); font-weight: var(--rich-fw-semibold); text-decoration: none;
+  }
+  @media (max-width: 639.98px), (pointer: coarse) {
+    /* Labelled card actions: a button, or the summary of a form that opens in place. */
+    .actions :global(:is(.row-action-submit, .row-action-trigger, .row-action-menu > summary):not(.row-action-icon)) {
+      display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px;
+    }
   }
 
   /* Picture cards */
@@ -226,6 +307,39 @@
   @media (max-width: 639px) {
     .row { flex-wrap: wrap; }
     .row .when { margin-inline-start: auto; }
+  }
+
+  /* Expandable rows: the text is the row; the rest opens on tap. */
+  .expandable-row { display: block; padding: 0; }
+  .expandable-row :global(.row-head) {
+    display: flex; align-items: flex-start; gap: var(--rich-space-3); width: 100%; min-height: 44px; border-radius: 0;
+    padding: var(--rich-space-3) var(--rich-space-4); text-align: start; color: var(--rich-text); background: transparent;
+  }
+  .expandable-row :global(.row-head:hover) { background: color-mix(in srgb, var(--rich-text) 5%, transparent); }
+  .expandable-row[data-open='true'] { background: color-mix(in srgb, var(--rich-text) 3%, transparent); }
+  .row-text { flex: 0 1 auto; min-width: 0; align-self: center; font-weight: var(--rich-fw-medium); line-height: 1.45; overflow-wrap: anywhere; white-space: normal; }
+  .expandable-row :global(.chevron) { flex: none; align-self: center; margin-inline-start: auto; color: var(--rich-muted); transition: transform .15s; }
+  .expandable-row[data-open='true'] :global(.chevron) { transform: rotate(90deg); }
+  .expandable-row .badge { align-self: center; }
+  .row-more { display: flex; flex-direction: column; gap: var(--rich-space-3); padding: 0 var(--rich-space-4) var(--rich-space-4) calc(var(--rich-space-4) + 1.75rem + var(--rich-space-3)); }
+  .row-more .facts { display: flex; flex-wrap: wrap; margin: 0; }
+  .row-more .facts div { padding: var(--rich-space-1) var(--rich-space-3); background: color-mix(in srgb, var(--rich-text) 6%, var(--rich-surface-raised)); }
+  .row-more .facts dt, .row-more .facts dd { display: inline; margin: 0; }
+  .row-more .facts dd { margin-inline-start: var(--rich-space-1); }
+  .prose a { color: var(--rich-accent); text-decoration: underline; text-underline-offset: .15em; }
+  .prose { margin: 0; max-width: 46rem; color: var(--rich-text-secondary); line-height: 1.6; white-space: pre-line; overflow-wrap: anywhere; }
+  @media (max-width: 639px) {
+    .row-more { padding-inline-start: var(--rich-space-4); }
+    .row-more .facts { display: grid; grid-template-columns: 1fr; gap: 0; width: 100%; overflow: hidden; border-radius: var(--rich-radius-md);
+      background: color-mix(in srgb, var(--rich-text) 6%, var(--rich-surface-raised)); }
+    .row-more .facts div { display: flex; justify-content: space-between; gap: var(--rich-space-3); border-radius: 0; background: none; padding: var(--rich-space-2) var(--rich-space-3); }
+    .row-more .facts div + div { border-top: 1px solid var(--rich-line); }
+    .row-more .facts dd { margin-inline-start: 0; text-align: end; }
+    /* On a phone the text gets the whole line and the marker sits under it. */
+    .expandable-row :global(.row-head) { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: var(--rich-space-3); align-items: start; }
+    .expandable-row .row-text { grid-column: 2; grid-row: 1; align-self: start; padding-block: .1875rem; }
+    .expandable-row .badge { grid-column: 2; grid-row: 2; justify-self: start; margin-top: var(--rich-space-1); }
+    .expandable-row :global(.chevron) { grid-column: 3; grid-row: 1; align-self: start; margin-top: .3125rem; }
   }
 
   .totals { display: flex; flex-wrap: wrap; gap: var(--rich-space-2) var(--rich-space-5); margin: var(--rich-space-3) 0 0; font-size: var(--rich-fs-sm-plus); }

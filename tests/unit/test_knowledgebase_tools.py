@@ -44,7 +44,9 @@ class _Service:
         self.calls.append(("search", owner_email, getattr(access_context, "agent_id", None)))
         return None
 
-    async def attach(self, *, owner_email: str, knowledgebase_id: str, artifact_id: str, metadata):
+    async def attach(
+        self, *, owner_email: str, knowledgebase_id: str, artifact_id: str, metadata, reader=None
+    ):
         self.attach_calls.append((artifact_id, metadata))
         return None
 

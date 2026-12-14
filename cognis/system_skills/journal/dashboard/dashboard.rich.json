@@ -2,77 +2,220 @@
   "type": "dashboard",
   "title": "${t:title}",
   "timezone": "${timezone}",
-  "number_format": {"locale": "${t:locale}"},
-  "metadata": {"viewer_identity": {"label": "${t:title}", "icon": {"name": "check", "alt": "${t:title}"}, "accent": "teal"}},
+  "number_format": {
+    "locale": "${t:locale}"
+  },
+  "metadata": {
+    "viewer_identity": {
+      "label": "${t:title}",
+      "icon": {
+        "name": "check",
+        "alt": "${t:title}"
+      },
+      "accent": "teal"
+    }
+  },
   "data_sources": {
-    "journal": {"artifact": "${journal}"}
+    "journal": {
+      "artifact": "${journal}"
+    }
   },
   "params": {
-    "search": {"type": "text", "default": "", "max_length": 120},
-    "agent": {"type": "enum", "multiple": true, "options": [], "default": []},
-    "garden_period": {"type": "enum", "default": "week", "options": {"query": "SELECT value, label FROM (VALUES (1, 'week', '${q:garden_week}'), (2, 'month', '${q:garden_month}'), (3, 'year', '${q:garden_year}')) AS periods(position, value, label) ORDER BY position"}}
+    "search": {
+      "type": "text",
+      "default": "",
+      "max_length": 120
+    },
+    "agent": {
+      "type": "enum",
+      "multiple": true,
+      "options": [],
+      "default": []
+    },
+    "period": {
+      "type": "enum",
+      "default": "day",
+      "options": {
+        "query": "SELECT value, label FROM (VALUES (1, 'day', '${q:period_day}'), (2, 'week', '${q:period_week}'), (3, 'month', '${q:period_month}'), (4, 'year', '${q:period_year}')) AS periods(position, value, label) ORDER BY position"
+      }
+    },
+    "garden_hide": {
+      "type": "enum",
+      "multiple": true,
+      "default": [],
+      "options": {
+        "query": "SELECT value, label FROM (VALUES (1, 'flowers', '${q:garden_legend_flowers}'), (2, 'weeds', '${q:garden_legend_weeds}'), (3, 'decision', '${q:kind_decision}'), (4, 'deadline', '${q:kind_deadline}'), (5, 'commitment', '${q:kind_commitment}'), (6, 'reminder', '${q:kind_reminder}'), (7, 'waiting_for', '${q:kind_waiting_for}'), (8, 'prep', '${q:kind_prep}'), (9, 'fresh', '${q:garden_stage_fresh}'), (10, 'growing', '${q:garden_stage_growing}'), (11, 'overgrown', '${q:garden_stage_overgrown}'), (12, 'dried', '${q:garden_stage_dried}'), (13, 'overdue', '${q:garden_stage_overdue}')) AS hide(position, value, label) ORDER BY position"
+      }
+    }
   },
   "actions": {
     "done": {
       "label": "${t:action_done}",
-      "inputs": {"id": {"type": "text", "label": "${t:input_item}", "max_length": 200, "required": true}},
-      "workflow": {"steps": [{"name": "save", "type": "tool_call", "tool_call": {"tool": "data_sql", "allow_side_effects": true, "args": {
-        "sources": {"j": "${journal}"},
-        "params": {"id": "{{ inputs.id }}"},
-        "sql": [
-          "UPDATE j.items SET state = 'done', closed_at = now(), updated_at = now(), updated_by = current_actor() WHERE id = $id AND state NOT IN ('done', 'dropped')",
-          "INSERT INTO j.events SELECT now(), id, current_actor(), 'close', '${q:event_done}' FROM j.items WHERE id = $id AND updated_at = now()"
-        ],
-        "commit": "journal: done from dashboard"
-      }}}]}
+      "inputs": {
+        "id": {
+          "type": "text",
+          "label": "${t:input_item}",
+          "max_length": 200,
+          "required": true
+        }
+      },
+      "workflow": {
+        "steps": [
+          {
+            "name": "save",
+            "type": "tool_call",
+            "tool_call": {
+              "tool": "data_sql",
+              "allow_side_effects": true,
+              "args": {
+                "sources": {
+                  "j": "${journal}"
+                },
+                "params": {
+                  "id": "{{ inputs.id }}"
+                },
+                "sql": [
+                  "UPDATE j.items SET state = 'done', closed_at = now(), updated_at = now(), updated_by = current_actor() WHERE id = $id AND state NOT IN ('done', 'dropped')",
+                  "INSERT INTO j.events SELECT now(), id, current_actor(), 'close', '${q:event_done}' FROM j.items WHERE id = $id AND updated_at = now()"
+                ],
+                "commit": "journal: done from dashboard"
+              }
+            }
+          }
+        ]
+      }
     },
     "snooze": {
       "label": "${t:action_snooze}",
       "inputs": {
-        "id": {"type": "text", "label": "${t:input_item}", "max_length": 200, "required": true},
-        "days": {"type": "number", "label": "${t:input_days}", "integer": true, "min": 1, "max": 60, "default": 1}
+        "id": {
+          "type": "text",
+          "label": "${t:input_item}",
+          "max_length": 200,
+          "required": true
+        },
+        "days": {
+          "type": "number",
+          "label": "${t:input_days}",
+          "integer": true,
+          "min": 1,
+          "max": 60,
+          "default": 1
+        }
       },
-      "workflow": {"steps": [{"name": "save", "type": "tool_call", "tool_call": {"tool": "data_sql", "allow_side_effects": true, "args": {
-        "sources": {"j": "${journal}"},
-        "params": {"id": "{{ inputs.id }}", "days": "{{ inputs.days }}"},
-        "sql": [
-          "UPDATE j.items SET next_at = greatest(coalesce(next_at, now()), now()) + to_days(CAST($days AS INTEGER)), updated_at = now(), updated_by = current_actor() WHERE id = $id AND state NOT IN ('done', 'dropped')",
-          "INSERT INTO j.events SELECT now(), id, current_actor(), 'snooze', '${q:event_snoozed} ' || $days FROM j.items WHERE id = $id AND updated_at = now()"
-        ],
-        "commit": "journal: snooze from dashboard"
-      }}}]}
+      "workflow": {
+        "steps": [
+          {
+            "name": "save",
+            "type": "tool_call",
+            "tool_call": {
+              "tool": "data_sql",
+              "allow_side_effects": true,
+              "args": {
+                "sources": {
+                  "j": "${journal}"
+                },
+                "params": {
+                  "id": "{{ inputs.id }}",
+                  "days": "{{ inputs.days }}"
+                },
+                "sql": [
+                  "UPDATE j.items SET next_at = greatest(coalesce(next_at, now()), now()) + to_days(CAST($days AS INTEGER)), updated_at = now(), updated_by = current_actor() WHERE id = $id AND state NOT IN ('done', 'dropped')",
+                  "INSERT INTO j.events SELECT now(), id, current_actor(), 'snooze', '${q:event_snoozed} ' || $days FROM j.items WHERE id = $id AND updated_at = now()"
+                ],
+                "commit": "journal: snooze from dashboard"
+              }
+            }
+          }
+        ]
+      }
     },
     "drop": {
       "label": "${t:action_drop}",
       "confirm": true,
-      "inputs": {"id": {"type": "text", "label": "${t:input_item}", "max_length": 200, "required": true}},
-      "workflow": {"steps": [{"name": "save", "type": "tool_call", "tool_call": {"tool": "data_sql", "allow_side_effects": true, "args": {
-        "sources": {"j": "${journal}"},
-        "params": {"id": "{{ inputs.id }}"},
-        "sql": [
-          "UPDATE j.items SET state = 'dropped', closed_at = now(), updated_at = now(), updated_by = current_actor() WHERE id = $id AND state NOT IN ('done', 'dropped')",
-          "INSERT INTO j.events SELECT now(), id, current_actor(), 'drop', '${q:event_dropped}' FROM j.items WHERE id = $id AND updated_at = now()"
-        ],
-        "commit": "journal: drop from dashboard"
-      }}}]}
+      "inputs": {
+        "id": {
+          "type": "text",
+          "label": "${t:input_item}",
+          "max_length": 200,
+          "required": true
+        }
+      },
+      "workflow": {
+        "steps": [
+          {
+            "name": "save",
+            "type": "tool_call",
+            "tool_call": {
+              "tool": "data_sql",
+              "allow_side_effects": true,
+              "args": {
+                "sources": {
+                  "j": "${journal}"
+                },
+                "params": {
+                  "id": "{{ inputs.id }}"
+                },
+                "sql": [
+                  "UPDATE j.items SET state = 'dropped', closed_at = now(), updated_at = now(), updated_by = current_actor() WHERE id = $id AND state NOT IN ('done', 'dropped')",
+                  "INSERT INTO j.events SELECT now(), id, current_actor(), 'drop', '${q:event_dropped}' FROM j.items WHERE id = $id AND updated_at = now()"
+                ],
+                "commit": "journal: drop from dashboard"
+              }
+            }
+          }
+        ]
+      }
     },
     "remind": {
       "label": "${t:action_remind}",
       "inputs": {
-        "title": {"type": "text", "label": "${t:input_what}", "max_length": 200, "required": true, "placeholder": "${t:input_what_placeholder}"},
-        "when": {"type": "datetime", "label": "${t:input_when}"},
-        "note": {"type": "text", "label": "${t:input_note}", "max_length": 500, "advanced": true}
+        "title": {
+          "type": "text",
+          "label": "${t:input_what}",
+          "max_length": 200,
+          "required": true,
+          "placeholder": "${t:input_what_placeholder}"
+        },
+        "when": {
+          "type": "datetime",
+          "label": "${t:input_when}"
+        },
+        "note": {
+          "type": "text",
+          "label": "${t:input_note}",
+          "max_length": 500,
+          "advanced": true
+        }
       },
-      "workflow": {"steps": [{"name": "save", "type": "tool_call", "tool_call": {"tool": "data_sql", "allow_side_effects": true, "args": {
-        "sources": {"j": "${journal}"},
-        "params": {"title": "{{ inputs.title }}", "when": "{{ inputs.when or '' }}", "note": "{{ inputs.note or '' }}"},
-        "sql": [
-          "SELECT CASE WHEN nullif($when, '') IS NULL THEN error('${q:error_when}') END",
-          "INSERT INTO j.items SELECT 'rem:' || md5($title || $when), 'reminder', $title, (SELECT value FROM j.meta WHERE key = 'collector'), current_actor(), 'dashboard', NULL, NULL, 'open', 'immediate', NULL, CAST($when AS TIMESTAMPTZ), NULL, NULL, nullif($note, ''), now(), current_actor(), now(), current_actor(), NULL WHERE NOT EXISTS (SELECT 1 FROM j.items WHERE id = 'rem:' || md5($title || $when))",
-          "INSERT INTO j.events SELECT now(), id, current_actor(), 'add', title FROM j.items WHERE id = 'rem:' || md5($title || $when) AND created_at = now()"
-        ],
-        "commit": "journal: reminder from dashboard"
-      }}}]}
+      "workflow": {
+        "steps": [
+          {
+            "name": "save",
+            "type": "tool_call",
+            "tool_call": {
+              "tool": "data_sql",
+              "allow_side_effects": true,
+              "args": {
+                "sources": {
+                  "j": "${journal}"
+                },
+                "params": {
+                  "title": "{{ inputs.title }}",
+                  "when": "{{ inputs.when or '' }}",
+                  "note": "{{ inputs.note or '' }}"
+                },
+                "sql": [
+                  "SELECT CASE WHEN nullif($when, '') IS NULL THEN error('${q:error_when}') END",
+                  "INSERT INTO j.items SELECT 'rem:' || md5($title || $when), 'reminder', $title, (SELECT value FROM j.meta WHERE key = 'collector'), current_actor(), 'dashboard', NULL, NULL, 'open', 'immediate', NULL, CAST($when AS TIMESTAMPTZ), NULL, NULL, nullif($note, ''), now(), current_actor(), now(), current_actor(), NULL WHERE NOT EXISTS (SELECT 1 FROM j.items WHERE id = 'rem:' || md5($title || $when))",
+                  "INSERT INTO j.events SELECT now(), id, current_actor(), 'add', title FROM j.items WHERE id = 'rem:' || md5($title || $when) AND created_at = now()"
+                ],
+                "commit": "journal: reminder from dashboard"
+              }
+            }
+          }
+        ]
+      }
     }
   },
   "pages": [
@@ -80,141 +223,1101 @@
       "id": "overview",
       "title": "${t:page_you}",
       "blocks": [
-        {"type": "hero", "title": "${t:title}", "dek": "${t:dek}"},
-        {"type": "grid", "blocks": [
-          {"type": "metric", "label": "${t:metric_waiting_you}", "unit": "none", "value": {"query": "SELECT count(*) AS value, CASE WHEN count(*) > 0 THEN 'warning' ELSE 'positive' END AS tone FROM journal.items WHERE owner LIKE 'user:%' AND kind NOT IN ('event', 'waiting_for') AND state NOT IN ('done', 'dropped')"}},
-          {"type": "metric", "label": "${t:metric_waiting_others}", "unit": "none", "value": {"query": "SELECT count(*) AS value FROM journal.items WHERE kind = 'waiting_for' AND owner LIKE 'ext:%' AND state NOT IN ('done', 'dropped')"}},
-          {"type": "metric", "label": "${t:metric_upcoming}", "unit": "none", "value": {"query": "SELECT count(*) AS value FROM journal.items WHERE kind IN ('event', 'deadline') AND state NOT IN ('done', 'dropped') AND due_at >= now() AND due_at < now() + INTERVAL 7 DAY"}},
-          {"type": "metric", "label": "${t:metric_closed}", "unit": "none", "value": {"query": "SELECT count(*) AS value FROM journal.items WHERE state IN ('done', 'dropped') AND closed_at >= now() - INTERVAL 7 DAY"}}
-        ]},
-        {"type": "search", "param": "search", "title": "${t:search}"},
-        {"type": "data_table", "title": "${t:table_waiting_you}", "row_key": "id",
-         "rows": {"query": "SELECT id, CASE kind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'prep' THEN '${q:kind_prep}' ELSE '${q:kind_other}' END AS kind_label, title, CASE WHEN next_at IS NULL THEN '—' WHEN next_at <= now() THEN '${q:now}' ELSE strftime(timezone('${timezone}', next_at), '${q:fmt_datetime}') END AS remind, coalesce(strftime(timezone('${timezone}', due_at), '${q:fmt_date}'), '—') AS due, CASE WHEN created_by LIKE 'user:%' THEN '${q:you}' ELSE created_by END AS created_by, notes FROM journal.items WHERE owner LIKE 'user:%' AND kind NOT IN ('event', 'waiting_for') AND state NOT IN ('done', 'dropped') AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) ORDER BY CASE kind WHEN 'decision' THEN 0 WHEN 'deadline' THEN 1 ELSE 2 END, coalesce(next_at, due_at, created_at)"},
-         "columns": [
-           {"key": "kind_label", "label": "${t:col_kind}"},
-           {"key": "title", "label": "${t:col_what}", "wrap": true, "max_width": 70},
-           {"key": "remind", "label": "${t:col_remind}"},
-           {"key": "due", "label": "${t:col_due}"},
-           {"key": "created_by", "label": "${t:col_added_by}"},
-           {"key": "notes", "label": "${t:col_details}", "wrap": true, "max_width": 40}
-         ],
-         "row_actions": [
-           {"run": "done", "label": "${t:action_done}", "icon": "check", "inputs": {"id": "id"}},
-           {"run": "snooze", "label": "${t:action_snooze}", "icon": "archive", "inputs": {"id": "id"}},
-           {"run": "drop", "label": "${t:action_drop}", "icon": "trash", "inputs": {"id": "id"}}
-         ]},
-        {"type": "data_table", "title": "${t:table_waiting_others}", "row_key": "id",
-         "rows": {"query": "SELECT id, substr(owner, 5) AS who, title, strftime(timezone('${timezone}', created_at), '${q:fmt_date}') AS since, CASE WHEN next_at IS NULL THEN '—' ELSE strftime(timezone('${timezone}', next_at), '${q:fmt_date}') END AS remind, notes FROM journal.items WHERE kind = 'waiting_for' AND owner LIKE 'ext:%' AND state NOT IN ('done', 'dropped') AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) ORDER BY created_at"},
-         "columns": [
-           {"key": "who", "label": "${t:col_who}"},
-           {"key": "title", "label": "${t:col_what}", "wrap": true, "max_width": 70},
-           {"key": "since", "label": "${t:col_since}"},
-           {"key": "remind", "label": "${t:col_remind}"},
-           {"key": "notes", "label": "${t:col_details}", "wrap": true, "max_width": 40}
-         ],
-         "row_actions": [
-           {"run": "done", "label": "${t:action_settled}", "icon": "check", "inputs": {"id": "id"}},
-           {"run": "snooze", "label": "${t:action_snooze}", "icon": "archive", "inputs": {"id": "id"}}
-         ]},
-        {"type": "data_table", "title": "${t:table_upcoming}", "row_key": "id",
-         "rows": {"query": "SELECT id, strftime(timezone('${timezone}', due_at), '${q:fmt_day_datetime}') AS at, title, CASE WHEN state = 'prepared' THEN '${q:prepared}' WHEN kind = 'deadline' THEN '${q:deadline}' WHEN next_at > now() THEN '${q:review_on}' || strftime(timezone('${timezone}', next_at), '${q:fmt_date}') ELSE '${q:in_review}' END AS prep FROM journal.items WHERE kind IN ('event', 'deadline') AND state NOT IN ('done', 'dropped') AND due_at >= now() AND due_at < now() + INTERVAL 14 DAY AND contains(lower(title), lower($search)) ORDER BY due_at"},
-         "columns": [
-           {"key": "at", "label": "${t:col_when}"},
-           {"key": "title", "label": "${t:col_what}", "wrap": true, "max_width": 70},
-           {"key": "prep", "label": "${t:col_prep}"}
-         ]},
-        {"type": "actions", "items": [{"run": "remind", "label": "${t:action_remind}", "icon": "plus"}]}
+        {
+          "type": "hero",
+          "title": "${t:title}",
+          "dek": {
+            "query": "SELECT CASE WHEN over + today = 0 THEN '${q:dek_clear}. ' ELSE '' END || '${q:dek_overdue}: ' || over || '. ${q:dek_today}: ' || today || '. ${q:dek_you}: ' || you || '. ${q:dek_others}: ' || others || '.' AS value FROM (SELECT count(*) FILTER (WHERE owner LIKE 'user:%' AND kind NOT IN ('event', 'waiting_for') AND due_day < today) AS over, count(*) FILTER (WHERE owner LIKE 'user:%' AND kind NOT IN ('event', 'waiting_for') AND (due_day = today OR (kind = 'reminder' AND next_day <= today))) AS today, count(*) FILTER (WHERE owner LIKE 'user:%' AND kind NOT IN ('event', 'waiting_for')) AS you, count(*) FILTER (WHERE kind = 'waiting_for' AND owner LIKE 'ext:%') AS others FROM (SELECT *, CAST(timezone('${timezone}', due_at) AS DATE) AS due_day, CAST(timezone('${timezone}', next_at) AS DATE) AS next_day, CAST(timezone('${timezone}', now()) AS DATE) AS today FROM journal.items WHERE state NOT IN ('done', 'dropped')) AS open_items) AS counts"
+          }
+        },
+        {
+          "type": "search",
+          "param": "search",
+          "title": "${t:search}"
+        },
+        {
+          "type": "select",
+          "param": "agent",
+          "title": "${t:col_agent}"
+        },
+        {
+          "type": "data_table",
+          "title": "${t:list_decision}",
+          "icon": "scale",
+          "color": "violet",
+          "count": true,
+          "hide_when_empty": true,
+          "layout": "list",
+          "expandable": true,
+          "row_key": "id",
+          "title_column": "text",
+          "status_column": "marker",
+          "tone_column": "tone",
+          "icon_column": "kind_icon",
+          "color_column": "kind_hue",
+          "icon_label_column": "kind_label",
+          "rows": {
+            "query": "WITH base AS (SELECT *, CAST(timezone('${timezone}', due_at) AS DATE) AS due_day, CAST(timezone('${timezone}', next_at) AS DATE) AS next_day, CAST(timezone('${timezone}', now()) AS DATE) AS today FROM journal.items WHERE owner LIKE 'user:%' AND kind = 'decision' AND state NOT IN ('done', 'dropped') AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) AND (len($agent) = 0 OR created_by IN (SELECT unnest($agent)) OR agent_id IN (SELECT unnest($agent)))), m AS (SELECT *, CASE WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day < today THEN '${q:marker_overdue}' || ' ' || date_diff('day', due_day, today) || ' ${q:unit_day}' WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day = today THEN '${q:marker_today}' WHEN kind = 'reminder' AND next_day <= today THEN '${q:marker_today}' WHEN kind = 'waiting_for' AND date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) >= 7 THEN '${q:marker_waiting}' || ' ' || date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) || ' ${q:unit_day}' ELSE '' END AS marker, CASE WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day < today THEN 'critical' WHEN (due_day IS NOT NULL AND kind <> 'event' AND due_day = today) OR (kind = 'reminder' AND next_day <= today) THEN 'warning' ELSE '' END AS tone FROM base) SELECT id, title AS text, marker, tone, CASE kind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'waiting_for' THEN '${q:kind_waiting_for}' WHEN 'event' THEN '${q:kind_event}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'crew_health' THEN '${q:kind_health}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' ELSE '${q:kind_other}' END AS kind_label, CASE kind WHEN 'decision' THEN 'scale' WHEN 'deadline' THEN 'alert' WHEN 'commitment' THEN 'handshake' WHEN 'reminder' THEN 'bell' WHEN 'waiting_for' THEN 'hourglass' WHEN 'event' THEN 'calendar' WHEN 'prep' THEN 'flag' WHEN 'watch_hit' THEN 'eye' WHEN 'crew_health' THEN 'activity' WHEN 'work' THEN 'handshake' WHEN 'handoff' THEN 'handshake' ELSE 'info' END AS kind_icon, CASE kind WHEN 'decision' THEN 'violet' WHEN 'deadline' THEN 'rose' WHEN 'commitment' THEN 'teal' WHEN 'reminder' THEN 'amber' WHEN 'waiting_for' THEN 'blue' WHEN 'event' THEN 'sky' WHEN 'prep' THEN 'cyan' WHEN 'watch_hit' THEN 'indigo' WHEN 'crew_health' THEN 'slate' WHEN 'work' THEN 'teal' WHEN 'handoff' THEN 'teal' ELSE 'gray' END AS kind_hue, CASE WHEN owner LIKE 'ext:%' THEN substr(owner, 5) ELSE '' END AS who, coalesce(strftime(timezone('${timezone}', due_at), '${q:fmt_date}'), '') AS due, CASE WHEN next_at IS NULL THEN '' WHEN next_at <= now() THEN '${q:now}' ELSE strftime(timezone('${timezone}', next_at), '${q:fmt_datetime}') END AS remind, CASE WHEN created_by LIKE 'user:%' THEN '${q:you}' ELSE created_by END AS by, strftime(timezone('${timezone}', created_at), '${q:fmt_date}') || ' · ' || date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) || ' ${q:unit_day}' AS since, coalesce(notes, '') AS notes FROM m ORDER BY CASE tone WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, coalesce(due_at, next_at, created_at)"
+          },
+          "columns": [
+            {
+              "key": "text",
+              "label": "${t:col_what}"
+            },
+            {
+              "key": "marker",
+              "label": "${t:col_status}"
+            },
+            {
+              "key": "kind_label",
+              "label": "${t:col_kind}"
+            },
+            {
+              "key": "who",
+              "label": "${t:col_who}"
+            },
+            {
+              "key": "due",
+              "label": "${t:col_due}"
+            },
+            {
+              "key": "remind",
+              "label": "${t:col_remind}"
+            },
+            {
+              "key": "by",
+              "label": "${t:col_added_by}"
+            },
+            {
+              "key": "since",
+              "label": "${t:col_since}"
+            },
+            {
+              "key": "notes",
+              "label": "${t:col_details}"
+            }
+          ],
+          "row_actions": [
+            {
+              "run": "done",
+              "label": "${t:action_done}",
+              "icon": "check",
+              "inputs": {
+                "id": "id"
+              }
+            },
+            {
+              "run": "snooze",
+              "label": "${t:action_snooze}",
+              "icon": "clock",
+              "inputs": {
+                "id": "id"
+              }
+            },
+            {
+              "run": "drop",
+              "label": "${t:action_drop}",
+              "icon": "trash",
+              "inputs": {
+                "id": "id"
+              }
+            }
+          ]
+        },
+        {
+          "type": "data_table",
+          "title": "${t:list_deadline}",
+          "icon": "alert",
+          "color": "rose",
+          "count": true,
+          "hide_when_empty": true,
+          "layout": "list",
+          "expandable": true,
+          "row_key": "id",
+          "title_column": "text",
+          "status_column": "marker",
+          "tone_column": "tone",
+          "icon_column": "kind_icon",
+          "color_column": "kind_hue",
+          "icon_label_column": "kind_label",
+          "rows": {
+            "query": "WITH base AS (SELECT *, CAST(timezone('${timezone}', due_at) AS DATE) AS due_day, CAST(timezone('${timezone}', next_at) AS DATE) AS next_day, CAST(timezone('${timezone}', now()) AS DATE) AS today FROM journal.items WHERE owner LIKE 'user:%' AND kind = 'deadline' AND state NOT IN ('done', 'dropped') AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) AND (len($agent) = 0 OR created_by IN (SELECT unnest($agent)) OR agent_id IN (SELECT unnest($agent)))), m AS (SELECT *, CASE WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day < today THEN '${q:marker_overdue}' || ' ' || date_diff('day', due_day, today) || ' ${q:unit_day}' WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day = today THEN '${q:marker_today}' WHEN kind = 'reminder' AND next_day <= today THEN '${q:marker_today}' WHEN kind = 'waiting_for' AND date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) >= 7 THEN '${q:marker_waiting}' || ' ' || date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) || ' ${q:unit_day}' ELSE '' END AS marker, CASE WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day < today THEN 'critical' WHEN (due_day IS NOT NULL AND kind <> 'event' AND due_day = today) OR (kind = 'reminder' AND next_day <= today) THEN 'warning' ELSE '' END AS tone FROM base) SELECT id, title AS text, marker, tone, CASE kind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'waiting_for' THEN '${q:kind_waiting_for}' WHEN 'event' THEN '${q:kind_event}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'crew_health' THEN '${q:kind_health}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' ELSE '${q:kind_other}' END AS kind_label, CASE kind WHEN 'decision' THEN 'scale' WHEN 'deadline' THEN 'alert' WHEN 'commitment' THEN 'handshake' WHEN 'reminder' THEN 'bell' WHEN 'waiting_for' THEN 'hourglass' WHEN 'event' THEN 'calendar' WHEN 'prep' THEN 'flag' WHEN 'watch_hit' THEN 'eye' WHEN 'crew_health' THEN 'activity' WHEN 'work' THEN 'handshake' WHEN 'handoff' THEN 'handshake' ELSE 'info' END AS kind_icon, CASE kind WHEN 'decision' THEN 'violet' WHEN 'deadline' THEN 'rose' WHEN 'commitment' THEN 'teal' WHEN 'reminder' THEN 'amber' WHEN 'waiting_for' THEN 'blue' WHEN 'event' THEN 'sky' WHEN 'prep' THEN 'cyan' WHEN 'watch_hit' THEN 'indigo' WHEN 'crew_health' THEN 'slate' WHEN 'work' THEN 'teal' WHEN 'handoff' THEN 'teal' ELSE 'gray' END AS kind_hue, CASE WHEN owner LIKE 'ext:%' THEN substr(owner, 5) ELSE '' END AS who, coalesce(strftime(timezone('${timezone}', due_at), '${q:fmt_date}'), '') AS due, CASE WHEN next_at IS NULL THEN '' WHEN next_at <= now() THEN '${q:now}' ELSE strftime(timezone('${timezone}', next_at), '${q:fmt_datetime}') END AS remind, CASE WHEN created_by LIKE 'user:%' THEN '${q:you}' ELSE created_by END AS by, strftime(timezone('${timezone}', created_at), '${q:fmt_date}') || ' · ' || date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) || ' ${q:unit_day}' AS since, coalesce(notes, '') AS notes FROM m ORDER BY CASE tone WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, coalesce(due_at, next_at, created_at)"
+          },
+          "columns": [
+            {
+              "key": "text",
+              "label": "${t:col_what}"
+            },
+            {
+              "key": "marker",
+              "label": "${t:col_status}"
+            },
+            {
+              "key": "kind_label",
+              "label": "${t:col_kind}"
+            },
+            {
+              "key": "who",
+              "label": "${t:col_who}"
+            },
+            {
+              "key": "due",
+              "label": "${t:col_due}"
+            },
+            {
+              "key": "remind",
+              "label": "${t:col_remind}"
+            },
+            {
+              "key": "by",
+              "label": "${t:col_added_by}"
+            },
+            {
+              "key": "since",
+              "label": "${t:col_since}"
+            },
+            {
+              "key": "notes",
+              "label": "${t:col_details}"
+            }
+          ],
+          "row_actions": [
+            {
+              "run": "done",
+              "label": "${t:action_done}",
+              "icon": "check",
+              "inputs": {
+                "id": "id"
+              }
+            },
+            {
+              "run": "snooze",
+              "label": "${t:action_snooze}",
+              "icon": "clock",
+              "inputs": {
+                "id": "id"
+              }
+            },
+            {
+              "run": "drop",
+              "label": "${t:action_drop}",
+              "icon": "trash",
+              "inputs": {
+                "id": "id"
+              }
+            }
+          ]
+        },
+        {
+          "type": "data_table",
+          "title": "${t:list_commitment}",
+          "icon": "handshake",
+          "color": "teal",
+          "count": true,
+          "hide_when_empty": true,
+          "layout": "list",
+          "expandable": true,
+          "row_key": "id",
+          "title_column": "text",
+          "status_column": "marker",
+          "tone_column": "tone",
+          "icon_column": "kind_icon",
+          "color_column": "kind_hue",
+          "icon_label_column": "kind_label",
+          "rows": {
+            "query": "WITH base AS (SELECT *, CAST(timezone('${timezone}', due_at) AS DATE) AS due_day, CAST(timezone('${timezone}', next_at) AS DATE) AS next_day, CAST(timezone('${timezone}', now()) AS DATE) AS today FROM journal.items WHERE owner LIKE 'user:%' AND kind = 'commitment' AND state NOT IN ('done', 'dropped') AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) AND (len($agent) = 0 OR created_by IN (SELECT unnest($agent)) OR agent_id IN (SELECT unnest($agent)))), m AS (SELECT *, CASE WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day < today THEN '${q:marker_overdue}' || ' ' || date_diff('day', due_day, today) || ' ${q:unit_day}' WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day = today THEN '${q:marker_today}' WHEN kind = 'reminder' AND next_day <= today THEN '${q:marker_today}' WHEN kind = 'waiting_for' AND date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) >= 7 THEN '${q:marker_waiting}' || ' ' || date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) || ' ${q:unit_day}' ELSE '' END AS marker, CASE WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day < today THEN 'critical' WHEN (due_day IS NOT NULL AND kind <> 'event' AND due_day = today) OR (kind = 'reminder' AND next_day <= today) THEN 'warning' ELSE '' END AS tone FROM base) SELECT id, title AS text, marker, tone, CASE kind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'waiting_for' THEN '${q:kind_waiting_for}' WHEN 'event' THEN '${q:kind_event}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'crew_health' THEN '${q:kind_health}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' ELSE '${q:kind_other}' END AS kind_label, CASE kind WHEN 'decision' THEN 'scale' WHEN 'deadline' THEN 'alert' WHEN 'commitment' THEN 'handshake' WHEN 'reminder' THEN 'bell' WHEN 'waiting_for' THEN 'hourglass' WHEN 'event' THEN 'calendar' WHEN 'prep' THEN 'flag' WHEN 'watch_hit' THEN 'eye' WHEN 'crew_health' THEN 'activity' WHEN 'work' THEN 'handshake' WHEN 'handoff' THEN 'handshake' ELSE 'info' END AS kind_icon, CASE kind WHEN 'decision' THEN 'violet' WHEN 'deadline' THEN 'rose' WHEN 'commitment' THEN 'teal' WHEN 'reminder' THEN 'amber' WHEN 'waiting_for' THEN 'blue' WHEN 'event' THEN 'sky' WHEN 'prep' THEN 'cyan' WHEN 'watch_hit' THEN 'indigo' WHEN 'crew_health' THEN 'slate' WHEN 'work' THEN 'teal' WHEN 'handoff' THEN 'teal' ELSE 'gray' END AS kind_hue, CASE WHEN owner LIKE 'ext:%' THEN substr(owner, 5) ELSE '' END AS who, coalesce(strftime(timezone('${timezone}', due_at), '${q:fmt_date}'), '') AS due, CASE WHEN next_at IS NULL THEN '' WHEN next_at <= now() THEN '${q:now}' ELSE strftime(timezone('${timezone}', next_at), '${q:fmt_datetime}') END AS remind, CASE WHEN created_by LIKE 'user:%' THEN '${q:you}' ELSE created_by END AS by, strftime(timezone('${timezone}', created_at), '${q:fmt_date}') || ' · ' || date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) || ' ${q:unit_day}' AS since, coalesce(notes, '') AS notes FROM m ORDER BY CASE tone WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, coalesce(due_at, next_at, created_at)"
+          },
+          "columns": [
+            {
+              "key": "text",
+              "label": "${t:col_what}"
+            },
+            {
+              "key": "marker",
+              "label": "${t:col_status}"
+            },
+            {
+              "key": "kind_label",
+              "label": "${t:col_kind}"
+            },
+            {
+              "key": "who",
+              "label": "${t:col_who}"
+            },
+            {
+              "key": "due",
+              "label": "${t:col_due}"
+            },
+            {
+              "key": "remind",
+              "label": "${t:col_remind}"
+            },
+            {
+              "key": "by",
+              "label": "${t:col_added_by}"
+            },
+            {
+              "key": "since",
+              "label": "${t:col_since}"
+            },
+            {
+              "key": "notes",
+              "label": "${t:col_details}"
+            }
+          ],
+          "row_actions": [
+            {
+              "run": "done",
+              "label": "${t:action_done}",
+              "icon": "check",
+              "inputs": {
+                "id": "id"
+              }
+            },
+            {
+              "run": "snooze",
+              "label": "${t:action_snooze}",
+              "icon": "clock",
+              "inputs": {
+                "id": "id"
+              }
+            },
+            {
+              "run": "drop",
+              "label": "${t:action_drop}",
+              "icon": "trash",
+              "inputs": {
+                "id": "id"
+              }
+            }
+          ]
+        },
+        {
+          "type": "data_table",
+          "title": "${t:list_reminder}",
+          "icon": "bell",
+          "color": "amber",
+          "count": true,
+          "hide_when_empty": true,
+          "layout": "list",
+          "expandable": true,
+          "row_key": "id",
+          "title_column": "text",
+          "status_column": "marker",
+          "tone_column": "tone",
+          "icon_column": "kind_icon",
+          "color_column": "kind_hue",
+          "icon_label_column": "kind_label",
+          "rows": {
+            "query": "WITH base AS (SELECT *, CAST(timezone('${timezone}', due_at) AS DATE) AS due_day, CAST(timezone('${timezone}', next_at) AS DATE) AS next_day, CAST(timezone('${timezone}', now()) AS DATE) AS today FROM journal.items WHERE owner LIKE 'user:%' AND kind = 'reminder' AND state NOT IN ('done', 'dropped') AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) AND (len($agent) = 0 OR created_by IN (SELECT unnest($agent)) OR agent_id IN (SELECT unnest($agent)))), m AS (SELECT *, CASE WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day < today THEN '${q:marker_overdue}' || ' ' || date_diff('day', due_day, today) || ' ${q:unit_day}' WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day = today THEN '${q:marker_today}' WHEN kind = 'reminder' AND next_day <= today THEN '${q:marker_today}' WHEN kind = 'waiting_for' AND date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) >= 7 THEN '${q:marker_waiting}' || ' ' || date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) || ' ${q:unit_day}' ELSE '' END AS marker, CASE WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day < today THEN 'critical' WHEN (due_day IS NOT NULL AND kind <> 'event' AND due_day = today) OR (kind = 'reminder' AND next_day <= today) THEN 'warning' ELSE '' END AS tone FROM base) SELECT id, title AS text, marker, tone, CASE kind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'waiting_for' THEN '${q:kind_waiting_for}' WHEN 'event' THEN '${q:kind_event}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'crew_health' THEN '${q:kind_health}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' ELSE '${q:kind_other}' END AS kind_label, CASE kind WHEN 'decision' THEN 'scale' WHEN 'deadline' THEN 'alert' WHEN 'commitment' THEN 'handshake' WHEN 'reminder' THEN 'bell' WHEN 'waiting_for' THEN 'hourglass' WHEN 'event' THEN 'calendar' WHEN 'prep' THEN 'flag' WHEN 'watch_hit' THEN 'eye' WHEN 'crew_health' THEN 'activity' WHEN 'work' THEN 'handshake' WHEN 'handoff' THEN 'handshake' ELSE 'info' END AS kind_icon, CASE kind WHEN 'decision' THEN 'violet' WHEN 'deadline' THEN 'rose' WHEN 'commitment' THEN 'teal' WHEN 'reminder' THEN 'amber' WHEN 'waiting_for' THEN 'blue' WHEN 'event' THEN 'sky' WHEN 'prep' THEN 'cyan' WHEN 'watch_hit' THEN 'indigo' WHEN 'crew_health' THEN 'slate' WHEN 'work' THEN 'teal' WHEN 'handoff' THEN 'teal' ELSE 'gray' END AS kind_hue, CASE WHEN owner LIKE 'ext:%' THEN substr(owner, 5) ELSE '' END AS who, coalesce(strftime(timezone('${timezone}', due_at), '${q:fmt_date}'), '') AS due, CASE WHEN next_at IS NULL THEN '' WHEN next_at <= now() THEN '${q:now}' ELSE strftime(timezone('${timezone}', next_at), '${q:fmt_datetime}') END AS remind, CASE WHEN created_by LIKE 'user:%' THEN '${q:you}' ELSE created_by END AS by, strftime(timezone('${timezone}', created_at), '${q:fmt_date}') || ' · ' || date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) || ' ${q:unit_day}' AS since, coalesce(notes, '') AS notes FROM m ORDER BY CASE tone WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, coalesce(due_at, next_at, created_at)"
+          },
+          "columns": [
+            {
+              "key": "text",
+              "label": "${t:col_what}"
+            },
+            {
+              "key": "marker",
+              "label": "${t:col_status}"
+            },
+            {
+              "key": "kind_label",
+              "label": "${t:col_kind}"
+            },
+            {
+              "key": "who",
+              "label": "${t:col_who}"
+            },
+            {
+              "key": "due",
+              "label": "${t:col_due}"
+            },
+            {
+              "key": "remind",
+              "label": "${t:col_remind}"
+            },
+            {
+              "key": "by",
+              "label": "${t:col_added_by}"
+            },
+            {
+              "key": "since",
+              "label": "${t:col_since}"
+            },
+            {
+              "key": "notes",
+              "label": "${t:col_details}"
+            }
+          ],
+          "row_actions": [
+            {
+              "run": "done",
+              "label": "${t:action_done}",
+              "icon": "check",
+              "inputs": {
+                "id": "id"
+              }
+            },
+            {
+              "run": "snooze",
+              "label": "${t:action_snooze}",
+              "icon": "clock",
+              "inputs": {
+                "id": "id"
+              }
+            },
+            {
+              "run": "drop",
+              "label": "${t:action_drop}",
+              "icon": "trash",
+              "inputs": {
+                "id": "id"
+              }
+            }
+          ]
+        },
+        {
+          "type": "data_table",
+          "title": "${t:list_other}",
+          "icon": "info",
+          "color": "gray",
+          "count": true,
+          "hide_when_empty": true,
+          "layout": "list",
+          "expandable": true,
+          "row_key": "id",
+          "title_column": "text",
+          "status_column": "marker",
+          "tone_column": "tone",
+          "icon_column": "kind_icon",
+          "color_column": "kind_hue",
+          "icon_label_column": "kind_label",
+          "rows": {
+            "query": "WITH base AS (SELECT *, CAST(timezone('${timezone}', due_at) AS DATE) AS due_day, CAST(timezone('${timezone}', next_at) AS DATE) AS next_day, CAST(timezone('${timezone}', now()) AS DATE) AS today FROM journal.items WHERE owner LIKE 'user:%' AND kind NOT IN ('decision', 'deadline', 'commitment', 'reminder', 'event', 'waiting_for') AND state NOT IN ('done', 'dropped') AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) AND (len($agent) = 0 OR created_by IN (SELECT unnest($agent)) OR agent_id IN (SELECT unnest($agent)))), m AS (SELECT *, CASE WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day < today THEN '${q:marker_overdue}' || ' ' || date_diff('day', due_day, today) || ' ${q:unit_day}' WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day = today THEN '${q:marker_today}' WHEN kind = 'reminder' AND next_day <= today THEN '${q:marker_today}' WHEN kind = 'waiting_for' AND date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) >= 7 THEN '${q:marker_waiting}' || ' ' || date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) || ' ${q:unit_day}' ELSE '' END AS marker, CASE WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day < today THEN 'critical' WHEN (due_day IS NOT NULL AND kind <> 'event' AND due_day = today) OR (kind = 'reminder' AND next_day <= today) THEN 'warning' ELSE '' END AS tone FROM base) SELECT id, title AS text, marker, tone, CASE kind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'waiting_for' THEN '${q:kind_waiting_for}' WHEN 'event' THEN '${q:kind_event}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'crew_health' THEN '${q:kind_health}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' ELSE '${q:kind_other}' END AS kind_label, CASE kind WHEN 'decision' THEN 'scale' WHEN 'deadline' THEN 'alert' WHEN 'commitment' THEN 'handshake' WHEN 'reminder' THEN 'bell' WHEN 'waiting_for' THEN 'hourglass' WHEN 'event' THEN 'calendar' WHEN 'prep' THEN 'flag' WHEN 'watch_hit' THEN 'eye' WHEN 'crew_health' THEN 'activity' WHEN 'work' THEN 'handshake' WHEN 'handoff' THEN 'handshake' ELSE 'info' END AS kind_icon, CASE kind WHEN 'decision' THEN 'violet' WHEN 'deadline' THEN 'rose' WHEN 'commitment' THEN 'teal' WHEN 'reminder' THEN 'amber' WHEN 'waiting_for' THEN 'blue' WHEN 'event' THEN 'sky' WHEN 'prep' THEN 'cyan' WHEN 'watch_hit' THEN 'indigo' WHEN 'crew_health' THEN 'slate' WHEN 'work' THEN 'teal' WHEN 'handoff' THEN 'teal' ELSE 'gray' END AS kind_hue, CASE WHEN owner LIKE 'ext:%' THEN substr(owner, 5) ELSE '' END AS who, coalesce(strftime(timezone('${timezone}', due_at), '${q:fmt_date}'), '') AS due, CASE WHEN next_at IS NULL THEN '' WHEN next_at <= now() THEN '${q:now}' ELSE strftime(timezone('${timezone}', next_at), '${q:fmt_datetime}') END AS remind, CASE WHEN created_by LIKE 'user:%' THEN '${q:you}' ELSE created_by END AS by, strftime(timezone('${timezone}', created_at), '${q:fmt_date}') || ' · ' || date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) || ' ${q:unit_day}' AS since, coalesce(notes, '') AS notes FROM m ORDER BY CASE tone WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, coalesce(due_at, next_at, created_at)"
+          },
+          "columns": [
+            {
+              "key": "text",
+              "label": "${t:col_what}"
+            },
+            {
+              "key": "marker",
+              "label": "${t:col_status}"
+            },
+            {
+              "key": "kind_label",
+              "label": "${t:col_kind}"
+            },
+            {
+              "key": "who",
+              "label": "${t:col_who}"
+            },
+            {
+              "key": "due",
+              "label": "${t:col_due}"
+            },
+            {
+              "key": "remind",
+              "label": "${t:col_remind}"
+            },
+            {
+              "key": "by",
+              "label": "${t:col_added_by}"
+            },
+            {
+              "key": "since",
+              "label": "${t:col_since}"
+            },
+            {
+              "key": "notes",
+              "label": "${t:col_details}"
+            }
+          ],
+          "row_actions": [
+            {
+              "run": "done",
+              "label": "${t:action_done}",
+              "icon": "check",
+              "inputs": {
+                "id": "id"
+              }
+            },
+            {
+              "run": "snooze",
+              "label": "${t:action_snooze}",
+              "icon": "clock",
+              "inputs": {
+                "id": "id"
+              }
+            },
+            {
+              "run": "drop",
+              "label": "${t:action_drop}",
+              "icon": "trash",
+              "inputs": {
+                "id": "id"
+              }
+            }
+          ]
+        },
+        {
+          "type": "data_table",
+          "title": "${t:list_waiting}",
+          "icon": "hourglass",
+          "color": "blue",
+          "count": true,
+          "hide_when_empty": true,
+          "layout": "list",
+          "expandable": true,
+          "row_key": "id",
+          "title_column": "text",
+          "status_column": "marker",
+          "tone_column": "tone",
+          "icon_column": "kind_icon",
+          "color_column": "kind_hue",
+          "icon_label_column": "kind_label",
+          "rows": {
+            "query": "WITH base AS (SELECT *, CAST(timezone('${timezone}', due_at) AS DATE) AS due_day, CAST(timezone('${timezone}', next_at) AS DATE) AS next_day, CAST(timezone('${timezone}', now()) AS DATE) AS today FROM journal.items WHERE kind = 'waiting_for' AND owner LIKE 'ext:%' AND state NOT IN ('done', 'dropped') AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) AND (len($agent) = 0 OR created_by IN (SELECT unnest($agent)) OR agent_id IN (SELECT unnest($agent)))), m AS (SELECT *, CASE WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day < today THEN '${q:marker_overdue}' || ' ' || date_diff('day', due_day, today) || ' ${q:unit_day}' WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day = today THEN '${q:marker_today}' WHEN kind = 'reminder' AND next_day <= today THEN '${q:marker_today}' WHEN kind = 'waiting_for' AND date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) >= 7 THEN '${q:marker_waiting}' || ' ' || date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) || ' ${q:unit_day}' ELSE '' END AS marker, CASE WHEN due_day IS NOT NULL AND kind <> 'event' AND due_day < today THEN 'critical' WHEN (due_day IS NOT NULL AND kind <> 'event' AND due_day = today) OR (kind = 'reminder' AND next_day <= today) THEN 'warning' ELSE '' END AS tone FROM base) SELECT id, title AS text, marker, tone, CASE kind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'waiting_for' THEN '${q:kind_waiting_for}' WHEN 'event' THEN '${q:kind_event}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'crew_health' THEN '${q:kind_health}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' ELSE '${q:kind_other}' END AS kind_label, CASE kind WHEN 'decision' THEN 'scale' WHEN 'deadline' THEN 'alert' WHEN 'commitment' THEN 'handshake' WHEN 'reminder' THEN 'bell' WHEN 'waiting_for' THEN 'hourglass' WHEN 'event' THEN 'calendar' WHEN 'prep' THEN 'flag' WHEN 'watch_hit' THEN 'eye' WHEN 'crew_health' THEN 'activity' WHEN 'work' THEN 'handshake' WHEN 'handoff' THEN 'handshake' ELSE 'info' END AS kind_icon, CASE kind WHEN 'decision' THEN 'violet' WHEN 'deadline' THEN 'rose' WHEN 'commitment' THEN 'teal' WHEN 'reminder' THEN 'amber' WHEN 'waiting_for' THEN 'blue' WHEN 'event' THEN 'sky' WHEN 'prep' THEN 'cyan' WHEN 'watch_hit' THEN 'indigo' WHEN 'crew_health' THEN 'slate' WHEN 'work' THEN 'teal' WHEN 'handoff' THEN 'teal' ELSE 'gray' END AS kind_hue, CASE WHEN owner LIKE 'ext:%' THEN substr(owner, 5) ELSE '' END AS who, coalesce(strftime(timezone('${timezone}', due_at), '${q:fmt_date}'), '') AS due, CASE WHEN next_at IS NULL THEN '' WHEN next_at <= now() THEN '${q:now}' ELSE strftime(timezone('${timezone}', next_at), '${q:fmt_datetime}') END AS remind, CASE WHEN created_by LIKE 'user:%' THEN '${q:you}' ELSE created_by END AS by, strftime(timezone('${timezone}', created_at), '${q:fmt_date}') || ' · ' || date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) || ' ${q:unit_day}' AS since, coalesce(notes, '') AS notes FROM m ORDER BY created_at"
+          },
+          "columns": [
+            {
+              "key": "text",
+              "label": "${t:col_what}"
+            },
+            {
+              "key": "marker",
+              "label": "${t:col_status}"
+            },
+            {
+              "key": "kind_label",
+              "label": "${t:col_kind}"
+            },
+            {
+              "key": "who",
+              "label": "${t:col_who}"
+            },
+            {
+              "key": "due",
+              "label": "${t:col_due}"
+            },
+            {
+              "key": "remind",
+              "label": "${t:col_remind}"
+            },
+            {
+              "key": "by",
+              "label": "${t:col_added_by}"
+            },
+            {
+              "key": "since",
+              "label": "${t:col_since}"
+            },
+            {
+              "key": "notes",
+              "label": "${t:col_details}"
+            }
+          ],
+          "row_actions": [
+            {
+              "run": "done",
+              "label": "${t:action_settled}",
+              "icon": "check",
+              "inputs": {
+                "id": "id"
+              }
+            },
+            {
+              "run": "snooze",
+              "label": "${t:action_snooze}",
+              "icon": "clock",
+              "inputs": {
+                "id": "id"
+              }
+            }
+          ]
+        },
+        {
+          "type": "data_table",
+          "title": "${t:list_upcoming}",
+          "icon": "calendar",
+          "color": "sky",
+          "count": true,
+          "hide_when_empty": true,
+          "layout": "list",
+          "expandable": true,
+          "row_key": "id",
+          "title_column": "text",
+          "status_column": "marker",
+          "tone_column": "tone",
+          "icon_column": "kind_icon",
+          "color_column": "kind_hue",
+          "icon_label_column": "kind_label",
+          "rows": {
+            "query": "SELECT id, title AS text, strftime(timezone('${timezone}', due_at), '${q:fmt_day_datetime}') AS marker, CASE WHEN CAST(timezone('${timezone}', due_at) AS DATE) = CAST(timezone('${timezone}', now()) AS DATE) THEN 'warning' ELSE '' END AS tone, CASE kind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'waiting_for' THEN '${q:kind_waiting_for}' WHEN 'event' THEN '${q:kind_event}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'crew_health' THEN '${q:kind_health}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' ELSE '${q:kind_other}' END AS kind_label, CASE kind WHEN 'decision' THEN 'scale' WHEN 'deadline' THEN 'alert' WHEN 'commitment' THEN 'handshake' WHEN 'reminder' THEN 'bell' WHEN 'waiting_for' THEN 'hourglass' WHEN 'event' THEN 'calendar' WHEN 'prep' THEN 'flag' WHEN 'watch_hit' THEN 'eye' WHEN 'crew_health' THEN 'activity' WHEN 'work' THEN 'handshake' WHEN 'handoff' THEN 'handshake' ELSE 'info' END AS kind_icon, CASE kind WHEN 'decision' THEN 'violet' WHEN 'deadline' THEN 'rose' WHEN 'commitment' THEN 'teal' WHEN 'reminder' THEN 'amber' WHEN 'waiting_for' THEN 'blue' WHEN 'event' THEN 'sky' WHEN 'prep' THEN 'cyan' WHEN 'watch_hit' THEN 'indigo' WHEN 'crew_health' THEN 'slate' WHEN 'work' THEN 'teal' WHEN 'handoff' THEN 'teal' ELSE 'gray' END AS kind_hue, CASE WHEN state = 'prepared' THEN '${q:prepared}' WHEN kind = 'deadline' THEN '${q:deadline}' WHEN next_at > now() THEN '${q:review_on}' || strftime(timezone('${timezone}', next_at), '${q:fmt_date}') ELSE '${q:in_review}' END AS prep, coalesce(notes, '') AS notes FROM journal.items WHERE kind IN ('event', 'deadline') AND state NOT IN ('done', 'dropped') AND due_at >= now() AND due_at < now() + INTERVAL 14 DAY AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) ORDER BY due_at"
+          },
+          "columns": [
+            {
+              "key": "text",
+              "label": "${t:col_what}"
+            },
+            {
+              "key": "marker",
+              "label": "${t:col_when}"
+            },
+            {
+              "key": "kind_label",
+              "label": "${t:col_kind}"
+            },
+            {
+              "key": "prep",
+              "label": "${t:col_prep}"
+            },
+            {
+              "key": "notes",
+              "label": "${t:col_details}"
+            }
+          ]
+        },
+        {
+          "type": "actions",
+          "items": [
+            {
+              "run": "remind",
+              "label": "${t:action_remind}",
+              "icon": "plus"
+            }
+          ]
+        }
       ]
     },
     {
       "id": "agents",
       "title": "${t:page_agents}",
       "blocks": [
-        {"type": "markdown", "content": "${t:agents_intro}"},
-        {"type": "select", "param": "agent", "title": "${t:col_agent}"},
-        {"type": "data_table", "title": "${t:agents_table}", "row_key": "id",
-         "rows": {"query": "SELECT id, substr(owner, 7) AS agent, title, CASE kind WHEN 'commitment' THEN '${q:agent_kind_commitment}' WHEN 'waiting_for' THEN '${q:agent_kind_waiting}' WHEN 'crew_health' THEN '${q:agent_kind_health}' ELSE kind END AS kind_label, CASE WHEN next_at IS NULL THEN '—' ELSE strftime(timezone('${timezone}', next_at), '${q:fmt_date}') END AS next, notes FROM journal.items WHERE owner LIKE 'agent:%' AND state NOT IN ('done', 'dropped') AND (len($agent) = 0 OR substr(owner, 7) IN (SELECT unnest($agent))) AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) ORDER BY owner, coalesce(next_at, created_at)"},
-         "columns": [
-           {"key": "agent", "label": "${t:col_agent}"},
-           {"key": "title", "label": "${t:col_what}", "wrap": true, "max_width": 70},
-           {"key": "kind_label", "label": "${t:col_kind}"},
-           {"key": "next", "label": "${t:col_next}"},
-           {"key": "notes", "label": "${t:col_details}", "wrap": true, "max_width": 40}
-         ],
-         "row_actions": [
-           {"run": "done", "label": "${t:action_done}", "icon": "check", "inputs": {"id": "id"}},
-           {"run": "drop", "label": "${t:action_drop}", "icon": "trash", "inputs": {"id": "id"}}
-         ]}
+        {
+          "type": "markdown",
+          "content": "${t:agents_intro}"
+        },
+        {
+          "type": "select",
+          "param": "agent",
+          "title": "${t:col_agent}"
+        },
+        {
+          "type": "data_table",
+          "title": "${t:agents_commitments}",
+          "icon": "handshake",
+          "color": "teal",
+          "count": true,
+          "hide_when_empty": true,
+          "layout": "list",
+          "expandable": true,
+          "row_key": "id",
+          "title_column": "text",
+          "status_column": "marker",
+          "tone_column": "tone",
+          "icon_column": "kind_icon",
+          "color_column": "kind_hue",
+          "icon_label_column": "kind_label",
+          "rows": {
+            "query": "SELECT id, title AS text, substr(owner, 7) AS marker, '' AS tone, CASE kind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'waiting_for' THEN '${q:kind_waiting_for}' WHEN 'event' THEN '${q:kind_event}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'crew_health' THEN '${q:kind_health}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' ELSE '${q:kind_other}' END AS kind_label, CASE kind WHEN 'decision' THEN 'scale' WHEN 'deadline' THEN 'alert' WHEN 'commitment' THEN 'handshake' WHEN 'reminder' THEN 'bell' WHEN 'waiting_for' THEN 'hourglass' WHEN 'event' THEN 'calendar' WHEN 'prep' THEN 'flag' WHEN 'watch_hit' THEN 'eye' WHEN 'crew_health' THEN 'activity' WHEN 'work' THEN 'handshake' WHEN 'handoff' THEN 'handshake' ELSE 'info' END AS kind_icon, CASE kind WHEN 'decision' THEN 'violet' WHEN 'deadline' THEN 'rose' WHEN 'commitment' THEN 'teal' WHEN 'reminder' THEN 'amber' WHEN 'waiting_for' THEN 'blue' WHEN 'event' THEN 'sky' WHEN 'prep' THEN 'cyan' WHEN 'watch_hit' THEN 'indigo' WHEN 'crew_health' THEN 'slate' WHEN 'work' THEN 'teal' WHEN 'handoff' THEN 'teal' ELSE 'gray' END AS kind_hue, CASE WHEN next_at IS NULL THEN '' ELSE strftime(timezone('${timezone}', next_at), '${q:fmt_date}') END AS next, strftime(timezone('${timezone}', created_at), '${q:fmt_date}') || ' · ' || date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) || ' ${q:unit_day}' AS since, coalesce(notes, '') AS notes FROM journal.items WHERE owner LIKE 'agent:%' AND kind = 'commitment' AND state NOT IN ('done', 'dropped') AND (len($agent) = 0 OR substr(owner, 7) IN (SELECT unnest($agent))) AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) ORDER BY owner, coalesce(next_at, created_at)"
+          },
+          "columns": [
+            {
+              "key": "text",
+              "label": "${t:col_what}"
+            },
+            {
+              "key": "marker",
+              "label": "${t:col_agent}"
+            },
+            {
+              "key": "kind_label",
+              "label": "${t:col_kind}"
+            },
+            {
+              "key": "next",
+              "label": "${t:col_next}"
+            },
+            {
+              "key": "since",
+              "label": "${t:col_since}"
+            },
+            {
+              "key": "notes",
+              "label": "${t:col_details}"
+            }
+          ],
+          "row_actions": [
+            {
+              "run": "done",
+              "label": "${t:action_done}",
+              "icon": "check",
+              "inputs": {
+                "id": "id"
+              }
+            },
+            {
+              "run": "drop",
+              "label": "${t:action_drop}",
+              "icon": "trash",
+              "inputs": {
+                "id": "id"
+              }
+            }
+          ]
+        },
+        {
+          "type": "data_table",
+          "title": "${t:agents_waiting}",
+          "icon": "hourglass",
+          "color": "blue",
+          "count": true,
+          "hide_when_empty": true,
+          "layout": "list",
+          "expandable": true,
+          "row_key": "id",
+          "title_column": "text",
+          "status_column": "marker",
+          "tone_column": "tone",
+          "icon_column": "kind_icon",
+          "color_column": "kind_hue",
+          "icon_label_column": "kind_label",
+          "rows": {
+            "query": "SELECT id, title AS text, substr(owner, 7) AS marker, '' AS tone, CASE kind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'waiting_for' THEN '${q:kind_waiting_for}' WHEN 'event' THEN '${q:kind_event}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'crew_health' THEN '${q:kind_health}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' ELSE '${q:kind_other}' END AS kind_label, CASE kind WHEN 'decision' THEN 'scale' WHEN 'deadline' THEN 'alert' WHEN 'commitment' THEN 'handshake' WHEN 'reminder' THEN 'bell' WHEN 'waiting_for' THEN 'hourglass' WHEN 'event' THEN 'calendar' WHEN 'prep' THEN 'flag' WHEN 'watch_hit' THEN 'eye' WHEN 'crew_health' THEN 'activity' WHEN 'work' THEN 'handshake' WHEN 'handoff' THEN 'handshake' ELSE 'info' END AS kind_icon, CASE kind WHEN 'decision' THEN 'violet' WHEN 'deadline' THEN 'rose' WHEN 'commitment' THEN 'teal' WHEN 'reminder' THEN 'amber' WHEN 'waiting_for' THEN 'blue' WHEN 'event' THEN 'sky' WHEN 'prep' THEN 'cyan' WHEN 'watch_hit' THEN 'indigo' WHEN 'crew_health' THEN 'slate' WHEN 'work' THEN 'teal' WHEN 'handoff' THEN 'teal' ELSE 'gray' END AS kind_hue, CASE WHEN next_at IS NULL THEN '' ELSE strftime(timezone('${timezone}', next_at), '${q:fmt_date}') END AS next, strftime(timezone('${timezone}', created_at), '${q:fmt_date}') || ' · ' || date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) || ' ${q:unit_day}' AS since, coalesce(notes, '') AS notes FROM journal.items WHERE owner LIKE 'agent:%' AND kind = 'waiting_for' AND state NOT IN ('done', 'dropped') AND (len($agent) = 0 OR substr(owner, 7) IN (SELECT unnest($agent))) AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) ORDER BY owner, coalesce(next_at, created_at)"
+          },
+          "columns": [
+            {
+              "key": "text",
+              "label": "${t:col_what}"
+            },
+            {
+              "key": "marker",
+              "label": "${t:col_agent}"
+            },
+            {
+              "key": "kind_label",
+              "label": "${t:col_kind}"
+            },
+            {
+              "key": "next",
+              "label": "${t:col_next}"
+            },
+            {
+              "key": "since",
+              "label": "${t:col_since}"
+            },
+            {
+              "key": "notes",
+              "label": "${t:col_details}"
+            }
+          ],
+          "row_actions": [
+            {
+              "run": "done",
+              "label": "${t:action_done}",
+              "icon": "check",
+              "inputs": {
+                "id": "id"
+              }
+            },
+            {
+              "run": "drop",
+              "label": "${t:action_drop}",
+              "icon": "trash",
+              "inputs": {
+                "id": "id"
+              }
+            }
+          ]
+        },
+        {
+          "type": "data_table",
+          "title": "${t:agents_health}",
+          "icon": "activity",
+          "color": "slate",
+          "count": true,
+          "hide_when_empty": true,
+          "layout": "list",
+          "expandable": true,
+          "row_key": "id",
+          "title_column": "text",
+          "status_column": "marker",
+          "tone_column": "tone",
+          "icon_column": "kind_icon",
+          "color_column": "kind_hue",
+          "icon_label_column": "kind_label",
+          "rows": {
+            "query": "SELECT id, title AS text, substr(owner, 7) AS marker, '' AS tone, CASE kind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'waiting_for' THEN '${q:kind_waiting_for}' WHEN 'event' THEN '${q:kind_event}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'crew_health' THEN '${q:kind_health}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' ELSE '${q:kind_other}' END AS kind_label, CASE kind WHEN 'decision' THEN 'scale' WHEN 'deadline' THEN 'alert' WHEN 'commitment' THEN 'handshake' WHEN 'reminder' THEN 'bell' WHEN 'waiting_for' THEN 'hourglass' WHEN 'event' THEN 'calendar' WHEN 'prep' THEN 'flag' WHEN 'watch_hit' THEN 'eye' WHEN 'crew_health' THEN 'activity' WHEN 'work' THEN 'handshake' WHEN 'handoff' THEN 'handshake' ELSE 'info' END AS kind_icon, CASE kind WHEN 'decision' THEN 'violet' WHEN 'deadline' THEN 'rose' WHEN 'commitment' THEN 'teal' WHEN 'reminder' THEN 'amber' WHEN 'waiting_for' THEN 'blue' WHEN 'event' THEN 'sky' WHEN 'prep' THEN 'cyan' WHEN 'watch_hit' THEN 'indigo' WHEN 'crew_health' THEN 'slate' WHEN 'work' THEN 'teal' WHEN 'handoff' THEN 'teal' ELSE 'gray' END AS kind_hue, CASE WHEN next_at IS NULL THEN '' ELSE strftime(timezone('${timezone}', next_at), '${q:fmt_date}') END AS next, strftime(timezone('${timezone}', created_at), '${q:fmt_date}') || ' · ' || date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) || ' ${q:unit_day}' AS since, coalesce(notes, '') AS notes FROM journal.items WHERE owner LIKE 'agent:%' AND kind = 'crew_health' AND state NOT IN ('done', 'dropped') AND (len($agent) = 0 OR substr(owner, 7) IN (SELECT unnest($agent))) AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) ORDER BY owner, coalesce(next_at, created_at)"
+          },
+          "columns": [
+            {
+              "key": "text",
+              "label": "${t:col_what}"
+            },
+            {
+              "key": "marker",
+              "label": "${t:col_agent}"
+            },
+            {
+              "key": "kind_label",
+              "label": "${t:col_kind}"
+            },
+            {
+              "key": "next",
+              "label": "${t:col_next}"
+            },
+            {
+              "key": "since",
+              "label": "${t:col_since}"
+            },
+            {
+              "key": "notes",
+              "label": "${t:col_details}"
+            }
+          ],
+          "row_actions": [
+            {
+              "run": "done",
+              "label": "${t:action_done}",
+              "icon": "check",
+              "inputs": {
+                "id": "id"
+              }
+            },
+            {
+              "run": "drop",
+              "label": "${t:action_drop}",
+              "icon": "trash",
+              "inputs": {
+                "id": "id"
+              }
+            }
+          ]
+        },
+        {
+          "type": "data_table",
+          "title": "${t:list_other}",
+          "icon": "info",
+          "color": "gray",
+          "count": true,
+          "hide_when_empty": true,
+          "layout": "list",
+          "expandable": true,
+          "row_key": "id",
+          "title_column": "text",
+          "status_column": "marker",
+          "tone_column": "tone",
+          "icon_column": "kind_icon",
+          "color_column": "kind_hue",
+          "icon_label_column": "kind_label",
+          "rows": {
+            "query": "SELECT id, title AS text, substr(owner, 7) AS marker, '' AS tone, CASE kind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'waiting_for' THEN '${q:kind_waiting_for}' WHEN 'event' THEN '${q:kind_event}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'crew_health' THEN '${q:kind_health}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' ELSE '${q:kind_other}' END AS kind_label, CASE kind WHEN 'decision' THEN 'scale' WHEN 'deadline' THEN 'alert' WHEN 'commitment' THEN 'handshake' WHEN 'reminder' THEN 'bell' WHEN 'waiting_for' THEN 'hourglass' WHEN 'event' THEN 'calendar' WHEN 'prep' THEN 'flag' WHEN 'watch_hit' THEN 'eye' WHEN 'crew_health' THEN 'activity' WHEN 'work' THEN 'handshake' WHEN 'handoff' THEN 'handshake' ELSE 'info' END AS kind_icon, CASE kind WHEN 'decision' THEN 'violet' WHEN 'deadline' THEN 'rose' WHEN 'commitment' THEN 'teal' WHEN 'reminder' THEN 'amber' WHEN 'waiting_for' THEN 'blue' WHEN 'event' THEN 'sky' WHEN 'prep' THEN 'cyan' WHEN 'watch_hit' THEN 'indigo' WHEN 'crew_health' THEN 'slate' WHEN 'work' THEN 'teal' WHEN 'handoff' THEN 'teal' ELSE 'gray' END AS kind_hue, CASE WHEN next_at IS NULL THEN '' ELSE strftime(timezone('${timezone}', next_at), '${q:fmt_date}') END AS next, strftime(timezone('${timezone}', created_at), '${q:fmt_date}') || ' · ' || date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) || ' ${q:unit_day}' AS since, coalesce(notes, '') AS notes FROM journal.items WHERE owner LIKE 'agent:%' AND kind NOT IN ('commitment', 'waiting_for', 'crew_health') AND state NOT IN ('done', 'dropped') AND (len($agent) = 0 OR substr(owner, 7) IN (SELECT unnest($agent))) AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) ORDER BY owner, coalesce(next_at, created_at)"
+          },
+          "columns": [
+            {
+              "key": "text",
+              "label": "${t:col_what}"
+            },
+            {
+              "key": "marker",
+              "label": "${t:col_agent}"
+            },
+            {
+              "key": "kind_label",
+              "label": "${t:col_kind}"
+            },
+            {
+              "key": "next",
+              "label": "${t:col_next}"
+            },
+            {
+              "key": "since",
+              "label": "${t:col_since}"
+            },
+            {
+              "key": "notes",
+              "label": "${t:col_details}"
+            }
+          ],
+          "row_actions": [
+            {
+              "run": "done",
+              "label": "${t:action_done}",
+              "icon": "check",
+              "inputs": {
+                "id": "id"
+              }
+            },
+            {
+              "run": "drop",
+              "label": "${t:action_drop}",
+              "icon": "trash",
+              "inputs": {
+                "id": "id"
+              }
+            }
+          ]
+        }
       ]
     },
     {
       "id": "history",
       "title": "${t:page_history}",
       "blocks": [
-        {"type": "chart", "title": "${t:chart}", "source": "${t:title}", "observed_at": "${t:chart_observed}", "spec_version": "cognis.chart.v1", "chart_type": "bar", "time_bucket": {"interval": "1d", "aggregate": "sum", "fill": "zero"}, "series": {"query": "SELECT CAST(timezone('${timezone}', created_at) AS DATE) AS x, count(*) AS y, '${q:added}' AS series FROM journal.items WHERE created_at >= now() - INTERVAL 30 DAY GROUP BY 1 UNION ALL SELECT CAST(timezone('${timezone}', closed_at) AS DATE), count(*), '${q:closed}' FROM journal.items WHERE closed_at >= now() - INTERVAL 30 DAY GROUP BY 1 ORDER BY 1"}},
-        {"type": "data_table", "title": "${t:closed_table}", "row_key": "id",
-         "rows": {"query": "SELECT id, title, CASE state WHEN 'done' THEN '${q:state_done}' ELSE '${q:state_dropped}' END AS outcome, strftime(timezone('${timezone}', closed_at), '${q:fmt_datetime}') AS at, CASE WHEN updated_by LIKE 'user:%' THEN '${q:you}' ELSE updated_by END AS by, notes FROM journal.items WHERE state IN ('done', 'dropped') AND closed_at >= now() - INTERVAL 30 DAY AND contains(lower(title), lower($search)) ORDER BY closed_at DESC"},
-         "columns": [
-           {"key": "title", "label": "${t:col_what}", "wrap": true, "max_width": 70},
-           {"key": "outcome", "label": "${t:col_outcome}"},
-           {"key": "at", "label": "${t:col_when}"},
-           {"key": "by", "label": "${t:col_by}"},
-           {"key": "notes", "label": "${t:col_details}", "wrap": true, "max_width": 40}
-         ]},
-        {"type": "data_table", "title": "${t:changes_table}", "row_key": "rk",
-         "rows": {"query": "SELECT row_number() OVER (ORDER BY e.ts DESC) AS rk, strftime(timezone('${timezone}', e.ts), '${q:fmt_datetime}') AS at, CASE WHEN e.actor LIKE 'user:%' THEN '${q:you}' ELSE e.actor END AS actor, CASE e.action WHEN 'add' THEN '${q:action_add}' WHEN 'update' THEN '${q:action_update}' WHEN 'close' THEN '${q:action_close}' WHEN 'drop' THEN '${q:action_drop_event}' WHEN 'snooze' THEN '${q:action_snooze_event}' WHEN 'handoff' THEN '${q:action_handoff}' WHEN 'check' THEN '${q:action_check}' WHEN 'check_error' THEN '${q:action_check_error}' WHEN 'checks' THEN '${q:action_checks}' WHEN 'notify' THEN '${q:action_notify}' WHEN 'decided' THEN '${q:action_decided}' ELSE e.action END AS action, coalesce(i.title, '') AS item, e.detail FROM journal.events e LEFT JOIN journal.items i ON i.id = e.item_id ORDER BY e.ts DESC LIMIT 100"},
-         "columns": [
-           {"key": "at", "label": "${t:col_when}"},
-           {"key": "actor", "label": "${t:col_by}"},
-           {"key": "action", "label": "${t:col_happened}"},
-           {"key": "item", "label": "${t:col_item}", "wrap": true, "max_width": 50},
-           {"key": "detail", "label": "${t:col_detail}", "wrap": true, "max_width": 60}
-         ]}
+        {
+          "type": "chart",
+          "title": "${t:chart}",
+          "source": "${t:title}",
+          "observed_at": "${t:chart_observed}",
+          "spec_version": "cognis.chart.v1",
+          "chart_type": "bar",
+          "time_bucket": {
+            "interval": "1d",
+            "aggregate": "sum",
+            "fill": "zero"
+          },
+          "series": {
+            "query": "SELECT CAST(timezone('${timezone}', created_at) AS DATE) AS x, count(*) AS y, '${q:added}' AS series FROM journal.items WHERE created_at >= now() - INTERVAL 30 DAY GROUP BY 1 UNION ALL SELECT CAST(timezone('${timezone}', closed_at) AS DATE), count(*), '${q:closed}' FROM journal.items WHERE closed_at >= now() - INTERVAL 30 DAY GROUP BY 1 ORDER BY 1"
+          }
+        },
+        {
+          "type": "select",
+          "param": "period",
+          "title": "${t:period}"
+        },
+        {
+          "type": "search",
+          "param": "search",
+          "title": "${t:search}"
+        },
+        {
+          "type": "data_table",
+          "title": "${t:closed_table}",
+          "icon": "check",
+          "color": "green",
+          "count": true,
+          "hide_when_empty": true,
+          "layout": "list",
+          "expandable": true,
+          "row_key": "id",
+          "title_column": "text",
+          "status_column": "marker",
+          "tone_column": "tone",
+          "icon_column": "kind_icon",
+          "color_column": "kind_hue",
+          "icon_label_column": "kind_label",
+          "rows": {
+            "query": "SELECT id, title AS text, CASE state WHEN 'done' THEN '${q:state_done}' ELSE '${q:state_dropped}' END || ' · ' || strftime(timezone('${timezone}', closed_at), '${q:fmt_datetime}') AS marker, CASE state WHEN 'done' THEN 'positive' ELSE '' END AS tone, CASE kind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'waiting_for' THEN '${q:kind_waiting_for}' WHEN 'event' THEN '${q:kind_event}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'crew_health' THEN '${q:kind_health}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' ELSE '${q:kind_other}' END AS kind_label, CASE kind WHEN 'decision' THEN 'scale' WHEN 'deadline' THEN 'alert' WHEN 'commitment' THEN 'handshake' WHEN 'reminder' THEN 'bell' WHEN 'waiting_for' THEN 'hourglass' WHEN 'event' THEN 'calendar' WHEN 'prep' THEN 'flag' WHEN 'watch_hit' THEN 'eye' WHEN 'crew_health' THEN 'activity' WHEN 'work' THEN 'handshake' WHEN 'handoff' THEN 'handshake' ELSE 'info' END AS kind_icon, CASE kind WHEN 'decision' THEN 'violet' WHEN 'deadline' THEN 'rose' WHEN 'commitment' THEN 'teal' WHEN 'reminder' THEN 'amber' WHEN 'waiting_for' THEN 'blue' WHEN 'event' THEN 'sky' WHEN 'prep' THEN 'cyan' WHEN 'watch_hit' THEN 'indigo' WHEN 'crew_health' THEN 'slate' WHEN 'work' THEN 'teal' WHEN 'handoff' THEN 'teal' ELSE 'gray' END AS kind_hue, CASE WHEN updated_by LIKE 'user:%' THEN '${q:you}' ELSE updated_by END AS by, coalesce(notes, '') AS notes FROM journal.items WHERE state IN ('done', 'dropped') AND timezone('${timezone}', closed_at) >= (date_trunc('day', timezone('${timezone}', now())) - to_days(CAST(CASE $period WHEN 'day' THEN 0 WHEN 'week' THEN 6 WHEN 'month' THEN 29 ELSE 364 END AS INTEGER))) AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) ORDER BY closed_at DESC LIMIT 200"
+          },
+          "columns": [
+            {
+              "key": "text",
+              "label": "${t:col_what}"
+            },
+            {
+              "key": "marker",
+              "label": "${t:col_outcome}"
+            },
+            {
+              "key": "kind_label",
+              "label": "${t:col_kind}"
+            },
+            {
+              "key": "by",
+              "label": "${t:col_by}"
+            },
+            {
+              "key": "notes",
+              "label": "${t:col_details}"
+            }
+          ]
+        },
+        {
+          "type": "data_table",
+          "title": "${t:changes_table}",
+          "icon": "activity",
+          "color": "slate",
+          "count": true,
+          "hide_when_empty": true,
+          "layout": "list",
+          "expandable": true,
+          "row_key": "rk",
+          "title_column": "text",
+          "status_column": "marker",
+          "tone_column": "tone",
+          "icon_column": "kind_icon",
+          "color_column": "kind_hue",
+          "icon_label_column": "kind_label",
+          "rows": {
+            "query": "SELECT row_number() OVER (ORDER BY e.ts DESC) AS rk, coalesce(i.title, e.detail, '') AS text, CASE e.action WHEN 'add' THEN '${q:action_add}' WHEN 'update' THEN '${q:action_update}' WHEN 'close' THEN '${q:action_close}' WHEN 'drop' THEN '${q:action_drop_event}' WHEN 'snooze' THEN '${q:action_snooze_event}' WHEN 'handoff' THEN '${q:action_handoff}' WHEN 'check' THEN '${q:action_check}' WHEN 'check_error' THEN '${q:action_check_error}' WHEN 'checks' THEN '${q:action_checks}' WHEN 'notify' THEN '${q:action_notify}' WHEN 'decided' THEN '${q:action_decided}' ELSE e.action END AS marker, '' AS tone, CASE i.kind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'waiting_for' THEN '${q:kind_waiting_for}' WHEN 'event' THEN '${q:kind_event}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'crew_health' THEN '${q:kind_health}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' ELSE '${q:kind_other}' END AS kind_label, CASE i.kind WHEN 'decision' THEN 'scale' WHEN 'deadline' THEN 'alert' WHEN 'commitment' THEN 'handshake' WHEN 'reminder' THEN 'bell' WHEN 'waiting_for' THEN 'hourglass' WHEN 'event' THEN 'calendar' WHEN 'prep' THEN 'flag' WHEN 'watch_hit' THEN 'eye' WHEN 'crew_health' THEN 'activity' WHEN 'work' THEN 'handshake' WHEN 'handoff' THEN 'handshake' ELSE 'info' END AS kind_icon, CASE i.kind WHEN 'decision' THEN 'violet' WHEN 'deadline' THEN 'rose' WHEN 'commitment' THEN 'teal' WHEN 'reminder' THEN 'amber' WHEN 'waiting_for' THEN 'blue' WHEN 'event' THEN 'sky' WHEN 'prep' THEN 'cyan' WHEN 'watch_hit' THEN 'indigo' WHEN 'crew_health' THEN 'slate' WHEN 'work' THEN 'teal' WHEN 'handoff' THEN 'teal' ELSE 'gray' END AS kind_hue, strftime(timezone('${timezone}', e.ts), '${q:fmt_datetime}') AS at, CASE WHEN e.actor LIKE 'user:%' THEN '${q:you}' ELSE e.actor END AS by, CASE WHEN i.title IS NULL THEN '' ELSE coalesce(e.detail, '') END AS detail FROM journal.events e LEFT JOIN journal.items i ON i.id = e.item_id WHERE timezone('${timezone}', e.ts) >= (date_trunc('day', timezone('${timezone}', now())) - to_days(CAST(CASE $period WHEN 'day' THEN 0 WHEN 'week' THEN 6 WHEN 'month' THEN 29 ELSE 364 END AS INTEGER))) AND (contains(lower(coalesce(i.title, '')), lower($search)) OR contains(lower(coalesce(e.detail, '')), lower($search))) ORDER BY e.ts DESC LIMIT 100"
+          },
+          "columns": [
+            {
+              "key": "text",
+              "label": "${t:col_item}"
+            },
+            {
+              "key": "marker",
+              "label": "${t:col_happened}"
+            },
+            {
+              "key": "kind_label",
+              "label": "${t:col_kind}"
+            },
+            {
+              "key": "at",
+              "label": "${t:col_when}"
+            },
+            {
+              "key": "by",
+              "label": "${t:col_by}"
+            },
+            {
+              "key": "detail",
+              "label": "${t:col_detail}"
+            }
+          ]
+        }
       ]
     },
     {
       "id": "activity",
       "title": "${t:page_activity}",
       "blocks": [
-        {"type": "callout", "content": "${t:activity_intro}"},
-        {"type": "data_table", "title": "${t:activity_table}", "row_key": "rk",
-         "rows": {"query": "WITH b AS (SELECT e.ts, e.actor, bool_or(e.action = 'add') AS added, coalesce(bool_and(i.kind IN ('triage', 'event')), false) AS routine, count(*) FILTER (WHERE e.action = 'snooze') AS snoozes FROM journal.events e LEFT JOIN journal.items i ON i.id = e.item_id WHERE e.ts >= now() - INTERVAL 63 DAY AND e.actor NOT LIKE 'user:%' AND e.action NOT IN ('check', 'check_error', 'checks', 'setup') AND i.source IS DISTINCT FROM 'review' GROUP BY e.ts, e.actor), w AS (SELECT date_trunc('week', timezone('${timezone}', b.ts)) AS wk, b.actor AS agent, 1 AS runs, CASE WHEN NOT b.added AND b.routine AND NOT EXISTS (SELECT 1 FROM journal.notify_log n WHERE n.ts = b.ts) THEN 1 ELSE 0 END AS idle, b.snoozes, 0 AS dropped, 0 AS duplicates FROM b UNION ALL SELECT date_trunc('week', timezone('${timezone}', closed_at)), agent_id, 0, 0, 0, CASE WHEN state = 'dropped' THEN 1 ELSE 0 END, CASE WHEN notes ILIKE 'duplicate of%' THEN 1 ELSE 0 END FROM journal.items WHERE closed_at >= now() - INTERVAL 63 DAY AND updated_by NOT LIKE 'user:%' AND (state = 'dropped' OR notes ILIKE 'duplicate of%') AND notes IS DISTINCT FROM 'source vanished' AND source <> 'review') SELECT strftime(wk, '%Y-%m-%d') || ' ' || agent AS rk, strftime(wk, '${q:fmt_date}') AS week, agent, sum(runs) AS runs, CAST(round(100.0 * sum(idle) / nullif(sum(runs), 0)) AS INTEGER) AS idle_pct, sum(dropped) AS dropped, sum(duplicates) AS duplicates, sum(snoozes) AS snoozes FROM w WHERE wk >= date_trunc('week', timezone('${timezone}', now())) - INTERVAL 7 WEEK GROUP BY wk, agent ORDER BY wk DESC, agent"},
-         "columns": [
-           {"key": "week", "label": "${t:col_week}"},
-           {"key": "agent", "label": "${t:col_agent}"},
-           {"key": "runs", "label": "${t:col_runs}"},
-           {"key": "idle_pct", "label": "${t:col_idle}", "unit": "suffix: %"},
-           {"key": "dropped", "label": "${t:col_dropped}"},
-           {"key": "duplicates", "label": "${t:col_duplicates}"},
-           {"key": "snoozes", "label": "${t:col_snoozes}"}
-         ]}
+        {
+          "type": "callout",
+          "content": "${t:activity_intro}"
+        },
+        {
+          "type": "select",
+          "param": "period",
+          "title": "${t:period}"
+        },
+        {
+          "type": "data_table",
+          "title": "${t:activity_table}",
+          "row_key": "rk",
+          "rows": {
+            "query": "WITH b AS (SELECT e.ts, e.actor, bool_or(e.action = 'add') AS added, coalesce(bool_and(i.kind IN ('triage', 'event')), false) AS routine, count(*) FILTER (WHERE e.action = 'snooze') AS snoozes FROM journal.events e LEFT JOIN journal.items i ON i.id = e.item_id WHERE e.ts >= now() - INTERVAL 380 DAY AND e.actor NOT LIKE 'user:%' AND e.action NOT IN ('check', 'check_error', 'checks', 'setup') AND i.source IS DISTINCT FROM 'review' GROUP BY e.ts, e.actor), w AS (SELECT date_trunc(CASE WHEN $period IN ('day', 'week') THEN 'day' ELSE 'week' END, timezone('${timezone}', b.ts)) AS wk, b.actor AS agent, 1 AS runs, CASE WHEN NOT b.added AND b.routine AND NOT EXISTS (SELECT 1 FROM journal.notify_log n WHERE n.ts = b.ts) THEN 1 ELSE 0 END AS idle, b.snoozes, 0 AS dropped, 0 AS duplicates FROM b UNION ALL SELECT date_trunc(CASE WHEN $period IN ('day', 'week') THEN 'day' ELSE 'week' END, timezone('${timezone}', closed_at)), agent_id, 0, 0, 0, CASE WHEN state = 'dropped' THEN 1 ELSE 0 END, CASE WHEN notes ILIKE 'duplicate of%' THEN 1 ELSE 0 END FROM journal.items WHERE closed_at >= now() - INTERVAL 380 DAY AND updated_by NOT LIKE 'user:%' AND (state = 'dropped' OR notes ILIKE 'duplicate of%') AND notes IS DISTINCT FROM 'source vanished' AND source <> 'review') SELECT strftime(wk, '%Y-%m-%d') || ' ' || agent AS rk, strftime(wk, '${q:fmt_date}') AS week, agent, sum(runs) AS runs, CAST(round(100.0 * sum(idle) / nullif(sum(runs), 0)) AS INTEGER) AS idle_pct, sum(dropped) AS dropped, sum(duplicates) AS duplicates, sum(snoozes) AS snoozes FROM w WHERE wk >= date_trunc(CASE WHEN $period IN ('day', 'week') THEN 'day' ELSE 'week' END, (date_trunc('day', timezone('${timezone}', now())) - to_days(CAST(CASE $period WHEN 'day' THEN 0 WHEN 'week' THEN 6 WHEN 'month' THEN 29 ELSE 364 END AS INTEGER)))) GROUP BY wk, agent ORDER BY wk DESC, agent"
+          },
+          "columns": [
+            {
+              "key": "week",
+              "label": "${t:period}"
+            },
+            {
+              "key": "agent",
+              "label": "${t:col_agent}"
+            },
+            {
+              "key": "runs",
+              "label": "${t:col_runs}"
+            },
+            {
+              "key": "idle_pct",
+              "label": "${t:col_idle}",
+              "unit": "suffix: %"
+            },
+            {
+              "key": "dropped",
+              "label": "${t:col_dropped}"
+            },
+            {
+              "key": "duplicates",
+              "label": "${t:col_duplicates}"
+            },
+            {
+              "key": "snoozes",
+              "label": "${t:col_snoozes}"
+            }
+          ]
+        }
       ]
     },
     {
       "id": "checks",
       "title": "${t:page_checks}",
       "blocks": [
-        {"type": "markdown", "content": "${t:checks_intro}"},
-        {"type": "data_table", "title": "${t:checks_table}", "row_key": "id",
-         "rows": {"query": "SELECT id, coalesce(recipe_id, '${q:custom_check}') AS recipe, description, CASE WHEN enabled THEN '${q:on}' ELSE '${q:off}' END AS status, interval_minutes, agent_id, consecutive_failures, coalesce(last_status, '—') AS last_status, coalesce(strftime(timezone('${timezone}', last_run_at), '${q:fmt_datetime}'), '—') AS last_run FROM journal.checks ORDER BY enabled DESC, id"},
-         "columns": [
-           {"key": "id", "label": "${t:col_check}"},
-           {"key": "recipe", "label": "${t:col_recipe}"},
-           {"key": "status", "label": "${t:col_status}"},
-           {"key": "interval_minutes", "label": "${t:col_every}", "unit": "suffix: min"},
-           {"key": "agent_id", "label": "${t:col_handler}"},
-           {"key": "consecutive_failures", "label": "${t:col_failures}"},
-            {"key": "last_status", "label": "${t:col_last}", "wrap": true, "max_width": 50},
-            {"key": "last_run", "label": "${t:col_last_run}"},
-           {"key": "description", "label": "${t:col_watches}", "wrap": true, "max_width": 70}
-         ]},
-        {"type": "data_table", "title": "${t:notices_table}", "row_key": "rk",
-         "rows": {"query": "SELECT row_number() OVER (ORDER BY n.ts DESC) AS rk, strftime(timezone('${timezone}', n.ts), '${q:fmt_datetime}') AS at, n.channel, coalesce(i.title, n.item_id) AS item FROM journal.notify_log n LEFT JOIN journal.items i ON i.id = n.item_id WHERE n.ts >= now() - INTERVAL 30 DAY ORDER BY n.ts DESC"},
-         "columns": [
-           {"key": "at", "label": "${t:col_when}"},
-           {"key": "channel", "label": "${t:col_where}"},
-           {"key": "item", "label": "${t:col_item}", "wrap": true, "max_width": 70}
-         ]}
+        {
+          "type": "markdown",
+          "content": "${t:checks_intro}"
+        },
+        {
+          "type": "data_table",
+          "title": "${t:checks_table}",
+          "row_key": "id",
+          "rows": {
+            "query": "SELECT id, coalesce(recipe_id, '${q:custom_check}') AS recipe, description, CASE WHEN enabled THEN '${q:on}' ELSE '${q:off}' END AS status, interval_minutes, agent_id, consecutive_failures, coalesce(last_status, '—') AS last_status, coalesce(strftime(timezone('${timezone}', last_run_at), '${q:fmt_datetime}'), '—') AS last_run FROM journal.checks ORDER BY enabled DESC, id"
+          },
+          "columns": [
+            {
+              "key": "id",
+              "label": "${t:col_check}"
+            },
+            {
+              "key": "recipe",
+              "label": "${t:col_recipe}"
+            },
+            {
+              "key": "status",
+              "label": "${t:col_status}"
+            },
+            {
+              "key": "interval_minutes",
+              "label": "${t:col_every}",
+              "unit": "suffix: min"
+            },
+            {
+              "key": "agent_id",
+              "label": "${t:col_handler}"
+            },
+            {
+              "key": "consecutive_failures",
+              "label": "${t:col_failures}"
+            },
+            {
+              "key": "last_status",
+              "label": "${t:col_last}",
+              "wrap": true,
+              "max_width": 50
+            },
+            {
+              "key": "last_run",
+              "label": "${t:col_last_run}"
+            },
+            {
+              "key": "description",
+              "label": "${t:col_watches}",
+              "wrap": true,
+              "max_width": 70
+            }
+          ]
+        },
+        {
+          "type": "data_table",
+          "title": "${t:notices_table}",
+          "row_key": "rk",
+          "rows": {
+            "query": "SELECT row_number() OVER (ORDER BY n.ts DESC) AS rk, strftime(timezone('${timezone}', n.ts), '${q:fmt_datetime}') AS at, n.channel, coalesce(i.title, n.item_id) AS item FROM journal.notify_log n LEFT JOIN journal.items i ON i.id = n.item_id WHERE n.ts >= now() - INTERVAL 30 DAY ORDER BY n.ts DESC"
+          },
+          "columns": [
+            {
+              "key": "at",
+              "label": "${t:col_when}"
+            },
+            {
+              "key": "channel",
+              "label": "${t:col_where}"
+            },
+            {
+              "key": "item",
+              "label": "${t:col_item}",
+              "wrap": true,
+              "max_width": 70
+            }
+          ]
+        }
       ]
     },
     {
@@ -222,27 +1325,181 @@
       "title": "${t:page_garden}",
       "icon": "flower",
       "blocks": [
-        {"type": "select", "param": "garden_period", "title": "${t:garden_period}"},
-        {"type": "search", "param": "search", "title": "${t:search}"},
+        {
+          "type": "select",
+          "param": "period",
+          "title": "${t:period}"
+        },
+        {
+          "type": "search",
+          "param": "search",
+          "title": "${t:search}"
+        },
+        {
+          "type": "select",
+          "param": "agent",
+          "title": "${t:col_agent}"
+        },
+        {
+          "type": "grid",
+          "blocks": [
+            {
+              "type": "metric",
+              "label": "${t:garden_bloomed}",
+              "unit": "none",
+              "description": "${t:garden_bloomed_hint}",
+              "value": {
+                "query": "WITH gi AS (SELECT *, CASE kind WHEN 'work' THEN 'commitment' WHEN 'handoff' THEN 'commitment' ELSE kind END AS gkind, CAST(timezone('${timezone}', due_at) AS DATE) AS due_day, CAST(timezone('${timezone}', now()) AS DATE) AS today, date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) AS age FROM journal.items WHERE kind IN ('commitment', 'decision', 'deadline', 'reminder', 'waiting_for', 'prep', 'work', 'handoff') AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) AND (len($agent) = 0 OR created_by IN (SELECT unnest($agent)) OR agent_id IN (SELECT unnest($agent)))), g AS (SELECT gi.*, 'flower' AS type, CAST(NULL AS VARCHAR) AS stage FROM gi WHERE state = 'done' AND closed_at <= now() AND timezone('${timezone}', closed_at) >= (date_trunc('day', timezone('${timezone}', now())) - to_days(CAST(CASE $period WHEN 'day' THEN 0 WHEN 'week' THEN 6 WHEN 'month' THEN 29 ELSE 364 END AS INTEGER))) UNION ALL SELECT gi.*, 'weed', CASE WHEN due_day < today THEN 'overdue' WHEN age < 3 THEN 'fresh' WHEN age < 7 THEN 'growing' WHEN age < 14 THEN 'overgrown' ELSE 'dried' END FROM gi WHERE state NOT IN ('done', 'dropped')), f AS (SELECT g.*, (len($garden_hide) > 0 AND gkind IN (SELECT unnest($garden_hide))) AS kind_off, coalesce((len($garden_hide) > 0 AND stage IN (SELECT unnest($garden_hide))), false) AS stage_off, (len($garden_hide) > 0 AND 'flowers' IN (SELECT unnest($garden_hide))) AS flowers_off, (len($garden_hide) > 0 AND 'weeds' IN (SELECT unnest($garden_hide))) AS weeds_off FROM g) SELECT count(*) AS value, 'positive' AS tone FROM f WHERE type = 'flower' AND ((type = 'flower' AND NOT flowers_off AND NOT kind_off) OR (type = 'weed' AND NOT weeds_off AND NOT kind_off AND NOT stage_off))"
+              }
+            },
+            {
+              "type": "metric",
+              "label": "${t:garden_weeds_count}",
+              "unit": "none",
+              "description": "${t:garden_weeds_hint}",
+              "value": {
+                "query": "WITH gi AS (SELECT *, CASE kind WHEN 'work' THEN 'commitment' WHEN 'handoff' THEN 'commitment' ELSE kind END AS gkind, CAST(timezone('${timezone}', due_at) AS DATE) AS due_day, CAST(timezone('${timezone}', now()) AS DATE) AS today, date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) AS age FROM journal.items WHERE kind IN ('commitment', 'decision', 'deadline', 'reminder', 'waiting_for', 'prep', 'work', 'handoff') AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) AND (len($agent) = 0 OR created_by IN (SELECT unnest($agent)) OR agent_id IN (SELECT unnest($agent)))), g AS (SELECT gi.*, 'flower' AS type, CAST(NULL AS VARCHAR) AS stage FROM gi WHERE state = 'done' AND closed_at <= now() AND timezone('${timezone}', closed_at) >= (date_trunc('day', timezone('${timezone}', now())) - to_days(CAST(CASE $period WHEN 'day' THEN 0 WHEN 'week' THEN 6 WHEN 'month' THEN 29 ELSE 364 END AS INTEGER))) UNION ALL SELECT gi.*, 'weed', CASE WHEN due_day < today THEN 'overdue' WHEN age < 3 THEN 'fresh' WHEN age < 7 THEN 'growing' WHEN age < 14 THEN 'overgrown' ELSE 'dried' END FROM gi WHERE state NOT IN ('done', 'dropped')), f AS (SELECT g.*, (len($garden_hide) > 0 AND gkind IN (SELECT unnest($garden_hide))) AS kind_off, coalesce((len($garden_hide) > 0 AND stage IN (SELECT unnest($garden_hide))), false) AS stage_off, (len($garden_hide) > 0 AND 'flowers' IN (SELECT unnest($garden_hide))) AS flowers_off, (len($garden_hide) > 0 AND 'weeds' IN (SELECT unnest($garden_hide))) AS weeds_off FROM g) SELECT count(*) AS value, CASE WHEN count(*) FILTER (WHERE stage = 'overdue') > 0 THEN 'critical' WHEN count(*) > 0 THEN 'warning' ELSE 'positive' END AS tone FROM f WHERE type = 'weed' AND ((type = 'flower' AND NOT flowers_off AND NOT kind_off) OR (type = 'weed' AND NOT weeds_off AND NOT kind_off AND NOT stage_off))"
+              }
+            },
+            {
+              "type": "metric",
+              "label": "${t:garden_streak}",
+              "unit": "none",
+              "description": "${t:garden_streak_hint}",
+              "value": {
+                "query": "WITH days AS (SELECT CAST(timezone('${timezone}', closed_at) AS DATE) AS day FROM journal.items WHERE state = 'done' AND kind IN ('commitment', 'decision', 'deadline', 'reminder', 'waiting_for', 'prep', 'work', 'handoff') AND closed_at <= now() GROUP BY day), runs AS (SELECT day - row_number() OVER (ORDER BY day)::INTEGER AS run FROM days WHERE day >= CAST(timezone('${timezone}', now()) AS DATE) - 364) SELECT value, CASE WHEN value > 0 THEN 'positive' ELSE 'info' END AS tone FROM (SELECT coalesce(max(n), 0) AS value FROM (SELECT count(*) AS n FROM runs GROUP BY run))"
+              }
+            }
+          ]
+        },
         {
           "type": "custom",
           "title": "${t:page_garden}",
-          "height": 260,
+          "height": 470,
           "fallback": "${t:garden_fallback}",
+          "params": [
+            "garden_hide"
+          ],
+          "actions": [
+            "done",
+            "snooze"
+          ],
           "data": {
-            "plants": {"query": "WITH local AS (SELECT id, kind, title, closed_at, timezone('${timezone}', closed_at) AS finished, timezone('${timezone}', now()) AS local_now FROM journal.items WHERE state = 'done' AND kind IN ('commitment', 'decision', 'deadline', 'reminder', 'waiting_for', 'prep', 'work', 'handoff') AND closed_at <= now()), period AS (SELECT *, CASE kind WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'decision' THEN '${q:kind_decision}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'waiting_for' THEN '${q:agent_kind_waiting}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' END AS kind_label, date_trunc('week', finished) AS week FROM local WHERE finished >= date_trunc($garden_period, local_now)), plants AS (SELECT id, kind, title, kind_label, strftime(finished, '${q:fmt_datetime}') AS finished_label, finished::DATE = local_now::DATE AS bud, NULL AS week_slot, NULL AS total, NULL AS items FROM period WHERE $garden_period <> 'year' UNION ALL SELECT strftime(week, '%Y-%m-%d'), 'week', strftime(week, '${q:fmt_date}'), NULL, NULL, false, date_diff('week', date_trunc('week', date_trunc('year', max(local_now))), week), count(*), list(struct_pack(title := left(title, 200), kind_label := kind_label, finished_label := strftime(finished, '${q:fmt_datetime}')) ORDER BY closed_at DESC, id)[:5] FROM period WHERE $garden_period = 'year' GROUP BY week) SELECT * FROM plants ORDER BY id"}
+            "plants": {
+              "query": "WITH gi AS (SELECT *, CASE kind WHEN 'work' THEN 'commitment' WHEN 'handoff' THEN 'commitment' ELSE kind END AS gkind, CAST(timezone('${timezone}', due_at) AS DATE) AS due_day, CAST(timezone('${timezone}', now()) AS DATE) AS today, date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) AS age FROM journal.items WHERE kind IN ('commitment', 'decision', 'deadline', 'reminder', 'waiting_for', 'prep', 'work', 'handoff') AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) AND (len($agent) = 0 OR created_by IN (SELECT unnest($agent)) OR agent_id IN (SELECT unnest($agent)))), g AS (SELECT gi.*, 'flower' AS type, CAST(NULL AS VARCHAR) AS stage FROM gi WHERE state = 'done' AND closed_at <= now() AND timezone('${timezone}', closed_at) >= (date_trunc('day', timezone('${timezone}', now())) - to_days(CAST(CASE $period WHEN 'day' THEN 0 WHEN 'week' THEN 6 WHEN 'month' THEN 29 ELSE 364 END AS INTEGER))) UNION ALL SELECT gi.*, 'weed', CASE WHEN due_day < today THEN 'overdue' WHEN age < 3 THEN 'fresh' WHEN age < 7 THEN 'growing' WHEN age < 14 THEN 'overgrown' ELSE 'dried' END FROM gi WHERE state NOT IN ('done', 'dropped')), f AS (SELECT g.*, (len($garden_hide) > 0 AND gkind IN (SELECT unnest($garden_hide))) AS kind_off, coalesce((len($garden_hide) > 0 AND stage IN (SELECT unnest($garden_hide))), false) AS stage_off, (len($garden_hide) > 0 AND 'flowers' IN (SELECT unnest($garden_hide))) AS flowers_off, (len($garden_hide) > 0 AND 'weeds' IN (SELECT unnest($garden_hide))) AS weeds_off FROM g) SELECT id, type, gkind, left(title, 160) AS title, CASE WHEN type = 'flower' THEN strftime(timezone('${timezone}', closed_at), '${q:fmt_datetime}') ELSE '' END AS at, CASE WHEN type = 'flower' THEN strftime(CAST(timezone('${timezone}', closed_at) AS DATE), '%Y-%m-%d') ELSE strftime(CAST(timezone('${timezone}', created_at) AS DATE), '%Y-%m-%d') END AS day, CASE WHEN type = 'flower' THEN 0 ELSE age END AS age, CASE WHEN type = 'weed' AND due_day < today THEN date_diff('day', due_day, today) END AS over FROM f WHERE ((type = 'flower' AND NOT flowers_off AND NOT kind_off) OR (type = 'weed' AND NOT weeds_off AND NOT kind_off AND NOT stage_off)) ORDER BY type DESC, age DESC, id"
+            },
+            "legend": {
+              "query": "WITH gi AS (SELECT *, CASE kind WHEN 'work' THEN 'commitment' WHEN 'handoff' THEN 'commitment' ELSE kind END AS gkind, CAST(timezone('${timezone}', due_at) AS DATE) AS due_day, CAST(timezone('${timezone}', now()) AS DATE) AS today, date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) AS age FROM journal.items WHERE kind IN ('commitment', 'decision', 'deadline', 'reminder', 'waiting_for', 'prep', 'work', 'handoff') AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) AND (len($agent) = 0 OR created_by IN (SELECT unnest($agent)) OR agent_id IN (SELECT unnest($agent)))), g AS (SELECT gi.*, 'flower' AS type, CAST(NULL AS VARCHAR) AS stage FROM gi WHERE state = 'done' AND closed_at <= now() AND timezone('${timezone}', closed_at) >= (date_trunc('day', timezone('${timezone}', now())) - to_days(CAST(CASE $period WHEN 'day' THEN 0 WHEN 'week' THEN 6 WHEN 'month' THEN 29 ELSE 364 END AS INTEGER))) UNION ALL SELECT gi.*, 'weed', CASE WHEN due_day < today THEN 'overdue' WHEN age < 3 THEN 'fresh' WHEN age < 7 THEN 'growing' WHEN age < 14 THEN 'overgrown' ELSE 'dried' END FROM gi WHERE state NOT IN ('done', 'dropped')), f AS (SELECT g.*, (len($garden_hide) > 0 AND gkind IN (SELECT unnest($garden_hide))) AS kind_off, coalesce((len($garden_hide) > 0 AND stage IN (SELECT unnest($garden_hide))), false) AS stage_off, (len($garden_hide) > 0 AND 'flowers' IN (SELECT unnest($garden_hide))) AS flowers_off, (len($garden_hide) > 0 AND 'weeds' IN (SELECT unnest($garden_hide))) AS weeds_off FROM g) SELECT 'master' AS grp, 'flowers' AS key, (SELECT count(*) FROM f WHERE type = 'flower' AND NOT kind_off) AS n UNION ALL SELECT 'master', 'weeds', (SELECT count(*) FROM f WHERE type = 'weed' AND NOT kind_off AND NOT stage_off) UNION ALL SELECT 'kind', k.kind, (SELECT count(*) FROM f WHERE f.gkind = k.kind AND ((type = 'flower' AND NOT flowers_off) OR (type = 'weed' AND NOT weeds_off AND NOT stage_off))) FROM (VALUES ('decision'), ('deadline'), ('commitment'), ('reminder'), ('waiting_for'), ('prep')) AS k(kind) UNION ALL SELECT 'stage', s.stage, (SELECT count(*) FROM f WHERE type = 'weed' AND f.stage = s.stage AND NOT weeds_off AND NOT kind_off) FROM (VALUES ('fresh'), ('growing'), ('overgrown'), ('dried'), ('overdue')) AS s(stage)"
+            }
           },
-          "source": "<style>\n*{box-sizing:border-box}\nbody{margin:0;color:var(--cognis-text);font:1rem var(--cognis-font-sans,sans-serif)}\nmain{--sky:var(--cognis-info);--light:var(--cognis-warning);--grass:var(--cognis-positive);position:relative;overflow:hidden;border-radius:var(--cognis-radius);background:linear-gradient(color-mix(in srgb,var(--sky) 29%,var(--cognis-surface)),var(--cognis-surface-raised))}\nmain[data-sky=dawn]{--sky:var(--cognis-warning)}\nmain[data-sky=dusk]{--sky:var(--cognis-series-4)}\nmain[data-sky=night]{--sky:var(--cognis-series-2);--light:var(--cognis-info);--grass:color-mix(in srgb,var(--cognis-positive) 65%,var(--cognis-text))}\n#scene{display:block;width:100%;height:clamp(260px,31vw,370px);touch-action:pan-y;user-select:none;cursor:grab}\n#scene.zoomed{touch-action:none}\n#scene.dragging{cursor:grabbing}\n#stars{display:none} [data-sky=night] #stars{display:inline}\n#controls{position:absolute;inset:.5rem .5rem auto auto;display:flex;gap:.25rem}\nbutton{display:grid;place-items:center;min-width:36px;min-height:36px;padding:0;border:1px solid var(--cognis-line);border-radius:var(--cognis-radius);background:var(--cognis-surface-raised);color:var(--cognis-text);font:1.15rem var(--cognis-font-sans,sans-serif);cursor:pointer}\nbutton[aria-disabled=true]{color:var(--cognis-text-secondary);cursor:default}\nbutton:focus-visible{outline:2px solid var(--cognis-accent);outline-offset:1px}\n#card{position:absolute;inset:auto auto .5rem .5rem;width:min(22rem,calc(100% - 1rem));max-height:calc(100% - 60px);overflow:auto;padding:.65rem 2.85rem .65rem .8rem;overflow-wrap:anywhere;border:1px solid var(--cognis-line);border-radius:var(--cognis-radius);background:var(--cognis-surface-raised);font-size:.875rem}\n#dismiss{position:absolute;top:.25rem;right:.25rem;background:none;border-color:transparent}\n#meta{display:block;margin:.25rem 0 0;color:var(--cognis-text-secondary)}\n#items{margin:.4rem 0 0;padding-inline-start:1rem} #items li+li{margin-top:.25rem}\n#empty{position:absolute;inset:auto .75rem .45rem;margin:0;text-align:center;color:var(--cognis-text-secondary);pointer-events:none}\n.flower{outline:none}.ring{opacity:0}.flower:focus-visible .ring,.flower[aria-pressed=true] .ring{opacity:1}\n</style>\n<main>\n<svg id='scene' role='group' aria-label='${t:page_garden}'>\n  <g id='sky' aria-hidden='true'>\n    <circle r='32' fill='var(--light)' opacity='.15'/><circle r='23' fill='var(--light)' opacity='.25'/><circle r='16' fill='var(--light)'/>\n    <path id='stars' d='M-180 17h2m32-28h2m41 21h2m26-30h2m46 57h2m51-25h2' stroke='var(--cognis-text-secondary)' stroke-width='2' stroke-linecap='round'/>\n  </g>\n  <g id='world'>\n    <g aria-hidden='true'>\n      <ellipse cx='0' cy='109' rx='222' ry='22' fill='var(--cognis-text)' opacity='.09'/>\n      <path d='M-290 0 0 99 290 0V15L0 114 -290 15Z' fill='color-mix(in srgb,var(--grass) 30%,var(--cognis-text))'/>\n      <path d='M-290 0 0 99V114L-290 15Z' fill='var(--cognis-surface)' opacity='.28'/>\n      <path d='M-290 0 0 -99 290 0 0 99Z' fill='color-mix(in srgb,var(--grass) 43%,var(--cognis-surface))'/>\n      <g id='furrows' fill='none' stroke='var(--grass)' opacity='.25'/>\n    </g>\n    <g id='flowers'/>\n  </g>\n</svg>\n<div id='controls' role='group' aria-label='${t:garden_controls}'>\n  <button id='minus' type='button' aria-label='${t:garden_zoom_out}'>−</button>\n  <button id='plus' type='button' aria-label='${t:garden_zoom_in}'>+</button>\n  <button id='rotate' type='button' aria-label='${t:garden_rotate}'>↻</button>\n  <button id='reset' type='button' aria-label='${t:garden_reset}'>⌂</button>\n</div>\n<p id='empty' hidden>${t:garden_empty}</p>\n<aside id='card' aria-labelledby='selection' hidden>\n  <button id='dismiss' type='button' aria-label='${t:garden_dismiss}'>×</button>\n  <strong id='selection' aria-live='polite'></strong><small id='meta'></small><ul id='items' hidden></ul>\n</aside>\n</main>\n<script>\nconst get = id => document.getElementById(id);\nconst scene = get('scene'), flowers = get('flowers'), card = get('card');\nconst maxZoom = 4;\nlet rows = [], plants = [], selected = null, turn = 0;\nlet width = 0, height = 0, fit = 1, zoom = 1, dx = 0, dy = 0;\nconst pointers = new Map();\nlet start, moved;\nconst hourFormat = new Intl.DateTimeFormat('en', {hour:'numeric',hourCycle:'h23',timeZone:'${timezone}'});\nconst numberFormat = new Intl.NumberFormat('${t:locale}');\nconst species = new Map([\n  ['commitment',[6,8,4,1]], ['reminder',[5,6,6,3]], ['waiting_for',[4,8,4,4]],\n  ['decision',[8,8,3,5]], ['deadline',[3,7,5,6]], ['prep',[5,9,3,7]],\n  ['work',[7,7,4,2]], ['handoff',[4,7,6,8]], ['week',[7,8,4,3]]\n]);\nfunction svg(tag, attrs, parent) {\n  const node = document.createElementNS(scene.namespaceURI, tag);\n  for (const [key,value] of Object.entries(attrs)) node.setAttribute(key,value);\n  parent.append(node);\n  return node;\n}\nfunction hash(id) {\n  let value = 2166136261;\n  for (const char of id) value = Math.imul(value ^ char.codePointAt(0), 16777619);\n  return value >>> 0;\n}\nfunction project(u,v) { return [(u-v)*290, (u+v-1)*99]; }\nfor (let i=1;i<9;i++) {\n  const t = i/9;\n  svg('path',{d:'M'+project(0,t)+'L'+project(1,t)+'M'+project(t,0)+'L'+project(t,1)},get('furrows'));\n}\nfunction position(row, h) {\n  let u, v;\n  if (row.kind === 'week') {\n    // A permutation of 56 slots keeps all 54 possible calendar weeks distinct.\n    const slot = row.week_slot * 17 % 56;\n    u = (slot%8+.5)/8;\n    v = (Math.floor(slot/8)+.5)/7;\n  } else {\n    u = .07 + .86 * ((h % 16) + ((h >>> 8) & 255)/256)/16;\n    v = .07 + .86 * (((h >>> 4) % 16) + ((h >>> 16) & 255)/256)/16;\n  }\n  for (let i=0;i<turn;i++) [u,v] = [1-v,u];\n  return project(u,v);\n}\nfunction select(id) {\n  selected = plants.find(p => p.row.id === id) ?? null;\n  for (const p of plants) p.node.setAttribute('aria-pressed',String(p === selected));\n  card.hidden = !selected;\n  if (!selected) return;\n  const {row} = selected, weekly = row.kind === 'week';\n  get('selection').textContent = weekly ? '${t:garden_week_of} '+row.title : row.title;\n  get('meta').textContent = weekly ? '${t:garden_bloomed}: '+numberFormat.format(row.total) : row.kind_label+' · '+row.finished_label;\n  const list = get('items');\n  list.replaceChildren();\n  list.hidden = !weekly;\n  for (const item of row.items ?? []) {\n    const li = document.createElement('li');\n    li.textContent = item.title+' · '+item.kind_label+' · '+item.finished_label;\n    list.append(li);\n  }\n  card.scrollTop = 0;\n}\nfunction draw() {\n  const pinned = selected?.row.id;\n  flowers.replaceChildren();\n  const weeklyScale = rows.length <= 6 ? 1.12 : rows.length <= 20 ? .88 : .7;\n  const itemScale = Math.min(1.86, Math.max(.54, 2.55/Math.pow(Math.max(1,rows.length),.29)));\n  plants = rows.map(row => {\n    const h = hash(row.id), [x,y] = position(row,h);\n    const scale = row.kind === 'week' ? weeklyScale*(.65 + Math.min(.95,Math.log2(1+row.total)*.19)) : itemScale;\n    const top = row.bud ? -17 : -28 - (h >>> 29);\n    return {row,x,y,top,scale};\n  }).sort((a,b) => a.y-b.y);\n  for (const p of plants) {\n    const {row,x,y,top,scale} = p;\n    const [count,spread,petal,color] = species.get(row.kind);\n    const label = row.kind === 'week' ? '${t:garden_week_of} '+row.title+' · '+numberFormat.format(row.total) : row.title+' · '+row.kind_label+' · '+row.finished_label;\n    const node = p.node = svg('g',{transform:'translate('+x+' '+y+') scale('+scale+')',class:'flower',tabindex:'0',role:'button','aria-label':label},flowers);\n    svg('ellipse',{rx:10,ry:3,fill:'var(--cognis-text)',opacity:'.19'},node);\n    svg('path',{d:'M0 0Q-5 -9 0 '+top+' M-1 -8Q-12 -17 -11 -10Q-9 -6 -1 -8 M-1 -11Q11 -20 10 -13Q7 -9 -1 -11',fill:'var(--grass)',stroke:'var(--grass)','stroke-width':2,'stroke-linecap':'round'},node);\n    const head = svg('g',{transform:'translate(0 '+top+')',fill:'var(--cognis-series-'+color+')'},node);\n    if (row.bud) svg('ellipse',{rx:5,ry:7},head);\n    else {\n      for (let i=0;i<count;i++) svg('ellipse',{cy:-spread/1.6,rx:petal,ry:spread/1.45,transform:'rotate('+i*360/count+')'},head);\n      svg('circle',{r:4,fill:'var(--cognis-warning)'},head);\n    }\n    svg('circle',{r:15,class:'ring',fill:'none',stroke:'var(--cognis-text)','stroke-width':1.5},head);\n    node.onkeydown = event => {\n      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(row.id); }\n    };\n    node.onclick = event => { if (event.detail === 0) select(row.id); };\n  }\n  get('empty').hidden = !!rows.length || cognis.status !== 'fresh';\n  select(pinned);\n  updateCamera();\n}\nfunction clamp(value, min, max) { return Math.min(max,Math.max(min,value)); }\nfunction updateCamera() {\n  const k = fit*zoom, cx = width/2, cy = height*.59;\n  const xLimit = Math.abs(cx - 302*k), yLimit = zoom === 1 ? 0 : Math.max(0,122*k-height*.40);\n  dx = clamp(dx,-xLimit,xLimit);\n  dy = clamp(dy,-yLimit,yLimit);\n  get('world').setAttribute('transform','translate('+(cx+dx)+' '+(cy+dy)+') scale('+k+')');\n  scene.classList.toggle('zoomed',zoom > 1);\n  get('minus').setAttribute('aria-disabled',String(zoom === 1));\n  get('plus').setAttribute('aria-disabled',String(zoom === maxZoom));\n  for (const p of plants) {\n    const x = cx+dx+k*p.x, y = cy+dy+k*(p.y+p.top*p.scale);\n    p.node.setAttribute('tabindex',x >= 0 && x <= width && y >= 0 && y <= height ? '0' : '-1');\n  }\n}\nfunction zoomAt(next, from, to = from) {\n  const z = clamp(next,1,maxZoom), ratio = z/zoom;\n  dx = to.x - width/2 - (from.x - width/2 - dx)*ratio;\n  dy = to.y - height*.59 - (from.y - height*.59 - dy)*ratio;\n  zoom = z;\n  updateCamera();\n}\nnew ResizeObserver(() => {\n  const box = scene.getBoundingClientRect();\n  width = box.width;\n  height = box.height;\n  if (!width || !height) return;\n  fit = Math.min(width/624,height/252);\n  scene.setAttribute('viewBox','0 0 '+width+' '+height);\n  get('sky').setAttribute('transform','translate('+(width*.76)+' '+Math.min(83,height*.27)+')');\n  updateCamera();\n}).observe(scene);\nconst center = () => ({x:width/2,y:height*.59});\nget('minus').onclick = () => zoomAt(zoom/1.4,center());\nget('plus').onclick = () => zoomAt(zoom*1.4,center());\nget('rotate').onclick = () => { turn = (turn+1)%4; draw(); };\nget('reset').onclick = () => { turn = dx = dy = 0; zoom = 1; draw(); };\nfunction dismiss() {\n  const node = selected?.node;\n  select(null);\n  (node?.getAttribute('tabindex') === '0' ? node : get('reset')).focus({preventScroll:true});\n}\nget('dismiss').onclick = dismiss;\nget('dismiss').closest('main').addEventListener('keydown', event => { if (event.key === 'Escape' && selected) dismiss(); });\nfunction point(event) {\n  const box = scene.getBoundingClientRect();\n  return {x:event.clientX-box.left,y:event.clientY-box.top};\n}\nconst distance = (a,b) => Math.hypot(a.x-b.x,a.y-b.y);\nconst midpoint = (a,b) => ({x:(a.x+b.x)/2,y:(a.y+b.y)/2});\nfunction pick(at) {\n  const k = fit*zoom;\n  let nearest, best = Infinity;\n  for (const p of plants) {\n    const head = {x:width/2+dx+k*p.x,y:height*.59+dy+k*(p.y+p.top*p.scale)};\n    if (head.x < 0 || head.x > width || head.y < 0 || head.y > height) continue;\n    const d = distance(at,head);\n    if (d <= Math.max(16,14*p.scale*k) && d <= best) { best = d; nearest = p; }\n  }\n  select(nearest?.row.id);\n}\nscene.addEventListener('wheel', event => {\n  event.preventDefault();\n  const delta = event.deltaY*(event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? height : 1);\n  zoomAt(zoom*Math.exp(-delta*.002),point(event));\n}, {passive:false});\nscene.addEventListener('pointerdown', event => {\n  if (event.button !== 0 || pointers.size >= 2) return;\n  const at = point(event);\n  if (!pointers.size) { start = at; moved = false; }\n  else moved = true;\n  pointers.set(event.pointerId,at);\n  scene.setPointerCapture(event.pointerId);\n});\nscene.addEventListener('pointermove', event => {\n  if (!pointers.has(event.pointerId)) return;\n  const before = [...pointers.values()], at = point(event), previous = pointers.get(event.pointerId);\n  pointers.set(event.pointerId,at);\n  if (before.length === 2) {\n    const after = [...pointers.values()];\n    zoomAt(zoom*distance(...after)/Math.max(1,distance(...before)),midpoint(...before),midpoint(...after));\n  } else if (moved || distance(start,at) > 5) {\n    dx += at.x-(moved ? previous.x : start.x);\n    dy += at.y-(moved ? previous.y : start.y);\n    moved = true;\n    scene.classList.add('dragging');\n    updateCamera();\n  }\n});\nfunction endPointer(event) {\n  if (!pointers.delete(event.pointerId)) return;\n  if (event.type === 'pointerup' && !moved && distance(start,point(event)) <= 5) pick(point(event));\n  if (!pointers.size) scene.classList.remove('dragging');\n}\nfor (const name of ['pointerup','pointercancel','lostpointercapture']) scene.addEventListener(name,endPointer);\nfunction sky() {\n  const hour = Number(hourFormat.format(new Date()));\n  scene.parentElement.dataset.sky = hour < 5 || hour >= 21 ? 'night' : hour < 8 ? 'dawn' : hour < 17 ? 'day' : 'dusk';\n}\nsky();\nsetInterval(sky,60000);\ncognis.on('data',data => { rows = data.plants ?? []; draw(); });\ncognis.on('status',() => { get('empty').hidden = !!rows.length || cognis.status !== 'fresh'; });\n</script>"
+          "source": "<style>\n*{box-sizing:border-box}\nbody{margin:0;color:var(--cognis-text);font:400 .9375rem/1.4 var(--cognis-font-sans,sans-serif)}\nbutton{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:start}\nsvg{display:block}\n#g{display:grid;grid-template-columns:minmax(0,1fr) 18.5rem;gap:1rem;align-items:stretch}\n#stage{position:relative;overflow:hidden;min-height:23rem;border-radius:var(--cognis-radius);border:1px solid var(--cognis-line);background:linear-gradient(color-mix(in srgb,var(--cognis-info) 34%,var(--cognis-surface)),color-mix(in srgb,var(--cognis-info) 12%,var(--cognis-surface)))}\n#scene{position:absolute;inset:0;width:100%;height:100%;touch-action:pan-y;user-select:none}\n#scene.zoomed{touch-action:none;cursor:grab}\n#ctl{position:absolute;top:.5rem;right:.5rem;display:flex;gap:.25rem}\n.cb{display:grid;place-items:center;width:44px;height:44px;border:1px solid var(--cognis-line);border-radius:var(--cognis-radius);background:var(--cognis-surface-raised);font-size:1.2rem}\n.cb:focus-visible,.li:focus-visible,.plant:focus-visible{outline:2px solid var(--cognis-accent);outline-offset:1px}\n#sum{position:absolute;top:.75rem;left:.75rem;padding:.15rem .65rem;border-radius:999px;background:color-mix(in srgb,var(--cognis-surface) 80%,transparent);color:var(--cognis-text-secondary);font-size:.8125rem;font-weight:550}\n#empty{position:absolute;inset:auto .75rem .6rem;margin:0;text-align:center;color:var(--cognis-text-secondary);pointer-events:none}\n#pick{position:absolute;inset:auto .6rem .6rem .6rem;max-width:24rem;display:flex;gap:.6rem;padding:.7rem 2.6rem .7rem .7rem;border:1px solid var(--cognis-line);border-radius:var(--cognis-radius);background:var(--cognis-surface-raised);box-shadow:0 6px 24px -10px rgb(0 0 0/.35)}\n#pick[hidden]{display:none}\n#pick b{display:block;font-weight:600;line-height:1.35;overflow-wrap:anywhere}\n#pick .meta{margin:.15rem 0 .5rem;color:var(--cognis-text-secondary);font-size:.8125rem}\n#pick ul{margin:.3rem 0 0;padding-inline-start:1rem;font-size:.8125rem}\n#x{position:absolute;top:.2rem;right:.2rem;width:44px;height:44px;display:grid;place-items:center;color:var(--cognis-muted)}\n.acts{display:flex;flex-wrap:wrap;gap:.4rem}\n.act{min-height:44px;padding:0 .9rem;border:1px solid var(--cognis-line);border-radius:var(--cognis-radius);background:var(--cognis-surface);font-weight:600;font-size:.875rem}\n.act.p{background:var(--cognis-accent);border-color:var(--cognis-accent);color:var(--cognis-surface)}\n.act[disabled]{opacity:.5;cursor:default}\n.tile{display:inline-grid;place-items:center;flex:none;width:1.75rem;height:1.75rem;border-radius:.5rem;background:color-mix(in srgb,var(--k,var(--cognis-accent)) 16%,var(--cognis-surface-raised));color:var(--k,var(--cognis-accent))}\n#legend{padding:.9rem .6rem .5rem;border-radius:var(--cognis-radius);background:var(--cognis-surface-raised);border:1px solid var(--cognis-line)}\n.lg{margin:0 0 .5rem}\n.lg h3{display:flex;align-items:center;gap:.5rem;min-height:2rem;margin:0 0 .15rem;padding:0 .5rem;font-size:.75rem;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--cognis-muted);border-bottom:1px solid var(--cognis-line)}\n.li{display:flex;align-items:center;gap:.6rem;width:100%;min-height:44px;padding:.15rem .5rem;border-radius:.6rem}\n.li:hover{background:color-mix(in srgb,var(--cognis-text) 5%,transparent)}\n.li .lab{flex:1;min-width:0;line-height:1.25;font-size:.9375rem}\n.li .lab small{display:block;color:var(--cognis-muted);font-size:.75rem}\n.li .num{font-variant-numeric:tabular-nums;font-weight:600;min-width:1.5rem;text-align:end}\n.li.top{min-height:48px}\n.li.top .lab{font-size:1rem;font-weight:650}\n.li.top .num{font-size:1rem}\n.li.sub .lab{font-weight:400}\n.box{flex:none;display:grid;place-items:center;width:1.25rem;height:1.25rem;border-radius:.35rem;border:2px solid var(--cognis-muted);color:transparent}\n.li[aria-pressed=true] .box{background:var(--cognis-accent);border-color:var(--cognis-accent);color:var(--cognis-surface)}\n.li[aria-pressed=false] .lab>span:first-child{text-decoration:line-through;text-decoration-thickness:1.5px}\n.li[aria-pressed=false] .tile,.li[aria-pressed=false] .sw{filter:grayscale(1);opacity:.55}\n.li.zero{opacity:.5}\n.li.zero .num{color:var(--cognis-muted)}\n.hint{margin:.4rem .5rem .2rem;color:var(--cognis-muted);font-size:.75rem;line-height:1.4}\n.sw{display:grid;place-items:center;flex:none;width:1.9rem;height:1.9rem;border-radius:.55rem;background:color-mix(in srgb,var(--cognis-warning) 12%,var(--cognis-surface))}\n.plant{outline:none;cursor:pointer}\n.ring{opacity:0;pointer-events:none}.plant:focus-visible .ring,.plant[aria-pressed=true] .ring{opacity:1}\n@media (max-width:760px){#g{grid-template-columns:1fr}#stage{min-height:0;height:15.5rem}}\n@media (prefers-reduced-motion:no-preference){\n .sway{transform-box:fill-box;transform-origin:50% 100%;animation:sway 5.5s ease-in-out infinite}\n .sway.weed{animation-duration:7s}\n .sun{animation:breathe 8s ease-in-out infinite}\n .cloud{animation:drift 70s linear infinite alternate}\n @keyframes sway{0%,100%{transform:rotate(-1.8deg)}50%{transform:rotate(1.8deg)}}\n @keyframes breathe{0%,100%{opacity:1}50%{opacity:.72}}\n @keyframes drift{from{transform:translateX(-14px)}to{transform:translateX(14px)}}\n}\n</style>\n<div id=\"t\" hidden data-legend=\"${t:garden_legend}\" data-lshow=\"${t:garden_legend_show}\" data-lkinds=\"${t:garden_legend_kinds}\" data-lstages=\"${t:garden_legend_stages}\" data-flowers=\"${t:garden_legend_flowers}\" data-weeds=\"${t:garden_legend_weeds}\" data-hint=\"${t:garden_legend_hint}\" data-empty=\"${t:garden_empty}\" data-zin=\"${t:garden_zoom_in}\" data-zout=\"${t:garden_zoom_out}\" data-reset=\"${t:garden_reset}\" data-close=\"${t:garden_dismiss}\" data-done=\"${t:action_done}\" data-snooze=\"${t:action_snooze}\" data-flower=\"${t:garden_word_flower}\" data-weed=\"${t:garden_word_weed}\" data-openfor=\"${t:garden_word_open}\" data-bloomed=\"${t:garden_word_bloomed}\" data-overby=\"${t:garden_word_overdue}\" data-bouquet=\"${t:garden_bouquet}\" data-unit=\"${t:unit_day}\" data-shown=\"${t:garden_shown}\" data-k-decision=\"${t:kind_decision}\" data-k-deadline=\"${t:kind_deadline}\" data-k-commitment=\"${t:kind_commitment}\" data-k-reminder=\"${t:kind_reminder}\" data-k-waiting_for=\"${t:kind_waiting_for}\" data-k-prep=\"${t:kind_prep}\" data-s-fresh=\"${t:garden_stage_fresh}\" data-s-growing=\"${t:garden_stage_growing}\" data-s-overgrown=\"${t:garden_stage_overgrown}\" data-s-dried=\"${t:garden_stage_dried}\" data-s-overdue=\"${t:garden_stage_overdue}\" data-d-fresh=\"${t:garden_stage_fresh_sub}\" data-d-growing=\"${t:garden_stage_growing_sub}\" data-d-overgrown=\"${t:garden_stage_overgrown_sub}\" data-d-dried=\"${t:garden_stage_dried_sub}\" data-d-overdue=\"${t:garden_stage_overdue_sub}\"></div>\n<div id=\"g\">\n <div id=\"stage\">\n  <svg id=\"scene\" role=\"group\" aria-label=\"${t:page_garden}\"></svg>\n  <div id=\"sum\" role=\"status\"></div>\n  <div id=\"ctl\"><button class=\"cb\" id=\"zo\" type=\"button\">&minus;</button><button class=\"cb\" id=\"zi\" type=\"button\">+</button><button class=\"cb\" id=\"zr\" type=\"button\">&#8962;</button></div>\n  <p id=\"empty\" hidden></p>\n  <div id=\"pick\" hidden role=\"dialog\"><span class=\"tile\" id=\"pt\"></span><div><b id=\"ptitle\"></b><div class=\"meta\" id=\"pmeta\"></div><div id=\"pbody\"></div><div class=\"acts\" id=\"pacts\"></div></div><button id=\"x\" type=\"button\">&times;</button></div>\n </div>\n <aside id=\"legend\"></aside>\n</div>\n<script>\n(function () {\n  var NS = 'http://www.w3.org/2000/svg';\n  var ICON = {\"scale\": \"<path d=\\\"M12 3v18\\\"/><path d=\\\"m19 8 3 8a5 5 0 0 1-6 0zV7\\\"/><path d=\\\"M3 7h1a17 17 0 0 0 8-2 17 17 0 0 0 8 2h1\\\"/><path d=\\\"m5 8 3 8a5 5 0 0 1-6 0zV7\\\"/><path d=\\\"M7 21h10\\\"/>\", \"triangle-alert\": \"<path d=\\\"m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3\\\"/><path d=\\\"M12 9v4\\\"/><path d=\\\"M12 17h.01\\\"/>\", \"handshake\": \"<path d=\\\"m11 17 2 2a1 1 0 1 0 3-3\\\"/><path d=\\\"m14 14 2.5 2.5a1 1 0 1 0 3-3l-3.88-3.88a3 3 0 0 0-4.24 0l-.88.88a1 1 0 1 1-3-3l2.81-2.81a5.79 5.79 0 0 1 7.06-.87l.47.28a2 2 0 0 0 1.42.25L21 4\\\"/><path d=\\\"m21 3 1 11h-2\\\"/><path d=\\\"M3 3 2 14l6.5 6.5a1 1 0 1 0 3-3\\\"/><path d=\\\"M3 4h8\\\"/>\", \"bell\": \"<path d=\\\"M10.268 21a2 2 0 0 0 3.464 0\\\"/><path d=\\\"M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326\\\"/>\", \"hourglass\": \"<path d=\\\"M5 22h14\\\"/><path d=\\\"M5 2h14\\\"/><path d=\\\"M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22\\\"/><path d=\\\"M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2\\\"/>\", \"flag\": \"<path d=\\\"M4 22V4a1 1 0 0 1 .4-.8A6 6 0 0 1 8 2c3 0 5 2 7.333 2q2 0 3.067-.8A1 1 0 0 1 20 4v10a1 1 0 0 1-.4.8A6 6 0 0 1 16 16c-3 0-5-2-8-2a6 6 0 0 0-4 1.528\\\"/>\", \"flower-2\": \"<path d=\\\"M12 5a3 3 0 1 1 3 3m-3-3a3 3 0 1 0-3 3m3-3v1M9 8a3 3 0 1 0 3 3M9 8h1m5 0a3 3 0 1 1-3 3m3-3h-1m-2 3v-1\\\"/><circle cx=\\\"12\\\" cy=\\\"8\\\" r=\\\"2\\\"/><path d=\\\"M12 10v12\\\"/><path d=\\\"M12 22c4.2 0 7-1.667 7-5-4.2 0-7 1.667-7 5Z\\\"/><path d=\\\"M12 22c-4.2 0-7-1.667-7-5 4.2 0 7 1.667 7 5Z\\\"/>\", \"sprout\": \"<path d=\\\"M14 9.536V7a4 4 0 0 1 4-4h1.5a.5.5 0 0 1 .5.5V5a4 4 0 0 1-4 4 4 4 0 0 0-4 4c0 2 1 3 1 5a5 5 0 0 1-1 3\\\"/><path d=\\\"M4 9a5 5 0 0 1 8 4 5 5 0 0 1-8-4\\\"/><path d=\\\"M5 21h14\\\"/>\", \"check\": \"<path d=\\\"M20 6 9 17l-5-5\\\"/>\"};\n  var T = {};\n  // The texts come as data-* attributes: read them by name (dataset would camel-case k-decision).\n  document.getElementById('t').getAttributeNames().forEach(function (n) { if (n.indexOf('data-') === 0) T[n.slice(5)] = document.getElementById('t').getAttribute(n); });\n  var KINDS = [['decision', 'scale', 'violet', 8, 7, 3], ['deadline', 'triangle-alert', 'rose', 3, 7, 5], ['commitment', 'handshake', 'teal', 6, 8, 4], ['reminder', 'bell', 'amber', 5, 6, 6], ['waiting_for', 'hourglass', 'blue', 4, 8, 4], ['prep', 'flag', 'cyan', 7, 8, 4]];\n  var STAGES = ['fresh', 'growing', 'overgrown', 'dried', 'overdue'];\n  var $ = function (id) { return document.getElementById(id); };\n  var svgIcon = function (name, size) {\n    return '<svg width=\"' + size + '\" height=\"' + size + '\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">' + ICON[name] + '</svg>';\n  };\n  var hue = function (token) { return 'var(--cognis-hue-' + token + ')'; };\n  var kindOf = {};\n  KINDS.forEach(function (k) { kindOf[k[0]] = k; });\n  var rows = [], legendRows = [], hidden = {}, zoom = 1, tx = 0, ty = 0, picked = null, plants = [], box = { w: 600, h: 360 };\n\n  function el(tag, attrs, parent) {\n    var n = document.createElementNS(NS, tag);\n    for (var k in attrs) n.setAttribute(k, attrs[k]);\n    if (parent) parent.appendChild(n);\n    return n;\n  }\n  function stageOf(r) {\n    if (r.over > 0) return 'overdue';\n    return r.age < 3 ? 'fresh' : r.age < 7 ? 'growing' : r.age < 14 ? 'overgrown' : 'dried';\n  }\n  var WEED = { fresh: 'var(--cognis-positive)', growing: 'color-mix(in srgb,var(--cognis-positive) 55%,var(--cognis-warning))', overgrown: 'var(--cognis-warning)', dried: 'color-mix(in srgb,var(--cognis-warning) 45%,var(--cognis-text))', overdue: 'var(--cognis-critical)' };\n  function drawWeed(parent, stage, scale, delay) {\n    var h = { fresh: 15, growing: 23, overgrown: 31, dried: 29, overdue: 35 }[stage];\n    var n = { fresh: 3, growing: 5, overgrown: 7, dried: 5, overdue: 7 }[stage];\n    var droop = { fresh: 0, growing: .12, overgrown: .42, dried: .75, overdue: .1 }[stage];\n    var g = el('g', { transform: 'scale(' + scale + ')' }, parent);\n    el('ellipse', { rx: 11, ry: 3.4, fill: 'var(--cognis-text)', opacity: .17 }, g);\n    var s = el('g', { 'class': 'sway weed', style: 'animation-delay:-' + delay + 's' }, g);\n    for (var b = 0; b < n; b++) {\n      var t = b / (n - 1) - .5, ang = t * 1.5 + (b % 2 ? droop : -droop) * Math.abs(t * 2), hh = h * (1 - Math.abs(t) * .55);\n      var x2 = Math.sin(ang) * hh * (1 + droop), y2 = -Math.cos(ang) * hh * (1 - droop * .35), d;\n      if (stage === 'overdue') d = 'M' + t * 6 + ' 0 L' + (x2 * .5 - 2) + ' ' + y2 * .5 + ' L' + (x2 * .55 + 3) + ' ' + (y2 * .56 - 2) + ' L' + x2 + ' ' + y2 + ' L' + (x2 * .5 + 4) + ' ' + (y2 * .5 + 5) + ' Z';\n      else d = 'M' + (t * 6 - 1.6) + ' 0 Q' + x2 * .3 + ' ' + y2 * .6 + ' ' + x2 + ' ' + y2 + ' Q' + (x2 * .5 + 3) + ' ' + y2 * .45 + ' ' + (t * 6 + 1.6) + ' 0 Z';\n      el('path', { d: d, fill: WEED[stage], opacity: stage === 'dried' ? .85 : 1, stroke: 'color-mix(in srgb,var(--cognis-text) 22%,transparent)', 'stroke-width': .5 }, s);\n    }\n    if (stage === 'overdue') {\n      el('circle', { cx: 0, cy: -h - 3, r: 4.2, fill: 'var(--cognis-critical)' }, s);\n      el('path', { d: 'M-3 -' + (h + 6) + ' L-5 -' + (h + 10) + ' M0 -' + (h + 7.5) + ' L0 -' + (h + 12) + ' M3 -' + (h + 6) + ' L5 -' + (h + 10), stroke: 'var(--cognis-critical)', 'stroke-width': 1.5, 'stroke-linecap': 'round' }, s);\n    }\n    return g;\n  }\n  function drawFlower(parent, kind, scale, count, delay) {\n    var k = kindOf[kind] || KINDS[2], petals = k[3], spread = k[4], rx = k[5];\n    var g = el('g', { transform: 'scale(' + scale * 1.3 + ')' }, parent);\n    el('ellipse', { rx: 10, ry: 3, fill: 'var(--cognis-text)', opacity: .2 }, g);\n    var s = el('g', { 'class': 'sway', style: 'animation-delay:-' + delay + 's' }, g);\n    el('circle', { cy: -30, r: spread * 1.25, fill: 'var(--cognis-surface)', opacity: .55 }, s);\n    var leaf = 'color-mix(in srgb,var(--cognis-positive) 70%,var(--cognis-surface))';\n    el('path', { d: 'M0 0Q-5 -9 0 -30 M-1 -8Q-12 -17 -11 -10Q-9 -6 -1 -8 M-1 -11Q11 -20 10 -13Q7 -9 -1 -11', fill: leaf, stroke: leaf, 'stroke-width': 2, 'stroke-linecap': 'round' }, s);\n    var head = el('g', { transform: 'translate(0 -30)', fill: hue(k[2]) }, s);\n    for (var i = 0; i < petals; i++) el('ellipse', { cy: -spread / 1.6, rx: rx, ry: spread / 1.45, transform: 'rotate(' + i * 360 / petals + ')', stroke: 'color-mix(in srgb,var(--cognis-text) 38%,transparent)', 'stroke-width': .7 }, head);\n    el('circle', { r: 4, fill: 'var(--cognis-warning)', stroke: 'var(--cognis-surface)', 'stroke-width': .8 }, head);\n    if (count) {\n      var bd = el('g', { transform: 'translate(12 -4)' }, g);\n      el('circle', { r: 8, fill: 'var(--cognis-surface)', stroke: hue(k[2]), 'stroke-width': 1.5 }, bd);\n      el('text', { 'text-anchor': 'middle', y: 3.5, 'font-size': 9.5, 'font-weight': 700, fill: 'var(--cognis-text)' }, bd).textContent = count;\n    }\n    return g;\n  }\n  function weekKey(day) {\n    var d = new Date(day + 'T00:00:00Z'), back = (d.getUTCDay() + 6) % 7;\n    d.setUTCDate(d.getUTCDate() - back);\n    return d.toISOString().slice(0, 10);\n  }\n  // The query already applies the legend's choices: what arrives is what is shown.\n  function visible() {\n    return {\n      f: rows.filter(function (r) { return r.type === 'flower'; }),\n      w: rows.filter(function (r) { return r.type !== 'flower'; }),\n    };\n  }\n  function layout() {\n    var v = visible(), flowers = v.f, weeds = v.w;\n    if (flowers.length > 90) {\n      var weeks = {};\n      flowers.forEach(function (r) { var k = weekKey(r.day); (weeks[k] = weeks[k] || []).push(r); });\n      flowers = Object.keys(weeks).sort().map(function (k) { var list = weeks[k]; return { id: 'w' + k, type: 'flower', gkind: list[0].gkind, bouquet: list.length, week: k, items: list.slice(0, 5), title: T.bouquet + ' ' + k }; });\n    }\n    var n = flowers.length, m = weeds.length;\n    var R = Math.max(2, Math.ceil(Math.sqrt(Math.max(n, m) * (m ? .85 : 1.3))));\n    var Cf = n ? Math.max(2, Math.ceil(n / R)) : 0, Cw = m ? Math.ceil(m / R) : 0, path = Cf && Cw ? 1 : 0, W = Cf + path + Cw;\n    return { flowers: flowers, weeds: weeds, R: R, Cf: Cf, Cw: Cw, path: path, W: W, total: n + m };\n  }\n  var P = 46;\n  function proj(i, j) { return [(i - j) * P, (i + j) * P / 2]; }\n  function pt(i, j) { var p = proj(i, j); return p[0] + ' ' + p[1]; }\n  function draw() {\n    var svg = $('scene');\n    svg.textContent = '';\n    plants = [];\n    var L = layout(), W = L.W, R = L.R;\n    var count = visible();\n    $('sum').textContent = T.shown + ': ' + rows.length;\n    $('empty').hidden = !!W;\n    $('empty').textContent = T.empty;\n    if (!W) { renderLegend(); return; }\n    var bw = (W + R) * P, bh = (W + R) * P / 2 + 80, fit = Math.min(2.1, (box.w - 40) / bw, (box.h - 30) / bh);\n    var root = el('g', { id: 'root' }, svg);\n    var sun = el('g', { 'class': 'sun', transform: 'translate(' + (box.w - 196) + ' 58)', 'aria-hidden': 'true' }, svg);\n    el('circle', { r: 30, fill: 'var(--cognis-warning)', opacity: .16 }, sun);\n    el('circle', { r: 21, fill: 'var(--cognis-warning)', opacity: .28 }, sun);\n    el('circle', { r: 14, fill: 'var(--cognis-warning)' }, sun);\n    var cloud = el('g', { 'class': 'cloud', transform: 'translate(' + box.w * .28 + ' 78)', opacity: .5, 'aria-hidden': 'true' }, svg);\n    el('ellipse', { rx: 46, ry: 11, fill: 'var(--cognis-surface)' }, cloud);\n    el('ellipse', { cx: -14, cy: -8, rx: 22, ry: 11, fill: 'var(--cognis-surface)' }, cloud);\n    el('ellipse', { cx: 14, cy: -9, rx: 17, ry: 9, fill: 'var(--cognis-surface)' }, cloud);\n    var inner = el('g', {}, root);\n    var T3 = 12, a = pt(0, 0), b = pt(W, 0), c = pt(W, R), d = pt(0, R);\n    var cp = proj(W, R), dp = proj(0, R), bp = proj(W, 0);\n    el('path', { d: 'M' + d + 'L' + c + 'L' + cp[0] + ' ' + (cp[1] + T3) + 'L' + dp[0] + ' ' + (dp[1] + T3) + 'Z', fill: 'color-mix(in srgb,var(--cognis-text) 40%,var(--cognis-surface))' }, inner);\n    el('path', { d: 'M' + c + 'L' + b + 'L' + bp[0] + ' ' + (bp[1] + T3) + 'L' + cp[0] + ' ' + (cp[1] + T3) + 'Z', fill: 'color-mix(in srgb,var(--cognis-text) 28%,var(--cognis-surface))' }, inner);\n    el('path', { d: 'M' + d + 'L' + c + 'L' + b + 'L' + a + 'Z', fill: 'none', stroke: 'color-mix(in srgb,var(--cognis-text) 40%,transparent)', 'stroke-width': 1.2, 'stroke-linejoin': 'round' }, inner);\n    var bed = function (i0, i1, fill) { el('path', { d: 'M' + pt(i0, 0) + 'L' + pt(i1, 0) + 'L' + pt(i1, R) + 'L' + pt(i0, R) + 'Z', fill: fill }, inner); };\n    if (L.Cf) bed(0, L.Cf, 'color-mix(in srgb,var(--cognis-positive) 58%,var(--cognis-surface))');\n    if (L.path) bed(L.Cf, L.Cf + 1, 'color-mix(in srgb,var(--cognis-text) 20%,var(--cognis-surface))');\n    if (L.Cw) bed(L.Cf + L.path, W, 'color-mix(in srgb,var(--cognis-warning) 38%,color-mix(in srgb,var(--cognis-text) 8%,var(--cognis-surface)))');\n    for (var i = 1; i < W; i++) el('path', { d: 'M' + pt(i, 0) + 'L' + pt(i, R), stroke: 'var(--cognis-text)', 'stroke-opacity': .07, fill: 'none' }, inner);\n    for (var j = 1; j < R; j++) el('path', { d: 'M' + pt(0, j) + 'L' + pt(W, j), stroke: 'var(--cognis-text)', 'stroke-opacity': .07, fill: 'none' }, inner);\n    var cells = function (i0, cols) {\n      var out = [];\n      for (var x = 0; x < cols; x++) for (var y = 0; y < R; y++) out.push([i0 + x, y]);\n      return out.sort(function (p, q) { return (q[0] + q[1]) - (p[0] + p[1]) || Math.abs(p[0] - p[1]) - Math.abs(q[0] - q[1]); });\n    };\n    var place = function (list, i0, cols, type) {\n      var cs = cells(i0, cols), step = list.length ? cs.length / list.length : 1;\n      return list.map(function (item, k) {\n        var cell = cs[Math.min(cs.length - 1, Math.floor(k * step))], h = ((k + 1) * 2654435761 % 4294967296) / 4294967296;\n        return { item: item, type: type, i: cell[0] + .5 + (h - .5) * .3, j: cell[1] + .5 + (((h * 7) % 1) - .5) * .3, h: h };\n      });\n    };\n    var all = place(L.flowers, 0, L.Cf, 'f').concat(place(L.weeds, L.Cf + L.path, L.Cw, 'w')).sort(function (p, q) { return (p.i + p.j) - (q.i + q.j); });\n    var sc = Math.max(.7, Math.min(1.9, L.total <= 6 ? 1.9 : 1.55 - L.total / 160)) * (box.w < 500 ? 1.3 : 1);\n    var phone = box.w < 500, hit = phone ? 24 : 18;\n    all.forEach(function (p) {\n      var xy = proj(p.i, p.j), item = p.item, delay = (p.h * 5.5).toFixed(2);\n      var g = el('g', { transform: 'translate(' + xy[0] + ' ' + xy[1] + ')', 'class': 'plant', tabindex: 0, role: 'button', 'aria-pressed': picked === item.id ? 'true' : 'false', 'data-id': item.id }, inner);\n      el('circle', { cx: 0, cy: -16 * sc, r: hit * sc, fill: 'transparent' }, g);\n      if (p.type === 'f') drawFlower(g, item.gkind, sc * (item.bouquet ? 1.15 : 1), item.bouquet || 0, delay);\n      else {\n        drawWeed(g, stageOf(item), sc, delay);\n        el('circle', { cx: -12 * sc, cy: -2, r: 4.2, fill: hue((kindOf[item.gkind] || KINDS[2])[2]), stroke: 'var(--cognis-surface)', 'stroke-width': 1.5 }, g);\n      }\n      el('ellipse', { 'class': 'ring', cx: 0, cy: -16 * sc, rx: 22 * sc, ry: 26 * sc, fill: 'none', stroke: 'var(--cognis-text)', 'stroke-width': 1.6, 'stroke-dasharray': '4 3' }, g);\n      g.setAttribute('aria-label', (p.type === 'f' ? T.flower : T.weed) + ': ' + (item.title || ''));\n      g.addEventListener('click', function (e) { e.stopPropagation(); pick(item, p.type === 'f' ? 'flower' : 'weed'); });\n      g.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(item, p.type === 'f' ? 'flower' : 'weed'); } });\n      plants.push(g);\n    });\n    root.setAttribute('transform', 'translate(' + (box.w / 2 - (-L.R * P + bw / 2) * fit * zoom + tx) + ' ' + (box.h / 2 - (-62 + bh / 2) * fit * zoom + ty + 18) + ') scale(' + fit * zoom + ')');\n    svg.classList.toggle('zoomed', zoom > 1);\n    renderLegend();\n  }\n  function pick(item, type) {\n    picked = item.id;\n    var k = kindOf[item.gkind] || KINDS[2];\n    $('pt').style.setProperty('--k', hue(k[2]));\n    $('pt').innerHTML = svgIcon(k[1], 16);\n    $('ptitle').textContent = item.title || '';\n    var u = T.unit, meta;\n    if (item.bouquet) meta = T.flower + ' · ' + T['k-' + item.gkind] + ' · ' + item.bouquet;\n    else if (type === 'flower') meta = T.flower + ' · ' + T['k-' + item.gkind] + ' · ' + T.bloomed + ' ' + item.at;\n    else meta = T.weed + ' · ' + T['k-' + item.gkind] + ' · ' + T.openfor + ' ' + item.age + ' ' + u + (item.over > 0 ? ' · ' + T.overby + ' ' + item.over + ' ' + u : '');\n    $('pmeta').textContent = meta;\n    var body = $('pbody');\n    body.textContent = '';\n    if (item.bouquet) {\n      var ul = document.createElement('ul');\n      item.items.forEach(function (r) { var li = document.createElement('li'); li.textContent = r.title; ul.appendChild(li); });\n      body.appendChild(ul);\n    }\n    var acts = $('pacts');\n    acts.textContent = '';\n    if (type === 'weed') {\n      var can = cognis.canAct && cognis.actions && cognis.actions.done;\n      [['done', T.done, true], ['snooze', T.snooze, false]].forEach(function (a) {\n        var bt = document.createElement('button');\n        bt.type = 'button'; bt.className = 'act' + (a[2] ? ' p' : ''); bt.textContent = a[1]; bt.disabled = !can;\n        bt.addEventListener('click', function () {\n          bt.disabled = true;\n          cognis.runAction(a[0], a[0] === 'snooze' ? { id: item.id, days: 1 } : { id: item.id }).catch(function (e) { $('pmeta').textContent = String(e && e.message || e); bt.disabled = false; });\n        });\n        acts.appendChild(bt);\n      });\n    }\n    $('pick').hidden = false;\n    draw();\n  }\n  function closePick() { picked = null; $('pick').hidden = true; draw(); }\n  function renderLegend() {\n    var n = {};\n    legendRows.forEach(function (r) { n[r.grp + ':' + r.key] = r.n; });\n    var check = svgIcon('check', 14);\n    var row = function (id, level, lead, label, small, count) {\n      var off = !!hidden[id];\n      return '<button class=\"li ' + level + (count ? '' : ' zero') + '\" type=\"button\" data-hide=\"' + id + '\" aria-pressed=\"' + !off + '\">' + lead +\n        '<span class=\"lab\"><span>' + label + '</span>' + (small ? '<small>' + small + '</small>' : '') + '</span><span class=\"num\">' + count + '</span><span class=\"box\">' + check + '</span></button>';\n    };\n    var html = '<div class=\"lg\"><h3>' + T.lshow + '</h3>' +\n      row('flowers', 'top', '<span class=\"tile\" style=\"--k:var(--cognis-positive)\">' + svgIcon('flower-2', 16) + '</span>', T.flowers, '', n['master:flowers'] || 0) +\n      row('weeds', 'top', '<span class=\"tile\" style=\"--k:var(--cognis-warning)\">' + svgIcon('sprout', 16) + '</span>', T.weeds, '', n['master:weeds'] || 0) + '</div>';\n    html += '<div class=\"lg\"><h3>' + T.lkinds + '</h3>';\n    KINDS.forEach(function (k) {\n      html += row(k[0], 'sub', '<span class=\"tile\" style=\"--k:' + hue(k[2]) + '\">' + svgIcon(k[1], 16) + '</span>', T['k-' + k[0]], '', n['kind:' + k[0]] || 0);\n    });\n    html += '</div><div class=\"lg\"><h3>' + T.lstages + '</h3>';\n    STAGES.forEach(function (st) {\n      var mini = '<svg width=\"30\" height=\"34\" viewBox=\"-15 -36 30 40\" aria-hidden=\"true\" id=\"sw-' + st + '\"></svg>';\n      html += row(st, 'sub', '<span class=\"sw\">' + mini + '</span>', T['s-' + st], T['d-' + st], n['stage:' + st] || 0);\n    });\n    html += '</div><p class=\"hint\">' + T.hint + '</p>';\n    $('legend').innerHTML = html;\n    STAGES.forEach(function (st) { drawWeed($('sw-' + st), st, .8, 0); });\n    Array.prototype.forEach.call($('legend').querySelectorAll('[data-hide]'), function (b) { b.addEventListener('click', function () { toggle(b.getAttribute('data-hide')); }); });\n  }\n  function toggle(id) {\n    hidden[id] = !hidden[id];\n    var list = Object.keys(hidden).filter(function (k) { return hidden[k]; });\n    draw();\n    cognis.setParam('garden_hide', list).catch(function () {});\n  }\n  function syncHidden() {\n    var list = (cognis.params && cognis.params.garden_hide) || [];\n    hidden = {};\n    list.forEach(function (k) { hidden[k] = true; });\n  }\n  $('legend').setAttribute('aria-label', T.legend);\n  $('zi').setAttribute('aria-label', T.zin); $('zo').setAttribute('aria-label', T.zout); $('zr').setAttribute('aria-label', T.reset); $('x').setAttribute('aria-label', T.close);\n  $('zi').addEventListener('click', function () { zoom = Math.min(4, zoom * 1.4); draw(); });\n  $('zo').addEventListener('click', function () { zoom = Math.max(1, zoom / 1.4); if (zoom === 1) tx = ty = 0; draw(); });\n  $('zr').addEventListener('click', function () { zoom = 1; tx = ty = 0; draw(); });\n  $('x').addEventListener('click', closePick);\n  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && picked) closePick(); });\n  var drag = null;\n  $('scene').addEventListener('pointerdown', function (e) { if (zoom > 1) { drag = { x: e.clientX, y: e.clientY, tx: tx, ty: ty }; $('scene').setPointerCapture(e.pointerId); } });\n  $('scene').addEventListener('pointermove', function (e) { if (drag) { tx = drag.tx + e.clientX - drag.x; ty = drag.ty + e.clientY - drag.y; draw(); } });\n  $('scene').addEventListener('pointerup', function () { drag = null; });\n  $('scene').addEventListener('click', function () { if (picked) closePick(); });\n  new ResizeObserver(function (entries) {\n    var r = entries[0].contentRect;\n    if (r.width && Math.abs(r.width - box.w) + Math.abs(r.height - box.h) > 1) { box = { w: r.width, h: r.height }; draw(); }\n  }).observe($('stage'));\n  cognis.on('data', function (data) { rows = (data && data.plants) || []; legendRows = (data && data.legend) || []; syncHidden(); draw(); });\n  cognis.on('params', function () { syncHidden(); draw(); });\n})();\n</script>\n"
         },
-        {"type": "key_value", "variant": "summary", "items": {"query": "WITH days AS (SELECT timezone('${timezone}', closed_at)::DATE AS day, count(*) AS n FROM journal.items WHERE state = 'done' AND kind IN ('commitment', 'decision', 'deadline', 'reminder', 'waiting_for', 'prep', 'work', 'handoff') AND closed_at <= now() GROUP BY day), clock AS (SELECT timezone('${timezone}', now()) AS local_now), period AS (SELECT day, n FROM days, clock WHERE day >= date_trunc($garden_period, local_now)::DATE), runs AS (SELECT day - row_number() OVER (ORDER BY day)::INTEGER AS run FROM days, clock WHERE day >= local_now::DATE - 364), stats AS (SELECT coalesce((SELECT sum(n) FROM period), 0) AS bloomed, (SELECT strftime(day, '${q:fmt_date}') || ' · ' || n FROM period ORDER BY n DESC, day DESC LIMIT 1) AS best_day, coalesce((SELECT max(n) FROM (SELECT count(*) AS n FROM runs GROUP BY run)), 0) AS streak) SELECT label, value FROM stats, LATERAL (VALUES (1, '${q:garden_bloomed}', bloomed::VARCHAR), (2, '${q:garden_best_day}', coalesce(best_day, '—')), (3, '${q:garden_streak}', streak::VARCHAR)) AS summary(position, label, value) ORDER BY position"}},
-        {"type": "data_table", "title": "${t:garden_list}", "row_key": "id",
-          "rows": {"query": "WITH finished AS (SELECT id, title, notes, closed_at, strftime(timezone('${timezone}', closed_at), '${q:fmt_datetime}') AS finished_label, CASE kind WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'decision' THEN '${q:kind_decision}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'waiting_for' THEN '${q:agent_kind_waiting}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' END AS kind_label, coalesce((SELECT max(e.actor) FROM journal.events e WHERE e.item_id = i.id AND e.ts = i.closed_at AND e.action = 'close'), updated_by) AS actor FROM journal.items i WHERE state = 'done' AND kind IN ('commitment', 'decision', 'deadline', 'reminder', 'waiting_for', 'prep', 'work', 'handoff') AND closed_at <= now() AND timezone('${timezone}', closed_at) >= date_trunc($garden_period, timezone('${timezone}', now()))) SELECT id, finished_label, kind_label, title, CASE WHEN actor LIKE 'user:%' THEN '${q:you}' ELSE actor END AS closed_by FROM finished WHERE contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search)) OR contains(lower(finished_label), lower($search)) ORDER BY closed_at DESC, id LIMIT 200"},
+        {
+          "type": "data_table",
+          "title": "${t:garden_weeds_list}",
+          "icon": "alert",
+          "color": "orange",
+          "count": true,
+          "hide_when_empty": true,
+          "layout": "list",
+          "expandable": true,
+          "row_key": "id",
+          "title_column": "text",
+          "status_column": "marker",
+          "tone_column": "tone",
+          "icon_column": "kind_icon",
+          "color_column": "kind_hue",
+          "icon_label_column": "kind_label",
+          "rows": {
+            "query": "WITH gi AS (SELECT *, CASE kind WHEN 'work' THEN 'commitment' WHEN 'handoff' THEN 'commitment' ELSE kind END AS gkind, CAST(timezone('${timezone}', due_at) AS DATE) AS due_day, CAST(timezone('${timezone}', now()) AS DATE) AS today, date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) AS age FROM journal.items WHERE kind IN ('commitment', 'decision', 'deadline', 'reminder', 'waiting_for', 'prep', 'work', 'handoff') AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) AND (len($agent) = 0 OR created_by IN (SELECT unnest($agent)) OR agent_id IN (SELECT unnest($agent)))), g AS (SELECT gi.*, 'flower' AS type, CAST(NULL AS VARCHAR) AS stage FROM gi WHERE state = 'done' AND closed_at <= now() AND timezone('${timezone}', closed_at) >= (date_trunc('day', timezone('${timezone}', now())) - to_days(CAST(CASE $period WHEN 'day' THEN 0 WHEN 'week' THEN 6 WHEN 'month' THEN 29 ELSE 364 END AS INTEGER))) UNION ALL SELECT gi.*, 'weed', CASE WHEN due_day < today THEN 'overdue' WHEN age < 3 THEN 'fresh' WHEN age < 7 THEN 'growing' WHEN age < 14 THEN 'overgrown' ELSE 'dried' END FROM gi WHERE state NOT IN ('done', 'dropped')), f AS (SELECT g.*, (len($garden_hide) > 0 AND gkind IN (SELECT unnest($garden_hide))) AS kind_off, coalesce((len($garden_hide) > 0 AND stage IN (SELECT unnest($garden_hide))), false) AS stage_off, (len($garden_hide) > 0 AND 'flowers' IN (SELECT unnest($garden_hide))) AS flowers_off, (len($garden_hide) > 0 AND 'weeds' IN (SELECT unnest($garden_hide))) AS weeds_off FROM g) SELECT id, title AS text, CASE WHEN stage = 'overdue' THEN '${q:marker_overdue}' || ' ' || date_diff('day', due_day, today) || ' ${q:unit_day}' ELSE '${q:marker_open}' || ' ' || age || ' ${q:unit_day}' END AS marker, CASE stage WHEN 'overdue' THEN 'critical' WHEN 'dried' THEN 'warning' ELSE '' END AS tone, CASE gkind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'waiting_for' THEN '${q:kind_waiting_for}' WHEN 'event' THEN '${q:kind_event}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'crew_health' THEN '${q:kind_health}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' ELSE '${q:kind_other}' END AS kind_label, CASE gkind WHEN 'decision' THEN 'scale' WHEN 'deadline' THEN 'alert' WHEN 'commitment' THEN 'handshake' WHEN 'reminder' THEN 'bell' WHEN 'waiting_for' THEN 'hourglass' WHEN 'event' THEN 'calendar' WHEN 'prep' THEN 'flag' WHEN 'watch_hit' THEN 'eye' WHEN 'crew_health' THEN 'activity' WHEN 'work' THEN 'handshake' WHEN 'handoff' THEN 'handshake' ELSE 'info' END AS kind_icon, CASE gkind WHEN 'decision' THEN 'violet' WHEN 'deadline' THEN 'rose' WHEN 'commitment' THEN 'teal' WHEN 'reminder' THEN 'amber' WHEN 'waiting_for' THEN 'blue' WHEN 'event' THEN 'sky' WHEN 'prep' THEN 'cyan' WHEN 'watch_hit' THEN 'indigo' WHEN 'crew_health' THEN 'slate' WHEN 'work' THEN 'teal' WHEN 'handoff' THEN 'teal' ELSE 'gray' END AS kind_hue, CASE WHEN created_by LIKE 'user:%' THEN '${q:you}' ELSE created_by END AS by, strftime(timezone('${timezone}', created_at), '${q:fmt_date}') AS since, coalesce(notes, '') AS notes FROM f WHERE type = 'weed' AND ((type = 'flower' AND NOT flowers_off AND NOT kind_off) OR (type = 'weed' AND NOT weeds_off AND NOT kind_off AND NOT stage_off)) ORDER BY CASE stage WHEN 'overdue' THEN 0 WHEN 'dried' THEN 1 WHEN 'overgrown' THEN 2 WHEN 'growing' THEN 3 ELSE 4 END, age DESC, id LIMIT 1000"
+          },
           "columns": [
-            {"key": "finished_label", "label": "${t:col_when}", "priority": 1},
-            {"key": "kind_label", "label": "${t:col_kind}", "priority": 2},
-            {"key": "title", "label": "${t:col_what}", "max_width": 70, "priority": 1},
-            {"key": "closed_by", "label": "${t:col_by}", "max_width": 24, "priority": 2}
-          ]}
+            {
+              "key": "text",
+              "label": "${t:col_what}"
+            },
+            {
+              "key": "marker",
+              "label": "${t:col_status}"
+            },
+            {
+              "key": "kind_label",
+              "label": "${t:col_kind}"
+            },
+            {
+              "key": "by",
+              "label": "${t:col_added_by}"
+            },
+            {
+              "key": "since",
+              "label": "${t:col_since}"
+            },
+            {
+              "key": "notes",
+              "label": "${t:col_details}"
+            }
+          ],
+          "row_actions": [
+            {
+              "run": "done",
+              "label": "${t:action_done}",
+              "icon": "check",
+              "inputs": {
+                "id": "id"
+              }
+            },
+            {
+              "run": "snooze",
+              "label": "${t:action_snooze}",
+              "icon": "clock",
+              "inputs": {
+                "id": "id"
+              }
+            }
+          ]
+        },
+        {
+          "type": "data_table",
+          "title": "${t:garden_list}",
+          "icon": "flower",
+          "color": "green",
+          "count": true,
+          "hide_when_empty": true,
+          "layout": "list",
+          "expandable": true,
+          "row_key": "id",
+          "title_column": "text",
+          "status_column": "marker",
+          "tone_column": "tone",
+          "icon_column": "kind_icon",
+          "color_column": "kind_hue",
+          "icon_label_column": "kind_label",
+          "rows": {
+            "query": "WITH gi AS (SELECT *, CASE kind WHEN 'work' THEN 'commitment' WHEN 'handoff' THEN 'commitment' ELSE kind END AS gkind, CAST(timezone('${timezone}', due_at) AS DATE) AS due_day, CAST(timezone('${timezone}', now()) AS DATE) AS today, date_diff('day', CAST(timezone('${timezone}', created_at) AS DATE), CAST(timezone('${timezone}', now()) AS DATE)) AS age FROM journal.items WHERE kind IN ('commitment', 'decision', 'deadline', 'reminder', 'waiting_for', 'prep', 'work', 'handoff') AND (contains(lower(title), lower($search)) OR contains(lower(coalesce(notes, '')), lower($search))) AND (len($agent) = 0 OR created_by IN (SELECT unnest($agent)) OR agent_id IN (SELECT unnest($agent)))), g AS (SELECT gi.*, 'flower' AS type, CAST(NULL AS VARCHAR) AS stage FROM gi WHERE state = 'done' AND closed_at <= now() AND timezone('${timezone}', closed_at) >= (date_trunc('day', timezone('${timezone}', now())) - to_days(CAST(CASE $period WHEN 'day' THEN 0 WHEN 'week' THEN 6 WHEN 'month' THEN 29 ELSE 364 END AS INTEGER))) UNION ALL SELECT gi.*, 'weed', CASE WHEN due_day < today THEN 'overdue' WHEN age < 3 THEN 'fresh' WHEN age < 7 THEN 'growing' WHEN age < 14 THEN 'overgrown' ELSE 'dried' END FROM gi WHERE state NOT IN ('done', 'dropped')), f AS (SELECT g.*, (len($garden_hide) > 0 AND gkind IN (SELECT unnest($garden_hide))) AS kind_off, coalesce((len($garden_hide) > 0 AND stage IN (SELECT unnest($garden_hide))), false) AS stage_off, (len($garden_hide) > 0 AND 'flowers' IN (SELECT unnest($garden_hide))) AS flowers_off, (len($garden_hide) > 0 AND 'weeds' IN (SELECT unnest($garden_hide))) AS weeds_off FROM g) SELECT id, title AS text, strftime(timezone('${timezone}', closed_at), '${q:fmt_datetime}') AS marker, 'positive' AS tone, CASE gkind WHEN 'decision' THEN '${q:kind_decision}' WHEN 'reminder' THEN '${q:kind_reminder}' WHEN 'commitment' THEN '${q:kind_commitment}' WHEN 'deadline' THEN '${q:kind_deadline}' WHEN 'waiting_for' THEN '${q:kind_waiting_for}' WHEN 'event' THEN '${q:kind_event}' WHEN 'prep' THEN '${q:kind_prep}' WHEN 'watch_hit' THEN '${q:kind_watch_hit}' WHEN 'crew_health' THEN '${q:kind_health}' WHEN 'work' THEN '${q:garden_kind_work}' WHEN 'handoff' THEN '${q:garden_kind_handoff}' ELSE '${q:kind_other}' END AS kind_label, CASE gkind WHEN 'decision' THEN 'scale' WHEN 'deadline' THEN 'alert' WHEN 'commitment' THEN 'handshake' WHEN 'reminder' THEN 'bell' WHEN 'waiting_for' THEN 'hourglass' WHEN 'event' THEN 'calendar' WHEN 'prep' THEN 'flag' WHEN 'watch_hit' THEN 'eye' WHEN 'crew_health' THEN 'activity' WHEN 'work' THEN 'handshake' WHEN 'handoff' THEN 'handshake' ELSE 'info' END AS kind_icon, CASE gkind WHEN 'decision' THEN 'violet' WHEN 'deadline' THEN 'rose' WHEN 'commitment' THEN 'teal' WHEN 'reminder' THEN 'amber' WHEN 'waiting_for' THEN 'blue' WHEN 'event' THEN 'sky' WHEN 'prep' THEN 'cyan' WHEN 'watch_hit' THEN 'indigo' WHEN 'crew_health' THEN 'slate' WHEN 'work' THEN 'teal' WHEN 'handoff' THEN 'teal' ELSE 'gray' END AS kind_hue, CASE WHEN closer LIKE 'user:%' THEN '${q:you}' ELSE closer END AS closed_by, coalesce(notes, '') AS notes FROM (SELECT f.*, coalesce((SELECT max(e.actor) FROM journal.events e WHERE e.item_id = f.id AND e.ts = f.closed_at AND e.action = 'close'), updated_by) AS closer FROM f WHERE type = 'flower' AND ((type = 'flower' AND NOT flowers_off AND NOT kind_off) OR (type = 'weed' AND NOT weeds_off AND NOT kind_off AND NOT stage_off))) AS shown ORDER BY closed_at DESC, id LIMIT 1000"
+          },
+          "columns": [
+            {
+              "key": "text",
+              "label": "${t:col_what}"
+            },
+            {
+              "key": "marker",
+              "label": "${t:col_when}"
+            },
+            {
+              "key": "kind_label",
+              "label": "${t:col_kind}"
+            },
+            {
+              "key": "closed_by",
+              "label": "${t:col_by}"
+            },
+            {
+              "key": "notes",
+              "label": "${t:col_details}"
+            }
+          ]
+        }
       ]
     }
   ]

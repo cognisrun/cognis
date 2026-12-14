@@ -27,9 +27,10 @@ from cognis.core.packages.manifest import (
     WorkflowSpec,
     _asset_paths,
     changelog_sections,
+    read_package_image,
     read_store_media,
 )
-from cognis.core.packages.planner import fill_template, set_pointer
+from cognis.core.packages.planner import fill_template, refuse_package_image_refs, set_pointer
 from cognis.core.packages.references import (
     literal_foreign_purposes,
     literal_id_paths,
@@ -152,6 +153,11 @@ def _check_manifest(
         except (OSError, ValueError, RecursionError) as exc:
             report._error(path, _message(exc))
 
+    for image in manifest.images:
+        try:
+            read_package_image(files, image, icon=image.name == manifest.icon_image)
+        except ValueError as exc:
+            report._error(image.path, str(exc))
     store = manifest.store
     if store is None:
         report._error(MANIFEST_FILENAME, "add a store listing with a tagline, category and icon")
@@ -327,14 +333,23 @@ def _check_rich(
     try:
         template = files.read_text(resource.template)
         bindings = evaluator.evaluate(resource.bindings, {}, static_only=True)
+        # Setup resolves ``pkg:<name>`` to the file it saves; any file ID will do here.
+        images = {image.name: "art_" + "0" * 32 for image in manifest.images}
+        svg_icon = None
+        if (icon := manifest.icon_image) is not None:
+            _, mime_type = read_package_image(files, manifest.image(icon), icon=True)
+            svg_icon = icon if mime_type == "image/svg+xml" else None
         for language in catalogs.tags:
-            document = fill_template(template, catalogs.text(language), bindings)
+            document = fill_template(
+                template, catalogs.text(language), bindings, images, header_only=svg_icon
+            )
             if isinstance(document, dict):
                 report.executable |= bool(document.get("actions"))
             for patch in resource.patches:
                 pointer = patch.get("path")
                 if patch.get("op") not in {"add", "replace"} or not isinstance(pointer, str):
                     raise ValueError("a Rich patch needs a path and an add or replace operation")
+                refuse_package_image_refs(patch.get("value"), f"patch {pointer}")
                 value = evaluator.evaluate(patch.get("value"), {}, static_only=True)
                 if pointer == "/actions" or pointer.startswith("/actions/"):
                     report.executable |= value is not None or isinstance(patch.get("value"), dict)

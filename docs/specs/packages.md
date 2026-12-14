@@ -75,7 +75,7 @@ the manifest are relative to that directory. Journal's package root is
   "requires_cognis": null,                      // reserved
   "skills": ["cognis-journal"],                 // skill IDs this package provides (v1: seeded system skills)
   "app": {                                      // optional; absent = skill-only package
-    "icon": {"name": "<icon-set name>"},       // or {"asset": "assets/icon.svg"}
+    "icon": {"name": "<icon-set name>"},       // or {"image": "<declared image name>"}
     "accent": "amber",
     "category": "work",
     "entry": "dashboard"                        // resource key of the document the tile opens
@@ -86,6 +86,7 @@ the manifest are relative to that directory. Journal's package root is
     "inputs": {"journal": {"title": "Existing journal", "x-cognis": "artifact"}},
     "config": { /* config key -> expression over matched live resources */ }
   },
+  "images": [{"name": "hero", "path": "images/hero.webp", "alt": "…"}], // optional, see Images
   "resources": [ /* ordered, see Resource kinds */ ],
   "badge": { /* optional "needs you" count, see Apps */ }
 }
@@ -188,13 +189,70 @@ renders exactly as on 0.24; the validator warns. This read is removed once the
 store republishes its apps with `locales/` and no setup is pinned to a labels
 release.
 
+**Images.** A package declares at most 32 `images`: `name` (`^[a-z][a-z0-9_]{0,47}$`,
+unique), `path` (a file directly under `images/`) and optional `alt`. The validator
+and the release loader read every file and decode it fully (every frame of an
+animated one): PNG, JPEG or WebP of at most 1.5 MiB, recognized by content, not by
+name. SVG is accepted only for the image `app.icon.image` names, at most 64 KiB
+before and after sanitizing (scripts, event handlers and external references
+removed); the sanitized bytes are what is saved. The icon's `alt`, or the app name
+without one, is its accessible name and must be at most 64 characters. A raster
+image must also fit the Rich media limits (at most 16384 px a side and 64
+million pixels), checked before it is decoded, so a release that validates never fails while it is applied.
+
+A Rich template names an image as the whole string `pkg:<name>`, and only in a
+media reference: `media.ref` of a `figure`, `hero`, `card` (also inside a
+`card_grid`) or `custom` block, a value of a custom block's `assets`, a query
+gallery's `fallback_image.ref` and `metadata.viewer_identity.icon.ref`. The
+reference is resolved in the template as written, before labels and bindings, so
+a value a person enters at setup is never read as one. A name the package does not
+declare, or `pkg:<name>` as any other whole value (text, alt, action input), is an
+invalid template; text that merely contains `pkg:` is left alone. Rich patches
+never resolve images, so a `pkg:<name>` value the package writes in a patch is
+refused as well; values a person enters at setup are never read as references. The SVG icon may
+appear only as the header icon, never in document content. Validation and every
+plan run the same check.
+
+Setup saves each image once as a file of the owner (purpose
+`<namespace>__package_images`, ledger kind `package_image`, resource key
+`image.<name>`) before any document, and replaces `pkg:<name>` with that file's
+exact `art_` revision, so published documents hold plain IDs and viewers and
+exports need nothing new. Every setup of a package shares that purpose, so it is
+never a viewing grant: a document's `image_purpose` or `document_purpose` that
+names it (or any purpose ending in `__package_images`) grants nothing, and a
+viewer loads a package image only through the exact revision the document's media
+manifest names. The plan shows `create`, `update` (the digest changed,
+or the exact revision the setup saved is gone: a new revision of the same file; a
+format change starts a new file) or `noop`. The entry document's digest includes
+which image the header shows, so choosing another icon updates it.
+The ledger's `detail.revisions` keeps every revision a setup saved, so a document
+revision that still shows an earlier picture stays in scope. Images are never
+deleted by the app: an update leaves the earlier revisions in place, and remove
+plans mark them `kept`, so uninstalling leaves them in the person's Library like
+the app's documents, and every document revision keeps showing the picture it
+was published with. Files a
+document shows are in use (media and custom assets are indexed as uses), so the
+Library refuses to trash them while a document revision shows them.
+
+`app.icon.image` sets the entry document's header icon
+(`metadata.viewer_identity.icon`) only when its template sets none. An app's
+document is wholly its template: a new revision never carries over an identity
+or icon an earlier release set, and reuses no media key whose file the setup no
+longer records. App tiles
+and the App page keep the store listing icon.
+
 **Rich publication from apply.** Today `write_artifact_document` routes Rich MIME
 to the deliverable writer, which requires a conversation, and Rich actions need an
 owner agent. Add one canonical function in the deliverable layer that publishes a
 Rich document authored by a human user with an explicitly named execution agent
 (`owner_agent_id`), validating that the user owns the agent and that the agent can
 read every declared data source. Do not impersonate a conversation. Apply grants
-the execution agent access to the journal before publishing.
+the execution agent access to the journal before publishing. Media and custom
+block assets of such a document may be only the exact image revisions the
+setup's ledger records (`own_files`), live files of the person; nothing else the
+person or the agent could read. Serving such a custom asset (author agent null,
+no conversation or task) checks the owner's live file and the document's
+declared assets.
 
 **Delete and remove.** A `remove` plan (and a resource no longer desired) does:
 schedules first (disabled, then deleted; tasks already running finish; claimed

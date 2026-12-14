@@ -845,7 +845,9 @@ When installed:
 If one device shows old messages or activity after recent history, open the
 conversation information panel (**ⓘ**), select **Session**, expand
 **Show context & runtime details**, and select **Download chat diagnostics**
-at the bottom while the problem is visible. The filename includes the conversation
+at the bottom while the problem is visible. In a child view, both the download
+and **Force refresh** apply to the displayed child timeline, not its parent.
+The filename includes the conversation
 identifier so captures from different conversations are easy to distinguish.
 In the native macOS app, this opens a save dialog so you can choose the file
 location. In a browser or installed PWA, it uses the browser's download handling.

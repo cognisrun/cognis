@@ -64,10 +64,13 @@ from cognis.core.content_lifecycle_rule_service import ContentLifecycleRuleServi
 from cognis.core.content_refs import (
     build_deliverable_public_url,
     continuation_scope_task_id,
+    current_revision_ref,
     deliverable_metadata_item,
     deliverable_mime_type,
+    document_revision_ref,
     get_accessible_deliverable_ref,
     is_deliverable_ref,
+    is_document_ref,
     record_deliverable_access,
 )
 from cognis.core.feedback.comment_links import create_comment_link
@@ -368,7 +371,8 @@ ARTIFACT_GET_METADATA_TOOL = ToolDefinition(
         "or artifact_list_recent when you need full stored metadata before reading a saved "
         "artifact. Call artifact_get_url when the user asks for a download URL or wants to view the content. "
         "Includes revision facts (lineage_id, revision, latest_artifact_id or "
-        "latest_deliverable_id, is_latest) and the revisions you may read."
+        "latest_deliverable_id, is_latest) and the revisions you may read. A document's "
+        "lineage_id is its stable ID: every artifact tool resolves it to the newest revision."
     ),
     parameters={
         "type": "object",
@@ -441,22 +445,27 @@ ARTIFACT_GET_CONTENT_TOOL = ToolDefinition(
     name="artifact_get_content",
     description=(
         "Read the exact text content of a saved artifact (art_*) or deliverable (dlv_*) with "
-        "its revision facts, without analysis. JSON content is returned parsed. An ID always "
-        "returns that exact revision; set latest=true to read the newest revision of the "
-        "document instead, for example by its stable lineage_id. Use this for configuration, "
-        "state, and checkpoints, including deterministic workflow steps. Binary content needs "
-        "artifact_read."
+        "its revision facts, without analysis. JSON content is returned parsed. The document's "
+        "stable ID (lineage_id) returns its newest revision; any other revision ID returns that "
+        "exact revision unless latest=true. Use revision to read one numbered revision. Use "
+        "this for configuration, state, and checkpoints, including deterministic workflow "
+        "steps. Binary content needs artifact_read."
     ),
     parameters={
         "type": "object",
         "properties": {
             "artifact_id": {
                 "type": "string",
-                "description": "art_ or dlv_ ID of any revision of the document.",
+                "description": "art_ or dlv_ ID of the document or of any of its revisions.",
             },
             "latest": {
                 "type": "boolean",
                 "description": "Return the newest revision of the document (default false).",
+            },
+            "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Return this revision number of the document instead.",
             },
         },
         "required": ["artifact_id"],
@@ -982,6 +991,12 @@ ARTIFACT_EVALUATED_TOOL_NAMES = frozenset(
     {"artifact_delete", "artifact_restore", DELIVERABLE_ACTION_RUN_TOOL.name}
 )
 
+# Tools that read a document: a document ID resolves to its live head.
+_MAX_REVISION = 2**31 - 1  # Revision numbers are 32-bit database integers.
+_DOCUMENT_READ_TOOLS = frozenset(
+    {"artifact_read", "artifact_get_metadata", "artifact_get_url", "artifact_get_content"}
+)
+
 ARTIFACT_LIFECYCLE_TOOLS = (
     ARTIFACT_DELETE_TOOL,
     ARTIFACT_RESTORE_TOOL,
@@ -1166,6 +1181,12 @@ async def handle_artifact_tool(
             return ToolResult(output="output_schema cannot be combined with query.", is_error=True)
     scope_task_id = continuation_scope_task_id(runtime_metadata)
     accessor_conversation_id, accessor_agent_id = _deliverable_accessor(runtime_metadata)
+    if arguments.get("revision") is not None and not is_document_ref(
+        str(arguments.get("artifact_id") or "").strip()
+    ):
+        return ToolResult(
+            output="revision applies only to artifact and deliverable IDs.", is_error=True
+        )
     if str(arguments.get("artifact_id") or "").startswith("drf_"):
         if tool_name == "artifact_read" and "output_schema" in arguments:
             return ToolResult(
@@ -1187,6 +1208,43 @@ async def handle_artifact_tool(
             current_model=current_model,
             current_provider_id=current_provider_id,
         )
+    if (
+        tool_name in _DOCUMENT_READ_TOOLS
+        and session_factory is not None
+        and user_email
+        and isinstance(arguments.get("artifact_id"), str)
+        and is_document_ref(arguments["artifact_id"].strip())
+    ):
+        from cognis.core.artifact_revisions import ContentActor
+
+        reader = ContentActor(
+            user_email,
+            accessor_agent_id,
+            accessor_conversation_id,
+            (runtime_metadata or {}).get("session_id"),
+        )
+        ref_id = arguments["artifact_id"].strip()
+        revision = arguments.get("revision")
+        async with session_factory() as db_session:
+            if tool_name == ARTIFACT_GET_CONTENT_TOOL.name and revision is not None:
+                if (
+                    not isinstance(revision, int)
+                    or isinstance(revision, bool)
+                    or not 1 <= revision <= _MAX_REVISION
+                ):
+                    return ToolResult(output="revision must be a positive integer.", is_error=True)
+                if arguments.get("latest") is True:
+                    return ToolResult(
+                        output="revision cannot be combined with latest.", is_error=True
+                    )
+                exact = await document_revision_ref(db_session, ref_id, revision, reader=reader)
+                if exact is None:
+                    return ToolResult(
+                        output=f"Revision {revision} of {ref_id} is not available.", is_error=True
+                    )
+            else:
+                exact = await current_revision_ref(db_session, ref_id)
+        arguments = {**arguments, "artifact_id": exact}
     # Tools always run as an agent. Human-owner access is reserved for HTTP routes.
     if (
         tool_name
@@ -4496,14 +4554,14 @@ async def _handle_artifact_copy(
     if owner_email is None or not accessor_agent_id:
         return ToolResult(output="Artifact access context is unavailable.", is_error=True)
     session_id = (runtime_metadata or {}).get("session_id")
-    source_id = str(arguments["source_artifact_id"])
+    actor = ContentActor(owner_email, accessor_agent_id, accessor_conversation_id, session_id)
+    async with session_factory() as db_session:
+        source_id = await current_revision_ref(db_session, str(arguments["source_artifact_id"]))
     try:
         row, view = await copy_artifact_document(
             session_factory=session_factory,
             artifact_store=artifact_store,
-            actor=ContentActor(
-                owner_email, accessor_agent_id, accessor_conversation_id, session_id
-            ),
+            actor=actor,
             source_artifact_id=source_id,
             purpose=str(arguments["purpose"]),
             source_tool_call_id=source_tool_call_id,

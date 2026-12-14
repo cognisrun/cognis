@@ -17,6 +17,7 @@ from cognis.core.agent_registry import AgentRegistry
 from cognis.core.artifact_access import artifact_authorized_for_conversation
 from cognis.core.artifact_revisions import ContentActor, write_artifact_document
 from cognis.core.audio_planning import spoken_word_count
+from cognis.core.content_refs import current_revision_ref
 from cognis.core.json_utils import extract_visible_text_from_response
 from cognis.core.speech_cache import SpeechGenerationClaim, shared_speech_generation
 from cognis.core.speech_models import SpeechPart, SpeechRequest, SpeechResponse
@@ -737,6 +738,8 @@ class SpeechService:
     ) -> Any:
         """Transcribe an authorized stored audio object; admins have no owner bypass."""
         async with self.sessions() as session:
+            if not actor.human:
+                artifact_id = await current_revision_ref(session, artifact_id)
             row = await get_artifact_record(session, artifact_id)
             if row is None or not artifact_row_is_live(row):
                 raise PermissionError("Audio artifact not found")

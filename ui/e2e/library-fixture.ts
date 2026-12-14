@@ -117,7 +117,7 @@ function storageFixture(section: string, params: URLSearchParams, catalog: Libra
   }) };
 }
 
-export async function installLibraryRoutes(page: Page, catalog = libraryCatalog) {
+export async function installLibraryRoutes(page: Pick<Page, 'route'>, catalog = libraryCatalog) {
   const favorites = new Set<string>();
   const key = (item: LibraryItem) => `${item.kind}:${item.lineage_id || item.id}`;
   const metadata = (item: LibraryItem) => ({ ...item, is_favorite: favorites.has(key(item)) });
@@ -209,7 +209,7 @@ export async function installLibraryRoutes(page: Page, catalog = libraryCatalog)
   await page.route('**/api/v1/artifacts/*/text-preview', (route) => route.fulfill({ json: { content: 'Library requirements\n\nKeep finished work easy to find.\nDistinguish user uploads from agent outputs.\nPreserve revision history and source permissions.', truncated: false } }));
 }
 
-export async function installLibraryFixture(page: Page) {
+export async function installLibraryFixture(page: Pick<Page, 'route' | 'routeWebSocket'>) {
   await installTaskCockpitFixture(page);
   await page.route('**/api/auth/me', (route) => route.fulfill({ json: { email: OWNER, name: 'Filip', role: 'user' } }));
   await page.routeWebSocket('**/api/ws', (socket) => {

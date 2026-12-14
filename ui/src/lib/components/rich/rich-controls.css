@@ -38,9 +38,19 @@
 .rich-data-table .detail-toggle { display: flex; }
 .rich-data-table .row-action-icon { display: inline-flex; align-items: center; justify-content: center; width: 1.5rem; height: 1.5rem; min-height: 1.5rem; padding: 0; vertical-align: middle; color: var(--rich-accent); }
 .rich-data-table .row-action-cell .row-action-submit.row-action-icon { width: 1.5rem; height: 1.5rem; min-height: 1.5rem; padding: 0; }
-@media (pointer: coarse) {
+/* A finger needs a 44px target (ui/DESIGN.md): on a phone and on any touch screen. A mouse keeps the dense table. */
+@media (max-width: 639.98px), (pointer: coarse) {
   .rich-data-table .detail-toggle .primitive-button,
   .rich-data-table .row-action-icon,
-  .rich-data-table .row-action-cell .row-action-submit.row-action-icon { width: 2.25rem; height: 2.25rem; min-height: 2.25rem; }
+  .rich-data-table .row-action-cell .row-action-submit.row-action-icon { width: 44px; height: 44px; min-height: 44px; }
+  /* At most two 44px actions per line, so the pinned column never covers a phone's table. */
+  .rich-data-table .row-action-cell { white-space: normal; }
+  .rich-data-table .row-action-cell .row-actions { flex-wrap: wrap; justify-content: center; max-width: calc(88px + .25rem); }
+  .rich-data-table .table-sort { min-height: 44px; min-width: 44px; justify-content: center; }
+  .rich-data-table .cell-link { min-height: 44px; min-width: 44px; }
+  /* A clipped link stays a block for its ellipsis; one 44px line centres its text. It keeps
+     the 44px floor over the clip's `min-width: 100%` (DataTableCell), and its column widens
+     to fit it (DataTableBlock). */
+  .rich-data-table td .cell-link.truncate { line-height: 44px; min-width: max(100%, 44px); }
 }
 .rich-data-table .primitive-badge { display: inline-flex; border: 1px solid var(--rich-border); border-radius: 9999px; padding: 0 .5rem; font-size: .75rem; line-height: 1.25rem; color: var(--rich-accent); }

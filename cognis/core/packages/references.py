@@ -279,6 +279,30 @@ def own_purpose(package_id: str, purpose: str) -> bool:
     )
 
 
+_PACKAGE_IMAGES_SUFFIX = "__package_images"
+
+
+def image_purpose(package_id: str) -> str:
+    """The file label of the images a package ships (``<namespace>__package_images``).
+
+    Every setup of a package shares this label, so it never grants access: documents
+    show the images by their exact file ID only (``is_package_image_purpose``). An ID
+    without a namespace of its own falls back to a plain ``package_image`` label."""
+    namespace = purpose_namespace(package_id)
+    if namespace is None or len(namespace) > 64 - len(_PACKAGE_IMAGES_SUFFIX):
+        return "package_image"
+    return f"{namespace}{_PACKAGE_IMAGES_SUFFIX}"
+
+
+def is_package_image_purpose(purpose: str) -> bool:
+    """Whether ``purpose`` is a label ``image_purpose`` gives package images.
+
+    Such a label is never a viewing grant (``image_purpose``/``document_purpose`` of a
+    Rich document): one setup's document would otherwise show another setup's images.
+    The suffix is reserved for this."""
+    return purpose == "package_image" or purpose.endswith(_PACKAGE_IMAGES_SUFFIX)
+
+
 # Keys whose value is a file label a Rich document grants its viewers (``image_purposes``,
 # ``document_purposes`` in deliverable_media).
 _GRANTED_PURPOSES = frozenset({"image_purpose", "document_purpose"})

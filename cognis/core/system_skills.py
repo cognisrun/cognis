@@ -433,6 +433,15 @@ only what the user asked for; never install it for the user on your own.
    `package_publish` report names a wrong publisher. The `CHANGELOG.md` needs a
    `## [x.y.z]` section for the version, and the version must be higher than
    every version already published under that `id`.
+   Pictures the app's documents show go in `images/` and are declared in the
+   manifest's `images` list (`name`, `path`, `alt`): PNG, JPEG or WebP up to
+   1.5 MiB, 16384 px a side and 64 million pixels. A Rich template names one as the whole value
+   `pkg:<name>`, only in a media reference: `media.ref` of a figure, hero, card or
+   custom block, a custom block's `assets` values, a gallery's
+   `fallback_image.ref` or `metadata.viewer_identity.icon.ref`; anywhere else it
+   is refused. Setup saves it as the user's file and fills in its exact ID. `app.icon` may be `{"image": "<name>"}`
+   (an SVG up to 64 KiB is allowed there only); it becomes the entry dashboard's
+   header icon when the template sets none. The store tile keeps `media/icon.svg`.
 2. Pack it: `python -m cognis.packages pack <folder>` writes
    `<id>-<version>.cognispkg`. `python -m cognis.packages validate <folder>`
    checks a folder without a database; it skips the publisher and version-order

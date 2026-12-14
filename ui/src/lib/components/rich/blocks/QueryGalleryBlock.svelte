@@ -1,7 +1,9 @@
 <script lang="ts">
   import ImageIcon from 'lucide-svelte/icons/image';
   import Button from '$lib/components/ui/Button.svelte';
-  import { blockTitle, richMediaDisplayUrl, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
+  import {
+    blockTitle, richMediaDisplayUrl, type RichBlock, type RichGalleryFallbackImage, type RichMediaUrlFor,
+  } from '$lib/rich-deliverable';
   import { statusTone } from '$lib/rich-value-tone';
   import { LIGHTBOX_LOAD_ERROR, lightboxOwner, type LightboxImage } from '../lightbox';
   import { getLiveContext, linkTarget } from '../live-data';
@@ -26,6 +28,12 @@
   const link = $derived(block.link && typeof block.link === 'object' && !Array.isArray(block.link)
     ? block.link as { param?: unknown; value?: unknown } : null);
   const title = $derived(blockTitle(block));
+  // The authored picture for rows without one (an authorized media key), else the icon placeholder.
+  const fallbackKey = $derived.by(() => {
+    const media = block.fallback_image as RichGalleryFallbackImage | null | undefined;
+    return media && typeof media === 'object' && typeof media.key === 'string' ? media.key : '';
+  });
+  const fallbackSrc = $derived(fallbackKey ? mediaUrlFor(fallbackKey) : '');
   // Only images the evaluation authorized have a media URL; anything else shows the placeholder.
   const cards = $derived.by((): Card[] => (Array.isArray(block.items) ? block.items : []).flatMap((row) => {
     if (!row || typeof row !== 'object') return [];
@@ -68,6 +76,9 @@
     {#if card.src && !failed[card.src]}
       <img src={richMediaDisplayUrl(card.src, 960)} alt="" loading="lazy" decoding="async"
         onerror={() => failed = { ...failed, [card.src]: true }} />
+    {:else if fallbackSrc && !failed[fallbackSrc]}
+      <img src={richMediaDisplayUrl(fallbackSrc, 960)} alt="" loading="lazy" decoding="async" data-gallery-fallback
+        onerror={() => failed = { ...failed, [fallbackSrc]: true }} />
     {:else}
       <span class="qg-placeholder" data-gallery-placeholder><ImageIcon size={32} aria-hidden="true" /></span>
     {/if}

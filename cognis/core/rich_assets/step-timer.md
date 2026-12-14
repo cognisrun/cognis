@@ -4,7 +4,8 @@ Use `step_timer` for a guided run through timed steps: a coffee brew, a recipe,
 a workout. The reader presses Start and sees the clock, the current step, what
 is next and, for a brew, the amount the scale should show. It needs no custom
 block. Exports and channels cannot run a timer; they print the steps as a
-numbered list with times and targets.
+numbered list with times and targets. When the timer is only one part of a
+custom view, see "a view that owns its timer" in the custom block guide.
 
 ```json
 {

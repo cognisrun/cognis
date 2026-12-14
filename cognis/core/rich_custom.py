@@ -11,7 +11,7 @@ when the view asks for it.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from typing import Any
 
 from cognis.core.rich_sources import resolve_sources
@@ -127,6 +127,34 @@ async def _authorized_rows(
         raise CustomSourceUnavailable("artifact is not accessible to the author") from exc
 
 
+async def _owned_rows(
+    session_factory: Any,
+    artifact_ids: list[str],
+    *,
+    owner_email: str,
+    allowed: Collection[str] | None = None,
+) -> dict[str, Any]:
+    """Authorize exact revisions for a person authoring their own document: their own
+    files that any agent could still read (live, not expired), and at write time only
+    the ones the publisher vouches for (``allowed``)."""
+    from cognis.core.artifact_access import artifact_row_unavailable
+    from cognis.store.queries import get_artifact_record
+
+    rows: dict[str, Any] = {}
+    async with session_factory() as session:
+        for artifact_id in artifact_ids:
+            row = await get_artifact_record(session, artifact_id)
+            if (
+                (allowed is not None and artifact_id not in allowed)
+                or row is None
+                or row.owner_email != owner_email
+                or artifact_row_unavailable(row)
+            ):
+                raise CustomSourceUnavailable("artifact is not accessible to the author")
+            rows[artifact_id] = row
+    return rows
+
+
 async def _load_bytes(artifact_store: Any, row: Any) -> bytes:
     try:
         loaded = await artifact_store.async_load(row.namespace, row.object_id, row.filename)
@@ -215,10 +243,20 @@ async def authorize_custom_sources(
     owner_email: str,
     agent_id: str | None,
     conversation_id: str | None,
+    own_files: Collection[str] | None = None,
 ) -> None:
-    """Reject a write whose custom source or asset artifacts the author cannot publish."""
+    """Reject a write whose custom source or asset artifacts the author cannot publish.
+
+    ``own_files``: a person publishes their own document (no conversation); its assets
+    are exactly these files of theirs (an app's own pictures). Sources stay
+    authorized for ``agent_id``.
+    """
 
     async def authorized(artifact_ids: list[str]) -> dict[str, Any]:
+        if own_files is not None:
+            return await _owned_rows(
+                session_factory, artifact_ids, owner_email=owner_email, allowed=own_files
+            )
         return await _authorized_rows(
             session_factory,
             artifact_ids,
@@ -281,6 +319,16 @@ async def document_custom_asset(
     payload = getattr(row, "rich_payload", None) or {}
     if artifact_id not in {ref for ref, _path in custom_asset_artifacts(payload)}:
         raise CustomSourceUnavailable("the document declares no such custom asset")
+    if (
+        row.author_agent_id is None
+        and row.author_email == row.owner_email
+        and row.conversation_id is None
+        and row.step_run_id is None
+    ):
+        # The owner published this revision without a conversation or task (an app's
+        # document): its write admitted only files the publisher vouched for.
+        owned = await _owned_rows(session_factory, [artifact_id], owner_email=row.owner_email)
+        return await _asset_content(artifact_store, owned[artifact_id])
     asset = (
         await _authorized_rows(
             session_factory,

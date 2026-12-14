@@ -10,7 +10,7 @@ type RowCellValue = string | number | boolean;
 export interface TableRowAction {
   run: string;
   label?: string;
-  icon?: 'pencil' | 'trash' | 'play' | 'check' | 'plus' | 'copy' | 'archive';
+  icon?: 'pencil' | 'trash' | 'play' | 'check' | 'plus' | 'copy' | 'archive' | 'clock';
   /** Action input name -> row column whose value prefills it. */
   inputs?: Record<string, string>;
   when?: { column: string; equals?: RowCellValue; in?: RowCellValue[] };

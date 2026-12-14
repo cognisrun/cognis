@@ -732,6 +732,7 @@ import X from 'lucide-svelte/icons/x';
   let headerInfoConversationId: string | null = null;
   let focusedSessionId = $state<string | null>(null);
   let childView = $state<ChildView | null>(null);
+  let childChat = $state<{ diagnosticStore: () => ChatV2Store | null } | null>(null);
   let parentSurfaceWasHidden = false;
   let parentSurfaceScrollTop = 0;
   let parentSurfaceAnchor: ReturnType<typeof captureTimelineAnchor> = null;
@@ -12592,7 +12593,10 @@ import X from 'lucide-svelte/icons/x';
               {@const TimelineDiagnosticExport = inspectorPanels.TimelineDiagnosticExport}
               {@const SessionDetailsContent = inspectorPanels.SessionDetailsContent}
               {#snippet timelineDiagnosticsFooter()}
-                <TimelineDiagnosticExport clientState={chatV2Store.snapshot} visibleItems={chatV2Store.visibleItems} />
+                {@const target = childView ? childChat?.diagnosticStore() : chatV2Store}
+                {#if target && (!childView || target.snapshot.scopeKey === childViewScope(childView).key)}
+                  <TimelineDiagnosticExport clientState={target.snapshot} visibleItems={target.visibleItems} />
+                {/if}
               {/snippet}
               <SessionDetailsContent
                 detail={sessionInfo}
@@ -12618,7 +12622,7 @@ import X from 'lucide-svelte/icons/x';
                 onArchive={canManageInspectorConversationLifecycle ? archiveConversation : undefined}
                 onRestore={canManageInspectorConversationLifecycle ? restoreConversation : undefined}
                 onDelete={canManageInspectorConversationLifecycle ? deleteConversation : undefined}
-                runtimeDetailsFooter={!childView ? timelineDiagnosticsFooter : undefined}
+                runtimeDetailsFooter={timelineDiagnosticsFooter}
              />
             {:else}
             {#if narrativeText}
@@ -13630,6 +13634,7 @@ import X from 'lucide-svelte/icons/x';
             label="Loading child conversation…" onCancel={closeSubSessionPanel}>
           {#snippet children(loaded)}
           <loaded.default
+            bind:this={childChat}
             view={deferredChildView}
             node={deferredChildNode}
             agent={subSessionAgent() ?? null}

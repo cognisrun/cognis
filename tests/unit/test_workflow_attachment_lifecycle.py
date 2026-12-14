@@ -475,3 +475,96 @@ async def test_ordinary_reference_attachments_survive_step_persistence(
         run = await get_latest_step_run_for_task_step(db, task.task_id, "read")
     assert run.output["attachments"] == [ref]
     assert executor.tool_execute.return_value.attachments == [ref]
+
+
+@pytest.mark.asyncio
+async def test_value_ref_by_document_id_uses_newest_revision(
+    tmp_path, monkeypatch, artifact_workflow_database
+):
+    factory, engine, task, store, executor = await _publication_runtime(
+        tmp_path, monkeypatch, artifact_workflow_database
+    )
+    conversation, session, _ = engine._reuse_or_create_step_session.return_value
+    actor = ContentActor(
+        user_email=task.created_by,
+        agent_id=task.agent_id,
+        conversation_id=conversation.conversation_id,
+        session_id=session.session_id,
+    )
+    first, _ = await write_artifact_document(
+        session_factory=factory,
+        artifact_store=store,
+        actor=actor,
+        content=b"first",
+        filename="first.txt",
+        mime_type="text/plain",
+        kind="file",
+        purpose="artifact_publish",
+    )
+    second, _ = await write_artifact_document(
+        session_factory=factory,
+        artifact_store=store,
+        actor=actor,
+        content=b"second revision",
+        filename="second.txt",
+        mime_type="text/plain",
+        kind="file",
+        purpose="artifact_publish",
+        supersedes=first.artifact_id,
+    )
+    guardrails = engine._providers.guardrails
+    approved = guardrails.evaluate.return_value
+
+    async def publish_during_evaluation(*args, **kwargs):
+        # A newer revision published while guardrails evaluate must not reach dispatch.
+        await write_artifact_document(
+            session_factory=factory,
+            artifact_store=store,
+            actor=actor,
+            content=b"third, unevaluated",
+            filename="third.txt",
+            mime_type="text/plain",
+            kind="file",
+            purpose="artifact_publish",
+            supersedes=second.artifact_id,
+        )
+        guardrails.evaluate.side_effect = None
+        return approved
+
+    guardrails.evaluate.side_effect = publish_during_evaluation
+    registry = engine._resolve_step_runtime.return_value.tool_registry
+    registry.register(
+        RegisteredTool(
+            definition=NativeToolDefinition(
+                name="inspect_file",
+                description="Inspect a file by name and size.",
+                parameters={"type": "object"},
+                source=ToolSource(type="executor"),
+                read_only=True,
+            )
+        )
+    )
+    executor.tool_execute.side_effect = None
+    executor.tool_execute.return_value = ToolResult(output="ok")
+    workflow = Workflow(
+        workflow_id="wf-document-id-ref",
+        name="Document ID reference",
+        steps=[
+            StepDefinition(
+                name="inspect",
+                type="tool_call",
+                tool_call={
+                    "tool": "inspect_file",
+                    "args": {
+                        "name": f"$artifact:{first.artifact_id}.filename",
+                        "size": f"$artifact:{first.artifact_id}.size_bytes",
+                    },
+                },
+            ),
+        ],
+    )
+    result = await engine.execute_workflow(task, workflow)
+    assert result.status == TaskStatus.COMPLETED
+    call = executor.tool_execute.await_args.args[0]
+    assert guardrails.evaluate.side_effect is None  # the newer revision was published
+    assert call.arguments == {"name": "second.txt", "size": len(b"second revision")}

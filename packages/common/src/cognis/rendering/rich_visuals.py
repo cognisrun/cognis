@@ -94,6 +94,12 @@ RICH_ICON_SYMBOLS = {
     "place": "📍",
     "tree": "🌳",
     "flower": "✿",
+    "scale": "⚖",
+    "handshake": "🤝",
+    "hourglass": "⏳",
+    "bell": "🔔",
+    "flag": "⚑",
+    "eye": "👁",
 }
 
 

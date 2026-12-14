@@ -2973,6 +2973,50 @@ def test_pdf_data_table_image_column_embeds_only_manifest_images() -> None:
     assert requested == [key]
 
 
+@pytest.mark.parametrize("target", ["html", "pdf"])
+def test_a_query_gallery_export_shows_its_fallback_image_with_the_text(target: str) -> None:
+    # Exports never list a query gallery's rows; its declared picture stands in for them.
+    key = "media_" + "3" * 32
+    resolved = ResolvedMedia(
+        src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
+        mime_type="image/png",
+        filename="cup.png",
+    )
+    requested: list[str] = []
+
+    def resolver(reference: object, _target: object) -> ResolvedMedia:
+        requested.append(reference.ref_id)  # type: ignore[attr-defined]
+        return resolved
+
+    rendered = render_standalone_html(
+        _row(
+            rich_payload={
+                "media_manifest": {key: {"artifact_ref": "art_" + "3" * 32}},
+                "data_sources": {"brews": {"artifact": "art_" + "0" * 32}},
+                "blocks": [
+                    {
+                        "type": "gallery",
+                        "title": "Brews",
+                        "items": {"query": "SELECT id, image, title FROM brews"},
+                        "fallback": "Your brews, in the app.",
+                        "fallback_image": {"key": key, "alt": "An empty cup"},
+                    }
+                ],
+            }
+        ),
+        media_resolver=resolver,
+        render_target=target,
+    )
+    section = BeautifulSoup(rendered, "html.parser").select_one("section.block-gallery")
+
+    assert section is not None
+    assert [(img["src"], img["alt"]) for img in section.select("img")] == [
+        (resolved.src, "An empty cup")
+    ]
+    assert "Your brews, in the app." in section.get_text()
+    assert requested == [key]
+
+
 def test_standalone_html_accordion_item_summary_is_shown_once_as_inline_label() -> None:
     """Regression guard: extending the shared content fallback to include
     `summary` must not cause accordion/tabs items (which already show

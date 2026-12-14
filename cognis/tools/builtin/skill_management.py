@@ -8,7 +8,7 @@ All mutation operations are non-bypassable (Intaris evaluates them).
 from __future__ import annotations
 
 import base64
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cognis.logging import get_logger
 from cognis.models.skill import (
@@ -39,6 +39,9 @@ from cognis.tools.skill_service import (
     validate_authored_skill_tools,
 )
 from cognis.tools.skills import skill_tools_to_definitions
+
+if TYPE_CHECKING:
+    from cognis.core.artifact_revisions import ContentActor
 
 logger = get_logger(__name__)
 
@@ -825,6 +828,17 @@ async def handle_skill_management_tool(
             return await _handle_skill_get(
                 session_factory, user_email, arguments, agent_id=agent_id
             )
+        if tool_name in {"skill_write", "skill_patch", "skill_asset_write"}:
+            from cognis.core.artifact_revisions import ContentActor
+
+            try:
+                arguments = await _current_asset_sources(
+                    session_factory,
+                    arguments,
+                    ContentActor(user_email, current_agent_id, None, session_id),
+                )
+            except PermissionError as exc:
+                return ToolResult(output=str(exc), is_error=True)
         result = await _dispatch_skill_tool(
             tool_name,
             arguments,
@@ -852,6 +866,36 @@ async def handle_skill_management_tool(
             exc_info=True,
         )
         return ToolResult(output=f"Skill operation failed: {str(exc)[:500]}", is_error=True)
+
+
+async def _current_asset_sources(
+    session_factory: Any, arguments: dict[str, Any], reader: ContentActor
+) -> dict[str, Any]:
+    """Resolve asset ``source_artifact_id`` document IDs to their newest revision.
+
+    The asset service checks only ownership, so a newer revision must also be
+    readable by the acting agent. HTTP callers keep exact revisions.
+    """
+    from cognis.core.content_refs import readable_current_revision_ref
+
+    async def resolve(db: Any, item: Any) -> Any:
+        source = item.get("source_artifact_id") if isinstance(item, dict) else None
+        if not isinstance(source, str) or not source.strip():
+            return item
+        current = await readable_current_revision_ref(db, source.strip(), reader)
+        return {**item, "source_artifact_id": current}
+
+    assets = arguments.get("assets")
+    async with session_factory() as db:
+        updated: dict[str, Any] = dict(await resolve(db, arguments))
+        if isinstance(assets, list):
+            updated["assets"] = [await resolve(db, item) for item in assets]
+        elif isinstance(assets, dict) and isinstance(assets.get("upsert"), list):
+            updated["assets"] = {
+                **assets,
+                "upsert": [await resolve(db, item) for item in assets["upsert"]],
+            }
+    return updated
 
 
 _AGENT_SCOPED_SKILL_TOOLS = frozenset(

@@ -48,6 +48,18 @@ column keyed `status` is the badge, the row field `tone` (`positive`, `warning`,
 `critical`, `info`) colours it, and the other priority 1 and 2 columns become
 chips. Add `tone` to the query: `SELECT id, photo, name, status, tone, ...`.
 
+One list per kind that reads at a glance: a `list` layout with `"expandable": true`
+shows only each row's text (wrapped) and one marker (`status_column`); a tap opens
+the other columns as chips, long text as a paragraph and the `row_actions` as
+labelled buttons. Mark the kind with row fields `icon_column`, `color_column` (a
+hue token) and `icon_label_column` (the icon's text name), and head each block with
+`icon`, `color`, `"count": true` and `"hide_when_empty": true`. Order the rows in the
+query. Icon names: `activity`, `alert`, `arrow_up_right`, `bell`, `calendar`,
+`check`, `clock`, `external`, `eye`, `flag`, `flower`, `handshake`, `hourglass`,
+`image`, `info`, `people`, `place`, `scale`, `tree`, `trend_down`, `trend_up`.
+Row action icons add `clock` (snooze) to `pencil`, `trash`, `play`, `check`,
+`plus`, `copy`, `archive`.
+
 The first screen answers "does anything need me?": one `{"type": "callout",
 "variant": "focus", "tone": "warning", "title": "...", "content": "one line",
 "run": "<declared action>"}` (icon tile, title, one line, one button) or a calm
@@ -115,7 +127,8 @@ with `items` from a query: rows `image` (art_ ID or null), `title`, optional
 `caption`, `badge` and `tone`; `image_purpose` is required and grants images as
 for a column. `link` sets a text or single-select enum param (only rows whose
 value is a current option are tappable); without it a tap enlarges the picture.
-Exports show `fallback`:
+`fallback_image: {"ref": "art_…", "alt": "…"}` replaces the placeholder on rows
+without an image. Exports show `fallback`:
 `{"type":"gallery","title":"Cars","image_purpose":"car_picture","items":{"query":"SELECT id, photo AS image, name AS title, plate AS caption FROM garage.cars"},"link":{"param":"car","value":"id"},"empty":"No cars yet.","fallback":"Your cars."}`.
 A `data_table` column `link`, `map` and `calendar` accept the same params.
 Give inputs a human `label` (with diacritics), optional `description` and

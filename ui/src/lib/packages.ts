@@ -121,6 +121,7 @@ export function formatPlanValue(value: unknown): string {
 const kindLabels: Record<string, [string, string]> = {
   duckdb_artifact: ['Data', 'Data'], duckdb_rows: ['Settings', 'Settings'], artifact_grant: ['Agent access', 'Agent access'],
   workflow: ['Workflow', 'Workflows'], schedule: ['Schedule', 'Schedules'], rich_document: ['Dashboard', 'Dashboards'],
+  package_image: ['Picture', 'Pictures'],
 };
 export function kindLabel(kind: string, count = 1): string { return kindLabels[kind]?.[count === 1 ? 0 : 1] ?? kind; }
 
@@ -188,7 +189,8 @@ export const operationStatusLabels: Record<string, string> = { running: 'Running
 export function resourceHref(resource: Pick<PackageLedgerResource, 'kind' | 'resource_id'>): string | null {
   switch (resource.kind) {
     case 'rich_document': return libraryHref({ kind: 'deliverable', id: resource.resource_id });
-    case 'duckdb_artifact': return libraryHref({ kind: 'artifact', id: resource.resource_id });
+    case 'duckdb_artifact':
+    case 'package_image': return libraryHref({ kind: 'artifact', id: resource.resource_id });
     case 'schedule': return `/schedules/${encodeURIComponent(resource.resource_id)}`;
     default: return null;
   }

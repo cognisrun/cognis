@@ -54,7 +54,7 @@
     const options = { ancestors: Number(block.ancestors ?? 3), descendants: Number(block.descendants ?? 2) };
     if (!compact) return layoutTree(graph, focus, options, metrics);
     const two = layoutTree(graph, focus, { ...options, ancestors: Math.min(2, options.ancestors) }, metrics);
-    const fits = (two.frame.right - two.frame.left + 32) * PHONE_SCALE <= free.right - free.left;
+    const fits = (two.frame.right - two.frame.left + 2 * FIT_MARGIN) * PHONE_SCALE <= free.right - free.left;
     return fits || options.ancestors < 2 ? two : layoutTree(graph, focus, { ...options, ancestors: 1 }, metrics);
   });
   const W = $derived(metrics.width);
@@ -75,10 +75,13 @@
   }
   const clampZoom = (value: number) => Math.min(1.6, Math.max(0.25, value));
   const PHONE_SCALE = 0.78;
+  const FIT_MARGIN = 16;
+  const TOOLBAR_HEIGHT = 64;
+  const BOTTOM_INSET = 8;
   /** The part of the viewport no control covers: the search (and on phones the buttons) on top,
    * the buttons on the right on wider screens. */
-  const free = $derived({ left: 8, top: 64, right: viewWidth - (compact ? 8 : 60), bottom: viewHeight - 8 });
-  function boxScale(box: Box, margin = 16) {
+  const free = $derived({ left: 8, top: TOOLBAR_HEIGHT, right: viewWidth - (compact ? 8 : 60), bottom: viewHeight - BOTTOM_INSET });
+  function boxScale(box: Box, margin = FIT_MARGIN) {
     const width = box.right - box.left + 2 * margin, height = box.bottom - box.top + 2 * margin;
     return clampZoom(Math.min(1, (free.right - free.left) / width, (free.bottom - free.top) / height));
   }
@@ -86,7 +89,7 @@
    * above it stays hidden behind them and the space below shows the next generation. */
   function show(box: Box, scale: number, smooth: boolean, top = false) {
     const cx = (box.left + box.right) / 2, cy = (box.top + box.bottom) / 2;
-    const y = top ? free.top + 16 - box.top * scale : (free.top + free.bottom) / 2 - cy * scale;
+    const y = top ? free.top + FIT_MARGIN - box.top * scale : (free.top + free.bottom) / 2 - cy * scale;
     moveCamera({ k: scale, x: (free.left + free.right) / 2 - cx * scale, y }, smooth, true);
   }
   function fit(smooth = true) {
@@ -106,8 +109,7 @@
     moveCamera({ k: next, x: cx - (cx - x) * (next / k), y: cy - (cy - y) * (next / k) }, smooth);
   }
 
-  // The opening view follows the viewport's size (a phone first measures the authored height,
-  // then the larger minimum) until the reader moves the tree; a new focus always reframes.
+  // Follow the measured viewport until the reader moves the tree; a new focus always reframes.
   let framedFocus = '';
   let framedSize = '';
   let userMoved = false;
@@ -227,9 +229,13 @@
   });
   // On phones a tree is at least tall enough for the focus and its parents at a readable size.
   const PHONE_MIN_HEIGHT = 440;
-  const height = $derived(Math.max(
+  const availableHeight = $derived(Math.max(
     block.fill === true ? fillHeight || 560 : Number(block.height ?? 560), compact ? PHONE_MIN_HEIGHT : 0,
   ));
+  // Size at natural scale, independent of user zoom. The camera measures inside the 1px border.
+  const contentHeight = $derived(layout.bounds.bottom - layout.bounds.top
+    + 2 * FIT_MARGIN + TOOLBAR_HEIGHT + BOTTOM_INSET + 2);
+  const height = $derived(Math.min(availableHeight, Math.max(260, contentHeight)));
   const title = $derived(blockTitle(block) || copy.treeLabel);
 </script>
 

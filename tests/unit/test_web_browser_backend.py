@@ -897,7 +897,26 @@ async def test_browser_fetch_rejects_http_error_document_with_extractable_html()
     assert "HTTP 403" in result.output
     assert (result.metadata or {}).get("browser_fetch_mode") == "headed"
     assert (result.metadata or {}).get("browser_block_signal") == "http_status_403"
+    assert "without a bot challenge" not in result.output
     assert manager.closed == [manager.opened[0]["session_id"]]
+
+
+@pytest.mark.asyncio
+async def test_browser_fetch_reports_unchallenged_404_as_site_answer() -> None:
+    manager = _FakeManager(
+        html="<html><body><h1>Product not found</h1></body></html>",
+        navigation_status=404,
+    )
+    backend = BrowserFetchBackend(manager, headed=True)  # type: ignore[arg-type]
+
+    result = await backend.fetch("https://shop.example.com/en/removed-product-p1")
+
+    assert result.is_error
+    assert result.output == (
+        "Browser loaded the page without a bot challenge, but the site returned "
+        "HTTP 404 for https://shop.example.com/en/removed-product-p1 (headed)."
+    )
+    assert (result.metadata or {}).get("browser_challenge_attempted") is False
 
 
 @pytest.mark.asyncio

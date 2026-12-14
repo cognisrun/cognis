@@ -65,5 +65,35 @@
       "image": "photo", "title": "a", "subtitle": null, "status": null,
       "tone_key": "tone", "chips": ["b"], "trailing": null
     }
+  },
+  {
+    "name": "an expandable list row is its text: only declared roles, the rest is the expansion",
+    "block": {
+      "layout": "list", "expandable": true, "title_column": "text", "status_column": "marker", "chip_columns": ["due"],
+      "icon_column": "kind_icon", "color_column": "kind_hue", "icon_label_column": "kind",
+      "columns": [{"key": "text"}, {"key": "marker"}, {"key": "due"}, {"key": "who"}, {"key": "notes"}]
+    },
+    "plan": {
+      "image": null, "title": "text", "subtitle": null, "status": "marker", "tone_key": "tone", "chips": [], "trailing": null,
+      "icon_key": "kind_icon", "color_key": "kind_hue", "label_key": "kind", "expandable": true
+    }
+  },
+  {
+    "name": "an expandable row ignores a declared subtitle and trailing value: they open with the rest",
+    "block": {
+      "layout": "list", "expandable": true, "title_column": "a", "subtitle_column": "b", "trailing_column": "c", "chip_columns": ["d"],
+      "columns": [{"key": "a"}, {"key": "b"}, {"key": "c"}, {"key": "d"}]
+    },
+    "plan": {
+      "image": null, "title": "a", "subtitle": null, "status": null, "tone_key": "tone", "chips": [], "trailing": null,
+      "expandable": true
+    }
+  },
+  {
+    "name": "icon, colour and expansion belong to list rows only",
+    "block": {"layout": "cards", "expandable": true, "icon_column": "kind_icon", "columns": [{"key": "a"}, {"key": "b"}]},
+    "plan": {
+      "image": null, "title": "a", "subtitle": "b", "status": null, "tone_key": "tone", "chips": [], "trailing": null
+    }
   }
 ]

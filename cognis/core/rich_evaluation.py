@@ -1452,6 +1452,16 @@ def _project_rows(block: dict[str, Any], rows: list[Any]) -> list[Any]:
         block.get("layout") != "table"
         and any(isinstance(c, dict) and c.get("format") == "image" for c in columns)
     )
+    # A list row's kind icon, its hue and the icon's name are row fields too; text only.
+    row_fields = (
+        {
+            block[field]
+            for field in ("icon_column", "color_column", "icon_label_column")
+            if isinstance(block.get(field), str)
+        }
+        if block.get("layout") == "list"
+        else set()
+    )
     return [
         {
             key: value
@@ -1459,6 +1469,7 @@ def _project_rows(block: dict[str, Any], rows: list[Any]) -> list[Any]:
             # A `values` array holds the row's positional cells.
             if key in keep
             or (key == "values" and isinstance(value, list))
+            or (key in row_fields and isinstance(value, str))
             or (
                 shows_tone and key == tone_key and isinstance(value, str) and value in _STATUS_TONES
             )

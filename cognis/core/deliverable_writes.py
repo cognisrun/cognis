@@ -366,6 +366,7 @@ async def publish_human_rich_document(
     supersedes: str | None = None,
     project_id: str | None = None,
     fence: Callable[[AsyncSession], Awaitable[None]] | None = None,
+    own_files: frozenset[str] = frozenset(),
 ) -> DeliverableRow:
     """Publish a Rich document a person authors, run by an agent they name.
 
@@ -379,6 +380,10 @@ async def publish_human_rich_document(
     ``deliverable_id`` is the caller's recoverable identity: when a row with it
     exists, that row is returned and nothing is written. ``fence(session)`` runs
     in the publishing transaction and may raise to abort it.
+
+    Media and custom block assets may be only ``own_files``: exact revisions of the
+    person's own files the caller vouches for (an app's own pictures), never
+    whatever else the person or the agent could read.
     """
     from cognis.core.deliverable_authoring import DeliverableAuthoringError
     from cognis.store.models import Agent
@@ -432,6 +437,7 @@ async def publish_human_rich_document(
         owner_email=owner_email,
         conversation_id=None,
         agent_id=execution_agent_id,
+        own_files=own_files,
     )
     assert authoring.rich is not None
     from cognis import json_codec as json
@@ -479,6 +485,7 @@ async def publish_human_rich_document(
                 artifact_store=artifact_store,
                 published_owner_email=owner_email,
                 execution_agent_id=execution_agent_id,
+                own_media=own_files,
                 supersedes_deliverable_id=supersedes,
                 project_id=project_id,
                 deliverable_id=deliverable_id,

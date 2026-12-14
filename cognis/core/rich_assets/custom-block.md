@@ -60,7 +60,9 @@ exports; a custom block shows only its fallback there.
   task load together, and each asset loads once. Load a font before drawing
   text with it: `document.fonts.add(await new FontFace('brand', 'url(' +
   await cognis.asset('brand') + ')').load())`. Exports show the fallback,
-  as for every custom block.
+  as for every custom block. In an app package, name a picture the package
+   brings as `"assets": {"hero": "pkg:hero"}`; setup fills in the exact
+  revision it saved.
 - `fallback` (Markdown) and optional `media` image: what exports, channels and
   any viewer that cannot run the view show.
 - At most eight custom blocks per document; prefer one.
@@ -113,6 +115,53 @@ motion. Use this fragment as `source` with `height: 240` and a text fallback.
   new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; sync(); }).observe(canvas);
   document.addEventListener('visibilitychange', sync);
   reduced.addEventListener('change', sync);
+})();
+</script>
+```
+
+## Recipe: a view that owns its timer
+
+Use `step_timer` when the timer is a list of timed steps. When the timer is part
+of a richer view (a dial you drag, a picture per stage, your own controls), the
+view keeps the clock itself. Three rules make it behave like the native block:
+
+- Derive the time from timestamps, never by counting ticks: store when the run
+  started and how much it had run before the last pause, and compute
+  `elapsed = before + (performance.now() - startedAt)` on each frame. Browsers
+  throttle timers in hidden tabs, so counted ticks drift and a hidden tab
+  comes back wrong.
+- Draw with `requestAnimationFrame` only while running and visible; recompute
+  once on `visibilitychange` so the clock is right the moment the page returns.
+- Turn `keepAwake` on in the Start click and off on Pause, Reset and the end.
+  `runAction` needs a click too, so record a finished run from a Save button,
+  not automatically at the end.
+
+```html
+<p id="clock" style="font: 600 48px var(--cognis-font-sans)">0:00</p>
+<button id="start">Start</button> <button id="reset">Reset</button>
+<script>
+(() => {
+  const clock = document.querySelector('#clock');
+  const start = document.querySelector('#start');
+  let before = 0, startedAt = null, frame = 0;
+  const elapsed = () => before + (startedAt === null ? 0 : performance.now() - startedAt);
+  const draw = () => {
+    const s = Math.floor(elapsed() / 1000);
+    clock.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  };
+  const tick = () => { draw(); frame = requestAnimationFrame(tick); };
+  const awake = (on) => cognis.keepAwake?.(on).catch(() => {});
+  start.onclick = () => {
+    if (startedAt === null) { startedAt = performance.now(); tick(); start.textContent = 'Pause'; awake(true); }
+    else { before = elapsed(); startedAt = null; cancelAnimationFrame(frame); draw(); start.textContent = 'Continue'; awake(false); }
+  };
+  document.querySelector('#reset').onclick = () => {
+    before = 0; startedAt = null; cancelAnimationFrame(frame); draw(); start.textContent = 'Start'; awake(false);
+  };
+  document.addEventListener('visibilitychange', () => {
+    cancelAnimationFrame(frame);
+    if (startedAt !== null && !document.hidden) tick(); else draw();
+  });
 })();
 </script>
 ```
@@ -201,7 +250,11 @@ Theme variables on `:root`: `--cognis-surface`, `--cognis-surface-raised`,
 `--cognis-text`, `--cognis-text-secondary`, `--cognis-muted`, `--cognis-line`,
 `--cognis-accent`, `--cognis-positive`, `--cognis-warning`, `--cognis-critical`,
 `--cognis-info`, `--cognis-font-sans`, `--cognis-font-mono`, `--cognis-radius`
-and `--cognis-series-1` … `--cognis-series-8`. `html[data-theme]` is `light` or
+`--cognis-series-1` … `--cognis-series-8`, and the theme's hue tokens as
+`--cognis-hue-<token>` (`red`, `orange`, `amber`, `yellow`, `lime`, `green`,
+`teal`, `cyan`, `sky`, `blue`, `indigo`, `violet`, `purple`, `pink`, `rose`,
+`slate`, `black`, `gray`, `white`): use them to mark a kind in the colour the
+document's lists and charts give it. `html[data-theme]` is `light` or
 `dark`. Use them instead of fixed colours so the view matches the document.
 Archivo, the document's own face (weights 400 to 600), is already loaded in the
 view from the app's local font file: `font: var(--cognis-font-sans)` matches the

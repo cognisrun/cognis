@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
+  import { goto } from '$app/navigation';
   import { api } from '$lib/api/client';
   import AppIcon from '$lib/components/packages/AppIcon.svelte';
   import HealthDot from '$lib/components/packages/HealthDot.svelte';
@@ -9,12 +10,13 @@
   import Button from '$lib/components/ui/Button.svelte';
   import Panel from '$lib/components/ui/Panel.svelte';
   import Sheet from '$lib/components/ui/Sheet.svelte';
-  import { canSetUpInProject, planFailure } from '$lib/packages';
+  import { appLaunchHref, canSetUpInProject, planFailure } from '$lib/packages';
   import { categoryLabel, comesWithText, formatBytes, languageNames, orderShots, readmeParts, shotShape, type ShotShape, webUrl, withoutTitle } from '$lib/store';
   import { lifecycleFailure, versionOf } from '$lib/store-lifecycle';
   import { renderPackageMarkdown } from '$lib/store-markdown';
   import { auth } from '$lib/stores/auth';
-  import type { PackageDetail, Project, StoreCatalog, StoreProduct } from '$lib/types/api';
+  import { addToast } from '$lib/stores/toasts';
+  import type { PackageConfigurationDetail, PackageDetail, PackagePlanResult, Project, StoreCatalog, StoreProduct } from '$lib/types/api';
   import BadgeCheck from 'lucide-svelte/icons/badge-check';
   import AvailableSheet from './AvailableSheet.svelte';
   import CapabilityList from './CapabilityList.svelte';
@@ -173,7 +175,32 @@
     flow = kind;
   }
 
-  onMount(() => { void load(); });
+  // The page can go away while an applied setup is read to find the app.
+  let mounted = true;
+  onMount(() => {
+    void load();
+    return () => { mounted = false; };
+  });
+
+  /**
+   * A setup that was applied completely takes the person into the app: its dashboard, or its app page when it has
+   * none. The Store page is replaced, so Back does not return to a finished setup. Anything else stays on the page
+   * with the review that explains it.
+   */
+  async function applied(result: PackagePlanResult): Promise<void> {
+    if (result.status !== 'applied' || !result.configuration_id) { void load(); return; }
+    let configuration: PackageConfigurationDetail;
+    try {
+      configuration = await api.packages.configuration(result.configuration_id);
+    } catch {
+      // The setup is done; the review below keeps its link to the app page.
+      void load();
+      return;
+    }
+    if (!mounted) return;
+    await goto(appLaunchHref(configuration), { replaceState: true });
+    addToast(`${configuration.title} is ready`, 'success');
+  }
 
   // The project the setup is for decides which release describes the form: when it changes, the form and the project
   // are read again and a form already open for the old one is closed.
@@ -257,7 +284,7 @@
     {#if flow && detail}
       <Panel title={flow === 'setup' ? `Set up ${product.name}` : `Adopt an existing ${product.name}`}>
         {#key flow}
-          <PlanFlow kind={flow} {detail} {projectId} onClose={() => { flow = null; void load(); }} onApplied={() => void load()} />
+          <PlanFlow kind={flow} {detail} {projectId} onClose={() => { flow = null; void load(); }} onApplied={(result) => void applied(result)} />
         {/key}
       </Panel>
     {/if}

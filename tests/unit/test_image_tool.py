@@ -12,6 +12,16 @@ from cognis.runtime_context import scoped_runtime_context
 from cognis.tools.builtin.image import handle_image_tool
 
 
+@pytest.fixture(autouse=True)
+def _single_revision_documents(monkeypatch):
+    # Session doubles here cannot answer lineage queries; document-ID resolution
+    # is covered in test_artifact_revisions.
+    async def same_revision(_session, ref_id, **_):
+        return ref_id
+
+    monkeypatch.setattr("cognis.core.content_refs.current_revision_ref", same_revision)
+
+
 @pytest.fixture
 def authorized_image_inputs(monkeypatch):
     """Mock the registry/policy boundary for provider payload tests only.

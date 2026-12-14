@@ -1307,6 +1307,7 @@ class PackageService:
                 set(plan.config_picks or ())
                 & set(widget_values(package.manifest.config_schema, plan.config, "artifact"))
             ),
+            package_files=package.files,
         )
         try:
             stale = await applier.stale_operations(ledger_version)

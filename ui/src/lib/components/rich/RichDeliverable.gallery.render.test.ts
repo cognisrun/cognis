@@ -28,8 +28,11 @@ const rows = [
 const id = `dlv_${'d'.repeat(32)}`;
 
 // The authored query gallery in the live viewer, whose data client evaluates its query.
-function renderGallery(extra: Record<string, unknown> = {}, options: string[] = ['c1', 'c2'], items = rows) {
+function renderGallery(
+  extra: Record<string, unknown> = {}, options: string[] = ['c1', 'c2'], items = rows, document: Record<string, unknown> = {},
+) {
   const payload = {
+    ...document,
     data_sources: { garage: { artifact: `art_${'b'.repeat(32)}` } },
     params: { car: { type: 'enum', options, default: 'c2' } },
     blocks: [
@@ -69,6 +72,29 @@ it('renders picture cards, a placeholder for a missing picture and a tone pill',
   expect(badge).toHaveAttribute('data-tone', 'warning');
   expect(within(section).getByText('2019 · 84 000 km')).toBeInTheDocument();
   expect(container.querySelector('[data-rich-block-type="gallery"]')).not.toBeNull();
+});
+
+it('shows the authored fallback picture on cards whose row has none', async () => {
+  // The write path authorized `fallback_image` into the document's media manifest.
+  const fallback = `media_${'f'.repeat(24)}`;
+  renderGallery({ fallback_image: { key: fallback } }, undefined, rows, {
+    media_manifest: { [fallback]: { artifact_ref: `art_${'f'.repeat(32)}`, mime_type: 'image/webp' } },
+  });
+  const section = await screen.findByRole('region', { name: 'Cars' });
+  await within(section).findByText('Octavia');
+  const sources = [...section.querySelectorAll('img')].map(image => image.getAttribute('src') ?? '');
+  expect(sources).toHaveLength(3);
+  expect(sources[0]).toContain(`/media/media_${'a'.repeat(32)}`);
+  expect(sources.slice(1).every(source => source.includes(`/media/${fallback}`))).toBe(true);
+  expect(section.querySelectorAll('[data-gallery-placeholder]')).toHaveLength(0);
+});
+
+it('keeps the placeholder when the fallback picture is not in the media manifest', async () => {
+  renderGallery({ fallback_image: { key: `media_${'e'.repeat(24)}` } });
+  const section = await screen.findByRole('region', { name: 'Cars' });
+  await within(section).findByText('Octavia');
+  expect(section.querySelectorAll('img')).toHaveLength(1);
+  expect(section.querySelectorAll('[data-gallery-placeholder]')).toHaveLength(2);
 });
 
 it('links a card to a single-select enum option and sets the param like the select', async () => {

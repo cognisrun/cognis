@@ -1,33 +1,11 @@
 <script lang="ts">
-  import {
-    Activity, AlertTriangle, ArrowUpRight, Calendar, Check, Clock, ExternalLink, Image, Info, MapPin, Network, TrendingDown,
-    TrendingUp, Users,
-  } from 'lucide-svelte';
-  import Flower2 from 'lucide-svelte/icons/flower-2';
+  import { namedIcon } from './rich-icons';
 
   export let icon: unknown;
   export let label = '';
 
-  const namedIcons: Record<string, typeof Activity> = {
-    activity: Activity,
-    alert: AlertTriangle,
-    calendar: Calendar,
-    check: Check,
-    clock: Clock,
-    external: ExternalLink,
-    info: Info,
-    trend_down: TrendingDown,
-    trend_up: TrendingUp,
-    arrow_up_right: ArrowUpRight,
-    people: Users,
-    image: Image,
-    place: MapPin,
-    tree: Network,
-    flower: Flower2,
-  };
-
   $: value = typeof icon === 'string' ? icon.trim() : '';
-  $: named = namedIcons[value.toLowerCase().replace(/[-\s]+/g, '_')];
+  $: named = namedIcon(value);
   // Emoji and Unicode symbols are rendered as text. Named icons are intentionally
   // limited to the UI's vendored Lucide set; arbitrary markup is never accepted.
   $: symbol = !named && value && !/^[a-z0-9 _-]+$/i.test(value) ? value : '';

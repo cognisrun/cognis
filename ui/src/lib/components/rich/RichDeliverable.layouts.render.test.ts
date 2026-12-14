@@ -4,7 +4,7 @@ import { request } from '$lib/feedback/transport';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import RichDeliverable from './RichDeliverable.svelte';
-import { cardPlan } from './table-cards';
+import { cardPlan, linkParts } from './table-cards';
 import { tableColumns } from './block-helpers';
 
 vi.mock('$lib/feedback/transport', async (importOriginal) => ({
@@ -81,8 +81,9 @@ describe('card plan parity with the static renderer', () => {
     expect({
       image: found.image?.key ?? null, title: found.title?.key ?? null, subtitle: found.subtitle?.key ?? null,
       status: found.status?.key ?? null, tone_key: found.toneKey, chips: found.chips.map(column => column.key),
-      trailing: found.trailing?.key ?? null,
-    }).toEqual(plan);
+      trailing: found.trailing?.key ?? null, icon_key: found.iconKey, color_key: found.colorKey,
+      label_key: found.labelKey, expandable: found.expandable,
+    }).toEqual({ icon_key: null, color_key: null, label_key: null, expandable: false, ...plan });
   });
 });
 
@@ -236,6 +237,130 @@ describe('data_table list rows', () => {
     // The tone is named for assistive technology, never printed as the raw enum.
     expect(row).toHaveTextContent('Warning');
     expect(row).not.toHaveTextContent('warning');
+  });
+});
+
+describe('links in expanded text', () => {
+  type Case = { text: string; parts: [string, string | null][] };
+  const cases: Case[] = JSON.parse(readFileSync(resolve(process.cwd(), '../tests/fixtures/prose_links.json'), 'utf8'));
+
+  it.each(cases)('finds the links in "$text" as the shared cases say', ({ text, parts }) => {
+    expect(linkParts(text).map(part => [part.text, part.href])).toEqual(parts);
+  });
+
+  it('shows a URL in the details of an opened row as a link, and nothing else as markup', async () => {
+    const notes = 'Offer: https://example.org/hosting/offer, or javascript:alert(1) and <b>bold</b> text here.';
+    const { container } = renderBlock({
+      type: 'data_table', row_key: 'id', layout: 'list', expandable: true, title_column: 'text',
+      columns: [{ key: 'text', label: 'What' }, { key: 'notes', label: 'Details' }],
+      rows: [{ id: 'a', text: 'Renew the hosting contract?', notes }],
+    });
+    await waitFor(() => expect(container.querySelectorAll('li.row')).toHaveLength(1));
+    await fireEvent.click(container.querySelector('button.row-head') as HTMLElement);
+    const prose = container.querySelector('.row-more .prose') as HTMLElement;
+    expect([...prose.querySelectorAll('a')].map(link => [link.getAttribute('href'), link.getAttribute('rel')])).toEqual([
+      ['https://example.org/hosting/offer', 'noopener noreferrer'],
+    ]);
+    expect(prose.textContent?.trim()).toBe(notes);
+    expect(prose.querySelector('b')).toBeNull();
+  });
+});
+
+describe('period filter chips', () => {
+  const period = (options: string[]) => renderBlock(
+    { type: 'select', param: 'period', title: 'Period' },
+    { params: { period: { type: 'enum', options, default: options[0] } } },
+  );
+
+  it('shows four short choices as chips and five as a dropdown', async () => {
+    const four = period(['Today', '7 days', '30 days', 'Year']);
+    const group = await waitFor(() => {
+      const found = four.container.querySelector('.choices') as HTMLElement;
+      expect(found).not.toBeNull();
+      return found;
+    });
+    expect([...group.querySelectorAll('button')].map(button => button.textContent?.trim())).toEqual(['Today', '7 days', '30 days', 'Year']);
+    expect(group.querySelector('button[aria-pressed="true"]')).toHaveTextContent('Today');
+    cleanup();
+    const five = period(['Today', '7 days', '30 days', 'Year', 'All']);
+    await waitFor(() => expect(five.container.querySelector('[data-filter-type="enum"]')).not.toBeNull());
+    expect(five.container.querySelector('.choices')).toBeNull();
+  });
+});
+
+describe('data_table expandable list rows', () => {
+  const longText = 'The contract ends on 31 December. Offer: 2,400 per year when paid in advance, otherwise 2,820.\nRecommended to renew.';
+  const list = (changes: Record<string, unknown> = {}) => ({
+    type: 'data_table', row_key: 'id', layout: 'list', expandable: true, title: 'Decide', icon: 'scale', color: 'violet', count: true,
+    title_column: 'text', status_column: 'marker', icon_column: 'kind_icon', color_column: 'kind_hue', icon_label_column: 'kind',
+    row_actions: [{ run: 'add_service', label: 'Snooze', icon: 'clock', inputs: { car: 'id' } }],
+    columns: [
+      { key: 'text', label: 'What' }, { key: 'marker', label: 'Marker' }, { key: 'kind', label: 'Kind' },
+      { key: 'due', label: 'Due' }, { key: 'by', label: 'Recorded by' }, { key: 'notes', label: 'Details' },
+    ],
+    rows: [
+      { id: 'a', text: 'Renew the hosting contract?', marker: 'overdue 3 d', tone: 'critical', kind: 'Decide', kind_icon: 'scale', kind_hue: 'violet', due: '11. 12.', by: 'riker', notes: longText },
+      { id: 'b', text: 'Pick the garden furniture', marker: '', kind: 'Decide', kind_icon: 'scale', kind_hue: 'violet', due: '', by: 'lumi', notes: '' },
+    ],
+    ...changes,
+  });
+
+  it('shows only the text and one marker, and opens facts, long text and labelled actions on tap', async () => {
+    const { container } = renderBlock(list());
+    await waitFor(() => expect(container.querySelectorAll('li.row')).toHaveLength(2));
+    const row = container.querySelector('li.row') as HTMLElement;
+    expect(row).toHaveTextContent('Renew the hosting contract?');
+    expect(row.querySelector('.badge')).toHaveTextContent('overdue 3 d');
+    // Collapsed: nothing else of the record is in the DOM.
+    expect(row).not.toHaveTextContent('riker');
+    expect(row).not.toHaveTextContent('31 December');
+    expect(row.querySelector('button.row-head')).toHaveAttribute('aria-expanded', 'false');
+    await fireEvent.click(row.querySelector('button.row-head') as HTMLElement);
+    expect(row.querySelector('button.row-head')).toHaveAttribute('aria-expanded', 'true');
+    const facts = row.querySelector('.row-more .facts') as HTMLElement;
+    // Short values are chips (only the ones that are set); the long text is a paragraph with its line break kept.
+    expect(facts).toHaveTextContent('Due11. 12.');
+    expect(facts).toHaveTextContent('Recorded byriker');
+    expect(row.querySelector('.row-more .prose')).toHaveTextContent('The contract ends on 31 December.');
+    expect(row.querySelector('.row-more .prose')?.textContent).toContain('\n');
+    expect(await within(row).findByLabelText('Snooze · a', { selector: 'summary' })).toHaveTextContent('Snooze');
+    await fireEvent.click(row.querySelector('button.row-head') as HTMLElement);
+    expect(row.querySelector('.row-more')).toBeNull();
+  });
+
+  it('leaves an unset fact out and opens one row at a time independently', async () => {
+    const { container } = renderBlock(list());
+    await waitFor(() => expect(container.querySelectorAll('li.row')).toHaveLength(2));
+    const second = container.querySelectorAll('li.row')[1] as HTMLElement;
+    await fireEvent.click(second.querySelector('button.row-head') as HTMLElement);
+    expect(second.querySelector('.row-more .facts')).not.toHaveTextContent('Due');
+    expect(second.querySelector('.row-more .prose')).toBeNull();
+    expect((container.querySelectorAll('li.row')[0] as HTMLElement).querySelector('.row-more')).toBeNull();
+  });
+
+  it('marks the kind with its own icon and hue, and names the icon', async () => {
+    const { container } = renderBlock(list());
+    await waitFor(() => expect(container.querySelectorAll('li.row')).toHaveLength(2));
+    const tile = container.querySelector('li.row .kind-icon') as HTMLElement;
+    expect(tile).toHaveAttribute('aria-label', 'Decide');
+    expect(tile.style.getPropertyValue('--kind-hue')).toBe('rgb(var(--chart-hue-violet))');
+    expect(tile.querySelector('svg')).not.toBeNull();
+  });
+
+  it('heads the list with the icon, the title and the count, and hides an empty list when asked', async () => {
+    const { container } = renderBlock(list());
+    await waitFor(() => expect(container.querySelector('.table-heading')).not.toBeNull());
+    const heading = container.querySelector('.table-heading') as HTMLElement;
+    expect(heading.querySelector('h4')).toHaveTextContent('Decide');
+    expect(heading.querySelector('.table-count')).toHaveTextContent('2');
+    expect(heading.querySelector('.kind-icon')).not.toBeNull();
+    cleanup();
+    const hidden = renderBlock(list({ rows: [], hide_when_empty: true, empty: { title: 'Nothing to decide' } }));
+    await waitFor(() => expect(hidden.container.querySelector('[data-rich-block-type="data_table"]')).toBeNull());
+    expect(hidden.container).not.toHaveTextContent('Nothing to decide');
+    cleanup();
+    const shown = renderBlock(list({ rows: [], empty: { title: 'Nothing to decide' } }));
+    await waitFor(() => expect(shown.container.querySelector('.rich-empty-state')).toHaveTextContent('Nothing to decide'));
   });
 });
 

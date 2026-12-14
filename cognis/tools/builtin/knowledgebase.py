@@ -6,6 +6,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from cognis.core.artifact_revisions import ContentActor
 from cognis.knowledgebase.access import KnowledgebaseAccessContext
 from cognis.models.knowledgebase import (
     KnowledgebaseAttachRequest,
@@ -329,6 +330,18 @@ def build_knowledgebase_tool_handlers(service: Any | None) -> dict[str, Any]:
             raise ValueError("User context is unavailable")
         return user_email
 
+    def _reader(context: ToolExecutionContext) -> ContentActor:
+        metadata = context.runtime_metadata
+        agent_id = metadata.get("agent_id")
+        conversation_id = metadata.get("conversation_id")
+        session_id = metadata.get("session_id")
+        return ContentActor(
+            _user(context),
+            agent_id if isinstance(agent_id, str) else None,
+            conversation_id if isinstance(conversation_id, str) else None,
+            session_id if isinstance(session_id, str) else None,
+        )
+
     def _access_context(context: ToolExecutionContext) -> KnowledgebaseAccessContext:
         actor = _user(context)
         runtime_access = context.runtime_metadata.get("runtime_access")
@@ -505,6 +518,7 @@ def build_knowledgebase_tool_handlers(service: Any | None) -> dict[str, Any]:
             knowledgebase_id=str(arguments["knowledgebase_id"]),
             artifact_id=payload.artifact_id,
             metadata=payload.metadata,
+            reader=_reader(context),
         )
         return row.model_dump(mode="json") if row is not None else None
 
@@ -535,6 +549,7 @@ def build_knowledgebase_tool_handlers(service: Any | None) -> dict[str, Any]:
                 knowledgebase_id=str(arguments["knowledgebase_id"]),
                 artifact_id=item.artifact_id,
                 metadata=item.metadata,
+                reader=_reader(context),
             )
             if row is not None:
                 results.append(row.model_dump(mode="json"))

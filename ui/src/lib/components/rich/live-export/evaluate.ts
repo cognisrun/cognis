@@ -469,11 +469,24 @@ function projectRows(block: Block, rows: unknown[]): unknown[] {
     }
     if (when && typeof when === 'object') keep.add((when as Block).column);
   }
+  // The tone field colours the badge and icon of cards and list rows (also the phone default of an
+  // image table). It is not a column, so only a status tone that is shown reaches a viewer.
+  const toneKey = typeof block.tone_column === 'string' ? block.tone_column : 'tone';
+  const showsTone = block.layout === 'cards' || block.layout === 'list' || (block.layout !== 'table'
+    && (block.columns as unknown[]).some(column => column && typeof column === 'object' && (column as Block).format === 'image'));
+  // A list row's kind icon, its hue and the icon's name are row fields too; text only.
+  const rowFields = new Set<unknown>(block.layout === 'list'
+    ? ['icon_column', 'color_column', 'icon_label_column'].map(field => block[field]).filter(value => typeof value === 'string') : []);
   return rows.map(row => row && typeof row === 'object' && !Array.isArray(row)
     // A `values` array holds the row's positional cells.
-    ? Object.fromEntries(Object.entries(row).filter(([key, value]) => keep.has(key) || (key === 'values' && Array.isArray(value))))
+    ? Object.fromEntries(Object.entries(row).filter(([key, value]) => keep.has(key)
+      || (key === 'values' && Array.isArray(value))
+      || (rowFields.has(key) && typeof value === 'string')
+      || (showsTone && key === toneKey && typeof value === 'string' && STATUS_TONES.has(value))))
     : row);
 }
+
+const STATUS_TONES = new Set(['positive', 'warning', 'critical', 'info', 'success', 'danger']);
 
 /** `resolve_table_images` for the evaluated blocks, with the media granted at export. */
 export function applyMedia(payload: Record<string, unknown>, blocks: Record<string, BlockResult>, manifest: LiveManifest): Record<string, MediaItem> {

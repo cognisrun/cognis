@@ -9,6 +9,7 @@
   import DataTableCell from './DataTableCell.svelte';
   import DataTableCards from './DataTableCards.svelte';
   import RichEmptyState from '../RichEmptyState.svelte';
+  import RichKindIcon from '../RichKindIcon.svelte';
   import { cardPlan, tableLayout } from '../table-cards';
   import { isCompactViewport } from '$lib/stores/viewport';
   import { ChevronRight, Play } from 'lucide-svelte';
@@ -171,12 +172,21 @@
   $: page = Math.min(page, Math.max(0, Math.ceil(rows.length / pageSize) - 1));
   $: visible = sorted.slice(page * pageSize, (page + 1) * pageSize);
 </script>
+{#if rows.length > 0 || block.hide_when_empty !== true}
 <section class="rich-data-table" data-rich-block-type="data_table">
-  {#if blockTitle(block)}<h4>{blockTitle(block)}</h4>{/if}
+  {#if blockTitle(block)}
+    {#if block.icon || block.count === true}
+      <div class="table-heading">
+        {#if block.icon}<RichKindIcon icon={block.icon} hue={block.color} size="md" />{/if}
+        <h4>{blockTitle(block)}</h4>
+        {#if block.count === true}<span class="table-count">{rows.length}</span>{/if}
+      </div>
+    {:else}<h4>{blockTitle(block)}</h4>{/if}
+  {/if}
   {#if rows.length === 0}
     <RichEmptyState empty={block.empty} />
   {:else if layout !== 'table'}
-    {#if rows.length > 1 && sortable.length > 0}
+    {#if rows.length > 1 && sortable.length > 0 && !plan.expandable}
       <div class="card-sort" role="group" aria-label="Sort by">
         <span>Sort by</span>
         {#each sortable as column (column.key)}
@@ -191,6 +201,7 @@
       refresh={liveContext?.refresh} discard={id => actionsContext?.runtime?.discard(id)} />
   {:else}
   <div class="scroll-frame" class:overflow-left={overflowLeft} class:overflow-right={overflowRight}
+    style:--leading-limit={`${(width - pinnedWidth) / 2}px`}
     style:--rich-frozen-width={frozen ? `${firstWidth}px` : null} style:--rich-pinned-width={actionColumn ? `${pinnedWidth}px` : null}>
   <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users must be able to scroll the table.) -->
   <div class="scroll" use:tableScroll={onScroll} tabindex="0" role="region" aria-label={`${blockTitle(block) || 'Data table'} columns`}>
@@ -279,9 +290,15 @@
   </nav>
   {/if}
 </section>
+{/if}
 {#if previewError}<p role="status">{previewError}</p>{/if}
 <style>
   .rich-data-table { min-width: 0; max-width: 100%; }
+  /* A kind's heading is the strongest line of its group: the icon, a larger and heavier title, the count in a pill. */
+  .table-heading { display: flex; align-items: center; gap: .75rem; margin: .5rem 0 .625rem; }
+  .table-heading h4 { margin: 0; font-size: var(--rich-fs-xl); font-weight: 700; line-height: 1.2; letter-spacing: var(--rich-ls-snug); }
+  .table-count { display: inline-flex; align-items: center; min-width: 1.75rem; justify-content: center; padding: .125rem .625rem; border-radius: var(--rich-radius-pill);
+    background: color-mix(in srgb, var(--rich-text) 9%, transparent); color: var(--rich-text-secondary); font-size: var(--rich-fs-sm); font-variant-numeric: tabular-nums; font-weight: var(--rich-fw-semibold); }
   .scroll-frame { position: relative; }
   .scroll-frame::before, .scroll-frame::after { content: ''; position: absolute; top: 0; bottom: 0; width: 1rem; pointer-events: none; z-index: 2; opacity: 0; }
   /* The scroll hint fades the content into the table's own surface. Fading from the muted text colour drew a bright
@@ -305,7 +322,22 @@
   /* Free text may narrow to a readable minimum (clipped, whole in the row details) or wrap. */
   .long-cell, .wrap-cell { --cell-min: min(16ch, var(--cell-max, 16ch)); }
   :is(.long-cell, .wrap-cell) > div:not(.leading-cell) { min-width: var(--cell-min); max-width: var(--cell-max, none); }
-  .long-cell .leading-cell :global(.cell-text.truncate) { flex: 1; min-width: var(--cell-min); max-width: var(--cell-max, none); }
+  /* Beside the detail toggle a clipped value takes the space left, never the whole cell again. */
+  .long-cell .leading-cell :global(:is(.cell-text, .cell-link).truncate) { flex: 1; min-width: var(--cell-min); max-width: var(--cell-max, none); }
+  @media (max-width: 639.98px), (pointer: coarse) {
+    /* If the touch toggle alone would prevent pinning, let it take its own
+       line. Keep short values intact and let genuinely wide columns scroll. */
+    td:not(.long-cell, .wrap-cell) > .leading-cell {
+      flex-wrap: wrap;
+      min-width: min-content;
+      max-width: calc(var(--leading-limit) - 1rem);
+    }
+    /* A finger needs 44px: a clipped link's column is never narrower (an unset maximum stays none). */
+    .long-cell > div:not(.leading-cell):has(> :global(.cell-link)),
+    .long-cell .leading-cell :global(.cell-link.truncate) {
+      min-width: max(var(--cell-min), 44px); max-width: max(var(--cell-max), 44px);
+    }
+  }
   /* Wrapped text is as wide as its longest line, up to the column's maximum. */
   .wrap-cell { white-space: normal; }
   .wrap-cell > div:not(.leading-cell), .wrap-cell .leading-cell :global(.cell-text) {

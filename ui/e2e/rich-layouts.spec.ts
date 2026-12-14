@@ -4,6 +4,31 @@ const entry = '/e2e/fixtures/rich-layouts/index.html';
 // The dev server compiles the lazy blocks on the first visit.
 test.setTimeout(180_000);
 
+test('family trees fit two generations and keep the available height for larger trees', async ({ page, viewport }) => {
+  await page.addInitScript(() => {
+    const people = Array.from({ length: 60 }, (_, i) => ({ id: `p${i}`, name: `Person ${i}` }));
+    const parents = ['p2', 'p3'].flatMap(child => ['p0', 'p1'].map(parent => ({ child, parent })));
+    const tree = { type: 'family_tree', focus_param: 'focus', people: people.slice(0, 4), parents };
+    const large = { ...tree, people, height: 400,
+      parents: [...parents, ...people.slice(4).map(({ id }) => ({ child: id, parent: 'p2' }))] };
+    Object.assign(window, { __capture: { media: {}, payload: {
+      title: 'Family', params: { focus: { type: 'text', default: '' } }, blocks: [tree, large],
+    } } });
+  });
+  await page.goto(entry);
+  const trees = page.locator('.tree-viewport');
+  await expect(trees.first().locator('[data-person]')).toHaveCount(4, { timeout: 150_000 });
+  await expect(trees.last().locator('[data-person]')).toHaveCount(60);
+  await expect(trees.last()).toHaveCSS('height', viewport!.width < 640 ? '440px' : '400px');
+  await expect.poll(() => trees.first().evaluate(tree => {
+    const cards = Array.from(tree.querySelectorAll('[data-person]'), card => card.getBoundingClientRect());
+    const box = tree.getBoundingClientRect();
+    const above = Math.min(...cards.map(c => c.top)) - box.top - 64;
+    const below = box.bottom - 8 - Math.max(...cards.map(c => c.bottom));
+    return { padding: Math.round(above + below), offset: Math.round(Math.abs(above - below)) };
+  })).toEqual({ padding: 34, offset: 0 }); // Two 16px margins and the viewport border.
+});
+
 async function open(page: Page, search = '') {
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));

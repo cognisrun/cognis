@@ -7,7 +7,11 @@ export function deliverableWindowUrl(internalUrl: string): URL | null {
   // A downloaded live app has no Library link and may have an opaque ("null") origin.
   if (typeof window === 'undefined' || !internalUrl) return null;
   const url = new URL(internalUrl, window.location.origin);
-  if (url.origin !== window.location.origin || !/^\/library\/deliverable\/[^/]+\/?$/.test(url.pathname)) return null;
+  if (url.origin !== window.location.origin) return null;
+  // The Library window route opens the displayed revision, not the latest readable revision.
+  const shortId = /^\/d\/(dlv_[A-Za-z0-9_-]+)\/?$/.exec(url.pathname)?.[1];
+  if (shortId) url.pathname = `/library/deliverable/${shortId}`;
+  else if (!/^\/library\/deliverable\/[^/]+\/?$/.test(url.pathname)) return null;
   url.searchParams.set('window', '1');
   return url;
 }

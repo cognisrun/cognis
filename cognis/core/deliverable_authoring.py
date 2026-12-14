@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Collection
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any
@@ -14,6 +15,7 @@ from cognis.core.artifact_access import (
     artifact_authorized_for_conversation,
     content_access_denial,
 )
+from cognis.core.content_refs import current_revision_ref
 from cognis.models.artifact import ArtifactStatus
 from cognis.models.deliverable import RICH_DELIVERABLE_MAX_BYTES, normalize_required_rich_payload
 from cognis.store.queries import get_artifact_record
@@ -131,8 +133,13 @@ async def resolve_deliverable_authoring(
     agent_id: str | None,
     expected_artifact_id: str | None = None,
     expected_digest: str | None = None,
+    own_files: Collection[str] | None = None,
 ) -> ResolvedDeliverableAuthoring:
-    """Resolve and normalize one authoring call under the current access scope."""
+    """Resolve and normalize one authoring call under the current access scope.
+
+    ``own_files``: the person ``owner_email`` publishes their own document, run by
+    ``agent_id``; its custom block assets are exactly these files of theirs.
+    """
 
     action = arguments.get("action")
     supersedes = _supersedes_argument(arguments)
@@ -216,8 +223,12 @@ async def resolve_deliverable_authoring(
     base_type = None
     # A revision that omits the viewer identity keeps its document's identity (and
     # icon); an explicit null clears it.
-    inherit_identity = bool(supersedes) and not (
-        isinstance(authored_metadata, dict) and "viewer_identity" in authored_metadata
+    # A person's own publication (an app's document) is wholly its template, so it
+    # never carries over an identity or icon an earlier release set.
+    inherit_identity = (
+        bool(supersedes)
+        and own_files is None
+        and not (isinstance(authored_metadata, dict) and "viewer_identity" in authored_metadata)
     )
     base_payload: dict[str, Any] = {}
     if supersedes and (explicit_type is None or inherit_identity):
@@ -265,6 +276,7 @@ async def resolve_deliverable_authoring(
         owner_email=owner_email,
         agent_id=agent_id,
         conversation_id=conversation_id,
+        own_files=own_files,
     )
     if normalized.get("data_sources"):
         from cognis.core.rich_sources import resolve_sources
@@ -383,6 +395,7 @@ async def _load_payload_artifact(
         )
 
     async with session_factory() as session:
+        artifact_id = await current_revision_ref(session, artifact_id)
         record = await get_artifact_record(session, artifact_id)
         authorized = await artifact_authorized_for_conversation(
             session,

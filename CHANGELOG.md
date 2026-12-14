@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 <!-- towncrier release notes start -->
 
+## [0.25.1] - 2026-12-14
+
+### Added
+
+- App packages can bring their own pictures in `images/` and show them in their documents through `pkg:<name>` media references; setup saves them to the owner's Library, a changed picture becomes a new revision, and a picture a document still shows cannot be moved to Trash. `app.icon` can name one of them (also a small sanitized SVG) as the dashboard's header icon, and a data gallery's `fallback_image` replaces the empty picture frame on rows without an image, also in HTML and PDF exports.
+- Rich list rows can show just their text and open the rest on tap (`expandable`), mark each row with a kind icon in a theme hue (`icon_column`, `color_column`), and head a list with an icon, a row count and `hide_when_empty`, so one list per kind reads at a glance in the viewer, the PDF and HTML exports and the Live app. Six icons (`scale`, `handshake`, `hourglass`, `bell`, `flag`, `eye`) and a `clock` row-action icon join the set.
+### Changed
+
+- Rich list rows and filters read more clearly: a kind heading is larger with its icon and a count pill, an opened row shows its actions as buttons on every screen, its facts become a key and value list on a phone, and web addresses in its details are links. Up to four filter choices show as chips whose selected one is filled and outlined, a document's page tabs show a button where more tabs wait, metric values scale with their card, and a custom block's source keeps its own size limit wherever the block sits in a document.
+- A single-choice filter with up to four short options (for example Today, 7 days, 30 days, Year) now shows as chips instead of a dropdown.
+- Setting up an app from the Store now takes you straight into it: when the setup is applied completely, Cognis opens the app's dashboard (or its app page when it has none) and confirms that the app is ready. A setup that fails or stops partway stays on the Store page with its review and recovery options.
+- Journal 1.3.0 shows each kind of item as its own readable list (the text first, the kind, dates, details and actions on tap), gives every kind one icon and colour on every page, adds Today and rolling 7 and 30 day periods to the Garden, History and Activity, and turns the Garden into flowers for finished work and weeds that worsen with age, with a legend that filters, a plot sized to what it holds and a gentle sway that respects reduced motion. Offered as an update to existing Journal setups; their data and language are kept.
+### Fixed
+
+- Download chat diagnostics and force a timeline refresh from the Session panel of a managed or delegated child without switching to its parent.
+- Restore Open in new window in the deliverable menu for short document links in desktop browsers and the macOS app.
+- A document's stable ID (its first revision's ID) now names the document for agents: artifact tools, attachments, `$artifact:` references and other agent inputs read its newest live revision, also after the first revision was moved to Trash or purged. Later revision IDs stay exact, and `artifact_get_content` reads an older revision by its number with `revision`.
+- Small family trees now fit their generations without leaving a large empty canvas below them.
+- On phones and touch screens, document tabs, table sort buttons, row actions, links in table rows and action buttons now take a tap anywhere in a 44-pixel target; with a mouse they keep their compact size.
+- When the browser fallback of `web_fetch` reaches a page without a bot challenge but the site answers with an error such as HTTP 404, the error now says so instead of reading like an anti-bot block.
 ## [0.25.0] - 2026-12-14
 
 ### Added

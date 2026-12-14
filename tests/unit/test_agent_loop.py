@@ -11504,6 +11504,10 @@ async def test_attachable_content_ref_accepts_owned_artifact_and_rejects_local_p
         )
 
     monkeypatch.setattr(agent_loop_module, "get_artifact_record", get_artifact_record)
+    monkeypatch.setattr(
+        "cognis.core.content_refs.current_revision_ref",
+        AsyncMock(side_effect=lambda _db, ref, **_: ref),
+    )
     authorized = AsyncMock(return_value=True)
     monkeypatch.setattr(
         "cognis.core.artifact_access.artifact_authorized_for_conversation", authorized
@@ -11555,6 +11559,10 @@ async def test_attachable_missing_deliverable_payload_is_rejected(monkeypatch) -
         AsyncMock(return_value=SimpleNamespace(conversation_id="conv-1")),
     )
     monkeypatch.setattr(agent_loop_module, "get_artifact_record", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "cognis.core.content_refs.current_revision_ref",
+        AsyncMock(side_effect=lambda _db, ref, **_: ref),
+    )
     monkeypatch.setattr(
         "cognis.core.content_refs.authorize_deliverable_access",
         AsyncMock(return_value=SimpleNamespace()),

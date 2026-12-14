@@ -2581,6 +2581,15 @@ async def test_bindings_over_an_empty_selection_write_and_render_empty(dashboard
                     " | map(attribute='rating') | list }}"
                 },
             },
+            {
+                "type": "data_table",
+                "row_key": "day",
+                "layout": "list",
+                "icon_column": "day_s",
+                "color_column": "notes",
+                "columns": [{"key": "rating", "label": "Rating"}],
+                "rows": {"bind": "{{ data.cal.days }}"},
+            },
         ],
     )
 
@@ -2605,6 +2614,11 @@ async def test_bindings_over_an_empty_selection_write_and_render_empty(dashboard
         {"day": 2, "name": "Kenya", "tone": "warning"},
     ]
     assert blocks[5].status == "empty"
+    # A list row's icon and hue fields reach the viewer when they are text, and only then.
+    assert blocks[6].fields["rows"] == [
+        {"day": 1, "day_s": "1", "rating": 4},
+        {"day": 2, "day_s": "2", "rating": None, "tone": "warning"},
+    ]
 
     chosen = list((await service.evaluate(document, {"day": "2"})).blocks.values())
     assert chosen[0].fields["content"] == "Kenya"

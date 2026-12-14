@@ -757,7 +757,8 @@ async def test_repeated_deliverable_ref_is_refused_before_enqueue(env):
 
 
 async def test_external_deliverable_is_a_pdf_of_the_sent_revision(env, monkeypatch):
-    first = await _deliverable(env, title="Comparison draft")
+    outline = await _deliverable(env, title="Comparison outline")
+    first = await _deliverable(env, supersedes=outline.deliverable_id, title="Comparison draft")
     await _deliverable(env, supersedes=first.deliverable_id, title="Comparison final")
     rendered: list[str] = []
 

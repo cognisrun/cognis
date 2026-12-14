@@ -55,6 +55,8 @@ export interface StoreMockOptions {
   /** The caller's role in the Marketing project. */
   projectRole?: 'owner' | 'manager' | 'member' | 'viewer';
   apply?: 'done' | 'failed';
+  /** The app set up by an applied plan has no dashboard, so its app page is where the person lands. */
+  withoutDashboard?: boolean;
   /** Dashboard notification for the unhealthy app; dismissing it empties the list. */
   notification?: boolean;
   /** A second read of the follow-up journal finds its problems fixed. */
@@ -238,7 +240,7 @@ export async function installStoreMock(page: Page, options: StoreMockOptions = {
     if (path === '/api/v1/packages') return json(packages.catalog);
     if (path === `/api/v1/packages/${PACKAGE_ID}`) return json({ ...packages.package, configurations: configurations() });
     if (path === '/api/v1/package-configurations') return json(configurations());
-    if (path === `/api/v1/package-configurations/${CONFIGURATION_ID}`) return json(packages.configuration);
+    if (path === `/api/v1/package-configurations/${CONFIGURATION_ID}`) return json(options.withoutDashboard ? { ...packages.configuration, entry: null } : packages.configuration);
     if (path === `/api/v1/package-configurations/${TEAM_ID}`) return json(teamDetail);
     if (path === `/api/v1/package-configurations/${personalSummary.id}`) return json({ ...packages.configuration, id: personalSummary.id, title: personalSummary.title, entry: personal.entry });
     if (path === `/api/v1/package-configurations/${FOLLOWUP_ID}`) {

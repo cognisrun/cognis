@@ -38,17 +38,27 @@ test(`third-level delegate ownership: ${mode}`, async ({ page }) => {
   await page.route('**/api/v1/conversations/conv-managed-architect?**', (route) => route.fulfill({
     json: { conversation_id: managedId, agent_id: 'laforge', title: 'Architect session', status: 'active' },
   }));
-  await page.route('**/api/v1/chat/v2/**/snapshot**', (route) => {
+  let refreshedScope = '';
+  let releaseSnapshot!: () => void;
+  const pendingSnapshot = new Promise<void>(resolve => { releaseSnapshot = resolve; });
+  await page.route('**/api/v1/chat/v2/**/snapshot**', async (route) => {
     const path = new URL(route.request().url()).pathname;
     const nested = path.includes(`/sessions/${nestedId}/`);
+    if (nested && mode === 'open') await pendingSnapshot;
     const managed = path.includes(`/conversations/${managedId}/`);
     const scope = nested
       ? { key: `session:${nestedId}`, kind: 'session', session_id: nestedId, conversation_id: managedId }
       : { key: `conversation:${managed ? managedId : mainId}`, kind: 'conversation', conversation_id: managed ? managedId : mainId };
+    const items: unknown[] = nested ? [] : [delegation(managed ? nestedId : 'managed-architect')];
+    if (scope.key === refreshedScope) {
+      items.push({ id: `message:${scope.key}`, message_id: scope.key, kind: 'message', role: 'assistant',
+        stable: true, source_refs: [], attachments: [], updated_at: now,
+        sort_key: '0001:0000000002:0000', created_at: now, content: `Updated ${scope.key}`, status: 'complete' });
+    }
     return route.fulfill({ json: {
       schema_version: 2, projection_version: 'nested-scope', scope,
       conversation: { conversation_id: scope.conversation_id, agent_id: managed ? 'laforge' : 'agent-stage39', status: 'active' },
-      timeline: { items: nested ? [] : [delegation(managed ? nestedId : 'managed-architect')], has_more_before: false, before_cursor: null },
+      timeline: { items, has_more_before: false, before_cursor: null },
       state: { state_version: 1, snapshot_generated_at: now, capabilities: [], active_turn: {}, pending: {}, active_session: {} },
       queue: { messages: [], queued_count: 0 },
       runtime: { runtime_epoch: 'nested', runtime_revision: 1, generated_at: now, has_active_turn: false, volatile_items: [] },
@@ -56,6 +66,11 @@ test(`third-level delegate ownership: ${mode}`, async ({ page }) => {
     } });
   });
   let identityRequests = 0;
+  for (const id of ['managed-architect', nestedId]) {
+    await page.route(`**/api/v1/sessions/${id}/intaris**`, route => route.fulfill({
+      json: { session_id: id, intaris_session_id: id, status: 'active', total_calls: 0 },
+    }));
+  }
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   await page.route(`**/api/v1/sessions/${nestedId}`, async (route) => {
@@ -93,6 +108,7 @@ test(`third-level delegate ownership: ${mode}`, async ({ page }) => {
   await expect(page.getByRole('button', { name: 'View session Architect session', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'View session Architect session', exact: true }).click();
   await expect(page.getByTestId('child-chat-view')).toBeVisible();
+  if (mode === 'open') await checkDiagnostics(`conversation:${managedId}`, `/conversations/${managedId}/`);
   await page.getByTestId('child-chat-view').getByRole('button', { name: /View session/i }).click();
   await expect.poll(() => identityRequests).toBe(1);
   expect(nestedOverviewRequests).toBe(0);
@@ -118,8 +134,35 @@ test(`third-level delegate ownership: ${mode}`, async ({ page }) => {
   }
   await expect(page.getByTestId('child-sidebar-metadata')).toContainText('system:implement');
   await expect(page.getByTestId('child-sidebar-metadata')).toContainText('Nested implementation');
+  if (mode === 'open') {
+    await expect(page.getByTestId('session-details-diagnostics')).toBeVisible();
+    await expect(page.locator('button').filter({ hasText: /Download chat diagnostics|Force refresh/ })).toHaveCount(0);
+    releaseSnapshot();
+    await checkDiagnostics(`session:${nestedId}`, `/sessions/${nestedId}/`);
+    await page.getByRole('tab', { name: 'Overview', exact: true }).click();
+  }
   await expect.poll(() => nestedOverviewRequests).toBeGreaterThan(0);
   await expect(page.getByText('Activity overview response scope does not match the request', { exact: true })).toHaveCount(0);
   await expect(page.getByTestId('conversation-sidebar-metadata')).toHaveCount(0);
+
+  async function checkDiagnostics(key: string, path: string) {
+    await page.getByRole('tab', { name: 'Session', exact: true }).click();
+    const panel = page.getByTestId('session-details-diagnostics');
+    await expect(panel).toBeVisible();
+    if (!(await panel.evaluate(el => el.hasAttribute('open')))) await panel.locator('summary').click();
+    const exportButton = page.getByRole('button', { name: 'Download chat diagnostics' });
+    await expect(exportButton).toBeEnabled();
+    const download = page.waitForEvent('download');
+    await exportButton.click();
+    const { readFile } = await import('node:fs/promises');
+    const capture = JSON.parse(await readFile(await (await download).path(), 'utf8'));
+    expect(capture.scope.key).toBe(key);
+    refreshedScope = key;
+    const snapshot = page.waitForRequest(request => new URL(request.url()).pathname.endsWith('/snapshot'));
+    await page.getByRole('button', { name: 'Force refresh' }).click();
+    expect(new URL((await snapshot).url()).pathname).toContain(path);
+    await expect(panel.getByText('History refreshed.')).toBeVisible();
+    await expect(page.getByTestId('child-chat-view').getByText(`Updated ${key}`)).toBeVisible();
+  }
 });
 }

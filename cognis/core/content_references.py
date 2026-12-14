@@ -97,6 +97,7 @@ REFERENCE_FIELDS: dict[str, str] = {
     "artifact_id": "media declaration alias; indexed from media_manifest",
     "content_ref": "media declaration alias; indexed from media_manifest",
     "icon": "viewer identity icon image; indexed from media_manifest (icon)",
+    "fallback_image": "data gallery picture for rows without one; indexed from media_manifest",
     "source_artifact": "custom block HTML source (custom_source)",
     "data_sources": "data source declarations (data_follow, data_pinned, data_base)",
     "artifact": "data source lineage declaration (data_follow, data_base)",

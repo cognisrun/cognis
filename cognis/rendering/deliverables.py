@@ -30,7 +30,7 @@ from markdown.inlinepatterns import InlineProcessor  # type: ignore[import-untyp
 
 from cognis import json_codec as json
 from cognis.core.svg_sanitizer import sanitize_svg
-from cognis.rendering.chart_colors import SERIES_COLORS_KEY, SeriesColor
+from cognis.rendering.chart_colors import SERIES_COLORS_KEY, STATIC_HUE_COLORS, SeriesColor
 from cognis.rendering.rich_pages import (
     LIVE_BLOCK_STATIC_NOTES,
     is_query_gallery,
@@ -60,6 +60,8 @@ from cognis.rendering.table_cards import (
     card_plan,
     column_definitions,
     has_image_column,
+    is_prose,
+    link_parts,
     undeclared_keys,
 )
 from cognis.rendering.value_format import (
@@ -75,7 +77,7 @@ from cognis.rendering.value_format import (
 )
 from cognis.ui_assets import resolve_standalone_manifest, standalone_asset_url
 
-RENDERER_VERSION = "standalone-deliverable-v36"
+RENDERER_VERSION = "standalone-deliverable-v41"
 HTML_CACHE_FILENAME = "render.html"
 PDF_CACHE_FILENAME = "render.pdf"
 PDF_INPUT_MAX_BYTES = 20 * 1024 * 1024
@@ -443,7 +445,12 @@ class PublicationContext:
                 if markdown_headings and not _block_title(block)
                 else level
             )
-            if title and block_type not in {"hero", "divider"}:
+            hidden_when_empty = (
+                block_type == "data_table"
+                and block.get("hide_when_empty") is True
+                and _data_table_is_empty(block)
+            )
+            if title and block_type not in {"hero", "divider"} and not hidden_when_empty:
                 anchor = self.ids.user(
                     _text(block, "id") or _text(block, "anchor") or title,
                     fallback="section",
@@ -1658,6 +1665,12 @@ def _render_block_content(
             f"<p>{html.escape(_scalar_text(block.get('value', block.get('param'))))}</p></section>"
         )
     if block_type in {"table", "data_table"}:
+        if block_type == "data_table":
+            if block.get("hide_when_empty") is True and _data_table_is_empty(block):
+                return ""
+            heading = _data_table_heading(
+                block, heading, rows=block.get("rows") or block.get("data")
+            )
         number = context.table_numbers.get(id(block)) if context else None
         table_html = (
             _render_data_table(block, number=number, context=context)
@@ -1724,7 +1737,14 @@ def _render_block_content(
             if fallback
             else f'<p class="action-note">{html.escape(live_block_static_note(block_type, context.language if context else None))}</p>'
         )
-        return f'<section class="block block-{block_type}">{heading}{body}</section>'
+        # Exports list no query gallery rows; its picture for rows without one stands
+        # in for them, next to the text fallback.
+        picture = (
+            _render_card_media({"media": block["fallback_image"]}, context=context)
+            if block_type == "gallery" and isinstance(block.get("fallback_image"), dict)
+            else ""
+        )
+        return f'<section class="block block-{block_type}">{heading}{picture}{body}</section>'
     return f'<section class="block block-{html.escape(block_type)}">{heading}{_markdown_to_html(content) if content else _render_key_values(block)}{child_html}</section>'
 
 
@@ -3630,6 +3650,23 @@ def _render_table_layout(
         else []
     )
 
+    # An expandable row opens on the columns with no part of their own, as the viewer's
+    # expansion: all of them in order, or the ones detail_columns names, in its order.
+    open_keys = block.get("detail_columns")
+    extra_columns = (
+        [
+            column
+            for column in (
+                [column for key in open_keys for column in columns if column["key"] == key]
+                if isinstance(open_keys, list)
+                else columns
+            )
+            if id(column) not in played and column.get("format") != "image"
+        ]
+        if plan.expandable
+        else []
+    )
+
     def cell_of(record: dict[str, Any], column: Mapping[str, Any] | None) -> str:
         return _layout_cell(record.get(column["key"]), column, number_format) if column else ""
 
@@ -3655,14 +3692,75 @@ def _render_table_layout(
             if badge_text
             else ""
         )
-        title = f'<strong class="layout-title">{cell_of(record, plan.title)}</strong>'
+        title_text = cell_of(record, plan.title)
+        title = f'<strong class="layout-title">{title_text}</strong>'
         subtitle_text = cell_of(record, plan.subtitle)
         subtitle = f'<span class="layout-subtitle">{subtitle_text}</span>' if subtitle_text else ""
+        if layout == "list" and plan.expandable:
+            kind = _scalar_text(record.get(plan.icon_key)) if plan.icon_key else ""
+            label = _scalar_text(record.get(plan.label_key)).strip() if plan.label_key else ""
+            tile = (
+                _kind_tile(kind, record.get(plan.color_key) if plan.color_key else None, label)
+                if plan.icon_key
+                else f'<span class="layout-tile tone-{tone}">{_tone_marker(tone, locale) or "<span class=layout-dot></span>"}</span>'
+            )
+            spoken_tone = tone_label(tone, locale)
+            spoken_html = (
+                f'<span class="sr-only" lang="{html.escape(spoken_tone[0])}"> {html.escape(spoken_tone[1])}</span>'
+                if spoken_tone
+                else ""
+            )
+            chips: list[str] = []
+            prose: list[str] = []
+            for column in extra_columns:
+                cell = record.get(column["key"])
+                raw = _scalar_text(cell).strip()
+                if not raw:
+                    continue
+                if is_prose(raw):
+                    body = (
+                        cell_of(record, column)
+                        if column.get("link")
+                        else "".join(
+                            f'<a href="{html.escape(href, quote=True)}" rel="noopener noreferrer">{html.escape(part)}</a>'
+                            if href
+                            else html.escape(part)
+                            for part, href in link_parts(raw)
+                        )
+                    )
+                    prose.append(f'<p class="layout-prose">{body}</p>')
+                else:
+                    chips.append(
+                        f"<div><dt>{html.escape(_scalar_text(column.get('label')) or str(column['key']))}</dt>"
+                        f"<dd>{cell_of(record, column)}</dd></div>"
+                    )
+            facts_html = (
+                f'<dl class="layout-facts layout-facts-inline">{"".join(chips)}</dl>'
+                if chips
+                else ""
+            )
+            opened = " open" if context and context.render_target == "pdf" else ""
+            items.append(
+                f'<li class="table-list-row table-list-expandable"><details{opened}>'
+                f'<summary>{tile}<span class="layout-row-text">{title_text}{spoken_html}</span>{badge}</summary>'
+                f'<div class="layout-more">{facts_html}{"".join(prose)}</div></details></li>'
+            )
+            continue
         if layout == "list":
             marker = _tone_marker(tone, locale) or '<span class="layout-dot"></span>'
             when = cell_of(record, plan.trailing)
+            kind_tile = (
+                _kind_tile(
+                    record.get(plan.icon_key),
+                    record.get(plan.color_key) if plan.color_key else None,
+                    _scalar_text(record.get(plan.label_key)).strip() if plan.label_key else "",
+                )
+                if plan.icon_key
+                else ""
+            )
+            tile = kind_tile or f'<span class="layout-tile tone-{tone}">{marker}</span>'
             items.append(
-                f'<li class="table-list-row"><span class="layout-tile tone-{tone}">{marker}</span>'
+                f'<li class="table-list-row">{tile}'
                 f'<div class="layout-text"><span class="layout-line">{title}{badge}</span>{subtitle}</div>'
                 f"{f'<span class=layout-when>{when}</span>' if when else ''}</li>"
             )
@@ -3718,6 +3816,52 @@ def _render_table_layout(
     return f'<ul class="{css}">{"".join(items)}</ul>{totals_html}'
 
 
+def _data_table_is_empty(block: dict[str, Any]) -> bool:
+    """Whether a data_table has no rows to show: the viewer's empty state, or nothing at all.
+
+    Rows that are declared but empty, null or unusable (an evaluated binding that found
+    nothing) are empty, as in the viewer; a table with no rows field keeps its legacy
+    key/value rendering. Cards and list rows drop null and scalar rows: none left is empty.
+    """
+
+    rows = block.get("rows") or block.get("data")
+    if (not isinstance(rows, list) or not rows) and ("rows" in block or "data" in block):
+        return True
+    return (
+        block.get("layout") in {"cards", "list"}
+        and isinstance(rows, list)
+        and not any(isinstance(row, (dict, list)) for row in rows)
+    )
+
+
+def _kind_tile(icon: object, hue: object, label: str = "") -> str:
+    """The kind mark of a list heading or row: a named icon in a theme hue, as the viewer's tile."""
+
+    name = _scalar_text(icon).strip().lower().replace("-", "_").replace(" ", "_")
+    symbol = RICH_ICON_SYMBOLS.get(name)
+    if not symbol:
+        return ""
+    color = STATIC_HUE_COLORS.get(_scalar_text(hue))
+    style = f' style="--kind-hue: {color}"' if color else ""
+    spoken = (
+        f' role="img" aria-label="{html.escape(label, quote=True)}"'
+        if label
+        else ' aria-hidden="true"'
+    )
+    return f'<span class="kind-tile"{style}{spoken}>{symbol}</span>'
+
+
+def _data_table_heading(block: dict[str, Any], heading: str, *, rows: object) -> str:
+    """A data_table heading with its kind icon and row count, when the author asked for them."""
+
+    if not heading or not (block.get("icon") or block.get("count") is True):
+        return heading
+    shown = [row for row in rows if isinstance(row, (dict, list))] if isinstance(rows, list) else []
+    count = f'<span class="table-count">{len(shown)}</span>' if block.get("count") is True else ""
+    tile = _kind_tile(block.get("icon"), block.get("color")) if block.get("icon") else ""
+    return f'<div class="table-heading">{tile}{heading}{count}</div>'
+
+
 def _render_data_table(
     block: dict[str, Any], *, number: int | None, context: PublicationContext | None
 ) -> str:
@@ -3728,19 +3872,9 @@ def _render_data_table(
     """
 
     rows = block.get("rows") or block.get("data")
-    # Rows that are declared but empty, null or unusable (an evaluated binding that found
-    # nothing) show the empty state, as in the viewer; a table with no rows field keeps its
-    # legacy key/value rendering.
-    if (not isinstance(rows, list) or not rows) and ("rows" in block or "data" in block):
+    if _data_table_is_empty(block):
         return _render_empty_state(block.get("empty"), context)
     layout = block.get("layout")
-    # Cards and list rows, like the viewer, drop null and scalar rows: none left is empty.
-    if (
-        layout in {"cards", "list"}
-        and isinstance(rows, list)
-        and not any(isinstance(row, (dict, list)) for row in rows)
-    ):
-        return _render_empty_state(block.get("empty"), context)
     table = _render_table(block, number=number, context=context)
     # A PDF is never a phone: it keeps the table, so its images are embedded once.
     phone_default = (
@@ -4822,11 +4956,39 @@ tfoot td { border-top: 2px solid var(--strong-line); font-weight: var(--rich-fw-
 .layout-facts dd { margin: .1rem 0 0; font-size: var(--rich-fs-sm-plus); font-weight: var(--rich-fw-bold); }
 .table-badge-pill { display: inline-block; align-self: flex-start; padding: .1rem .6rem; border-radius: var(--rich-radius-pill); background: var(--tone-bg); color: var(--tone-fg); font-size: var(--rich-fs-xs); font-weight: var(--rich-fw-semibold); white-space: nowrap; }
 .table-badge-pill.on-cover { position: absolute; top: .65rem; left: .65rem; }
+@media screen {
+  .table-badge-pill.tone-neutral:not(.on-cover) { background: none; box-shadow: inset 0 0 0 1px var(--row-line); color: var(--muted); font-weight: var(--rich-fw-medium); }
+  .table-badge-pill:is(.tone-critical, .tone-warning) { background: color-mix(in srgb, var(--tone-fg) 22%, var(--surface-raised)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone-fg) 45%, transparent); font-weight: 700; }
+}
+/* A metric that fills a grid cell sizes its value to the cell; a lone inline metric sizes to its own content. */
+@supports (container-type: inline-size) {
+  @media screen {
+    :is(.block-grid, .block-columns, .dashboard-blocks) > .block-metric { container-type: inline-size; }
+    :is(.block-grid, .block-columns, .dashboard-blocks) > .block-metric .metric-value { font-size: clamp(1.5rem, 13cqi, 3rem); }
+  }
+}
 .table-list { overflow: hidden; }
 .table-list-row { display: flex; align-items: center; gap: .75rem; padding: .7rem 1rem; break-inside: avoid; }
 .table-list-row + .table-list-row { border-top: 1px solid var(--row-line); }
 .layout-tile, .focus-tile, .empty-state-icon { display: flex; flex: none; align-items: center; justify-content: center; border-radius: var(--rich-radius-xs); }
 .layout-tile { width: 2.25rem; height: 2.25rem; background: var(--tone-bg); color: var(--tone-fg); }
+.kind-tile { --hue: var(--kind-hue, var(--accent)); display: inline-flex; flex: none; align-items: center; justify-content: center; width: 1.75rem; height: 1.75rem; border-radius: var(--rich-radius-xs); background: color-mix(in srgb, var(--hue) 16%, var(--surface-raised)); color: var(--hue); font-size: .95rem; line-height: 1; }
+.table-heading { display: flex; align-items: center; gap: .75rem; margin: .5rem 0 .625rem; }
+.table-heading .kind-tile { width: 2.25rem; height: 2.25rem; font-size: 1.15rem; }
+.table-heading > :is(h2, h3, h4) { margin: 0; font-size: 1.3rem; font-weight: 700; line-height: 1.2; }
+.table-count { display: inline-flex; align-items: center; justify-content: center; min-width: 1.75rem; padding: .125rem .625rem; border-radius: 999px; background: color-mix(in srgb, var(--text) 9%, transparent); color: var(--muted); font-size: .85rem; font-weight: var(--rich-fw-semibold); font-variant-numeric: tabular-nums; }
+.table-list-expandable { display: block; padding: 0; }
+.table-list-expandable summary { display: flex; align-items: flex-start; gap: .75rem; padding: .7rem 1rem; cursor: pointer; list-style: none; }
+.table-list-expandable summary::-webkit-details-marker { display: none; }
+.table-list-expandable summary::after { content: "\\203a"; margin-inline-start: auto; align-self: center; color: var(--muted); font-size: 1.25rem; transition: transform .15s; }
+.table-list-expandable details[open] summary::after { transform: rotate(90deg); }
+.layout-row-text { flex: 1; min-width: 0; align-self: center; font-weight: var(--rich-fw-medium); line-height: 1.45; overflow-wrap: anywhere; }
+.layout-more { display: flex; flex-direction: column; gap: .75rem; padding: 0 1rem 1rem 3.5rem; }
+.layout-facts-inline { display: flex; flex-wrap: wrap; margin: 0; }
+.layout-facts-inline div { display: flex; gap: .25rem; }
+.layout-facts-inline dt, .layout-facts-inline dd { margin: 0; }
+.layout-prose a { color: var(--accent); text-decoration: underline; text-underline-offset: .15em; }
+.layout-prose { margin: 0; max-width: 46rem; white-space: pre-line; overflow-wrap: anywhere; line-height: 1.6; }
 .layout-tile .tone-marker, .focus-tile .tone-marker { margin: 0; }
 .layout-dot { display: block; flex: none; width: .5rem; height: .5rem; border-radius: 50%; background: currentColor; }
 .layout-text { display: flex; flex: 1; flex-direction: column; min-width: 0; }
@@ -5085,6 +5247,10 @@ img, svg { max-width: 100%; height: auto; }
   .subtitle { font-size: .98rem; }
   .block-timeline li { grid-template-columns: 1fr; gap: .25rem; }
   .block-metric { display: block; margin-right: 0; }
+  .layout-more { padding-left: 1rem; }
+  .layout-facts-inline { display: grid; grid-template-columns: 1fr; gap: 0; overflow: hidden; border-radius: var(--rich-radius-xs); background: var(--soft); }
+  .layout-facts-inline > div { justify-content: space-between; padding: .45rem .7rem; border-radius: 0; background: none; }
+  .layout-facts-inline > div + div { border-top: 1px solid var(--row-line); }
   .claim-grid { grid-template-columns: 1fr; }
   .block > h2, .block > .grid-preamble > h2 { font-size: var(--rich-fs-section); }
   /* Only a hero's aside illustration gives way on a phone (the lead hero in the header, a later hero as a

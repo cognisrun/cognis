@@ -8,13 +8,14 @@ its own mutation.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
 import logging
 import re
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -54,9 +55,12 @@ from cognis.core.packages.manifest import (
     DuckDBArtifactSpec,
     DuckDBRowsSpec,
     LoadedPackage,
+    PackageImageSpec,
     RichDocumentSpec,
     ScheduleSpec,
     WorkflowSpec,
+    image_resource_key,
+    read_package_image,
 )
 from cognis.core.packages.naming import document_title, grant_title, schedule_title
 from cognis.core.packages.references import (
@@ -80,6 +84,8 @@ logger = logging.getLogger(__name__)
 _PERMISSION_RANK = {None: 0, "read": 1, "write": 2, "owner": 3}
 _ACCESS_LABEL = {"read": "view", "write": "view and edit", "owner": "own"}
 _PLACEHOLDER = re.compile(r"\$\{(?:([tq]):)?([a-z_]+)\}")
+# A package image reference: the whole value ``pkg:<image name>``.
+_PACKAGE_IMAGE_REF = re.compile(r"pkg:([a-z][a-z0-9_]{0,47})")
 # Workflow fields a plan compares; runtime and ownership fields are the store's.
 _WORKFLOW_FIELDS = (
     "name",
@@ -131,6 +137,11 @@ def read_failure(exc: LiveReadError, prefix: str, *, adopting: bool) -> PackageE
 def deliverable_identity(plan_id: str, index: int) -> str:
     """The deliverable ID apply passes to the Rich writer for one operation."""
     return "dlv_" + uuid.uuid5(uuid.NAMESPACE_URL, f"cognis:package:{plan_id}:{index}").hex
+
+
+def image_identity(plan_id: str, index: int) -> str:
+    """The artifact ID apply saves one package image under."""
+    return "art_" + uuid.uuid5(uuid.NAMESPACE_URL, f"cognis:package:{plan_id}:{index}").hex
 
 
 def schedule_identity(plan_id: str, index: int) -> str:
@@ -225,8 +236,16 @@ def json_diff(before: Any, after: Any, path: str = "") -> list[dict[str, Any]]:
     return [] if before == after else [{"path": path or "/", "from": before, "to": after}]
 
 
-def fill_template(text: str, labels: dict[str, str], bindings: dict[str, Any]) -> Any:
-    """Fill ``${t:key}`` labels, ``${q:key}`` SQL-quoted labels and ``${name}`` bindings."""
+def fill_template(
+    text: str,
+    labels: dict[str, str],
+    bindings: dict[str, Any],
+    images: Mapping[str, str] | None = None,
+    header_only: str | None = None,
+) -> Any:
+    """Fill ``${t:key}`` labels, ``${q:key}`` SQL-quoted labels and ``${name}`` bindings,
+    after resolving the template's ``pkg:<name>`` image references
+    (``resolve_package_images``)."""
 
     def one(match: re.Match[str]) -> str:
         kind, name = match[1], match[2]
@@ -240,9 +259,113 @@ def fill_template(text: str, labels: dict[str, str], bindings: dict[str, Any]) -
             return {key: walk(item) for key, item in value.items()}
         if isinstance(value, list):
             return [walk(item) for item in value]
-        return _PLACEHOLDER.sub(one, value) if isinstance(value, str) else value
+        if isinstance(value, str):
+            return _PLACEHOLDER.sub(one, value)
+        return value
 
-    return walk(json.loads(text))
+    # Images resolve in the template as written, before labels and bindings: a value a
+    # person typed into the setup is never read as an image reference.
+    return walk(resolve_package_images(json.loads(text), images or {}, header_only))
+
+
+# Blocks whose ``media.ref`` may name a package image (cards include card_grid items).
+_PACKAGE_MEDIA_BLOCKS = frozenset({"figure", "hero", "card", "custom"})
+
+
+def resolve_package_images(
+    document: Any, images: Mapping[str, str], header_only: str | None = None
+) -> Any:
+    """Replace each ``pkg:<name>`` media reference with the file ID of the package's image.
+
+    A reference is a whole string value in one of the media positions: ``media.ref`` of a
+    figure, hero, card or custom block, a value of a custom block's ``assets``, a query
+    gallery's ``fallback_image.ref`` and ``metadata.viewer_identity.icon.ref``. The SVG
+    app icon (``header_only``) may only be the header icon. Raises ``ValueError`` for a
+    name the package does not declare and for ``pkg:`` anywhere else.
+    """
+    if not isinstance(document, dict):
+        return document
+
+    def resolve(holder: Any, key: str, *, header: bool = False) -> None:
+        if not isinstance(holder, dict):
+            return
+        match = _PACKAGE_IMAGE_REF.fullmatch(str(holder.get(key)))
+        if match is None:
+            return
+        name = match[1]
+        if name not in images:
+            raise ValueError(f"the template uses an image the app does not have: {name!r}")
+        if name == header_only and not header:
+            raise ValueError(
+                f"the SVG app icon {name!r} is only the header icon; "
+                "ship a PNG, JPEG or WebP image to show it in the document"
+            )
+        holder[key] = images[name]
+
+    for block in _template_blocks(document):
+        if block.get("type") in _PACKAGE_MEDIA_BLOCKS:
+            resolve(block.get("media"), "ref")
+        if block.get("type") == "custom" and isinstance(block.get("assets"), dict):
+            for name in list(block["assets"]):
+                resolve(block["assets"], name)
+        if block.get("type") == "gallery" and isinstance(block.get("items"), dict):
+            resolve(block.get("fallback_image"), "ref")
+    identity = document.get("metadata", {})
+    identity = identity.get("viewer_identity") if isinstance(identity, dict) else None
+    resolve(identity.get("icon") if isinstance(identity, dict) else None, "ref", header=True)
+    refuse_package_image_refs(document, "$")
+    return document
+
+
+def _template_blocks(document: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Every block of a template as written, through the block containers only.
+
+    Patches have not run yet, so nothing else is read or checked here: a page or a field
+    a patch fills later may be missing or null (Rich validation runs after the patches).
+    """
+    pages = document.get("pages")
+    roots = (
+        [page.get("blocks") for page in pages if isinstance(page, dict)]
+        if isinstance(pages, list)
+        else [document.get("blocks")]
+    )
+    pending = [block for root in roots if isinstance(root, list) for block in root]
+    while pending:
+        block = pending.pop()
+        if not isinstance(block, dict):
+            continue
+        yield block
+        for key in ("blocks", "children"):
+            if isinstance(block.get(key), list):
+                pending.extend(block[key])
+        if block.get("type") in {"accordion", "gallery", "modal", "tabs"} and isinstance(
+            block.get("items"), list
+        ):
+            pending.extend(block["items"])
+
+
+def refuse_package_image_refs(value: Any, path: str) -> None:
+    """Raise ``ValueError`` for a ``pkg:<name>`` value the package wrote outside a media
+    reference: left in the template after ``resolve_package_images``, or in a Rich patch
+    value as written (patches never resolve images; what a person entered is not checked).
+    """
+    if isinstance(value, dict):
+        for key, item in value.items():
+            refuse_package_image_refs(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            refuse_package_image_refs(item, f"{path}[{index}]")
+    elif isinstance(value, str) and _PACKAGE_IMAGE_REF.fullmatch(value):
+        raise ValueError(
+            f"{path}: pkg: image references go only in media references "
+            "(media.ref, custom assets, gallery fallback_image.ref, the header icon)"
+        )
+
+
+def image_revisions(detail: dict[str, Any] | None) -> list[str]:
+    """Every file revision a setup saved for one package image (its ledger detail)."""
+    revisions = (detail or {}).get("revisions")
+    return [str(item) for item in revisions] if isinstance(revisions, list) else []
 
 
 def normalized_workflow(definition: dict[str, Any], masked: list[str]) -> dict[str, Any]:
@@ -336,6 +459,12 @@ class Planner:
         # Rich documents of the setup the plan leaves as they are, by resource key: their
         # reviewed head and the workflows their live actions run (``_retained_runs``).
         self.retained: dict[str, tuple[str, str | None, set[str]]] = {}
+        # The file ID each package image has in this plan (an existing revision or a
+        # stand-in), and the digest of its bytes; documents render with these.
+        self.images: dict[str, str] = {}
+        self.image_digests: dict[str, str] = {}
+        # The app icon when it is an SVG: only the header may show it.
+        self.svg_icon: str | None = None
         self.ledger_version = context.configuration.ledger_version if context.configuration else 0
         self._claimed: set[str] | None = None
         self._made: set[str] | None = None
@@ -620,6 +749,10 @@ class Planner:
             widget_values(self.manifest.config_schema, config, "artifact")
         )
         desired: set[str] = set()
+        for image in self.manifest.images:
+            op = await self._plan_image(image)
+            desired.add(op["resource_key"])
+            self._append(op)
         for spec in self.manifest.resources:
             if spec.when is not None and not self.evaluate(spec.when, context, f"{spec.key}.when"):
                 continue
@@ -755,6 +888,12 @@ class Planner:
                 row.resource_id
                 for row in self.context.ledger.values()
                 if row.kind in {"duckdb_artifact", "rich_document"}
+            }
+            | {
+                revision
+                for row in self.context.ledger.values()
+                if row.kind == "package_image"
+                for revision in image_revisions(row.detail)
             }
         )
 
@@ -1389,8 +1528,38 @@ class Planner:
             texts = catalogs.texts[language]
         template_text = self.package.read_asset(spec.template)
         bindings = self.evaluate(spec.bindings, context, f"{spec.key}.bindings")
-        document = fill_template(template_text, texts, bindings)
+        try:
+            document = fill_template(
+                template_text, texts, bindings, self.images, header_only=self.svg_icon
+            )
+        except ValueError as exc:
+            raise PackageError(
+                422, "invalid_manifest_value", "The app could not prepare the document."
+            ) from exc
+        icon = self.manifest.icon_image
+        header_icon: dict[str, str] | None = None
+        if (
+            icon is not None
+            and self.manifest.app is not None
+            and spec.key == self.manifest.app.entry
+            and isinstance(document, dict)
+        ):
+            metadata = document.setdefault("metadata", {})
+            if isinstance(metadata, dict):
+                identity = metadata.get("viewer_identity") or {}
+                if isinstance(identity, dict) and "icon" not in identity:
+                    header_icon = {"image": icon, "alt": self.manifest.icon_alt}
+                    metadata["viewer_identity"] = {
+                        **identity,
+                        "icon": {"ref": self.images[icon], "alt": self.manifest.icon_alt},
+                    }
         for patch in spec.patches:
+            try:
+                refuse_package_image_refs(patch.get("value"), f"{spec.key}.patches")
+            except ValueError as exc:
+                raise PackageError(
+                    422, "invalid_manifest_value", "The app could not prepare the document."
+                ) from exc
             patch_value = self.evaluate(patch.get("value"), context, f"{spec.key}.patches")
             if patch.get("distinct") and isinstance(patch_value, list):
                 patch_value = sorted(dict.fromkeys(patch_value))
@@ -1409,8 +1578,87 @@ class Planner:
             # Named for the 0.24 labels file, so setups made then keep their digest.
             "labels": catalogs.digest,
             "bindings": bindings,
+            # Only packages with images have the key, so other setups keep their digest.
+            **({"images": dict(self.image_digests)} if self.image_digests else {}),
+            # Which image the header shows (its bytes are in ``images``).
+            **({"header_icon": header_icon} if header_icon else {}),
         }
         return document, source, language
+
+    async def _plan_image(self, image: PackageImageSpec) -> dict[str, Any]:
+        """Save one package image as a file of the owner, or keep the one saved before.
+
+        A changed image becomes the next revision of the saved file (a new file when its
+        format changed); earlier revisions stay, so documents that show them keep them.
+
+        Retention: the app never deletes its images. Remove and uninstall plans keep them
+        (``kept``) like the app's documents, so they stay in the person's Library and every
+        document revision keeps the exact image revision it names.
+        """
+        key = image_resource_key(image.name)
+        content, mime_type = await asyncio.to_thread(
+            read_package_image,
+            self.package.files,
+            image,
+            icon=image.name == self.manifest.icon_image,
+        )
+        digest = hashlib.sha256(content).hexdigest()
+        self.image_digests[image.name] = digest
+        if mime_type == "image/svg+xml":
+            self.svg_icon = image.name
+        ledger = self.context.ledger.get(key)
+        live = await self.reader.artifact(ledger.resource_id) if ledger is not None else None
+        title = image.alt or image.path.removeprefix("images/")
+        common: dict[str, Any] = {"resource_key": key, "kind": "package_image", "title": title}
+        if (
+            ledger is not None
+            and live is not None
+            and ledger.payload_digest == digest
+            # Documents show the exact revision, so a live newer head is not enough.
+            and await self.reader.artifact_revision_live(str(ledger.observed_revision))
+        ):
+            self.images[image.name] = str(ledger.observed_revision)
+            return {
+                **common,
+                "action": "noop",
+                "resource_id": ledger.resource_id,
+                "summary": "Up to date.",
+                "payload": {"lineage_id": ledger.resource_id},
+            }
+        self.images[image.name] = self._new(key, "art_")
+        payload = {
+            "name": image.name,
+            "path": image.path,
+            "icon": image.name == self.manifest.icon_image,
+            "mime_type": mime_type,
+            "sha256": digest,
+            "revisions": image_revisions(ledger.detail) if ledger is not None else [],
+        }
+        if live is None:
+            return {
+                **common,
+                "action": "create",
+                "summary": "Save a picture the app shows in your Library.",
+                "payload": payload,
+                "expect": {"absent": True},
+            }
+        lineage = live.lineage_id or live.artifact_id
+        return {
+            **common,
+            "action": "update",
+            "resource_id": lineage,
+            "summary": "Update a picture the app shows.",
+            "payload": {
+                **payload,
+                "lineage_id": lineage,
+                # A revision keeps the format; another format starts a new file.
+                "supersedes": live.artifact_id if live.mime_type == mime_type else None,
+            },
+            "diff": [{"path": "/image", "from": ledger.payload_digest, "to": digest}]
+            if ledger is not None
+            else [],
+            "expect": {"head": live.artifact_id},
+        }
 
     def legacy_language(self, config: dict[str, Any]) -> str | None:
         """The language a setup's document of a Cognis 0.24 release (a ``labels`` file)
@@ -1575,12 +1823,24 @@ class Planner:
         from cognis.store.deliverable_storage import hydrate_deliverable_payload
 
         await hydrate_deliverable_payload(head, self.reader.store)
-        return {
-            name: value
-            for name, value in (head.rich_payload or {}).items()
-            # Written by Cognis for the document's own media, not by the app.
-            if name != "media_manifest"
+        payload = head.rich_payload or {}
+        # Cognis writes the media manifest and names media by its key there; the app
+        # named the file itself (its own pictures), so compare that.
+        manifest = payload.get("media_manifest")
+        refs = {
+            key: entry["artifact_ref"]
+            for key, entry in (manifest.items() if isinstance(manifest, dict) else ())
+            if isinstance(entry, dict) and isinstance(entry.get("artifact_ref"), str)
         }
+
+        def named(value: Any) -> Any:
+            if isinstance(value, dict):
+                return {key: named(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [named(item) for item in value]
+            return refs.get(value, value) if isinstance(value, str) else value
+
+        return {name: named(value) for name, value in payload.items() if name != "media_manifest"}
 
     def _names_outside(self, live: dict[str, Any]) -> bool:
         """Whether a live document of the setup names anything outside its scope now."""
@@ -1702,6 +1962,7 @@ class Planner:
                 "duckdb_artifact": f"{self.manifest.name} data",
                 "duckdb_rows": f"{self.manifest.name} settings",
                 "rich_document": f"{self.manifest.name} document",
+                "package_image": f"{self.manifest.name} image",
             }.get(ledger.kind, "App item"),
             "summary": "Keep this in place without managing it through the app.",
             "payload": {},

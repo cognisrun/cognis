@@ -19,9 +19,10 @@ from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 from markdown_it import MarkdownIt
-from PIL import Image
+from PIL import Image, ImageSequence
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from cognis.core.deliverable_media import RICH_MEDIA_MAX_DIMENSION, RICH_MEDIA_MAX_PIXELS
 from cognis.core.packages.config_schema import check_schema
 from cognis.core.packages.files import DirectoryPackageFiles, PackageFileLimitError, PackageFiles
 from cognis.core.svg_sanitizer import sanitize_svg
@@ -45,10 +46,15 @@ class _Model(BaseModel):
 
 
 class IconSpec(_Model):
-    """An icon from the icon set (``name``) or a package asset."""
+    """An icon from the icon set (``name``) or a package asset.
+
+    ``image`` names one of the package's ``images``: the header icon of the app's entry
+    document when its template sets none (``metadata.viewer_identity.icon``).
+    """
 
     name: str | None = None
     asset: str | None = None
+    image: str | None = None
 
 
 class AppSpec(_Model):
@@ -59,6 +65,24 @@ class AppSpec(_Model):
     category: str
     # Resource key of the document the tile opens.
     entry: str
+
+
+PACKAGE_IMAGE_NAME = r"^[a-z][a-z0-9_]{0,47}$"
+# Raster images up to a Store screenshot's size; an SVG only as the sanitized app icon.
+PACKAGE_IMAGE_LIMIT = 1536 * 1024
+PACKAGE_ICON_SVG_LIMIT = 64 * 1024
+
+
+class PackageImageSpec(_Model):
+    """A static image the package ships in ``images/`` for its documents.
+
+    Setup saves it as a file of the owner; a template names it as ``pkg:<name>`` in a media
+    reference (``planner.resolve_package_images``).
+    """
+
+    name: Annotated[str, Field(pattern=PACKAGE_IMAGE_NAME)]
+    path: str
+    alt: str = Field(default="", max_length=200)
 
 
 class StoreScreenshotSpec(_Model):
@@ -311,6 +335,7 @@ class PackageManifest(_Model):
     adopt: AdoptSpec | None = None
     resources: list[ResourceSpec]
     badge: dict[str, Any] | None = None
+    images: list[PackageImageSpec] = Field(default_factory=list, max_length=32)
 
     @model_validator(mode="after")
     def _consistent(self) -> PackageManifest:
@@ -326,6 +351,18 @@ class PackageManifest(_Model):
             for resource in self.resources
         ):
             raise ValueError("app.entry must name a rich_document resource")
+        names = [image.name for image in self.images]
+        if len(names) != len(set(names)):
+            raise ValueError("image names must be unique")
+        if any(key == "image" or key.startswith("image.") for key in keys):
+            raise ValueError("resource keys starting with image are reserved for images")
+        if self.app is not None and self.app.icon.image not in {None, *names}:
+            raise ValueError("app.icon.image must name one of the package's images")
+        if self.icon_image is not None and not 0 < len(self.icon_alt) <= 64:
+            # The header icon's accessible name (viewer_identity.icon.alt) is 1..64.
+            raise ValueError(
+                "the app icon image's alt (or the app name) must be 1 to 64 characters"
+            )
         inputs = set(self.adopt.inputs) if self.adopt else set()
         slots = set(self.adopt.discover) if self.adopt else set()
         for resource in self.resources:
@@ -343,6 +380,22 @@ class PackageManifest(_Model):
     def resource(self, key: str) -> Any:
         """The resource spec with this key."""
         return next(resource for resource in self.resources if resource.key == key)
+
+    def image(self, name: str) -> PackageImageSpec:
+        """The declared image with this name."""
+        return next(image for image in self.images if image.name == name)
+
+    @property
+    def icon_image(self) -> str | None:
+        """The image the app's entry document shows as its header icon, if any."""
+        return self.app.icon.image if self.app is not None else None
+
+    @property
+    def icon_alt(self) -> str:
+        """The accessible name of the header icon image: its alt, else the app name."""
+        icon = self.icon_image
+        alt = (self.image(icon).alt or "").strip() if icon is not None else ""
+        return alt or self.name.strip()
 
 
 @dataclass(frozen=True)
@@ -502,6 +555,91 @@ def check_store_media(
     return content, f"image/{expected.lower()}"
 
 
+def image_resource_key(name: str) -> str:
+    """The ledger key of a package image (resource keys never start with ``image.``
+    by accident: ``image`` is reserved for them)."""
+    return f"image.{name}"
+
+
+class _TooLarge(Exception):
+    """A package image decodes but exceeds the Rich media dimensions."""
+
+
+def _fits_rich_media(width: int, height: int) -> bool:
+    return (
+        0 < width <= RICH_MEDIA_MAX_DIMENSION
+        and 0 < height <= RICH_MEDIA_MAX_DIMENSION
+        and width * height <= RICH_MEDIA_MAX_PIXELS
+    )
+
+
+def read_package_image(
+    files: PackageFiles, image: PackageImageSpec, *, icon: bool
+) -> tuple[bytes, str]:
+    """Read and check one declared package image; return the bytes to save and their type.
+
+    The format comes from the content, never the file name: PNG, JPEG or WebP decoded
+    completely, or, for the app icon (``icon``) only, an SVG that passes the sanitizer,
+    whose sanitized bytes are returned.
+    """
+    where = f"image {image.name!r}"
+    parts = image.path.split("/")
+    if len(parts) != 2 or parts[0] != "images" or parts[1] in {"", ".", ".."} or "\\" in image.path:
+        raise ManifestError(f"{where}: {image.path!r} must be a file directly inside images/")
+    try:
+        listed = files.list("images")
+    except ManifestError as exc:
+        raise ManifestError(f"{where}: {image.path!r} is missing") from exc
+    if image.path not in listed:
+        raise ManifestError(f"{where}: {image.path!r} is missing")
+    try:
+        content = files.read_bytes(image.path, PACKAGE_IMAGE_LIMIT)
+    except PackageFileLimitError as exc:
+        raise ManifestError(f"{where}: the image exceeds {PACKAGE_IMAGE_LIMIT} bytes") from exc
+    except OSError as exc:
+        raise ManifestError(f"{where}: cannot read {image.path!r}") from exc
+    stream = _EndOfDataTracker(content)
+    width = height = 0
+    try:
+        with Image.open(stream, formats=sorted(set(_IMAGE_FORMATS.values()))) as decoded:
+            image_format = decoded.format or ""
+            width, height = decoded.size
+            # Rich media publication refuses larger pictures; refuse them here, before
+            # decoding, so a release that validates never fails while it is applied.
+            if not _fits_rich_media(width, height):
+                raise _TooLarge
+            # Every frame of an animated image, not only the first.
+            for frame in ImageSequence.Iterator(decoded):
+                frame.load()
+        if stream.read_past_end:
+            raise OSError("image data is truncated")
+        return content, f"image/{image_format.lower()}"
+    except _TooLarge:
+        raise ManifestError(
+            f"{where}: {width}x{height} px is larger than {RICH_MEDIA_MAX_DIMENSION} px a "
+            f"side or {RICH_MEDIA_MAX_PIXELS} pixels"
+        ) from None
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        raster_error = exc
+    if not icon:
+        raise ManifestError(f"{where}: not a complete PNG, JPEG or WebP image") from raster_error
+    if len(content) > PACKAGE_ICON_SVG_LIMIT:
+        raise ManifestError(f"{where}: an SVG icon must be at most {PACKAGE_ICON_SVG_LIMIT} bytes")
+    sanitized = sanitize_svg(content)
+    if sanitized is None:
+        raise ManifestError(f"{where}: not a PNG, JPEG, WebP or valid SVG image")
+    if len(sanitized) > PACKAGE_ICON_SVG_LIMIT:
+        # What is saved and shown is the sanitized file, which can be larger.
+        raise ManifestError(f"{where}: an SVG icon must be at most {PACKAGE_ICON_SVG_LIMIT} bytes")
+    return sanitized, "image/svg+xml"
+
+
+def read_package_images(package: PackageManifest, files: PackageFiles) -> None:
+    """Check every declared image of a package (blocking reads)."""
+    for image in package.images:
+        read_package_image(files, image, icon=image.name == package.icon_image)
+
+
 PUBLISHER_AVATAR_LIMIT = 256 * 1024
 PUBLISHER_AVATAR_MAX_SIDE = 1024
 
@@ -598,6 +736,7 @@ def load_package_dir(root: Path) -> LoadedPackage:
             raise ManifestError("changelog_asset: invalid or unreadable changelog") from exc
         if not any(version == manifest.version for version, _, _ in sections):
             raise ManifestError(f"changelog_asset: missing section for {manifest.version}")
+    read_package_images(manifest, DirectoryPackageFiles(root))
     if store := manifest.store:
         files = DirectoryPackageFiles(root)
         read_store_media(files, store.icon, "icon")

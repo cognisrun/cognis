@@ -49,6 +49,17 @@ from cognis.tools.registry import RegisteredTool, ToolExecutionContext, ToolRegi
 pytest_plugins = ("tests.unit.test_task_continuation_tools",)
 
 
+@pytest.fixture(autouse=True)
+def _single_revision_documents(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Session doubles here hold single-revision documents and cannot answer
+    # lineage queries; document-ID resolution is covered in test_artifact_revisions.
+    async def same_revision(_session: object, ref_id: str, **_: object) -> str:
+        return ref_id
+
+    monkeypatch.setattr(tool_router_module, "current_revision_ref", same_revision)
+    monkeypatch.setattr("cognis.tools.builtin.artifact_tools.current_revision_ref", same_revision)
+
+
 @pytest.mark.asyncio
 async def test_program_execution_deadline_pauses_active_budget_for_approval() -> None:
     router = ToolRouter(guardrails=None)
