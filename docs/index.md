@@ -10,18 +10,11 @@ hide:
 
 # Cognis
 
-**Living agent apps on your own infrastructure.** Choose a local or cloud
-model. Ask your agent to build an app or document and keep it up to date.
-You can change the view later without starting a new conversation.
+**Living agent apps on your own infrastructure.** Choose a local or cloud model.
 
-## What you can build
-
-Start with [My Day and Journal](guide/packages.md). Read the morning edition,
-check off a commitment and return to the same page for the evening summary.
-Or ask for a [Rich explainer](guide/rich-deliverables.md) that lets you
-change a circuit and test your prediction.
-
-![My Day with sample data](assets/screenshots/day.webp)
+Ask your agent to build an app or document around your data and keep it up to
+date: a morning brief, a service book for your cars, a family tree. Pick
+ready-made apps from the [Store](https://store.cognis.run).
 
 [Live demos](showcase/index.md) ·
 [2-minute video](https://youtu.be/fjPwNEow7h4) ·
