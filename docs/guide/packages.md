@@ -1,9 +1,25 @@
 # Packages and apps
 
-A package bundles what one capability needs: a skill, its tools, workflows,
-document templates and the schedules and access that make it run. Cognis ships
-its packages (the first is **Journal**) and lists them in the **Store**. People
-can also share apps they built in this Cognis (see below).
+**My Day** and **Journal** come with Cognis.
+
+**My Day:** A morning edition and an evening recap your agent writes for you,
+with your agenda, news picked for your interests and live Journal tasks.
+In Journal, filter lists by kind or open the Garden to see flowers and weeds.
+
+![Journal Garden with sample data](../assets/screenshots/journal.webp)
+
+In the [Store](https://store.cognis.run), try **Coffee brewer**.
+Pick a method and a recipe, then brew with a step-by-step timer.
+In **Car service book**, select
+a car from the gallery and use **Illustrate** to give it a picture. Add
+portraits in **Family tree** or record each day in **Year in Pixels**.
+
+| Coffee brewer | Car service book | Family tree | Year in Pixels |
+| --- | --- | --- | --- |
+| ![Brew methods](../assets/screenshots/coffee.webp) | ![Car gallery](../assets/screenshots/car.webp) | ![Portraits](../assets/screenshots/family.webp) | ![Daily colours](../assets/screenshots/year.webp) |
+
+A package bundles a skill, tools, workflows, document templates and the
+schedules and access they need. People can also share apps they build here.
 Each person sets a package up for themselves. One setup is a
 **configuration**; a package with an app opens as an app.
 

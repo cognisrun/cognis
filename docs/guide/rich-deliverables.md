@@ -1,5 +1,18 @@
 # Rich Deliverables
 
+Ask for **Pulse**. Your agent keeps one briefing up to date, with news cards
+that link back to their sources. A follow-up button suggests a comment you can send to the
+agent. To run a workflow when you check an item, bind the checklist to an action.
+
+![A Pulse news card with a fictional ferry update](../assets/screenshots/harbour.webp)
+
+For a lesson, ask for a **Rich explainer** (`rich:explainer`). Combine KaTeX
+formulas and quizzes with one of ten native animated models, including
+circuits, fractions, orbits and waves. Try asking: "What happens to the
+current if I double the resistance and keep the voltage fixed?"
+
+![Circuit model with voltage and resistance controls](../assets/screenshots/lamp.webp)
+
 Rich deliverables are durable, structured Cognis outputs. They let an agent
 author a deliberate presentation instead of flattening everything into a
 Markdown response, while retaining an accessible Markdown fallback.

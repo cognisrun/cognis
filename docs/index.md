@@ -10,11 +10,18 @@ hide:
 
 # Cognis
 
-**A self-hosted workspace where AI agents do real work.** Think of a private
-ChatGPT or Claude workspace that runs on your own infrastructure with the
-models you choose. Agents research, write code, use a real browser,
-run scheduled workflows and build small apps from your data. You review the
-results from your desk or your phone.
+**Living agent apps on your own infrastructure.** Choose a local or cloud
+model. Ask your agent to build an app or document and keep it up to date.
+You can change the view later without starting a new conversation.
+
+## What you can build
+
+Start with [My Day and Journal](guide/packages.md). Read the morning edition,
+check off a commitment and return to the same page for the evening summary.
+Or ask for a [Rich explainer](guide/rich-deliverables.md) that lets you
+change a circuit and test your prediction.
+
+![My Day with sample data](assets/screenshots/day.webp)
 
 [Live demos](showcase/index.md) ·
 [2-minute video](https://youtu.be/fjPwNEow7h4) ·
