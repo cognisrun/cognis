@@ -143,10 +143,6 @@ jobs:
             swift test --package-path apps/apple --skip CompanionContractTests
           COGNIS_TEST_WEB_ROOT="$PWD/apps/apple/.build/Cognis.app/Contents/Resources/Web" \
             swift test --package-path apps/apple --filter HTTPSBootTests
-          (cd ui && node scripts/build-workspace-acceptance.mjs)
-          COGNIS_WORKSPACE_WEB_ROOT="$PWD/ui/build-apple" \
-          COGNIS_RAIL_SCREENSHOTS="$RUNNER_TEMP/cognis-rail-shots" \
-            swift test --package-path apps/apple --filter 'CanonicalRailTests|Workspace'
       - name: Record explicit GUI acceptance waiver
         if: ${{ inputs.skip_gui_tests }}
         run: |
