@@ -260,6 +260,34 @@ def test_store_catalog_and_product_wire_contract() -> None:
     }
 
 
+def test_checklist_action_contract() -> None:
+    from cognis.models.deliverable import (
+        RichPayloadValidationError,
+        normalize_required_rich_payload,
+    )
+    from cognis.models.rich_actions import ActionRunRequest
+
+    action = {
+        "label": "Update",
+        "workflow": "update",
+        "inputs": {"id": {"type": "text", "max_length": 100}, "done": {"type": "boolean"}},
+    }
+    block = {"type": "checklist", "run": "update", "items": [{"id": "a", "title": "Review"}]}
+    payload = {"blocks": [block], "actions": {"update": action}}
+    normalized, _ = normalize_required_rich_payload(payload)
+    item = normalized["blocks"][0]["items"][0]
+    request = ActionRunRequest(inputs={"id": item["id"], "done": True}, idempotency_key="a" * 32)
+    assert request.inputs == {"id": "a", "done": True}
+    for bad in [
+        {"run": "missing"},
+        {"items": [{"title": "No ID"}]},
+        {"items": [{"id": 3}]},
+        {"items": [{"id": "a", "run": "missing"}]},
+    ]:
+        with pytest.raises(RichPayloadValidationError):
+            normalize_required_rich_payload({**payload, "blocks": [{**block, **bad}]})
+
+
 def test_rich_details_read_contracts() -> None:
     from fastapi import FastAPI
 
@@ -737,7 +765,7 @@ def test_public_feedback_content_exposes_only_public_theme_family(family: str) -
     assert "theme" not in PublicContentResponse.model_fields
     assert (
         PublicContentResponse(format="markdown", mime_type="text/markdown").theme_family
-        == "classic"
+        == "porcelain"
     )
 
 
@@ -1215,7 +1243,7 @@ def test_user_theme_family_contract(family: str, mode: str) -> None:
 
 def test_user_theme_family_defaults_and_strict_updates() -> None:
     preferences = UserPreferencesResponse.model_validate({"display": {"theme": "dark"}})
-    assert preferences.display.theme_family == "classic"
+    assert preferences.display.theme_family == "porcelain"
     assert preferences.display.theme == "dark"
     for family in ["future-family", None, 1, {}]:
         with pytest.raises(ValidationError):
@@ -3322,6 +3350,9 @@ def test_package_routes_return_the_contract_models() -> None:
         ("/api/v1/package-plans/{plan_id}", "get"): "PackagePlan",
         ("/api/v1/package-plans/{plan_id}/apply", "post"): "PackagePlanResult",
         ("/api/v1/package-plans/{plan_id}/discard", "post"): "PackagePlan",
+        ("/api/v1/package-apps/preview", "get"): "PackageMakeAppPreview",
+        ("/api/v1/package-apps", "post"): "PackageMakeAppResult",
+        ("/api/v1/package-releases", "post"): "PackageReleaseResult",
     }
     assert {(path, method) for path, item in paths.items() for method in item} == set(routes)
     for (path, method), model in routes.items():
@@ -3349,6 +3380,14 @@ def test_package_routes_return_the_contract_models() -> None:
         "warnings",
         "operation_results",
     }
+    assert set(package_models.PackageReleaseResult.model_fields) == {
+        "package_id",
+        "version",
+        "release_digest",
+        "source_artifact_id",
+        "waiting_for_ok",
+        "plans",
+    }
     assert set(package_models.PackageOperation.model_fields) >= {
         "index",
         "resource_key",
@@ -3368,8 +3407,31 @@ def test_package_routes_return_the_contract_models() -> None:
         "action",
         "config",
         "adopt",
+        "trash_data",
     }
     assert set(package_models.PackagePlanApplyRequest.model_fields) == {"plan_hash"}
+    assert set(package_models.PackageMakeAppRequest.model_fields) == {
+        "document_id",
+        "include",
+        "exclude",
+        "icon",
+    }
+    assert set(package_models.PackageMakeAppPreview.model_fields) == {
+        "document_id",
+        "name",
+        "package_id",
+        "version",
+        "project_id",
+        "configuration_id",
+        "summary",
+        "adopts",
+        "optional",
+        "left_out",
+    }
+    assert set(package_models.PackageMakeAppResult.model_fields) == set(
+        package_models.PackageMakeAppPreview.model_fields
+    ) | {"source_artifact_id", "plan"}
+    assert set(package_models.PackageAppObject.model_fields) == {"kind", "id", "title", "reason"}
     assert {"status", "configuration_id", "applied_by_agent_id", "operation_results"} <= set(
         package_models.PackagePlanResult.model_fields
     )
@@ -3398,6 +3460,7 @@ def test_package_routes_return_the_contract_models() -> None:
         "updated_at",
         "health_status",
         "health_issue_count",
+        "needs_owner_approval",
         "project_id",
         "owner_email",
         "owner_name",

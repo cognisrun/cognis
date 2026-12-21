@@ -9,7 +9,7 @@
 </script>
 
 <div class="flex min-w-0 items-start gap-1" data-testid="dashboard-row-title">
-  <p class="min-w-0 line-clamp-2 text-sm font-medium leading-5 text-strong">{title}</p>
+  <p class="whitespace-nowrap text-sm font-medium leading-5 text-strong">{title}</p>
   <button type="button" aria-label={linkLabel} title={linkLabel} data-testid={linkTestId}
     class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-quiet hover:bg-raised hover:text-strong"
     onclick={(event) => { event.stopPropagation(); onOpenLink(event); }}

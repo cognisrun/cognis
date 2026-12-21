@@ -26,11 +26,14 @@ This gives you a deployment shape that matches the work:
 - scale disposable executors for short-lived tasks
 - use persistent executor homes only when runtime state should survive
 
-The controller can run as one process or as an HA Deployment. HA does not split
-schedulers or workers into separate services: PostgreSQL-backed ownership
-coordinates identical replicas. One public Service/Ingress fronts them, while
-an internal headless Service supplies per-pod DNS for authenticated controller
-forwarding. See [High availability](high-availability.md).
+The controller can run as one process or as an HA StatefulSet. HA replicas run
+the same image and coordinate through PostgreSQL-backed ownership. One public
+Service/Ingress fronts the API replicas, while an internal headless Service
+supplies per-pod DNS for authenticated controller forwarding. Optional worker
+replicas (`COGNIS_PROCESS_ROLE=worker`) take over the lease-owned background
+loops, such as media jobs, the knowledge base indexer and storage maintenance,
+so API replicas (`COGNIS_PROCESS_ROLE=api`) spend their CPU on requests. See
+[High availability](high-availability.md).
 
 ## Controller versus executor
 

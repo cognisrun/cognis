@@ -30,6 +30,27 @@ describe('ImageLightbox', () => {
     expect(mocks.signedUrl).toHaveBeenCalledWith('art_older', 3600, 'download');
     expect(onClose).not.toHaveBeenCalled();
   });
+  it('keeps captured image clicks open and fits a tall screenshot from the top', async () => {
+    const onClose = vi.fn();
+    render(ImageLightbox, { src: '/tall.png', onClose });
+    const image = screen.getByRole('img');
+    const stage = image.closest<HTMLElement>('[data-image-stage]')!;
+    stage.setPointerCapture = vi.fn();
+    stage.releasePointerCapture = vi.fn();
+    Object.defineProperties(stage, { clientWidth: { value: 1200 }, clientHeight: { value: 600 } });
+    Object.defineProperty(image, 'naturalWidth', { value: 1440 });
+    await fireEvent.pointerDown(image);
+    await fireEvent.pointerUp(stage);
+    await fireEvent.click(stage);
+    expect(onClose).not.toHaveBeenCalled();
+    image.style.width = '150px';
+    image.style.height = '600px';
+    await fireEvent.click(screen.getByRole('button', { name: 'Fit width' }));
+    expect(image.style.transform).toBe('translate3d(0px, 2100px, 0) scale(8)');
+    await fireEvent.click(screen.getByRole('button', { name: 'Fit image' }));
+    expect(screen.getByRole('button', { name: 'Zoom out' })).toBeDisabled();
+  });
+
   it('portals above chat chrome so its image controls remain visible', async () => {
     const onClose = vi.fn();
     render(ImageLightbox, {

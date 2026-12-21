@@ -16,7 +16,6 @@ describe('Control Center route contract', () => {
     expect(layout).toContain('data-testid="sidebar-logo-link"');
     expect(layout).toContain('{#each visibleNavigation as item}');
     expect(source('../navigation.ts')).toContain("{ href: '/', label: 'Dashboard'");
-    expect(layout).toContain("href === '/' ? pathname === '/'");
     expect(navigationItems.find(item => item.href === '/')).toMatchObject({ label: 'Dashboard' });
     expect(layout).not.toContain("href: '/work'");
     expect(source('../components/BottomTabBar.svelte')).not.toContain("href: '/work'");
@@ -32,26 +31,13 @@ describe('Control Center route contract', () => {
 
     expect(components).not.toContain('/api/v1/work/activities');
     expect(components).not.toContain('api.work.activities');
-    expect(source('../components/dashboard/ConversationModalWorkspace.svelte')).toContain('<ChatWorkspace');
-    expect(source('../components/chat-v2/ChatWorkspace.svelte')).toContain('SharedInspectorTabs');
     expect(components).toContain('TaskWorkPanel');
     expect(components).not.toContain("conversationTimelineScope(taskChat");
   });
 
-  it('keeps task tabs and uses the canonical conversation inspector workspace', () => {
+  it('keeps the task tabs', () => {
     const modal = source('../components/dashboard/DashboardEntityModal.svelte');
-    const wrapper = source('../components/dashboard/ConversationModalWorkspace.svelte');
-    const workspace = source('../components/chat-v2/ChatWorkspace.svelte');
 
-    expect(modal).toContain('ConversationModalWorkspace');
-    expect(wrapper).toContain('<ChatWorkspace bind:this={workspace} {...props}');
-    expect(workspace).toContain('SharedInspectorTabs');
-    expect(workspace).toContain('SessionDetailsButton');
-    expect(workspace).toContain('initialTab="overview"');
-    expect(workspace).toContain('DEFAULT_INSPECTOR_WIDTH = 352');
-    expect(workspace).toContain('LEGACY_DEFAULT_INSPECTOR_WIDTH = 400');
-    expect(workspace).toContain('aria-label="Resize conversation inspector"');
-    expect(workspace).toContain('data-layout={narrowLayout');
     expect(modal).toContain('TaskBrief');
     expect(modal).toContain('WorkflowPhases');
     expect(modal).toContain('TaskProgressPanel');
@@ -82,7 +68,7 @@ describe('Control Center route contract', () => {
     const conversations = source('../components/dashboard/ConversationsSection.svelte');
 
     expect(dashboard).toContain('max-w-[100rem]');
-    expect(dashboard).toContain('lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]');
+    expect(dashboard).toContain('lg:grid-cols-2');
     expect(dashboard).not.toContain('control-center-agents-footer');
     expect(dashboard).not.toContain('data-testid="control-center-agents"');
     expect(conversations).toContain('dashboard-conversations-agents');
@@ -99,10 +85,7 @@ describe('Control Center route contract', () => {
     const tasks = source('../components/dashboard/TasksSection.svelte');
     const conversations = source('../components/dashboard/ConversationsSection.svelte');
 
-    expect(dashboard).toContain('Search tasks and conversations');
-    expect(dashboard).toContain('q: searchQuery || null');
     expect(dashboard).toContain('project_id: selectedProjectId || null');
-    expect(dashboard).toContain('query: searchQuery || null');
     expect(dashboard).toContain('projectId: selectedProjectId || null');
     expect(tasks).toContain('dashboard-tasks-recent-sentinel');
     expect(conversations).toContain('dashboard-conversations-recent-sentinel');
@@ -112,7 +95,7 @@ describe('Control Center route contract', () => {
     expect(dashboard).toContain('recentTaskAppendGate.invalidate()');
     expect(dashboard).toContain('cursor: null');
     expect(dashboard).toContain('recentTasksError = null');
-    expect(dashboard).toContain('const requestScopeKey = `${searchQuery}\\u0000${selectedProjectId}`');
+    expect(dashboard).toContain('const requestScopeKey = selectedProjectId;');
     expect(dashboard).toContain('const retainedCursor = preserveLoadedTail ? conversationsCursor : null');
     expect(dashboard).toContain('conversationAppendController = new AbortController()');
     expect(dashboard).toContain('includeAttentionActions: true');
@@ -121,26 +104,29 @@ describe('Control Center route contract', () => {
 
   it('resolves agent quick chat with agent_direct scope', () => {
     const modal = source('../components/dashboard/AgentQuickChatModal.svelte');
-    const compact = source('../components/chat-v2/CompactConversationChat.svelte');
+    const compact = source('../components/chat-surface/SurfaceConversation.svelte');
 
     expect(modal).toContain("scope: 'agent_direct'");
     expect(modal).toContain('api.conversations.resolve');
     expect(modal).toContain('DashboardModalShell');
-    expect(modal).toContain('ConversationModalWorkspace');
     expect(modal).not.toContain('lg:rounded-2xl lg:border');
     expect(compact).toContain('bind:userScrolledUp');
     expect(compact).toContain("data-auto-tail={userScrolledUp ? 'paused' : 'following'}");
   });
 
   it('routes normal and embedded composers through the shared dispatcher', () => {
-    const compact = source('../components/chat-v2/CompactConversationChat.svelte');
+    // Both chats render the one shared composer, which owns the dispatch.
+    const composer = source('../components/chat-surface/SurfaceComposer.svelte');
+    const compact = source('../components/chat-surface/SurfaceConversation.svelte');
     const normalChat = source('../../routes/(app)/chat/[conversationId]/+page.svelte');
-    expect(compact).toContain('dispatchChatComposerMessage');
+    expect(compact).toContain('<SurfaceComposer');
+    expect(normalChat).toContain('<SurfaceComposer');
+    expect(composer).toContain('dispatchChatComposerMessage');
     expect(normalChat).toContain('dispatchChatComposerMessage');
-    expect(compact).toContain('normalizeChatComposerInput');
+    expect(composer).toContain('normalizeChatComposerInput');
     expect(normalChat).toContain('normalizeChatComposerInput');
     expect(normalChat).not.toContain('parseChatModeDirectiveInput');
-    expect(compact).not.toContain('Slash commands are not yet available through Chat v2 send.');
+    expect(composer).not.toContain('Slash commands are not yet available through Chat v2 send.');
   });
 
   it('keeps modal detail refreshes identity-preserving and metadata-scoped', () => {

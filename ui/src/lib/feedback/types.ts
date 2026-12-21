@@ -95,7 +95,7 @@ export interface FeedbackThread {
 export interface FeedbackSavedAnchor { schema_version: 1; anchor_id: string; source: FeedbackSourceRef; locator: FeedbackLocator; content_digest: string }
 export interface FeedbackThreadPage { items: FeedbackThread[]; next_cursor: string | null }
 export interface FeedbackStagedItem {
-  entry_id: string; entry_version_id: string; staging_version: number; inclusion: 'prepared' | 'included';
+  entry_id: string; entry_version_id: string; staging_version: number; inclusion: 'prepared' | 'included' | 'follow_up';
   subject_id: string; anchor_id: string;
 }
 export interface SubmissionReceipt {

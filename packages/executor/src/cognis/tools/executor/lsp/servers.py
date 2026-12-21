@@ -345,7 +345,7 @@ TYPESCRIPT = LSPServerDefinition(
     install_strategy=NpmInstall(
         package="typescript",
         # renovate: datasource=npm depName=typescript
-        version="7.0.2",
+        version="7.1.2",
         entry_point="node_modules/typescript/lib/tsc.js",
     ),
     npm_run=True,
@@ -510,7 +510,7 @@ SVELTE = LSPServerDefinition(
     install_strategy=NpmInstall(
         package="svelte-language-server",
         # renovate: datasource=npm depName=svelte-language-server
-        version="0.19.0",
+        version="0.19.2",
         entry_point="node_modules/svelte-language-server/bin/server.js",
     ),
     npm_run=True,
@@ -534,7 +534,7 @@ VUE = LSPServerDefinition(
     install_strategy=NpmInstall(
         package="@vue/language-server",
         # renovate: datasource=npm depName=@vue/language-server
-        version="3.4.1",
+        version="3.4.3",
         entry_point="node_modules/@vue/language-server/bin/vue-language-server.js",
         extra_packages=(
             # renovate: datasource=npm depName=typescript-tsserver packageName=typescript
@@ -563,7 +563,7 @@ VUE_TYPESCRIPT = LSPServerDefinition(
             "typescript@6.0.3",
             # Released together with @vue/language-server; keep the same version.
             # renovate: datasource=npm depName=@vue/typescript-plugin
-            "@vue/typescript-plugin@3.4.1",
+            "@vue/typescript-plugin@3.4.3",
         ),
     ),
     init_options={

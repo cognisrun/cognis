@@ -6,8 +6,9 @@
   import StatusBadge from '$lib/components/ui/StatusBadge.svelte';
   import { auth } from '$lib/stores/auth';
   import {
-    actionLabels, formatPlanValue, groupOperations, operationDetailLabel, operationStatusLabels, planFailure, planRisks, planTitle,
-    forConfiguration, replanRequestOf, riskLabels, safeText,
+    actionLabels, adoptedKindLabel, adoptsInPlace, formatPlanValue, groupOperations, inPlaceSummary, operationDetailLabel,
+    operationStatusLabels, planFailure, planRisks, planTitle, forConfiguration, replanRequestOf, riskLabels, safeText,
+    trashesData, trashSummary,
   } from '$lib/packages';
   import { packageStatusPresentation } from '$lib/status';
   import { formatAbsoluteTime } from '$lib/time';
@@ -18,7 +19,8 @@
    * Used on the package pages and, through the chat card, for `package_plan` tool results.
    * One instance reviews one plan; hosts key it by plan ID.
    */
-  let { plan: initial, request = null, onApplied, onDiscarded, onReplan }: {
+  let { plan: initial, request = null, onApplied, onDiscarded, onReplan, updateVersion }: {
+    updateVersion?: string;
     plan: PackagePlan;
     /** What re-planning posts; by default the plan's own package, configuration, action and config. */
     request?: PackagePlanRequest | null;
@@ -34,8 +36,13 @@
   let expanded = $state<Record<number, boolean>>({});
   let showNoops = $state(false);
   let configOpen = $state(false);
+  // An app made from a document: a few sentences and one button; kinds and IDs wait under Details.
+  const inPlace = untrack(() => adoptsInPlace(initial));
+  const newApp = untrack(() => inPlace && initial.operations.every((operation) => operation.action === 'adopt'));
   // Applying a setup gives it a configuration; its heading must not turn into another action.
-  const title = untrack(() => planTitle(initial));
+  const title = untrack(() => (inPlace ? (newApp ? 'Make this an app' : 'New version of the app') : planTitle(initial)));
+  // A removal that deletes the app's data: one sentence, and what goes or stays under Details.
+  const trashing = $derived(trashesData(plan));
   const configurationId = $derived(plan.configuration_id);
   const replanRequest = $derived(request ?? replanRequestOf(plan));
   // A failed or interrupted new setup may have created its configuration: planning it again as new
@@ -70,8 +77,12 @@
     try { await reload(); } catch { error = 'The plan could not be refreshed.'; } finally { busy = false; }
   }
 
-  async function apply(): Promise<void> {
-    if (busy) return;
+  export async function apply(): Promise<void> {
+    if (busy || !pending) return;
+    if (updateVersion && plan.package_version !== updateVersion) {
+      error = 'This version changed. Reload the app in the Store to review the update.';
+      return;
+    }
     busy = true; error = '';
     try {
       const result = await api.packages.applyPlan(plan.plan_id, plan.plan_hash);
@@ -83,7 +94,7 @@
     } catch (caught) {
       const failure = planFailure(caught);
       if (failure.code === 'plan_stale') plan = { ...plan, status: 'stale' };
-      else if (failure.code === 'plan_not_pending') await reload().catch(() => undefined);
+      else if (failure.code === 'plan_not_pending') await reload().catch(() => { error = 'The plan could not be refreshed.'; });
       else error = `Apply failed: ${failure.message}`;
     } finally {
       busy = false;
@@ -126,10 +137,12 @@
       <h3 class="m-0 text-base font-semibold text-foreground">{title}</h3>
       <StatusBadge status={plan.status} presentation={packageStatusPresentation(plan.status)} />
     </div>
-    <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_1fr_auto_1fr]">
-      <dt class="text-muted">Version</dt><dd class="text-foreground">{plan.package_version}</dd>
-      <dt class="text-muted">Owner</dt><dd class="min-w-0 truncate text-foreground">{owner}</dd>
-    </dl>
+    {#if !inPlace}
+      <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_1fr_auto_1fr]">
+        <dt class="text-muted">Version</dt><dd class="text-foreground">{plan.package_version}</dd>
+        <dt class="text-muted">Owner</dt><dd class="min-w-0 truncate text-foreground">{owner}</dd>
+      </dl>
+    {/if}
     {#if plan.applied_by_agent_id}<p class="text-xs text-muted">Applied by an agent.</p>{:else if plan.created_by_agent_id}<p class="text-xs text-muted">Prepared by an agent.</p>{/if}
   </header>
 
@@ -162,7 +175,33 @@
     </section>
   {/if}
 
-  {#each grouped.groups as group (group.kind)}
+  {#if inPlace}
+    <div class="space-y-1 text-sm text-foreground" data-testid="adoption-summary">
+      {#each inPlaceSummary(plan) as sentence (sentence)}<p class="m-0">{sentence}</p>{/each}
+    </div>
+    <details class="text-sm" data-testid="adoption-details">
+      <summary class="cursor-pointer text-secondary">Details</summary>
+      <ul class="mt-2 divide-y divide-separator rounded-xl border border-separator">
+        {#each plan.operations as operation (operation.index)}
+          {@const result = resultOf(operation)}
+          <li class="min-w-0 space-y-0.5 px-3 py-2" data-testid="adopted-object" data-kind={operation.kind}>
+            <div class="flex flex-wrap items-baseline gap-x-2">
+              <span class="text-xs text-muted">{adoptedKindLabel(operation.kind)}</span>
+              <span class="min-w-0 flex-1 font-medium text-foreground [overflow-wrap:anywhere]">{operation.title}</span>
+              {#if operation.action === 'kept'}<span class="text-xs text-muted">Let go</span>{/if}
+              {#if result}<span class={`text-xs ${result.status === 'failed' ? 'text-danger' : 'text-muted'}`} data-testid="operation-result">{operationStatusLabels[result.status] ?? result.status}</span>{/if}
+            </div>
+            <p class="m-0 font-mono text-xs text-muted [overflow-wrap:anywhere]">{operation.resource_id}</p>
+            {#if result?.error}<p class="text-xs text-danger [overflow-wrap:anywhere]" role="alert">{safeText(result.error)}</p>{/if}
+          </li>
+        {/each}
+      </ul>
+      <p class="mt-2 text-xs text-muted">Version {plan.package_version} · {owner}</p>
+    </details>
+  {/if}
+
+  {#snippet operationGroups()}
+  {#each inPlace ? [] : grouped.groups as group (group.kind)}
     <section aria-label={group.label} class="space-y-2">
       <h4 class="m-0 text-sm font-semibold text-foreground">{group.label} <span class="font-normal text-muted tabular-nums">({group.operations.length})</span></h4>
       <ul class="divide-y divide-separator rounded-xl border border-separator">
@@ -170,7 +209,7 @@
           {@const result = resultOf(operation)}
           <li class="min-w-0 space-y-2 px-3 py-2" data-testid="plan-operation" data-action={operation.action}>
             <div class="flex flex-wrap items-center gap-2">
-              <Badge class={operation.action === 'delete' ? 'border-danger-border text-danger' : operation.action === 'kept' ? 'text-secondary' : 'border-info-border text-info'}>{actionLabels[operation.action] ?? operation.action}</Badge>
+              <Badge class={operation.action === 'delete' || operation.action === 'trash' ? 'border-danger-border text-danger' : operation.action === 'kept' ? 'text-secondary' : 'border-info-border text-info'}>{actionLabels[operation.action] ?? operation.action}</Badge>
               <span class="min-w-0 flex-1 text-sm font-medium text-foreground [overflow-wrap:anywhere]">{operation.title}</span>
               {#if operation.risk}<Badge class="border-warning-border text-warning">{riskLabels[operation.risk] ?? operation.risk}</Badge>{/if}
               {#if result}<span class={`text-xs ${result.status === 'failed' ? 'text-danger' : 'text-muted'}`} data-testid="operation-result">{operationStatusLabels[result.status] ?? result.status}</span>{/if}
@@ -210,8 +249,19 @@
       </ul>
     </section>
   {/each}
+  {/snippet}
 
-  {#if grouped.noopCount}
+  {#if trashing}
+    <p class="m-0 text-sm text-foreground" data-testid="trash-summary">{trashSummary(plan)}</p>
+    <details class="space-y-3 text-sm" data-testid="trash-details">
+      <summary class="cursor-pointer text-secondary">Details</summary>
+      <div class="mt-2 space-y-4">{@render operationGroups()}</div>
+    </details>
+  {:else}
+    {@render operationGroups()}
+  {/if}
+
+  {#if grouped.noopCount && !inPlace}
     <div class="text-sm text-secondary">
       <Button variant="link" size="inline" aria-expanded={showNoops} onclick={() => { showNoops = !showNoops; }}>
         {grouped.noopCount} unchanged {grouped.noopCount === 1 ? 'item' : 'items'}
@@ -225,7 +275,7 @@
   <footer class="space-y-2 border-t border-separator pt-3">
     {#if pending}
       <div class="flex flex-wrap items-center gap-2">
-        <Button onclick={apply} disabled={busy}>{busy ? 'Applying…' : 'Apply'}</Button>
+        <Button onclick={apply} disabled={busy}>{busy ? 'Applying…' : updateVersion ? 'Update' : newApp ? 'Make it an app' : 'Apply'}</Button>
         <Button variant="secondary" onclick={discard} disabled={busy}>Discard</Button>
         <span class="text-xs text-muted">Expires {formatAbsoluteTime(plan.expires_at)}</span>
       </div>

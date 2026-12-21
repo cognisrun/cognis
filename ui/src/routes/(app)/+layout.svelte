@@ -12,14 +12,25 @@
   provideConversationChooser(() => import('$lib/components/feedback/ConversationChooser.svelte'));
   import CognisLogo from '$lib/components/CognisLogo.svelte';
   import PaletteHost from '$lib/components/palette/PaletteHost.svelte';
+  import QuickChatHost from '$lib/components/chat/QuickChatHost.svelte';
+  import TaskDetailsHost from '$lib/components/tasks/TaskDetailsHost.svelte';
   import Search from 'lucide-svelte/icons/search';
   let commandPalette = $state<PaletteHost>();
-  import { goto } from '$app/navigation';
+  import { afterNavigate, goto } from '$app/navigation';
   import { page } from '$app/stores';
+  import { recordDocumentReturn } from '$lib/navigation/document-return';
+  import { recordRecentItem } from '$lib/dashboard/recent-items';
+  afterNavigate((navigation) => {
+    recordDocumentReturn(navigation);
+    // A reload or Back onto a page is not a new open.
+    if (navigation.to && navigation.type !== 'popstate') {
+      recordRecentItem(`${navigation.to.url.pathname}${navigation.to.url.search}`);
+    }
+  });
   import { provideUsageHistory } from '$lib/usage/history.svelte';
   import type { Snippet } from 'svelte';
   import { onMount, tick } from 'svelte';
-  import { availableNavigationItems, navigationItems } from '$lib/navigation';
+  import { availableNavigationItems, navigationItemActive, navigationItems } from '$lib/navigation';
 import ChevronsLeft from 'lucide-svelte/icons/chevrons-left';
 import ChevronsRight from 'lucide-svelte/icons/chevrons-right';
 import Menu from 'lucide-svelte/icons/menu';
@@ -31,19 +42,8 @@ import X from 'lucide-svelte/icons/x';
   import { startInbox } from '$lib/stores/inbox';
   import NavigationAttentionBadge from '$lib/components/NavigationAttentionBadge.svelte';
   import { navigationBadges, startNavigationAttention } from '$lib/stores/navigationAttention';
-  import { startConversationWorkspace } from '$lib/dashboard/conversation-workspace-runtime';
-  import { conversationWorkspace } from '$lib/dashboard/conversation-workspace';
+  import { startLegacyConversationPinMigration } from '$lib/dashboard/legacy-conversation-pins';
   import { isNativeHost, isWorkspaceReplica } from '$lib/native/host';
-  import type { Component } from 'svelte';
-  let PinnedDock = $state<Component | null>(null);
-  let dockLoading = false;
-  $effect(() => {
-    if (isNativeHost() || !$conversationWorkspace.agents.length || PinnedDock || dockLoading || typeof window === 'undefined') return;
-    dockLoading = true;
-    void import('$lib/components/chat/PinnedConversationDock.svelte').then((module) => {
-      PinnedDock = module.default;
-    }).finally(() => { dockLoading = false; });
-  });
   import ConnectionBanner from '$lib/components/ConnectionBanner.svelte';
   import { observeConnectionNotice } from '$lib/connection-notice-layout';
   import { deviceDataReady, deviceDataError, installOfflineSession } from '$lib/offline/session';
@@ -64,17 +64,13 @@ import X from 'lucide-svelte/icons/x';
    import { resetOverlayState } from '$lib/stores/overlays';
   import { usageAnalyticsEnabled, workspaceHealth } from '$lib/system';
   const visibleNavigation = $derived(availableNavigationItems($usageAnalyticsEnabled));
+  const settingsItem = navigationItems.find((item) => item.href === '/settings')!;
   import { wsClient, wsState } from '$lib/ws/client';
   import { invalidateAllWorkScopes, invalidateWorkFromSocket } from '$lib/work/workViewState';
 
   let { children }: { children: Snippet } = $props();
   const usageHistory = provideUsageHistory(() => $page.state);
   export const snapshot = usageHistory;
-
-  function navigationItemActive(href: string, pathname: string): boolean {
-    if (href === '/apps') return pathname.startsWith('/apps') || pathname.startsWith('/store');
-    return href === '/' ? pathname === '/' : pathname.startsWith(href);
-  }
 
   let bootstrapped = $state(false);
   let mobileNavOpen = $state(false);
@@ -151,9 +147,8 @@ import X from 'lucide-svelte/icons/x';
   // they want the full labels.
   let sidebarExpanded = $derived(!sidebarCollapsed);
 
-  function currentTitle(pathname: string): string {
-    if (pathname === '/') return 'Control Center';
-    return navigationItems.find((item) => navigationItemActive(item.href, pathname))?.label ?? 'Workspace';
+  function currentTitle(url: URL): string {
+    return navigationItems.find((item) => navigationItemActive(item.href, url))?.label ?? 'Workspace';
   }
 
   function setShellOffsetVariable(name: string, value: number): void {
@@ -287,7 +282,7 @@ import X from 'lucide-svelte/icons/x';
   }
 
   onMount(() => {
-    const stopConversations = isNativeHost() ? () => {} : startConversationWorkspace();
+    const stopPinMigration = isWorkspaceReplica() ? () => {} : startLegacyConversationPinMigration();
     const stopInbox = isNativeHost() ? () => {} : startInbox();
     const stopNavigationAttention = isWorkspaceReplica() ? () => {} : startNavigationAttention();
     restoreSidebarState();
@@ -325,7 +320,7 @@ import X from 'lucide-svelte/icons/x';
     });
 
     return () => {
-      stopConversations();
+      stopPinMigration();
       stopInbox();
       stopNavigationAttention();
       resetOverlayState();
@@ -367,6 +362,12 @@ import X from 'lucide-svelte/icons/x';
 
      stopWorkspace();
      if ($auth.status !== 'anonymous') return;
+    // Another window changed the account, server or login: the place on screen belonged to the
+    // old one, so the next sign-in opens home.
+    if ($auth.ended === 'changed') {
+      void goto('/login', { replaceState: true });
+      return;
+    }
      const returnTo = `${$page.url.pathname}${$page.url.search}`;
     void goto(`/login?returnTo=${encodeURIComponent(returnTo)}`, { replaceState: true });
   });
@@ -379,10 +380,12 @@ import X from 'lucide-svelte/icons/x';
 </script>
 
 <svelte:head>
-  <title>{currentTitle($page.url.pathname)} · Cognis</title>
+  <title>{currentTitle($page.url)} · Cognis</title>
 </svelte:head>
 
-{#if !bootstrapped || $auth.status === 'loading'}
+<!-- The account's screens exist only while it is signed in: signed out, they would run for an
+     account that is gone while the redirect to sign-in is pending. -->
+{#if !bootstrapped || $auth.status !== 'authenticated'}
   <div class="app-fullscreen-safe mx-auto flex max-w-5xl items-center justify-center">
     {#if workspaceLoadingSlow}
       <section class="mx-4 max-w-md rounded-3xl border border-accent/30 bg-accent-subtle px-6 py-8 text-center text-sm text-accent shadow-card">
@@ -401,12 +404,11 @@ import X from 'lucide-svelte/icons/x';
   <ToastViewport />
   <ConfirmDialog />
   <PaletteHost bind:this={commandPalette} />
-  {#if PinnedDock && !isProjectWindowMode && $auth.status === 'authenticated' && $deviceDataReady}<PinnedDock />{/if}
+  <QuickChatHost />
+  <TaskDetailsHost />
   <div class="app-shell-viewport app-viewport-frame fixed inset-x-0 overflow-hidden overscroll-none bg-chrome flex flex-col">
     <div bind:this={connectionNoticeSlotEl} class="max-h-[50%] shrink-0 overflow-y-auto" data-testid="connection-notice-slot">
-      {#if $auth.status === 'authenticated'}
-        <ConnectionBanner />
-      {/if}
+      <ConnectionBanner />
     </div>
     <div class={`flex min-h-0 flex-1 w-full min-w-0 overflow-hidden ${shellSpacingClass}`}>
       {#if !isWindowMode}
@@ -418,7 +420,7 @@ import X from 'lucide-svelte/icons/x';
             <a
               class={`group flex w-full min-w-0 items-center rounded-xl transition-colors hover:bg-raised/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent ${sidebarExpanded ? 'gap-3 px-2 py-2' : 'justify-center py-1'}`}
               href="/"
-              aria-label="Open Control Center"
+              aria-label="Open Dashboard"
               data-testid="sidebar-logo-link"
             >
               <CognisLogo class={sidebarExpanded ? 'h-10 w-10' : 'h-8 w-8'} />
@@ -442,7 +444,7 @@ import X from 'lucide-svelte/icons/x';
               {#if sidebarExpanded}
                 <a
                   aria-label={`Open ${item.label}`}
-                   class={`flex items-center rounded-2xl text-sm transition ${navigationItemActive(item.href, $page.url.pathname) ? 'bg-accent-subtle text-strong' : 'text-secondary hover:bg-raised hover:text-strong'} gap-3 px-4 py-3`}
+                   class={`flex items-center rounded-2xl text-sm transition ${navigationItemActive(item.href, $page.url) ? 'bg-accent-subtle text-strong' : 'text-secondary hover:bg-raised hover:text-strong'} gap-3 px-4 py-3`}
                   href={item.href}
                 >
                   <item.icon class="h-4 w-4 shrink-0" />
@@ -453,7 +455,7 @@ import X from 'lucide-svelte/icons/x';
                 <a
                   use:sidebarTooltip={item.label}
                   aria-label={`Open ${item.label}`}
-                   class={`flex items-center justify-center rounded-2xl px-2 py-3 text-sm transition ${navigationItemActive(item.href, $page.url.pathname) ? 'bg-accent-subtle text-strong' : 'text-secondary hover:bg-raised hover:text-strong'}`}
+                   class={`flex items-center justify-center rounded-2xl px-2 py-3 text-sm transition ${navigationItemActive(item.href, $page.url) ? 'bg-accent-subtle text-strong' : 'text-secondary hover:bg-raised hover:text-strong'}`}
                   href={item.href}
                 >
                   <span class="relative">
@@ -559,7 +561,7 @@ import X from 'lucide-svelte/icons/x';
               <Menu class="h-5 w-5" />
             </Button>
             <div class="min-w-0">
-              <h2 class="truncate text-base font-semibold text-strong sm:text-lg">{currentTitle($page.url.pathname)}</h2>
+              <h2 class="truncate text-base font-semibold text-strong sm:text-lg">{currentTitle($page.url)}</h2>
             </div>
           </div>
 
@@ -643,10 +645,22 @@ import X from 'lucide-svelte/icons/x';
       </div>
     {/snippet}
 
+    {#snippet footer()}
+      <!-- Settings is not a bottom-bar area; it stays pinned here so it is one tap from the menu. -->
+      <a
+        class={`flex min-h-[48px] items-center gap-3 rounded-2xl px-4 py-3 text-base transition ${navigationItemActive(settingsItem.href, $page.url) ? 'bg-accent-subtle text-strong' : 'text-secondary hover:bg-surface hover:text-strong'}`}
+        href={settingsItem.href}
+        onclick={closeMobileNav}
+      >
+        <settingsItem.icon class="h-5 w-5" />
+        <span>{settingsItem.label}</span>
+      </a>
+    {/snippet}
+
     <nav class="space-y-2">
-      {#each visibleNavigation as item}
+      {#each visibleNavigation.filter((item) => item.href !== settingsItem.href) as item}
         <a
-           class={`flex min-h-[48px] items-center gap-3 rounded-2xl px-4 py-3 text-base transition ${navigationItemActive(item.href, $page.url.pathname) ? 'bg-accent-subtle text-strong' : 'text-secondary hover:bg-surface hover:text-strong'}`}
+           class={`flex min-h-[48px] items-center gap-3 rounded-2xl px-4 py-3 text-base transition ${navigationItemActive(item.href, $page.url) ? 'bg-accent-subtle text-strong' : 'text-secondary hover:bg-surface hover:text-strong'}`}
           href={item.href}
           onclick={closeMobileNav}
         >

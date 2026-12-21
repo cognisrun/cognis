@@ -1,10 +1,11 @@
 import { settingsTabVisible, type SettingsTab } from '$lib/settings-navigation';
 import { availableNavigationItems } from '$lib/navigation';
-import type { DeliverableIcon } from '$lib/types/api';
+import { appLaunchHref } from '$lib/packages';
+import type { DeliverableIcon, PackageAppInfo, PackageConfigurationSummary } from '$lib/types/api';
 
 export const entityKinds = ['agent', 'project', 'conversation', 'task', 'schedule', 'deliverable', 'artifact'] as const;
 export type EntityKind = typeof entityKinds[number];
-export const resultTypes = [...entityKinds, 'page', 'action', 'setting'] as const;
+export const resultTypes = [...entityKinds, 'app', 'page', 'action', 'setting'] as const;
 export function isEntityKind(kind: PaletteItem['kind']): kind is EntityKind {
   return (entityKinds as readonly string[]).includes(kind);
 }
@@ -14,10 +15,10 @@ export function isWindowKind(kind: PaletteItem['kind']): kind is Exclude<EntityK
 export const typeLabels: Record<typeof resultTypes[number], string> = {
   conversation: 'Conversations', task: 'Tasks', schedule: 'Schedules',
   deliverable: 'Documents', artifact: 'Files', action: 'Actions', setting: 'Settings',
-  agent: 'Main agents', project: 'Projects', page: 'App pages',
+  agent: 'Main agents', project: 'Projects', page: 'App pages', app: 'Apps',
 };
 export interface PaletteItem {
-  kind: EntityKind | 'setting' | 'action' | 'page';
+  kind: EntityKind | 'setting' | 'action' | 'page' | 'app';
   id: string;
   title: string;
   project_id: string | null;
@@ -29,6 +30,9 @@ export interface PaletteItem {
   project_color?: string | null;
   /** A deliverable's identity icon, resolved by the server. */
   icon?: DeliverableIcon | null;
+  /** An installed app's look, for `kind: 'app'`. */
+  app?: PackageAppInfo | null;
+  app_icon_url?: string | null;
   origin?: 'agent' | 'user' | 'other' | null;
   producer_name?: string | null;
   status: string | null;
@@ -43,7 +47,7 @@ export const normalize = (value: string): string => value.normalize('NFD').repla
 export const labels: Record<PaletteItem['kind'], string> = {
   conversation: 'Conversation', task: 'Task', schedule: 'Schedule',
   deliverable: 'Document', artifact: 'File', setting: 'Settings', action: 'Action',
-  agent: 'Main conversation', project: 'Project', page: 'App page',
+  agent: 'Main conversation', project: 'Project', page: 'App page', app: 'App',
 };
 export function matches(title: string, query: string): boolean {
   const text = normalize(title);
@@ -52,7 +56,7 @@ export function matches(title: string, query: string): boolean {
 export function destinationLabel(item: PaletteItem): string {
   return ({ conversation: 'Chat', task: 'Tasks', schedule: 'Schedules', artifact: 'Library',
     deliverable: 'Library', setting: 'Settings', action: 'Chat',
-    agent: 'Chat', project: 'Projects', page: item.title })[item.kind];
+    agent: 'Chat', project: 'Projects', page: item.title, app: 'Apps' })[item.kind];
 }
 export function shouldOpenWindow(item: PaletteItem, scope: { projectId: string | null } | null, forceRoute: boolean): boolean {
   return !forceRoute && scope !== null
@@ -73,6 +77,38 @@ const settingTabs: readonly (readonly [SettingsTab, string, string])[] = [
   ['system', 'System', 'configuration'],
   ['users', 'Users', 'accounts permissions'],
 ] as const;
+/** The installed apps as palette items; the dock's All panel lists the same apps. */
+export function appItems(apps: readonly PackageConfigurationSummary[], query: string): PaletteItem[] {
+  if (!query.trim()) return [];
+  return apps
+    .filter((app) => app.app && app.status !== 'removed' && matches(app.title, query))
+    .map((app) => ({
+      kind: 'app', id: app.id, title: app.title, project_id: null, agent_id: null, status: null, format: null,
+      updated_at: '', href: appLaunchHref({ id: app.id, entry: app.entry }), app: app.app, app_icon_url: app.icon_url,
+    }));
+}
+
+/** A sentence or a question, as opposed to the name of something. */
+export function looksLikeSentence(query: string): boolean {
+  const text = query.trim();
+  return text.split(/\s+/).filter(Boolean).length >= 4 || (/[?!]$/.test(text) && text.length >= 12);
+}
+
+/** Typed text always offers a new conversation, unless it is exactly the name of something found. */
+export function offersQuickChat(query: string, found: Pick<PaletteItem, 'title'>[]): boolean {
+  const needle = normalize(query.trim());
+  return needle !== '' && !found.some((item) => normalize(item.title) === needle);
+}
+
+/** The action that starts a new conversation with the typed text. */
+export function quickChatItem(query: string): PaletteItem {
+  const text = query.trim();
+  return {
+    kind: 'action', id: 'quick-chat', title: `New conversation: ${text}`, project_id: null, agent_id: null,
+    status: null, format: null, updated_at: '', href: '/chat/new',
+  };
+}
+
 export function localItems(query: string, admin: boolean, canCreate = true, usageEnabled = true): PaletteItem[] {
   const common = { project_id: null, agent_id: null, status: null, format: null, updated_at: '' };
   const actions: PaletteItem[] = canCreate ? [{

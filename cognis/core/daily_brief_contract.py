@@ -164,8 +164,8 @@ def validate_daily_brief_deliverable(
             issues.append("rich.metadata.presentation must be pulse")
         if metadata.get("pulse_variant") != "daily":
             issues.append("rich.metadata.pulse_variant must be daily")
-        if metadata.get("pulse_version") != 2:
-            issues.append("rich.metadata.pulse_version must be 2")
+        if metadata.get("pulse_version") not in (2, 3):
+            issues.append("rich.metadata.pulse_version must be 2 or 3")
 
     tool_names = [name for name in executed_tool_names if isinstance(name, str)]
     quality = pulse_quality_metadata(rich)
@@ -174,7 +174,8 @@ def validate_daily_brief_deliverable(
     article_citation_count = int(quality.get("article_citation_count") or 0)
     if article_count < 1:
         issues.append("at least one rendered article is required")
-    if not (article_count == article_media_count == article_citation_count):
+    v3 = isinstance(metadata, dict) and metadata.get("pulse_version") == 3
+    if article_count != article_citation_count or (not v3 and article_count != article_media_count):
         issues.append("article_count, article_media_count and article_citation_count must be equal")
     if not _article_media_matches_materialization_evidence(
         rich, materialized_artifact_evidence or {}
@@ -220,13 +221,16 @@ def persisted_daily_brief_is_valid(
     article_count = int(quality.get("article_count") or 0)
     return (
         metadata.get("pulse_valid") is True
-        and metadata.get("pulse_schema") == "cognis.rich.pulse.v2"
+        and metadata.get("pulse_schema") in ("cognis.rich.pulse.v2", "cognis.rich.pulse.v3")
         and metadata.get("pulse_variant") == "daily"
         and contract.get("version") == contract_version
         and isinstance(contract.get("validated_payload_fingerprint"), str)
         and bool(contract["validated_payload_fingerprint"])
         and article_count > 0
-        and article_count == int(quality.get("article_media_count") or 0)
+        and (
+            metadata.get("pulse_schema") == "cognis.rich.pulse.v3"
+            or article_count == int(quality.get("article_media_count") or 0)
+        )
         and article_count == int(quality.get("article_citation_count") or 0)
     )
 
@@ -262,11 +266,22 @@ def _article_media_matches_materialization_evidence(
     }
     from cognis.rendering.rich_pages import rich_block_roots
 
-    articles = (
+    articles: Iterable[Mapping[str, object]] = (
         article
         for blocks, _path in rich_block_roots(dict(payload))
         for article in _article_blocks(blocks, inside_accordion=False)
     )
+    metadata = payload.get("metadata")
+    v3 = isinstance(metadata, Mapping) and metadata.get("pulse_version") == 3
+    if v3:
+        from cognis.models.deliverable import _walk_rendered_blocks
+
+        articles = [
+            block
+            for root, path in rich_block_roots(dict(payload))
+            for block, _, _ in _walk_rendered_blocks(root, parent_path=path)
+            if block.get("type") == "card" and block.get("variant") == "news"
+        ]
     seen_artifact_ids: set[str] = set()
     for article in articles:
         refs = article.get("source_ids")
@@ -278,6 +293,8 @@ def _article_media_matches_materialization_evidence(
         if isinstance(article.get("source_id"), str):
             source_ids.append(str(article["source_id"]).strip())
         media = article.get("media")
+        if v3 and "media" not in article:
+            continue
         if not isinstance(media, Mapping):
             return False
         artifact_id = media.get("ref") or media.get("artifact_id") or media.get("content_ref")

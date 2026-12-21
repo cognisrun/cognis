@@ -42,7 +42,16 @@ from cognis.core.workflow_registry import WorkflowRegistry
 from cognis.core.workflow_step_scope import AGENT_COMPOSED, OWNER_DELEGATED
 from cognis.logging import get_logger
 from cognis.models.session import next_event_page_after_seq
-from cognis.models.task import TaskDelivery, TaskModel, TaskStatus, task_input_result_data
+from cognis.models.task import (
+    TaskDelivery,
+    TaskModel,
+    TaskStatus,
+    WorkExternal,
+    WorkOrigin,
+    task_input_result_data,
+    work_external_of,
+    work_origin_of,
+)
 from cognis.models.workflow import (
     CompletionDeliveryPolicy,
     SessionPolicy,
@@ -381,12 +390,15 @@ class TaskQueue:
         status: str = "queued",
         task_id: str | None = None,
         creation_participant: TaskCreationParticipant | None = None,
+        origin: WorkOrigin | None = None,
+        external: WorkExternal | None = None,
     ) -> TaskModel:
         """Submit a task for execution.
 
         Creates the task in the DB and triggers dependency resolution.
         ``vars`` are the workflow template's ``vars.*``; they live in the task's
-        ``result_data`` and survive retries and reruns.
+        ``result_data`` and survive retries and reruns. ``origin`` must come from
+        the creating execution (docs/specs/work-items.md), never from a caller.
         """
         if status not in {"draft", "queued", "ready"}:
             raise ValueError("Task create status must be draft, queued, or ready")
@@ -468,6 +480,15 @@ class TaskQueue:
                 row.workflow_state = workflow_state.model_dump(mode="json")
             if vars:
                 row.result_data = {"vars": vars}
+            if origin is not None:
+                row.origin_type = origin.type
+                row.origin_id = origin.id
+                row.origin_anchor = origin.anchor
+            if external is not None:
+                row.external_system = external.system
+                row.external_key = external.key
+                row.external_url = external.url
+                row.external_title = external.title
             if creation_participant is not None:
                 await creation_participant(db_session, row)
             await db_session.commit()
@@ -571,6 +592,9 @@ class TaskQueue:
         source_type: str = "api",
         source_ref: str | None = None,
         source_session_id: str | None = None,
+        creation_participant: TaskCreationParticipant | None = None,
+        origin: WorkOrigin | None = None,
+        external: WorkExternal | None = None,
     ) -> TaskModel:
         """Create a draft task visible in the kanban board."""
         return await self.submit(
@@ -599,6 +623,9 @@ class TaskQueue:
             source_ref=source_ref,
             source_session_id=source_session_id,
             status="draft",
+            creation_participant=creation_participant,
+            origin=origin,
+            external=external,
         )
 
     async def submit_existing(self, task_id: str) -> TaskModel:
@@ -1191,6 +1218,8 @@ class TaskQueue:
             source_type=source_task.source_type,
             source_ref=source_task.source_ref,
             step_profile_id=source_task.step_profile_id,
+            origin=source_task.origin,
+            external=source_task.external,
         )
 
         async with self._session_factory() as db_session:
@@ -2242,6 +2271,8 @@ def _row_to_task_model(row: Any) -> TaskModel:
         source_type=row.source_type,
         source_ref=row.source_ref,
         source_session_id=getattr(row, "source_session_id", None),
+        origin=work_origin_of(row),
+        external=work_external_of(row),
         delivery=TaskDelivery(
             mode=row.delivery_mode,
             target=row.delivery_target,

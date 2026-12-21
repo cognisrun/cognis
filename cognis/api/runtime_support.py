@@ -86,6 +86,14 @@ from cognis.tools.builtin.conversations import (
     build_conversation_tool_handlers,
     conversation_tools,
 )
+from cognis.tools.builtin.dashboard_dock import (
+    build_dashboard_dock_tool_handlers,
+    dashboard_dock_tools,
+)
+from cognis.tools.builtin.dashboard_notices import (
+    build_dashboard_notices_tool_handlers,
+    dashboard_notices_tools,
+)
 from cognis.tools.builtin.datetime_tools import build_datetime_tool_handlers, datetime_tools
 from cognis.tools.builtin.image import image_tools
 from cognis.tools.builtin.knowledgebase import (
@@ -1008,8 +1016,11 @@ def static_tool_definitions(*, knowledgebase_enabled: bool = False) -> list[Tool
         PACKAGE_GET_TOOL,
         PACKAGE_INSTALL_TOOL,
         PACKAGE_LIST_TOOL,
+        PACKAGE_MAKE_APP_TOOL,
         PACKAGE_PLAN_TOOL,
         PACKAGE_PUBLISH_TOOL,
+        PACKAGE_RELEASE_TOOL,
+        PACKAGE_STATUS_TOOL,
         PACKAGE_UNINSTALL_TOOL,
         PACKAGE_UPDATE_TOOL,
         QUERY_USAGE_TOOL,
@@ -1023,11 +1034,14 @@ def static_tool_definitions(*, knowledgebase_enabled: bool = False) -> list[Tool
         PACKAGE_PLAN_TOOL,
         PACKAGE_APPLY_TOOL,
         PACKAGE_DISCARD_TOOL,
+        PACKAGE_STATUS_TOOL,
         PACKAGE_PUBLISH_TOOL,
         PACKAGE_EXPORT_TOOL,
         PACKAGE_INSTALL_TOOL,
         PACKAGE_UPDATE_TOOL,
         PACKAGE_UNINSTALL_TOOL,
+        PACKAGE_MAKE_APP_TOOL,
+        PACKAGE_RELEASE_TOOL,
         *system_tools(),
         *artifact_tools(),
         *datetime_tools(),
@@ -1039,6 +1053,8 @@ def static_tool_definitions(*, knowledgebase_enabled: bool = False) -> list[Tool
         *system_management_tools(),
         *conversation_tools(),
         *project_tools(),
+        *dashboard_dock_tools(),
+        *dashboard_notices_tools(),
         *channel_tools(),
         *(knowledgebase_tools() if knowledgebase_enabled else []),
         *task_continuation_tools(),
@@ -1376,6 +1392,9 @@ def _build_handler_map(
     usage_query_service: Any | None = None,
     usage_access_context: RuntimeAccessContext | None = None,
     package_service_ref: Callable[[], Any] | None = None,
+    event_bus: Any | None = None,
+    user_preferences_service: Any | None = None,
+    llm: Any | None = None,
 ) -> dict[str, Any]:
     """Build a combined handler map for all tool sources."""
     handlers: dict[str, Any] = {}
@@ -1393,6 +1412,8 @@ def _build_handler_map(
                 session_factory,
                 guardrails_provider,
                 compaction_strategy,
+                event_bus=event_bus,
+                llm=llm,
             )
         )
     handlers.update(
@@ -1418,6 +1439,15 @@ def _build_handler_map(
         build_task_continuation_tool_handlers(session_factory, artifact_store=artifact_store)
     )
     handlers.update(build_datetime_tool_handlers())
+    if user_preferences_service is not None:
+        handlers.update(
+            build_dashboard_dock_tool_handlers(user_preferences_service, usage_access_context)
+        )
+        handlers.update(
+            build_dashboard_notices_tool_handlers(
+                user_preferences_service, session_factory, usage_access_context
+            )
+        )
     if is_executor_type_available("in_process"):
         try:
             from cognis.executor.tool_definitions_runtime import executor_tool_handlers
@@ -1748,8 +1778,12 @@ def build_step_runtime_factory(
     usage_query_service: Any | None = None,
     executor_catalog_cache: ExecutorCatalogCache | None = None,
     package_service_ref: Callable[[], Any] | None = None,
+    event_bus: Any | None = None,
 ) -> RuntimeFactory:
     """Create a per-step runtime factory.
+
+    ``event_bus`` lets controller tools that change conversations notify live
+    clients.
 
     Resolves the executor from DB config, filters tools by executor's
     enabled set, and builds registries WITH handlers for execution.
@@ -2248,6 +2282,9 @@ def build_step_runtime_factory(
                 usage_query_service=usage_query_service,
                 usage_access_context=access_context,
                 package_service_ref=package_service_ref,
+                event_bus=event_bus,
+                user_preferences_service=getattr(providers, "user_preferences", None),
+                llm=getattr(providers, "llm", None),
             )
             handle = await providers.executor.spawn(
                 ExecutorConfig(
@@ -2429,6 +2466,9 @@ def build_step_runtime_factory(
                             usage_query_service=usage_query_service,
                             usage_access_context=access_context,
                             package_service_ref=package_service_ref,
+                            event_bus=event_bus,
+                            user_preferences_service=getattr(providers, "user_preferences", None),
+                            llm=getattr(providers, "llm", None),
                         )
                     )
                     with turn_stage("runtime.registry_build"):

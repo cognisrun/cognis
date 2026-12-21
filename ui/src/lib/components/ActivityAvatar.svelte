@@ -1,3 +1,19 @@
+<script lang="ts" module>
+  // One observer for every ring: a ring scrolled out of view (a long list, a card that scrolls in place)
+  // stops turning until it is back, so only the rings someone can see cost frames.
+  let offscreenObserver: IntersectionObserver | null = null;
+
+  function pauseOffscreen(node: Element): { destroy(): void } {
+    if (typeof IntersectionObserver === 'undefined') return { destroy() {} };
+    offscreenObserver ??= new IntersectionObserver((entries) => {
+      for (const entry of entries) entry.target.toggleAttribute('data-offscreen', !entry.isIntersecting);
+    });
+    const observer = offscreenObserver;
+    observer.observe(node);
+    return { destroy: () => observer.unobserve(node) };
+  }
+</script>
+
 <script lang="ts">
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
   import { cn } from '$lib/utils';
@@ -18,6 +34,7 @@
     class: className = 'h-8 w-8',
     state = null,
     icon,
+    nativeTitle = true,
   } = $props<{
     name: string;
     avatarUrl?: string | null;
@@ -32,6 +49,8 @@
     class?: string;
     state?: ActivityAvatarState | null;
     icon?: Snippet;
+    /** The state dot's native tooltip; a surface with its own tooltip turns it off. */
+    nativeTitle?: boolean;
   }>();
 
   const effective = $derived(state ?? {
@@ -58,13 +77,14 @@
       data-testid="activity-avatar-orbit"
       data-avatar-shape="circle"
       aria-hidden="true"
+      use:pauseOffscreen
     ></span>
   {/if}
   {#if icon}{@render icon()}{:else}<AgentAvatar {name} {avatarUrl} {draggable} class="h-full w-full rounded-full" />{/if}
   {#if effective.attention || effective.unread || effective.error}
     <span
       class={`absolute right-0 top-0 h-2.5 w-2.5 rounded-full border-2 border-surface ${effective.error ? 'bg-danger' : effective.attention ? 'bg-warning' : 'bg-info'}`}
-      title={effective.label}
+      title={nativeTitle ? effective.label : undefined}
       aria-hidden="true"
       data-testid={effective.error ? 'activity-avatar-error' : effective.attention ? 'activity-avatar-attention' : 'activity-avatar-unread'}
     ></span>
@@ -79,6 +99,10 @@
     border-top-color: rgb(var(--color-info));
     border-radius: 9999px;
     animation: activity-spin 0.9s linear infinite;
+  }
+  /* Global: the observer sets the attribute, so the template never shows it and Svelte would drop a scoped rule. */
+  .activity-orbit:global([data-offscreen]) {
+    animation-play-state: paused;
   }
   .activity-orbit--background {
     border-color: rgb(var(--color-violet-tone) / 0.25);

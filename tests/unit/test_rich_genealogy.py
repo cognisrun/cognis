@@ -415,6 +415,15 @@ async def test_profile_documents_reach_readers_only_through_their_purpose(action
             assert (ref, width, response.status_code) == (ref, width, status)
 
 
+def test_person_grid_sort_last_is_a_boolean():
+    people = [{"id": "I1", "name": "Ada", "sort_last": True}, {"id": "I2", "name": "Bo"}]
+    validate_rows("person_grid", {"people": people})
+    with pytest.raises(ValueError, match="people.sort_last must be a boolean"):
+        validate_rows("person_grid", {"people": [{"id": "I1", "name": "Ada", "sort_last": 1}]})
+    # Other blocks reading people rows never looked at the column.
+    validate_rows("family_tree", {"people": [{"id": "I1", "name": "Ada", "sort_last": 1}]})
+
+
 def test_documents_rows_and_purpose_follow_the_contract():
     rows = {"documents": [{"id": "D1", "artifact": "art_" + "1" * 32, "title": "List"}]}
     validate_rows("person_profile", rows)

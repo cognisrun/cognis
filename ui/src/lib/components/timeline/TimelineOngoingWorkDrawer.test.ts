@@ -3,7 +3,9 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import TimelineOngoingWorkDrawer, { loadOngoingWorkDrawerBody } from './TimelineOngoingWorkDrawer.svelte';
 import BackgroundCommandDetails, { COMMAND_DETAIL_POLL_MS } from './BackgroundCommandDetails.svelte';
 import { tick } from 'svelte';
-import type { BackgroundWorkItem } from '$lib/types/api';
+import { conversationActivityState } from '$lib/conversation-activity';
+import { chatWorkFromWorkItems } from '$lib/ongoing-work';
+import type { BackgroundWorkItem, Conversation, WorkItem } from '$lib/types/api';
 
 beforeAll(async () => {
   // The drawer body loads lazily on first open.
@@ -61,6 +63,34 @@ describe('Ongoing work navigation and details', () => {
     expect(screen.getByRole('link', { name: 'Managed work' })).toHaveAttribute('href', '/chat/conv-child');
     await fireEvent.click(screen.getByRole('button', { name: 'Review work' }));
     expect(onViewSession).toHaveBeenCalledWith('sess-review');
+  });
+
+  it('lists the managed conversations the chat started next to its delegates', () => {
+    const started = (id: string, target: string, title: string): WorkItem => ({
+      id: `conv:${id}`, kind: 'conversation', title, agent_id: 'laforge', project_id: null,
+      origin: { type: 'chat', id: 'conv-root', anchor: null }, external: null, state: 'running',
+      waiting: null, step: null, last_result: null, failure: null, open_url: `/chat/${target}`,
+      started_at: null, updated_at: '2026-12-19T10:00:00Z', actions: ['open'],
+    });
+    const all = [
+      work('delegated_session', { work_id: 'sess-1', title: 'Review work', session_id: 'sess-1' }),
+      ...chatWorkFromWorkItems([
+        started('link-a', 'conv-a', 'Phase 1 worker'),
+        started('link-b', 'conv-b', 'Phase 2 worker'),
+      ]),
+    ];
+    render(TimelineOngoingWorkDrawer, { open: true, todos: [], work: all });
+
+    // The same work puts the violet "workers running" ring on the chat that controls it.
+    const idleChat = { conversation_id: 'conv-root', has_active_turn: false, has_unread: false, context: null } as unknown as Conversation;
+    expect(conversationActivityState(idleChat, { backgroundWork: all }).background).toBe(true);
+    expect(conversationActivityState(idleChat, { backgroundWork: [] }).background).toBe(false);
+
+    const sessions = within(screen.getByRole('region', { name: 'Agent sessions' }));
+    expect(sessions.getAllByRole('article')).toHaveLength(3);
+    expect(sessions.getByRole('link', { name: 'Phase 1 worker' })).toHaveAttribute('href', '/chat/conv-a');
+    expect(sessions.getByRole('link', { name: 'Phase 2 worker' })).toHaveAttribute('href', '/chat/conv-b');
+    expect(screen.getByRole('button', { name: /Ongoing work/ })).toHaveTextContent('Ongoing work · 3 running · 3 sessions');
   });
 
   it('groups work by kind in a fixed order and omits empty groups', () => {

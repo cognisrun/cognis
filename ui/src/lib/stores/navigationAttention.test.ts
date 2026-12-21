@@ -32,6 +32,7 @@ let stop: () => void;
 beforeEach(() => {
   vi.useFakeTimers();
   signIn(null);
+  (wsState as unknown as ReturnType<typeof writable>).set({ status: 'idle' });
   mocks.load.mockReset().mockResolvedValue(data());
   vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
   stop = startNavigationAttention();
@@ -114,6 +115,15 @@ it('reads at most once per three seconds while events stream, ignoring Work topo
   expect(mocks.load.mock.calls.length - 1).toBeLessThanOrEqual(11);
 });
 
+it('reads once on page load: the first socket connection adds no second read', async () => {
+  signIn('a@example.com');
+  await flush();
+  (wsState as unknown as ReturnType<typeof writable>).set({ status: 'connecting' });
+  (wsState as unknown as ReturnType<typeof writable>).set({ status: 'connected' });
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(mocks.load).toHaveBeenCalledTimes(1);
+});
+
 it('keeps the event pace after a focus read', async () => {
   signIn('a@example.com');
   await flush();
@@ -136,7 +146,10 @@ it('refreshes on reconnect and focus, preserves counts on failure, and skips hid
   window.dispatchEvent(new Event('focus'));
   await flush();
   expect(get(navigationSummary)?.tasks).toBe(3);
-  (wsState as unknown as ReturnType<typeof writable>).set({ status: 'connected' });
+  const socket = wsState as unknown as ReturnType<typeof writable>;
+  socket.set({ status: 'connected' });
+  socket.set({ status: 'reconnecting' });
+  socket.set({ status: 'connected' });
   await vi.advanceTimersByTimeAsync(3_000);
   expect(mocks.load).toHaveBeenCalledTimes(3);
   vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');

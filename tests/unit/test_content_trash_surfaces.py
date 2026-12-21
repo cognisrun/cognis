@@ -6,6 +6,7 @@ deadline; everyone else keeps the existing not-found answer.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 import sqlalchemy as sa
@@ -13,9 +14,16 @@ import sqlalchemy as sa
 from cognis.api.routes.artifacts import router as artifacts_router
 from cognis.core.artifact_access import unavailable_content_message
 from cognis.core.content_lifecycle import ContentLifecycleService, LifecycleActor
+from cognis.core.packages.privacy import personal_setup, personal_setups
 from cognis.core.rich_sources import resolve_sources
 from cognis.models.deliverable import RichPayloadValidationError
-from cognis.store.models import ArtifactRecordRow, DeliverableRow
+from cognis.store.models import (
+    ArtifactRecordRow,
+    DeliverableRow,
+    PackageConfigurationRow,
+    PackageLedgerRow,
+    PackageVersionRow,
+)
 from cognis.store.queries import create_artifact_record
 from tests.unit.test_content_liveness import (
     _activate_author,
@@ -221,3 +229,159 @@ async def test_a_data_source_never_falls_back_to_an_older_revision(library_app):
             assert exc.reason == "rich_source_unavailable"
         else:
             raise AssertionError("a trashed head must not resolve to an older revision")
+
+
+async def _resolution(app, declarations: dict) -> tuple[object, list[str]]:
+    """The outcome of ``resolve_sources`` and the SQL statements it ran."""
+    statements: list[str] = []
+    engine = app.state.session_factory.kw["bind"].sync_engine
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    context = {"owner_email": OWNER, "agent_id": "library-author", "conversation_id": None}
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        async with app.state.session_factory() as session:
+            try:
+                outcome: object = await resolve_sources(session, declarations, **context)
+                # What /data checks next, with the same per-document cost.
+                await personal_setups(session, outcome.values())
+            except RichPayloadValidationError as exc:
+                outcome = exc
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    return outcome, statements
+
+
+async def test_source_access_checks_use_a_fixed_number_of_statements(library_app):  # noqa: F811
+    app, _client = library_app
+    await _activate_author(app)
+    refs = [f"art_{index:032x}" for index in range(1, 6)]
+    for ref in refs:
+        await _file(app, ref)
+    one = {"s0": {"artifact": refs[0]}}
+    five = {f"s{index}": {"artifact": ref} for index, ref in enumerate(refs)}
+
+    _resolved_one, statements_one = await _resolution(app, one)
+    resolved_five, statements_five = await _resolution(app, five)
+
+    assert [resolved_five[name].artifact_id for name in five] == refs
+    assert len(statements_five) == len(statements_one)
+
+
+async def test_a_missing_and_a_forbidden_source_fail_alike_naming_the_first(library_app):  # noqa: F811
+    app, _client = library_app
+    await _activate_author(app)
+    allowed, forbidden = "art_" + "a" * 32, "art_" + "b" * 32
+    await _file(app, allowed)
+    await _file(app, forbidden)
+    async with app.state.session_factory() as session:
+        await session.execute(
+            sa.update(ArtifactRecordRow)
+            .where(ArtifactRecordRow.artifact_id == forbidden)
+            .values(owner_email=OUTSIDER)
+        )
+        await session.commit()
+    declarations = {
+        "ok": {"artifact": allowed},
+        "forbidden": {"artifact": forbidden},
+        "missing": {"artifact": "art_" + "c" * 32},
+    }
+
+    forbidden_error, _statements = await _resolution(app, declarations)
+    missing_error, _statements = await _resolution(app, {"missing": declarations["missing"]})
+
+    assert isinstance(forbidden_error, RichPayloadValidationError)
+    assert isinstance(missing_error, RichPayloadValidationError)
+    assert forbidden_error.reason == missing_error.reason == "rich_source_unavailable"
+    assert forbidden_error.path == "$.data_sources.forbidden"
+    assert missing_error.path == "$.data_sources.missing"
+    assert forbidden_error.expected == missing_error.expected
+
+
+async def test_pins_and_aliases_resolve_exactly_in_one_batch(library_app):  # noqa: F811
+    app, _client = library_app
+    await _activate_author(app)
+    root, head, other = "art_" + "d" * 32, "art_" + "e" * 32, "art_" + "f" * 32
+    await _file(app, root)
+    await _file(app, head, lineage_id=root, revision=2)
+    await _file(app, other)
+    declarations = {
+        "head": {"artifact": root},
+        "alias": {"artifact": head},
+        "older": {"artifact": root, "pinned": root},
+    }
+
+    resolved, _statements = await _resolution(app, declarations)
+
+    assert {name: row.artifact_id for name, row in resolved.items()} == {
+        "head": head,
+        "alias": head,
+        "older": root,
+    }
+    # A pin to a revision of another lineage is as unavailable as a missing source.
+    wrong, _statements = await _resolution(
+        app, {"head": {"artifact": root}, "wrong": {"artifact": root, "pinned": other}}
+    )
+    assert isinstance(wrong, RichPayloadValidationError)
+    assert wrong.path == "$.data_sources.wrong"
+
+
+async def test_personal_setups_match_the_single_row_check(library_app):  # noqa: F811
+    app, _client = library_app
+    protected_a, protected_b, open_ref = (f"art_{c * 32}" for c in "123")
+    revision_two = f"art_{'4' * 32}"
+    for ref in (protected_a, protected_b, open_ref):
+        await _file(app, ref)
+    await _file(app, revision_two, lineage_id=protected_a, revision=2)
+    now = datetime.now(UTC)
+    async with app.state.session_factory() as session:
+        session.add(
+            PackageVersionRow(
+                package_id="example.app",
+                version="1.0.0",
+                source="bundled",
+                manifest={"app": {"personal_only": True}},
+                content_hash="0" * 64,
+                created_at=now,
+            )
+        )
+        for configuration in ("cfg_a", "cfg_b"):
+            session.add(
+                PackageConfigurationRow(
+                    configuration_id=configuration,
+                    package_id="example.app",
+                    package_version="1.0.0",
+                    owner_email=OWNER,
+                    title=configuration,
+                    config={},
+                    status="active",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        await session.flush()
+        for configuration, ref in (("cfg_a", protected_a), ("cfg_b", protected_b)):
+            session.add(
+                PackageLedgerRow(
+                    configuration_id=configuration,
+                    resource_key=f"key_{configuration}",
+                    kind="duckdb_artifact",
+                    resource_id=ref,
+                    applied_at=now,
+                )
+            )
+        await session.commit()
+
+    async with app.state.session_factory() as session:
+        rows = [
+            await session.get(ArtifactRecordRow, ref)
+            for ref in (protected_a, open_ref, protected_b, revision_two)
+        ]
+        batch = await personal_setups(session, rows)
+        single = {
+            row.lineage_id or row.artifact_id: await personal_setup(session, row) for row in rows
+        }
+
+    assert batch == single == {protected_a: "cfg_a", open_ref: None, protected_b: "cfg_b"}

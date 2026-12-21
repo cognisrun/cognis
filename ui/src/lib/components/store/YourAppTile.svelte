@@ -4,6 +4,7 @@
   import HealthDot from '$lib/components/packages/HealthDot.svelte';
   import Badge from '$lib/components/ui/Badge.svelte';
   import { needsAttention } from '$lib/store';
+  import { auth } from '$lib/stores/auth';
   import { packageHealthPresentation } from '$lib/status';
   import type { PackageConfigurationSummary } from '$lib/types/api';
   import './store.css';
@@ -22,8 +23,8 @@
   const health = $derived(packageHealthPresentation(app.health_status));
 </script>
 
-<div class="relative h-full">
-  <AppTile id={app.id} title={app.title} entry={app.entry} class="h-full" moreClass="left-0 top-0"
+<div class="relative flex h-full flex-col items-center">
+  <AppTile id={app.id} title={app.title} entry={app.entry} class="w-full flex-1" moreClass="left-0 top-0"
     anchorProps={{ 'data-testid': 'app-tile', 'data-attention': String(needsAttention(app)) }}
     linkClass={`flex h-full flex-col items-center gap-2 rounded-2xl text-center hover:bg-raised/60 focus-visible:outline focus-visible:outline-accent ${compact ? 'p-1.5' : 'p-3'}`}>
     <span class="relative">
@@ -35,6 +36,9 @@
     {#if app.health_status !== 'ok'}<span class={`w-full text-xs ${health.textClass}`}>{health.icon} {app.status === 'needs_attention' ? 'Needs attention' : health.label}</span>{/if}
     {#if project}<Badge class="max-w-full truncate">{project}</Badge>{/if}
   </AppTile>
+  {#if app.needs_owner_approval && app.can_manage && $auth.user?.role !== 'viewer'}
+    <a href={`/apps/${app.id}?approve=1`} class="store-pill strong text-xs">Approve</a>
+  {/if}
   {#if updateHref}
     <a href={updateHref} class="store-pill strong absolute -top-1 right-0 z-[1] !min-h-6 !min-w-0 px-2 py-0 text-[0.6875rem] leading-4"
       aria-label={`Update ${app.title}`} data-testid="app-tile-update">Update</a>

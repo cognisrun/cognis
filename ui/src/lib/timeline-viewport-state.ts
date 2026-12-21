@@ -69,6 +69,11 @@ export class TimelineViewportStateStore {
     return transition;
   }
 
+  /** The opening that has not settled yet. */
+  current(): TimelineViewportTransition | null {
+    return this.active;
+  }
+
   isCurrent(scopeKey: string, generation: number): boolean {
     return this.active?.scopeKey === scopeKey && this.active.generation === generation;
   }

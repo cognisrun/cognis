@@ -1,0 +1,1356 @@
+{
+ "overview": [
+  {
+   "$at": 4,
+   "type": "data_table",
+   "layout": "decision",
+   "hide_when_empty": true,
+   "row_key": "label",
+   "columns": [
+    "label",
+    "amount",
+    "target_page"
+   ],
+   "when": {
+    "query": "SELECT phase IN ('morning','day','golden') AS value FROM (${sky}) sky"
+   },
+   "rows": {
+    "query": "${tasks}, settings AS (SELECT '${timezone}' AS zone), dated AS (${local_tasks}), grouped AS (${grouped}) SELECT label,(SELECT count(*) FROM grouped WHERE grp=n) AS amount,'tasks' AS target_page FROM (VALUES (1,'${q:overdue}'),(2,'${q:due}'),(3,'${q:week}'),(4,'${q:await}')) labels(n,label),bounds WHERE now()>=first_at AND now()<end_at ORDER BY n"
+   }
+  },
+  {
+   "type": "data_table",
+   "layout": "items",
+   "title": "${t:own}",
+   "count": true,
+   "row_key": "id",
+   "empty": {
+    "title": "${t:own_empty}"
+   },
+   "when": {
+    "query": "SELECT phase IN ('morning','day','golden') AS value FROM (${sky}) sky"
+   },
+   "columns": [
+    {
+     "key": "item",
+     "label": "${t:item}",
+     "priority": 1
+    },
+    {
+     "key": "item_kind",
+     "label": "${t:col_kind}",
+     "priority": 3
+    },
+    {
+     "key": "version",
+     "label": "${t:col_version}",
+     "priority": 3
+    },
+    {
+     "key": "due_iso",
+     "label": "${t:col_due}",
+     "priority": 3
+    },
+    {
+     "key": "note",
+     "label": "${t:col_details}",
+     "priority": 3
+    },
+    {
+     "key": "options",
+     "label": "${t:col_options}",
+     "priority": 3
+    },
+    {
+     "key": "can_decide",
+     "label": "${t:act_decide}",
+     "priority": 3
+    },
+    {
+     "key": "can_delegate",
+     "label": "${t:act_delegate}",
+     "priority": 3
+    },
+    {
+     "key": "source_label",
+     "label": "${t:col_source}",
+     "priority": 3
+    },
+    {
+     "key": "history",
+     "label": "${t:history}",
+     "priority": 3
+    },
+    {
+     "key": "who",
+     "label": "${t:col_who}",
+     "priority": 3
+    },
+    {
+     "key": "since",
+     "label": "${t:col_since}",
+     "priority": 3
+    }
+   ],
+   "rows": {
+    "query": "${tasks}, settings AS (SELECT '${timezone}' AS zone), dated AS (${local_tasks}), grouped AS (${grouped}), x AS (SELECT i.id,CAST(epoch_us(i.updated_at) AS VARCHAR) AS version,CASE WHEN length(i.notes)>2000 THEN left(i.notes,2000) || '…' ELSE coalesce(i.notes,'') END AS note,CASE WHEN i.kind='decision' AND json_extract_string(i.data,'$.choice.id') IS NULL THEN CAST(coalesce(json_extract(i.data,'$.options'),'[]') AS VARCHAR) ELSE '[]' END AS options,coalesce(i.kind='decision' AND json_extract_string(i.data,'$.choice.id') IS NULL,false) AS can_decide,coalesce(i.owner LIKE 'user:%' AND i.kind NOT IN ('decision','event','note'),false) AS can_delegate,CASE WHEN i.source LIKE 'check:%' THEN substr(i.source,7) WHEN i.source='dashboard' THEN '${q:source_dashboard}' WHEN i.source='chat' THEN '${q:source_chat}' WHEN i.source='mail' THEN '${q:source_mail}' WHEN i.source='task' THEN '${q:source_task}' ELSE i.source END AS source_label,(SELECT CAST(to_json(list({'at':strftime(timezone('UTC',e.ts),'%Y-%m-%dT%H:%M:%SZ'),'actor':CASE WHEN e.actor LIKE 'user:%' THEN '${q:you}' ELSE e.actor END,'text':CASE e.action WHEN 'add' THEN '${q:ev_add}' WHEN 'update' THEN '${q:ev_update}' WHEN 'close' THEN '${q:ev_close}' WHEN 'drop' THEN '${q:ev_drop}' WHEN 'snooze' THEN '${q:ev_snooze}' WHEN 'handoff' THEN '${q:ev_handoff}' WHEN 'notify' THEN '${q:ev_notify}' WHEN 'decided' THEN '${q:ev_decided}' WHEN 'reopen' THEN '${q:ev_reopen}' WHEN 'unsnooze' THEN '${q:ev_unsnooze}' WHEN 'undrop' THEN '${q:ev_undrop}' WHEN 'delegate' THEN '${q:ev_delegate}' ELSE e.action END || CASE WHEN e.action='add' OR coalesce(e.detail,'')='' THEN '' ELSE ': ' || left(e.detail,200) END} ORDER BY e.ts DESC)[1:20]) AS VARCHAR) FROM journal.events e WHERE e.item_id=i.id) AS history FROM journal.items i) SELECT id,item,kind AS item_kind,version,CASE WHEN due IS NULL THEN NULL WHEN CAST(timezone('${timezone}',due) AS TIME)=TIME '00:00' THEN strftime(timezone('${timezone}',due),'%Y-%m-%d') ELSE strftime(timezone('UTC',due),'%Y-%m-%dT%H:%M:%SZ') END AS due_iso,note,options,can_decide,can_delegate,source_label,history,who,strftime(timezone(zone,created_at),'%Y-%m-%d') AS since FROM grouped LEFT JOIN x USING (id) WHERE on_you AND kind<>'decision' AND (grp<=3 OR (created_at>=now()-INTERVAL 12 HOUR AND NOT snoozed)) ORDER BY grp,due,created_at,id"
+   },
+   "item": {
+    "title_column": "item",
+    "kind_column": "item_kind",
+    "kinds": {
+     "decision": {
+      "label": "${t:kind_decision}",
+      "icon": "scale",
+      "hue": "violet"
+     },
+     "deadline": {
+      "label": "${t:kind_deadline}",
+      "icon": "alert",
+      "hue": "rose"
+     },
+     "commitment": {
+      "label": "${t:kind_commitment}",
+      "icon": "handshake",
+      "hue": "teal"
+     },
+     "reminder": {
+      "label": "${t:kind_reminder}",
+      "icon": "bell",
+      "hue": "amber"
+     },
+     "waiting_for": {
+      "label": "${t:kind_waiting_for}",
+      "icon": "hourglass",
+      "hue": "blue"
+     },
+     "event": {
+      "label": "${t:kind_event}",
+      "icon": "calendar",
+      "hue": "sky"
+     },
+     "prep": {
+      "label": "${t:kind_prep}",
+      "icon": "flag",
+      "hue": "cyan"
+     },
+     "watch_hit": {
+      "label": "${t:kind_watch_hit}",
+      "icon": "eye",
+      "hue": "indigo"
+     },
+     "crew_health": {
+      "label": "${t:kind_health}",
+      "icon": "activity",
+      "hue": "slate"
+     },
+     "work": {
+      "label": "${t:kind_work}",
+      "icon": "handshake",
+      "hue": "teal"
+     },
+     "handoff": {
+      "label": "${t:kind_handoff}",
+      "icon": "handshake",
+      "hue": "teal"
+     }
+    },
+    "due_column": "due_iso",
+    "source": {
+     "label_column": "source_label"
+    },
+    "detail": {
+     "columns": [
+      "since"
+     ],
+     "notes_column": "note",
+     "history_column": "history"
+    },
+    "capture": {
+     "run": "capture",
+     "text_input": "title",
+     "when_input": "when",
+     "placeholder": "${t:capture_placeholder}"
+    },
+    "limit": 5,
+    "done": {
+     "run": "done",
+     "inputs": {
+      "id": "id"
+     }
+    },
+    "snooze": {
+     "run": "snooze_until",
+     "inputs": {
+      "id": "id"
+     },
+     "until_input": "until"
+    },
+    "edit": {
+     "run": "edit",
+     "inputs": {
+      "id": "id",
+      "at": "version",
+      "title": "item",
+      "notes": "note"
+     },
+     "fixed": [
+      "at"
+     ]
+    },
+    "delegate": {
+     "run": "delegate",
+     "inputs": {
+      "id": "id"
+     },
+     "when": {
+      "column": "can_delegate",
+      "equals": true
+     }
+    },
+    "drop": {
+     "run": "drop",
+     "inputs": {
+      "id": "id"
+     }
+    }
+   }
+  },
+  {
+   "type": "data_table",
+   "layout": "items",
+   "title": "${t:choices}",
+   "count": true,
+   "row_key": "id",
+   "hide_when_empty": true,
+   "when": {
+    "query": "SELECT phase IN ('morning','day','golden') AS value FROM (${sky}) sky"
+   },
+   "columns": [
+    {
+     "key": "item",
+     "label": "${t:item}",
+     "priority": 1
+    },
+    {
+     "key": "item_kind",
+     "label": "${t:col_kind}",
+     "priority": 3
+    },
+    {
+     "key": "version",
+     "label": "${t:col_version}",
+     "priority": 3
+    },
+    {
+     "key": "due_iso",
+     "label": "${t:col_due}",
+     "priority": 3
+    },
+    {
+     "key": "note",
+     "label": "${t:col_details}",
+     "priority": 3
+    },
+    {
+     "key": "options",
+     "label": "${t:col_options}",
+     "priority": 3
+    },
+    {
+     "key": "can_decide",
+     "label": "${t:act_decide}",
+     "priority": 3
+    },
+    {
+     "key": "can_delegate",
+     "label": "${t:act_delegate}",
+     "priority": 3
+    },
+    {
+     "key": "source_label",
+     "label": "${t:col_source}",
+     "priority": 3
+    },
+    {
+     "key": "history",
+     "label": "${t:history}",
+     "priority": 3
+    },
+    {
+     "key": "who",
+     "label": "${t:col_who}",
+     "priority": 3
+    },
+    {
+     "key": "since",
+     "label": "${t:col_since}",
+     "priority": 3
+    }
+   ],
+   "rows": {
+    "query": "${tasks}, settings AS (SELECT '${timezone}' AS zone), dated AS (${local_tasks}), grouped AS (${grouped}), x AS (SELECT i.id,CAST(epoch_us(i.updated_at) AS VARCHAR) AS version,CASE WHEN length(i.notes)>2000 THEN left(i.notes,2000) || '…' ELSE coalesce(i.notes,'') END AS note,CASE WHEN i.kind='decision' AND json_extract_string(i.data,'$.choice.id') IS NULL THEN CAST(coalesce(json_extract(i.data,'$.options'),'[]') AS VARCHAR) ELSE '[]' END AS options,coalesce(i.kind='decision' AND json_extract_string(i.data,'$.choice.id') IS NULL,false) AS can_decide,coalesce(i.owner LIKE 'user:%' AND i.kind NOT IN ('decision','event','note'),false) AS can_delegate,CASE WHEN i.source LIKE 'check:%' THEN substr(i.source,7) WHEN i.source='dashboard' THEN '${q:source_dashboard}' WHEN i.source='chat' THEN '${q:source_chat}' WHEN i.source='mail' THEN '${q:source_mail}' WHEN i.source='task' THEN '${q:source_task}' ELSE i.source END AS source_label,(SELECT CAST(to_json(list({'at':strftime(timezone('UTC',e.ts),'%Y-%m-%dT%H:%M:%SZ'),'actor':CASE WHEN e.actor LIKE 'user:%' THEN '${q:you}' ELSE e.actor END,'text':CASE e.action WHEN 'add' THEN '${q:ev_add}' WHEN 'update' THEN '${q:ev_update}' WHEN 'close' THEN '${q:ev_close}' WHEN 'drop' THEN '${q:ev_drop}' WHEN 'snooze' THEN '${q:ev_snooze}' WHEN 'handoff' THEN '${q:ev_handoff}' WHEN 'notify' THEN '${q:ev_notify}' WHEN 'decided' THEN '${q:ev_decided}' WHEN 'reopen' THEN '${q:ev_reopen}' WHEN 'unsnooze' THEN '${q:ev_unsnooze}' WHEN 'undrop' THEN '${q:ev_undrop}' WHEN 'delegate' THEN '${q:ev_delegate}' ELSE e.action END || CASE WHEN e.action='add' OR coalesce(e.detail,'')='' THEN '' ELSE ': ' || left(e.detail,200) END} ORDER BY e.ts DESC)[1:20]) AS VARCHAR) FROM journal.events e WHERE e.item_id=i.id) AS history FROM journal.items i) SELECT id,item,kind AS item_kind,version,CASE WHEN due IS NULL THEN NULL WHEN CAST(timezone('${timezone}',due) AS TIME)=TIME '00:00' THEN strftime(timezone('${timezone}',due),'%Y-%m-%d') ELSE strftime(timezone('UTC',due),'%Y-%m-%dT%H:%M:%SZ') END AS due_iso,note,options,can_decide,can_delegate,source_label,history,who,strftime(timezone(zone,created_at),'%Y-%m-%d') AS since FROM grouped LEFT JOIN x USING (id) WHERE on_you AND kind='decision' AND NOT snoozed ORDER BY grp,due,created_at,id"
+   },
+   "item": {
+    "title_column": "item",
+    "kind_column": "item_kind",
+    "kinds": {
+     "decision": {
+      "label": "${t:kind_decision}",
+      "icon": "scale",
+      "hue": "violet"
+     },
+     "deadline": {
+      "label": "${t:kind_deadline}",
+      "icon": "alert",
+      "hue": "rose"
+     },
+     "commitment": {
+      "label": "${t:kind_commitment}",
+      "icon": "handshake",
+      "hue": "teal"
+     },
+     "reminder": {
+      "label": "${t:kind_reminder}",
+      "icon": "bell",
+      "hue": "amber"
+     },
+     "waiting_for": {
+      "label": "${t:kind_waiting_for}",
+      "icon": "hourglass",
+      "hue": "blue"
+     },
+     "event": {
+      "label": "${t:kind_event}",
+      "icon": "calendar",
+      "hue": "sky"
+     },
+     "prep": {
+      "label": "${t:kind_prep}",
+      "icon": "flag",
+      "hue": "cyan"
+     },
+     "watch_hit": {
+      "label": "${t:kind_watch_hit}",
+      "icon": "eye",
+      "hue": "indigo"
+     },
+     "crew_health": {
+      "label": "${t:kind_health}",
+      "icon": "activity",
+      "hue": "slate"
+     },
+     "work": {
+      "label": "${t:kind_work}",
+      "icon": "handshake",
+      "hue": "teal"
+     },
+     "handoff": {
+      "label": "${t:kind_handoff}",
+      "icon": "handshake",
+      "hue": "teal"
+     }
+    },
+    "due_column": "due_iso",
+    "source": {
+     "label_column": "source_label"
+    },
+    "detail": {
+     "columns": [
+      "since"
+     ],
+     "notes_column": "note",
+     "history_column": "history"
+    },
+    "limit": 3,
+    "decide": {
+     "run": "decide",
+     "inputs": {
+      "id": "id"
+     },
+     "choice_input": "choice",
+     "options_column": "options",
+     "when": {
+      "column": "can_decide",
+      "equals": true
+     }
+    },
+    "snooze": {
+     "run": "snooze_until",
+     "inputs": {
+      "id": "id"
+     },
+     "until_input": "until"
+    },
+    "edit": {
+     "run": "edit",
+     "inputs": {
+      "id": "id",
+      "at": "version",
+      "title": "item",
+      "notes": "note"
+     },
+     "fixed": [
+      "at"
+     ]
+    },
+    "drop": {
+     "run": "drop",
+     "inputs": {
+      "id": "id"
+     }
+    }
+   }
+  },
+  {
+   "type": "data_table",
+   "layout": "items",
+   "title": "${t:await}",
+   "count": true,
+   "row_key": "id",
+   "hide_when_empty": true,
+   "when": {
+    "query": "SELECT phase IN ('morning','day','golden') AS value FROM (${sky}) sky"
+   },
+   "columns": [
+    {
+     "key": "item",
+     "label": "${t:item}",
+     "priority": 1
+    },
+    {
+     "key": "item_kind",
+     "label": "${t:col_kind}",
+     "priority": 3
+    },
+    {
+     "key": "version",
+     "label": "${t:col_version}",
+     "priority": 3
+    },
+    {
+     "key": "due_iso",
+     "label": "${t:col_due}",
+     "priority": 3
+    },
+    {
+     "key": "note",
+     "label": "${t:col_details}",
+     "priority": 3
+    },
+    {
+     "key": "options",
+     "label": "${t:col_options}",
+     "priority": 3
+    },
+    {
+     "key": "can_decide",
+     "label": "${t:act_decide}",
+     "priority": 3
+    },
+    {
+     "key": "can_delegate",
+     "label": "${t:act_delegate}",
+     "priority": 3
+    },
+    {
+     "key": "source_label",
+     "label": "${t:col_source}",
+     "priority": 3
+    },
+    {
+     "key": "history",
+     "label": "${t:history}",
+     "priority": 3
+    },
+    {
+     "key": "who",
+     "label": "${t:col_who}",
+     "priority": 3
+    },
+    {
+     "key": "since",
+     "label": "${t:col_since}",
+     "priority": 3
+    }
+   ],
+   "rows": {
+    "query": "${tasks}, settings AS (SELECT '${timezone}' AS zone), dated AS (${local_tasks}), grouped AS (${grouped}), x AS (SELECT i.id,CAST(epoch_us(i.updated_at) AS VARCHAR) AS version,CASE WHEN length(i.notes)>2000 THEN left(i.notes,2000) || '…' ELSE coalesce(i.notes,'') END AS note,CASE WHEN i.kind='decision' AND json_extract_string(i.data,'$.choice.id') IS NULL THEN CAST(coalesce(json_extract(i.data,'$.options'),'[]') AS VARCHAR) ELSE '[]' END AS options,coalesce(i.kind='decision' AND json_extract_string(i.data,'$.choice.id') IS NULL,false) AS can_decide,coalesce(i.owner LIKE 'user:%' AND i.kind NOT IN ('decision','event','note'),false) AS can_delegate,CASE WHEN i.source LIKE 'check:%' THEN substr(i.source,7) WHEN i.source='dashboard' THEN '${q:source_dashboard}' WHEN i.source='chat' THEN '${q:source_chat}' WHEN i.source='mail' THEN '${q:source_mail}' WHEN i.source='task' THEN '${q:source_task}' ELSE i.source END AS source_label,(SELECT CAST(to_json(list({'at':strftime(timezone('UTC',e.ts),'%Y-%m-%dT%H:%M:%SZ'),'actor':CASE WHEN e.actor LIKE 'user:%' THEN '${q:you}' ELSE e.actor END,'text':CASE e.action WHEN 'add' THEN '${q:ev_add}' WHEN 'update' THEN '${q:ev_update}' WHEN 'close' THEN '${q:ev_close}' WHEN 'drop' THEN '${q:ev_drop}' WHEN 'snooze' THEN '${q:ev_snooze}' WHEN 'handoff' THEN '${q:ev_handoff}' WHEN 'notify' THEN '${q:ev_notify}' WHEN 'decided' THEN '${q:ev_decided}' WHEN 'reopen' THEN '${q:ev_reopen}' WHEN 'unsnooze' THEN '${q:ev_unsnooze}' WHEN 'undrop' THEN '${q:ev_undrop}' WHEN 'delegate' THEN '${q:ev_delegate}' ELSE e.action END || CASE WHEN e.action='add' OR coalesce(e.detail,'')='' THEN '' ELSE ': ' || left(e.detail,200) END} ORDER BY e.ts DESC)[1:20]) AS VARCHAR) FROM journal.events e WHERE e.item_id=i.id) AS history FROM journal.items i) SELECT id,item,kind AS item_kind,version,CASE WHEN due IS NULL THEN NULL WHEN CAST(timezone('${timezone}',due) AS TIME)=TIME '00:00' THEN strftime(timezone('${timezone}',due),'%Y-%m-%d') ELSE strftime(timezone('UTC',due),'%Y-%m-%dT%H:%M:%SZ') END AS due_iso,note,options,can_decide,can_delegate,source_label,history,who,strftime(timezone(zone,created_at),'%Y-%m-%d') AS since FROM grouped LEFT JOIN x USING (id) WHERE waiting AND NOT snoozed ORDER BY created_at,id"
+   },
+   "item": {
+    "title_column": "item",
+    "kind_column": "item_kind",
+    "kinds": {
+     "decision": {
+      "label": "${t:kind_decision}",
+      "icon": "scale",
+      "hue": "violet"
+     },
+     "deadline": {
+      "label": "${t:kind_deadline}",
+      "icon": "alert",
+      "hue": "rose"
+     },
+     "commitment": {
+      "label": "${t:kind_commitment}",
+      "icon": "handshake",
+      "hue": "teal"
+     },
+     "reminder": {
+      "label": "${t:kind_reminder}",
+      "icon": "bell",
+      "hue": "amber"
+     },
+     "waiting_for": {
+      "label": "${t:kind_waiting_for}",
+      "icon": "hourglass",
+      "hue": "blue"
+     },
+     "event": {
+      "label": "${t:kind_event}",
+      "icon": "calendar",
+      "hue": "sky"
+     },
+     "prep": {
+      "label": "${t:kind_prep}",
+      "icon": "flag",
+      "hue": "cyan"
+     },
+     "watch_hit": {
+      "label": "${t:kind_watch_hit}",
+      "icon": "eye",
+      "hue": "indigo"
+     },
+     "crew_health": {
+      "label": "${t:kind_health}",
+      "icon": "activity",
+      "hue": "slate"
+     },
+     "work": {
+      "label": "${t:kind_work}",
+      "icon": "handshake",
+      "hue": "teal"
+     },
+     "handoff": {
+      "label": "${t:kind_handoff}",
+      "icon": "handshake",
+      "hue": "teal"
+     }
+    },
+    "due_column": "due_iso",
+    "source": {
+     "label_column": "source_label"
+    },
+    "detail": {
+     "columns": [
+      "who",
+      "since"
+     ],
+     "notes_column": "note",
+     "history_column": "history"
+    },
+    "limit": 3,
+    "done": {
+     "run": "done",
+     "inputs": {
+      "id": "id"
+     },
+     "label": "${t:settled}"
+    },
+    "snooze": {
+     "run": "snooze_until",
+     "inputs": {
+      "id": "id"
+     },
+     "until_input": "until"
+    },
+    "edit": {
+     "run": "edit",
+     "inputs": {
+      "id": "id",
+      "at": "version",
+      "title": "item",
+      "notes": "note"
+     },
+     "fixed": [
+      "at"
+     ]
+    },
+    "drop": {
+     "run": "drop",
+     "inputs": {
+      "id": "id"
+     }
+    }
+   }
+  },
+  {
+   "$at": 5,
+   "type": "data_table",
+   "layout": "decision",
+   "hide_when_empty": true,
+   "row_key": "id",
+   "when": {
+    "query": "SELECT phase IN ('evening','past') AS value FROM (${sky}) sky"
+   },
+   "columns": [
+    "id",
+    "item",
+    "glyph",
+    "hue",
+    "section_heading",
+    "total",
+    "target_page"
+   ],
+   "rows": {
+    "query": "SELECT id,title AS item,${kinds},'${q:journal_done}' AS section_heading,count(*) OVER () AS total,'tasks' AS target_page FROM journal.items WHERE owner LIKE 'user:%' AND kind NOT IN ('note','event') AND state='done' AND closed_at<=now() AND closed_at>=CAST($day[1] AS TIMESTAMPTZ) AND closed_at<CAST($day[2] AS TIMESTAMPTZ) ORDER BY closed_at DESC"
+   }
+  },
+  {
+   "$at": 6,
+   "type": "data_table",
+   "layout": "decision",
+   "hide_when_empty": true,
+   "row_key": "id",
+   "when": {
+    "query": "SELECT phase='evening' AS value FROM (${sky}) sky"
+   },
+   "columns": [
+    "id",
+    "item",
+    "glyph",
+    "hue",
+    "section_heading",
+    "stamp",
+    "delta",
+    "total",
+    "target_page"
+   ],
+   "rows": {
+    "query": "${tasks}, settings AS (SELECT '${timezone}' AS zone), dated AS (${local_tasks}) SELECT id,item,${kinds},strftime(timezone(zone,due),'%Y-%m-%dT%H:%M') AS stamp,delta,'${q:carry}' AS section_heading,count(*) OVER () AS total,'tasks' AS target_page FROM dated WHERE on_you AND due<end_at ORDER BY due,id"
+   }
+  },
+  {
+   "$at": 7,
+   "type": "data_table",
+   "layout": "decision",
+   "hide_when_empty": true,
+   "row_key": "id",
+   "when": {
+    "query": "SELECT phase IN ('golden','evening','night','future') AS value FROM (${sky}) sky"
+   },
+   "columns": [
+    "id",
+    "item",
+    "glyph",
+    "hue",
+    "section_heading",
+    "stamp",
+    "delta",
+    "total",
+    "target_page"
+   ],
+   "rows": {
+    "query": "WITH sky AS (${sky}), due AS (SELECT id,title,kind,CASE kind WHEN 'deadline' THEN due_at WHEN 'reminder' THEN coalesce(next_at,due_at) ELSE coalesce(due_at,next_at) END AS due FROM journal.items WHERE owner LIKE 'user:%' AND state NOT IN ('done','dropped') AND kind NOT IN ('note','event','waiting_for')) SELECT id,title AS item,${kinds},strftime(timezone('${timezone}',due),'%Y-%m-%dT%H:%M') AS stamp,CASE WHEN coming=today THEN 0 WHEN coming=today+1 THEN 1 END AS delta,count(*) OVER () AS total,'tasks' AS target_page,CASE WHEN coming=today+1 THEN '${q:journal_coming}' ELSE '${q:journal_day}' END AS section_heading FROM due, sky WHERE due>=timezone('${timezone}', CAST(coming AS TIMESTAMP)) AND due<timezone('${timezone}', CAST(coming+1 AS TIMESTAMP)) ORDER BY due,id"
+   }
+  },
+  {
+   "$acts": true,
+   "$at": 10,
+   "type": "accordion",
+   "items": [
+    {
+     "type": "section",
+     "title": "${t:my_actions}",
+     "blocks": [
+      {
+       "type": "action_history",
+       "limit": 5
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "tasks": [
+  {
+   "type": "data_table",
+   "layout": "items",
+   "title": "${t:own}",
+   "count": true,
+   "row_key": "id",
+   "empty": {
+    "title": "${t:own_empty}"
+   },
+   "columns": [
+    {
+     "key": "item",
+     "label": "${t:item}",
+     "priority": 1
+    },
+    {
+     "key": "item_kind",
+     "label": "${t:col_kind}",
+     "priority": 3
+    },
+    {
+     "key": "version",
+     "label": "${t:col_version}",
+     "priority": 3
+    },
+    {
+     "key": "due_iso",
+     "label": "${t:col_due}",
+     "priority": 3
+    },
+    {
+     "key": "note",
+     "label": "${t:col_details}",
+     "priority": 3
+    },
+    {
+     "key": "options",
+     "label": "${t:col_options}",
+     "priority": 3
+    },
+    {
+     "key": "can_decide",
+     "label": "${t:act_decide}",
+     "priority": 3
+    },
+    {
+     "key": "can_delegate",
+     "label": "${t:act_delegate}",
+     "priority": 3
+    },
+    {
+     "key": "source_label",
+     "label": "${t:col_source}",
+     "priority": 3
+    },
+    {
+     "key": "history",
+     "label": "${t:history}",
+     "priority": 3
+    },
+    {
+     "key": "bucket",
+     "label": "${t:when}",
+     "priority": 3
+    },
+    {
+     "key": "who",
+     "label": "${t:col_who}",
+     "priority": 3
+    },
+    {
+     "key": "since",
+     "label": "${t:col_since}",
+     "priority": 3
+    }
+   ],
+   "rows": {
+    "query": "${tasks}, settings AS (SELECT '${timezone}' AS zone), dated AS (${local_tasks}), grouped AS (${grouped}), x AS (SELECT i.id,CAST(epoch_us(i.updated_at) AS VARCHAR) AS version,CASE WHEN length(i.notes)>2000 THEN left(i.notes,2000) || '…' ELSE coalesce(i.notes,'') END AS note,CASE WHEN i.kind='decision' AND json_extract_string(i.data,'$.choice.id') IS NULL THEN CAST(coalesce(json_extract(i.data,'$.options'),'[]') AS VARCHAR) ELSE '[]' END AS options,coalesce(i.kind='decision' AND json_extract_string(i.data,'$.choice.id') IS NULL,false) AS can_decide,coalesce(i.owner LIKE 'user:%' AND i.kind NOT IN ('decision','event','note'),false) AS can_delegate,CASE WHEN i.source LIKE 'check:%' THEN substr(i.source,7) WHEN i.source='dashboard' THEN '${q:source_dashboard}' WHEN i.source='chat' THEN '${q:source_chat}' WHEN i.source='mail' THEN '${q:source_mail}' WHEN i.source='task' THEN '${q:source_task}' ELSE i.source END AS source_label,(SELECT CAST(to_json(list({'at':strftime(timezone('UTC',e.ts),'%Y-%m-%dT%H:%M:%SZ'),'actor':CASE WHEN e.actor LIKE 'user:%' THEN '${q:you}' ELSE e.actor END,'text':CASE e.action WHEN 'add' THEN '${q:ev_add}' WHEN 'update' THEN '${q:ev_update}' WHEN 'close' THEN '${q:ev_close}' WHEN 'drop' THEN '${q:ev_drop}' WHEN 'snooze' THEN '${q:ev_snooze}' WHEN 'handoff' THEN '${q:ev_handoff}' WHEN 'notify' THEN '${q:ev_notify}' WHEN 'decided' THEN '${q:ev_decided}' WHEN 'reopen' THEN '${q:ev_reopen}' WHEN 'unsnooze' THEN '${q:ev_unsnooze}' WHEN 'undrop' THEN '${q:ev_undrop}' WHEN 'delegate' THEN '${q:ev_delegate}' ELSE e.action END || CASE WHEN e.action='add' OR coalesce(e.detail,'')='' THEN '' ELSE ': ' || left(e.detail,200) END} ORDER BY e.ts DESC)[1:20]) AS VARCHAR) FROM journal.events e WHERE e.item_id=i.id) AS history FROM journal.items i) SELECT id,item,kind AS item_kind,version,CASE WHEN due IS NULL THEN NULL WHEN CAST(timezone('${timezone}',due) AS TIME)=TIME '00:00' THEN strftime(timezone('${timezone}',due),'%Y-%m-%d') ELSE strftime(timezone('UTC',due),'%Y-%m-%dT%H:%M:%SZ') END AS due_iso,note,options,can_decide,can_delegate,source_label,history,who,strftime(timezone(zone,created_at),'%Y-%m-%d') AS since,CASE grp WHEN 1 THEN '${q:overdue}' WHEN 2 THEN '${q:due}' WHEN 3 THEN '${q:week}' ELSE '${q:afterwards}' END AS bucket FROM grouped LEFT JOIN x USING (id) WHERE on_you AND kind<>'decision' AND NOT snoozed ORDER BY grp,due,created_at,id"
+   },
+   "item": {
+    "title_column": "item",
+    "kind_column": "item_kind",
+    "kinds": {
+     "decision": {
+      "label": "${t:kind_decision}",
+      "icon": "scale",
+      "hue": "violet"
+     },
+     "deadline": {
+      "label": "${t:kind_deadline}",
+      "icon": "alert",
+      "hue": "rose"
+     },
+     "commitment": {
+      "label": "${t:kind_commitment}",
+      "icon": "handshake",
+      "hue": "teal"
+     },
+     "reminder": {
+      "label": "${t:kind_reminder}",
+      "icon": "bell",
+      "hue": "amber"
+     },
+     "waiting_for": {
+      "label": "${t:kind_waiting_for}",
+      "icon": "hourglass",
+      "hue": "blue"
+     },
+     "event": {
+      "label": "${t:kind_event}",
+      "icon": "calendar",
+      "hue": "sky"
+     },
+     "prep": {
+      "label": "${t:kind_prep}",
+      "icon": "flag",
+      "hue": "cyan"
+     },
+     "watch_hit": {
+      "label": "${t:kind_watch_hit}",
+      "icon": "eye",
+      "hue": "indigo"
+     },
+     "crew_health": {
+      "label": "${t:kind_health}",
+      "icon": "activity",
+      "hue": "slate"
+     },
+     "work": {
+      "label": "${t:kind_work}",
+      "icon": "handshake",
+      "hue": "teal"
+     },
+     "handoff": {
+      "label": "${t:kind_handoff}",
+      "icon": "handshake",
+      "hue": "teal"
+     }
+    },
+    "due_column": "due_iso",
+    "source": {
+     "label_column": "source_label"
+    },
+    "detail": {
+     "columns": [
+      "bucket",
+      "since"
+     ],
+     "notes_column": "note",
+     "history_column": "history"
+    },
+    "capture": {
+     "run": "capture",
+     "text_input": "title",
+     "when_input": "when",
+     "placeholder": "${t:capture_placeholder}"
+    },
+    "done": {
+     "run": "done",
+     "inputs": {
+      "id": "id"
+     }
+    },
+    "snooze": {
+     "run": "snooze_until",
+     "inputs": {
+      "id": "id"
+     },
+     "until_input": "until"
+    },
+    "edit": {
+     "run": "edit",
+     "inputs": {
+      "id": "id",
+      "at": "version",
+      "title": "item",
+      "notes": "note"
+     },
+     "fixed": [
+      "at"
+     ]
+    },
+    "delegate": {
+     "run": "delegate",
+     "inputs": {
+      "id": "id"
+     },
+     "when": {
+      "column": "can_delegate",
+      "equals": true
+     }
+    },
+    "drop": {
+     "run": "drop",
+     "inputs": {
+      "id": "id"
+     }
+    }
+   }
+  },
+  {
+   "type": "data_table",
+   "layout": "items",
+   "title": "${t:choices}",
+   "count": true,
+   "row_key": "id",
+   "hide_when_empty": true,
+   "columns": [
+    {
+     "key": "item",
+     "label": "${t:item}",
+     "priority": 1
+    },
+    {
+     "key": "item_kind",
+     "label": "${t:col_kind}",
+     "priority": 3
+    },
+    {
+     "key": "version",
+     "label": "${t:col_version}",
+     "priority": 3
+    },
+    {
+     "key": "due_iso",
+     "label": "${t:col_due}",
+     "priority": 3
+    },
+    {
+     "key": "note",
+     "label": "${t:col_details}",
+     "priority": 3
+    },
+    {
+     "key": "options",
+     "label": "${t:col_options}",
+     "priority": 3
+    },
+    {
+     "key": "can_decide",
+     "label": "${t:act_decide}",
+     "priority": 3
+    },
+    {
+     "key": "can_delegate",
+     "label": "${t:act_delegate}",
+     "priority": 3
+    },
+    {
+     "key": "source_label",
+     "label": "${t:col_source}",
+     "priority": 3
+    },
+    {
+     "key": "history",
+     "label": "${t:history}",
+     "priority": 3
+    },
+    {
+     "key": "who",
+     "label": "${t:col_who}",
+     "priority": 3
+    },
+    {
+     "key": "since",
+     "label": "${t:col_since}",
+     "priority": 3
+    }
+   ],
+   "rows": {
+    "query": "${tasks}, settings AS (SELECT '${timezone}' AS zone), dated AS (${local_tasks}), grouped AS (${grouped}), x AS (SELECT i.id,CAST(epoch_us(i.updated_at) AS VARCHAR) AS version,CASE WHEN length(i.notes)>2000 THEN left(i.notes,2000) || '…' ELSE coalesce(i.notes,'') END AS note,CASE WHEN i.kind='decision' AND json_extract_string(i.data,'$.choice.id') IS NULL THEN CAST(coalesce(json_extract(i.data,'$.options'),'[]') AS VARCHAR) ELSE '[]' END AS options,coalesce(i.kind='decision' AND json_extract_string(i.data,'$.choice.id') IS NULL,false) AS can_decide,coalesce(i.owner LIKE 'user:%' AND i.kind NOT IN ('decision','event','note'),false) AS can_delegate,CASE WHEN i.source LIKE 'check:%' THEN substr(i.source,7) WHEN i.source='dashboard' THEN '${q:source_dashboard}' WHEN i.source='chat' THEN '${q:source_chat}' WHEN i.source='mail' THEN '${q:source_mail}' WHEN i.source='task' THEN '${q:source_task}' ELSE i.source END AS source_label,(SELECT CAST(to_json(list({'at':strftime(timezone('UTC',e.ts),'%Y-%m-%dT%H:%M:%SZ'),'actor':CASE WHEN e.actor LIKE 'user:%' THEN '${q:you}' ELSE e.actor END,'text':CASE e.action WHEN 'add' THEN '${q:ev_add}' WHEN 'update' THEN '${q:ev_update}' WHEN 'close' THEN '${q:ev_close}' WHEN 'drop' THEN '${q:ev_drop}' WHEN 'snooze' THEN '${q:ev_snooze}' WHEN 'handoff' THEN '${q:ev_handoff}' WHEN 'notify' THEN '${q:ev_notify}' WHEN 'decided' THEN '${q:ev_decided}' WHEN 'reopen' THEN '${q:ev_reopen}' WHEN 'unsnooze' THEN '${q:ev_unsnooze}' WHEN 'undrop' THEN '${q:ev_undrop}' WHEN 'delegate' THEN '${q:ev_delegate}' ELSE e.action END || CASE WHEN e.action='add' OR coalesce(e.detail,'')='' THEN '' ELSE ': ' || left(e.detail,200) END} ORDER BY e.ts DESC)[1:20]) AS VARCHAR) FROM journal.events e WHERE e.item_id=i.id) AS history FROM journal.items i) SELECT id,item,kind AS item_kind,version,CASE WHEN due IS NULL THEN NULL WHEN CAST(timezone('${timezone}',due) AS TIME)=TIME '00:00' THEN strftime(timezone('${timezone}',due),'%Y-%m-%d') ELSE strftime(timezone('UTC',due),'%Y-%m-%dT%H:%M:%SZ') END AS due_iso,note,options,can_decide,can_delegate,source_label,history,who,strftime(timezone(zone,created_at),'%Y-%m-%d') AS since FROM grouped LEFT JOIN x USING (id) WHERE on_you AND kind='decision' AND NOT snoozed ORDER BY grp,due,created_at,id"
+   },
+   "item": {
+    "title_column": "item",
+    "kind_column": "item_kind",
+    "kinds": {
+     "decision": {
+      "label": "${t:kind_decision}",
+      "icon": "scale",
+      "hue": "violet"
+     },
+     "deadline": {
+      "label": "${t:kind_deadline}",
+      "icon": "alert",
+      "hue": "rose"
+     },
+     "commitment": {
+      "label": "${t:kind_commitment}",
+      "icon": "handshake",
+      "hue": "teal"
+     },
+     "reminder": {
+      "label": "${t:kind_reminder}",
+      "icon": "bell",
+      "hue": "amber"
+     },
+     "waiting_for": {
+      "label": "${t:kind_waiting_for}",
+      "icon": "hourglass",
+      "hue": "blue"
+     },
+     "event": {
+      "label": "${t:kind_event}",
+      "icon": "calendar",
+      "hue": "sky"
+     },
+     "prep": {
+      "label": "${t:kind_prep}",
+      "icon": "flag",
+      "hue": "cyan"
+     },
+     "watch_hit": {
+      "label": "${t:kind_watch_hit}",
+      "icon": "eye",
+      "hue": "indigo"
+     },
+     "crew_health": {
+      "label": "${t:kind_health}",
+      "icon": "activity",
+      "hue": "slate"
+     },
+     "work": {
+      "label": "${t:kind_work}",
+      "icon": "handshake",
+      "hue": "teal"
+     },
+     "handoff": {
+      "label": "${t:kind_handoff}",
+      "icon": "handshake",
+      "hue": "teal"
+     }
+    },
+    "due_column": "due_iso",
+    "source": {
+     "label_column": "source_label"
+    },
+    "detail": {
+     "columns": [
+      "since"
+     ],
+     "notes_column": "note",
+     "history_column": "history"
+    },
+    "decide": {
+     "run": "decide",
+     "inputs": {
+      "id": "id"
+     },
+     "choice_input": "choice",
+     "options_column": "options",
+     "when": {
+      "column": "can_decide",
+      "equals": true
+     }
+    },
+    "snooze": {
+     "run": "snooze_until",
+     "inputs": {
+      "id": "id"
+     },
+     "until_input": "until"
+    },
+    "edit": {
+     "run": "edit",
+     "inputs": {
+      "id": "id",
+      "at": "version",
+      "title": "item",
+      "notes": "note"
+     },
+     "fixed": [
+      "at"
+     ]
+    },
+    "drop": {
+     "run": "drop",
+     "inputs": {
+      "id": "id"
+     }
+    }
+   }
+  },
+  {
+   "type": "data_table",
+   "layout": "items",
+   "title": "${t:others}",
+   "count": true,
+   "row_key": "id",
+   "hide_when_empty": true,
+   "columns": [
+    {
+     "key": "item",
+     "label": "${t:item}",
+     "priority": 1
+    },
+    {
+     "key": "item_kind",
+     "label": "${t:col_kind}",
+     "priority": 3
+    },
+    {
+     "key": "version",
+     "label": "${t:col_version}",
+     "priority": 3
+    },
+    {
+     "key": "due_iso",
+     "label": "${t:col_due}",
+     "priority": 3
+    },
+    {
+     "key": "note",
+     "label": "${t:col_details}",
+     "priority": 3
+    },
+    {
+     "key": "options",
+     "label": "${t:col_options}",
+     "priority": 3
+    },
+    {
+     "key": "can_decide",
+     "label": "${t:act_decide}",
+     "priority": 3
+    },
+    {
+     "key": "can_delegate",
+     "label": "${t:act_delegate}",
+     "priority": 3
+    },
+    {
+     "key": "source_label",
+     "label": "${t:col_source}",
+     "priority": 3
+    },
+    {
+     "key": "history",
+     "label": "${t:history}",
+     "priority": 3
+    },
+    {
+     "key": "who",
+     "label": "${t:col_who}",
+     "priority": 3
+    },
+    {
+     "key": "since",
+     "label": "${t:col_since}",
+     "priority": 3
+    }
+   ],
+   "rows": {
+    "query": "${tasks}, settings AS (SELECT '${timezone}' AS zone), dated AS (${local_tasks}), grouped AS (${grouped}), x AS (SELECT i.id,CAST(epoch_us(i.updated_at) AS VARCHAR) AS version,CASE WHEN length(i.notes)>2000 THEN left(i.notes,2000) || '…' ELSE coalesce(i.notes,'') END AS note,CASE WHEN i.kind='decision' AND json_extract_string(i.data,'$.choice.id') IS NULL THEN CAST(coalesce(json_extract(i.data,'$.options'),'[]') AS VARCHAR) ELSE '[]' END AS options,coalesce(i.kind='decision' AND json_extract_string(i.data,'$.choice.id') IS NULL,false) AS can_decide,coalesce(i.owner LIKE 'user:%' AND i.kind NOT IN ('decision','event','note'),false) AS can_delegate,CASE WHEN i.source LIKE 'check:%' THEN substr(i.source,7) WHEN i.source='dashboard' THEN '${q:source_dashboard}' WHEN i.source='chat' THEN '${q:source_chat}' WHEN i.source='mail' THEN '${q:source_mail}' WHEN i.source='task' THEN '${q:source_task}' ELSE i.source END AS source_label,(SELECT CAST(to_json(list({'at':strftime(timezone('UTC',e.ts),'%Y-%m-%dT%H:%M:%SZ'),'actor':CASE WHEN e.actor LIKE 'user:%' THEN '${q:you}' ELSE e.actor END,'text':CASE e.action WHEN 'add' THEN '${q:ev_add}' WHEN 'update' THEN '${q:ev_update}' WHEN 'close' THEN '${q:ev_close}' WHEN 'drop' THEN '${q:ev_drop}' WHEN 'snooze' THEN '${q:ev_snooze}' WHEN 'handoff' THEN '${q:ev_handoff}' WHEN 'notify' THEN '${q:ev_notify}' WHEN 'decided' THEN '${q:ev_decided}' WHEN 'reopen' THEN '${q:ev_reopen}' WHEN 'unsnooze' THEN '${q:ev_unsnooze}' WHEN 'undrop' THEN '${q:ev_undrop}' WHEN 'delegate' THEN '${q:ev_delegate}' ELSE e.action END || CASE WHEN e.action='add' OR coalesce(e.detail,'')='' THEN '' ELSE ': ' || left(e.detail,200) END} ORDER BY e.ts DESC)[1:20]) AS VARCHAR) FROM journal.events e WHERE e.item_id=i.id) AS history FROM journal.items i) SELECT id,item,kind AS item_kind,version,CASE WHEN due IS NULL THEN NULL WHEN CAST(timezone('${timezone}',due) AS TIME)=TIME '00:00' THEN strftime(timezone('${timezone}',due),'%Y-%m-%d') ELSE strftime(timezone('UTC',due),'%Y-%m-%dT%H:%M:%SZ') END AS due_iso,note,options,can_decide,can_delegate,source_label,history,who,strftime(timezone(zone,created_at),'%Y-%m-%d') AS since FROM grouped LEFT JOIN x USING (id) WHERE waiting AND NOT snoozed ORDER BY created_at,id"
+   },
+   "item": {
+    "title_column": "item",
+    "kind_column": "item_kind",
+    "kinds": {
+     "decision": {
+      "label": "${t:kind_decision}",
+      "icon": "scale",
+      "hue": "violet"
+     },
+     "deadline": {
+      "label": "${t:kind_deadline}",
+      "icon": "alert",
+      "hue": "rose"
+     },
+     "commitment": {
+      "label": "${t:kind_commitment}",
+      "icon": "handshake",
+      "hue": "teal"
+     },
+     "reminder": {
+      "label": "${t:kind_reminder}",
+      "icon": "bell",
+      "hue": "amber"
+     },
+     "waiting_for": {
+      "label": "${t:kind_waiting_for}",
+      "icon": "hourglass",
+      "hue": "blue"
+     },
+     "event": {
+      "label": "${t:kind_event}",
+      "icon": "calendar",
+      "hue": "sky"
+     },
+     "prep": {
+      "label": "${t:kind_prep}",
+      "icon": "flag",
+      "hue": "cyan"
+     },
+     "watch_hit": {
+      "label": "${t:kind_watch_hit}",
+      "icon": "eye",
+      "hue": "indigo"
+     },
+     "crew_health": {
+      "label": "${t:kind_health}",
+      "icon": "activity",
+      "hue": "slate"
+     },
+     "work": {
+      "label": "${t:kind_work}",
+      "icon": "handshake",
+      "hue": "teal"
+     },
+     "handoff": {
+      "label": "${t:kind_handoff}",
+      "icon": "handshake",
+      "hue": "teal"
+     }
+    },
+    "due_column": "due_iso",
+    "source": {
+     "label_column": "source_label"
+    },
+    "detail": {
+     "columns": [
+      "who",
+      "since"
+     ],
+     "notes_column": "note",
+     "history_column": "history"
+    },
+    "done": {
+     "run": "done",
+     "inputs": {
+      "id": "id"
+     },
+     "label": "${t:settled}"
+    },
+    "snooze": {
+     "run": "snooze_until",
+     "inputs": {
+      "id": "id"
+     },
+     "until_input": "until"
+    },
+    "edit": {
+     "run": "edit",
+     "inputs": {
+      "id": "id",
+      "at": "version",
+      "title": "item",
+      "notes": "note"
+     },
+     "fixed": [
+      "at"
+     ]
+    },
+    "drop": {
+     "run": "drop",
+     "inputs": {
+      "id": "id"
+     }
+    }
+   }
+  },
+  {
+   "type": "data_table",
+   "title": "${t:today_done}",
+   "count": true,
+   "layout": "items",
+   "hide_when_empty": true,
+   "row_key": "id",
+   "columns": [
+    {
+     "key": "item",
+     "label": "${t:item}",
+     "priority": 1
+    },
+    {
+     "key": "item_kind",
+     "label": "${t:col_kind}",
+     "priority": 3
+    },
+    {
+     "key": "section_heading",
+     "label": "${t:completed}",
+     "hidden": true
+    }
+   ],
+   "rows": {
+    "query": "SELECT id,title AS item,kind AS item_kind,CASE WHEN now()>=CAST($day[2] AS TIMESTAMPTZ) THEN '${q:completed}' END AS section_heading FROM journal.items WHERE owner LIKE 'user:%' AND kind NOT IN ('note','event') AND state='done' AND closed_at<=now() AND closed_at>=CAST($day[1] AS TIMESTAMPTZ) AND closed_at<CAST($day[2] AS TIMESTAMPTZ) ORDER BY closed_at DESC"
+   },
+   "item": {
+    "title_column": "item",
+    "kind_column": "item_kind",
+    "kinds": {
+     "decision": {
+      "label": "${t:kind_decision}",
+      "icon": "scale",
+      "hue": "violet"
+     },
+     "deadline": {
+      "label": "${t:kind_deadline}",
+      "icon": "alert",
+      "hue": "rose"
+     },
+     "commitment": {
+      "label": "${t:kind_commitment}",
+      "icon": "handshake",
+      "hue": "teal"
+     },
+     "reminder": {
+      "label": "${t:kind_reminder}",
+      "icon": "bell",
+      "hue": "amber"
+     },
+     "waiting_for": {
+      "label": "${t:kind_waiting_for}",
+      "icon": "hourglass",
+      "hue": "blue"
+     },
+     "event": {
+      "label": "${t:kind_event}",
+      "icon": "calendar",
+      "hue": "sky"
+     },
+     "prep": {
+      "label": "${t:kind_prep}",
+      "icon": "flag",
+      "hue": "cyan"
+     },
+     "watch_hit": {
+      "label": "${t:kind_watch_hit}",
+      "icon": "eye",
+      "hue": "indigo"
+     },
+     "crew_health": {
+      "label": "${t:kind_health}",
+      "icon": "activity",
+      "hue": "slate"
+     },
+     "work": {
+      "label": "${t:kind_work}",
+      "icon": "handshake",
+      "hue": "teal"
+     },
+     "handoff": {
+      "label": "${t:kind_handoff}",
+      "icon": "handshake",
+      "hue": "teal"
+     }
+    }
+   }
+  },
+  {
+   "$acts": true,
+   "type": "action_history",
+   "title": "${t:my_actions}",
+   "limit": 30
+  }
+ ],
+ "evening": [
+  {
+   "type": "data_table",
+   "title": "${t:carry}",
+   "icon": "clock",
+   "color": "amber",
+   "count": true,
+   "layout": "list",
+   "row_key": "id",
+   "title_column": "item",
+   "icon_column": "glyph",
+   "color_column": "hue",
+   "hide_when_empty": true,
+   "columns": [
+    {
+     "key": "item",
+     "label": "${t:item}"
+    }
+   ],
+   "rows": {
+    "query": "${tasks} SELECT id,item,${kinds} FROM active WHERE ${has_evening} AND on_you AND due<end_at ORDER BY due,id"
+   }
+  }
+ ]
+}

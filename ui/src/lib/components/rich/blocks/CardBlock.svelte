@@ -14,6 +14,8 @@
   import RichIcon from '../RichIcon.svelte';
   import RichMedia from '../RichMedia.svelte';
   import { getActionsContext } from '../actions';
+  import { byline, editionLanguage } from '../edition';
+  const cs = editionLanguage();
   const actionState = getActionsContext()?.state;
 
   export let block: RichBlock;
@@ -37,6 +39,16 @@
   // and has not failed to load. Starts false and updates asynchronously
   // once the browser resolves (or fails to resolve) the image.
   let mediaVisible = false;
+  function fitPicture(node: HTMLElement) {
+    function loaded(event: Event) {
+      const img = event.target;
+      if (img instanceof HTMLImageElement && img.naturalWidth) {
+        img.style.objectFit = img.naturalWidth <= img.naturalHeight ? 'contain' : 'cover';
+      }
+    }
+    node.addEventListener('load', loaded, true);
+    return { destroy: () => node.removeEventListener('load', loaded, true) };
+  }
   // `visual` is an image-forward treatment: a full-width cover image above
   // the header/summary/body that opens the shared lightbox. Without a
   // resolvable image (no media authored, an unresolvable source, or a failed
@@ -44,6 +56,16 @@
   $: isVisualMedia = variant === 'visual' && mediaVisible;
 </script>
 
+{#if block.variant === 'news'}
+  <article use:fitPicture class="story" class:lead={!!block.lead} class:row={!!block.compact} class:bare={!mediaVisible} data-rich-block-type="card" data-rich-card-variant="news">
+    <RichMedia {media} {mediaUrlFor} fallbackAlt={blockTitle(block)} placementOverride="cover" displayWidth={960} bind:hasVisibleMedia={mediaVisible} />
+    <div>
+      <small>{byline(block, cs())}</small>
+      <h3><a href={href || undefined} target="_blank" rel="noreferrer">{blockTitle(block)}</a></h3>
+      {#if block.content}<p>{blockText(block)}</p>{/if}
+    </div>
+  </article>
+{:else}
 <article
   class="rich-card rich-card-{variant} tone-{tone}"
   class:has-media={isVisualMedia}
@@ -81,3 +103,34 @@
     {/if}
   </div>
 </article>
+{/if}
+
+<style>
+  .story { overflow:hidden; background:var(--rich-surface); border-radius:var(--rich-radius-sm-plus); color:var(--rich-text); overflow-wrap:anywhere; }
+  .story > div { padding:1.25rem; }
+  /* A story without an image is a smaller text card, not an empty picture frame. */
+  .story.bare:not(.row) { border-top:3px solid color-mix(in srgb,var(--rich-accent) 55%,transparent); }
+  .story.bare:not(.row) > div { padding:1rem 1.25rem; }
+  .story.bare:not(.row) h3 { font-size:1.2rem; }
+  .lead.bare { display:block; }
+  .lead.bare h3 { font-size:1.5rem; }
+  .story :global(.rich-media) { margin:0; width:100%; }
+  .story :global(.rich-media img) { width:100%; height:auto; aspect-ratio:2.4; max-height:18rem; object-fit:cover; }
+  .story small { font-size:var(--rich-fs-label); color:var(--rich-text-secondary); font-weight:550; }
+  .story h3 { margin:.5rem 0; font-size:1.4rem; line-height:1.16; text-wrap:balance; }
+  .story h3 a { color:inherit; display:block; text-decoration:none; }
+  .story a:hover { text-decoration:underline; }
+  .story p { margin:0; font-size:max(1rem,16px); line-height:1.5; color:var(--rich-text-secondary); }
+  .lead { display:grid; grid-template-columns:42% 1fr; align-items:center; }
+  .lead :global(.rich-media img) { aspect-ratio:1.6; }
+  .lead h3 { font-size:1.9rem; }
+  .story.row { background:none; max-width:48rem; }
+  .row > div { padding:0; display:flex; flex-wrap:wrap; align-items:center; gap:.75rem; }
+  .row h3 { order:-1; font-size:1.125rem; margin:0; }
+  @media(max-width: 700px) {
+    .lead { display:block; }
+    .story > div { padding:1rem; }
+    .story h3 a { min-height:44px; display:flex; align-items:center; }
+    .story.row > div { display:block; padding:0; }
+  }
+</style>

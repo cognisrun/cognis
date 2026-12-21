@@ -533,11 +533,10 @@ class MnemoryProvider:
                 raise RuntimeError("Mnemory returned an invalid user-event response")
             return dict(payload)
 
-        outcome = await self._call_with_retry(
-            _do,
-            max_retries=2,
-            operation="mnemory trusted user event",
-        )
+        # The token lives 60 seconds, as long as the client timeout, so an
+        # in-place retry can arrive with an expired token and fail permanently.
+        # The remember queue retries with freshly revalidated authority instead.
+        outcome = await self.breaker.call(_do, operation="mnemory trusted user event")
         if isinstance(outcome, TrustedEventRejectedError):
             raise outcome
         return outcome

@@ -22,8 +22,10 @@ from cognis.api.package_models import (
     PackageHealthSeverity,
     PackageHealthStatus,
 )
+from cognis.core.packages.adoption import IN_PLACE, in_place
 from cognis.core.packages.manifest import ArtifactGrantSpec, LoadedPackage
 from cognis.core.packages.planner import _PERMISSION_RANK
+from cognis.core.workflow_step_scope import GRANTING_ORIGINS
 from cognis.store.content_liveness import artifact_live_clause, deliverable_live_clause
 from cognis.store.models import (
     Agent,
@@ -44,6 +46,7 @@ MISSING = {
     "workflow": "A workflow is missing. Review the setup to replace it.",
     "schedule": "A schedule is missing. Review the setup to replace it.",
     "duckdb_artifact": "The app’s data file is missing. Check Trash to restore it.",
+    "data_artifact": "The app’s data file is missing. Check Trash to restore it.",
     "duckdb_rows": "The file with the app’s settings is missing. Check Trash to restore it.",
     "rich_document": "An app document is missing. Restore it from Trash or review the setup.",
     "artifact_grant": "An agent lost access to the app’s data. Review the setup to restore access.",
@@ -56,6 +59,7 @@ _ISSUE_TITLES: dict[PackageHealthCode, str] = {
     "apply_failed": "Changes didn’t finish",
     "resource_missing": "Something the app needs is missing",
     "schedule_disabled": "Schedule turned off",
+    "needs_owner_approval": "This app needs the owner's approval",
     "task_failed": "Scheduled run failed",
     "task_waiting": "Scheduled run needs a reply",
 }
@@ -174,12 +178,12 @@ async def _check_owner_health(
             WorkflowRow.workflow_id.in_(found), WorkflowRow.owner_email == owner
         ),
     )
-    enabled: dict[str, bool] = {}
+    schedules: dict[str, tuple[bool, str | None]] = {}
     if schedule_ids := ids("schedule"):
-        enabled = {
-            schedule_id: bool(value)
-            for schedule_id, value in await db.execute(
-                sa.select(Schedule.schedule_id, Schedule.enabled).where(
+        schedules = {
+            schedule_id: (bool(value), origin)
+            for schedule_id, value, origin in await db.execute(
+                sa.select(Schedule.schedule_id, Schedule.enabled, Schedule.creation_origin).where(
                     Schedule.schedule_id.in_(schedule_ids), Schedule.created_by == owner
                 )
             )
@@ -187,7 +191,7 @@ async def _check_owner_health(
     artifact = sa.func.coalesce(ArtifactRecordRow.lineage_id, ArtifactRecordRow.artifact_id)
     data_files = await _found(
         db,
-        ids("duckdb_artifact", "duckdb_rows", "package_image"),
+        ids("duckdb_artifact", "duckdb_rows", "package_image", "data_artifact"),
         lambda found: (
             sa.select(artifact)
             .where(
@@ -212,11 +216,12 @@ async def _check_owner_health(
     wanted = await _wanted_enabled(
         db, owner, [row.configuration_id for row, _, _ in configurations]
     )
-    tasks = await _latest_tasks(db, owner, list(enabled))
+    tasks = await _latest_tasks(db, owner, list(schedules))
     alive = {
         "workflow": workflows,
-        "schedule": set(enabled),
+        "schedule": set(schedules),
         "duckdb_artifact": data_files,
+        "data_artifact": data_files,
         "duckdb_rows": data_files,
         "rich_document": documents,
         "package_image": data_files,
@@ -249,7 +254,20 @@ async def _check_owner_health(
                 continue
             if schedule_id is None:
                 continue
-            if not enabled[schedule_id] and wanted.get((row.configuration_id, key)):
+            enabled, origin = schedules[schedule_id]
+            # A schedule the app adopted keeps its own approval: the app neither set it
+            # up nor can restore it (the Schedules page does).
+            if origin not in GRANTING_ORIGINS and not in_place(item.detail):
+                found.append(
+                    Finding(
+                        "error",
+                        "needs_owner_approval",
+                        "Set up by an agent. Approve it to let its schedules run.",
+                        key,
+                        schedule_id,
+                    )
+                )
+            if not enabled and wanted.get((row.configuration_id, key)):
                 found.append(
                     Finding("warning", "schedule_disabled", SCHEDULE_DISABLED, key, schedule_id)
                 )
@@ -401,8 +419,11 @@ async def _wanted_enabled(
         (configuration_id, op["resource_key"]): bool(op["payload"]["enabled"])
         for configuration_id, operations in plans
         for op in operations
-        # The schedules the plan wanted to exist, with their desired state.
-        if op["kind"] == "schedule" and op["action"] in {"create", "update", "adopt", "noop"}
+        # The schedules the plan wanted to exist, with their desired state. One adopted
+        # in place is as its owner keeps it: the app wants no state of it.
+        if op["kind"] == "schedule"
+        and op["action"] in {"create", "update", "adopt", "noop"}
+        and op.get("detail") != IN_PLACE
     }
 
 

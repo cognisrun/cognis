@@ -146,7 +146,7 @@ describe('CognisWebSocketClient', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('cancels the fallback after a normal animation-frame flush or unsubscribe', () => {
+  it('cancels the fallback after a normal animation-frame flush or release', () => {
     vi.useFakeTimers();
     const callbacks: FrameRequestCallback[] = [];
     vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
@@ -157,23 +157,26 @@ describe('CognisWebSocketClient', () => {
     const client = new CognisWebSocketClient();
     const received = vi.fn();
     client.subscribe(received);
+    client.acquireChatV2(conversationTimelineScope('conv'), 'first');
+    // Acquiring connects the socket, which keeps its own timers.
+    const connectionTimers = vi.getTimerCount();
     const handleMessage = (client as unknown as { handleMessage(raw: string): void }).handleMessage.bind(client);
 
     handleMessage(JSON.stringify(frame('conv', 'first')));
     callbacks[0](0);
     vi.advanceTimersByTime(100);
     expect(received).toHaveBeenCalledTimes(1);
-    expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(connectionTimers);
 
     handleMessage(JSON.stringify(frame('conv', 'second')));
-    client.unsubscribeConversation('conv');
-    expect(vi.getTimerCount()).toBe(0);
+    client.releaseChatV2('conversation:conv');
+    expect(vi.getTimerCount()).toBe(connectionTimers);
     vi.advanceTimersByTime(100);
     expect(received).toHaveBeenCalledTimes(1);
     client.disconnect();
   });
 
-  it('drops queued Chat v2 frames for an unsubscribed conversation before flush', () => {
+  it('drops queued Chat v2 frames for a released conversation before flush', () => {
     const callbacks: FrameRequestCallback[] = [];
     vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
       callbacks.push(callback);
@@ -187,11 +190,12 @@ describe('CognisWebSocketClient', () => {
         received.push(event.conversation_id);
       }
     });
+    client.acquireChatV2(conversationTimelineScope('source-conv'), 'cursor-1');
     const handleMessage = (client as unknown as { handleMessage(raw: string): void }).handleMessage.bind(client);
 
     handleMessage(JSON.stringify(frame('source-conv', 'cursor-1')));
     handleMessage(JSON.stringify(frame('target-conv', 'cursor-2')));
-    client.unsubscribeConversation('source-conv');
+    client.releaseChatV2('conversation:source-conv');
 
     callbacks[0]?.(0);
 
@@ -219,7 +223,6 @@ describe('CognisWebSocketClient', () => {
     const conversation = conversationTimelineScope('conv-1');
     const session = sessionTimelineScope('session-1', 'conv-1');
     const taskStep = taskStepTimelineScope('task-1', 'step-1', 'conv-1');
-    client.subscribeConversation('conv-1', 4, 'session-1');
     client.acquireChatV2(conversation, 'conversation-cursor');
     client.acquireChatV2(session, 'session-cursor');
     client.acquireChatV2(taskStep, 'task-cursor');
@@ -271,7 +274,7 @@ describe('CognisWebSocketClient', () => {
     vi.stubGlobal('WebSocket', TestWebSocket);
 
     const client = new CognisWebSocketClient();
-    client.subscribeConversation('conv-1', 7, 'session-1');
+    client.connect();
     const firstSocket = TestWebSocket.instances[0];
     expect(firstSocket).toBeDefined();
     firstSocket.onmessage?.({ data: JSON.stringify({ type: 'authenticated' }) } as MessageEvent<string>);

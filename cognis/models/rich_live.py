@@ -46,7 +46,9 @@ class LiveBlock:
 
 _GENEALOGY_PHOTOS = {"people": "photo", "person": "photo", "relatives": "photo", "photos": "photo"}
 LIVE_BLOCKS = {
-    "map": LiveBlock(("points",), {"points": "photo"}, (), _validate_map),
+    "map": LiveBlock(
+        ("points", "point_rows"), {"points": "photo", "point_rows": "photo"}, (), _validate_map
+    ),
     "calendar": LiveBlock(("events",), {}, (), _validate_calendar),
     "family_tree": LiveBlock(
         ("people", "parents", "partners", "home"),

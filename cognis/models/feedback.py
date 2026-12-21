@@ -611,14 +611,14 @@ class ModerationRequest(FeedbackModel):
 class StagingUpdateRequest(FeedbackModel):
     expected_version: Version
     entry_version_id: Id
-    inclusion: Literal["prepared", "included"]
+    inclusion: Literal["prepared", "included", "follow_up"]
 
 
 class StagedItem(FeedbackModel):
     entry_id: Id
     entry_version_id: Id
     staging_version: Positive
-    inclusion: Literal["prepared", "included"]
+    inclusion: Literal["prepared", "included", "follow_up"]
     subject_id: Id
     anchor_id: Id
 
@@ -964,7 +964,7 @@ class PublicContentResponse(FeedbackModel):
     filename: str | None = None
     content: str | None = None
     rich_payload: dict[str, object] | None = None
-    theme_family: str = "classic"
+    theme_family: str = "porcelain"
     bytes_path: Literal["/api/v1/public/feedback/source/bytes"] = (
         "/api/v1/public/feedback/source/bytes"
     )

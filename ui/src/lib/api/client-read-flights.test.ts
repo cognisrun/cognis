@@ -221,3 +221,27 @@ it('keeps pending metadata reads through read-only POSTs and reissues them after
   await vi.waitFor(() => expect(reissued()).toHaveLength(2));
   void sidebar.catch(() => null);
 });
+
+it("keeps the navigation summary read through a page load's own mutations, but not through an access change", async () => {
+  const { fetch, pending } = fixtureTransport();
+  const summary = api.dashboard.navigationSummary();
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+
+  void api.library.favorite('deliverable', 'dlv_1', true).catch(() => null);
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  expect(pending[0].signal.aborted).toBe(false);
+
+  const client = new CognisWebSocketClient();
+  try {
+    (client as unknown as { handleMessage(raw: string): void }).handleMessage(
+      JSON.stringify({ type: 'scope_invalidated', reason: 'access_changed' }),
+    );
+    await vi.waitFor(() => expect(pending[0].signal.aborted).toBe(true));
+    await vi.waitFor(() => expect(
+      fetch.mock.calls.filter(([url]) => String(url).includes('navigation-summary')),
+    ).toHaveLength(2));
+  } finally {
+    client.disconnect();
+  }
+  void summary.catch(() => null);
+});

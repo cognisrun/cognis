@@ -81,10 +81,17 @@ describe('dashboard canonical document reader', () => {
     await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
     const name = await screen.findByRole('textbox', { name: 'Artifact name' });
     await fireEvent.input(name, { target: { value: 'Unsaved name.txt' } });
+    // The dock closes a window from its item menu.
+    const closeFromDock = async () => {
+      await fireEvent.contextMenu(screen.getByTestId(`workspace-dock-restore-${key}`));
+      const menu = await screen.findByTestId('workspace-dock-menu');
+      await fireEvent.click(menu.querySelector('[data-dock-menu="close"]')!);
+      await waitFor(() => expect(screen.queryByTestId('workspace-dock-menu')).toBeNull());
+    };
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
     try {
       await fireEvent.click(screen.getByTestId(`workspace-window-close-${key}`));
-      await fireEvent.click(screen.getByTestId(`workspace-dock-close-${key}`));
+      await closeFromDock();
       await fireEvent.keyDown(window, { key: 'Escape' });
       expect(confirm).toHaveBeenCalledTimes(3);
       expect(manager.snapshot()).toHaveLength(1);
@@ -93,7 +100,7 @@ describe('dashboard canonical document reader', () => {
       await view.rerender({ manager, deviceClass: 'desktop' });
       expect(screen.getByRole('textbox', { name: 'Artifact name' })).toHaveValue('Unsaved name.txt');
       confirm.mockReturnValue(true);
-      await fireEvent.click(screen.getByTestId(`workspace-dock-close-${key}`));
+      await closeFromDock();
       expect(manager.snapshot()).toHaveLength(0);
     } finally { confirm.mockRestore(); }
   });

@@ -53,6 +53,13 @@ def payload(block: dict | None = None, *, source: str = "art_" + "0" * 32) -> di
     }
 
 
+def test_query_gallery_size() -> None:
+    result, _ = normalize_rich_payload(payload({"size": "hero"}))
+    assert result["blocks"][0]["size"] == "hero"
+    with pytest.raises(RichPayloadValidationError):
+        normalize_rich_payload(payload({"size": "wide"}))
+
+
 def test_query_gallery_normalizes() -> None:
     block = {
         "title": "Cars",

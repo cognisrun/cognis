@@ -256,7 +256,7 @@ describe('Rich actions panel', () => {
     expect(posted[0].inputs).toMatchObject({ kava: 'Zoban', gramy: 250 });
     // The form closes; the badge next to the launcher reports the run and the launcher waits for it.
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Upravit nákup' })).toBeNull());
-    expect(screen.getByRole('button', { name: 'In progress · View run' })).toBeVisible();
+    expect(screen.getByRole('button', { name: /^Started · .+ · View run$/ })).toBeVisible();
     expect(screen.getByRole('button', { name: 'Koupil jsem kávu' })).toBeDisabled();
   });
 });

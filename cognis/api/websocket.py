@@ -3184,10 +3184,10 @@ class WebSocketConnectionManager:
         if event.type == EventType.CLUSTER_SCOPE_INVALIDATED:
             await self._handle_cluster_scope_invalidated(event)
             return
-        if event.type == EventType.INBOX_CHANGED:
+        if event.type in (EventType.INBOX_CHANGED, EventType.PREFERENCES_CHANGED):
             user_email = event.data.get("user_email")
             if isinstance(user_email, str):
-                await self.send_to_user(user_email, {"type": "inbox_changed"})
+                await self.send_to_user(user_email, {"type": str(event.type)})
             return
         if event.type == EventType.RECORDING_UPDATED:
             user_email = event.data.get("user_email")
@@ -3568,13 +3568,13 @@ class WebSocketConnectionManager:
                     self.app, list(self._connections.values()), executor_id
                 )
             return
-        if kind == "inbox_changed":
+        if kind in ("inbox_changed", "preferences_changed"):
             token = raw_scope.get("owner_token")
             signals = getattr(self.app.state, "cluster_signals", None)
             if isinstance(token, str) and signals is not None:
                 for email in list(self._by_user):
                     if signals.owner_token_matches(email, token):
-                        await self.send_to_user(email, {"type": "inbox_changed"})
+                        await self.send_to_user(email, {"type": kind})
             return
         if kind == "side_thread_changed":
             token = raw_scope.get("owner_token")
@@ -5984,6 +5984,9 @@ def _event_to_payload(event: Event, conversation_id: str) -> dict[str, Any] | No
         }
         if event.data.get("title") is not None:
             conversation_payload["title"] = event.data.get("title")
+        if "icon" in event.data:
+            # Null is a cleared icon, not a missing field.
+            conversation_payload["icon"] = event.data["icon"]
         if isinstance(event.data.get("has_active_turn"), bool):
             conversation_payload["has_active_turn"] = event.data.get("has_active_turn")
         if "active_turn_chat_mode" in event.data:

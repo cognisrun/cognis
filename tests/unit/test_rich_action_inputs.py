@@ -7,12 +7,9 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from cognis.core.evaluation_runtime import EvaluationError
-from cognis.core.rich_data import for_viewer
 from cognis.core.rich_evaluation import evaluate_job
 from cognis.models.deliverable import RichPayloadValidationError
 from cognis.models.rich_actions import ACTION_ADAPTER
-from cognis.models.rich_data import DeliverableDataResponse
 from cognis.tools.builtin.workflow import _GENERIC_RICH_PAYLOAD_SCHEMA
 from tests.unit.test_feedback_runtime import OWNER, harness  # noqa: F401
 from tests.unit.test_rich_actions_runtime import actions, publish  # noqa: F401
@@ -106,31 +103,6 @@ def test_many_actions_binding_one_list_send_it_once(tmp_path) -> None:
     assert result["action_choices"]["rate"] == {"stars": 1}
     # 128 copies of an 80 KB list would be about 10 MB; one copy stays far below 2 MB.
     assert len(json.dumps(result)) < 200_000
-
-    response = DeliverableDataResponse(
-        deliverable_id="dlv_a",
-        source_vector={},
-        blocks={},
-        evaluated_at="2026-11-16T06:00:00+00:00",
-        evaluator_version="rich-data-2",
-        params=result["params"],
-        action_choices=result["action_choices"],
-        action_choice_sets=result["action_choice_sets"],
-    )
-    assert for_viewer(response, shared_choices=True) is response
-    # A viewer that cannot read shared lists would need all 10 MB, like before.
-    with pytest.raises(EvaluationError, match="evaluation_output_limit"):
-        for_viewer(response, shared_choices=False)
-    few = response.model_copy(
-        update={"action_choices": {"edit_0": {"person": 0}, "rate": {"stars": 1}}}
-    )
-    legacy = for_viewer(few, shared_choices=False)
-    assert legacy.action_options == {
-        "edit_0": {"person": people},
-        "rate": {"stars": ["1", "2", "3"]},
-    }
-    assert legacy.action_choices == {}
-    assert legacy.action_choice_sets == []
 
 
 @pytest.mark.parametrize("field", ["min", "max", "default"])
@@ -468,9 +440,7 @@ async def test_an_input_select_from_a_query_admits_only_what_the_query_returns(
             "blocks": [{"type": "action", "run": "add_bag"}],
         },
     )
-    data = await client.get(
-        f"/api/v1/deliverables/{document.deliverable_id}/data?choices=shared", headers=HEADERS
-    )
+    data = await client.get(f"/api/v1/deliverables/{document.deliverable_id}/data", headers=HEADERS)
     assert data.status_code == 200, data.text
     body = data.json()
     index = body["action_choices"]["add_bag"]["car"]

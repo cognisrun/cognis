@@ -34,6 +34,7 @@
     themeToggle = false,
     hasActions = true,
     flat = false,
+    appBand = false,
     identity,
     hostable = false,
     pages = [],
@@ -61,6 +62,7 @@
     hasActions?: boolean;
     /** The Rich viewer's header row at rest instead of a capsule that is always floating. */
     flat?: boolean;
+    appBand?: boolean;
     identity?: Snippet;
     /** Hand the controls to the hosting workspace window, when there is one. */
     hostable?: boolean;
@@ -149,9 +151,9 @@
     </div>
   {/if}
 {:else if !empty}
-<div bind:this={host} class="document-toolbar-host" class:flat class:safe-top={safeTop} data-document-toolbar-host>
+<div bind:this={host} class="document-toolbar-host" class:flat class:safe-top={safeTop} data-document-toolbar-host data-app-toolbar={appBand || undefined}>
   <div bind:this={capsule} class="document-toolbar" class:floating={stuck || !flat} class:concealed={hidden} class:compact={!shown} class:toggle-only={toc && !shown && !themeToggle && !hasActions} role="toolbar"
-    aria-label="Document toolbar" data-testid="document-toolbar" data-hidden={hidden} data-find-toolbar data-menu-open={titleMenuOpen || undefined}>
+    aria-label="Document toolbar" data-testid="document-toolbar" data-hidden={hidden} data-floating={stuck || !flat || undefined} data-find-toolbar data-menu-open={titleMenuOpen || undefined}>
     <div class="document-toolbar-row">
       <DocumentControls {toc} {tocOpen} {onToggleToc} {themeToggle}>
         {#snippet lead()}
@@ -304,10 +306,12 @@
   /* A row that has keyboard focus stays until it loses it: a resize or a new badge must not drop the focus. */
   .document-toolbar :global(.chat-menu-item:not(:focus)), .document-toolbar :global(.details-menu-item:not(:focus)) { display: none; }
   @media (max-width: 767.98px) {
-    .document-toolbar.floating:not(.compact) :global(.chat-menu-item) { display: flex; }
+    :is([data-app-toolbar] .document-toolbar, .document-toolbar.floating:not(.compact)) :global(.chat-menu-item) { display: flex; }
     /* The Details row is the way in only while its toggle is gone: a badged toggle stays in the capsule. */
-    .document-toolbar.floating:not(.compact):not(:has(.details-toggle[data-badge])) :global(.details-menu-item) { display: flex; }
+    :is([data-app-toolbar] .document-toolbar, .document-toolbar.floating:not(.compact)):not(:has(.details-toggle[data-badge])) :global(.details-menu-item) { display: flex; }
     /* A control that has keyboard focus stays until it loses it: hiding it would drop the focus. */
+    [data-app-toolbar] :global(.chat-toggle:not(:focus)),
+    [data-app-toolbar] :global(.details-toggle:not([data-badge]):not(:focus)),
     .document-toolbar.floating:not(.compact) :global(.chat-toggle:not(:focus)),
     .document-toolbar.floating:not(.compact) :global(.toc-control:not(:focus)),
     .document-toolbar.floating:not(.compact) :global(.details-toggle:not([data-badge]):not(:focus)) { display: none; }

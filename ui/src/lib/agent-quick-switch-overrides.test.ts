@@ -1,9 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  QUICK_PROFILE_RUNTIME_MAX_FAILURES,
   quickProfileOverrides,
   recordRuntimeForSession,
-  shouldLoadRuntimeForSession,
   type RuntimeBySession
 } from './agent-quick-switch';
 import type { RuntimeSelection } from '$lib/types/api';
@@ -33,23 +31,18 @@ describe('quickProfileOverrides', () => {
 });
 
 describe('per-session runtime selection', () => {
-  const none = new Set<string>();
-  const noFailures = new Map<string, number>();
-
-  it('keeps an overridden session intact across A -> B -> A navigation without reloading', () => {
+  it('keeps an overridden session intact across A -> B -> A navigation', () => {
     let map: RuntimeBySession = {};
     map = recordRuntimeForSession(map, 'A', overridden);
     map = recordRuntimeForSession(map, 'B', cleanSelection);
     expect(quickProfileOverrides(map.A)).toEqual(['Fast mode: off']);
     expect(quickProfileOverrides(map.B)).toEqual([]);
-    expect(shouldLoadRuntimeForSession(map, 'A', none, noFailures)).toBe(false);
   });
 
   it('stores a result that arrives after navigating away for later return', () => {
     // The loader records by session id regardless of the currently open route.
     const map = recordRuntimeForSession({ B: cleanSelection }, 'A', overridden);
     expect(map.A).toBe(overridden);
-    expect(shouldLoadRuntimeForSession(map, 'A', none, noFailures)).toBe(false);
   });
 
   it('never replaces a newer revision with an older one and avoids no-op copies', () => {
@@ -58,12 +51,5 @@ describe('per-session runtime selection', () => {
     expect(recordRuntimeForSession(map, 'A', overridden)).toBe(map);
     const cleared = { ...cleanSelection, revision: 3 };
     expect(recordRuntimeForSession(map, 'A', cleared).A).toBe(cleared);
-  });
-
-  it('deduplicates in-flight loads and bounds failures', () => {
-    expect(shouldLoadRuntimeForSession({}, 'A', new Set(['A']), noFailures)).toBe(false);
-    expect(shouldLoadRuntimeForSession({}, 'A', none, new Map([['A', 1]]))).toBe(true);
-    expect(shouldLoadRuntimeForSession({}, 'A', none,
-      new Map([['A', QUICK_PROFILE_RUNTIME_MAX_FAILURES]]))).toBe(false);
   });
 });

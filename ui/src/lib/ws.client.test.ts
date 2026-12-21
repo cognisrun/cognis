@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ChatV2ConversationLifecycle } from './chat-page';
 import { sessionTimelineScope } from './chat-v2/types';
 
 vi.mock('$lib/config', () => ({
@@ -113,10 +112,10 @@ describe('ws client heartbeat', () => {
     socket.onopen?.();
     socket.onmessage?.({ data: JSON.stringify({ type: 'authenticated' }) } as MessageEvent<string>);
 
-    wsClient.subscribeConversation('conv-1', 10, 'sess-1');
+    wsClient.acquireChatV2('conv-1', 'cursor-a');
     wsClient.updateConversationSeq('conv-1', 42, 'sess-1');
-    wsClient.subscribeConversation('conv-1', 12, 'sess-1');
-    wsClient.subscribeConversation('conv-1', 12, 'sess-1', { replaceCursor: true });
+    wsClient.updateConversationSeq('conv-1', 12, 'sess-1');
+    wsClient.releaseChatV2('conversation:conv-1');
 
     const reconnects = socket.sent
       .map((payload) => JSON.parse(payload) as { type?: string; last_seq?: number })
@@ -134,10 +133,8 @@ describe('ws client heartbeat', () => {
     socket.onopen?.();
     socket.onmessage?.({ data: JSON.stringify({ type: 'authenticated' }) } as MessageEvent<string>);
 
-    wsClient.subscribeConversation('conv-1', 7, 'sess-1');
     wsClient.acquireChatV2('conv-1', 'cursor-a');
     wsClient.updateConversationSeq('conv-1', 11, 'sess-1');
-    wsClient.subscribeConversation('conv-1', 11, 'sess-1', { replaceCursor: true });
 
     const frames = socket.sent.map((payload) => JSON.parse(payload) as Record<string, unknown>);
     expect(frames.filter((payload) => payload.type === 'chat_v2_subscribe')).toEqual([{
@@ -158,10 +155,9 @@ describe('ws client heartbeat', () => {
     socket.onopen?.();
     socket.onmessage?.({ data: JSON.stringify({ type: 'authenticated' }) } as MessageEvent<string>);
 
-    wsClient.subscribeConversation('conv-1', 4, 'sess-1');
     wsClient.acquireChatV2('conv-1', 'cursor-a');
     wsClient.clearChatV2Cursor('conv-1');
-    wsClient.subscribeConversation('conv-1', 5, 'sess-1', { replaceCursor: true });
+    wsClient.updateConversationSeq('conv-1', 5, 'sess-1');
     wsClient.releaseChatV2('conversation:conv-1');
 
     const frames = socket.sent.map((payload) => JSON.parse(payload) as Record<string, unknown>);
@@ -172,33 +168,6 @@ describe('ws client heartbeat', () => {
     expect((wsClient as unknown as {
       chatV2Subscriptions: Map<string, unknown>
     }).chatV2Subscriptions.size).toBe(0);
-    wsClient.disconnect();
-  });
-
-  it('acquires once per mounted view and releases once after repeated refresh/reset/recovery updates', async () => {
-    const { wsClient } = await import('./ws/client');
-
-    wsClient.connect();
-    await Promise.resolve();
-    const socket = FakeWebSocket.instances[0];
-    socket.onopen?.();
-    socket.onmessage?.({ data: JSON.stringify({ type: 'authenticated' }) } as MessageEvent<string>);
-
-    const scope = sessionTimelineScope('session-1', 'conv-1');
-    const lifecycle = new ChatV2ConversationLifecycle(wsClient);
-    lifecycle.acceptSnapshot(scope, 'cursor-1');
-    lifecycle.acceptSnapshot(scope, 'cursor-2');
-    lifecycle.acceptSnapshot(scope, 'cursor-3');
-    wsClient.clearChatV2Cursor(scope);
-    lifecycle.acceptSnapshot(scope, 'cursor-4');
-    lifecycle.acceptSnapshot(scope, 'cursor-5');
-    lifecycle.release();
-    lifecycle.release();
-
-    const frames = socket.sent.map((payload) => JSON.parse(payload) as Record<string, unknown>);
-    expect(frames.filter((payload) => payload.type === 'chat_v2_subscribe')).toHaveLength(1);
-    expect(frames.filter((payload) => payload.type === 'chat_v2_unsubscribe')).toHaveLength(1);
-    expect((wsClient as unknown as { chatV2Subscriptions: Map<string, unknown> }).chatV2Subscriptions.size).toBe(0);
     wsClient.disconnect();
   });
 
@@ -305,27 +274,6 @@ describe('ws client heartbeat', () => {
     wsClient.disconnect();
   });
 
-  it('unsubscribes Chat v2 on full conversation unsubscribe when v2 was active', async () => {
-    const { wsClient } = await import('./ws/client');
-
-    wsClient.connect();
-    await Promise.resolve();
-    const socket = FakeWebSocket.instances[0];
-    socket.onopen?.();
-    socket.onmessage?.({ data: JSON.stringify({ type: 'authenticated' }) } as MessageEvent<string>);
-
-    wsClient.subscribeConversation('conv-1', 1, 'sess-1');
-    wsClient.acquireChatV2('conv-1', 'cursor-a');
-    wsClient.unsubscribeConversation('conv-1');
-
-    const frames = socket.sent.map((payload) => JSON.parse(payload) as Record<string, unknown>);
-    expect(frames).toContainEqual({
-      type: 'chat_v2_unsubscribe',
-      scope_key: 'conversation:conv-1'
-    });
-    wsClient.disconnect();
-  });
-
   it('unsubscribes a conversation after its cursor is cleared on the current socket', async () => {
     const { wsClient } = await import('./ws/client');
 
@@ -335,10 +283,9 @@ describe('ws client heartbeat', () => {
     socket.onopen?.();
     socket.onmessage?.({ data: JSON.stringify({ type: 'authenticated' }) } as MessageEvent<string>);
 
-    wsClient.subscribeConversation('conv-clear', 1, 'sess-clear');
     wsClient.acquireChatV2('conv-clear', 'cursor-a');
     wsClient.clearChatV2Cursor('conv-clear');
-    wsClient.unsubscribeConversation('conv-clear');
+    wsClient.releaseChatV2('conversation:conv-clear');
 
     const frames = socket.sent.map((payload) => JSON.parse(payload) as Record<string, unknown>);
     expect(frames.filter((payload) => payload.type === 'chat_v2_unsubscribe')).toEqual([

@@ -23,6 +23,31 @@ is retried by the normal maintenance loop. Temporary files are removed on
 normal completion, errors and cooperative cancellation. Abrupt process death
 can leave scratch directories until the container's temporary storage is recycled.
 
+Rich data evaluation also writes to temporary storage. Each controller process
+keeps two DuckDB worker subprocesses, each capped at 2 GiB of address space,
+with a 512 MB buffer budget and up to 512 MiB of spill files per job, plus the
+Rich temporary directories and kept evaluation catalogs. On Kubernetes, mount a
+disk-backed `emptyDir` with a `sizeLimit` on `/tmp` (and on `COGNIS_DATA_DIR`
+when it points there) and set `ephemeral-storage` requests and limits, so this
+scratch cannot fill the node's writable layer.
+
+In HA, `COGNIS_PROCESS_ROLE=worker` replicas take the lease-owned background
+loops (media jobs, knowledge base indexing, storage and lifecycle maintenance),
+Rich data evaluation and PDF and image rendering off the API replicas
+(`COGNIS_PROCESS_ROLE=api`), which then run no DuckDB or render child process.
+Size worker pods for the evaluation pool, ffmpeg, extraction and scratch disk,
+and API pods for requests and turns. Run at least two workers so a rolling
+update never leaves document data without one. See
+[High availability](high-availability.md#process-roles).
+
+Each PostgreSQL-backed controller process keeps `COGNIS_DB_POOL_SIZE`
+connections open (default 15) and opens up to `COGNIS_DB_MAX_OVERFLOW` more for a
+burst (default 0), closing those when they are returned. HA controllers also hold
+two cluster-signal connections each. Budget the sum over every replica, plus the
+migration jobs, against the server's `max_connections`, especially on a shared
+PostgreSQL: for example two API replicas at 6 + 8 and one worker at 4 + 5 peak at
+41 connections and idle at 22.
+
 For opt-in, bounded controller CPU and memory attribution, see the repository
 guide `docs/development/controller-allocation-pressure.md`.
 `COGNIS_RESOURCE_PROFILING` is disabled by default and independent of the

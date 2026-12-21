@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import { installTaskCockpitFixture } from './task-cockpit-fixture';
 
 for (const width of [1440, 390]) {
-  test(`neutral notification panel and compact branding at ${width}px`, async ({ page }) => {
+  test(`needs-you rows and compact branding at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await installTaskCockpitFixture(page);
     await page.route('**/api/auth/me', (route) => route.fulfill({ json: { email: 'owner@cognis.test', name: 'Owner', role: 'admin' } }));
@@ -29,13 +29,10 @@ for (const width of [1440, 390]) {
       ]
     } }));
     await page.goto('/');
-    const strip = page.getByTestId('dashboard-issues-strip');
-    await expect(strip).toBeVisible({ timeout: 30000 });
-    const panel = page.getByTestId('dashboard-issues-needs-attention').locator(':scope > div');
-    await expect(panel).toHaveClass(/border-separator/);
-    await expect(panel).not.toHaveClass(/(?:bg|border)-(?:warning|danger)(?:[-/\s]|$)/);
-    await expect(page.getByTestId('dashboard-issue-runtime-warning')).toHaveClass(/border-warning-border/);
-    await expect(page.getByTestId('dashboard-issue-quota-critical')).toHaveClass(/border-danger-border/);
+    const needsYou = page.getByTestId('dashboard-needs-you');
+    await expect(needsYou).toBeVisible({ timeout: 30000 });
+    // Issues are plain rows in one list; severity is not a coloured card.
+    await expect(needsYou.getByTestId('dashboard-issue-quota-critical')).toBeVisible();
     const warning = page.getByTestId('dashboard-issue-runtime-warning');
     const details = warning.getByRole('button', { name: 'Show details' });
     const view = warning.getByRole('button', { name: 'View', exact: true });
@@ -68,41 +65,13 @@ for (const width of [1440, 390]) {
       await expect(logo).toHaveCSS('outline-width', '2px');
       await expect(logo).toHaveCSS('outline-offset', '-2px');
       await logo.screenshot({ path: test.info().outputPath('sidebar-brand-focus.png') });
-      await page.screenshot({ path: test.info().outputPath('dashboard-neutral-notifications-desktop.png') });
+      await page.screenshot({ path: test.info().outputPath('dashboard-needs-you-desktop.png') });
       await page.getByRole('button', { name: 'Collapse sidebar' }).click();
       await expect(wordmark).toHaveCount(0);
       await expect.poll(() => logo.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
     } else {
-      await page.screenshot({ path: test.info().outputPath('dashboard-neutral-notifications-mobile.png') });
+      await page.screenshot({ path: test.info().outputPath('dashboard-needs-you-mobile.png') });
     }
-    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
-
-    const health = page.getByTestId('dashboard-health-strip');
-    const notifications = health.getByRole('tab', { name: /Notifications/ });
-    const providers = health.getByRole('tab', { name: /Providers/ });
-    const expandedHeight = (await health.boundingBox())!.height;
-    await notifications.click();
-    await expect(strip).toBeHidden();
-    await expect(notifications).toBeVisible();
-    await expect(providers).toBeVisible();
-    expect((await health.boundingBox())!.height).toBeLessThan(expandedHeight);
-    await health.screenshot({ path: test.info().outputPath(`dashboard-status-collapsed-${width}.png`) });
-    await page.reload();
-    await expect(page.getByRole('button', { name: 'Expand dashboard status' })).toBeVisible();
-    await expect(strip).toBeHidden();
-    await providers.click();
-    await expect(page.getByTestId('dashboard-providers')).toBeVisible();
-    await providers.click();
-    await expect(page.getByTestId('dashboard-providers')).toBeHidden();
-    await providers.focus();
-    await page.keyboard.press('Enter');
-    await expect(page.getByTestId('dashboard-providers')).toBeVisible();
-    await page.keyboard.press('ArrowLeft');
-    await expect(notifications).toBeFocused();
-    await expect(strip).toBeVisible();
-    await page.getByRole('button', { name: 'Collapse dashboard status' }).click();
-    await page.getByRole('button', { name: 'Expand dashboard status' }).click();
-    await expect(strip).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
   });
 }

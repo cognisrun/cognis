@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,6 +38,30 @@ _ACTIVE_TASK_STATUSES = ("queued", "ready", "running", "paused")
 # Engine errors of a query that ran: the data lacks a table or column the package reads.
 _SHAPE_ERROR_CLASSES = frozenset({"CatalogException", "BinderException"})
 _READ_FAILED = "The app cannot open its data right now. Try again."
+# Rows per page of a key/value table read, and how often a read restarts because the file
+# moved between pages.
+_TABLE_PAGE = 100
+_TABLE_ATTEMPTS = 3
+
+
+async def people_shared_with(db: Any, owner: str, kind: str, lineage: str) -> int:
+    """How many other people ``owner`` shares a document or data file with (``kind``
+    deliverable or artifact), read in the caller's transaction. Sharing writes lock the
+    lineage, so under its lock the answer holds until commit."""
+    from cognis.store.models import DocumentUserGrant
+
+    return int(
+        await db.scalar(
+            sa.select(sa.func.count()).where(
+                DocumentUserGrant.kind == kind,
+                DocumentUserGrant.lineage_id == lineage,
+                DocumentUserGrant.owner_email == owner,
+                DocumentUserGrant.principal_email != owner,
+                DocumentUserGrant.revoked.is_(False),
+            )
+        )
+        or 0
+    )
 
 
 class PackageFailure(RuntimeError):
@@ -324,7 +349,9 @@ class LiveReader:
         self.owner = owner_email
         self._schedules: list[Schedule] | None = None
 
-    async def sql(self, sources: dict[str, str], sql: str) -> dict[str, Any]:
+    async def sql(
+        self, sources: dict[str, str], sql: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         """Run one read-only query over the owner's artifacts.
 
         Only a query the engine ran and rejected for a missing table or column says
@@ -334,7 +361,7 @@ class LiveReader:
         """
         try:
             result = await controller_sql(
-                {"sources": sources, "sql": sql},
+                {"sources": sources, "sql": sql, **({"params": params} if params else {})},
                 factory=self.factory,
                 store=self.store,
                 actor=owner_actor(self.owner),
@@ -369,20 +396,54 @@ class LiveReader:
         )
 
     async def table(
-        self, lineage: str, alias: str, table: str, key_column: str, value_column: str
+        self,
+        lineage: str,
+        alias: str,
+        table: str,
+        key_column: str,
+        value_column: str,
+        keys: Collection[str] | None = None,
     ) -> TableRead:
-        """A key/value table of a data artifact."""
-        result = await self.sql(
-            {alias: lineage},
-            f"SELECT to_json(map(list({key_column}), list({value_column}))) AS m "
-            f"FROM {alias}.{table}",
+        """A key/value table of a data artifact, or only the rows named in ``keys``.
+
+        A query result has a size cap, and a table an app keeps growing (My Day's
+        editions) outgrows it. So the rows are read page by page in key order, all from one
+        head. A page the cap cut to nothing (one row over the cap) is an error, never an
+        empty table.
+        """
+        names = sorted(keys) if keys is not None else None
+        scope = ""
+        if names is not None:
+            marks = ", ".join(f"$k{n}" for n in range(len(names)))
+            scope = f" AND {key_column} IN ({marks})" if names else " AND false"
+        sql = (
+            f"SELECT {key_column} AS k, {value_column} AS v FROM {alias}.{table} "
+            f"WHERE {key_column} > $after{scope} ORDER BY {key_column} LIMIT {_TABLE_PAGE}"
         )
-        raw = result["rows"][0]["m"] if result["rows"] else None
-        values = json.loads(raw) if isinstance(raw, str) else (raw or {})
-        return TableRead(
-            head=result["source_vector"][alias]["artifact_id"],
-            values={str(key): str(item) for key, item in values.items()},
-        )
+        for _ in range(_TABLE_ATTEMPTS):
+            values: dict[str, str] = {}
+            head: str | None = None
+            after = ""
+            while True:
+                result = await self.sql(
+                    {alias: lineage},
+                    sql,
+                    {"after": after, **{f"k{n}": name for n, name in enumerate(names or [])}},
+                )
+                page = result["rows"]
+                if head not in (None, result["source_vector"][alias]["artifact_id"]):
+                    break
+                head = result["source_vector"][alias]["artifact_id"]
+                if result["truncated"] and not page:
+                    self._log_failure({alias: lineage}, "row_over_result_cap", None)
+                    raise LiveReadError(_READ_FAILED)
+                values.update({str(row["k"]): str(row["v"]) for row in page})
+                if not result["truncated"] and len(page) < _TABLE_PAGE:
+                    assert head is not None
+                    return TableRead(head=head, values=values)
+                after = str(page[-1]["k"])
+        # The file kept changing between pages; a retry reads it again.
+        raise LiveReadError(_READ_FAILED)
 
     async def check_tools(self, lineage: str) -> tuple[list[str], str]:
         """Distinct tools of the enabled checks of a journal, sorted, and the head read."""
@@ -452,6 +513,12 @@ class LiveReader:
         if row is None:
             return None
         return await self.artifact(row.lineage_id or row.artifact_id)
+
+    async def people_shared_with(self, kind: str, lineage: str) -> int:
+        """How many other people the owner shares a document or data file with
+        (``kind`` deliverable or artifact)."""
+        async with self.factory() as db:
+            return await people_shared_with(db, self.owner, kind, lineage)
 
     async def project_name(self, project_id: str) -> str:
         """The name a project is shown by in a review."""

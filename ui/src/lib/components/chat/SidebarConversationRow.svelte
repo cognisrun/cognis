@@ -4,6 +4,7 @@
 
   import ActivityAvatar from '$lib/components/ActivityAvatar.svelte';
   import ManagedChannelBadge from '$lib/components/ManagedChannelBadge.svelte';
+  import TopicIcon from '$lib/components/TopicIcon.svelte';
   import TodoProgressPopover from '$lib/components/TodoProgressPopover.svelte';
   import { isAttentionActionQuickAction } from '$lib/attention/actions';
   import type { ActivityAvatarState } from '$lib/conversation-activity';
@@ -121,9 +122,12 @@
         class="h-7 w-7 shrink-0"
       />
       <div class="min-w-0 flex-1">
-      <p class={`min-w-0 overflow-x-auto whitespace-nowrap text-xs [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${unread ? 'font-semibold text-strong' : 'font-medium text-strong'}`}>
-        {conversation.title ?? 'Untitled conversation'}
-      </p>
+      <div class="flex min-w-0 items-center gap-1.5">
+        <TopicIcon icon={conversation.icon} title={conversation.title} />
+        <p class={`min-w-0 flex-1 overflow-x-auto whitespace-nowrap text-xs [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${unread ? 'font-semibold text-strong' : 'font-medium text-strong'}`}>
+          {conversation.title ?? 'Untitled conversation'}
+        </p>
+      </div>
       <ManagedChannelBadge {conversation} />
       </div>
     </a>
@@ -147,9 +151,12 @@
       class="h-8 w-8 shrink-0"
     />
     <div class="min-w-0 flex-1">
-      <p
-        class={`line-clamp-2 break-words text-sm leading-5 ${unread ? 'font-semibold text-strong' : 'font-medium text-strong'}`}
-      >{conversation.title ?? 'Untitled conversation'}</p>
+      <div class="flex min-w-0 items-start gap-1.5">
+        <TopicIcon icon={conversation.icon} title={conversation.title} />
+        <p
+          class={`line-clamp-2 min-w-0 flex-1 break-words text-sm leading-5 ${unread ? 'font-semibold text-strong' : 'font-medium text-strong'}`}
+        >{conversation.title ?? 'Untitled conversation'}</p>
+      </div>
       <ManagedChannelBadge {conversation} />
       {#if contextBadge || waitingReason}
       <div class="mt-0.5 flex items-center gap-2">

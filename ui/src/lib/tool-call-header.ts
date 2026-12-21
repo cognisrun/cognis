@@ -48,7 +48,7 @@ export function toolDetailsStartExpanded(item: ToolCallTimelineItem): boolean {
   return (['steprequestquestions', 'requestuserinput'].includes(name) && item.status !== 'started')
     || (name === 'pythonexecute' && (isActiveToolStatus(item.status) || item.isError === true))
     || ['requestauthchallenge', 'requestcredential'].includes(name)
-    || (name === 'packageplan' && packagePlanToolPresentation(item) !== null)
+    || (['packageplan', 'packagemakeapp'].includes(name) && packagePlanToolPresentation(item) !== null)
     || (['writedeliverable', 'stepcomplete'].includes(name) && workflowToolPresentation(item) !== null)
     || (isDelegationTool(item) && (isActiveToolStatus(item.status) || delegationIsActive(item)))
     || (name.startsWith('agentconversation') && isActiveToolStatus(item.status));

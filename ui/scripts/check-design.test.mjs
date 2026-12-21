@@ -30,6 +30,11 @@ test('flags multiline markup and RGB literals but allows colour tokens', () => {
   assert.equal(lintDiff(diff('+<p style="color:rgb(12 34 56)">Fact</p>')).length, 1);
   assert.equal(lintDiff(diff('+<p style="color:rgb(var(--color-secondary))">Fact</p>')).length, 0);
 });
+test('allows literal startup colours only in the pre-stylesheet app shell', () => {
+  const startup = '+<meta name="theme-color" content="#ececed" />\n+:root { --startup-bg: rgb(24 25 26); }';
+  assert.equal(lintDiff(diff(startup, 'ui/src/app.html')).length, 0);
+  assert.equal(lintDiff(diff(startup, 'ui/src/routes/page.html')).length, 2);
+});
 test('real git diff covers committed, staged, unstaged and untracked additions, not old debt', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'cognis-design-lint-'));
   const git = (...args) => execFileSync('git', args, { cwd: root, stdio: 'pipe', encoding: 'utf8' }).trim();

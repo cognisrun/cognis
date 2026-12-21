@@ -2968,7 +2968,7 @@
           "title": "Rich Payload"
         },
         "theme_family": {
-          "default": "classic",
+          "default": "porcelain",
           "title": "Theme Family",
           "type": "string"
         }
@@ -4258,7 +4258,8 @@
         "inclusion": {
           "enum": [
             "prepared",
-            "included"
+            "included",
+            "follow_up"
           ],
           "title": "Inclusion",
           "type": "string"
@@ -4350,7 +4351,8 @@
         "inclusion": {
           "enum": [
             "prepared",
-            "included"
+            "included",
+            "follow_up"
           ],
           "title": "Inclusion",
           "type": "string"

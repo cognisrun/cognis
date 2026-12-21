@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import FullChat from '../../../src/routes/(app)/chat/[conversationId]/+page.svelte';
   import ScopedChat from '$lib/components/chat-v2/ScopedChatV2Timeline.svelte';
-  import CompactConversationChat from '$lib/components/chat-v2/CompactConversationChat.svelte';
+  import SurfaceConversation from '$lib/components/chat-surface/SurfaceConversation.svelte';
   import { createIndexedDbChatV2Outbox } from '$lib/chat-v2/outbox';
   import TimelineDiagnosticExportPanel from '$lib/components/chat/TimelineDiagnosticExportPanel.svelte';
   import { api } from '$lib/api/client';
@@ -163,8 +163,6 @@
       wsClient.acquireChatV2 = () => {};
       wsClient.releaseChatV2 = () => {};
       wsClient.updateChatV2Cursor = () => {};
-      wsClient.subscribeConversation = () => {};
-      wsClient.unsubscribeConversation = () => {};
       const state = {
         snapshots: 0, nextSnapshots: 0, historyRequests: 0, appends: 0, unexpectedRequests: [] as string[],
         backfillInFlight: 0, maxBackfillInFlight: 0, holdScrollingHistory: false,
@@ -501,7 +499,7 @@
       {#if forceRefreshMode && recoveryController}
         <TimelineDiagnosticExportPanel clientState={recoveryController.store.snapshot} visibleItems={recoveryController.store.visibleItems} />
       {:else if scopedVisible}
-        {#if rejectedSendMode}<CompactConversationChat conversationId={scope.conversation_id!} />
+        {#if rejectedSendMode}<SurfaceConversation conversationId={scope.conversation_id!} />
         {:else}<ScopedChat {scope} autoBackfill={false} compact hasEditableComposer />{/if}
       {/if}
     </section>

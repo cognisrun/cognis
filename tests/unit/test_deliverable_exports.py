@@ -69,6 +69,18 @@ def _share_token(url: str) -> str:
     return parts[-1] if parts[-2] == "s" else parts[-2]
 
 
+@pytest.mark.parametrize("target", ["html", "pdf"])
+def test_checklist_exports_status(target: str) -> None:
+    block = {
+        "type": "checklist",
+        "run": "done",
+        "items": [{"title": "Check", "id": "a"}, {"title": "Ship", "id": "b", "checked": True}],
+    }
+    markup = render_standalone_html(_row(rich_payload={"blocks": [block]}), render_target=target)
+    assert 'aria-checked="true"' in markup and 'aria-checked="false"' in markup
+    assert 'type="checkbox"' not in markup
+
+
 def _row(**overrides: object) -> SimpleNamespace:
     values = {
         "deliverable_id": "dlv_render",
@@ -280,7 +292,9 @@ def test_static_export_formats_units_footers_metric_tone_and_chart_provenance() 
     assert "750.000\u00a0Kč" in disclosure.get_text()
     assert "75\u00a0%" in disclosure.get_text()
     # Provenance closes the data table inside the disclosure.
-    assert disclosure.find_all(recursive=False)[-1].get_text().startswith("Source: Účetnictví")
+    assert disclosure.find_all(recursive=False)[-1].get_text() == (
+        "Zdroj: Účetnictví · Aktualizováno: 2026-11-26"
+    )
 
 
 @pytest.mark.parametrize("split_blocks", [False, True])
@@ -2351,6 +2365,17 @@ def test_standalone_html_renders_scalar_metric_values(value: object, expected: s
     assert f'<p class="metric-value">{expected}</p>' in rendered
 
 
+@pytest.mark.parametrize("target", ["html", "pdf"])
+def test_metric_icon_replaces_label_dot(target: str) -> None:
+    metric = {"type": "metric", "label": "Launch", "value": 7, "tone": "warning"}
+    row = _row(rich_payload={"blocks": [dict(metric, icon="flag", icon_label="Goal"), metric]})
+    soup = BeautifulSoup(render_standalone_html(row, render_target=target), "html.parser")
+    marked, plain = soup.select(".metric-label")
+    assert marked.select_one('.layout-tile.tone-warning[aria-label="Goal"]').text == "⚑"
+    assert marked.select_one(".tone-marker")
+    assert not plain.select_one(".layout-tile")
+
+
 def test_standalone_html_renders_metric_context() -> None:
     rendered = render_standalone_html(
         _row(
@@ -3901,7 +3926,7 @@ async def test_publication_theme_family_in_public_view_and_download(
         public_download = publication(
             client.get(f"/api/v1/deliverables/share/{token}/download.html")
         )
-    expected = "classic" if family == "unknown" else family
+    expected = "porcelain" if family == "unknown" else family
     for data in (private, public, download, public_download):
         assert data["themeFamily"] == expected
         assert "theme" not in data and "display" not in data and "language" not in data
@@ -3964,9 +3989,11 @@ def test_offline_publication_preserves_inert_payload_and_raw_text_boundaries(
         lambda **_kwargs: StandaloneAssetManifest(tmp_path, "renderer.js", ("renderer.css",)),
     )
     payload = {"blocks": [{"type": "markdown", "content": "</template><script>alert(1)</script>"}]}
+    interactive = dict(payload, follow_ups=[{"label": "Quiz me", "comment": "Ask a question."}])
     document = offline_deliverables.render_offline_html(
-        _row(), payload=payload, media_resolver=lambda *_args: None
+        _row(), payload=interactive, media_resolver=lambda *_args: None
     )
+    assert "follow_ups" in interactive and "Ask a question." not in document
     soup = BeautifulSoup(document, "html.parser")
     assert len(soup.select("script")) == 1
     assert len(soup.select("style")) == 1
@@ -4014,13 +4041,15 @@ async def test_single_html_preserves_evaluated_filter_blocks(
             "blocks": [block],
         }
     )
-    evaluation = SimpleNamespace(
+    from cognis.models.rich_data import DeliverableDataResponse
+
+    evaluation = DeliverableDataResponse(
+        deliverable_id="dlv_render",
         params={"rating": "Rated"},
         blocks={},
         source_vector={},
-        media_manifest={},
-        series_colors={},
-        option_labels={},
+        evaluated_at="2026-01-01T00:00:00+00:00",
+        evaluator_version="test",
     )
     monkeypatch.setattr(deliverable_routes, "_authorized_deliverable", AsyncMock(return_value=row))
     monkeypatch.setattr(

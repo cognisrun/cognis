@@ -85,19 +85,6 @@ export function providerNotices(health: HealthResponse | null): ProviderNotice[]
   return notices;
 }
 
-export function providerNoticeOwnsSocketError(
-  code: string | undefined,
-  health: HealthResponse | null,
-): boolean {
-  if (code === 'provider_unreachable:guardrails' || code === 'provider_unreachable:memory') {
-    return true;
-  }
-  if (code !== 'provider_not_configured:llm' && code !== 'provider_error:llm') {
-    return false;
-  }
-  return providerNotices(health).some((notice) => notice.id === 'llm');
-}
-
 export function providerNoticeIssues(health: HealthResponse | null): DashboardIssue[] {
   return providerNotices(health).map((notice) => ({
     id: `provider-${notice.id}`,

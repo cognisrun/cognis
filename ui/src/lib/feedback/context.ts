@@ -5,6 +5,9 @@ import type { FeedbackSourceLayout } from './presenter-session';
 const originKey = Symbol('feedback-origin');
 const surfaceKey = Symbol('feedback-surface');
 const workspaceKey = Symbol('feedback-workspace');
+/** Only the app can load the chat transport; standalone documents use the feedback journal. */
+export const CHAT_FEEDBACK_OUTBOX = Symbol('chat-feedback-outbox');
+export type LoadFeedbackOutbox = () => Promise<typeof import('$lib/chat-v2/feedback-outbox')>;
 export interface FeedbackOriginProvider { readonly context: FeedbackContext }
 export interface FeedbackSurfaceProvider {
   readonly binding: FeedbackSurfaceBinding | null;

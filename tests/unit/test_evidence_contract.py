@@ -112,10 +112,14 @@ async def test_uncertain_write_reuses_canonical_request(method, failure):
         result = await provider.remember_evidence(body, "test-token")
         assert result.status == "replayed"
     else:
-        result = await provider.remember_user_event(body, "test-token")
+        with pytest.raises((httpx.ReadTimeout, httpx.HTTPStatusError)):
+            await provider.remember_user_event(body, "test-token")
+        # The provider never resends a token; the queue retries with a fresh one.
+        assert len(client.calls) == 1
+        result = await provider.remember_user_event(body, "fresh-token")
         assert result["status"] == "replayed"
     assert len(client.calls) == 2
-    assert client.calls[0] == client.calls[1]
+    assert client.calls[0][:2] == client.calls[1][:2]
     assert len(client.roots) == 1
 
 

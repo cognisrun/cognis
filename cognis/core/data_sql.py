@@ -6,6 +6,7 @@ import base64
 import hmac
 import json
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -22,6 +23,7 @@ from cognis.core.artifact_access import (
 from cognis.core.artifact_revisions import (
     ContentActor,
     DocumentWriteFence,
+    SaveParticipant,
     artifact_batch_receipt,
     resolve_artifact_reference,
     write_artifact_batch,
@@ -30,6 +32,12 @@ from cognis.core.binary_transfers import BinaryTransferService, TransferRejected
 from cognis.core.content_access import note_contents_access
 from cognis.core.content_projects import ContentAccess
 from cognis.core.evaluation_runtime import EvaluationError
+from cognis.core.packages.ownership import (
+    DATA_KINDS,
+    RESOURCE_OWNED_BY_APP,
+    ApplyClaim,
+    structure_owner,
+)
 from cognis.core.rich_data import data_service
 from cognis.core.workflow_step_scope import canonical_digest
 from cognis.data_sql import SQL_ERRORS, SQL_USER_ERROR
@@ -226,6 +234,158 @@ async def source_vector(
     return sources
 
 
+def _session_schema_scope(session_ref: str, lineage: str) -> str:
+    return f"sql-session-ddl:{session_ref}:{lineage}"
+
+
+async def remember_session_schema_changes(
+    factory: Any,
+    *,
+    actor: ContentActor,
+    executor_id: str,
+    call_id: str,
+    session_ref: str,
+    sql: str | list[str],
+    sources: Mapping[str, ArtifactRecordRow],
+) -> None:
+    """Record, before a session call runs, the sources whose tables or views it changes.
+
+    The session's commit publishes what its calls staged without the SQL, so its
+    publication refuses a recorded source an app owns by then (``AppDataCheck``):
+    otherwise a change staged before an app adopted the file would land after. SQL the
+    worker cannot classify counts as changing every source. A record outlives the
+    commit that published it, so a later commit of the same session after an app
+    adopted that file is refused too (open a new session).
+    """
+    try:
+        changed = await data_service(factory).schema_changes(sql)
+    except EvaluationError:
+        changed = {alias.lower() for alias in sources}
+    lineages = sorted(
+        {
+            row.lineage_id or row.artifact_id
+            for alias, row in sources.items()
+            if alias.lower() in changed
+        }
+    )
+    if not lineages:
+        return
+    async with factory() as db:
+        insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+        for lineage in lineages:
+            scope_id = _session_schema_scope(session_ref, lineage)
+            await db.execute(
+                insert(BinaryTransferScopeRow)
+                .values(
+                    scope_id=scope_id,
+                    token_hash=canonical_digest(scope_id),
+                    owner_email=actor.user_email,
+                    agent_id=actor.agent_id,
+                    conversation_id=actor.conversation_id,
+                    session_id=actor.session_id or "",
+                    call_id=call_id,
+                    tool_name="data_sql",
+                    executor_id=executor_id,
+                    state="sql_session_schema",
+                    expires_at=datetime.now(UTC),
+                )
+                .on_conflict_do_nothing(index_elements=[BinaryTransferScopeRow.scope_id])
+            )
+        await db.commit()
+
+
+@dataclass(frozen=True)
+class AppDataCheck:
+    """What a batch checked about apps' data before it ran: the lineages of its sources
+    an app owned then (their statements were classified) and the applier's claim. A
+    session's commit names its session instead: its calls recorded the sources whose
+    tables or views they changed (``remember_session_schema_changes``)."""
+
+    owned: frozenset[str]
+    apply_claim: ApplyClaim | None = None
+    session_ref: str | None = None
+
+    async def at_publication(
+        self, db: AsyncSession, sources: Mapping[str, ArtifactRecordRow], written: Any
+    ) -> None:
+        """Under the publication's lineage locks, which adoption takes too: refuse a
+        source that became an app's after the batch was classified."""
+        for alias in sorted(written):
+            lineage = sources[alias].lineage_id or sources[alias].artifact_id
+            if lineage in self.owned:
+                continue
+            if (
+                self.session_ref is not None
+                and await db.get(
+                    BinaryTransferScopeRow, _session_schema_scope(self.session_ref, lineage)
+                )
+                is None
+            ):
+                # Rows only: the session's calls changed no table or view of it.
+                continue
+            owner = await structure_owner(db, DATA_KINDS, lineage, self.apply_claim)
+            if owner is not None:
+                raise ArtifactRevisionError(
+                    RESOURCE_OWNED_BY_APP,
+                    owner.change_message,
+                    details={**owner.details, "source": alias},
+                )
+
+
+async def app_schema_refusal(
+    factory: Any,
+    sql: str | list[str],
+    sources: dict[str, ArtifactRecordRow],
+    apply_claim: ApplyClaim | None = None,
+) -> tuple[ToolResult | None, AppDataCheck]:
+    """Refuse a batch that changes the schema of an installed app's data.
+
+    Rows stay writable; tables and views of an app's data change only through its plan
+    and apply (``packages.ownership``), whose applier passes its ``apply_claim``. The
+    worker classifies the batch as ``run_statements`` does, only when a source is an
+    app's, before anything runs on either execution path. The returned check repeats
+    the ownership test when the batch publishes.
+    """
+    owners = {}
+    async with factory() as db:
+        for alias, row in sources.items():
+            owner = await structure_owner(
+                db, DATA_KINDS, row.lineage_id or row.artifact_id, apply_claim
+            )
+            if owner is not None:
+                owners[alias.lower()] = (alias, owner)
+    check = AppDataCheck(
+        frozenset(
+            sources[alias].lineage_id or sources[alias].artifact_id for alias, _ in owners.values()
+        ),
+        apply_claim,
+    )
+    if not owners:
+        return None, check
+    try:
+        changed = await data_service(factory).schema_changes(sql)
+    except EvaluationError as exc:
+        # Unclassified SQL never reaches an app's data.
+        return sql_error(str(exc), message=exc.message, fields=exc.details), check
+    for name in sorted(changed & owners.keys()):
+        alias, owner = owners[name]
+        return (
+            sql_error(
+                RESOURCE_OWNED_BY_APP,
+                message=owner.change_message,
+                fields={**owner.details, "source": alias},
+            ),
+            check,
+        )
+    return None, check
+
+
+def _revision_error(exc: ArtifactRevisionError) -> ToolResult:
+    if exc.code == RESOURCE_OWNED_BY_APP:
+        return sql_error(exc.code, message=str(exc), fields=exc.details)
+    return sql_error(exc.code, message=str(exc) if exc.code == "access_denied" else None)
+
+
 def _expected_conflicts(
     sources: dict[str, ArtifactRecordRow], expected: dict[str, str]
 ) -> dict[str, str]:
@@ -252,6 +412,9 @@ async def publish_outputs(
     session_ref: str | None = None,
     session_commit: bool = False,
     project_id: str | None = None,
+    save_purpose: str | None = None,
+    on_save: SaveParticipant | None = None,
+    app_data: AppDataCheck | None = None,
 ) -> tuple[dict[str, ArtifactRecordRow], dict[str, str]]:
     """Use one publication transaction for staged local bytes or executor receipts."""
     outputs = {
@@ -267,6 +430,8 @@ async def publish_outputs(
         )
 
     async def check(db: AsyncSession) -> dict[str, str]:
+        if app_data is not None:
+            await app_data.at_publication(db, sources, written)
         heads = {}
         for alias, base in sources.items():
             await authorized_source(db, actor, base.artifact_id, write=alias in written)
@@ -295,6 +460,8 @@ async def publish_outputs(
         session_ref=session_ref,
         session_commit=session_commit,
         project_id=project_id,
+        save_purpose=save_purpose,
+        on_save=on_save,
     )
     return result
 
@@ -312,10 +479,15 @@ async def controller_sql(
     request_digest: str | None = None,
     initiated_by: str | None = None,
     project_id: str | None = None,
+    save_purpose: str | None = None,
+    on_save: SaveParticipant | None = None,
+    apply_claim: ApplyClaim | None = None,
 ) -> ToolResult:
     """Run an executor-independent SQL call, or the artifact_read query alias.
 
     ``project_id`` is the project of a ``save_as`` output (a human actor's write).
+    ``apply_claim`` is a package applier's, the one caller that may change the schema
+    of its own app's data.
     """
     refs = arguments.get("sources", {})
     expected = arguments.get("expected", {})
@@ -352,6 +524,13 @@ async def controller_sql(
                 if arguments.get("rebase"):
                     continue
                 return sql_error("conflict", heads=heads)
+            app_data = None
+            if not read_only:
+                refusal, app_data = await app_schema_refusal(
+                    factory, arguments["sql"], bases, apply_claim
+                )
+                if refusal is not None:
+                    return refusal
             result, written, dataset = await service.sql_job(
                 bases,
                 {
@@ -380,11 +559,14 @@ async def controller_sql(
                 sources=bases,
                 written=written,
                 save=(dataset, save["format"]) if dataset is not None and save else None,
+                save_purpose=save_purpose,
+                on_save=on_save,
                 call_id=call_id,
                 digest=digest,
                 pinned=pinned,
                 fence=fence,
                 project_id=project_id,
+                app_data=app_data,
             )
             if not heads:
                 return artifact_result(result if revisions else {"revisions": {}}, revisions)
@@ -392,7 +574,7 @@ async def controller_sql(
     except EvaluationError as exc:
         return sql_error(str(exc), message=exc.message, fields=exc.details)
     except ArtifactRevisionError as exc:
-        return sql_error(exc.code, message=str(exc) if exc.code == "access_denied" else None)
+        return _revision_error(exc)
 
 
 async def recover_sql_result(
@@ -492,9 +674,15 @@ async def executor_sql(
         return sql_error("sql_invalid_expected")
 
     async def downloads(rows: dict[str, ArtifactRecordRow]) -> dict[str, Any]:
+        from cognis.core.packages.privacy import personal_setup
+
+        async with factory() as db:
+            private = {row.artifact_id for row in rows.values() if await personal_setup(db, row)}
         return {
             alias: DownloadDescriptor(
-                url=await store.async_get_public_url(row.namespace, row.object_id, row.filename),
+                url=f"transfer:{row.artifact_id}"
+                if row.artifact_id in private
+                else await store.async_get_public_url(row.namespace, row.object_id, row.filename),
                 filename=row.filename,
                 mime_type=row.mime_type,
                 size_bytes=row.size_bytes,
@@ -569,6 +757,11 @@ async def executor_sql(
             return sql_error("sql_invalid_expected")
         if not session and (heads := _expected_conflicts(bases, expected)):
             return sql_error("conflict", heads=heads)
+        app_data = None
+        if "sql" in arguments:
+            refusal, app_data = await app_schema_refusal(factory, arguments["sql"], bases)
+            if refusal is not None:
+                return refusal
         rebase = bool(arguments.get("rebase"))
         if not session:
             req["downloads"] = await downloads(bases)
@@ -578,6 +771,20 @@ async def executor_sql(
             req["session_ref"] = session_ref
             body = json.dumps([binding, session_ref, open_refs]).encode()
             session = f"{base64.urlsafe_b64encode(body).decode()}.{store.sign_sql_session(body)}"
+        if session_ref:
+            # A session's calls were checked one by one when they ran; its commit checks
+            # the sources they changed the structure of again when it publishes.
+            if "sql" in arguments and not close:
+                await remember_session_schema_changes(
+                    factory,
+                    actor=actor,
+                    executor_id=executor_id,
+                    call_id=call_id,
+                    session_ref=session_ref,
+                    sql=arguments["sql"],
+                    sources=bases,
+                )
+            app_data = AppDataCheck(frozenset(), session_ref=session_ref)
         if refs:
             field = "open" if "open" in arguments else "sources"
             sent[field] = {
@@ -680,6 +887,7 @@ async def executor_sql(
                 expected=expected if not index else None,
                 session_ref=session_ref,
                 session_commit=bool(session_ref and commit),
+                app_data=app_data,
             )
             if not heads:
                 if not revisions:
@@ -704,7 +912,7 @@ async def executor_sql(
             await execute(
                 {"session": session_ref, "close": True}, {"publication": call_id}, ".sql-revoke"
             )
-        return sql_error(exc.code, message=str(exc) if exc.code == "access_denied" else None)
+        return _revision_error(exc)
     finally:
         if reservation_id:
             async with factory() as db:

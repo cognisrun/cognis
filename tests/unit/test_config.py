@@ -5,6 +5,28 @@ from pathlib import Path
 import pytest
 
 from cognis.config import load_config
+from cognis.store.database import create_engine, pool_snapshot
+
+
+async def test_database_pool_follows_configured_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("COGNIS_DB_POOL_SIZE", "4")
+    monkeypatch.setenv("COGNIS_DB_MAX_OVERFLOW", "5")
+    config = load_config()
+
+    engine = create_engine(
+        "postgresql+asyncpg://cognis@db.example.org/cognis",
+        pool_size=config.db_pool_size,
+        max_overflow=config.db_max_overflow,
+    )
+    try:
+        assert (config.db_pool_size, config.db_max_overflow) == (4, 5)
+        assert pool_snapshot(engine)["size"] == 4
+    finally:
+        await engine.dispose()
+
+    monkeypatch.setenv("COGNIS_DB_POOL_SIZE", "0")
+    with pytest.raises(ValueError, match="COGNIS_DB_POOL_SIZE"):
+        load_config()
 
 
 def test_load_config_defaults(monkeypatch: object, tmp_path: Path) -> None:

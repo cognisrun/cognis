@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from cognis.api.models import CreateScheduleRequest
 from cognis.api.serializers import agent_to_response
 from cognis.core.agent_profiles import resolve_agent_profile
+from cognis.core.packages.ownership import ApplyClaim, OwnedByAppError, structure_owner
 from cognis.models.agent import AgentDefinition
 from cognis.models.workflow import CompletionDeliveryPolicy
 from cognis.store.queries import create_schedule, get_agent, get_schedule
@@ -22,6 +23,61 @@ _TIMING_FIELDS = frozenset(
     {"schedule_type", "cron_expr", "interval_seconds", "one_shot_at", "timezone", "enabled"}
 )
 _LINEAGE_ID = re.compile(r"(art|dlv)_[0-9a-f]{32}")
+# What may change on an installed app's schedule outside its plan: whether it runs, and
+# the bookkeeping and provenance every edit writes.
+_OPERATIONAL_FIELDS = frozenset(
+    {
+        "enabled",
+        "disabled_reason",
+        "consecutive_errors",
+        "consecutive_check_errors",
+        "next_fire_at",
+        "creation_origin",
+        "configured_by_agent_id",
+    }
+)
+
+
+async def refuse_app_schedule_change(
+    db: Any,
+    existing: Any,
+    fields: dict[str, Any] | None,
+    apply_claim: ApplyClaim | None = None,
+) -> None:
+    """Refuse a change of an installed app's schedule other than pausing or resuming it.
+
+    ``fields`` are the edit (None: deleting the schedule). Only the app's applier, with
+    its ``apply_claim``, changes its definition (cron, workflow, inputs, delivery) or
+    deletes it (``packages.ownership``). The schedule row is locked and read again
+    first, and the edit compared with that row, not with what the caller read: adopting
+    a schedule locks it too, so the check and an adoption never both commit unseen.
+    """
+    import sqlalchemy as sa
+
+    from cognis.store.models import Schedule
+
+    current = await db.scalar(
+        sa.select(Schedule)
+        .where(Schedule.schedule_id == existing.schedule_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if current is None:
+        return
+
+    def differs(name: str, value: Any) -> bool:
+        before = getattr(current, name, None)
+        if name == "trigger_lineages":
+            return list(before or []) != list(value or [])
+        return bool(before != value)
+
+    if fields is not None and not any(
+        differs(name, value) for name, value in fields.items() if name not in _OPERATIONAL_FIELDS
+    ):
+        return
+    owner = await structure_owner(db, ("schedule",), current.schedule_id, apply_claim)
+    if owner is not None:
+        raise OwnedByAppError(owner)
 
 
 def timing_changed(existing: Any, fields: dict[str, Any]) -> bool:
@@ -147,15 +203,21 @@ async def validated_trigger_lineages(
 
 
 async def write_schedule_update(
-    db: Any, existing: Any, fields: dict[str, Any], *, owner_email: str
+    db: Any,
+    existing: Any,
+    fields: dict[str, Any],
+    *,
+    owner_email: str,
+    apply_claim: ApplyClaim | None = None,
 ) -> Any:
     """Write one validated edit of ``existing`` in the caller's transaction.
 
     Adds what the edit implies: validated trigger lineages, the disabled
     bookkeeping of an enable or disable, a cleared agent profile when the agent
     changes without one, and the next fire when the timing changes. Raises
-    ``ValueError`` for an invalid edit. The caller commits, then calls
-    :func:`schedule_update_committed`.
+    ``ValueError`` for an invalid edit, ``OwnedByAppError`` for an installed app's
+    schedule (only turning it on or off is allowed without its ``apply_claim``). The
+    caller commits, then calls :func:`schedule_update_committed`.
     """
     from cognis.store.queries import update_schedule
 
@@ -178,6 +240,8 @@ async def write_schedule_update(
         fields["agent_profile_id"] = None
     if timing_changed(existing, fields):
         fields["next_fire_at"] = next_fire_for_update(existing, fields)
+    # What will be written, implied fields included.
+    await refuse_app_schedule_change(db, existing, fields, apply_claim)
     return await update_schedule(db, existing.schedule_id, **fields)
 
 
@@ -211,6 +275,7 @@ async def update_user_schedule(
     schedule_id: str,
     prepare: Callable[[Any, Any], Awaitable[dict[str, Any]]],
     fence: Callable[[Any], Awaitable[None]] | None = None,
+    apply_claim: ApplyClaim | None = None,
 ) -> Any:
     """Update one of the owner's schedules under its row lock.
 
@@ -236,7 +301,9 @@ async def update_user_schedule(
         if existing is None or existing.created_by != owner_email:
             raise LookupError("Schedule not found")
         fields = await prepare(db, existing)
-        row = await write_schedule_update(db, existing, fields, owner_email=owner_email)
+        row = await write_schedule_update(
+            db, existing, fields, owner_email=owner_email, apply_claim=apply_claim
+        )
         await db.commit()
     await schedule_update_committed(
         scheduler=scheduler,
@@ -257,12 +324,14 @@ async def delete_user_schedule(
     schedule_id: str,
     check: Callable[[Any, Any], Awaitable[None]] | None = None,
     fence: Callable[[Any], Awaitable[None]] | None = None,
+    apply_claim: ApplyClaim | None = None,
 ) -> None:
     """Delete one of the owner's schedules.
 
     ``fence(db)`` runs first in the delete's transaction, before the row is
     locked; ``check(db, row)`` runs on the locked row before it goes. Either may
-    raise to keep it. Raises ``LookupError`` when the owner has no such schedule.
+    raise to keep it. Raises ``LookupError`` when the owner has no such schedule,
+    ``OwnedByAppError`` for an installed app's schedule without its ``apply_claim``.
     Running tasks of the schedule finish on their own.
     """
     import sqlalchemy as sa
@@ -281,6 +350,7 @@ async def delete_user_schedule(
         )
         if existing is None or existing.created_by != owner_email:
             raise LookupError("Schedule not found")
+        await refuse_app_schedule_change(db, existing, None, apply_claim)
         if check is not None:
             await check(db, existing)
         await delete_schedule(db, schedule_id)

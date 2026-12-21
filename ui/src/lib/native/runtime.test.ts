@@ -6,26 +6,9 @@ const stores = vi.hoisted(() => ({ callbacks: [] as Array<() => void> }));
 vi.mock('./notifications', () => ({ installResidentNotifications: () => ({ review: vi.fn(), stop: vi.fn() }) }));
 vi.mock('./catalogue', () => ({ installAgentCatalogue: () => () => {}, nativeAgents: writable([]), nativeAgentsReady: writable(false) }));
 const authStore = writable<AuthState>({ status: 'anonymous', initialized: true, user: null, expiresAt: null, error: null });
-const workspace = writable<{
-  owner: string | null;
-  entries: Array<{ window: { entityId: string; agentId: string; title: string } }>;
-  agents: Array<{ agentId: string; homeConversationId?: string }>;
-}>({ owner: null, entries: [], agents: [] });
-const agents = writable([]);
-const conversations = writable({});
-const background = writable([]);
 const socket = writable({ status: 'idle' });
 vi.mock('$lib/stores/auth', () => ({ auth: { subscribe: (...args: Parameters<typeof authStore.subscribe>) => authStore.subscribe(...args) } }));
 vi.mock('$lib/ws/client', () => ({ wsState: { subscribe: (...args: Parameters<typeof socket.subscribe>) => socket.subscribe(...args) }, wsClient: { reconnectNow: vi.fn() } }));
-vi.mock('$lib/dashboard/conversation-workspace', () => ({
-  conversationWorkspace: { subscribe: (...args: Parameters<typeof workspace.subscribe>) => workspace.subscribe(...args), snapshot: () => get(workspace) },
-  retainedConversationId: (window: { entityId: string }) => window.entityId
-}));
-vi.mock('$lib/dashboard/conversation-workspace-runtime', () => ({
-  pinnedAgents: { subscribe: (...args: Parameters<typeof agents.subscribe>) => agents.subscribe(...args) },
-  pinnedConversations: { subscribe: (...args: Parameters<typeof conversations.subscribe>) => conversations.subscribe(...args) },
-  pinnedBackgroundWork: { subscribe: (...args: Parameters<typeof background.subscribe>) => background.subscribe(...args) }
-}));
 import { installNativeRuntime } from './runtime';
 import { wsClient } from '$lib/ws/client';
 import { nativeComposerFocus, forwardNativeReference } from './host';
@@ -38,7 +21,6 @@ afterEach(() => {
   nativeAgentsReady.set(false);
   delete window.__cognisNative;
   delete window.webkit;
-  workspace.set({ owner: null, entries: [], agents: [] });
   authStore.set({ status: 'anonymous', initialized: true, user: null, expiresAt: null, error: null });
   vi.useRealTimers();
   document.getElementById('appearance-test-palette')?.remove();
@@ -65,7 +47,7 @@ describe('native runtime lifecycle', () => {
       expect(forwardNativeReference(new URL(path, window.location.origin))).toBe(false);
     }
   });
-  it('keeps panel targets pending until both catalogue and owner workspace hydrate', async () => {
+  it('reports the agents ready only once the catalogue has loaded', async () => {
     vi.useFakeTimers();
     window.__cognisNative = { version: 1, generation, server: window.location.origin };
     const send = vi.fn();
@@ -73,15 +55,12 @@ describe('native runtime lifecycle', () => {
     stores.callbacks.push(installNativeRuntime(vi.fn().mockResolvedValue(undefined)));
     authStore.set({ status: 'authenticated', user: { email: 'alice@example.com' } } as AuthState);
     const latest = () => send.mock.calls.map(([message]) => message)
-      .filter((message) => message.type === 'snapshot').at(-1).payload.panelTargets;
+      .filter((message) => message.type === 'snapshot').at(-1).payload.agentsReady;
     await vi.advanceTimersByTimeAsync(0);
-    expect(latest().ready).toBe(false);
+    expect(latest()).toBe(false);
     nativeAgentsReady.set(true);
     await vi.advanceTimersByTimeAsync(0);
-    expect(latest().ready).toBe(false);
-    workspace.set({ owner: 'alice@example.com', entries: [], agents: [{ agentId: 'agent_a' }] });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(latest()).toEqual({ ready: true, pinnedAgents: ['agent_a'] });
+    expect(latest()).toBe(true);
   });
   it('accepts composer focus only on the pinned surface and current generation', () => {
     window.__cognisNative = { version: 1, generation, server: window.location.origin, surface: 'pinned' };
@@ -125,6 +104,35 @@ describe('native runtime lifecycle', () => {
     await Promise.resolve();
     expect(send.mock.calls.filter(([message]) => message.type === 'appearance')).toHaveLength(count);
   });
+  it('gives the title bar the top colour of the document, after the app appearance', async () => {
+    window.__cognisNative = { version: 1, generation, server: window.location.origin };
+    const send = vi.fn();
+    window.webkit = { messageHandlers: { cognis: { postMessage: send } } };
+    const style = document.createElement('style');
+    style.id = 'appearance-test-palette';
+    style.textContent = ':root { --app-chrome-bg: #edf2f5; color-scheme: light; } :root[data-resolved-theme="dark"] { --app-chrome-bg: #07111a; color-scheme: dark; }';
+    document.head.appendChild(style);
+    const html = document.documentElement;
+    const titleBar = () => send.mock.calls.map(([message]) => message)
+      .filter(message => message.type === 'appearance' || message.type === 'top-chrome')
+      .map(message => `${message.type} ${message.payload.background}`);
+    const stop = installNativeRuntime(vi.fn().mockResolvedValue(undefined));
+    stores.callbacks.push(stop);
+    // The appearance paints the title bar with the app colour.
+    expect(titleBar()).toEqual(['appearance #edf2f5']);
+    // An app band opens: the title bar takes the colour at its top edge.
+    html.style.setProperty('--app-top-chrome-bg', '#c2410c');
+    await Promise.resolve();
+    // The app appearance changes underneath: it repaints the title bar, so the band colour follows it again.
+    html.dataset.resolvedTheme = 'dark';
+    await Promise.resolve();
+    // The band closes: the app colour.
+    html.style.removeProperty('--app-top-chrome-bg');
+    await Promise.resolve();
+    expect(titleBar()).toEqual(['appearance #edf2f5', 'top-chrome #c2410c', 'appearance #07111a', 'top-chrome #c2410c', 'top-chrome #07111a']);
+    stop();
+    delete html.dataset.resolvedTheme;
+  });
   it('publishes updated literal chrome for a same-mode family change', async () => {
     window.__cognisNative = { version: 1, generation, server: window.location.origin };
     const send = vi.fn();
@@ -143,32 +151,6 @@ describe('native runtime lifecycle', () => {
     }));
     stop();
     delete document.documentElement.dataset.themeFamily;
-  });
-
-  it('projects resolved agent homes once from the current web owner and ignores unresolved pins', async () => {
-    vi.useFakeTimers();
-    window.__cognisNative = { version: 1, generation, server: window.location.origin };
-    const send = vi.fn();
-    window.webkit = { messageHandlers: { cognis: { postMessage: send } } };
-    const email = 'mac-companion@cognis.test';
-    authStore.set({ status: 'authenticated', initialized: true,
-      user: { email } as AuthState['user'], expiresAt: null, error: null });
-    workspace.set({ owner: email, entries: [],
-      agents: [{ agentId: 'agent_mac', homeConversationId: 'conv_mac' }, { agentId: 'agent_unresolved' }] });
-    stores.callbacks.push(installNativeRuntime(vi.fn().mockResolvedValue(undefined)));
-    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
-      type: 'snapshot', payload: expect.objectContaining({
-        pins: [expect.objectContaining({ conversationId: 'conv_mac', agentId: 'agent_mac' })]
-      })
-    }));
-    workspace.update((state) => ({ ...state, entries: [{
-      window: { entityId: 'conv_mac', agentId: 'agent_mac', title: 'Retained conversation' }
-    }] }));
-    await vi.runAllTimersAsync();
-    expect(send.mock.lastCall?.[0].payload.pins).toHaveLength(1);
-    workspace.update((state) => ({ ...state, owner: 'other@cognis.test' }));
-    await vi.runAllTimersAsync();
-    expect(send.mock.lastCall?.[0].payload.pins).toEqual([]);
   });
 
   it('fences commands by generation and removes listeners on unmount', async () => {
@@ -205,7 +187,7 @@ describe('native runtime lifecycle', () => {
     send.mockClear();
     authStore.set({ ...state, status: 'anonymous', user: null });
     expect(send).toHaveBeenCalledWith(expect.objectContaining({
-      type: 'snapshot', payload: expect.objectContaining({ authenticated: false, pins: [] })
+      type: 'snapshot', payload: expect.objectContaining({ authenticated: false, agents: [] })
     }));
   });
   it('uses the existing socket owner on wake and rejects stale/offline wake commands', () => {

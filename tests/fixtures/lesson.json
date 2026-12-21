@@ -1,0 +1,13 @@
+{
+  "type":"explainer","audience":"elementary","language":"cs","title":"Proč svítí žárovka?",
+  "blocks":[
+    {"type":"markdown","content":"Vypínač v baterce je jako branka. Co se stane, když ji otevřeš?"},
+    {"type":"model","version":1,"title":"Zkus vypínač","parameters":{"name":"circuit","simple":true},"description":"Drát spojuje oba konce baterie přes vypínač a žárovku.","change_description":"Teď žárovka svítí. Když cestu přerušíš, zhasne. Zkus ji zase spojit."},
+    {"type":"steps","items":[{"title":"Spojená cesta","content":"Baterie dodává energii. Proud teče dokola. Vlákno žárovky se zahřeje a svítí."},{"title":"Mezera","content":"Vypínač oddělí dva kousky kovu. Proud už nemá kudy téct."}]},
+    {"type":"markdown","role":"example","content":"**Co když přerušíš cestu za žárovkou?** I tam stačí jediná mezera. Proud potřebuje celý okruh."},
+    {"type":"quiz","title":"Co myslíš?","id":"check","questions":[{"id":"lamp","kind":"single","prompt":"Jeden drát se uvolnil. Co pomůže?","options":[{"id":"a","label":"Znovu spojit drát."},{"id":"b","label":"Přidat další mezeru."}],"solution":{"answer":"a","explanation":"Když se cesta zase spojí, proud může téct."}}]},
+    {"type":"section","title":"Co dál?","blocks":[{"type":"markdown","content":"Co se stane, když do cesty přidáš druhou žárovku?"},{"type":"source_list","title":"Pro rodiče"}]}
+  ],
+  "sources":[{"id":"lab","title":"PhET · Stavba elektrických obvodů","url":"https://phet.colorado.edu/cs/simulations/circuit-construction-kit-dc"}],
+  "follow_ups":[{"label":"Ještě jednodušeji","comment":"Vysvětli mi to jednodušeji."},{"label":"Více do hloubky","comment":"Jak baterie dodává energii?"},{"label":"Vyzkoušej mě","comment":"Dej mi novou otázku bez řešení."},{"label":"Jiný příklad","comment":"Ukaž mi jiný příklad."}]
+}

@@ -7,7 +7,6 @@
   import { goto, afterNavigate, beforeNavigate } from '$app/navigation';
   import { installNativeRuntime } from '$lib/native/runtime';
   import { isNativeHost, isWorkspaceReplica, postNative, forwardNativeReference } from '$lib/native/host';
-  import { startConversationWorkspace } from '$lib/dashboard/conversation-workspace-runtime';
   import { auth } from '$lib/stores/auth';
   import { startUserPreferences } from '$lib/stores/userPreferences';
   import { startAppearance } from '$lib/theme/appearance';
@@ -17,15 +16,21 @@
   import { installOfflineSession } from '$lib/offline/session';
 
   import PwaBanner from '$lib/components/PwaBanner.svelte';
+  import AppScreenBoundary from '$lib/components/AppScreenBoundary.svelte';
   import { installSelectionCopy } from '$lib/selection-copy';
   import { installFind, invalidateFindContext } from '$lib/find';
   import { installLazyCodeHighlighting } from '$lib/syntax/lazy-highlight';
   import { registerServiceWorker } from '$lib/stores/pwa';
+  import { provideCognisRefElement } from '$lib/cognis-ref';
+  // Every page of the app, including native pinned chats, shows IDs in Markdown as chips; the
+  // account-less standalone export (its own entry) keeps them as written.
+  provideCognisRefElement(() => import('$lib/cognis-ref-element'));
   // Subscribe so visualViewport-backed CSS vars are published as soon as
   // the shell mounts.
   import { viewportMetrics } from '$lib/stores/viewport';
 
   let { children }: { children: Snippet } = $props();
+  setContext('reader-app-icon', () => import('$lib/components/rich/RichAppIcon.svelte'));
   setContext<DocumentWatcher>(DOCUMENT_WATCH, (viewId, id, mode, changed, accessorConversationId) => {
     const unsubscribe = wsClient.subscribe(event => {
       if (event.type === 'document_changed' && event.view_id === viewId) changed(event);
@@ -61,17 +66,6 @@
     const stopNative = installNativeRuntime(goto);
     const stopPreferences = startUserPreferences();
     const stopInbox = isNativeHost() && !isWorkspaceReplica() ? startInbox() : () => {};
-    // Native main and pinned entrypoints share one authenticated runtime lifetime.
-    const stopWorkspace = isNativeHost() ? startConversationWorkspace() : () => {};
-    // Only the native app has a workspace bridge, so web pages never load it. It starts once the
-    // user is authenticated and replicas keep announcing themselves, so a later start is safe.
-    let stopWorkspaceBridge = () => {};
-    let disposed = false;
-    if (isNativeHost()) {
-      void import('$lib/native/workspace-runtime').then(({ installWorkspaceBridge }) => {
-        if (!disposed) stopWorkspaceBridge = installWorkspaceBridge();
-      });
-    }
     const stopAuth = isNativeHost() ? auth.subscribe((state) => {
       if (state.status === 'authenticated' && !isWorkspaceReplica()) wsClient.connect();
       else if (state.status === 'anonymous') wsClient.disconnect();
@@ -86,10 +80,8 @@
       stopNative();
       stopPreferences();
       stopAppearance();
-      disposed = true;
-      stopWorkspaceBridge();
       stopInbox();
-      stopAuth(); stopWorkspace();
+      stopAuth();
       if (isNativeHost()) wsClient.disconnect();
       uninstallSelectionCopy();
       uninstallFind();
@@ -101,4 +93,4 @@
 </script>
 
 {#if !isNativeHost() && !publicFeedback}<PwaBanner />{/if}
-{@render children()}
+<AppScreenBoundary>{@render children()}</AppScreenBoundary>

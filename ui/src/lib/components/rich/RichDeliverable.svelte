@@ -10,7 +10,8 @@
   import type { Snippet } from 'svelte';
   import { renderInlineMarkdown, renderMarkdown } from '$lib/markdown';
   import { portal } from '$lib/actions/portal';
-  import { getHostedWindow } from '../document/hosted-window';
+  import { get, readable } from 'svelte/store';
+  import { dockHostedPanel, getHostedWindow, releaseHostedPanel } from '../document/hosted-window';
   import { isTopOverlay, registerOverlay } from '$lib/stores/overlays';
   import {
     blockTitle,
@@ -24,11 +25,19 @@
     richFilterParams,
     richUsesCustomSourceArtifact,
     richHasBlock,
+    repeatedPageId,
     type RichMediaUrlFor,
+    type RichPage,
+    type RichPageTab,
   } from '$lib/rich-deliverable';
   import RichBlockList from './RichBlockList.svelte';
+  import { editionStamp } from './edition';
   import { lightboxOwner } from './lightbox';
   import FeedbackWorkspace from '../feedback/FeedbackWorkspace.svelte';
+  let FollowUps: typeof import('./RichFollowUps.svelte').default | null = null;
+  $: if (!exportMode && (liveRevisionId || instanceId).startsWith('dlv_') && !FollowUps) {
+    void import('./RichFollowUps.svelte').then(module => { FollowUps = module.default; });
+  }
   // Loaded after startup so the standalone viewer's initial bundle stays within budget.
   let FeedbackIndicator: typeof import('../feedback/FeedbackIndicator.svelte').default | null = null;
   void import('../feedback/FeedbackIndicator.svelte').then((module) => { FeedbackIndicator = module.default; });
@@ -38,7 +47,6 @@
   import { getContentsBridge } from '../document/toolbar-bridge';
   import { chosenPanel, rememberPanel } from '../document/panel-preferences';
   import { provideTitleIcon } from './title-icon';
-  import { adoptReaderChrome } from './reader-chrome';
   import RichTitleLead from './RichTitleLead.svelte';
   import DeliverableIcon from '../DeliverableIcon.svelte';
   import Newspaper from 'lucide-svelte/icons/newspaper';
@@ -148,11 +156,41 @@
   $: viewerContext.mapTileUrl = mapTileUrl;
   let pageHash = typeof window === 'undefined' ? '' : window.location.hash.slice(1);
   let selectedPage = '';
-  $: pages = normalized.pages ?? [];
+  /** A tab of a repeated page: the page it repeats and the param value it selects. */
+  type ShownPage = RichPage & { repeatOf?: { page: string; param: string; value: string } };
+  // The last tabs the data named: a reload that clears the result keeps the reader's tab.
+  let pageTabs: Record<string, RichPageTab[]> = {};
+  $: if ($liveState.result?.page_tabs) pageTabs = $liveState.result.page_tabs;
+  $: pages = (normalized.pages ?? []).flatMap((page): ShownPage[] => {
+    if (page.repeat) {
+      const { param } = page.repeat;
+      return (pageTabs[page.id] ?? []).map(tab => ({
+        ...page, id: repeatedPageId(page.id, tab.value), title: tab.label,
+        repeatOf: { page: page.id, param, value: tab.value },
+      }));
+    }
+    return !page.when || $liveState.result?.page_visibility?.[page.id] === true ? [page] : [];
+  });
+  /** The defined page the shown one is (a repeated page for its tabs): the page the data loads for. */
+  // A function, not a reactive value: the data controller reads it in the same call that changes the page.
+  function definitionOf(id: string): string {
+    return pages.find(page => page.id === id)?.repeatOf?.page ?? id;
+  }
+  /** The tab of a repeated page for a param value: the given one, else the current selection, else its first tab. */
+  function repeatedTarget(id: string, values?: Record<string, unknown>): string {
+    const rule = normalized.pages?.find(page => page.id === id)?.repeat;
+    if (!rule) return id;
+    const tabs = pages.filter(page => page.repeatOf?.page === id);
+    const wanted = values && rule.param in values ? values[rule.param]
+      : ($liveState.result?.params ?? $liveState.params)[rule.param];
+    return (tabs.find(page => page.repeatOf?.value === String(wanted)) ?? tabs[0])?.id ?? id;
+  }
   $: {
-    const linked = pages.find(page => page.id === pageHash);
+    // A link may name a repeated page itself: it opens the tab of the current value.
+    const linked = pages.find(page => page.id === pageHash) ?? pages.find(page => page.id === repeatedTarget(pageHash));
     if (linked) selectedPage = linked.id;
-    else if (!pageHash || !pages.some(page => page.id === selectedPage)) selectedPage = pages[0]?.id ?? '';
+    else if (!pageHash || normalized.pages?.some(page => page.id === pageHash) ||
+      !pages.some(page => page.id === selectedPage)) selectedPage = pages[0]?.id ?? '';
   }
   /**
    * Where the inline card's sticky page bar would sit unstuck, relative to the visible top of its scroller. Only the
@@ -202,8 +240,22 @@
    * the reader's own scroller returns to the top of the document, instantly with reduced motion, and focus moves to
    * the new page's heading.
    */
-  async function showPage() {
+  async function showPage(top?: number) {
     await tick();
+    if (top !== undefined) {
+      const current = selectedPage;
+      const restore = () => {
+        if (selectedPage !== current || !root?.isConnected) return;
+        const panel = document.getElementById(`${instanceNamespace}-pages-panel-${current}`);
+        const scroller = scrollingAncestor(panel ?? (fullOpen ? modalPanel : root));
+        (scroller ?? window).scrollTo({ top, behavior: 'instant' });
+        if (Math.abs((scroller?.scrollTop ?? window.scrollY) - top) > 1 && attempts-- > 0) requestAnimationFrame(restore);
+      };
+      let attempts = 60;
+      requestAnimationFrame(restore);
+      focusPageHeading();
+      return;
+    }
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     const behavior: ScrollBehavior = reduced ? 'auto' : 'smooth';
     if (!headerView) { scrollToPageTop(behavior); return; }
@@ -211,14 +263,37 @@
     (scrollingAncestor(panel ?? (fullOpen ? modalPanel : root)) ?? window).scrollTo({ top: 0, behavior });
     focusPageHeading();
   }
+  let pageMotion: Animation | undefined;
+  let historyIndex = 0;
+  async function movePage(offset: number) {
+    historyIndex = history.state?.richIndex ?? 0;
+    pageMotion?.cancel();
+    if (exportMode || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+    await tick();
+    const panel = document.getElementById(`${instanceNamespace}-pages-panel-${selectedPage}`);
+    pageMotion = panel?.animate?.([
+      { opacity: 0.25, transform: `translateX(${offset}px)` },
+      { opacity: 1, transform: 'translateX(0px)' },
+    ], { duration: Math.abs(offset) === 6 ? 160 : 225, easing: 'ease-out' });
+  }
   onMount(() => {
-    const changed = () => {
+    historyIndex = history.state?.richIndex ?? 0;
+    const changed = (event?: Event) => {
       const next = window.location.hash.slice(1);
       // No hash means the first page (Back to where the document opened).
       const target = (pages.find(page => page.id === next) ?? (next ? undefined : pages[0]))?.id;
       const turnsPage = !!target && target !== selectedPage;
       pageHash = next;
-      if (turnsPage) void showPage();
+      // A link to a repeated page's tab (not a history step, which restores its values itself) selects its value.
+      const tab = pages.find(page => page.id === target)?.repeatOf;
+      if (event?.type === 'hashchange' && tab && String($liveState.params[tab.param]) !== tab.value) {
+        live.changeMany?.({ [tab.param]: tab.value });
+      }
+      const index = history.state?.richIndex ?? 0;
+      if (event?.type === 'popstate' && index !== historyIndex && (turnsPage || history.state?.richOwner)) {
+        void movePage(index < historyIndex ? -32 : 32);
+      }
+      if (turnsPage) void showPage(history.state?.richTop);
     };
     changed();
     window.addEventListener('hashchange', changed);
@@ -233,15 +308,46 @@
     selectedPage = id;
     const url = new URL(window.location.href);
     url.hash = id;
-    history.pushState(history.state, '', url);
+    history.pushState({ ...history.state, richTop: undefined, richIndex: historyIndex + 1 }, '', url);
     pageHash = id;
+    void movePage(6);
   }
   function choosePage(id: string) {
     if (id === selectedPage) return;
+    // A repeated page's tab selects its value as well.
+    const tab = pages.find(page => page.id === id)?.repeatOf;
+    if (tab) return viewerContext.openPage?.(tab.page, { [tab.param]: tab.value });
     selectPage(id);
     void showPage();
   }
-  viewerContext.openPage = (id) => { if (pages.some(page => page.id === id)) choosePage(id); };
+  /**
+   * The reader changed a repeated page's param another way (a picker, an action): the tab follows the value.
+   * Only a change of the params moves the tab; a tab or a history step changes both together.
+   */
+  let followedParams: Record<string, unknown> | undefined;
+  $: followRepeatedParam($liveState.params);
+  function followRepeatedParam(params: Record<string, unknown>) {
+    if (params === followedParams) return;
+    followedParams = params;
+    const tab = pages.find(page => page.id === selectedPage)?.repeatOf;
+    if (!tab || params[tab.param] === undefined || String(params[tab.param]) === tab.value) return;
+    const target = repeatedPageId(tab.page, String(params[tab.param]));
+    if (!pages.some(page => page.id === target)) return;
+    pageHash = selectedPage = target;
+    const url = new URL(window.location.href);
+    url.hash = target;
+    history.replaceState(history.state, '', url);
+  }
+  viewerContext.openPage = (requested, values) => {
+    const id = repeatedTarget(requested, values);
+    if (!pages.some(page => page.id === id)) return;
+    if (!values) return choosePage(id);
+    const panel = document.getElementById(`${instanceNamespace}-pages-panel-${selectedPage}`);
+    const top = scrollingAncestor(panel ?? (fullOpen ? modalPanel : root))?.scrollTop ?? window.scrollY;
+    pageHash = selectedPage = id;
+    live.changeMany?.(values, { page: id, top });
+    void showPage();
+  };
   const live = createLiveContext(normalizeRichDeliverable(payload).params);
   const liveState = live.state;
   let actionOverlayHost: HTMLDivElement | null = null;
@@ -319,7 +425,8 @@
           definition: (value, revisionId) => { livePayload = value; liveRevisionId = revisionId; },
           // A followed revision shows once the renderers it adds are loaded.
           prepareDefinition: (value) => pendingSpecializedBlocks(value),
-          page: () => selectedPage,
+          page: () => definitionOf(selectedPage),
+          onStep: () => void movePage(32),
           client: dataClient,
           actionsChanged: () => { void actions.runtime?.reload(); },
           accessorConversationId,
@@ -335,7 +442,7 @@
   $: showLivePage(selectedPage);
   function showLivePage(_page: string) { live.showPage?.(); }
   const publicationContext = createPublicationContext();
-  $: normalizedPayload = normalizeRichDeliverable(annotateRichPayload(applyEvaluation(livePayload ?? payload, $liveState.result, $liveState.error)));
+  $: normalizedPayload = normalizeRichDeliverable(annotateRichPayload(applyEvaluation(livePayload ?? payload, $liveState.result, $liveState.error, $liveState.ended)));
   // A result for another revision than the shown one retires that revision's custom views
   // for good, mounted or not (blocks/CustomBlock.svelte reads it).
   $: if ($liveState.result && $liveState.result.deliverable_id !== (liveRevisionId || instanceId)) {
@@ -361,7 +468,19 @@
   $: authorizedMediaUrlFor = (mediaKey: string) =>
     normalizedPayload.media_manifest?.[mediaKey] ? mediaUrlFor(mediaKey, liveRevisionId || undefined) : '';
   $: normalized = resolveRichMedia(normalizedPayload, authorizedMediaUrlFor);
-  $: pageBlocks = pages.find(page => page.id === selectedPage)?.blocks ?? normalized.blocks;
+  $: pageBlocks = (pages.find(page => page.id === selectedPage)?.blocks ?? normalized.blocks)
+    .map((block, index) => block.type === 'custom' && block.retain === true ? { ...block, __slot: index } : block)
+    .filter((block, index) => {
+    const rule = block.when as { param: string; equals: unknown } | { query: string } | undefined;
+    if (!rule) return true;
+    if ('query' in rule) {
+      const root = pages.length ? `$.pages[${pages.findIndex(page => page.id === selectedPage)}].blocks` : '$.blocks';
+      return $liveState.result?.block_visibility?.[`${root}[${index}]`] === true;
+    }
+    const def = $liveState.definitions[rule.param];
+    return ($liveState.params[rule.param] ?? def?.default ??
+      (def?.type === 'enum' && Array.isArray(def.options) ? def.options[0] : undefined)) === rule.equals;
+  });
   $: paged = pages.length > 0;
   // A paged document has one header, shown above the page bar on every page. It is the first
   // block of the first page when that block owns the identity (hero, dashboard section header or
@@ -375,6 +494,8 @@
   $: live.filterParams.set(richFilterParams(viewBlocks));
   $: metadata = normalized.metadata;
   $: presentation = richPresentation(metadata);
+  $: stamp = metadata.pulse_version === 3
+    ? editionStamp(metadata.edition_at, normalizedPayload?.number_format?.locale) : '';
   $: density = richDensity(metadata, viewBlocks);
   $: canvas = richCanvas(metadata);
   // Payload-level `title` is only a fallback for payloads authored with the
@@ -456,6 +577,47 @@
     ? { ...block, __document_heading_level: documentHeadingLevel, ...(heroOwnsIdentity ? { __publication_anchor: `${pageNamespace}-overview` } : {}) }
     : block);
   $: publicationContext.set(buildCitationRegistry(viewBlocks, normalized.sources, pageNamespace));
+
+  // Keep mounted views at stable DOM positions: moving even a keyed iframe reloads it.
+  type RichBlock = Record<string, unknown>;
+  type Slot = { key: string; blocks: RichBlock[]; active: boolean; last: number; order: number };
+  let slots: Slot[] = [];
+  let generation = 0;
+  function panels(blocks: RichBlock[], page: string, revision: string) {
+    const active = new Map<string, RichBlock[]>();
+    let group: RichBlock[] = [];
+    for (const block of blocks) {
+      if (block.type === 'custom' && block.retain === true) {
+        group = [];
+        active.set(JSON.stringify([revision, page, block.__slot]), [block]);
+      } else {
+        if (!group.length) active.set(`ordinary:${page}:${active.size}`, group);
+        group.push(block);
+      }
+    }
+    const order = Array.from(active.keys());
+    const stamp = ++generation;
+    const next = slots.filter(slot => slot.key.startsWith(`[${JSON.stringify(revision)},`));
+    for (const slot of next) {
+      slot.active = active.has(slot.key);
+      if (slot.active) {
+        slot.last = stamp;
+        slot.order = order.indexOf(slot.key);
+        slot.blocks = active.get(slot.key)!;
+        active.delete(slot.key);
+      } else if (!slot.blocks[0].__inactive) {
+        slot.blocks = [{ ...slot.blocks[0], __inactive: true }];
+      }
+    }
+    const evict = new Set(next.filter(s => !s.active).sort((a,b) => b.last - a.last).slice(3));
+    slots = next.filter(slot => !evict.has(slot));
+    for (const [key, items] of active) {
+      slots.push({ key, blocks: items, active: true, last: stamp, order: order.indexOf(key) });
+    }
+    return slots;
+  }
+  $: retained = !exportMode && pages.some(p => p.blocks.some(b => b.type === 'custom' && b.retain === true));
+  $: panelsToShow = panels(retained ? documentBlocks : [], selectedPage, liveRevisionId || instanceId);
   $: showToc = options.showToc;
   $: documentHeadingLevel = surface === 'embedded' && !fullOpen ? 2 : 1;
   $: chatFlow = conversational && surface === 'embedded' && !exportMode;
@@ -505,8 +667,9 @@
     if (nextCollapseIdentity !== collapseIdentity) {
       collapseIdentity = nextCollapseIdentity;
       inlineExpanded = !collapsedByDefault;
-      tocOpen = false;
-      tocChosen = false;
+      // In a window, Contents stay as the reader left them in that window, also across a reload.
+      tocChosen = Boolean(hostedWindow && get(hostedWindow.contentsOpen));
+      tocOpen = tocChosen;
     }
   }
 
@@ -537,10 +700,29 @@
   // Following a section link closes a narrow drawer, which is not the reader choosing to keep Contents closed.
   function closeToc(info?: { navigated?: boolean }) { tocChosen = true; tocOpen = false; if (!info?.navigated) rememberContents(false); }
   // Contents open collapsed at every width; only the reader's explicit toggle is remembered (the inline chat card
-  // keeps its own layout rule).
-  function contentsOpenByDefault() { return chatCardFlow ? true : chosenPanel('contents') === true; }
-  function rememberContents(open: boolean) { if (!chatCardFlow) rememberPanel('contents', open); }
+  // keeps its own layout rule). A workspace window always opens with them closed and keeps the reader's choice
+  // to itself.
+  function contentsOpenByDefault() { return chatCardFlow ? true : !hostedWindow && chosenPanel('contents') === true; }
+  function rememberContents(open: boolean) {
+    if (hostedWindow) hostedWindow.contentsOpen.set(open);
+    else if (!chatCardFlow) rememberPanel('contents', open);
+  }
   function toggleToc() { if (tocOpen) closeToc(); else void openContextualToc(); }
+  // In a workspace window, open Contents sit beside the text when the window has room for their track at its
+  // widest plus the gap (rich-conversation.css: `minmax(11rem, 14rem)`, `gap: 1.4rem`) and are a drawer over the
+  // text otherwise.
+  function windowTocWidth(): number {
+    return 15.4 * (Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16);
+  }
+  const windowPanelRoom = hostedWindow?.panelRoom ?? readable(Number.POSITIVE_INFINITY);
+  const windowDockedPanels = hostedWindow?.docked ?? readable({});
+  $: if (inWindow) placeWindowToc(showToc && tocOpen, $windowPanelRoom, $windowDockedPanels);
+  function placeWindowToc(open: boolean, _room: number, _docked: unknown) {
+    if (!hostedWindow) return;
+    if (!open) { releaseHostedPanel(hostedWindow, 'contents'); inlineTocWide = false; return; }
+    inlineTocWide = dockHostedPanel(hostedWindow, 'contents', windowTocWidth());
+  }
+  onDestroy(() => { if (inWindow && hostedWindow) releaseHostedPanel(hostedWindow, 'contents'); });
   // A viewer that owns the toolbar around this document (Library artifacts) shows the contents toggle.
   const contentsBridge = getContentsBridge();
   $: contentsBridge?.set(showToc && !fullscreenOnly
@@ -561,26 +743,76 @@
     : identityIconSrc ? { kind: 'image' as const, alt: identityLabel ? '' : identityIconAlt } : null;
   // The document accent: authored, or the hue derived from an image icon when the payload was written.
   // Resolved and applied by a lazy module, loaded only by documents that can have one (an authored accent or an image icon).
-  let applyAccent: typeof import('./rich-accent-styles').applyAccent | undefined;
-  $: if (identityAuthored.accent || identityIconSpec.key) void import('./rich-accent-styles').then(module => { applyAccent = module.applyAccent; });
-  $: applyAccent?.([root, fullOpen && modalPanel?.parentElement], identityAuthored, normalized.media_manifest);
+  let accentStyles: typeof import('./rich-accent-styles') | undefined;
+  // A `theme` query replaces the authored accent with the one its last evaluation chose.
+  $: liveTheme = identityAuthored.theme ? $liveState.result?.theme ?? null : null;
+  $: if (identityAuthored.accent || identityIconSpec.key || identityAuthored.theme) void import('./rich-accent-styles').then(module => { accentStyles = module; });
+  $: accentStyles?.applyAccent([root, fullOpen && modalPanel?.parentElement], identityAuthored, normalized.media_manifest, liveTheme);
+  let stopThemeRefresh: (() => void) | undefined;
+  $: { stopThemeRefresh?.(); stopThemeRefresh = accentStyles?.scheduleThemeRefresh(liveTheme, () => live?.refresh?.()); }
+  onDestroy(() => stopThemeRefresh?.());
   // The icon sits above the title in every full view; the inline chat card keeps its own treatment.
   $: headerView = fullOpen || (!chatCardFlow && (surface === 'standalone' || hosted));
+  $: appBand = headerView && !exportMode && (paged || (!!metadata.viewer_identity && presentation === 'dashboard' && !payloadOwnsIdentity));
+  $: if (appBand) void import('./rich-app-band.css');
+  $: board = appBand && pages.find(page => page.id === selectedPage)?.layout === 'board';
+  function boardSize(node: HTMLElement) {
+    const host = node.closest<HTMLElement>('[data-app-band]')!;
+    const band = host.querySelector<HTMLElement>('.rich-app-band')!;
+    const reader = host.closest<HTMLElement>('.resource-reader');
+    const size = () => {
+      const bounds = host.getBoundingClientRect();
+      const header = band.getBoundingClientRect();
+      const parent = node.parentElement!.getBoundingClientRect();
+      node.style.width = `${bounds.width}px`;
+      node.style.marginLeft = `${bounds.left - parent.left}px`;
+      const bottom = Math.min(window.visualViewport?.height ?? innerHeight,
+        reader?.getBoundingClientRect().bottom ?? Infinity);
+      node.style.height = `${Math.max(1, bottom - header.bottom)}px`;
+    };
+    const observer = new ResizeObserver(size);
+    observer.observe(band);
+    if (reader) observer.observe(reader);
+    observer.observe(host);
+    window.addEventListener('resize', size);
+    window.visualViewport?.addEventListener('resize', size);
+    return { destroy() {
+      observer.disconnect();
+      window.removeEventListener('resize', size);
+      window.visualViewport?.removeEventListener('resize', size);
+    } };
+  }
+  // Loaded on demand: the standalone viewer's initial bundle has no room for it (app-band-span.ts).
+  function bandSpan(band: HTMLElement) {
+    let stop: (() => void) | undefined;
+    let gone = false;
+    import('./app-band-span').then(module => { if (!gone) stop = module.bandSpan(band); });
+    return { destroy() { gone = true; stop?.(); } };
+  }
+  let viewportWidth = 0;
+  $: phoneBand = appBand && viewportWidth < 768 && (!inWindow || fullOpen);
   // The icon rides inside the document's own title (a block title or the plain document title), left of its
   // first line; a title written as Markdown cannot carry it, so that header keeps the icon on its own line above.
   const titleIconSlot = provideTitleIcon();
   // A reader that fills the screen (fullscreen view, standalone page) gives the browser's status bar and bottom
   // toolbar area its own colours, so no band of the app's chrome colour shows around it.
+  // Loaded on demand like the band span: the standalone viewer's initial bundle has no room for it.
   let releaseChrome = () => {};
   function syncReaderChrome(target: HTMLElement | null | undefined) {
     releaseChrome();
-    releaseChrome = target ? adoptReaderChrome(target) : () => {};
+    releaseChrome = () => {};
+    if (!target) return;
+    let release: (() => void) | undefined;
+    let gone = false;
+    releaseChrome = () => { gone = true; release?.(); };
+    import('./reader-chrome').then(module => { if (!gone) release = module.adoptReaderChrome(target); });
   }
   $: syncReaderChrome(exportMode ? null : fullOpen ? modalPanel?.parentElement : surface === 'standalone' ? root : null);
   onDestroy(() => releaseChrome());
   $: titleCarriesIcon = headerView && !!identityIconValue && !markdownOwnsIdentity;
   $: titleIconSlot.set(titleCarriesIcon && identityIconValue ? { icon: identityIconValue, src: identityIconSrc } : null);
   $: plainTitleLead = !payloadOwnsIdentity && titleCarriesIcon && identityIconValue ? { icon: identityIconValue, src: identityIconSrc } : null;
+  $: appEntry = appBand && !identityIconValue && instanceId.startsWith('dlv_') ? instanceId : '';
   // The name the capsule shows: the hero title of an unpaged payload that owns its identity, else the document title.
   $: capsuleTitle = payloadOwnsIdentity && !pages.length ? blockTitle(viewBlocks[0]) || effectiveTitle : effectiveTitle;
 
@@ -825,6 +1057,8 @@
       // (otherwise the browser raises "ResizeObserver loop completed with undelivered notifications").
       let measured = false;
       rootResizeObserver = new ResizeObserver(([entry]) => {
+        // A window decides from its room instead (placeWindowToc).
+        if (inWindow) return;
         const wide = (entry?.contentRect.width ?? 0) >= 960;
         cancelAnimationFrame(rootResizeFrame);
         rootResizeFrame = requestAnimationFrame(() => {
@@ -898,7 +1132,8 @@
     if (!fullOpen) {
       lastFocusedElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     }
-    tocOpen = window.innerWidth >= 960 && contentsOpenByDefault();
+    // Decided by the width the full view gets: the viewport, or the window that hosts it (where they start closed).
+    tocOpen = !hostedWindow && window.innerWidth >= 960 && contentsOpenByDefault();
     fullOpen = true;
     await tick();
     (modalPanel?.querySelector<HTMLButtonElement>('[aria-label="Close"]') ?? modalPanel)?.focus();
@@ -951,6 +1186,7 @@
     }
   }
 </script>
+<svelte:window bind:innerWidth={viewportWidth} />
 
 {#snippet chatPanel()}
   {#if chatView}
@@ -978,8 +1214,10 @@
   class:embedded={surface === 'embedded'}
   class:hosted
   class:hostedHeader={hosted && showHostedHeader}
+  class:in-window={inWindow}
   class:conversational={chatFlow}
   class="rich-deliverable"
+  data-app-band={appBand && !fullOpen || undefined}
   class:theme-palette={Boolean(viewerFamily)}
   data-theme-family={viewerFamily}
   data-resolved-theme={viewerFamily ? resolvedViewerTheme : undefined}
@@ -991,6 +1229,7 @@
   data-rich-instance={instanceNamespace}
   data-has-contextual-toc={showToc ? 'true' : undefined}
   data-inline-toc-layout={inlineTocWide ? 'sidebar' : 'drawer'}
+  data-contents-open={inWindow && showToc && tocOpen ? 'true' : undefined}
   data-testid="rich-deliverable"
   data-find-container={hosted ? undefined : ''}
   data-viewer-theme={resolvedViewerTheme}
@@ -1049,8 +1288,16 @@
   {/snippet}
   {#snippet fullViewControls()}
     {#if !exportMode && FeedbackIndicator}<FeedbackIndicator />{/if}
-    {@render chatToggle()}
+    {#if !phoneBand}{@render chatToggle()}{/if}
     {@render documentAudio()}
+  {/snippet}
+  {#snippet phoneControls()}
+    {@render fullViewControls()}
+    {#if showToc || surface === 'standalone'}
+      {#await import('../document/DocumentControls.svelte') then controls}
+        <controls.default menu toc={showToc} {tocOpen} onToggleToc={toggleToc} themeToggle={surface === 'standalone'} />
+      {/await}
+    {/if}
   {/snippet}
 
   {#snippet documentBody()}
@@ -1066,6 +1313,21 @@
   {/snippet}
   {#snippet documentContents()}
       {#if expiredLink}<p class="preview-notice" role="status"><strong>Shared link expired</strong> — viewing through your authenticated owner access.</p>{/if}
+      {#if appBand}
+        <div class="rich-app-band" class:board use:bandSpan>
+          {#if liveTheme?.celestial && typeof liveTheme.arc === 'number' && !board}
+            {#await import('./RichAppSky.svelte') then sky}
+              <sky.default celestial={liveTheme.celestial} arc={liveTheme.arc} />
+            {/await}
+          {/if}
+          {@render documentHeading()}
+        </div>
+      {:else}
+        {@render documentHeading()}
+      {/if}
+      {@render documentPages()}
+  {/snippet}
+  {#snippet documentHeading()}
        {#if chatCardFlow && !fullOpen && identityIconValue && (paged || payloadOwnsIdentity)}
          <!-- The authored title (hero, dashboard header, leading H1 or page header) follows. -->
          <div class="rich-title-icon">{@render titleIcon()}</div>
@@ -1073,30 +1335,71 @@
          <div class="rich-title-icon rich-header-icon" data-testid="rich-header-icon">{@render titleIcon()}</div>
        {/if}
        {@render pagedTop()}
-       {#if !paged && (surface === 'standalone' || chatFlow || fullOpen) && !payloadOwnsIdentity}
+       {#if !paged && (surface === 'standalone' || chatFlow || fullOpen || stamp) && !payloadOwnsIdentity}
         {#if eyebrow}<span class="rich-eyebrow">{@html renderInlineMarkdown(eyebrow)}</span>{/if}
         {#if chatFlow && !headerView && identityIconValue}
           <div class="rich-title-row">{@render titleIcon()}<svelte:element this={documentHeadingLevel === 1 ? 'h1' : 'h2'} class="document-title">{@html renderInlineMarkdown(effectiveTitle || 'Deliverable')}</svelte:element></div>
         {:else}
         <svelte:element this={documentHeadingLevel === 1 ? 'h1' : 'h2'} class="document-title" class:has-title-icon={!!plainTitleLead}>{#if plainTitleLead}<RichTitleLead lead={plainTitleLead} /><span class="rich-title-text">{@html renderInlineMarkdown(effectiveTitle || 'Deliverable')}</span>{:else}{@html renderInlineMarkdown(effectiveTitle || 'Deliverable')}{/if}</svelte:element>
         {/if}
+        {#if stamp}<p class="document-lede">{stamp}</p>{/if}
         {#if subtitle}<p class="document-lede">{@html renderInlineMarkdown(subtitle)}</p>{/if}
         {#if badges.length > 0}
           <div class="rich-badges">{#each badges as badge}<span>{@html renderInlineMarkdown(badge)}</span>{/each}</div>
         {/if}
       {/if}
+  {/snippet}
+  {#snippet documentPages()}
       {#if surface === 'standalone' && embeddedDocumentUrl}
         <iframe src={embeddedDocumentUrl} title="Artifact preview" sandbox="allow-scripts" referrerpolicy="no-referrer" class="artifact-document-frame"></iframe>
-       {:else if viewBlocks.length > 0 || (exportMode && paged)}
+       {:else if viewBlocks.length > 0 || $liveState.stepBack || (exportMode && paged)}
+        {#if $liveState.stepBack && $liveState.stepBack.page === (definitionOf(selectedPage) || null) && !exportMode}
+          {#await import('$lib/components/ui/Button.svelte') then button}
+            <svelte:component this={button.default} variant="link" onclick={() => history.back()}>{$liveState.stepBack.label}</svelte:component>
+          {/await}
+        {/if}
         <div role={paged ? 'tabpanel' : undefined}
           id={`${instanceNamespace}-pages-panel-${selectedPage}`}
           aria-labelledby={paged ? `${instanceNamespace}-pages-tab-${selectedPage}` : undefined}>
+        {#if board}
+          <div class="rich-board" use:boardSize>
+            <div class="board-canvas">
+              <FeedbackWorkspace><RichBlockList blocks={documentBlocks.slice(0, 1)} sources={normalized.sources} mediaUrlFor={authorizedMediaUrlFor} /></FeedbackWorkspace>
+            </div>
+            {#if documentBlocks.length > 1}
+              <div class="board-overlays">
+                <FeedbackWorkspace><RichBlockList blocks={documentBlocks.slice(1)} sources={normalized.sources} mediaUrlFor={authorizedMediaUrlFor} /></FeedbackWorkspace>
+              </div>
+            {/if}
+          </div>
+        {:else if retained}
+          <div style="display:flex;flex-direction:column">
+          {#each panelsToShow as slot (slot.key)}
+            <div hidden={!slot.active} inert={!slot.active} style:order={slot.order}>
+              <FeedbackWorkspace><RichBlockList blocks={slot.blocks} sources={normalized.sources} mediaUrlFor={authorizedMediaUrlFor} /></FeedbackWorkspace>
+            </div>
+          {/each}
+          </div>
+        {:else}
         {#key selectedPage}
           <FeedbackWorkspace><RichBlockList blocks={documentBlocks} sources={normalized.sources} mediaUrlFor={authorizedMediaUrlFor} /></FeedbackWorkspace>
         {/key}
+        {/if}
+        {#if richHasBlock(normalizedPayload, 'quiz')}
+            {#await import('./QuizPrint.svelte').then(m => m ?? Promise.reject(new Error('Print unavailable'))) then sheet}
+              <svelte:component this={sheet.default} blocks={documentBlocks} cs={normalizedPayload.language === 'cs'} />
+            {:catch}
+              <p role="status" data-rich-block-error>{normalizedPayload.language === 'cs' ? 'Tisk není dostupný.' : 'Worksheet unavailable.'}</p>
+            {/await}
+          {/if}
         </div>
       {:else}
         <div class="rich-fallback">{@html renderMarkdown(content)}</div>
+      {/if}
+      {#if !exportMode && FollowUps && (inlineExpanded || fullOpen || surface === 'standalone')}
+        {#key liveRevisionId || instanceId}
+          <svelte:component this={FollowUps} revision={liveRevisionId || instanceId} items={normalized.follow_ups ?? []} />
+        {/key}
       {/if}
   {/snippet}
   {#snippet titleIcon()}
@@ -1106,6 +1409,9 @@
     </DeliverableIcon>
   {/snippet}
   {#snippet identityChip()}
+    {#if appEntry}
+      <RichTitleLead entry={appEntry} />
+    {/if}
     {#if identityIconValue}
       <DeliverableIcon icon={identityIconValue} src={identityIconSrc}>
         {#snippet fallback()}<Newspaper size={15} aria-hidden="true" />{/snippet}
@@ -1121,9 +1427,9 @@
     <!-- Loaded after the first paint: the chat's critical path only carries the inline card. -->
     {#await import('../document/DocumentToolbar.svelte') then toolbar}
     <svelte:component this={toolbar.default} title={capsuleTitle}
-      safeTop={fullscreen || surface === 'standalone'} toc={showToc} flat {tocOpen} hostable={inWindow && !fullscreen}
+      safeTop={fullscreen || surface === 'standalone'} toc={showToc && !phoneBand} flat {appBand} {tocOpen} hostable={inWindow && !fullscreen}
       onToggleToc={toggleToc} contents={showToc ? tocItems : []} onNavigateContents={navigateToc} hasActions={!exportMode}
-      themeToggle={surface === 'standalone' && !exportMode} identity={identityLabel || identityIconValue ? identityChip : undefined}
+      themeToggle={surface === 'standalone' && !exportMode && !phoneBand} identity={identityLabel || identityIconValue || appEntry ? identityChip : undefined}
       pages={paged ? pages : []} {selectedPage} onSelectPage={choosePage} chat={chatView ?? undefined}>
       {#if !exportMode}{@render documentActions(true, fullscreen)}{/if}
     </svelte:component>
@@ -1137,6 +1443,7 @@
     {#if paged}
       {#if hoistedHeader || (!payloadOwnsIdentity && (fullOpen || !toolbarShowsTitle))}
         <div class="rich-paged-header" data-testid="rich-document-header">
+          {#if appEntry}<RichTitleLead entry={appEntry} />{/if}
           {#if headerBlock}
             <RichBlockList blocks={[headerBlock]} sources={normalized.sources} mediaUrlFor={authorizedMediaUrlFor} />
           {:else}
@@ -1165,9 +1472,10 @@
       pdfUrl={downloadPdfUrl} htmlUrl={downloadHtmlUrl} markdownUrl={downloadMarkdownUrl} {internalUrl}
       onLiveApp={liveAppUrl ? () => { liveAppOpen = true; } : undefined} standaloneUrl={surface === 'embedded' ? standaloneUrl : ''} createLink={viewLinkCallback}
       collapsible={!opened && collapsedByDefault} {inlineDisclosure} expanded={inlineExpanded} controlsId={`${instanceNamespace}-inline-document`} toggleExpanded={toggleInlineDocument}
-      {extraActions} {revisionControls} {menuActions} chatItem={opened && !(inWindow && !fullscreen) ? chatMenuItem : undefined} detailsToggle={opened && detailsToggleShown && !(inWindow && !fullscreen) ? detailsToggleControl : undefined} onShowDetails={showDetailsAction ? () => { detailsOpen = true; } : undefined} {inLibrary}
+      {extraActions} {revisionControls} {menuActions} chatItem={opened && !(inWindow && !fullscreen) ? chatMenuItem : undefined} detailsToggle={opened && detailsToggleShown && !phoneBand && !(inWindow && !fullscreen) ? detailsToggleControl : undefined} onShowDetails={showDetailsAction ? () => { detailsOpen = true; } : undefined} {inLibrary}
       onClose={fullscreen ? closeFullView : inWindow ? undefined : onCloseViewer ?? closePreview ?? undefined}
-      audioControls={opened ? fullViewControls : documentControls} />
+      phoneControls={opened && phoneBand ? phoneControls : undefined}
+      audioControls={opened ? phoneBand ? undefined : fullViewControls : documentControls} />
   {/snippet}
   {#if !fullscreenOnly && !chatFlow && showToc && !ownsToolbar && !contentsBridge && (!inlineTocWide || !tocOpen)}
     <div class="rich-hosted-navigation">
@@ -1230,6 +1538,7 @@
   {#if fullOpen}
     <div
       class="rich-full"
+      data-app-band={appBand || undefined}
       class:pulse={presentation === 'pulse'}
       class:dashboard={presentation === 'dashboard'}
       use:portal
@@ -1315,6 +1624,8 @@
     grid-column: 2; grid-row: 1 / span 2;
     position: sticky; top: 0; align-self: start; height: 100cqh;
   }
+  /* A window without room for the panel shows it over the text, still in view while the document scrolls. */
+  .rich-deliverable.hostedHeader > :global(aside[data-overlay]) { grid-column: 1; justify-self: end; z-index: 40; }
   .rich-paged-header { padding-bottom: .75rem; }
   .rich-full-body:has(> :global([aria-label="Document details"])) { position: relative; display: flex; width: 100%; }
   .rich-full-body > .rich-document { min-width: 0; flex: 1; }
@@ -1621,6 +1932,11 @@
   }
 
   .rich-deliverable.embedded .rich-body {
+    padding: clamp(0.85rem, 1.9vw, 1.2rem);
+  }
+  /* In a window the text keeps its padding beside docked Contents: the window grows by exactly the Contents
+     track and gap, and gives the same width back when they close. */
+  .rich-deliverable.embedded.in-window :global(.rich-inline-document.inline-toc-sidebar > .rich-body) {
     padding: clamp(0.85rem, 1.9vw, 1.2rem);
   }
 

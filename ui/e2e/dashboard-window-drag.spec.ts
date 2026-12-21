@@ -63,7 +63,8 @@ for (const { count, streaming } of [
           runtime: { runtime_epoch: 'drag-acceptance', runtime_revision: 1, generated_at: '2026-10-20T08:00:00Z', has_active_turn: false, volatile_items: [] },
           cursor: `cursor:${conversationId}`, server_time: '2026-10-20T08:00:00Z',
         };
-      } else if (/\/conversations\/[^/]+$/.test(url.pathname)) body = conversation;
+      } else if (url.pathname.endsWith('/staging')) body = { conversation_id: conversationId, version: 1, items: [], receipts: [] };
+      else if (/\/conversations\/[^/]+$/.test(url.pathname)) body = conversation;
       else if (url.pathname.endsWith('/timeline')) body = { items: [], has_more_before: false };
       else if (['/sessions', '/models', '/interactions', '/todos', '/notifications'].some((suffix) => url.pathname.endsWith(suffix))) body = [];
       await route.fulfill({ json: body });

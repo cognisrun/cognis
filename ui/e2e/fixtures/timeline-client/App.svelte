@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import Workspace from '$lib/components/dashboard/ConversationModalWorkspace.svelte';
-  import Compact from '$lib/components/chat-v2/CompactConversationChat.svelte';
+  import ChatSurface from '$lib/components/chat-surface/ChatSurface.svelte';
+  import Compact from '$lib/components/chat-surface/SurfaceConversation.svelte';
   import { offlineCache } from '$lib/offline/cache';
   import { documentCoordination } from '$lib/document-coordination';
   import { acquireTimeline } from '$lib/chat-v2/timeline-controller.svelte';
@@ -143,7 +143,7 @@
   {#if ready}
     <div class="flex min-h-0 flex-1 flex-col">
       {#if surface === 'dashboard'}
-        <Workspace conversationId={id} inspectorOpen={false} />
+        <ChatSurface conversationId={id} variant="window" inspectorOpen={false} />
       {:else}
         <Compact conversationId={id} embedded />
       {/if}

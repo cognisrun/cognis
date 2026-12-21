@@ -73,8 +73,10 @@ _RUNTIME = (
   const init = JSON.parse(holder.textContent);
   holder.remove();
   const host = window.parent;
-  const events = ['data', 'params', 'status', 'theme', 'action'];
+  const events = ['data', 'params', 'status', 'theme', 'action', 'suspend', 'resume'];
   const listeners = Object.fromEntries(events.map(name => [name, new Set()]));
+  // Data listeners added while a reload runs; they get the data when it settles, even unchanged.
+  const withheld = new Set();
   let state = init.state, theme = init.theme, nextRequest = 0, autoResize = true, reported = -1;
   const actions = init.actions;
   const canKeepAwake = init.keep_awake === true;
@@ -166,12 +168,221 @@ _RUNTIME = (
     // rejection the host hears about; the cache's own handler must not count as handling it.
     return pending.then(url => url);
   };
+  // cognis.zoomable(element, options): finger pinch, double tap, drag and Ctrl/trackpad wheel zoom
+  // of one element inside its parent, which clips it. The gestures move only that element and
+  // never zoom or scroll the page. With the element at scale 1 one finger still scrolls the page.
+  const zoomable = (target, options) => {
+    const box = target instanceof Element ? target.parentElement : null;
+    if (!box) throw new TypeError('cognis.zoomable(element) needs an element inside a container');
+    const settings = Object.assign({ min: 1, max: 4, doubleTap: 2, onChange: null }, options);
+    const min = Number(settings.min) > 0 ? Number(settings.min) : 1;
+    const max = Math.max(min, Number(settings.max) || 4);
+    const tapFactor = settings.doubleTap === false ? 0 : Number(settings.doubleTap) || 2;
+    const onChange = typeof settings.onChange === 'function' ? settings.onChange : null;
+    const clampScale = value => Math.min(max, Math.max(min, value));
+    // shown: the scale currently applied to the element, which its measured size includes.
+    let k = clampScale(1), x = 0, y = 0, shown = 1, reported = '';
+    // Content larger than the box covers it; smaller content stays inside it.
+    const clampAxis = (offset, view, size) => size * k <= view
+      ? Math.min(Math.max(offset, 0), view - size * k) : Math.min(0, Math.max(offset, view - size * k));
+    // Screen pixels per layout pixel of the container on each axis, for a scaled ancestor.
+    const boxScale = () => {
+      const rect = box.getBoundingClientRect();
+      // A collapsed axis (an ancestor at scale 0 while it animates in) counts as unscaled.
+      return [box.offsetWidth && rect.width ? rect.width / box.offsetWidth : 1,
+        box.offsetHeight && rect.height ? rect.height / box.offsetHeight : 1];
+    };
+    // The untransformed border-box size. SVG elements have no offsetWidth: take their drawn
+    // size without this helper's scale and the ancestors' scale.
+    const layoutSize = () => {
+      if (target.offsetWidth !== undefined) return [target.offsetWidth, target.offsetHeight];
+      const rect = target.getBoundingClientRect(), [sx, sy] = boxScale();
+      return [rect.width / (shown * sx), rect.height / (shown * sy)];
+    };
+    const apply = () => {
+      const [width, height] = layoutSize();
+      x = clampAxis(x, box.clientWidth, width);
+      y = clampAxis(y, box.clientHeight, height);
+      target.style.transformOrigin = '0 0';
+      target.style.transform = 'translate(' + x + 'px,' + y + 'px) scale(' + k + ')';
+      shown = k;
+      // Zoomed in, one finger pans the element; otherwise it scrolls the page as usual.
+      box.style.touchAction = k > 1 ? 'none' : 'pan-x pan-y';
+      const view = { scale: k, x, y }, key = JSON.stringify(view);
+      if (onChange && key !== reported) { reported = key; onChange(view); }
+    };
+    const local = (clientX, clientY) => {
+      const rect = box.getBoundingClientRect(), [sx, sy] = boxScale();
+      return [(clientX - rect.left) / sx - box.clientLeft, (clientY - rect.top) / sy - box.clientTop];
+    };
+    const at = (clientX, clientY) => Number.isFinite(clientX) && Number.isFinite(clientY)
+      ? local(clientX, clientY) : [box.clientWidth / 2, box.clientHeight / 2];
+    const zoomAt = (scale, px, py) => {
+      const next = clampScale(scale);
+      x = px - (px - x) * next / k;
+      y = py - (py - y) * next / k;
+      k = next;
+      apply();
+    };
+    const reset = () => { k = clampScale(1); x = 0; y = 0; apply(); };
+    const doubleTapAt = (px, py) => { if (k >= max * 0.98) reset(); else zoomAt(k * tapFactor, px, py); };
+
+    // Touch: the page keeps one-finger scrolling at scale 1; two fingers and any drag while
+    // zoomed belong to the element. The touch that ends a pan or pinch never clicks.
+    const touches = new Map();
+    let gesture = null, lastTap = null, lastTouchEnd = -Infinity;
+    const spread = () => {
+      const points = [...touches.values()];
+      const cx = points.reduce((sum, p) => sum + p[0], 0) / points.length;
+      const cy = points.reduce((sum, p) => sum + p[1], 0) / points.length;
+      const d = points.length > 1 ? Math.hypot(points[0][0] - points[1][0], points[0][1] - points[1][1]) : 0;
+      return { cx, cy, d };
+    };
+    const rebase = () => Object.assign(gesture, spread(), { k, x, y }, touches.size > 1 ? { multi: true } : {});
+    const touchstart = event => {
+      for (const touch of event.changedTouches) touches.set(touch.identifier, local(touch.clientX, touch.clientY));
+      if (gesture) { rebase(); return; }
+      gesture = { moved: false, multi: false };
+      rebase();
+      gesture.sx = gesture.cx; gesture.sy = gesture.cy;
+    };
+    const touchmove = event => {
+      if (!gesture) return;
+      for (const touch of event.changedTouches) {
+        if (touches.has(touch.identifier)) touches.set(touch.identifier, local(touch.clientX, touch.clientY));
+      }
+      const now = spread();
+      if (!gesture.moved && touches.size < 2 && Math.hypot(now.cx - gesture.sx, now.cy - gesture.sy) < 8) return;
+      gesture.moved = true;
+      if ((touches.size < 2 && k <= 1) || !event.cancelable) return;
+      event.preventDefault();
+      const scale = touches.size > 1 && gesture.d ? clampScale(gesture.k * now.d / gesture.d) : gesture.k;
+      // The content point under the gesture's start centroid follows the centroid.
+      const tx = (gesture.cx - gesture.x) / gesture.k, ty = (gesture.cy - gesture.y) / gesture.k;
+      k = scale; x = now.cx - tx * k; y = now.cy - ty * k;
+      apply();
+    };
+    const touchend = event => {
+      for (const touch of event.changedTouches) touches.delete(touch.identifier);
+      if (!gesture) return;
+      if (touches.size) { rebase(); return; }
+      const ended = gesture;
+      gesture = null;
+      lastTouchEnd = performance.now();
+      if (ended.moved || ended.multi) { lastTap = null; if (event.cancelable) event.preventDefault(); return; }
+      if (event.type !== 'touchend' || !tapFactor) return;
+      if (lastTap && lastTouchEnd - lastTap.time < 350 && Math.hypot(ended.cx - lastTap.x, ended.cy - lastTap.y) < 30) {
+        lastTap = null;
+        // The second tap zooms instead of clicking.
+        if (event.cancelable) event.preventDefault();
+        doubleTapAt(ended.cx, ended.cy);
+      } else lastTap = { time: lastTouchEnd, x: ended.cx, y: ended.cy };
+    };
+    // WebKit's own pinch events never zoom the page. A Mac trackpad pinch (no touches) zooms the element.
+    let pinch = null;
+    const gesturestart = event => {
+      event.preventDefault();
+      pinch = touches.size ? null : { k, point: at(event.clientX, event.clientY) };
+    };
+    const gesturechange = event => {
+      event.preventDefault();
+      if (pinch && Number.isFinite(event.scale)) zoomAt(pinch.k * event.scale, pinch.point[0], pinch.point[1]);
+    };
+    const gestureend = event => { event.preventDefault(); pinch = null; };
+
+    // Mouse and pen: a drag pans while zoomed, a double click zooms, Ctrl/Cmd wheel and a trackpad
+    // pinch (Chromium and Firefox send it as a Ctrl wheel) zoom, a plain wheel pans while zoomed.
+    let drag = null, swallowClick = false;
+    const pointerdown = event => {
+      if (event.pointerType === 'touch' || event.button !== 0) return;
+      swallowClick = false;
+      drag = { id: event.pointerId, sx: event.clientX, sy: event.clientY, x, y, moved: false };
+    };
+    const pointermove = event => {
+      if (!drag || event.pointerId !== drag.id) return;
+      // Released outside the container before the drag captured the pointer.
+      if (!(event.buttons & 1)) { drag = null; return; }
+      const dx = event.clientX - drag.sx, dy = event.clientY - drag.sy;
+      if (k <= 1 || (!drag.moved && Math.hypot(dx, dy) < 5)) return;
+      if (!drag.moved) { drag.moved = true; box.setPointerCapture(event.pointerId); }
+      const [sx, sy] = boxScale();
+      x = drag.x + dx / sx; y = drag.y + dy / sy;
+      apply();
+    };
+    const pointerup = event => {
+      if (!drag || event.pointerId !== drag.id) return;
+      swallowClick = drag.moved;
+      drag = null;
+    };
+    const click = event => {
+      if (!swallowClick) return;
+      swallowClick = false;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    const dblclick = event => {
+      if (!tapFactor || performance.now() - lastTouchEnd < 800) return;
+      event.preventDefault();
+      const [px, py] = local(event.clientX, event.clientY);
+      doubleTapAt(px, py);
+    };
+    const wheel = event => {
+      if (event.ctrlKey || event.metaKey) {
+        event.preventDefault();
+        const [px, py] = local(event.clientX, event.clientY);
+        zoomAt(k * Math.exp(-event.deltaY * 0.01), px, py);
+      } else if (k > 1) {
+        event.preventDefault();
+        x -= event.deltaX; y -= event.deltaY;
+        apply();
+      }
+    };
+    const listeners = [
+      ['touchstart', touchstart, { passive: true }], ['touchmove', touchmove, { passive: false }],
+      ['touchend', touchend, { passive: false }], ['touchcancel', touchend, { passive: false }],
+      ['gesturestart', gesturestart, { passive: false }], ['gesturechange', gesturechange, { passive: false }],
+      ['gestureend', gestureend, { passive: false }], ['pointerdown', pointerdown], ['pointermove', pointermove],
+      ['pointerup', pointerup], ['pointercancel', pointerup], ['click', click, true], ['dblclick', dblclick],
+      ['wheel', wheel, { passive: false }],
+    ];
+    for (const [type, listener, how] of listeners) box.addEventListener(type, listener, how);
+    const resized = new ResizeObserver(() => apply());
+    resized.observe(box);
+    resized.observe(target);
+    apply();
+    return Object.freeze({
+      get scale() { return k; },
+      get x() { return x; },
+      get y() { return y; },
+      zoomTo(scale, clientX, clientY) { const [px, py] = at(clientX, clientY); zoomAt(Number(scale), px, py); },
+      zoomBy(factor, clientX, clientY) { const [px, py] = at(clientX, clientY); zoomAt(k * Number(factor), px, py); },
+      panBy(dx, dy) { x += Number(dx) || 0; y += Number(dy) || 0; apply(); },
+      reset,
+      destroy() {
+        for (const [type, listener, how] of listeners) box.removeEventListener(type, listener, how);
+        resized.disconnect();
+        target.style.transform = '';
+        target.style.transformOrigin = '';
+        box.style.touchAction = '';
+      },
+    });
+  };
   const setState = next => {
     const dataChanged = JSON.stringify(next.data) !== JSON.stringify(state.data);
     const paramsChanged = JSON.stringify(next.params) !== JSON.stringify(state.params);
     const statusChanged = next.status !== state.status || next.error !== state.error || next.can_act !== state.can_act;
     state = next;
-    if (dataChanged) emit('data', state.data);
+    if (dataChanged) {
+      withheld.clear();
+      emit('data', state.data);
+    } else if (withheld.size && state.status !== 'loading') {
+      const due = [...withheld];
+      withheld.clear();
+      for (const listener of due) {
+        if (!listeners.data.has(listener)) continue;
+        try { listener(copy(state.data)); } catch (error) { setTimeout(() => { throw error; }); }
+      }
+    }
     if (paramsChanged) emit('params', state.params);
     if (statusChanged) emit('status', { status: state.status, error: state.error, canAct: state.can_act });
   };
@@ -191,10 +402,11 @@ _RUNTIME = (
       listeners[name].add(listener);
       const current = { data: state.data, params: state.params, theme,
         status: { status: state.status, error: state.error, canAct: state.can_act } }[name];
-      if (current !== undefined && !(name === 'data' && state.status === 'loading')) {
+      if (name === 'data' && state.status === 'loading') withheld.add(listener);
+      else if (current !== undefined) {
         queueMicrotask(() => { if (listeners[name].has(listener)) listener(copy(current)); });
       }
-      return () => listeners[name].delete(listener);
+      return () => { listeners[name].delete(listener); withheld.delete(listener); };
     },
     setParams(values) { return request('set_params', { params: copy(values) }); },
     setParam(name, value) { return api.setParams({ [name]: value }); },
@@ -205,6 +417,7 @@ _RUNTIME = (
       return request('open_link', { url: href });
     },
     keepAwake(on) { return request('keep_awake', { on: Boolean(on) }); },
+    zoomable,
     resize(height) {
       const value = Math.round(Number(height));
       if (!Number.isFinite(value)) throw new TypeError('cognis.resize(height) needs a number');
@@ -218,6 +431,7 @@ _RUNTIME = (
     const message = event.data;
     if (event.source !== host || !message || typeof message !== 'object' || message.channel !== CHANNEL) return;
     if (message.type === 'state') setState(message.state);
+    else if (message.type === 'suspend' || message.type === 'resume') emit(message.type, null);
     else if (message.type === 'theme') { theme = message.theme; applyTheme(); emit('theme', theme); }
     else if (message.type === 'action') emit('action', message.run);
     else if (message.type === 'fonts' && typeof message.css === 'string') document.getElementById('cognis-fonts').textContent = message.css;

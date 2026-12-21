@@ -2,7 +2,6 @@ import { fireEvent, render, screen } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
 import InspectorOverview from './InspectorOverview.svelte';
 import type { ActivityOverviewResponse } from '$lib/chat-v2/types';
-import { canonicalWorkstreamSessionId, workstreamForSession } from '$lib/inspectorTreeNavigation';
 
 const overview: ActivityOverviewResponse = {
   schema_version: 2, projection_version: 'v1',
@@ -272,17 +271,10 @@ describe('InspectorOverview', () => {
         },
       ],
     } as ActivityOverviewResponse;
-    const requestedSessionId = 'old-child';
-    const focusedSession = workstreamForSession(logicalOverview.workstreams, requestedSessionId);
-    const focusedSessionId = canonicalWorkstreamSessionId(
-      logicalOverview.workstreams,
-      requestedSessionId,
-    );
-
     render(InspectorOverview, {
       overview: logicalOverview,
-      focusedSession,
-      focusedSessionId,
+      focusedSession: logicalOverview.workstreams[1],
+      focusedSessionId: 'canonical-child',
     });
 
     expect(screen.getByTestId('focused-session-card')).toHaveTextContent('Logical child');

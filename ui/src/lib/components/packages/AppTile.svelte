@@ -3,6 +3,7 @@
   import Ellipsis from 'lucide-svelte/icons/ellipsis';
   import { anchoredMenu } from '$lib/actions/anchored-menu';
   import { appDetailsHref, appLaunchHref } from '$lib/packages';
+  import { preloadRichViewer } from '$lib/components/rich/preload';
   import type { PackageEntryRef } from '$lib/types/api';
 
   /**
@@ -79,6 +80,10 @@
     if (performance.now() - lastTouchDown < 2000) swallowUntil = Infinity;
     void openMenu();
   }
+  /** Pointing at an app that opens a document starts loading its viewer. */
+  function warm(): void {
+    if (entry) preloadRichViewer();
+  }
   function clickCapture(event: MouseEvent): void {
     if (performance.now() >= swallowUntil) return;
     event.preventDefault();
@@ -103,7 +108,9 @@
 <svelte:window onpointerdown={outside} onkeydown={keydown} />
 
 <div class={`app-tile group relative ${className}`} onclickcapture={clickCapture}>
-  <a href={launch} aria-label={label} class={`app-tile-link ${linkClass}`} draggable="false" {...anchorProps}
+  <!-- A dashboard or project workspace opens the app in a window (`$lib/dashboard/launcher`). -->
+  <a href={launch} aria-label={label} class={`app-tile-link ${linkClass}`} draggable="false" data-workspace-launch {...anchorProps}
+    onpointerenter={warm} onfocus={warm}
     onpointerdown={pressStart} onpointermove={pressMove} onpointerup={release} onpointercancel={release}
     oncontextmenu={contextMenu}>
     {@render children()}
@@ -114,7 +121,7 @@
       <Ellipsis class="h-4 w-4" aria-hidden="true" />
     </summary>
     <div use:anchoredMenu={{ preferredSide: 'below' }} role="menu" aria-label={`${title} options`} class="app-tile-menu">
-      {#if entry}<a href={launch} role="menuitem" class="app-tile-item">Open</a>{/if}
+      {#if entry}<a href={launch} role="menuitem" class="app-tile-item" data-workspace-launch>Open</a>{/if}
       <a href={details} role="menuitem" class="app-tile-item">App details</a>
     </div>
   </details>

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { goto } from '$app/navigation';
+  import { leaveDocument } from '$lib/navigation/document-return';
   import { ApiError, api } from '$lib/api/client';
   import AudioPlaylist from '$lib/components/AudioPlaylist.svelte';
   import CompactHeaderActions from '$lib/components/CompactHeaderActions.svelte';
@@ -10,6 +10,8 @@
   import Card from '$lib/components/ui/Card.svelte';
   import StatusBadge from '$lib/components/ui/StatusBadge.svelte';
   import type { LibraryItem } from '$lib/library';
+  import { openQuickChat } from '$lib/chat/quick-chat';
+  import { recordingChat } from '$lib/chat/quick-chat-entries';
   import { failureMessage, formatClock, isActiveRecording, speakerNames, uncertainChunks } from '$lib/recordings';
   import { confirmAction } from '$lib/stores/confirm';
   import type { RecordingTranscript, RecordingView } from '$lib/types/api';
@@ -18,7 +20,6 @@
   import Trash2 from 'lucide-svelte/icons/trash-2';
   import X from 'lucide-svelte/icons/x';
   import MessageSquarePlus from 'lucide-svelte/icons/message-square-plus';
-  import RecordingConversationDialog from './RecordingConversationDialog.svelte';
   import type { Snippet } from 'svelte';
 
   // In a workspace window the window's sidebar toggle replaces the menu's.
@@ -44,7 +45,11 @@
   let player = $state<{ seekTo: (ms: number) => void }>();
   let renaming = $state<string | null>(null);
   let speakerDraft = $state('');
-  let discussing = $state(false);
+
+  function discuss(): void {
+    if (!view) return;
+    openQuickChat(recordingChat(view, item.size_bytes));
+  }
 
   const names = $derived(speakerNames(transcript));
   const status = $derived(view?.status ?? item.recording?.status ?? 'queued');
@@ -104,7 +109,7 @@
   });
 
   async function leave() {
-    if (onClose) onClose(); else await goto('/library');
+    if (onClose) onClose(); else leaveDocument(item);
   }
 
   async function run(action: () => Promise<RecordingView | void>, failure: string) {
@@ -208,7 +213,7 @@
 <DocumentToolbar title={view?.title || item.title || 'Untitled recording'} titleReady={!!view} showProgress={false} hostable>
   {#if view}{@render actions?.(view)}{/if}
   {#if view?.can_delete && view.transcript_artifact_id}
-    <Button size="sm" class="gap-2" aria-label="Start conversation" disabled={busy} onclick={() => { discussing = true; }}><MessageSquarePlus size={16} aria-hidden="true" /><span class="hidden md:inline">Start conversation</span></Button>
+    <Button size="sm" class="gap-2" aria-label="Start conversation" disabled={busy} onclick={discuss}><MessageSquarePlus size={16} aria-hidden="true" /><span class="hidden md:inline">Start conversation</span></Button>
   {/if}
   <CompactHeaderActions menuOnly>
     {#snippet children()}
@@ -313,7 +318,3 @@
     {/if}
   {/if}
 </div>
-
-{#if discussing && view}
-  <RecordingConversationDialog recording={view} sizeBytes={item.size_bytes} onClose={() => { discussing = false; }} />
-{/if}

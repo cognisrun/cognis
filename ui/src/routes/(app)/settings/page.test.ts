@@ -81,7 +81,7 @@ describe('Settings loading and unsaved changes', () => {
     render(Settings);
     const family = await screen.findByRole('combobox', { name: /^Family/ });
     const appearance = screen.getByRole('combobox', { name: /^Appearance/ });
-    expect(family).toHaveValue('classic');
+    expect(family).toHaveValue('porcelain');
     expect(appearance).toHaveValue('system');
     expect([...family.querySelectorAll('option')].map((option) => option.textContent)).toEqual([
       'Porcelain', 'Classic', 'Gruvbox', 'Paper'

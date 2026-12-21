@@ -31,6 +31,7 @@ from cognis.core.deliverable_authoring import (
     resolve_deliverable_authoring,
     rich_action_for_presentation,
 )
+from cognis.core.packages.ownership import RESOURCE_OWNED_BY_APP, ApplyClaim, structure_owner
 from cognis.models.deliverable import DeliverableRevisionError, RichPayloadValidationError
 from cognis.store.models import ArtifactRecordRow, DeliverableRow
 from cognis.store.queries import complete_revision_conflict, create_deliverable, update_step_run
@@ -40,6 +41,23 @@ logger = logging.getLogger(__name__)
 
 class DeliverablePersistenceError(RuntimeError):
     """Persistence/backend failure after deterministic deliverable validation."""
+
+
+async def _refuse_app_revision(
+    session: AsyncSession, target: DeliverableRow, apply_claim: ApplyClaim | None = None
+) -> None:
+    """A new revision of an installed app's document is its applier's alone.
+
+    Checked under the target's lineage lock, which adoption also takes, so a document
+    becoming an app's and a revision of it never both commit unseen.
+    """
+    owner = await structure_owner(
+        session, ("rich_document",), target.lineage_id or target.deliverable_id, apply_claim
+    )
+    if owner is not None:
+        raise DeliverableRevisionError(
+            RESOURCE_OWNED_BY_APP, owner.change_message, details=owner.details
+        )
 
 
 async def _check_chat_declaration(
@@ -241,16 +259,34 @@ async def write_deliverable_document(
                     return previous
                 upload.state = "consumed"
             revision_target = None
-            if authoring.supersedes is not None:
+            target_id = authoring.supersedes
+            if (
+                step_run_id
+                and persisted_authoring.rich
+                and persisted_authoring.rich.get("metadata", {}).get("pulse_version") == 3
+                and persisted_authoring.rich.get("metadata", {}).get("presentation") == "pulse"
+            ):
+                from cognis.store.scheduled_editions import scheduled_pulse_target
+
+                prior = await scheduled_pulse_target(
+                    db_session, step_run_id, actor.user_email, actor.agent_id
+                )
+                if prior and target_id and prior != target_id:
+                    raise DeliverableRevisionError(
+                        "schedule_conflict", "Use the scheduled edition's current head."
+                    )
+                target_id = prior or target_id
+            if target_id is not None:
                 revision_target = await authorize_supersedes_target(
                     db_session,
-                    authoring.supersedes,
+                    target_id,
                     user_email=actor.user_email,
                     accessor_conversation_id=actor.conversation_id,
                     accessor_agent_id=actor.agent_id,
                     accessor_session_id=actor.session_id,
                     lock=True,
                 )
+                await _refuse_app_revision(db_session, revision_target)
                 if silent and revision_target.step_run_id is not None:
                     raise DeliverableRevisionError(
                         "step_owned_deliverable",
@@ -300,7 +336,7 @@ async def write_deliverable_document(
                 media_accessor_conversation_id=actor.conversation_id,
                 media_accessor_agent_id=actor.agent_id,
                 published_owner_email=actor.user_email if step_run_id is None else None,
-                supersedes_deliverable_id=authoring.supersedes,
+                supersedes_deliverable_id=target_id,
                 project_id=document_project_id,
                 deliverable_id=deliverable_id,
             )
@@ -367,6 +403,8 @@ async def publish_human_rich_document(
     project_id: str | None = None,
     fence: Callable[[AsyncSession], Awaitable[None]] | None = None,
     own_files: frozenset[str] = frozenset(),
+    configuration_id: str | None = None,
+    apply_claim: ApplyClaim | None = None,
 ) -> DeliverableRow:
     """Publish a Rich document a person authors, run by an agent they name.
 
@@ -383,7 +421,8 @@ async def publish_human_rich_document(
 
     Media and custom block assets may be only ``own_files``: exact revisions of the
     person's own files the caller vouches for (an app's own pictures), never
-    whatever else the person or the agent could read.
+    whatever else the person or the agent could read. A revision of an installed
+    app's document needs that app's ``apply_claim``.
     """
     from cognis.core.deliverable_authoring import DeliverableAuthoringError
     from cognis.store.models import Agent
@@ -438,6 +477,7 @@ async def publish_human_rich_document(
         conversation_id=None,
         agent_id=execution_agent_id,
         own_files=own_files,
+        configuration_id=configuration_id,
     )
     assert authoring.rich is not None
     from cognis import json_codec as json
@@ -467,7 +507,7 @@ async def publish_human_rich_document(
             if previous is not None:
                 return previous
             if supersedes is not None:
-                await authorize_supersedes_target(
+                target = await authorize_supersedes_target(
                     db_session,
                     supersedes,
                     user_email=owner_email,
@@ -475,6 +515,7 @@ async def publish_human_rich_document(
                     accessor_agent_id=execution_agent_id,
                     lock=True,
                 )
+                await _refuse_app_revision(db_session, target, apply_claim)
             row = await create_deliverable(
                 db_session,
                 content=authoring.content,

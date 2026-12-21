@@ -34,7 +34,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -42,6 +42,15 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.data_sql import controller_sql
+from cognis.core.packages.adoption import (
+    IN_PLACE,
+    REFUSALS,
+    NotAdoptable,
+    adoptable,
+    adopted_write,
+    adoption_refusal,
+)
+from cognis.core.packages.adoption import in_place as recorded_in_place
 from cognis.core.packages.config_schema import pointer_get
 from cognis.core.packages.expressions import (
     COMPUTED_AT_APPLY,
@@ -61,11 +70,13 @@ from cognis.core.packages.live import (
     grant_in_use,
     matching_schedule,
     owner_actor,
+    people_shared_with,
     schedule_digest,
     share_written_at,
     workflow_in_use,
 )
 from cognis.core.packages.manifest import PackageImageSpec, read_package_image
+from cognis.core.packages.ownership import ApplyClaim, AppRelease
 from cognis.core.packages.planner import (
     canonical_hash,
     created_schedule_ids,
@@ -80,18 +91,21 @@ from cognis.core.packages.references import (
     foreign_paths,
     foreign_purposes,
     image_purpose,
+    purpose_namespace,
     written_fields,
     written_schedule,
 )
 from cognis.core.workflow_management import workflow_definition_digest
 from cognis.core.workflow_step_scope import GRANTING_ORIGINS
 from cognis.store.models import (
+    DeliverableRow,
     PackageClaimRow,
     PackageConfigurationRow,
     PackageLedgerRow,
     PackagePlanRow,
     WorkflowRow,
 )
+from cognis.store.package_fences import lock_package
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +175,8 @@ class Applier:
         creation_origin: str = "owner_configured",
         picked: frozenset[str] = frozenset(),
         package_files: PackageFiles | None = None,
+        in_place: bool = False,
+        adopted: Mapping[str, tuple[str, str]] | None = None,
     ) -> None:
         self.runtime = runtime
         self.factory = runtime.session_factory
@@ -169,6 +185,9 @@ class Applier:
         # New data artifacts, documents and schedules, and workflows (bound), join it.
         self.project_id: str | None = plan.project_id
         self.package_id = plan.package_id
+        self.version = plan.package_version
+        # The owner's own got record the plan was made under (adoption checks it).
+        self.audience_id = plan.audience_id
         self.action = plan.action
         # Instance and store setups own their workflows alone (bundled ones may share),
         # and act only on what their setup made and the documents the person picked
@@ -179,11 +198,23 @@ class Applier:
         self.operations = list(plan.operations)
         self.configuration_id = configuration_id
         self.token = claim_token
+        # How this worker proves to the services it writes through that it is the
+        # setup's applier, the one writer of an installed app's structure (``ownership``).
+        self.claim = ApplyClaim(plan.plan_id, claim_token)
+        # What an uninstall with the app's data moves to Trash (``_trash``).
+        self.trashing = frozenset(
+            op["resource_id"] for op in self.operations if op["action"] == "trash"
+        )
         self.primary_key = primary_key
         self.agent_id = agent_id
         self.creation_origin = creation_origin
         # The package's files, which images are saved from (``_image``).
         self.package_files = package_files
+        # The claim found the release may adopt the owner's objects in place (``adoption``);
+        # each object is checked again under its lock when it is recorded (``_in_place``).
+        self.in_place = in_place
+        # What the release adopts, by resource key: (kind, ID), from its manifest.
+        self.adopted = dict(adopted or {})
         self.reader = LiveReader(self.factory, runtime.artifact_store, plan.owner_email)
         self.results: list[dict[str, Any]] = [{} for _ in self.operations]
         self.created: dict[str, str] = {}
@@ -297,6 +328,11 @@ class Applier:
         results = list(self.results)
         results[index] = result
         async with self.factory() as db:
+            if ledger is not None and _adopting(self.operations[index]):
+                # The release must still be the owner's alone when an adoption is
+                # recorded (``_in_place``): the package fence first, as the claim takes it,
+                # so a change of its visibility or audiences waits for this transaction.
+                await lock_package(db, self.package_id)
             await self.fence(db)
             await db.execute(
                 sa.update(PackagePlanRow)
@@ -366,6 +402,13 @@ class Applier:
 
     def _ledger_delete(self, op: dict[str, Any]) -> Callable[[AsyncSession], Awaitable[None]]:
         async def delete(db: AsyncSession) -> None:
+            from cognis.core.packages.privacy import protecting_setup
+
+            # Retained personal documents still need their lineage policy after removal.
+            if op["kind"] in {"rich_document", "duckdb_artifact"} and await db.scalar(
+                protecting_setup(op["resource_id"]).limit(1)
+            ):
+                return
             await db.execute(
                 sa.delete(PackageLedgerRow).where(
                     PackageLedgerRow.configuration_id == self.configuration_id,
@@ -382,8 +425,29 @@ class Applier:
         expect = op["expect"]
         payload = op["payload"]
         kind = op["kind"]
+        if _adopting(op):
+            async with self.factory() as db:
+                try:
+                    await adoptable(
+                        db,
+                        self.owner,
+                        kind,
+                        payload["adopt"],
+                        project_id=self.project_id,
+                        configuration_id=self.configuration_id,
+                    )
+                    still = True
+                except NotAdoptable:
+                    still = False
+                await db.rollback()
+            adopting: dict[str, Any] = {"adoptable": still}
+            if "head" in expect:
+                # An adopted document whose reviewed revision apply records.
+                head = await self.reader.deliverable_head(payload["adopt"])
+                adopting["head"] = head.deliverable_id if head else None
+            return adopting
         if (
-            op["action"] == "kept"
+            op["action"] in {"kept", "trash"}
             or expect.get("absent")
             and kind
             in {
@@ -400,7 +464,10 @@ class Applier:
             return {"head": image.artifact_id if image is not None else None}
         if kind == "duckdb_artifact":
             read = await self.reader.table(
-                payload["artifact_id"], payload["alias"], **payload["meta"]
+                payload["artifact_id"],
+                payload["alias"],
+                **payload["meta"],
+                keys={payload["version_key"], *expect["digests"]},
             )
             found: dict[str, Any] = {
                 "version": read.values.get(payload["version_key"]),
@@ -488,6 +555,7 @@ class Applier:
                 payload["table"],
                 payload["key_column"],
                 payload["value_column"],
+                keys=payload["rows"],
             )
             return {"rows": {name: read.values.get(name) for name in payload["rows"]}}
         return None
@@ -618,7 +686,7 @@ class Applier:
         self.results = results
 
     def _unreplaced_workflow(
-        self, op: dict[str, Any], receipt: dict[str, Any]
+        self, op: dict[str, Any], receipt: dict[str, Any], derived: dict[str, Any]
     ) -> Callable[[AsyncSession], Awaitable[None]]:
         """The ledger write of a created workflow, made only while it is still the row the
         operation inserted; checked under the workflow's row lock in the ledger transaction."""
@@ -638,7 +706,23 @@ class Applier:
                     "The workflow was replaced. This app does not manage the replacement."
                 )
             digest = workflow_definition_digest(dict(row.definition or {}))
-            await self._ledger_upsert(op, workflow_id, digest=digest)(db)
+            await self._ledger_upsert(op, workflow_id, digest=digest, detail={"derived": derived})(
+                db
+            )
+
+        return write
+
+    def _record_derived(self, op: dict[str, Any], derived: dict[str, Any]) -> Fence:
+        """Record which fields of the workflow the app derives from its data, and how, on
+        its ledger row, in the transaction that writes the workflow: what the ownership
+        guard lets the app's own tools keep current outside apply (``ownership``)."""
+
+        async def write(db: AsyncSession) -> None:
+            row = await db.get(
+                PackageLedgerRow, (self.configuration_id, op["resource_key"]), with_for_update=True
+            )
+            if row is not None:
+                row.detail = {**(row.detail or {}), "derived": derived}
 
         return write
 
@@ -686,6 +770,26 @@ class Applier:
             resource_id = receipt["resource_id"]
             detail = {key: receipt[key] for key in ("grant", "prior_explicit", "permission")}
             return resource_id, self._unreplaced_share(op, receipt, detail)
+        if adopted_write(op):
+            # The revision only this operation writes, in the adopted document's lineage.
+            from cognis.store.queries import get_deliverable
+
+            lineage = op["payload"]["lineage_id"]
+            async with self.factory() as db:
+                written = await get_deliverable(db, deliverable_identity(self.plan_id, op["index"]))
+            if written is None or (written.lineage_id or written.deliverable_id) != lineage:
+                return None
+            try:
+                document = substitute(op["payload"], created)["document"]
+            except (KeyError, ExpressionError):
+                return None
+            return lineage, self._ledger_upsert(
+                op,
+                lineage,
+                digest=canonical_hash(document),
+                observed=written.deliverable_id,
+                detail={IN_PLACE: True},
+            )
         if op["action"] != "create":
             return None
         try:
@@ -697,7 +801,9 @@ class Applier:
         if op["kind"] == "workflow":
             if receipt is None:
                 return None
-            return payload["workflow_id"], self._unreplaced_workflow(op, receipt)
+            return payload["workflow_id"], self._unreplaced_workflow(
+                op, receipt, payload.get("derived") or {}
+            )
         if op["kind"] == "schedule":
             schedule = await self.reader.schedule(schedule_identity(self.plan_id, index))
             if schedule is None:
@@ -726,6 +832,19 @@ class Applier:
         return None
 
     async def _apply(self, op: dict[str, Any]) -> Outcome:
+        if op["action"] == "kept":
+            detached = op.get("detail") in {"detached", "in_use"}
+            return Outcome(
+                {"resource_id": op["resource_id"], "detail": op.get("detail")},
+                self._ledger_delete(op) if detached else None,
+            )
+        if _adopting(op):
+            await self._check_scope(op, op["payload"])
+            return self._in_place(op)
+        if op["action"] == "trash":
+            if self.instance:
+                await self._check_scope(op, op["payload"])
+            return await self._trash(op)
         handler = {
             "duckdb_artifact": self._artifact,
             "artifact_grant": self._grant,
@@ -735,16 +854,153 @@ class Applier:
             "duckdb_rows": self._rows,
             "package_image": self._image,
         }[op["kind"]]
-        if op["action"] == "kept":
-            detached = op.get("detail") in {"detached", "in_use"}
-            return Outcome(
-                {"resource_id": op["resource_id"], "detail": op.get("detail")},
-                self._ledger_delete(op) if detached else None,
-            )
         payload = substitute(op["payload"], self.created)
         if self.instance:
             await self._check_scope(op, payload)
         return await handler(op, payload)
+
+    def _in_place(self, op: dict[str, Any]) -> Outcome:
+        """Adopt one of the owner's objects as it is: nothing is written to it.
+
+        The ledger row is written only after the object is locked and found, in that same
+        transaction, to still be the owner's to adopt (owned, live, in the setup's project
+        or none, held by no other setup): a change after the review makes the operation
+        stale and records nothing.
+        """
+        resource_id = op["payload"]["adopt"]
+        # An adopted document with a template: the revision found equal to it is recorded
+        # (``Planner._plan_adopted_document``), on adoption and when a release adds it.
+        reviewed: str | None = op["payload"].get("head")
+        if op["action"] == "noop" and reviewed is None:
+            return Outcome({"resource_id": resource_id, "detail": IN_PLACE}, None)
+
+        async def head_as_reviewed(db: AsyncSession) -> None:
+            from cognis.store.document_locks import lock_document_lineages
+            from cognis.store.queries import get_deliverable_lineage_head
+
+            await lock_document_lineages(db, DeliverableRow, [resource_id])
+            head = await get_deliverable_lineage_head(db, resource_id)
+            if head is None or head.deliverable_id != reviewed:
+                raise OperationStale("The document changed since your review.")
+
+        async def ledger(db: AsyncSession) -> None:
+            if reviewed is None:
+                await self._ledger_upsert(op, resource_id, detail={IN_PLACE: True})(db)
+                return
+            await self._ledger_upsert(
+                op,
+                resource_id,
+                digest=op["payload"]["digest"],
+                observed=reviewed,
+                detail={IN_PLACE: True},
+            )(db)
+
+        if op["action"] == "noop":
+
+            async def observed(db: AsyncSession) -> None:
+                await head_as_reviewed(db)
+                await ledger(db)
+
+            return Outcome({"resource_id": resource_id, "detail": IN_PLACE}, observed)
+
+        async def record(db: AsyncSession) -> None:
+            refusal = await adoption_refusal(
+                db,
+                owner=self.owner,
+                package_id=self.package_id,
+                version=self.version,
+                audience_id=self.audience_id,
+                agent_id=self.agent_id,
+            )
+            if refusal is not None:
+                raise OperationStale(REFUSALS[refusal])
+            try:
+                found = await adoptable(
+                    db,
+                    self.owner,
+                    op["kind"],
+                    resource_id,
+                    project_id=self.project_id,
+                    configuration_id=self.configuration_id,
+                    lock=True,
+                )
+            except NotAdoptable as exc:
+                # Not the object's name: a failed apply's text is kept on the setup, which
+                # other members of its project read.
+                raise OperationStale("This changed since your review.") from exc
+            if found.id != resource_id:
+                raise OperationStale("This changed since your review.")
+            if reviewed is not None:
+                # Under the lineage lock ``adoptable`` took.
+                await head_as_reviewed(db)
+            await ledger(db)
+
+        return Outcome({"resource_id": resource_id, "detail": IN_PLACE}, record)
+
+    async def _trash(self, op: dict[str, Any]) -> Outcome:
+        """Move one of the app's documents or data files to Trash (uninstall with its data).
+
+        As the owner, through Trash and its in-use check, with this remove plan's claim
+        releasing the setup's own hold and the uses of the app's documents this plan
+        trashes too. Anything else that uses it or shares it, found since the review,
+        makes the operation stale: the plan never deletes what it said it keeps.
+        """
+        from cognis.core.content_lifecycle import (
+            ContentInUseError,
+            ContentLifecycleError,
+            LifecycleActor,
+        )
+
+        lifecycle = self.runtime.content_lifecycle
+        if lifecycle is None:
+            raise RuntimeError("package apply has no Trash service")
+        lineage = op["resource_id"]
+        document = op["kind"] == "rich_document"
+        head = await (
+            self.reader.deliverable_head(lineage) if document else self.reader.artifact(lineage)
+        )
+        if head is None:
+            # Already in Trash or deleted: nothing is left to move.
+            return Outcome({"resource_id": lineage, "detail": "gone"}, self._ledger_delete(op))
+        grant_kind = "deliverable" if document else "artifact"
+
+        async def unshared(db: AsyncSession) -> None:
+            # Under Trash's lineage lock, which sharing takes too.
+            await self.fence(db)
+            if await people_shared_with(db, self.owner, grant_kind, lineage):
+                raise OperationStale("It was shared with other people since your review.")
+
+        try:
+            result = await lifecycle.trash(
+                # The owner's delete, whoever applies; the entry names the applying agent.
+                LifecycleActor(kind="person", email=self.owner, agent_id=self.agent_id),
+                grant_kind,
+                head.deliverable_id if isinstance(head, DeliverableRow) else head.artifact_id,
+                reason="Removed with its app",
+                guard=unshared,
+                release=AppRelease(
+                    self.configuration_id,
+                    self.trashing,
+                    # Uses of what this plan moved before count no more, but only while
+                    # it is in Trash (Trash checks that per revision).
+                    before=frozenset(
+                        earlier["resource_id"]
+                        for earlier in self.operations[: op["index"]]
+                        if earlier["action"] == "trash"
+                    ),
+                    claim=self.claim,
+                ),
+            )
+        except ContentInUseError as exc:
+            raise OperationStale(
+                "Something outside the app uses it now. Review the removal again."
+            ) from exc
+        except ContentLifecycleError as exc:
+            raise PackageFailure("It could not be moved to Trash.", exc.code) from exc
+        return Outcome(
+            {"resource_id": lineage, "detail": "trashed", "trash_id": result.entry.trash_id},
+            self._ledger_delete(op),
+        )
 
     async def _preflight_scope(self) -> None:
         """Check the scope of every operation before preflight reads its target.
@@ -769,7 +1025,7 @@ class Applier:
             payload = substitute(op["payload"], pending)
             await self._check_scope(op, payload, made, frozenset(workflows))
             if op["kind"] == "workflow" and op["action"] != "delete":
-                workflows.add(payload["workflow_id"])
+                workflows.add(payload["adopt"] if _adopting(op) else payload["workflow_id"])
 
     async def _check_scope(
         self,
@@ -791,6 +1047,8 @@ class Applier:
         async with self.factory() as db:
             await self.fence(db)
             ledger: dict[str, tuple[str, str]] = {}
+            # Keys of the objects the setup adopted in place.
+            adopted_keys: set[str] = set()
             # Every revision the setup saved of its images: its documents may show any.
             images: set[str] = set()
             for resource_key, ledger_kind, resource_id, detail in await db.execute(
@@ -802,6 +1060,8 @@ class Applier:
                 ).where(PackageLedgerRow.configuration_id == self.configuration_id)
             ):
                 ledger[resource_key] = (ledger_kind, resource_id)
+                if recorded_in_place(detail):
+                    adopted_keys.add(resource_key)
                 if ledger_kind == "package_image":
                     images.update(image_revisions(detail))
             # Only a change of an existing schedule needs its provenance.
@@ -818,7 +1078,11 @@ class Applier:
         documents = (
             data
             | images
-            | {resource_id for held, resource_id in ledger.values() if held == "rich_document"}
+            | {
+                resource_id
+                for held, resource_id in ledger.values()
+                if held in {"rich_document", "data_artifact"}
+            }
         )
         # ``ahead``: workflows earlier operations of this plan make (preflight); without
         # the ones this plan deletes, which nothing it writes may run.
@@ -842,7 +1106,29 @@ class Applier:
             return recorded == (kind, resource_id)
 
         planned = op["payload"]
-        if kind == "duckdb_rows":
+        if action == "trash":
+            # Only what the ledger records under the key goes to Trash.
+            allowed = recorded_as(op["resource_id"])
+        elif _adopting(op):
+            # Only a release the claim found may adopt in place, and only the object its
+            # manifest names for the key (``_in_place`` checks it again under its lock).
+            allowed = (
+                self.in_place
+                and self.adopted.get(key) == (kind, planned["adopt"])
+                and planned["adopt"] == op["resource_id"]
+            )
+        elif adopted_write(op):
+            # A document the setup adopted, written from the app's template: only with a
+            # release the claim found may adopt in place, and only the document its
+            # manifest names for the key and its ledger records as adopted. What it names
+            # is its owner's (``adoption.adopted_write``), so that is not judged below.
+            allowed = (
+                self.in_place
+                and key in adopted_keys
+                and self.adopted.get(key) == (kind, payload["lineage_id"])
+                and recorded_as(payload["lineage_id"])
+            )
+        elif kind == "duckdb_rows":
             allowed = own(planned["artifact_id"], payload["artifact_id"], data)
         elif kind == "artifact_grant":
             allowed = (
@@ -888,7 +1174,7 @@ class Applier:
             allowed = recorded_as(payload["artifact_id"])
         else:
             allowed = recorded_as(payload["lineage_id"])
-        if allowed and action in {"create", "update"}:
+        if allowed and action in {"create", "update"} and not adopted_write(op):
             # What it writes names only the setup's documents, what this plan made and
             # what the person picked (``references``), as substituted now.
             names = documents | set(self.created.values()) | self.picked
@@ -927,15 +1213,20 @@ class Applier:
         call_id: str,
         check: Fence | None = None,
         project_id: str | None = None,
+        save_purpose: str | None = None,
+        on_save: Callable[[AsyncSession, str], Awaitable[None]] | None = None,
     ) -> Any:
         result = await controller_sql(
             arguments,
+            save_purpose=save_purpose,
+            on_save=on_save,
             factory=self.factory,
             store=self.runtime.artifact_store,
             actor=owner_actor(self.owner),
             call_id=call_id,
             fence=self._fence_and(check) if check else self.fence,
             project_id=project_id,
+            apply_claim=self.claim,
         )
         value = json.loads(result.output)
         if result.is_error:
@@ -971,7 +1262,9 @@ class Applier:
     ) -> None:
         """Run stale maintain SQL and store its digests, in one commit on the current head."""
         for attempt in range(_SQL_ATTEMPTS):
-            read = await self.reader.table(lineage, alias, **meta)
+            read = await self.reader.table(
+                lineage, alias, **meta, keys={*(expected or {}), *(s["digest_row"] for s in steps)}
+            )
             if expected is not None and any(
                 read.values.get(name) != value for name, value in expected.items()
             ):
@@ -1002,10 +1295,30 @@ class Applier:
                 return
         raise OperationStale("The data kept changing while the app tried to save it.", "head_moved")
 
+    def _held(self, lineage: str) -> Fence:
+        """Hold an existing document or data file the ledger starts to record, as every
+        writer of a new use does (``content_dependencies``): until the ledger write
+        commits, Trash waits; one that committed first makes the operation stale."""
+
+        async def hold(db: AsyncSession) -> None:
+            from cognis.store.document_locks import hold_content
+
+            if await hold_content(db, lineages=[lineage]):
+                raise OperationStale("It was moved to Trash since your review.")
+
+        return hold
+
     async def _artifact(self, op: dict[str, Any], payload: dict[str, Any]) -> Outcome:
         if op["action"] in {"adopt", "noop"}:
             lineage = payload["artifact_id"]
         elif op["action"] == "create":
+            purpose = payload.get("purpose")
+            if purpose is not None and purpose != purpose_namespace(self.package_id):
+                raise OperationStale("The file label changed.", "changed_since_review")
+
+            async def register(db: AsyncSession, ref: str) -> None:
+                await self._ledger_upsert(op, ref)(db)
+
             created = await self._sql(
                 {
                     "sql": payload["create_sql"],
@@ -1014,6 +1327,8 @@ class Applier:
                 },
                 f"{self.plan_id}:{op['index']}",
                 project_id=self.project_id,
+                save_purpose=purpose,
+                on_save=register,
             )
             if created is None:
                 raise OperationStale("A file for this setup already exists.")
@@ -1033,7 +1348,9 @@ class Applier:
                 op["expect"]["digests"] | {payload["version_key"]: op["expect"]["version"]},
             )
         ledger = None
-        if op["action"] != "noop":
+        if op["action"] == "adopt":
+            ledger = self._both(self._held(lineage), self._ledger_upsert(op, lineage))
+        elif op["action"] not in {"create", "noop"}:
             ledger = self._ledger_upsert(op, lineage)
         return Outcome({"resource_id": lineage}, ledger)
 
@@ -1083,6 +1400,7 @@ class Applier:
                     owner_agent_id=None,
                     content_ref=artifact,
                     action="grant" if restore else "revoke",
+                    configuration_id=self.configuration_id,
                     agent_id=agent,
                     permission=restore or "read",
                 )
@@ -1093,6 +1411,7 @@ class Applier:
                     owner_agent_id=None,
                     content_ref=artifact,
                     action="grant",
+                    configuration_id=self.configuration_id,
                     agent_id=agent,
                     permission=payload["permission"],
                 )
@@ -1225,17 +1544,41 @@ class Applier:
         )
 
         workflow_id = payload["workflow_id"]
+        derived = payload.get("derived") or {}
         if op["action"] in {"adopt", "noop"}:
             digest = op["expect"]["digest"]
             if op["action"] == "noop":
                 # Nothing to write, but the workflow must still be this setup's alone.
                 async with self.factory() as db:
                     await self._fence_and(self._workflow_unclaimed(workflow_id))(db)
-                return Outcome({"resource_id": workflow_id, "digest": digest}, None)
+                    recorded = await db.get(
+                        PackageLedgerRow, (self.configuration_id, op["resource_key"])
+                    )
+                    current = (recorded.detail or {}).get("derived") if recorded else None
+                if current == derived:
+                    return Outcome({"resource_id": workflow_id, "digest": digest}, None)
+
+                async def as_reviewed(db: AsyncSession) -> None:
+                    # Same definition, derived differently now: record how under the
+                    # workflow's lock, which a sync of derived fields takes too.
+                    from cognis.store.queries import get_workflow
+
+                    row = await get_workflow(db, workflow_id, for_update=True)
+                    if (
+                        row is None
+                        or workflow_definition_digest(dict(row.definition or {})) != digest
+                    ):
+                        raise OperationStale("The workflow changed since your review.")
+
+                return Outcome(
+                    {"resource_id": workflow_id, "digest": digest},
+                    self._both(as_reviewed, self._record_derived(op, derived)),
+                )
             return Outcome(
                 {"resource_id": workflow_id, "digest": digest},
                 self._both(
-                    self._workflow_unclaimed(workflow_id), self._ledger_upsert(op, workflow_id)
+                    self._workflow_unclaimed(workflow_id),
+                    self._ledger_upsert(op, workflow_id, detail={"derived": derived}),
                 ),
             )
         if op["action"] == "delete":
@@ -1265,6 +1608,7 @@ class Applier:
                     workflow_id=workflow_id,
                     owner_email=self.owner,
                     fence=self._fence_and(unused),
+                    apply_claim=self.claim,
                 )
             return Outcome({"resource_id": workflow_id}, self._ledger_delete(op))
         for attempt in range(2):
@@ -1294,7 +1638,10 @@ class Applier:
                 else:
                     demotes = bool(self.agent_id) and self.creation_origin not in GRANTING_ORIGINS
                     checks = self._both(
-                        self._heads_unchanged(heads), self._workflow_unclaimed(workflow_id)
+                        self._both(
+                            self._heads_unchanged(heads), self._workflow_unclaimed(workflow_id)
+                        ),
+                        self._record_derived(op, derived),
                     )
                     if demotes:
                         checks = self._both(checks, self._approvals_as_reviewed(op, workflow_id))
@@ -1310,6 +1657,7 @@ class Applier:
                         editing_agent_id=self.agent_id,
                         editor_origin=self.creation_origin if self.agent_id else None,
                         fence=self._fence_and(checks),
+                        apply_claim=self.claim,
                     )
                     if demotes:
                         self.demoted.add(workflow_id)
@@ -1324,7 +1672,7 @@ class Applier:
         digest = workflow_definition_digest(dict(row.definition or {}))
         return Outcome(
             {"resource_id": workflow_id, "digest": digest},
-            self._ledger_upsert(op, workflow_id, digest=digest),
+            self._ledger_upsert(op, workflow_id, digest=digest, detail={"derived": derived}),
         )
 
     # -- schedule -----------------------------------------------------------------------
@@ -1385,6 +1733,7 @@ class Applier:
                     schedule_id=schedule_id,
                     check=as_reviewed,
                     fence=self.fence,
+                    apply_claim=self.claim,
                 )
             return Outcome({"resource_id": schedule_id}, self._ledger_delete(op))
         workflow_check = self._workflow_check(op, payload["workflow_id"])
@@ -1505,6 +1854,7 @@ class Applier:
             schedule_id=op["resource_id"],
             prepare=prepare,
             fence=self._fence_and(workflow_check),
+            apply_claim=self.claim,
         )
         return Outcome(
             {"resource_id": row.schedule_id, "detail": op.get("detail")},
@@ -1605,49 +1955,117 @@ class Applier:
                 revision for detail in details.all() for revision in image_revisions(detail)
             )
 
+    async def _shown_files(self, revision: str) -> frozenset[str]:
+        """The files a revision of the owner's document shows (its media manifest and its
+        custom blocks' assets): an adopted document written from the app's template may go
+        on showing them, and no other file of the owner's but the app's own pictures."""
+        from cognis.core.rich_custom import custom_blocks
+        from cognis.store.deliverable_storage import hydrate_deliverable_payload
+        from cognis.store.queries import get_deliverable
+
+        async with self.factory() as db:
+            row = await get_deliverable(db, revision)
+        if row is None or row.owner_email != self.owner:
+            return frozenset()
+        await hydrate_deliverable_payload(row, self.runtime.artifact_store)
+        payload = row.rich_payload or {}
+        manifest = payload.get("media_manifest")
+        media = {
+            entry["artifact_ref"]
+            for entry in (manifest.values() if isinstance(manifest, dict) else ())
+            if isinstance(entry, dict) and isinstance(entry.get("artifact_ref"), str)
+        }
+        assets = {
+            ref
+            for block, _ in custom_blocks(payload)
+            for ref in (block.get("assets") or {}).values()
+            if isinstance(ref, str)
+        }
+        return frozenset(media | assets)
+
     async def _document(self, op: dict[str, Any], payload: dict[str, Any]) -> Outcome:
         from cognis.core.deliverable_writes import publish_human_rich_document
 
         if op["action"] in {"adopt", "noop"}:
             ledger = None
             if op["action"] == "adopt":
-                ledger = self._ledger_upsert(
-                    op,
-                    payload["lineage_id"],
-                    digest=canonical_hash(payload["digest_source"]),
-                    observed=payload["head"],
-                    detail={"adopted": payload["adopted"], "language": payload.get("language")},
+                ledger = self._both(
+                    self._held(payload["lineage_id"]),
+                    self._ledger_upsert(
+                        op,
+                        payload["lineage_id"],
+                        digest=canonical_hash(payload["digest_source"]),
+                        observed=payload["head"],
+                        detail={
+                            "adopted": payload["adopted"],
+                            "language": payload.get("language"),
+                        },
+                    ),
                 )
             return Outcome({"resource_id": payload["lineage_id"]}, ledger)
         supersedes = None
+        revision = deliverable_identity(self.plan_id, op["index"])
         if op["action"] == "update":
             supersedes = op["expect"]["head"]
 
             async def head_unchanged(db: AsyncSession) -> None:
+                from cognis.store.document_locks import lock_document_lineages
                 from cognis.store.queries import get_deliverable_lineage_head
 
+                # Under the lineage lock the revision then takes, so nothing comes between.
+                await lock_document_lineages(db, DeliverableRow, [payload["lineage_id"]])
                 head = await get_deliverable_lineage_head(db, payload["lineage_id"])
                 if head is None or head.deliverable_id != supersedes:
                     raise OperationStale("The document changed since your review.")
 
             fence = self._fence_and(head_unchanged)
+            # A document the setup adopted, written from the app's template
+            # (``_check_scope`` proved it from the ledger).
+            adopted = adopted_write(op)
         else:
-            fence = self.fence
+            adopted = False
+            # The deterministic root ID is known before publication. Register
+            # lineage policy inside the same fenced transaction as its mirror.
+            fence = self._fence_and(
+                self._ledger_upsert(
+                    op,
+                    revision,
+                    digest=canonical_hash(payload["digest_source"]),
+                    observed=revision,
+                    detail={"adopted": False, "language": payload.get("language")},
+                )
+            )
         row = await publish_human_rich_document(
+            configuration_id=self.configuration_id,
             session_factory=self.factory,
             artifact_store=self.runtime.artifact_store,
             owner_email=self.owner,
             execution_agent_id=payload["execution_agent"],
             payload=payload["document"],
-            deliverable_id=deliverable_identity(self.plan_id, op["index"]),
+            deliverable_id=revision,
             supersedes=supersedes,
             project_id=self.project_id if op["action"] == "create" else None,
             fence=fence,
-            own_files=await self._saved_images(),
+            own_files=await self._saved_images()
+            | (await self._shown_files(supersedes) if adopted and supersedes else frozenset()),
+            apply_claim=self.claim,
         )
         lineage = row.lineage_id or row.deliverable_id
         if op["action"] == "create":
             self.created[op["resource_key"]] = lineage
+            return Outcome({"resource_id": lineage, "revision": row.deliverable_id}, None)
+        if adopted:
+            # Still adopted in place: its digest is the document the app wrote.
+            return Outcome(
+                {"resource_id": lineage, "revision": row.deliverable_id},
+                self._ledger_upsert(
+                    op,
+                    lineage,
+                    digest=canonical_hash(payload["document"]),
+                    observed=row.deliverable_id,
+                    detail={IN_PLACE: True},
+                ),
+            )
         return Outcome(
             {"resource_id": lineage, "revision": row.deliverable_id},
             self._ledger_upsert(
@@ -1678,7 +2096,9 @@ class Applier:
         key_column, value_column = payload["key_column"], payload["value_column"]
         expected = op["expect"]["rows"]
         for attempt in range(_SQL_ATTEMPTS):
-            read = await self.reader.table(artifact, alias, table, key_column, value_column)
+            read = await self.reader.table(
+                artifact, alias, table, key_column, value_column, keys=rows
+            )
             current = {name: read.values.get(name) for name in rows}
             if current != expected:
                 raise OperationStale("The app’s settings changed since your review.")
@@ -1747,6 +2167,11 @@ def _instant(value: datetime | None) -> str | None:
 
 def _has_new(value: Any) -> bool:
     return isinstance(value, dict) and "$new" in value
+
+
+def _adopting(op: dict[str, Any]) -> bool:
+    """Whether an operation adopts an object in place, or keeps one adopted earlier."""
+    return op.get("detail") == IN_PLACE and op["action"] in {"adopt", "noop"}
 
 
 def _match(payload: dict[str, Any]) -> dict[str, Any]:

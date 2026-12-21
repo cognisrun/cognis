@@ -165,6 +165,43 @@ describe('QueuedMessagesPanel', () => {
     }));
   });
 
+  it('drops a confirmed delete when the host started loading another conversation meanwhile', async () => {
+    let load = 1;
+    let confirmDelete: (confirmed: boolean) => void = () => {};
+    mocks.confirm.mockReturnValueOnce(new Promise<boolean>(resolve => { confirmDelete = resolve; }));
+    render(QueuedMessagesPanel, {
+      conversationId: 'conv-1',
+      messages: [queued()],
+      loadGeneration: () => load,
+      onMutation: vi.fn()
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: /^Delete queued message:/ }));
+    load = 2;
+    confirmDelete(true);
+    await waitFor(() => expect(mocks.confirm).toHaveBeenCalledOnce());
+    await Promise.resolve();
+
+    expect(mocks.remove).not.toHaveBeenCalled();
+  });
+
+  it('tells the host when a request fails so it can reload the queue', async () => {
+    mocks.update.mockRejectedValueOnce(new Error('Queued message not found.'));
+    const onFailed = vi.fn();
+    render(QueuedMessagesPanel, {
+      conversationId: 'conv-1',
+      messages: [queued()],
+      onFailed,
+      onMutation: vi.fn()
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: /^Edit queued message:/ }));
+    await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Edited message' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onFailed).toHaveBeenCalledWith('conv-1'));
+  });
+
   it('expands immutable automatic continuations without exposing mutations', async () => {
     render(QueuedMessagesPanel, {
       conversationId: 'conv-1',

@@ -80,7 +80,8 @@ using the shell's shared navigation registry.
 | `q` | Optional name query, at most 160 characters; blank returns recent metadata |
 | `limit` | Page size, default 20, range 1–40 |
 | `types` | Optional repeated entity kinds: `agent`, `project`, `conversation`, `task`, `schedule`, `deliverable`, `artifact`; applied before candidate limits |
-| `cursor` | Opaque keyset continuation, bound to the user, query, selected kinds and ranking version |
+| `project_id` | Optional readable project; narrows every kind to its own content, its assigned agents and the project itself, before candidate limits. An unreadable project returns nothing |
+| `cursor` | Opaque keyset continuation, bound to the user, query, selected kinds, project and ranking version |
 
 The response is `{items, next_cursor}`. Each compact item contains `kind`, `id`,
 `title`, nullable `project_id`, `agent_id`, `status`, and `format`, plus
@@ -393,6 +394,7 @@ Safety guards:
 GET    /api/v1/conversations                              → List conversations
 POST   /api/v1/conversations                              → Create conversation
 POST   /api/v1/conversations/resolve                      → Find-or-create default conversation
+POST   /api/v1/conversations/route                        → Suggest the best primary agent for a message
 GET    /api/v1/conversations/:id                          → Get details
 PATCH  /api/v1/conversations/:id                          → Update (title, archive)
 DELETE /api/v1/conversations/:id                          → Delete
@@ -460,6 +462,29 @@ Used by the web UI to ensure a persistent default conversation exists for
 each agent. If an active conversation matching the (user, agent, context_type)
 triple exists, it is returned. Otherwise a new one is created with
 `context_ref=web:user:<email>:default`.
+
+#### Route a New Conversation to an Agent
+```http
+POST /api/v1/conversations/route
+{ "text": "Fix the failing parser test", "project_id": "proj_abc" }
+
+→ 200 OK
+{ "agent_id": "coder", "confidence": 0.9, "reason": "classified",
+  "alternatives": [{ "agent_id": "main", "confidence": 0.07 }] }
+```
+
+Read-only suggestion for the new-chat composer; it creates nothing and sending a
+message never re-routes. Candidates are the caller's active primary agents; with
+`project_id`, only agents assigned to that project that the caller may run there.
+The default (the caller's longest-standing owned agent, or the project's first agent)
+wins unless another agent reaches the startup auto-profile confidence threshold with a
+unique top probability. `confidence` is the classifier probability for `agent_id` and
+null when no model decided. `reason` is `classified`, `default`, `low_confidence`,
+`ambiguous`, `single_candidate`, `empty_text`, `too_many_candidates` or
+`classifier_failure`. Only the first 2000 characters are classified; a single candidate
+or empty text makes no model call. Calls are limited to 30 per minute per user (429
+`rate_limited`) and accounted under the usage purpose `agent_routing`. Agents use the
+same routing through the `route_conversation_agent` tool.
 
 Conversation timeline reads and user-message sends use the Chat v2 API under
 `/api/v1/chat/v2/conversations/:id`. The legacy REST/SSE chat message routes were

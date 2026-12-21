@@ -80,6 +80,11 @@ class UntitledConversationReconciler:
         self._batch_size = batch_size
         self._after: tuple[str, datetime, str] | None = None
 
+    @property
+    def titles(self) -> Any:
+        """The title service, shared with the icon backfill."""
+        return self._titles
+
     async def reconcile(self) -> int:
         """Inspect one fair, bounded page; retry empty titles and errors next cycle."""
         from cognis.core.agent_direct import is_agent_direct_context

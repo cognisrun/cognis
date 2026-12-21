@@ -3130,6 +3130,342 @@
      "finished_at": "2026-12-11T00:19:51.925503+00:00"
     }
    ]
+  },
+  "approval": {
+   "plan_id": "pplan_16321a4c0f0c415b86bf980d6b30721d",
+   "package_id": "cognis.journal",
+   "package_version": "1.3.0",
+   "configuration_id": "pcfg_764d43edc6bd49778efd7cc9aecff22d",
+   "project_id": null,
+   "action": "configure",
+   "config": {
+    "collector": {
+     "agent_id": "atlas",
+     "cron": "*/30 7-21 * * *",
+     "enabled": true,
+     "extra_vars": {}
+    },
+    "handlers": [
+     {
+      "agent_id": "atlas",
+      "active_days": [
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7
+      ],
+      "cron": "0 7-21 * * *",
+      "enabled": true,
+      "extra_vars": {}
+     },
+     {
+      "agent_id": "brook",
+      "active_days": [
+       1,
+       2,
+       3,
+       4,
+       5
+      ],
+      "cron": "0 7-21 * * *",
+      "enabled": true,
+      "extra_vars": {}
+     }
+    ],
+    "timezone": "Europe/Prague",
+    "review": {
+     "agent_id": "cedar",
+     "enabled": true,
+     "cron": "0 18 * * 0",
+     "extra_vars": {}
+    },
+    "quiet_hours": "22-7",
+    "triage_rules": "",
+    "triage_interval_minutes": 60,
+    "export": null,
+    "dashboard": true,
+    "language": "en"
+   },
+   "operations": [
+    {
+     "index": 0,
+     "resource_key": "journal",
+     "kind": "duckdb_artifact",
+     "action": "noop",
+     "resource_id": "art_18d07921d3aa49bb816df9d4a3ae2825",
+     "title": "Journal data",
+     "summary": "Up to date.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {
+      "version": "2",
+      "digests": {
+       "guard_digest": "c1f550afed4c",
+       "views_digest": "0cbebae4fa20"
+      },
+      "ledger_version": 11
+     }
+    },
+    {
+     "index": 1,
+     "resource_key": "grant[atlas]",
+     "kind": "artifact_grant",
+     "action": "noop",
+     "resource_id": "art_18d07921d3aa49bb816df9d4a3ae2825:atlas",
+     "title": "Agent access",
+     "summary": "The selected agent can already view and edit this data.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": "created",
+     "expect": {
+      "permission": "write",
+      "explicit": "write",
+      "ledger_version": 11
+     }
+    },
+    {
+     "index": 2,
+     "resource_key": "grant[brook]",
+     "kind": "artifact_grant",
+     "action": "noop",
+     "resource_id": "art_18d07921d3aa49bb816df9d4a3ae2825:brook",
+     "title": "Agent access",
+     "summary": "The selected agent can already view and edit this data.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": "created",
+     "expect": {
+      "permission": "write",
+      "explicit": "write",
+      "ledger_version": 11
+     }
+    },
+    {
+     "index": 3,
+     "resource_key": "grant[cedar]",
+     "kind": "artifact_grant",
+     "action": "noop",
+     "resource_id": "art_18d07921d3aa49bb816df9d4a3ae2825:cedar",
+     "title": "Agent access",
+     "summary": "The selected agent can already view and edit this data.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": "created",
+     "expect": {
+      "permission": "write",
+      "explicit": "write",
+      "ledger_version": 11
+     }
+    },
+    {
+     "index": 4,
+     "resource_key": "workflow.handler",
+     "kind": "workflow",
+     "action": "noop",
+     "resource_id": "journal-handler-7a64adf28737",
+     "title": "Journal handler",
+     "summary": "Up to date.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {
+      "digest": "4613fcb91f04ede531f304b92e1db5bd02c6772844b91974a5140ce3c534cb72",
+      "ledger_version": 11
+     }
+    },
+    {
+     "index": 5,
+     "resource_key": "workflow.collect",
+     "kind": "workflow",
+     "action": "noop",
+     "resource_id": "journal-collect-18d07921d3aa",
+     "title": "Journal collect",
+     "summary": "Up to date.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {
+      "digest": "b691d7aa839f2ede8b9351b33ebd51b6d5296e1b965a80f509c106d75dd30fb3",
+      "ledger_version": 11
+     }
+    },
+    {
+     "index": 6,
+     "resource_key": "workflow.review",
+     "kind": "workflow",
+     "action": "noop",
+     "resource_id": "journal-review-18d07921d3aa",
+     "title": "Journal review",
+     "summary": "Up to date.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {
+      "digest": "078b873dd2b48166eb12960b74c6a8d8eb5250c53c4fcac86ad97e17dd52e8de",
+      "ledger_version": 11
+     }
+    },
+    {
+     "index": 7,
+     "resource_key": "dashboard",
+     "kind": "rich_document",
+     "action": "noop",
+     "resource_id": "dlv_c40cbbebcc235edba414b5327700cb5b",
+     "title": "Journal",
+     "summary": "Up to date.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {
+      "head": "dlv_c40cbbebcc235edba414b5327700cb5b",
+      "ledger_version": 11
+     }
+    },
+    {
+     "index": 8,
+     "resource_key": "settings",
+     "kind": "duckdb_rows",
+     "action": "noop",
+     "resource_id": "art_18d07921d3aa49bb816df9d4a3ae2825",
+     "title": "Journal settings",
+     "summary": "Up to date.",
+     "payload": {},
+     "diff": null,
+     "risk": null,
+     "detail": null,
+     "expect": {
+      "rows": {
+       "owner": "user:alice@example.org",
+       "collector": "atlas",
+       "collect_workflow": "journal-collect-18d07921d3aa",
+       "dashboard": "dlv_c40cbbebcc235edba414b5327700cb5b",
+       "triage_rules": null,
+       "triage_interval_minutes": null
+      },
+      "ledger_version": 11
+     }
+    },
+    {
+     "index": 9,
+     "resource_key": "schedule.collect",
+     "kind": "schedule",
+     "action": "update",
+     "resource_id": "sched_5e4ce0cb427c5af39636e1d27f65974d",
+     "title": "Journal collect",
+     "summary": "Restore your approval to check for work before running.",
+     "payload": {},
+     "diff": [
+      {
+       "path": "/creation_origin",
+       "from": "agent_composed",
+       "to": "owner_configured"
+      }
+     ],
+     "risk": "grants_access",
+     "detail": "repair_provenance",
+     "expect": {
+      "digest": "a3022c54bb74301d0c842303d1c66407c4ca2d7d0958f3a1391a3f5f98013261",
+      "workflow_digest": "b691d7aa839f2ede8b9351b33ebd51b6d5296e1b965a80f509c106d75dd30fb3",
+      "grants": false,
+      "ledger_version": 11
+     }
+    },
+    {
+     "index": 10,
+     "resource_key": "schedule.handler[atlas]",
+     "kind": "schedule",
+     "action": "update",
+     "resource_id": "sched_7c5c69e8f56b537e91027918d07f368d",
+     "title": "Journal handler",
+     "summary": "Restore your approval to check for work before running.",
+     "payload": {},
+     "diff": [
+      {
+       "path": "/creation_origin",
+       "from": "agent_composed",
+       "to": "owner_configured"
+      }
+     ],
+     "risk": "grants_access",
+     "detail": "repair_provenance",
+     "expect": {
+      "digest": "d5a8b6c6e257f18bb846178e7b8ba742d12f8ea3446e97f469b496940199fb70",
+      "workflow_digest": "4613fcb91f04ede531f304b92e1db5bd02c6772844b91974a5140ce3c534cb72",
+      "grants": false,
+      "ledger_version": 11
+     }
+    },
+    {
+     "index": 11,
+     "resource_key": "schedule.handler[brook]",
+     "kind": "schedule",
+     "action": "update",
+     "resource_id": "sched_26eaf69878455452a109b99d2dd5bdd0",
+     "title": "Journal handler",
+     "summary": "Restore your approval to check for work before running.",
+     "payload": {},
+     "diff": [
+      {
+       "path": "/creation_origin",
+       "from": "agent_composed",
+       "to": "owner_configured"
+      }
+     ],
+     "risk": "grants_access",
+     "detail": "repair_provenance",
+     "expect": {
+      "digest": "f3955410ee720ca2235cf023220041205005f1e667f56281cc3de4f4dd824b20",
+      "workflow_digest": "4613fcb91f04ede531f304b92e1db5bd02c6772844b91974a5140ce3c534cb72",
+      "grants": false,
+      "ledger_version": 11
+     }
+    },
+    {
+     "index": 12,
+     "resource_key": "schedule.review",
+     "kind": "schedule",
+     "action": "update",
+     "resource_id": "sched_c747127aae985e86a8163d879fd722ae",
+     "title": "Journal review",
+     "summary": "Restore your approval to check for work before running.",
+     "payload": {},
+     "diff": [
+      {
+       "path": "/creation_origin",
+       "from": "agent_composed",
+       "to": "owner_configured"
+      }
+     ],
+     "risk": "grants_access",
+     "detail": "repair_provenance",
+     "expect": {
+      "digest": "dec3b759d12b35d32ebf890aedb18f83aba56a0b7262862bbd1151721c9f2d48",
+      "workflow_digest": "078b873dd2b48166eb12960b74c6a8d8eb5250c53c4fcac86ad97e17dd52e8de",
+      "grants": false,
+      "ledger_version": 11
+     }
+    }
+   ],
+   "plan_hash": "623799d9ad34a17b979ae79ac04aac4aca2374e1838a1213d16f630130fc510a",
+   "status": "pending",
+   "created_by_agent_id": null,
+   "applied_by_agent_id": null,
+   "created_at": "2026-12-15T07:45:53.664025Z",
+   "expires_at": "2026-12-16T07:45:53.664025Z",
+   "warnings": [],
+   "operation_results": []
   }
  },
  "apply": {
@@ -3332,6 +3668,147 @@
      "finished_at": "2026-12-11T00:19:51.925503+00:00"
     }
    ]
+  },
+  "approval": {
+   "plan_id": "pplan_16321a4c0f0c415b86bf980d6b30721d",
+   "status": "applied",
+   "configuration_id": "pcfg_764d43edc6bd49778efd7cc9aecff22d",
+   "applied_by_agent_id": null,
+   "operation_results": [
+    {
+     "index": 0,
+     "status": "done",
+     "resource_id": "art_18d07921d3aa49bb816df9d4a3ae2825",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-15T07:45:54.086818+00:00",
+     "finished_at": "2026-12-15T07:45:54.126197+00:00"
+    },
+    {
+     "index": 1,
+     "status": "done",
+     "resource_id": "art_18d07921d3aa49bb816df9d4a3ae2825:atlas",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-15T07:45:54.156873+00:00",
+     "finished_at": "2026-12-15T07:45:54.190396+00:00"
+    },
+    {
+     "index": 2,
+     "status": "done",
+     "resource_id": "art_18d07921d3aa49bb816df9d4a3ae2825:brook",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-15T07:45:54.223838+00:00",
+     "finished_at": "2026-12-15T07:45:54.265202+00:00"
+    },
+    {
+     "index": 3,
+     "status": "done",
+     "resource_id": "art_18d07921d3aa49bb816df9d4a3ae2825:cedar",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-15T07:45:54.301676+00:00",
+     "finished_at": "2026-12-15T07:45:54.350756+00:00"
+    },
+    {
+     "index": 4,
+     "status": "done",
+     "resource_id": "journal-handler-7a64adf28737",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-15T07:45:54.387818+00:00",
+     "finished_at": "2026-12-15T07:45:54.440715+00:00",
+     "digest": "4613fcb91f04ede531f304b92e1db5bd02c6772844b91974a5140ce3c534cb72"
+    },
+    {
+     "index": 5,
+     "status": "done",
+     "resource_id": "journal-collect-18d07921d3aa",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-15T07:45:54.482238+00:00",
+     "finished_at": "2026-12-15T07:45:54.540359+00:00",
+     "digest": "b691d7aa839f2ede8b9351b33ebd51b6d5296e1b965a80f509c106d75dd30fb3"
+    },
+    {
+     "index": 6,
+     "status": "done",
+     "resource_id": "journal-review-18d07921d3aa",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-15T07:45:54.573905+00:00",
+     "finished_at": "2026-12-15T07:45:54.618517+00:00",
+     "digest": "078b873dd2b48166eb12960b74c6a8d8eb5250c53c4fcac86ad97e17dd52e8de"
+    },
+    {
+     "index": 7,
+     "status": "done",
+     "resource_id": "dlv_c40cbbebcc235edba414b5327700cb5b",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-15T07:45:54.651922+00:00",
+     "finished_at": "2026-12-15T07:45:54.687581+00:00"
+    },
+    {
+     "index": 8,
+     "status": "done",
+     "resource_id": "art_18d07921d3aa49bb816df9d4a3ae2825",
+     "detail": null,
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-15T07:45:54.726037+00:00",
+     "finished_at": "2026-12-15T07:45:54.763721+00:00"
+    },
+    {
+     "index": 9,
+     "status": "done",
+     "resource_id": "sched_5e4ce0cb427c5af39636e1d27f65974d",
+     "detail": "repair_provenance",
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-15T07:45:54.802025+00:00",
+     "finished_at": "2026-12-15T07:45:54.897972+00:00"
+    },
+    {
+     "index": 10,
+     "status": "done",
+     "resource_id": "sched_7c5c69e8f56b537e91027918d07f368d",
+     "detail": "repair_provenance",
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-15T07:45:54.941080+00:00",
+     "finished_at": "2026-12-15T07:45:55.048202+00:00"
+    },
+    {
+     "index": 11,
+     "status": "done",
+     "resource_id": "sched_26eaf69878455452a109b99d2dd5bdd0",
+     "detail": "repair_provenance",
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-15T07:45:55.096848+00:00",
+     "finished_at": "2026-12-15T07:45:55.200139+00:00"
+    },
+    {
+     "index": 12,
+     "status": "done",
+     "resource_id": "sched_c747127aae985e86a8163d879fd722ae",
+     "detail": "repair_provenance",
+     "error_code": null,
+     "error": null,
+     "started_at": "2026-12-15T07:45:55.242209+00:00",
+     "finished_at": "2026-12-15T07:45:55.326446+00:00"
+    }
+   ]
   }
  },
  "errors": {
@@ -3511,7 +3988,7 @@
   "id": "cognis.journal",
   "name": "Journal",
   "summary": "Open loops (commitments, waiting-for, reminders, decisions) handled by your agents.",
-  "version": "1.3.0",
+  "version": "1.4.1",
   "app": {
    "icon": {
     "name": "check",
@@ -3881,13 +4358,15 @@
     "title": null
    },
    "badge": null,
+   "status_line": null,
    "updated_at": "2026-12-11T00:19:26.104593",
    "health_status": "ok",
    "health_issue_count": 0,
    "project_id": null,
    "owner_email": "alice@example.org",
    "owner_name": "Alice",
-   "can_manage": true
+   "can_manage": true,
+   "needs_owner_approval": false
   }
  ],
  "configuration": {
@@ -3914,6 +4393,7 @@
    "title": null
   },
   "badge": null,
+  "status_line": null,
   "updated_at": "2026-12-11T00:19:26.104593",
   "health_status": "ok",
   "health_issue_count": 0,
@@ -4055,7 +4535,8 @@
   "health": {
    "status": "ok",
    "issues": []
-  }
+  },
+  "needs_owner_approval": false
  },
  "adopt_input": {
   "journal": "art_5b5a610afaa14816a70c8382fa8499bc"
@@ -4083,6 +4564,7 @@
   "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.0.0/media/media/icon.svg",
   "entry": null,
   "badge": null,
+  "status_line": null,
   "updated_at": "2026-12-11T00:19:51.968213",
   "health_status": "error",
   "health_issue_count": 1,
@@ -4186,7 +4668,426 @@
      "task_id": null
     }
    ]
+  },
+  "needs_owner_approval": false
+ },
+ "_comment": "Recorded from the real package service on synthetic data (tests/unit/test_package_ui_fixtures.py validates every entry against cognis/api/package_models.py). Payloads are shortened.",
+ "approval": {
+  "id": "pcfg_764d43edc6bd49778efd7cc9aecff22d",
+  "package_id": "cognis.journal",
+  "package_name": "Journal",
+  "package_version": "1.3.0",
+  "title": "Journal",
+  "status": "active",
+  "status_detail": null,
+  "app": {
+   "icon": {
+    "name": "check",
+    "asset": null,
+    "image": null
+   },
+   "accent": "amber",
+   "category": "work",
+   "entry": "dashboard"
+  },
+  "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/icon.svg",
+  "entry": {
+   "kind": "deliverable",
+   "id": "dlv_c40cbbebcc235edba414b5327700cb5b",
+   "title": "Journal"
+  },
+  "badge": null,
+  "status_line": null,
+  "updated_at": "2026-12-15T07:45:52.480687",
+  "health_status": "error",
+  "health_issue_count": 4,
+  "needs_owner_approval": true,
+  "project_id": null,
+  "owner_email": "alice@example.org",
+  "owner_name": "Alice",
+  "can_manage": true,
+  "config": {
+   "collector": {
+    "agent_id": "atlas",
+    "cron": "*/30 7-21 * * *",
+    "enabled": true,
+    "extra_vars": {}
+   },
+   "handlers": [
+    {
+     "agent_id": "atlas",
+     "active_days": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+     ],
+     "cron": "0 7-21 * * *",
+     "enabled": true,
+     "extra_vars": {}
+    },
+    {
+     "agent_id": "brook",
+     "active_days": [
+      1,
+      2,
+      3,
+      4,
+      5
+     ],
+     "cron": "0 7-21 * * *",
+     "enabled": true,
+     "extra_vars": {}
+    }
+   ],
+   "timezone": "Europe/Prague",
+   "review": {
+    "agent_id": "cedar",
+    "enabled": true,
+    "cron": "0 18 * * 0",
+    "extra_vars": {}
+   },
+   "quiet_hours": "22-7",
+   "triage_rules": "",
+   "triage_interval_minutes": 60,
+   "export": null,
+   "dashboard": true,
+   "language": "en"
+  },
+  "resources": [
+   {
+    "key": "dashboard",
+    "kind": "rich_document",
+    "resource_id": "dlv_c40cbbebcc235edba414b5327700cb5b",
+    "title": "Journal"
+   },
+   {
+    "key": "grant[atlas]",
+    "kind": "artifact_grant",
+    "resource_id": "art_18d07921d3aa49bb816df9d4a3ae2825:atlas",
+    "title": "Agent access"
+   },
+   {
+    "key": "grant[brook]",
+    "kind": "artifact_grant",
+    "resource_id": "art_18d07921d3aa49bb816df9d4a3ae2825:brook",
+    "title": "Agent access"
+   },
+   {
+    "key": "grant[cedar]",
+    "kind": "artifact_grant",
+    "resource_id": "art_18d07921d3aa49bb816df9d4a3ae2825:cedar",
+    "title": "Agent access"
+   },
+   {
+    "key": "journal",
+    "kind": "duckdb_artifact",
+    "resource_id": "art_18d07921d3aa49bb816df9d4a3ae2825",
+    "title": "Journal data"
+   },
+   {
+    "key": "schedule.collect",
+    "kind": "schedule",
+    "resource_id": "sched_5e4ce0cb427c5af39636e1d27f65974d",
+    "title": "Journal collect"
+   },
+   {
+    "key": "schedule.handler[atlas]",
+    "kind": "schedule",
+    "resource_id": "sched_7c5c69e8f56b537e91027918d07f368d",
+    "title": "Journal handler"
+   },
+   {
+    "key": "schedule.handler[brook]",
+    "kind": "schedule",
+    "resource_id": "sched_26eaf69878455452a109b99d2dd5bdd0",
+    "title": "Journal handler"
+   },
+   {
+    "key": "schedule.review",
+    "kind": "schedule",
+    "resource_id": "sched_c747127aae985e86a8163d879fd722ae",
+    "title": "Journal review"
+   },
+   {
+    "key": "settings",
+    "kind": "duckdb_rows",
+    "resource_id": "art_18d07921d3aa49bb816df9d4a3ae2825",
+    "title": "settings"
+   },
+   {
+    "key": "workflow.collect",
+    "kind": "workflow",
+    "resource_id": "journal-collect-18d07921d3aa",
+    "title": "Journal collect"
+   },
+   {
+    "key": "workflow.handler",
+    "kind": "workflow",
+    "resource_id": "journal-handler-7a64adf28737",
+    "title": "Journal handler"
+   },
+   {
+    "key": "workflow.review",
+    "kind": "workflow",
+    "resource_id": "journal-review-18d07921d3aa",
+    "title": "Journal review"
+   }
+  ],
+  "created_at": "2026-12-15T07:45:43.184104",
+  "health": {
+   "status": "error",
+   "issues": [
+    {
+     "severity": "error",
+     "code": "needs_owner_approval",
+     "title": "This app needs the owner's approval",
+     "message": "Set up by an agent. Approve it to let its schedules run.",
+     "resource_key": "schedule.collect",
+     "schedule_id": "sched_5e4ce0cb427c5af39636e1d27f65974d",
+     "task_id": null
+    },
+    {
+     "severity": "error",
+     "code": "needs_owner_approval",
+     "title": "This app needs the owner's approval",
+     "message": "Set up by an agent. Approve it to let its schedules run.",
+     "resource_key": "schedule.handler[atlas]",
+     "schedule_id": "sched_7c5c69e8f56b537e91027918d07f368d",
+     "task_id": null
+    },
+    {
+     "severity": "error",
+     "code": "needs_owner_approval",
+     "title": "This app needs the owner's approval",
+     "message": "Set up by an agent. Approve it to let its schedules run.",
+     "resource_key": "schedule.handler[brook]",
+     "schedule_id": "sched_26eaf69878455452a109b99d2dd5bdd0",
+     "task_id": null
+    },
+    {
+     "severity": "error",
+     "code": "needs_owner_approval",
+     "title": "This app needs the owner's approval",
+     "message": "Set up by an agent. Approve it to let its schedules run.",
+     "resource_key": "schedule.review",
+     "schedule_id": "sched_c747127aae985e86a8163d879fd722ae",
+     "task_id": null
+    }
+   ]
   }
  },
- "_comment": "Recorded from the real package service on synthetic data (tests/unit/test_package_ui_fixtures.py validates every entry against cognis/api/package_models.py). Payloads are shortened."
+ "make_app": {
+  "preview": {
+   "document_id": "dlv_11111111111111111111111111111111",
+   "name": "Káva",
+   "package_id": "local.alice.kava",
+   "version": "1.0.0",
+   "project_id": null,
+   "configuration_id": null,
+   "summary": "Káva becomes an app. It keeps your document, its data (coffee.json), 1 workflow and 1 schedule. Nothing is copied or deleted.",
+   "adopts": [
+    {
+     "kind": "rich_document",
+     "id": "dlv_11111111111111111111111111111111",
+     "title": "Káva",
+     "reason": "The app opens it."
+    },
+    {
+     "kind": "data_artifact",
+     "id": "art_9a58a8dd29c14b24972a8228d25229c1",
+     "title": "coffee.json",
+     "reason": "The document's live data reads it."
+    },
+    {
+     "kind": "workflow",
+     "id": "wf_restock",
+     "title": "Wf_Restock",
+     "reason": "Uses coffee.json in a fixed step."
+    },
+    {
+     "kind": "schedule",
+     "id": "sched_69cc9740f6684aecaeb7783ba482a949",
+     "title": "Daily coffee",
+     "reason": "Runs Wf_Restock."
+    }
+   ],
+   "optional": [
+    {
+     "kind": "workflow",
+     "id": "wf_notes",
+     "title": "Wf_Notes",
+     "reason": "Mentions coffee.json in its instructions."
+    },
+    {
+     "kind": "schedule",
+     "id": "sched_31ead0998fde46dda8f76bc6f9853427",
+     "title": "Coffee notes",
+     "reason": "Runs Wf_Notes, which mentions coffee.json in its instructions."
+    },
+    {
+     "kind": "schedule",
+     "id": "sched_c9ea879bb90b4245ae64c07384a5cd41",
+     "title": "Watch the coffee",
+     "reason": "Runs when coffee.json changes."
+    }
+   ],
+   "left_out": []
+  },
+  "result": {
+   "document_id": "dlv_11111111111111111111111111111111",
+   "name": "Káva",
+   "package_id": "local.alice.kava",
+   "version": "1.0.0",
+   "project_id": null,
+   "configuration_id": null,
+   "summary": "Káva becomes an app. It keeps your document, its data (coffee.json), 1 workflow and 1 schedule. Nothing is copied or deleted.",
+   "adopts": [
+    {
+     "kind": "rich_document",
+     "id": "dlv_11111111111111111111111111111111",
+     "title": "Káva",
+     "reason": "The app opens it."
+    },
+    {
+     "kind": "data_artifact",
+     "id": "art_9a58a8dd29c14b24972a8228d25229c1",
+     "title": "coffee.json",
+     "reason": "The document's live data reads it."
+    },
+    {
+     "kind": "workflow",
+     "id": "wf_restock",
+     "title": "Wf_Restock",
+     "reason": "Uses coffee.json in a fixed step."
+    },
+    {
+     "kind": "schedule",
+     "id": "sched_69cc9740f6684aecaeb7783ba482a949",
+     "title": "Daily coffee",
+     "reason": "Runs Wf_Restock."
+    }
+   ],
+   "optional": [
+    {
+     "kind": "workflow",
+     "id": "wf_notes",
+     "title": "Wf_Notes",
+     "reason": "Mentions coffee.json in its instructions."
+    },
+    {
+     "kind": "schedule",
+     "id": "sched_31ead0998fde46dda8f76bc6f9853427",
+     "title": "Coffee notes",
+     "reason": "Runs Wf_Notes, which mentions coffee.json in its instructions."
+    },
+    {
+     "kind": "schedule",
+     "id": "sched_c9ea879bb90b4245ae64c07384a5cd41",
+     "title": "Watch the coffee",
+     "reason": "Runs when coffee.json changes."
+    }
+   ],
+   "left_out": [],
+   "source_artifact_id": "art_6296f222991a4e90af20e14c4aa98cb6",
+   "plan": {
+    "plan_id": "pplan_be390b5c080146c3b414a5d27ea7c21b",
+    "package_id": "local.alice.kava",
+    "package_version": "1.0.0",
+    "configuration_id": null,
+    "project_id": null,
+    "action": "configure",
+    "config": {},
+    "operations": [
+     {
+      "index": 0,
+      "resource_key": "document",
+      "kind": "rich_document",
+      "action": "adopt",
+      "resource_id": "dlv_11111111111111111111111111111111",
+      "title": "Káva",
+      "summary": "Becomes part of the app as it is. Nothing in it changes.",
+      "payload": {
+       "adopt": "dlv_11111111111111111111111111111111"
+      },
+      "diff": null,
+      "risk": null,
+      "detail": "in_place",
+      "expect": {
+       "adoptable": true,
+       "ledger_version": 0
+      }
+     },
+     {
+      "index": 1,
+      "resource_key": "data.f9a58a8dd29c1",
+      "kind": "data_artifact",
+      "action": "adopt",
+      "resource_id": "art_9a58a8dd29c14b24972a8228d25229c1",
+      "title": "coffee.json",
+      "summary": "Becomes part of the app as it is. Nothing in it changes.",
+      "payload": {
+       "adopt": "art_9a58a8dd29c14b24972a8228d25229c1"
+      },
+      "diff": null,
+      "risk": null,
+      "detail": "in_place",
+      "expect": {
+       "adoptable": true,
+       "ledger_version": 0
+      }
+     },
+     {
+      "index": 2,
+      "resource_key": "workflow.we0b943529d3f",
+      "kind": "workflow",
+      "action": "adopt",
+      "resource_id": "wf_restock",
+      "title": "Wf_Restock",
+      "summary": "Becomes part of the app as it is. Nothing in it changes.",
+      "payload": {
+       "adopt": "wf_restock"
+      },
+      "diff": null,
+      "risk": null,
+      "detail": "in_place",
+      "expect": {
+       "adoptable": true,
+       "ledger_version": 0
+      }
+     },
+     {
+      "index": 3,
+      "resource_key": "schedule.s69cc9740f668",
+      "kind": "schedule",
+      "action": "adopt",
+      "resource_id": "sched_69cc9740f6684aecaeb7783ba482a949",
+      "title": "Daily coffee",
+      "summary": "Becomes part of the app as it is. Nothing in it changes.",
+      "payload": {
+       "adopt": "sched_69cc9740f6684aecaeb7783ba482a949"
+      },
+      "diff": null,
+      "risk": null,
+      "detail": "in_place",
+      "expect": {
+       "adoptable": true,
+       "ledger_version": 0
+      }
+     }
+    ],
+    "plan_hash": "a097318492457906719f2073b9cd2cfd8aaee3f8f7c95d33bf9026b6e4ca7733",
+    "status": "pending",
+    "created_by_agent_id": null,
+    "applied_by_agent_id": null,
+    "created_at": "2026-12-17T11:40:41.389563Z",
+    "expires_at": "2026-12-18T11:40:41.389563Z",
+    "warnings": [],
+    "operation_results": []
+   }
+  }
+ }
 }

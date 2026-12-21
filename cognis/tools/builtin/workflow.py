@@ -27,6 +27,7 @@ from cognis.models.deliverable import (
     RICH_DELIVERABLE_MAX_BLOCKS,
     RICH_DELIVERABLE_MAX_BYTES,
     RICH_DELIVERABLE_MAX_QUERIES,
+    RICH_FOLLOW_UPS_SCHEMA,
     RICH_MEDIA_INPUT_SCHEMA,
     RICH_NUMBER_FORMAT_SCHEMA,
     RICH_PAGE_MAX_BLOCKS,
@@ -58,6 +59,7 @@ from cognis.models.rich_data import (
     Query,
     inline_schema,
 )
+from cognis.models.rich_explainer import DESCRIPTOR, LEVELS
 from cognis.models.rich_gallery import GalleryQueryBlock
 from cognis.models.rich_genealogy import (
     FamilyTreeBlock,
@@ -65,7 +67,10 @@ from cognis.models.rich_genealogy import (
     PersonProfileBlock,
     PhotoGridBlock,
 )
+from cognis.models.rich_items import ActionHistoryBlock
 from cognis.models.rich_map import MapBlock
+from cognis.models.rich_native import NativeBlock
+from cognis.models.rich_quiz import QuizBlock
 from cognis.models.rich_step_timer import StepTimerBlock
 from cognis.models.rich_video import VideoBlock
 from cognis.models.tool import (
@@ -170,7 +175,15 @@ PACKAGE_PLAN_TOOL = ToolDefinition(
         "works) and, after an adopt_ambiguous result, select: slot to the schedule ID "
         "to keep. unchanged counts operations already managed and as wanted (not listed); "
         "adopted counts existing objects already as wanted that applying only starts to "
-        "manage (listed as adopt)."
+        "manage (listed as adopt). remove with trash_data true also moves the app's "
+        "documents, data files and pictures, made or adopted, to Trash (restorable "
+        "there); what something outside the app uses or other people share is listed "
+        "as kept with the reason. While a setup is installed its documents, data, "
+        "workflows and schedules belong to the app: deleting them, revising its "
+        "documents, changing tables or views of its data, or editing or deleting its "
+        "workflows and schedules fails with resource_owned_by_app (with app and "
+        "configuration_id); change the app or remove it instead. Rows, document actions "
+        "and turning a schedule on or off stay allowed."
     ),
     parameters={
         "type": "object",
@@ -203,6 +216,14 @@ PACKAGE_PLAN_TOOL = ToolDefinition(
                     "to the project."
                 ),
             },
+            "trash_data": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "remove only: also move the app's documents, data files and pictures "
+                    "to Trash. Only when the user asked to delete the app's data."
+                ),
+            },
         },
         "required": ["package_id", "action"],
     },
@@ -223,7 +244,8 @@ PACKAGE_APPLY_TOOL = ToolDefinition(
         "nothing). A plan that no "
         "longer matches the live resources returns plan_stale with nothing changed; "
         "compute a new plan. Schedules you create or change get this chat's authority, "
-        "as with manage_schedules."
+        "as with manage_schedules. If needs_owner_approval lists schedules, ask the "
+        "person to approve the app in Cognis before relying on scheduled runs."
     ),
     parameters={
         "type": "object",
@@ -262,6 +284,39 @@ PACKAGE_DISCARD_TOOL = ToolDefinition(
         "type": "object",
         "properties": {"plan_id": _PLAN_ID},
         "required": ["plan_id"],
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="packages",
+    profile_group="system",
+    read_only=False,
+    mutation_kind="update",
+)
+PACKAGE_STATUS_TOOL = ToolDefinition(
+    name="package_status",
+    description=(
+        "Set the one short status line an installed app shows on the dashboard, for "
+        "example 'Evening · tomorrow 07:00 parcel'. Plain text, 1 to 80 characters, no "
+        "markup. A line older than 18 hours is no longer shown, so an app sets it each "
+        "time its state changes. Only for a setup the user owns; it does not change the "
+        "app itself."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "configuration_id": {
+                "type": "string",
+                "description": "The setup (pcfg_...) whose line to set.",
+            },
+            "text": {"type": "string", "minLength": 1, "maxLength": 80},
+            "tone": {
+                "type": "string",
+                "enum": ["neutral", "attention"],
+                "default": "neutral",
+                "description": "attention marks a line the user should notice.",
+            },
+        },
+        "required": ["configuration_id", "text"],
         "additionalProperties": False,
     },
     source=_SOURCE,
@@ -331,14 +386,16 @@ PACKAGE_PUBLISH_TOOL = ToolDefinition(
 PACKAGE_EXPORT_TOOL = ToolDefinition(
     name="package_export",
     description=(
-        "Write a package release the user can see to a new artifact they own (a "
-        ".cognispkg archive) and return its artifact_id, for reading or republishing a "
-        "changed copy."
+        "Return the source of a package release the user can see as a downloadable "
+        "file (a .cognispkg archive: the package directory zipped) with its artifact_id "
+        "and version; the newest version unless version is given. For the user's own app "
+        "it is the app's source file itself. Edit it anywhere and import it again with "
+        "package_release (source_artifact_id). Cognis Store apps are not exported."
     ),
     parameters={
         "type": "object",
         "properties": {"package_id": _PACKAGE_ID, "version": _VERSION},
-        "required": ["package_id", "version"],
+        "required": ["package_id"],
         "additionalProperties": False,
     },
     source=_SOURCE,
@@ -442,7 +499,7 @@ PACKAGE_UNINSTALL_TOOL = ToolDefinition(
         "Remove the user's own copy of a package, or a project's or everyone's "
         "availability that the user manages. It is refused (in_use) while a setup "
         "would lose its only covering audience; remove those setups first with "
-        "package_plan action remove."
+        "package_plan action remove (trash_data true also moves their data to Trash)."
     ),
     parameters={
         "type": "object",
@@ -459,6 +516,129 @@ PACKAGE_UNINSTALL_TOOL = ToolDefinition(
     profile_group="system",
     read_only=False,
     mutation_kind="delete",
+)
+_ADOPTED_IDS = {
+    "type": "array",
+    "items": {"type": "string"},
+    "maxItems": 50,
+}
+PACKAGE_MAKE_APP_TOOL = ToolDefinition(
+    name="package_make_app",
+    description=(
+        "Make an app from one of the user's own Rich documents, or a new version of the "
+        "app it already is. The app is a personal package (an owner-only local.* release "
+        "only the user sees) that adopts, exactly as they are: the document, the data "
+        "files its live data reads, and the workflows and schedules found to keep that "
+        "data current. Adopting never changes, copies or deletes them; removing the app "
+        "later (package_plan action remove, then package_apply) lets them go as they "
+        "are. preview=true only reads: it returns what the app adopts (adopts), "
+        "workflows and schedules that only mention the data (optional, adopted only "
+        "when you name them in include) and what cannot be adopted (left_out, with "
+        "why); decide the optional ones from their reason before making the app. "
+        "Without preview it writes the package source to a file the user owns, "
+        "publishes the release, gets it for the user and creates the setup plan; it "
+        "returns every adopted object, plan_id, plan_hash and the review link. Nothing "
+        "is adopted until package_apply applies the plan (or the user does in Cognis). "
+        "Getting an app is the user's decision, so making one only works in the user's "
+        "own chat when they asked for it (consent_required otherwise)."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "document_id": {
+                "type": "string",
+                "description": "Any revision ID (dlv_...) of the user's own Rich document.",
+            },
+            "preview": {
+                "type": "boolean",
+                "description": "Return what the app would adopt and write nothing.",
+            },
+            "include": {
+                **_ADOPTED_IDS,
+                "description": "IDs from optional to adopt too.",
+            },
+            "exclude": {
+                **_ADOPTED_IDS,
+                "description": "Workflow or schedule IDs from adopts to leave out.",
+            },
+            "icon": {
+                "type": "string",
+                "description": (
+                    "The app's icon instead of the document's: a picture the user can "
+                    "read (img_... or art_..., PNG, JPEG or WebP) or a Lucide icon name. "
+                    "Changes only the app, never the document."
+                ),
+            },
+        },
+        "required": ["document_id"],
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="packages",
+    profile_group="system",
+    read_only=False,
+    non_bypassable=True,
+    mutation_kind="create",
+    side_effects=[
+        "Writes the app's package source to a file the user owns, publishes an owner-only "
+        "personal release, gets it for the user and creates a setup plan (preview writes "
+        "nothing). It adopts nothing until the plan is applied, and never changes, copies "
+        "or deletes the adopted document, data, workflows or schedules."
+    ],
+)
+PACKAGE_RELEASE_TOOL = ToolDefinition(
+    name="package_release",
+    description=(
+        "Release the next version of one of the user's own apps (a local.* package they "
+        "published or made from a document) from its source, and plan the "
+        "update of each of their setups of it. The source is either source_artifact_id "
+        "(a .cognispkg archive, e.g. from package_export, edited anywhere) or files: "
+        "text files by path (cognis-package.json, documents/*.rich.json, schema/*.sql, "
+        "...) written over the app's current source; null deletes a file. version "
+        "defaults to the next patch version (or the source's own when it is newer); a "
+        "missing changelog section is added. It validates first: a failing source "
+        "returns validation_failed with the report (file path and message) and writes "
+        "nothing. It then saves the source as the next revision of the app's source "
+        "file, publishes the version and returns one plan per setup. It never applies: "
+        "show the user each plan and apply with package_apply only when they ask. "
+        "waiting_for_ok means the version needs new capabilities: the user accepts it "
+        "(package_update accept) before setups can move. source_in_trash means the "
+        "app's source file is in Trash: the user restores it first. Only in the user's "
+        "own chat when they asked (consent_required otherwise)."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "package_id": _PACKAGE_ID,
+            "source_artifact_id": {
+                "type": "string",
+                "description": "The artifact (art_...) holding the whole package archive.",
+            },
+            "files": {
+                "type": "object",
+                "description": (
+                    "Text files by package path, written over the current source; a null "
+                    "value deletes the file. Use source_artifact_id for large or binary "
+                    "changes."
+                ),
+                "additionalProperties": {"type": ["string", "null"]},
+            },
+            "version": {**_VERSION, "pattern": r"^\d+\.\d+\.\d+$"},
+        },
+        "required": ["package_id"],
+        "additionalProperties": False,
+    },
+    source=_SOURCE,
+    category="packages",
+    profile_group="system",
+    read_only=False,
+    non_bypassable=True,
+    mutation_kind="create",
+    side_effects=[
+        "Saves the app's source as a new revision of the user's source file, publishes an "
+        "owner-only version and moves the user's own copy of the app to it; creates an "
+        "update plan per setup and applies none."
+    ],
 )
 FEEDBACK_CHILD_PROPERTIES = {
     "feedback_submissions": {
@@ -859,6 +1039,9 @@ _GENERIC_RICH_BLOCK_SCHEMA = {
                 ("calendar", CalendarBlock),
                 ("video", VideoBlock),
                 ("step_timer", StepTimerBlock),
+                ("action_history", ActionHistoryBlock),
+                ("quiz", QuizBlock),
+                ("model", NativeBlock),
                 ("family_tree", FamilyTreeBlock),
                 ("person_profile", PersonProfileBlock),
                 ("person_grid", PersonGridBlock),
@@ -1117,13 +1300,15 @@ _GENERIC_RICH_PAYLOAD_SCHEMA = {
     "type": "object",
     "definitions": {"genericRichBlock": _GENERIC_RICH_BLOCK_SCHEMA},
     "properties": {
-        "type": {"type": "string", "enum": ["report", "dashboard", "pulse"]},
+        "type": {"type": "string", "enum": ["report", "dashboard", "pulse", "explainer"]},
+        "audience": {"type": "string", "enum": list(LEVELS)},
         "title": {"type": "string", "minLength": 1, "pattern": "\\S"},
         "blocks": {
             "type": "array",
             "items": _GENERIC_RICH_BLOCK_SCHEMA,
         },
         "pages": rich_pages_input_schema(_GENERIC_RICH_BLOCK_SCHEMA),
+        "follow_ups": RICH_FOLLOW_UPS_SCHEMA,
         "assets": {"type": "array", "items": {"type": "object"}},
         "sources": {"type": "array", "items": {"type": "object"}},
         "actions": inline_schema(ACTION_ADAPTER.json_schema()),
@@ -1165,7 +1350,7 @@ _GENERIC_RICH_PAYLOAD_SCHEMA = {
         "metadata": {
             "type": "object",
             "properties": {
-                "presentation": {"type": "string", "enum": ["dashboard", "pulse"]},
+                "presentation": {"type": "string", "enum": ["dashboard", "pulse", "explainer"]},
                 "viewer_identity": {
                     "oneOf": [
                         {"type": "null"},
@@ -1302,6 +1487,12 @@ _RICH_WRITE_DELIVERABLE_SCHEMA: dict[str, Any] = {
 
 _DASHBOARD_AUTHORING_SCHEMA: dict[str, Any] = copy.deepcopy(_RICH_WRITE_DELIVERABLE_SCHEMA)
 _DASHBOARD_AUTHORING_SCHEMA["properties"]["action"]["const"] = "rich:dashboard"
+_EXPLAINER_SCHEMA: dict[str, Any] = copy.deepcopy(_RICH_WRITE_DELIVERABLE_SCHEMA)
+_EXPLAINER_SCHEMA["properties"]["action"]["const"] = "rich:explainer"
+_lesson = _EXPLAINER_SCHEMA["properties"]["payload"]
+_lesson["description"] = DESCRIPTOR["summary"]
+_lesson["properties"]["type"] = {"const": "explainer"}
+_lesson["required"] = ["audience", "language", "title", "blocks", "sources"]
 
 _PULSE_WRITE_DELIVERABLE_SCHEMA = copy.deepcopy(PULSE_WRITE_DELIVERABLE_SCHEMA)
 _PULSE_BLOCK_SCHEMA = _PULSE_WRITE_DELIVERABLE_SCHEMA["definitions"]["pulseRichBlock"]
@@ -1369,7 +1560,24 @@ _RICH_TABLE_LAYOUT_CONTRACT: dict[str, object] = {
             "up to 3 fact chips, row_actions as buttons); list shows to-do-like rows (a tone "
             "icon, title and detail, a trailing date or value). A data_table with an image "
             "column shows cards on phones unless layout is table. Things you own get "
-            "pictures, things you do get list rows, things you compare get tables."
+            "pictures, things you do get list rows, things you compare get tables. items "
+            "(needs row_key and item) makes each row an actionable item the reader handles "
+            "in place; see item."
+        ),
+        "item": (
+            "data_table layout items only: {title_column, kind_column?, kinds? {value: {label, "
+            "icon?, hue?}}, due_column? (ISO date or datetime), source? {label_column, "
+            "url_column?, kind_column?}, work_column? (work item IDs), detail? {columns?, "
+            "notes_column?, history_column? ([{at, actor, text}])}, capture? {run, text_input, "
+            "when_input?, kind_input?, placeholder?}, and gesture slots done, snooze, edit, "
+            "decide, delegate, ask, open, drop: {run, label?, inputs? {action_input: column}, "
+            "when? {column, equals|in}}}. snooze adds until_input (a datetime input) and "
+            "presets (hour, evening, morning, next_week, pick) with morning/evening 'HH:MM' or "
+            "{param}; decide adds choice_input and options_column. Phones swipe right for done "
+            "and left for snooze; keys j/k x s e a d Enter n z. Give the done/snooze/drop "
+            "actions optimistic {hide: true} and undo {run, inputs_from: 'result'}; their "
+            "workflow returns outputs.undo with the inverse's inputs. Pair with an "
+            "action_history block {limit?, actions?} so the reader sees and undoes what they did."
         ),
         "title_column, subtitle_column, status_column, tone_column, trailing_column": (
             "keys of declared columns for cards and list. Omitted: the first priority 1 "
@@ -1531,6 +1739,8 @@ _GENERIC_RICH_COMPOSITION_GUIDE: dict[str, object] = {
                 "timeline",
                 "steps",
                 "step_timer",
+                "quiz",
+                "model",
                 "day_agenda",
                 "incident_timeline",
                 "checklist",
@@ -1542,6 +1752,15 @@ _GENERIC_RICH_COMPOSITION_GUIDE: dict[str, object] = {
                 "{bind}/{query} rows, optional target_unit, summary pills and a "
                 "scale {base, value} (or {bind} yielding it) that scales targets and amounts "
                 "in text but never times."
+            ),
+        },
+        "living_apps": {
+            "blocks": ["data_table", "action_history"],
+            "use_for": (
+                "Things the reader does or handles (tasks, requests, reminders, decisions): a "
+                "data_table with layout items and an item declaration whose gestures run "
+                "declared actions, optimistically and with undo; action_history lists what the "
+                "reader did here with Undo while the item is unchanged."
             ),
         },
         "prose_and_structure": {
@@ -1673,7 +1892,7 @@ WRITE_DELIVERABLE_TOOL = BaseToolDefinition(
             "outputs": {"type": "object"},
             "action": {
                 "type": "string",
-                "enum": ["rich", "rich:dashboard", "rich:pulse"],
+                "enum": ["rich", "rich:dashboard", "rich:pulse", "rich:explainer"],
             },
             "payload": {
                 "type": "object",
@@ -1701,6 +1920,7 @@ WRITE_DELIVERABLE_TOOL = BaseToolDefinition(
         "presentation_contracts": {
             "rich:dashboard": DASHBOARD_PRESENTATION_DESCRIPTOR,
             "rich:pulse": PULSE_PRESENTATION_DESCRIPTOR,
+            "rich:explainer": DESCRIPTOR,
         },
         "rich_media_contract": {
             "input": RICH_MEDIA_INPUT_SCHEMA,
@@ -1862,6 +2082,88 @@ WRITE_DELIVERABLE_TOOL = BaseToolDefinition(
             side_effects=[
                 "Persists a deliverable only after the dashboard presentation validator succeeds."
             ],
+            validator_ids=["write_deliverable.rich"],
+        ),
+        NativeToolOperation(
+            operation="rich:explainer",
+            summary="Teach a concept with a model and self-check. Load cognis-explainer.",
+            mutation_kind=ToolMutationKind.CREATE,
+            input_schema=_EXPLAINER_SCHEMA,
+            semantics=declared_default_semantics(ToolMutationKind.CREATE),
+            examples=[
+                {
+                    "action": "rich:explainer",
+                    "payload": {
+                        "title": "Equal shares",
+                        "audience": "elementary",
+                        "language": "en",
+                        "blocks": [
+                            {"type": "markdown", "content": "Can two slices be half a pizza?"},
+                            {
+                                "type": "model",
+                                "version": 1,
+                                "title": "Share a pizza",
+                                "parameters": {
+                                    "name": "fractions",
+                                    "shape": "circle",
+                                    "parts": 4,
+                                    "selected": 2,
+                                },
+                                "description": "Two of four equal slices are selected.",
+                                "change_description": "Select another to get more than half.",
+                            },
+                            {
+                                "type": "steps",
+                                "items": [
+                                    {"title": "Divide", "content": "Make four equal slices."},
+                                    {"title": "Share", "content": "Give two to each friend."},
+                                ],
+                            },
+                            {
+                                "type": "markdown",
+                                "role": "example",
+                                "content": "Three of six equal pieces also make half.",
+                            },
+                            {
+                                "type": "quiz",
+                                "id": "share",
+                                "title": "Your turn",
+                                "questions": [
+                                    {
+                                        "id": "pieces",
+                                        "kind": "single",
+                                        "prompt": "Half of eight equal pieces?",
+                                        "options": [
+                                            {"id": "a", "label": "Four"},
+                                            {"id": "b", "label": "Three"},
+                                        ],
+                                        "solution": {
+                                            "answer": "a",
+                                            "explanation": "Two groups of four make eight.",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "type": "section",
+                                "title": "Go deeper",
+                                "blocks": [
+                                    {"type": "markdown", "content": "What about unequal slices?"},
+                                    {"type": "source_list", "title": "Explore"},
+                                ],
+                            },
+                        ],
+                        "sources": [
+                            {
+                                "id": "parts",
+                                "title": "PhET: Fractions Intro",
+                                "url": "https://phet.colorado.edu/en/simulations/fractions-intro",
+                            }
+                        ],
+                    },
+                }
+            ],
+            side_effects=["Persists a validated Rich lesson."],
             validator_ids=["write_deliverable.rich"],
         ),
         NativeToolOperation(

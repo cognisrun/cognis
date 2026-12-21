@@ -8,15 +8,18 @@
   import Crosshair from 'lucide-svelte/icons/crosshair';
   import ChevronUp from 'lucide-svelte/icons/chevron-up';
   import ChevronDown from 'lucide-svelte/icons/chevron-down';
+  import ChevronsUpDown from 'lucide-svelte/icons/chevrons-up-down';
+  import ChevronsDownUp from 'lucide-svelte/icons/chevrons-down-up';
   import Search from 'lucide-svelte/icons/search';
   import Button from '$lib/components/ui/Button.svelte';
   import { blockTitle, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
+  import { dataFailureText } from '../data-failure';
   import { getLiveContext } from '../live-data';
   import { getRichViewerContext } from '../viewer-context';
   import PersonAvatar from './PersonAvatar.svelte';
   import {
     COMPACT_TREE_METRICS, TREE_METRICS, buildGraph, fold, genealogyCopy, layoutTree, lifeSpan, rowsOf,
-    type Box, type TreeLayout,
+    type Box, type TreeLayout, type TreeNode,
   } from './genealogy';
   import { rememberPeople } from './registry';
 
@@ -48,14 +51,34 @@
   const focus = $derived(graph.people.has(requestedFocus) ? requestedFocus
     : home || (graph.people.keys().next().value ?? ''));
   const selected = $derived(openParam ? String($liveState?.params[openParam] ?? '') : '');
-  // A phone shows at most two generations of ancestors, and only one when the grandparents would
-  // push the parents apart beyond the screen; the chevrons on the shown parents continue upwards.
+  // Lines the reader expanded in place, and whether every generation is shown. Both belong to
+  // one focus: a new focus starts from the document's depth again.
+  let expandUp = $state<ReadonlySet<string>>(new Set());
+  let expandDown = $state<ReadonlySet<string>>(new Set());
+  let expandAll = $state(false);
+  let expandedFor = '';
+  $effect.pre(() => {
+    if (focus === expandedFor) return;
+    expandedFor = focus;
+    expandUp = new Set(); expandDown = new Set(); expandAll = false;
+  });
+  const expanded = $derived(expandAll || expandUp.size > 0 || expandDown.size > 0);
+  const MAX_ANCESTORS = 8;
+  const MAX_DESCENDANTS = 6;
+  // A phone opens with at most three generations of ancestors, fewer when the older ones would
+  // push the parents apart beyond the screen; the chevrons on the top cards continue upwards.
   const layout: TreeLayout = $derived.by(() => {
-    const options = { ancestors: Number(block.ancestors ?? 3), descendants: Number(block.descendants ?? 2) };
-    if (!compact) return layoutTree(graph, focus, options, metrics);
-    const two = layoutTree(graph, focus, { ...options, ancestors: Math.min(2, options.ancestors) }, metrics);
-    const fits = (two.frame.right - two.frame.left + 2 * FIT_MARGIN) * PHONE_SCALE <= free.right - free.left;
-    return fits || options.ancestors < 2 ? two : layoutTree(graph, focus, { ...options, ancestors: 1 }, metrics);
+    const options = expandAll
+      ? { ancestors: MAX_ANCESTORS, descendants: MAX_DESCENDANTS, expandUp, expandDown }
+      : { ancestors: Number(block.ancestors ?? 3), descendants: Number(block.descendants ?? 2), expandUp, expandDown };
+    if (!compact || expandAll) return layoutTree(graph, focus, options, metrics);
+    let result = layoutTree(graph, focus, { ...options, ancestors: Math.min(3, options.ancestors) }, metrics);
+    for (let ancestors = Math.min(3, options.ancestors) - 1; ancestors >= 1; ancestors -= 1) {
+      const fits = (result.frame.right - result.frame.left + 2 * FIT_MARGIN) * PHONE_SCALE <= free.right - free.left;
+      if (fits) break;
+      result = layoutTree(graph, focus, { ...options, ancestors }, metrics);
+    }
+    return result;
   });
   const W = $derived(metrics.width);
   const H = $derived(metrics.height);
@@ -124,6 +147,24 @@
     void tick().then(() => frameFocus(smooth));
   });
 
+  /** Continue a person's line in place; the person's card keeps its place on screen. */
+  function grow(node: TreeNode, direction: 'up' | 'down') {
+    if (dragged) return;
+    const before = { x: node.x * k + x, y: node.y * k + y };
+    if (direction === 'up') expandUp = new Set(expandUp).add(node.id);
+    else expandDown = new Set(expandDown).add(node.id);
+    void tick().then(() => {
+      const after = layout.nodes.find((item) => item.key === node.key) ?? layout.nodes.find((item) => item.id === node.id);
+      if (after) moveCamera({ x: before.x - after.x * k, y: before.y - after.y * k }, false);
+    });
+  }
+  /** Show every generation, or go back to the document's depth (also dropping expanded lines). */
+  function toggleExpanded() {
+    const open = !expanded;
+    expandUp = new Set(); expandDown = new Set(); expandAll = open;
+    void tick().then(() => (open ? fit() : frameFocus(true)));
+  }
+
   function setParam(name: string, value: string) {
     if (name) live?.change(name, value);
   }
@@ -151,7 +192,10 @@
     return { x: event.clientX - box.left, y: event.clientY - box.top };
   }
   function pointerdown(event: PointerEvent) {
-    if (event.button !== 0 || (event.target as HTMLElement).closest('.tree-toolbar')) return;
+    if (event.button !== 0 || (event.target as HTMLElement).closest('.tree-toolbar')) {
+      lastTap = null;
+      return;
+    }
     pointers.set(event.pointerId, local(event));
     const c = centroid();
     start = { x, y, cx: c.cx, cy: c.cy, distance: c.distance, k };
@@ -169,14 +213,29 @@
     moveCamera({ k: scale, x: c.cx - tx * scale, y: c.cy - ty * scale }, false);
   }
   function pointerup(event: PointerEvent) {
-    pointers.delete(event.pointerId);
+    if (!pointers.delete(event.pointerId)) return;
     if (pointers.size) {
       const c = centroid();
       start = { x, y, cx: c.cx, cy: c.cy, distance: c.distance, k };
     } else {
       start = null;
+      if (event.type === 'pointerup' && !dragged && !(event.target as HTMLElement).closest('button, a, input')) doubleTap(event);
+      else lastTap = null;
       // The click that ends a drag arrives after this event; forget the drag afterwards.
       setTimeout(() => dragged = false);
+    }
+  }
+  // A second tap (or click) on the canvas background close to the first zooms in at that point;
+  // at the closest zoom it fits the tree again. Cards and controls keep their own taps.
+  let lastTap: { time: number; x: number; y: number } | null = null;
+  function doubleTap(event: PointerEvent) {
+    const point = local(event);
+    if (lastTap && event.timeStamp - lastTap.time < 350 && Math.hypot(point.x - lastTap.x, point.y - lastTap.y) < 30) {
+      lastTap = null;
+      if (k >= clampZoom(Infinity) * 0.98) fit();
+      else zoomBy(2, point.x, point.y);
+    } else {
+      lastTap = { time: event.timeStamp, ...point };
     }
   }
   function wheel(event: WheelEvent) {
@@ -246,7 +305,7 @@
     onpointerdown={pointerdown} onpointermove={pointermove} onpointerup={pointerup} onpointercancel={pointerup}
     onwheel={wheel} onkeydown={keydown}>
     {#if status === 'failed' || status === 'unavailable'}
-      <p class="tree-message" role="status">{status === 'failed' ? 'Data evaluation failed.' : 'Source unavailable.'}</p>
+      <p class="tree-message" role="status">{dataFailureText(status, block.__data_error, viewer?.language() === 'cs')}</p>
     {:else if !graph.people.size}
       <p class="tree-message" role="status">{status === 'loading' ? copy.loading : copy.empty}</p>
     {:else}
@@ -290,12 +349,14 @@
                   onclick={() => { if (!dragged) refocus(node.id); }}><Crosshair size={14} aria-hidden="true" /></Button>
               {/if}
               {#if node.moreUp}
-                <Button class="tree-card-more up" variant="ghost" size="inline" aria-label={`${copy.moreUp}: ${person.name}`} title={copy.moreUp}
-                  onclick={() => { if (!dragged) refocus(node.id); }}><ChevronUp size={14} aria-hidden="true" /></Button>
+                {@const label = node.grows ? copy.expandUp : copy.moreUp}
+                <Button class="tree-card-more up" variant="ghost" size="inline" aria-label={`${label}: ${person.name}`} title={label}
+                  onclick={() => { if (node.grows) grow(node, 'up'); else if (!dragged) refocus(node.id); }}><ChevronUp size={14} aria-hidden="true" /></Button>
               {/if}
               {#if node.moreDown}
-                <Button class="tree-card-more down" variant="ghost" size="inline" aria-label={`${copy.moreDown}: ${person.name}`} title={copy.moreDown}
-                  onclick={() => { if (!dragged) refocus(node.id); }}><ChevronDown size={14} aria-hidden="true" /></Button>
+                {@const label = node.grows ? copy.expandDown : copy.moreDown}
+                <Button class="tree-card-more down" variant="ghost" size="inline" aria-label={`${label}: ${person.name}`} title={label}
+                  onclick={() => { if (node.grows) grow(node, 'down'); else if (!dragged) refocus(node.id); }}><ChevronDown size={14} aria-hidden="true" /></Button>
               {/if}
             </div>
           {/if}
@@ -327,6 +388,10 @@
         <Button variant="secondary" size="icon" aria-label={copy.zoomIn} title={copy.zoomIn} onclick={() => zoomBy(1.25)}><ZoomIn size={16} aria-hidden="true" /></Button>
         <Button variant="secondary" size="icon" aria-label={copy.zoomOut} title={copy.zoomOut} onclick={() => zoomBy(0.8)}><ZoomOut size={16} aria-hidden="true" /></Button>
         <Button variant="secondary" size="icon" aria-label={copy.fit} title={copy.fit} onclick={() => fit()}><Maximize size={16} aria-hidden="true" /></Button>
+        <Button variant="secondary" size="icon" aria-label={expanded ? copy.collapseAll : copy.expandAll}
+          title={expanded ? copy.collapseAll : copy.expandAll} onclick={toggleExpanded}>
+          {#if expanded}<ChevronsDownUp size={16} aria-hidden="true" />{:else}<ChevronsUpDown size={16} aria-hidden="true" />{/if}
+        </Button>
         {#if home && home !== focus}
           <Button variant="secondary" size="icon" aria-label={copy.home} title={copy.home} onclick={() => refocus(home)}><House size={16} aria-hidden="true" /></Button>
         {/if}

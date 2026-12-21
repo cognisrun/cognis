@@ -61,8 +61,6 @@ describe('native host capability boundary', () => {
     expect(saveNativeChatDiagnostic('cognis-chat-diagnostic.json', 'é'.repeat(4 * 1024 * 1024 + 1))).toBe(false);
     expect(saveNativeChatDiagnostic('cognis-chat-diagnostic.json', '{}')).toBe(false);
     expect(saveNativeChatDiagnostic('cognis-chat-diagnostic.json', 'not JSON')).toBe(false);
-    window.__cognisNative.surface = 'rail';
-    expect(saveNativeChatDiagnostic('cognis-chat-diagnostic.json', '{}')).toBe(false);
     expect(send).not.toHaveBeenCalled();
   });
 

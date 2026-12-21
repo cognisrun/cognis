@@ -30,7 +30,11 @@ vi.mock('$lib/feedback/public-api', () => ({
               check: { label: 'Check ledger', chat: 'Check the ledger.' },
               upload: { label: 'Upload label', inputs: { photo: { type: 'file', accept: ['image/*'], max_bytes: 1024, max_files: 1 } }, chat: 'Read the label.' },
             },
-            blocks: [{ type: 'action', title: 'Ledger check', run: 'check' }, { type: 'action', title: 'Coffee label', run: 'upload' }] }, bytes_path: null }
+            blocks: [{ type: 'action', title: 'Ledger check', run: 'check' }, { type: 'action', title: 'Coffee label', run: 'upload' },
+              { type: 'quiz', id: 'guest', title: 'Practice', questions: [
+                { id: 'q', kind: 'short', prompt: 'Capital of Italy?',
+                  solution64: btoa(JSON.stringify({ answer: ['Rome'], match: 'exact', explanation: 'On the Tiber.' })) },
+              ] }] }, bytes_path: null }
       : { format: 'plain', mime_type: 'text/plain', filename: 'source.txt',
           content: 'Shared source evidence', rich_payload: null, bytes_path: null };
     actions = () => ({
@@ -117,6 +121,23 @@ it('shows guest comments without reply threads or execution UI', async () => {
   expect(await screen.findByText('Existing discussion')).toBeVisible();
   expect(screen.queryByRole('button', { name: 'Reply' })).toBeNull();
   expect(screen.queryByRole('button', { name: /Review selected|Send feedback|Start follow-up|Request task revision/ })).toBeNull();
+});
+
+it('grades an encoded quiz only after the guest checks their answer', async () => {
+  const source = publicState.access.source;
+  const original = { ...source };
+  try {
+    source.format = 'rich';
+    source.content_ref = `dlv_${crypto.randomUUID().replace(/-/g, '')}`;
+    savePublicFeedbackSession({ access: publicState.access, guest: null });
+    render(PublicFeedbackHost);
+    const group = await screen.findByRole('group', { name: /Capital of Italy/ }, { timeout: 20000 });
+    expect(document.body.textContent).not.toMatch(/Rome|Tiber/);
+    await fireEvent.input(group.querySelector('input')!, { target: { value: 'Milan' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+    expect(group.textContent).toContain('Rome');
+    expect(group.textContent).toContain('On the Tiber.');
+  } finally { Object.assign(source, original); }
 });
 
 it('hides comment controls for links that do not allow comments', async () => {

@@ -1,0 +1,4 @@
+[
+  {"type":"model","version":1,"title":"Jak se pohybují částice?","parameters":{"name":"particles","state":"liquid"}},
+  {"type":"model","version":1,"title":"Kdy se páka vyrovná?","parameters":{"name":"lever","force":2,"distance":4}}
+]

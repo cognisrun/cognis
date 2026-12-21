@@ -134,6 +134,37 @@ def test_systemone_route_logs_only_safe_upstream_metadata(gateway, monkeypatch, 
     assert "Is it aligned?" not in repr(vars(event))
 
 
+def test_embeddings_route_logs_safe_upstream_metadata(gateway, caplog) -> None:
+    from openai import RateLimitError
+
+    client, _, _, _, llm = gateway
+    llm.embed_response.side_effect = RateLimitError(
+        SENSITIVE,
+        response=httpx.Response(
+            429, request=httpx.Request("POST", "https://provider.test"), text=SENSITIVE
+        ),
+        body={"message": SENSITIVE, "type": "insufficient_quota", "code": "insufficient_quota"},
+    )
+    response = client.post(
+        "/v1/embeddings",
+        headers=companion(gateway, "mnemory"),
+        json={"model": "routes/mnemory_embedding", "input": ["memory"]},
+    )
+    assert response.status_code == 502
+    event = next(r for r in caplog.records if r.message == "inference_provider_error")
+    from cognis.logging import JSONFormatter
+
+    data = json.loads(JSONFormatter().format(event))
+    assert data["request_id"] == response.headers["x-request-id"]
+    assert data["request_id"].startswith("embd-")
+    assert data["operation"] == "embeddings"
+    assert data["error_category"] == "rate_limit"
+    assert data["upstream_status"] == 429
+    assert data["upstream_code"] == "insufficient_quota"
+    assert event.exc_info is None
+    assert SENSITIVE not in repr(vars(event)) + caplog.text + response.text
+
+
 @pytest.mark.parametrize(
     ("error", "status", "code"),
     [

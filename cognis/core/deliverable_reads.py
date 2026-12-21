@@ -49,11 +49,15 @@ async def readable_deliverables(
     ids = list(dict.fromkeys(deliverable_ids))
     if not ids:
         return {}
+    from cognis.core.packages.privacy import within_personal_scope
+
     rows = {
         row.deliverable_id: row
         for row in await session.scalars(
             select(DeliverableRow).where(
-                DeliverableRow.deliverable_id.in_(ids), deliverable_readable_clause()
+                DeliverableRow.deliverable_id.in_(ids),
+                deliverable_readable_clause(),
+                within_personal_scope(DeliverableRow, caller_email),
             )
         )
     }

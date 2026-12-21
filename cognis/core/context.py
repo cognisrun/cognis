@@ -5096,12 +5096,26 @@ def _events_to_messages_base(
                 child_id = event_data.get("child_session_id", "unknown")
                 mode = event_data.get("mode", "delegate")
                 error = event_data.get("error", "Unknown error")
+                # A failed child's saved tool work travels with its failure.
+                saved_work = event_data.get("result_content")
+                saved_work_text = (
+                    _bounded_delegation_replay_content(
+                        saved_work,
+                        call_id=event_data.get("call_id"),
+                        session_id=str(child_id) if child_id else None,
+                        partial=True,
+                    )
+                    + "\n"
+                    if isinstance(saved_work, str) and saved_work
+                    else ""
+                )
                 messages.append(
                     {
                         "role": "system",
                         "content": (
                             f'<delegation_result session="{child_id}" mode="{mode}" status="failed">\n'
                             f"Error: {error}\n"
+                            f"{saved_work_text}"
                             f"</delegation_result>"
                         ),
                         **({PROJECTION_EVENT_SEQS: [event_seq]} if event_seq is not None else {}),

@@ -40,6 +40,7 @@ from cognis.core.deliverable_links import (
     DeliverableShareUnavailable,
     signed_deliverable_view_link,
 )
+from cognis.core.packages.privacy import personal_setup, public_ref_allowed
 from cognis.models.artifact import ArtifactKind
 from cognis.rendering.deliverables import DeliverableRenderError, render_standalone_shell
 from cognis.store.content_liveness import artifact_mirror_is_readable, artifact_row_is_live
@@ -406,6 +407,8 @@ async def get_signed_url(
     artifact_store = request.app.state.artifact_store
     if is_deliverable_ref(artifact_id):
         async with request.app.state.session_factory() as session:
+            if not await public_ref_allowed(session, artifact_id):
+                raise api_exception(404, "not_found", "Artifact not found")
             ref = await get_accessible_deliverable_ref(
                 session,
                 artifact_store,
@@ -437,6 +440,8 @@ async def get_signed_url(
         }
     async with request.app.state.session_factory() as session:
         row = await get_artifact_record(session, artifact_id)
+        if row and await personal_setup(session, row):
+            raise api_exception(404, "not_found", "Artifact not found")
     if (
         row is None
         or not artifact_row_is_live(row)
@@ -605,6 +610,8 @@ async def _serve_signed_deliverable(
             )
         raise api_exception(403, "forbidden", "Invalid or expired artifact signature")
     async with request.app.state.session_factory() as session:
+        if not await public_ref_allowed(session, deliverable_id):
+            raise api_exception(404, "not_found", "Artifact not found")
         ref = await get_deliverable_ref_unscoped(session, artifact_store, deliverable_id)
     if ref is not None and mode == "download" and filename != ref.filename:
         from cognis.core.content_refs import deliverable_authoring_source
@@ -700,7 +707,11 @@ async def serve_document_link(
         head = await get_artifact_lineage_head(session, linked.lineage_id or linked.artifact_id)
         # A revision chain never crosses owners; without a live head the document is gone.
         row = head if head is not None and head.owner_email == linked.owner_email else None
-        readable = row is not None and await artifact_mirror_is_readable(session, row)
+        readable = (
+            row is not None
+            and await artifact_mirror_is_readable(session, row)
+            and not await personal_setup(session, row)
+        )
     if row is None or not readable or not artifact_row_is_live(row) or _is_expired(row):
         raise api_exception(404, "not_found", "Artifact not found")
     note_content_access("artifact", row.artifact_id, "public")
@@ -738,6 +749,7 @@ async def _serve_signed_artifact(
         artifact_readable = artifact_row is not None and (
             artifact_row_is_live(artifact_row)
             and await artifact_mirror_is_readable(session, artifact_row)
+            and not await personal_setup(session, artifact_row)
         )
         skill_asset_row = None
         if artifact_row is None and namespace == "skills":

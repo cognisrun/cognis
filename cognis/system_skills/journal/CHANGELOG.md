@@ -1,5 +1,35 @@
 # Changelog
 
+## [1.4.1] - 2026-12-17
+
+### Fixed
+
+- "Waiting on you" and "You wait for others" in the heading no longer count snoozed items, so the totals match the lists. A snoozed item is not on you until it wakes. My Day reads the same numbers.
+- On the Activity page the empty table and the note follow the language of the Journal.
+
+## [1.4.0] - 2026-12-16
+
+### Changed
+
+- Every list is a list of items you act on directly: Done, Snooze until a time you pick (later today, tomorrow, next week or a date), Edit, Decide (the options your agent offers, or your own answer), Hand to agent and Drop. Tap an item for its details, notes, where it came from and its history.
+- Done, Snooze and Drop can be undone right after, from the bar at the bottom or from "What I did" on the History page. Drop no longer asks first.
+- Add something in one line at the top of For you; with a time ("tomorrow at 9") it becomes a reminder. What you just added shows right under it.
+- Snoozed items leave their lists until their time and wait in a Snoozed list on the overview.
+- Waiting for others on the overview shows the first five, with "Show all" for the rest; the Agents page lists them all.
+- Other apps that use the Journal's actions (My Day) get the same actions, in your language.
+
+## [1.3.3] - 2026-12-16
+
+A list shows the first 4,000 characters of a long note, ending with "…". A note longer than a dashboard value may hold made its whole list fail, and with it every update of the Journal.
+
+## [1.3.2] - 2026-12-16
+
+The journal defines once what needs you (`v_attention`): overdue, due today, on you and waiting for others. The heading counts and My Day read the same view, so both apps show the same numbers. An item is overdue once its time has passed (an item due at midnight the next day), and on you counts only items you act on, not notes, watches or triage.
+
+## [1.3.1] - 2026-12-15
+
+The collector closes schedule failure alerts when the next complete schedule check confirms recovery.
+
 ## [1.3.0] - 2026-12-14
 
 ### Changed

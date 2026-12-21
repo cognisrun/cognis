@@ -49,7 +49,7 @@
 <fieldset class="rich-filter" data-rich-block-type={block.type} data-filter-type={definition?.type}
   disabled={!live}>
   <!-- Desktop shows the name inside each control, so the bar stays one line; phones keep a visible label. -->
-  <legend class:sr-only={!$isRichPhoneViewport}>{label}</legend>
+  <legend class:sr-only={!$isRichPhoneViewport || (definition?.type === 'date_range' && definition.max_span_days === 1)}>{label}</legend>
   {#if definition?.type === 'enum'}
     {#if segmentedChoice}
       <div class="choices" role="group" aria-label={label}>

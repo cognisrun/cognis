@@ -341,7 +341,8 @@ export class ScopedFixtureController {
     const items = missing ? [] : [
       ...(this.layoutCases ? layoutCaseItems(scope) : []),
       ...visualFixtureItems(scope),
-      ...Array.from({ length: 70 }, (_, index) => scopeItem(scope, index + 20)),
+      // Small enough that every snapshot row mounts within the timeline's initial render window.
+      ...Array.from({ length: 40 }, (_, index) => scopeItem(scope, index + 20)),
     ];
     const cursor = `fixture-${scope.key}-cursor-${this.snapshotRevision}`;
     this.serverCursorByScope.set(scope.key, cursor);

@@ -63,7 +63,7 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
     expect(await page.evaluate(() => JSON.parse(localStorage.getItem('cognis-startup-appearance')!).dark.family)).toBe('paper');
     await page.screenshot({ path: test.info().outputPath('pending-preferences.png') });
     releasePreferences();
-    await expect(page.locator('html')).toHaveAttribute('data-theme-family', 'classic');
+    await expect(page.locator('html')).toHaveAttribute('data-theme-family', 'porcelain');
     await expect(page.locator('html')).toHaveAttribute('data-resolved-theme', 'dark');
     await expect(page.getByRole('textbox', { name: 'Chat message', exact: true })).toBeEditable();
     const documentStarted = await page.evaluate(() => performance.timeOrigin);
@@ -84,7 +84,7 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
     await expect.poll(() => meCalls).toBe(2);
     await expect(page.getByRole('textbox', { name: 'Chat message', exact: true })).toBeEditable();
     await expect(page).toHaveURL(/\/chat\/conv-task-chat$/);
-    await expect(page.locator('html')).toHaveAttribute('data-theme-family', 'classic');
+    await expect(page.locator('html')).toHaveAttribute('data-theme-family', 'porcelain');
     await expect(page.locator('html')).toHaveAttribute('data-resolved-theme', 'dark');
     expect(await page.evaluate(() => performance.timeOrigin)).toBe(documentStarted);
     expect(navigation.some(path => path === '/login')).toBe(false);

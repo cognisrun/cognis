@@ -6,17 +6,14 @@
   import Minimize2 from 'lucide-svelte/icons/minimize-2';
   import X from 'lucide-svelte/icons/x';
   import { api } from '$lib/api/client';
-  import { wsClient } from '$lib/ws/client';
-  import ChatWorkspace from '$lib/components/chat-v2/ChatWorkspace.svelte';
-  import EscalationPrompt from '$lib/components/EscalationPrompt.svelte';
+  import ChatSurface from '$lib/components/chat-surface/ChatSurface.svelte';
   import SessionLogHeader from '$lib/components/chat-v2/SessionLogHeader.svelte';
   import SessionDetailsButton from '$lib/components/session/SessionDetailsButton.svelte';
   import AccessibleTabs from '$lib/components/ui/AccessibleTabs.svelte';
   import StatusBadge from '$lib/components/ui/StatusBadge.svelte';
   import StepResultView from '$lib/components/tasks/StepResultView.svelte';
   import { isTopOverlay, registerOverlay } from '$lib/stores/overlays';
-  import type { Agent, Escalation, Notification, StepRun, TaskDeliverableFreshness } from '$lib/types/api';
-  import type { TimelineScope } from '$lib/chat-v2/types';
+  import type { Agent, StepRun, TaskDeliverableFreshness } from '$lib/types/api';
 
   let {
     conversationId,
@@ -34,6 +31,9 @@
     backLabel = 'Parent session',
     onBack,
     onViewSession,
+    note = '',
+    fullPageHref = '',
+    portalTarget = undefined,
     onclose
   } = $props<{
     conversationId: string;
@@ -53,6 +53,12 @@
     backLabel?: string;
     onBack?: (() => void) | undefined;
     onViewSession?: ((sessionId: string) => void | Promise<void>) | undefined;
+    /** A line under the header, such as why the task failed. */
+    note?: string;
+    /** Where the same task opens as a full page; offered next to the note. */
+    fullPageHref?: string;
+    /** Draws the drawer inside an overlay that sits above the page, such as a document's full view. */
+    portalTarget?: HTMLElement;
     onclose: () => void;
   }>();
 
@@ -60,21 +66,13 @@
   let overlayId = $state<string | null>(null);
   let previousFocus: HTMLElement | null = null;
   let runtimeActive = $state(false);
-  let escalations = $state<Escalation[]>([]);
-  let escalationBusy = $state<string | null>(null);
   let sessionDetailsOpen = $state(false);
   let fullscreen = $state(false);
-  let workspace: ChatWorkspace | undefined = $state();
+  let workspace: ChatSurface | undefined = $state();
   let chosenAttempt = $state<StepRun | null>(null);
   let attemptError = $state('');
   let attemptLoading = $state(false);
   let attemptGeneration = 0;
-  let focusedScope = $state<TimelineScope | null>(null);
-  let focusedRootKey = $state('');
-  let focusedSessionId = $state('');
-  let escalationGeneration = 0;
-  let escalationRequest = 0;
-  let escalationError = $state('');
   const displayedStepRun = $derived(chosenAttempt ?? stepRun);
   const displayedSessionId = $derived(chosenAttempt?.session_id ?? sessionId);
   const displayedConversationId = $derived(chosenAttempt?.conversation_id ?? conversationId);
@@ -121,27 +119,6 @@
     }
   }
 
-  const scope = $derived.by<TimelineScope>(() => displayedStepRunId && taskId
-    ? {
-        key: `task_step:${displayedStepRunId}`,
-        kind: 'task_step',
-        conversation_id: displayedConversationId,
-        session_id: displayedSessionId,
-        task_id: taskId,
-        step_run_id: displayedStepRunId,
-        label: stepName
-      }
-    : {
-        key: `session:${displayedSessionId}`,
-        kind: 'session',
-        conversation_id: displayedConversationId,
-        session_id: displayedSessionId,
-        label: stepName
-      });
-  const interactionScope = $derived(focusedRootKey === scope.key && focusedScope ? focusedScope : scope);
-  const interactionSessionId = $derived(focusedRootKey === scope.key && focusedSessionId ? focusedSessionId : displayedSessionId);
-  const interactionKey = $derived(`${interactionScope.key}:${interactionSessionId}`);
-
   function handleKeydown(event: KeyboardEvent): void {
     if (!isTopOverlay(overlayId)) return;
     if (event.key === 'Escape') {
@@ -170,55 +147,6 @@
     if (event.target === event.currentTarget) onclose();
   }
 
-  function notificationEscalation(item: Notification): Escalation | null {
-    if (item.notification_type !== 'escalation' || item.status !== 'pending' || item.session_id !== interactionSessionId) return null;
-    return {
-      call_id: item.notification_id,
-      session_id: item.session_id,
-      tool_name: typeof item.payload.tool_name === 'string' ? item.payload.tool_name : null,
-      arguments_display:
-        item.payload.arguments_display
-        && typeof item.payload.arguments_display === 'object'
-        && !Array.isArray(item.payload.arguments_display)
-          ? item.payload.arguments_display as Record<string, unknown>
-          : null,
-      decision: 'escalate',
-      resolved: false,
-      reasoning: typeof item.payload.reasoning === 'string' ? item.payload.reasoning : null,
-      risk: typeof item.payload.risk === 'string' ? item.payload.risk : null,
-      timeout_seconds: typeof item.payload.timeout_seconds === 'number' ? item.payload.timeout_seconds : 300,
-      received_at: item.created_at ? Date.parse(item.created_at) : Date.now(),
-    };
-  }
-
-  async function refreshEscalations(): Promise<void> {
-    const selectedScope = interactionKey;
-    const request = ++escalationRequest;
-    const notifications = await api.notifications.list(interactionScope.conversation_id ?? displayedConversationId, { sessionId: interactionSessionId });
-    if (interactionKey !== selectedScope || request !== escalationRequest) return;
-    escalations = notifications
-      .map(notificationEscalation)
-      .filter((item): item is Escalation => item !== null)
-      .sort((left, right) => (left.received_at ?? 0) - (right.received_at ?? 0));
-  }
-
-  function secondsRemaining(item: Escalation): number {
-    return Math.max(Math.ceil((item.timeout_seconds ?? 300) - (Date.now() - (item.received_at ?? Date.now())) / 1000), 0);
-  }
-
-  async function resolveEscalation(item: Escalation, decision: 'approve' | 'deny'): Promise<void> {
-    const generation = escalationGeneration;
-    escalationBusy = item.call_id;
-    try {
-      await api.notifications.resolve(item.call_id, { decision });
-      if (generation === escalationGeneration) await refreshEscalations();
-    } catch (error) {
-      if (generation === escalationGeneration) escalationError = error instanceof Error ? error.message : 'Could not resolve pending action.';
-    } finally {
-      if (generation === escalationGeneration) escalationBusy = null;
-    }
-  }
-
   const activityLabel = $derived(displayedStepRun
     ? displayedStepRun.status === 'evaluating'
       ? 'Evaluator is reviewing…'
@@ -235,34 +163,12 @@
     const handle = registerOverlay({ kind: 'sheet', blocksChrome: true });
     overlayId = handle.id;
     queueMicrotask(() => panel?.querySelector<HTMLElement>('button')?.focus());
-    const unsubscribe = wsClient.subscribe(message => {
-      if ((message.type === 'escalation' && message.session_id === interactionSessionId)
-        || (message.type === 'escalation_resolved' && escalations.some(item => item.call_id === message.call_id))
-        || (message.type === 'scope_invalidated' && message.reason === 'notification_state_changed'
-          && (message.session_id === interactionSessionId || message.conversation_id === interactionScope.conversation_id))) {
-        void refreshEscalations().catch(() => {});
-      }
-    });
     return () => {
-      unsubscribe();
       attemptGeneration += 1;
-      escalationGeneration += 1;
-      escalationRequest += 1;
       handle.unregister();
       overlayId = null;
       queueMicrotask(() => previousFocus?.focus());
     };
-  });
-
-  $effect(() => {
-    void interactionKey;
-    escalationGeneration += 1;
-    escalationBusy = null;
-    escalationError = '';
-    escalations = [];
-    // A step without a recorded session (Result only) has nothing to approve.
-    if (!interactionSessionId) return;
-    untrack(() => { void refreshEscalations().catch(() => {}); });
   });
 </script>
 
@@ -270,7 +176,7 @@
 
 <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
 <div
-  use:portal
+  use:portal={portalTarget}
   class="app-viewport-overlay z-[95] flex justify-end overflow-hidden bg-scrim/60"
   onclick={handleBackdropClick}
   role="presentation"
@@ -333,6 +239,12 @@
         <button class="touch-target-compact inline-flex shrink-0 items-center justify-center rounded-lg border border-control-border text-muted hover:bg-raised hover:text-strong" onclick={onclose} aria-label="Close" type="button"><X class="h-4 w-4" /></button>
       {/snippet}
     </SessionLogHeader>
+    {#if note || fullPageHref}
+      <div class="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-control-border px-4 py-2 text-sm" data-testid="session-logs-note">
+        {#if note}<p class="min-w-0 flex-1 text-secondary [overflow-wrap:anywhere]" role="status">{note}</p>{/if}
+        {#if fullPageHref}<a class="shrink-0 text-accent hover:underline" href={fullPageHref} data-testid="session-logs-full-page">Open full page</a>{/if}
+      </div>
+    {/if}
     {#if displayedStepRun}
       <div class="shrink-0 px-4">
         <AccessibleTabs
@@ -346,7 +258,6 @@
       </div>
     {/if}
     {#if attemptError}<p class="px-4 py-2 text-xs text-danger" role="alert">{attemptError}</p>{/if}
-    {#if escalationError}<p class="px-4 py-2 text-xs text-danger" role="alert">{escalationError}</p>{/if}
     {#if shownTab === 'result' && displayedStepRun}
       <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-5 sm:px-6" role="tabpanel" id="step-viewer-panel-result" aria-labelledby="step-viewer-tab-result">
         {#key displayedStepRun.step_run_id}
@@ -362,39 +273,18 @@
       id={displayedStepRun ? 'step-viewer-panel-transcript' : undefined}
       aria-labelledby={displayedStepRun ? 'step-viewer-tab-transcript' : undefined}
     >
-    {#if escalations.length > 0}
-      {@const escalation = escalations[0]}
-      <div class="shrink-0 border-b border-separator px-4 py-3">
-        <EscalationPrompt
-          item={escalation}
-          secondsRemaining={secondsRemaining(escalation)}
-          pending={escalationBusy === escalation.call_id}
-          queuedCount={escalations.length - 1}
-          onApprove={() => resolveEscalation(escalation, 'approve')}
-          onDeny={() => resolveEscalation(escalation, 'deny')}
-        />
-      </div>
-    {/if}
-    <ChatWorkspace
+    <ChatSurface
       bind:this={workspace}
       conversationId={displayedConversationId}
       sessionId={displayedSessionId}
-      timelineScope={scope}
-      agent={displayedAgent}
-      agents={agents.length ? agents : agent ? [agent] : []}
-      stepRun={displayedStepRun}
-      {deliverableFreshness}
-      readOnly
+      variant="logs"
+      logsContext={{ taskId, stepRunId: displayedStepRunId, label: stepName, stepRun: displayedStepRun, deliverableFreshness }}
+      agents={displayedAgent && !agents.some((item: Agent) => item.agent_id === displayedAgent.agent_id)
+        ? [displayedAgent, ...agents] : agents}
       inspectorOpen={false}
       inspectorControlInHeader
-      inspectorAsRegion
       onInspectorStateChange={(open) => { sessionDetailsOpen = open; }}
       onRuntimeActiveChange={(active) => { runtimeActive = active; }}
-      onDisplayedScopeChange={(next, selectedSessionId) => {
-        focusedRootKey = scope.key;
-        focusedScope = next;
-        focusedSessionId = selectedSessionId;
-      }}
       emptyLabel="No events recorded yet."
     />
     </div>

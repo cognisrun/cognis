@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { login, openOrCreateConversation } from './helpers';
+import { installTaskCockpitFixture } from './task-cockpit-fixture';
 
 const NOW = '2026-01-01T00:00:00Z';
 
@@ -76,6 +76,17 @@ test('opened child session loads older history on top-edge scroll', async ({ pag
   );
   let childBackfillCalls = 0;
 
+  // The app shell runs against the synthetic cockpit fixture; the routes below take precedence.
+  await installTaskCockpitFixture(page);
+  await page.route('**/api/auth/me', route => route.fulfill({
+    json: { email: 'owner@cognis.test', role: 'user', name: 'Owner' },
+  }));
+  await page.routeWebSocket('**/api/ws', ws => {
+    ws.send(JSON.stringify({ type: 'authenticated' }));
+    ws.onMessage(message => {
+      if (JSON.parse(String(message)).type === 'ping') ws.send(JSON.stringify({ type: 'pong' }));
+    });
+  });
   await page.route('**/api/v1/chat/v2/conversations/*/snapshot', async (route) => {
     const match = route.request().url().match(/conversations\/([^/]+)\/snapshot/);
     parentConversationId = match?.[1] ?? parentConversationId;
@@ -118,7 +129,7 @@ test('opened child session loads older history on top-edge scroll', async ({ pag
       }),
     });
   });
-  await page.route('**/api/v1/conversations/*/sessions/sess_child', (route) => route.fulfill({
+  await page.route('**/api/v1/sessions/sess_child', (route) => route.fulfill({
     status: 200,
     contentType: 'application/json',
     body: JSON.stringify({
@@ -200,13 +211,10 @@ test('opened child session loads older history on top-edge scroll', async ({ pag
     body: JSON.stringify({ schema_version: 2, projection_version: 'production-shell-e2e', scope: {}, cursor_before: '', cursor_after: '', ops: [], reset_required: false, has_more: false, server_time: NOW }),
   }));
 
-  await login(page);
-  await openOrCreateConversation(page);
+  await page.goto('/chat/conv-task-chat');
   await page.getByRole('button', { name: /View session/i }).click();
 
-  const overlay = page.getByRole('complementary').filter({
-    has: page.getByRole('heading', { name: 'Child session' }),
-  });
+  const overlay = page.getByTestId('child-chat-view');
   const scoped = overlay.getByRole('region', { name: 'Timeline' });
   await expect(scoped).toBeVisible();
   // The region exists while its initial snapshot is still loading.

@@ -207,25 +207,15 @@ final class WebKitTests: XCTestCase {
             "document.querySelectorAll('[data-kind=\"message\"][data-role=\"user\"]').length") as? Int
         XCTAssertEqual(userMessages, 1)
         print("Acceptance phase: one rendered user message")
-        _ = try await host.web.evaluateJavaScript("document.querySelector('[data-testid=\"pin-conversation\"]').click()")
-        print("Acceptance phase: pin clicked")
         for _ in 0..<30 {
-            if lastSnapshot?.pins.count == 1 { break }
+            if lastSnapshot?.agentsReady == true { break }
             try await Task.sleep(for: .milliseconds(200))
         }
-        XCTAssertEqual(lastSnapshot?.pins.first?.path, path + "?window=1")
-        host.send(["type": "navigate", "path": "/native-pinned?agent=e2e-test-agent&conversation=" + String(path.split(separator: "/").last!)])
+        XCTAssertEqual(lastSnapshot?.agentsReady, true)
+        host.send(["type": "navigate", "path": "/native-pinned?agent=e2e-test-agent"])
         try await waitUntil(host) {
-            "!!document.querySelector('[data-testid=\"native-pinned-surface\"] [data-testid=\"pinned-chat-panel\"]') && !!document.querySelector('textarea')"
+            "!!document.querySelector('[data-testid=\"native-pinned-surface\"]') && !!document.querySelector('textarea')"
         }
-        let canonical = try await host.web.evaluateJavaScript("""
-            !!document.querySelector('[role="tab"][aria-label="Home"]')
-              && !!document.querySelector('[aria-label="Find conversation"]')
-              && !!document.querySelector('[aria-label="Open full conversation"]')
-              && !document.querySelector('[aria-label="Conversation information"]')
-              && !document.querySelector('[data-testid="pinned-conversation-dock"]')
-            """) as? Bool
-        XCTAssertEqual(canonical, true, "Native must host the actual pinned tree without application/page chrome.")
         _ = try await host.web.callAsyncJavaScript("""
             const composer = document.querySelector('textarea');
             composer.value = 'Unsent Mac acceptance draft';

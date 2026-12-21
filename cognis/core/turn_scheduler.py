@@ -193,7 +193,7 @@ from cognis.models.session import (
     SessionTransition,
     next_event_page_after_seq,
 )
-from cognis.models.task import TaskDelivery
+from cognis.models.task import TaskDelivery, WorkOrigin
 from cognis.models.tool import executor_retry_call_id
 from cognis.providers.executor.delivery import AmbiguousToolOutcome
 from cognis.providers.guardrails.event_keys import event_idempotency_key
@@ -3244,6 +3244,7 @@ class TurnScheduler:
         intention_eligible: bool | None = None,
         user_message_metadata: dict[str, Any] | None = None,
         admission_origin: EvidenceOrigin | None = None,
+        managed_owner_link: dict[str, str] | None = None,
         contextual_messages: list[dict[str, Any]] | None = None,
         attachments: list[dict[str, Any]] | None = None,
         outbound_attachments: list[dict[str, Any]] | None = None,
@@ -3819,6 +3820,8 @@ class TurnScheduler:
                     for observer in (turn_observers or ())
                 ),
             }
+            if managed_owner_link is not None:
+                metadata["managed_owner_link"] = managed_owner_link
             if admission_origin is not None:
                 metadata["evidence_origin"] = serialize_evidence_origin(admission_origin)
             if _trusted_evidence_admission is None:
@@ -10961,6 +10964,7 @@ class TurnScheduler:
                     workspace_root=current_workspace_root.get(),
                     working_directory=current_effective_working_directory.get(),
                     status="queued",
+                    origin=WorkOrigin(type="chat", id=conversation_id),
                 )
                 await self._notify_observers(
                     conversation_id,

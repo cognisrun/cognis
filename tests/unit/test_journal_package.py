@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
@@ -36,7 +37,16 @@ from cognis.store.models import (
     WorkflowRow,
 )
 from tests.unit.journal_package_fixtures import build_legacy_journal
-from tests.unit.package_env import ATLAS, BROOK, CEDAR, DUNE, OWNER, PackageEnv, package_env
+from tests.unit.package_env import (
+    ATLAS,
+    BROOK,
+    CEDAR,
+    DUNE,
+    OWNER,
+    PackageEnv,
+    as_before_apps_owned_their_resources,
+    package_env,
+)
 
 pytestmark = pytest.mark.asyncio
 JOURNAL = "cognis.journal"
@@ -229,8 +239,13 @@ def lay_journal_1_2_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     )
     for language in ("cs", "en"):
         shutil.copy(JOURNAL_1_2_1 / f"{language}.json", root / f"journal/locales/{language}.json")
+    shutil.copy(
+        JOURNAL_1_2_1 / "exported-actions.json", root / "journal/dashboard/exported-actions.json"
+    )
     manifest = root / "journal/cognis-package.json"
-    manifest.write_text(manifest.read_text().replace('"version": "1.3.0"', '"version": "1.2.1"', 1))
+    manifest.write_text(
+        re.sub(r'"version": "[^"]+"', '"version": "1.2.1"', manifest.read_text(), count=1)
+    )
     monkeypatch.setattr(package_manifest, "BUNDLED_ROOT", root)
     bundled_packages.cache_clear()
     return (root / "journal/dashboard/dashboard.rich.json").read_text()
@@ -297,7 +312,8 @@ async def test_a_journal_set_up_on_1_2_1_updates_to_the_new_dashboard_and_keeps_
         update = await plan(service, action="configure", configuration_id=result.configuration_id)
 
         # Only the dashboard changes, and the person reviews exactly that; its language stays.
-        assert update.package_version == "1.3.0"
+        bundled = json.loads((JOURNAL_ROOT / "cognis-package.json").read_text())["version"]
+        assert update.package_version == bundled
         assert update.config["language"] == language
         changed = {key: value for key, value in actions(update).items() if value[0] != "noop"}
         assert list(changed) == ["dashboard"], actions(update)
@@ -305,7 +321,7 @@ async def test_a_journal_set_up_on_1_2_1_updates_to_the_new_dashboard_and_keeps_
         applied = await service.apply_plan(OWNER, update.plan_id, update.plan_hash)
         assert applied.status == "applied", applied
         setup = await service.get_configuration(OWNER, str(result.configuration_id))
-        assert (setup.package_version, setup.config["language"]) == ("1.3.0", language)
+        assert (setup.package_version, setup.config["language"]) == (bundled, language)
         after = await snapshot(env)
         # Schedules, workflows and grants are as they were; the only new documents are the
         # dashboard's next revision and its mirror, and nothing was removed.
@@ -388,6 +404,19 @@ async def build_rollout_journal(env: PackageEnv) -> dict[str, Any]:
         "collect": f"journal-collect-{journal[4:16]}",
         "review": f"journal-review-{journal[4:16]}",
     }
+    # journal_setup created the views before it wrote the dashboard that reads them.
+    await legacy.sql(
+        {
+            "sources": {"j": journal},
+            "sql": [
+                skill_text("schema/guard.sql"),
+                skill_text("schema/export.sql"),
+                skill_text("schema/notice.sql"),
+                skill_text("schema/attention.sql"),
+            ],
+            "commit": "journal: views",
+        }
+    )
     written, _view = await write_deliverable_source(
         session_factory=env.factory,
         artifact_store=env.store,
@@ -411,7 +440,11 @@ async def build_rollout_journal(env: PackageEnv) -> dict[str, Any]:
         "collect_workflow": ids["collect"],
         "guard_digest": legacy_digest(skill_text("schema/guard.sql")),
         "views_digest": legacy_digest(
-            [skill_text("schema/export.sql"), skill_text("schema/notice.sql")]
+            [
+                skill_text("schema/export.sql"),
+                skill_text("schema/notice.sql"),
+                skill_text("schema/attention.sql"),
+            ]
         ),
         "dashboard": written.artifact_id,
     }
@@ -422,9 +455,6 @@ async def build_rollout_journal(env: PackageEnv) -> dict[str, Any]:
         {
             "sources": {"j": journal},
             "sql": [
-                skill_text("schema/guard.sql"),
-                skill_text("schema/export.sql"),
-                skill_text("schema/notice.sql"),
                 "INSERT INTO j.meta VALUES "
                 + ", ".join(f"($k{index}, $v{index})" for index in range(len(meta))),
                 "INSERT INTO j.events VALUES (now(), NULL, current_actor(), 'setup', "
@@ -789,7 +819,11 @@ async def test_a_new_journal_is_created_reconfigured_and_removed(tmp_path: Path)
             "allowed_tools": "[]",
             "guard_digest": legacy_digest(skill_text("schema/guard.sql")),
             "views_digest": legacy_digest(
-                [skill_text("schema/export.sql"), skill_text("schema/notice.sql")]
+                [
+                    skill_text("schema/export.sql"),
+                    skill_text("schema/notice.sql"),
+                    skill_text("schema/attention.sql"),
+                ]
             ),
             "owner": f"user:{OWNER}",
             "collector": ATLAS,
@@ -943,14 +977,15 @@ async def test_a_configuration_names_its_resources_as_a_person_knows_them(tmp_pa
         async def rename(db: Any, row: Any) -> dict[str, Any]:
             return {"name": "Morning sweep"}
 
-        await update_user_schedule(
-            session_factory=env.factory,
-            scheduler=None,
-            notification_service=None,
-            owner_email=OWNER,
-            schedule_id=ledger["schedule.collect"],
-            prepare=rename,
-        )
+        with as_before_apps_owned_their_resources():
+            await update_user_schedule(
+                session_factory=env.factory,
+                scheduler=None,
+                notification_service=None,
+                owner_email=OWNER,
+                schedule_id=ledger["schedule.collect"],
+                prepare=rename,
+            )
 
         detail = await service.get_configuration(OWNER, result.configuration_id)
 
@@ -975,3 +1010,72 @@ async def test_a_configuration_names_its_resources_as_a_person_knows_them(tmp_pa
         same = set(named) - {"schedule.collect", "settings"}
         assert {key: named[key] for key in same} == {key: planned[key] for key in same}
         assert detail.entry is not None and detail.entry.title == "Journal"
+
+
+async def test_a_note_longer_than_a_dashboard_value_keeps_every_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from cognis.core.data_sql import controller_sql
+    from cognis.core.packages.live import owner_actor
+    from tests.unit.test_document_watch_access import viewer
+
+    async with viewer(tmp_path, "sqlite", monkeypatch) as view:
+        env = view.env
+        service = await make_service(env)
+        created = await plan(service, action="configure", config=NEW_CONFIG)
+        result = await service.apply_plan(OWNER, created.plan_id, created.plan_hash)
+        assert result.status == "applied" and result.configuration_id
+        ledger = await ledger_of(env, result.configuration_id)
+        # Longer than the 16,384 characters a Rich value may hold.
+        note = "Called the garage, they need the papers first. " * 400
+        # A reminder on the owner and a prepared item on the collector agent.
+        for item_id, kind, owner in (
+            ("rem:long", "reminder", "current_actor()"),
+            ("prep:long", "prep", "'agent:' || (SELECT value FROM j.meta WHERE key = 'collector')"),
+        ):
+            response = await controller_sql(
+                {
+                    "sources": {"j": ledger["journal"]},
+                    "params": {"note": note},
+                    "sql": [
+                        f"INSERT INTO j.items SELECT '{item_id}', '{kind}', 'Car papers', "
+                        "(SELECT value FROM j.meta WHERE key = 'collector'), "
+                        f"{owner}, 'dashboard', NULL, NULL, 'open', 'immediate', NULL, "
+                        "now() + INTERVAL 1 DAY, NULL, NULL, $note, now(), current_actor(), "
+                        "now(), current_actor(), NULL",
+                        f"INSERT INTO j.events SELECT now(), '{item_id}', current_actor(), "
+                        "'add', 'Car papers'",
+                    ],
+                    "commit": "journal: long note",
+                },
+                actor=owner_actor(OWNER),
+                factory=env.factory,
+                store=env.store,
+                call_id=uuid4().hex,
+            )
+            assert not response.is_error, response.output
+
+        view.app.state.current_user = SimpleNamespace(email=OWNER, role="user")
+        shown: list[str] = []
+        for page in ("overview", "agents", "garden"):
+            response = await view.client.get(
+                f"/api/v1/deliverables/{ledger['dashboard']}/data", params={"page": page}
+            )
+            assert response.status_code == 200, response.text
+            blocks = response.json()["blocks"]
+            assert {
+                path: block["error"]
+                for path, block in blocks.items()
+                if block["status"] not in {"fresh", "empty"}
+            } == {}, page
+            shown += [
+                row["note"]
+                for block in blocks.values()
+                for row in block["fields"].get("rows") or []
+                if isinstance(row, dict) and row.get("note")
+            ]
+        # Every list holding one of the items shows the note's start, short enough to edit.
+        assert shown and all(text == note[:2000] + "…" for text in shown)

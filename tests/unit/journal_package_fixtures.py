@@ -162,6 +162,7 @@ async def build_legacy_journal(
                 skill_text("schema/guard.sql"),
                 skill_text("schema/export.sql"),
                 skill_text("schema/notice.sql"),
+                skill_text("schema/attention.sql"),
                 "INSERT INTO j.meta VALUES ('schema_version', '2'), ('timezone', $tz), "
                 "('quiet_hours', '22-7'), ('check_failure_limit', '5'), ('allowed_tools', '[]')",
             ],
@@ -197,7 +198,11 @@ async def build_legacy_journal(
         "collect_workflow": ids["collect"],
         "guard_digest": legacy_digest(skill_text("schema/guard.sql")),
         "views_digest": legacy_digest(
-            [skill_text("schema/export.sql"), skill_text("schema/notice.sql")]
+            [
+                skill_text("schema/export.sql"),
+                skill_text("schema/notice.sql"),
+                skill_text("schema/attention.sql"),
+            ]
         ),
         "dashboard": dashboard,
     }

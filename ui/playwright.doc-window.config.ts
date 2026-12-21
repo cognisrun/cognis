@@ -2,7 +2,7 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './e2e',
-  testMatch: 'dashboard-document-window.spec.ts',
+  testMatch: ['dashboard-document-window.spec.ts', 'focused-windows.spec.ts', 'dashboard-ref-chips.spec.ts'],
   workers: 1,
   retries: 0,
   timeout: 60_000,

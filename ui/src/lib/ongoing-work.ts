@@ -9,6 +9,7 @@ import type {
   BackgroundWorkKind,
   BackgroundWorkTodo,
   Session,
+  WorkItem,
 } from '$lib/types/api';
 
 const inactiveBackgroundStatuses = new Set([
@@ -39,6 +40,28 @@ export function backgroundWorkItemIsRunning(item: BackgroundWorkItem): boolean {
     return ['waiting', 'running', 'blocked'].includes(item.status);
   }
   return !inactiveBackgroundStatuses.has(item.status);
+}
+
+/**
+ * Tasks and managed conversations started from a chat, as the work store reports them, in the
+ * shape the chat rings count. The background-work projection no longer carries these kinds.
+ * A waiting item keeps its `waiting_for_you` status: it is not running.
+ */
+export function chatWorkFromWorkItems(items: readonly WorkItem[]): BackgroundWorkItem[] {
+  return items.flatMap((item): BackgroundWorkItem[] => {
+    const chatId = item.origin?.type === 'chat' ? item.origin.id : null;
+    if (!chatId || !['queued', 'running', 'waiting_for_you'].includes(item.state)) return [];
+    // The ids the Ongoing work rows open: `task:<task_id>` and `/chat/<target conversation>`.
+    const target = item.kind === 'task'
+      ? { task_id: item.id.replace(/^task:/, '') }
+      : { target_conversation_id: item.open_url.replace(/^\/chat\//, '') };
+    return [{
+      kind: item.kind === 'task' ? 'task' : 'managed_conversation',
+      ...target,
+      work_id: item.id, actions: [], controller_conversation_id: chatId, title: item.title,
+      agent_id: item.agent_id ?? '', status: item.state, started_at: item.started_at, updated_at: item.updated_at, todos: [],
+    }];
+  });
 }
 
 export type BackgroundWorkGroupId = 'scheduled' | 'tasks' | 'sessions' | 'commands';
@@ -104,16 +127,6 @@ export function activeRootSessionLineageIds(
       : undefined;
   }
   return lineage;
-}
-
-export function workstreamSessionIds(
-  workstream: WorkstreamRef | null | undefined,
-): ReadonlySet<string> {
-  if (!workstream) return new Set<string>();
-  return new Set([
-    workstream.session_id,
-    ...(workstream.backing_session_ids ?? []),
-  ].filter(Boolean));
 }
 
 function backgroundWorkActivityMs(item: BackgroundWorkItem): number | null {

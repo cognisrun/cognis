@@ -1,5 +1,16 @@
+import type { Component } from 'svelte';
+
 let nextMountId = 0;
 let activeSubscriptions = 0;
+
+/** The real surface, which the fixture renders for session logs so their navigation stays real. */
+export const realSurface: { component: Component<Record<string, unknown>, SurfaceExports> | null } = { component: null };
+
+export interface SurfaceExports {
+  getInspectorState(): { open: boolean; controlsId: string };
+  toggleInspector(open?: boolean): Promise<void>;
+  handleEscape(): boolean;
+}
 
 export function resetConversationWorkspaceFixture(): void {
   nextMountId = 0;

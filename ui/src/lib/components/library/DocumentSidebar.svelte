@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount, untrack, type Snippet } from 'svelte';
+  import { onDestroy, onMount, untrack, type Snippet } from 'svelte';
+  import { dockHostedPanel, getHostedWindow, releaseHostedPanel } from '$lib/components/document/hosted-window';
   import PanelRightClose from 'lucide-svelte/icons/panel-right-close';
   import X from 'lucide-svelte/icons/x';
   import { getFeedbackSurface } from '$lib/feedback/context';
@@ -22,6 +23,13 @@
     onUserClose?: () => void;
   } = $props();
   const surface = getFeedbackSurface();
+  // In a workspace window the panel sits beside the text when the window has room for it, and over it otherwise.
+  const hosted = getHostedWindow();
+  const panelRoom = hosted?.panelRoom;
+  const dockedPanels = hosted?.docked;
+  // `w-80`: 20rem at the app's root font size.
+  const detailsWidth = () => 20 * (Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16);
+  let besideText = $state(true);
   let wide = $state(false);
   let phone = $state(false);
   let aside = $state<HTMLElement>();
@@ -71,6 +79,19 @@
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   }
   $effect(() => { if (docked) return untrack(() => surface!.registerDock!()); });
+  $effect(() => {
+    if (!hosted) return;
+    if (!open || sheet) { untrack(() => releaseHostedPanel(hosted, 'details')); return; }
+    void $panelRoom;
+    void $dockedPanels;
+    besideText = untrack(() => dockHostedPanel(hosted, 'details', detailsWidth()));
+  });
+  onDestroy(() => { if (hosted) releaseHostedPanel(hosted, 'details'); });
+  const placement = $derived(
+    hosted && !sheet
+      ? (besideText ? 'static' : 'absolute inset-y-0 right-0 z-40 shadow-xl')
+      : 'absolute inset-y-0 right-0 z-40 shadow-xl lg:static lg:shadow-none',
+  );
   $effect(() => { if (chatDocked && chat) return untrack(() => chat.view.dock()); });
   // The comment button, a marker or a thread link opens the list: show it here.
   // Also reruns when crossing the breakpoint, so a list opened on a narrow screen follows into the dock.
@@ -127,8 +148,8 @@
 </script>
 {#if open}
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-  <aside bind:this={aside} class:sheet class={`document-sidebar absolute inset-y-0 right-0 z-40 flex shrink-0 flex-col overflow-hidden border-l border-separator bg-canvas shadow-xl lg:static lg:shadow-none w-80`}
-    aria-label="Document details" data-testid="document-sidebar" role={sheet ? 'dialog' : undefined} aria-modal={sheet ? 'true' : undefined} onkeydown={sheetKeys}>
+  <aside bind:this={aside} class:sheet class={`document-sidebar ${placement} flex shrink-0 flex-col overflow-hidden border-l border-separator bg-canvas w-80`}
+    aria-label="Document details" data-testid="document-sidebar" data-overlay={hosted && !sheet && !besideText ? 'true' : undefined} role={sheet ? 'dialog' : undefined} aria-modal={sheet ? 'true' : undefined} onkeydown={sheetKeys}>
     <div class="flex shrink-0 items-center gap-1 border-b border-separator px-3 py-2">
       {#if tabbed}
         <div class="flex gap-1" role="tablist" aria-label="Sidebar">

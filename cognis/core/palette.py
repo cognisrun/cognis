@@ -150,9 +150,15 @@ def _indexed(
     )
 
 
-def _scope(user: str, query: str, kinds: list[Kind] | None) -> str:
+def _scope(user: str, query: str, kinds: list[Kind] | None, project_id: str | None) -> str:
     value = json.dumps(
-        ["palette-v3", user, query, sorted(set(kinds)) if kinds is not None else None]
+        [
+            "palette-v3",
+            user,
+            query,
+            sorted(set(kinds)) if kinds is not None else None,
+            project_id,
+        ]
     )
     return hashlib.sha256(value.encode()).hexdigest()[:24]
 
@@ -221,8 +227,13 @@ async def search(
     cursor: str | None = None,
     limit: int = 20,
     kinds: list[Kind] | None = None,
+    project_id: str | None = None,
 ) -> PalettePage:
-    """Execute a single bounded metadata union; authorization precedes every limit."""
+    """Execute a single bounded metadata union; authorization precedes every limit.
+
+    ``project_id`` narrows every kind to one readable project: its own content, its
+    agents and the project itself. An unreadable project matches nothing.
+    """
     query = query.strip()[:160]
     limit = max(1, min(limit, MAX_PAGE))
     terms = tokens(_plain(query))
@@ -231,7 +242,7 @@ async def search(
     # Blank and one- or two-letter queries cannot express relevance; they act as
     # a quick switcher over the most recently updated destinations of every kind.
     recent = len(query) < RELEVANCE_QUERY_LENGTH
-    scope = _scope(user_email, query, kinds)
+    scope = _scope(user_email, query, kinds, project_id)
     after = _decode(cursor, scope)
     dialect = session.get_bind().dialect.name
     projects = readable_projects(user_email)
@@ -332,6 +343,19 @@ async def search(
     for model, kind, ref, name, agent, format_, accessible in specs:
         if kinds is not None and kind not in kinds:
             continue
+        project_ref = model.__table__.c.get("project_id", sa.null())
+        if project_id is not None:
+            if model is Agent:
+                in_project: Any = Agent.agent_id.in_(
+                    sa.select(ProjectAgentRow.agent_id).where(
+                        ProjectAgentRow.project_id == project_id
+                    )
+                )
+            elif model is ProjectRow:
+                in_project = ProjectRow.project_id == project_id
+            else:
+                in_project = project_ref == project_id
+            accessible = sa.and_(accessible, in_project, sa.literal(project_id).in_(projects))
         title = (
             sa.func.coalesce(sa.func.nullif(Agent.display_name, ""), Agent.name)
             if model is Agent
@@ -388,7 +412,6 @@ async def search(
                 .correlate(None)
             )
             rank = rank + sa.case((ref.in_(head), 0), else_=40)
-        project_ref = model.__table__.c.get("project_id", sa.null())
         updated = model.updated_at
         stmt = sa.select(
             sa.literal(kind).label("kind"),

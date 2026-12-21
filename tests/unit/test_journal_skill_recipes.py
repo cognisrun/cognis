@@ -201,6 +201,13 @@ async def test_crew_health_reports_each_problem_once(tmp_path: Path) -> None:
         },
     ]
 
+    await collect(store, [])
+    assert len(store.query("SELECT id FROM j.items WHERE state = 'open'")) == 4
+    await collect(store, [schedule("failing")])
+    assert store.query("SELECT source_ref FROM j.items WHERE state = 'done'") == [
+        {"source_ref": "failing:failing"}
+    ]
+
 
 def handle(store: JournalStore, item_id: str, handled_until: str, state: str = "done") -> None:
     """What the handler does with a triage item: record what it read, then close or wait."""

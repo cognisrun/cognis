@@ -1847,7 +1847,7 @@ class HookRuntime:
             )
             if await self.workflow_registry.get(workflow_id) is None:
                 await self.workflow_registry.create(workflow)
-            from cognis.models.task import TaskDelivery
+            from cognis.models.task import TaskDelivery, WorkOrigin
 
             run.task_id = "hook_task_" + run.run_id.removeprefix("hrun_")
             async with self.session_factory() as db:
@@ -1868,6 +1868,7 @@ class HookRuntime:
                 source_ref=run.run_id,
                 workflow_id=workflow_id,
                 delivery=TaskDelivery(mode="silent"),
+                origin=WorkOrigin(type="chat", id=run.conversation_id),
             )
             run.task_id = task.task_id
         else:

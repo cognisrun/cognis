@@ -1,5 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { numberedResultIndex } from './shortcuts';
+import { isQuickChatShortcut, numberedResultIndex } from './shortcuts';
+
+describe('quick composer shortcut', () => {
+  const k = { code: 'KeyK', key: 'K', metaKey: true, ctrlKey: false, shiftKey: true, altKey: false };
+  it('is Cmd or Ctrl with Shift and K', () => {
+    expect(isQuickChatShortcut(k)).toBe(true);
+    expect(isQuickChatShortcut({ ...k, metaKey: false, ctrlKey: true })).toBe(true);
+  });
+  it('leaves Spotlight (Cmd+K) and other combinations alone', () => {
+    expect(isQuickChatShortcut({ ...k, shiftKey: false, key: 'k' })).toBe(false);
+    expect(isQuickChatShortcut({ ...k, altKey: true })).toBe(false);
+    expect(isQuickChatShortcut({ ...k, metaKey: false })).toBe(false);
+    expect(isQuickChatShortcut({ ...k, code: 'KeyJ', key: 'J' })).toBe(false);
+  });
+});
 
 const key = {
   code: 'Digit1', key: '!', metaKey: false, ctrlKey: true, shiftKey: true, altKey: false,

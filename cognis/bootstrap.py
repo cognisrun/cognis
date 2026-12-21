@@ -209,6 +209,7 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(_ensure_schedule_extended_columns)
         await conn.run_sync(_ensure_conversation_title_source_column)
         await conn.run_sync(_ensure_conversation_title_retry_column)
+        await conn.run_sync(_ensure_conversation_icon_columns)
         await conn.run_sync(_ensure_conversation_starred_at_column)
         await conn.run_sync(_ensure_conversation_sidebar_activity_index)
         await conn.run_sync(_ensure_mcp_server_headers_column)
@@ -221,6 +222,7 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(_ensure_step_profile_reference_columns)
         await conn.run_sync(_ensure_task_escalation_timeout_column)
         await conn.run_sync(_ensure_task_creator_agent_column)
+        await conn.run_sync(_ensure_work_item_link_columns)
         await conn.run_sync(_ensure_workflow_creation_origin)
         await conn.run_sync(_ensure_configuring_agent_columns)
         await conn.run_sync(_ensure_task_session_policy_column)
@@ -297,6 +299,8 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
             ensure_package_picks,
             ensure_package_plan_callers,
             ensure_package_plan_project,
+            ensure_package_release_source,
+            ensure_package_status_line,
             ensure_packages,
         )
 
@@ -304,6 +308,8 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(ensure_package_plan_callers)
         await conn.run_sync(ensure_package_plan_project)
         await conn.run_sync(ensure_package_picks)
+        await conn.run_sync(ensure_package_release_source)
+        await conn.run_sync(ensure_package_status_line)
         from cognis.store.skill_shares_schema import ensure_skill_shares_and_store
 
         await conn.run_sync(ensure_skill_shares_and_store)
@@ -326,6 +332,7 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(_ensure_channel_delivery_route_release_columns)
         await conn.run_sync(_ensure_coordination_leases_table)
         await conn.run_sync(_ensure_controller_instances_table)
+        await conn.run_sync(_ensure_controller_instance_role_column)
         await conn.run_sync(_ensure_direct_turn_requests_table)
         await conn.run_sync(_ensure_schedule_fires_table)
         await conn.run_sync(_ensure_schedule_precheck)
@@ -428,6 +435,19 @@ def _ensure_controller_instances_table(sync_conn: object) -> None:
     from cognis.store.models import ControllerInstanceRow
 
     cast(Any, ControllerInstanceRow.__table__).create(bind=sync_conn, checkfirst=True)
+
+
+def _ensure_controller_instance_role_column(sync_conn: object) -> None:
+    """Add the process role (migration 225); earlier incarnations stay null."""
+
+    columns = {
+        column["name"]
+        for column in cast(Any, inspect(sync_conn)).get_columns("controller_instances")
+    }
+    if "process_role" not in columns:
+        sync_conn.execute(  # type: ignore[attr-defined]
+            text("ALTER TABLE controller_instances ADD COLUMN process_role VARCHAR")
+        )
 
 
 def _ensure_direct_turn_requests_table(sync_conn: object) -> None:
@@ -1163,6 +1183,49 @@ def _ensure_task_creator_agent_column(sync_conn: object) -> None:
         sync_conn.execute(  # type: ignore[attr-defined]
             text("ALTER TABLE tasks ADD COLUMN created_by_agent_id VARCHAR")
         )
+
+
+def _ensure_work_item_link_columns(sync_conn: object) -> None:
+    """Add task origin and external-item columns plus their indexes (migration 223)."""
+
+    connection = cast(Any, sync_conn)
+    inspector = inspect(connection)
+    tables = {
+        "tasks": (
+            "origin_type",
+            "origin_id",
+            "origin_anchor",
+            "external_system",
+            "external_key",
+            "external_url",
+            "external_title",
+        ),
+        "managed_conversation_links": (
+            "external_system",
+            "external_key",
+            "external_url",
+            "external_title",
+        ),
+    }
+    for table, names in tables.items():
+        if not inspector.has_table(table):
+            continue
+        existing = {column["name"] for column in inspector.get_columns(table)}
+        for name in names:
+            if name not in existing:
+                column_type = "TEXT" if name in {"external_url", "external_title"} else "VARCHAR"
+                connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {column_type}"))
+    for name, table, columns in (
+        ("ix_tasks_owner_origin", "tasks", "created_by, origin_type, origin_id"),
+        ("ix_tasks_owner_external_key", "tasks", "created_by, external_key"),
+        (
+            "ix_managed_conversation_links_owner_external_key",
+            "managed_conversation_links",
+            "user_email, external_key",
+        ),
+    ):
+        if inspector.has_table(table):
+            connection.execute(text(f"CREATE INDEX IF NOT EXISTS {name} ON {table} ({columns})"))
 
 
 def _ensure_local_model_runtime_columns(sync_conn: object) -> None:
@@ -2267,6 +2330,28 @@ def _ensure_conversation_title_retry_column(sync_conn: object) -> None:
         sync_conn.execute(  # type: ignore[attr-defined]
             text(f"ALTER TABLE conversations ADD COLUMN title_generation_retry_at {column_type}")
         )
+
+
+def _ensure_conversation_icon_columns(sync_conn: object) -> None:
+    """Add the topic icon columns (migration 222); existing rows get no icon."""
+    inspector = cast(Any, inspect(sync_conn))
+    if "conversations" not in inspector.get_table_names():
+        return
+    columns = {column["name"] for column in inspector.get_columns("conversations")}
+    execute = sync_conn.execute  # type: ignore[attr-defined]
+    if "icon" not in columns:
+        execute(text("ALTER TABLE conversations ADD COLUMN icon VARCHAR"))
+    if "icon_source" not in columns:
+        execute(
+            text(
+                "ALTER TABLE conversations ADD COLUMN icon_source VARCHAR NOT NULL DEFAULT 'unset'"
+            )
+        )
+    if "icon_claimed_at" not in columns:
+        column_type = sa.TIMESTAMP(timezone=True).compile(
+            dialect=cast(Connection, sync_conn).dialect
+        )
+        execute(text(f"ALTER TABLE conversations ADD COLUMN icon_claimed_at {column_type}"))
 
 
 def _ensure_conversation_starred_at_column(sync_conn: object) -> None:
@@ -3750,7 +3835,11 @@ async def bootstrap_runtime(
     ensure_jwt_keypair(config)
     ensure_secrets_key(config)
 
-    engine = create_engine(config.database_url)
+    engine = create_engine(
+        config.database_url,
+        pool_size=config.db_pool_size,
+        max_overflow=config.db_max_overflow,
+    )
     session_factory = create_session_factory(engine)
     if config.schema_mode == "auto":
         await run_schema_bootstrap(engine)

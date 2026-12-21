@@ -27,7 +27,13 @@ from cognis.store.queries import get_workflow
 from tests.unit.journal_package_fixtures import LegacyJournal, build_legacy_journal
 from tests.unit.journal_skill_platform import CATALOG, GMAIL, declared_assets
 from tests.unit.journal_skill_support import ToolExecutionError, run_program, skill_text, tool_value
-from tests.unit.package_env import ATLAS, OWNER, PackageEnv, package_env
+from tests.unit.package_env import (
+    ATLAS,
+    OWNER,
+    PackageEnv,
+    as_before_apps_owned_their_resources,
+    package_env,
+)
 from tests.unit.test_journal_package import make_service, plan
 
 pytestmark = pytest.mark.asyncio
@@ -150,21 +156,23 @@ EDITED = "\n# Edited by hand.\n"
 
 
 async def edit_program(env: PackageEnv, workflow_id: str) -> None:
-    """The owner edits the collect program, so the package's next plan restores it."""
+    """The owner edited the collect program (before apps owned their workflows), so the
+    package's next plan restores it."""
     program = (await collect_definition(env, workflow_id))["steps"][0]["program"]
-    await update_user_workflow(
-        session_factory=env.factory,
-        workflow_id=workflow_id,
-        owner_email=OWNER,
-        payload={
-            "step_patches": [
-                {
-                    "name": "collect",
-                    "set": {"program": {**program, "code": program["code"] + EDITED}},
-                }
-            ]
-        },
-    )
+    with as_before_apps_owned_their_resources():
+        await update_user_workflow(
+            session_factory=env.factory,
+            workflow_id=workflow_id,
+            owner_email=OWNER,
+            payload={
+                "step_patches": [
+                    {
+                        "name": "collect",
+                        "set": {"program": {**program, "code": program["code"] + EDITED}},
+                    }
+                ]
+            },
+        )
 
 
 async def collect_definition(env: PackageEnv, workflow_id: str) -> dict[str, Any]:
@@ -265,19 +273,20 @@ async def test_a_check_disabled_between_the_packages_read_and_write_loses_its_to
         collect_id = legacy.workflows["collect"]
         # An earlier update of the program tools never landed: the check's tool is missing.
         program = (await collect_definition(env, collect_id))["steps"][0]["program"]
-        await update_user_workflow(
-            session_factory=env.factory,
-            workflow_id=collect_id,
-            owner_email=OWNER,
-            payload={
-                "step_patches": [
-                    {
-                        "name": "collect",
-                        "set": {"program": {**program, "tools": ["builtin:data_sql"]}},
-                    }
-                ]
-            },
-        )
+        with as_before_apps_owned_their_resources():
+            await update_user_workflow(
+                session_factory=env.factory,
+                workflow_id=collect_id,
+                owner_email=OWNER,
+                payload={
+                    "step_patches": [
+                        {
+                            "name": "collect",
+                            "set": {"program": {**program, "tools": ["builtin:data_sql"]}},
+                        }
+                    ]
+                },
+            )
         repair = await plan(service, action="configure", configuration_id=configuration)
         collect = next(op for op in repair.operations if op.resource_key == "workflow.collect")
         assert collect.action == "update"
@@ -302,3 +311,281 @@ async def test_a_check_disabled_between_the_packages_read_and_write_loses_its_to
         assert applied.status == "applied", applied
         program = (await collect_definition(env, collect_id))["steps"][0]["program"]
         assert program["tools"] == ["builtin:data_sql"]
+
+
+async def test_a_check_still_sets_the_tools_of_an_installed_journal_but_nothing_else(
+    tmp_path: Path,
+) -> None:
+    from cognis.core.packages.ownership import OwnedByAppError
+
+    async with package_env(tmp_path) as env:
+        legacy, service, configuration = await adopted(env)
+        collect_id = legacy.workflows["collect"]
+
+        # The tools are derived from the checks: Journal's own tool keeps writing them.
+        added = await RealTools(env).add_check(legacy.journal, "parcels", GMAIL)
+
+        assert added["collect_workflow"] == "updated"
+        program = (await collect_definition(env, collect_id))["steps"][0]["program"]
+        assert GMAIL in program["tools"]
+        # The program itself is the app's.
+        with pytest.raises(OwnedByAppError):
+            await edit_program_now(env, collect_id)
+        # And the tools take only what the checks derive: dropping one is refused.
+        with pytest.raises(OwnedByAppError):
+            await update_user_workflow(
+                session_factory=env.factory,
+                workflow_id=collect_id,
+                owner_email=OWNER,
+                payload={
+                    "step_patches": [
+                        {
+                            "name": "collect",
+                            "set": {"program": {**program, "tools": ["builtin:data_sql"]}},
+                        }
+                    ]
+                },
+            )
+        # A tools write that also renames the workflow is a change of the app too.
+        with pytest.raises(OwnedByAppError):
+            await update_user_workflow(
+                session_factory=env.factory,
+                workflow_id=collect_id,
+                owner_email=OWNER,
+                payload={
+                    "name": "Mine",
+                    "step_patches": [
+                        {"name": "collect", "set": {"program": {**program, "tools": []}}}
+                    ],
+                },
+            )
+
+
+async def test_a_check_sets_the_tools_of_a_journal_the_package_made(tmp_path: Path) -> None:
+    from tests.unit.test_package_apply_lifecycle import configured
+
+    async with package_env(tmp_path) as env:
+        service = await make_service(env)
+        configuration, ledger = await configured(env, service)
+        collect_id = ledger["workflow.collect"]
+
+        added = await RealTools(env).add_check(ledger["journal"], "parcels", GMAIL)
+
+        assert added["collect_workflow"] == "updated"
+        program = (await collect_definition(env, collect_id))["steps"][0]["program"]
+        assert GMAIL in program["tools"]
+
+
+async def test_an_echo_of_an_apps_workflow_changes_nothing(tmp_path: Path) -> None:
+    from cognis.store.models import Schedule
+
+    async with package_env(tmp_path) as env:
+        legacy, service, configuration = await adopted(env)
+        collect_id = legacy.workflows["collect"]
+        async with env.factory() as db:
+            before = (await db.get(Schedule, legacy.schedules["collect"])).creation_origin
+        program = (await collect_definition(env, collect_id))["steps"][0]["program"]
+
+        # An agent echoes the definition as it is, from an origin that may not grant.
+        row = await update_user_workflow(
+            session_factory=env.factory,
+            workflow_id=collect_id,
+            owner_email=OWNER,
+            payload={"step_patches": [{"name": "collect", "set": {"program": program}}]},
+            editing_agent_id=ATLAS,
+            editor_origin="agent_composed",
+        )
+
+        # The caller gets the workflow as it is, readable after the call.
+        assert row.workflow_id == collect_id
+        assert row.definition["steps"][0]["program"] == program
+        async with env.factory() as db:
+            assert (await db.get(Schedule, legacy.schedules["collect"])).creation_origin == before
+
+
+async def set_recorded_derivations(
+    env: PackageEnv, configuration: str, value: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Replace what the collect workflow's ledger row records as derived; return the old."""
+    from cognis.store.models import PackageLedgerRow
+
+    async with env.factory() as db:
+        row = await db.get(PackageLedgerRow, (configuration, "workflow.collect"))
+        assert row is not None
+        before = (row.detail or {}).get("derived")
+        row.detail = None if value is None else {**(row.detail or {}), "derived": value}
+        await db.commit()
+    return before
+
+
+async def test_the_apply_records_what_it_derives_and_only_that_is_synced(tmp_path: Path) -> None:
+    from cognis.core.packages.ownership import OwnedByAppError
+
+    async with package_env(tmp_path) as env:
+        legacy, service, configuration = await adopted(env)
+        collect_id = legacy.workflows["collect"]
+        recorded = await set_recorded_derivations(env, configuration, {})
+        # The apply recorded the derived tools with the workflow it wrote.
+        assert list(recorded or {}) == ["/steps/0/program/tools"]
+
+        # An upgrade that stopped deriving them (recorded as nothing) makes them the app's.
+        program = (await collect_definition(env, collect_id))["steps"][0]["program"]
+        with pytest.raises(OwnedByAppError):
+            await update_user_workflow(
+                session_factory=env.factory,
+                workflow_id=collect_id,
+                owner_email=OWNER,
+                payload={
+                    "step_patches": [
+                        {
+                            "name": "collect",
+                            "set": {"program": {**program, "tools": [*program["tools"], GMAIL]}},
+                        }
+                    ]
+                },
+            )
+
+        # A setup applied before the record existed (no record) goes by its newest applied
+        # plan: one that stopped deriving the tools revokes what an older one derived,
+        # so the very edit the older derivation allows is refused.
+        await set_recorded_derivations(env, configuration, None)
+        newer = await applied_again_without_derivations(env, configuration)
+        with pytest.raises(OwnedByAppError):
+            await RealTools(env).add_check(legacy.journal, "parcels", GMAIL)
+        # Without that newer plan, the older derivation lets the check sync.
+        await forget_plan(env, newer)
+        added = await RealTools(env).add_check(legacy.journal, "parcels", GMAIL)
+        assert added["collect_workflow"] == "updated"
+        program = (await collect_definition(env, collect_id))["steps"][0]["program"]
+        assert GMAIL in program["tools"]
+
+
+async def test_a_noop_that_only_records_derivations_holds_the_workflow_on_postgres(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A plan whose only change is how the collect tools are derived records that while it
+    holds the workflow's row, which every edit and tool sync of the workflow locks first;
+    a check added afterwards syncs against what the apply recorded. On PostgreSQL, where
+    the row lock is real."""
+    import asyncio
+
+    import sqlalchemy as sa
+    from sqlalchemy.exc import DBAPIError
+
+    from cognis.store.models import WorkflowRow
+
+    async def workflow_free() -> bool:
+        async with env.factory() as db:
+            try:
+                await db.execute(
+                    sa.select(WorkflowRow.workflow_id)
+                    .where(WorkflowRow.workflow_id == collect_id)
+                    .with_for_update(nowait=True)
+                )
+            except DBAPIError as exc:
+                assert "could not obtain lock" in str(exc)
+                return False
+            finally:
+                await db.rollback()
+        return True
+
+    async with package_env(tmp_path, "postgres") as env:
+        legacy, service, configuration = await adopted(env)
+        collect_id = legacy.workflows["collect"]
+        # A setup applied before derivations were recorded: the next plan only records them.
+        await set_recorded_derivations(env, configuration, None)
+        record = await plan(service, action="configure", configuration_id=configuration)
+        assert {op.action for op in record.operations} == {"noop"}
+
+        locked, release = asyncio.Event(), asyncio.Event()
+        derive = Applier._record_derived
+
+        def record_after_a_pause(self: Applier, op: dict[str, Any], derived: dict[str, Any]) -> Any:
+            write = derive(self, op, derived)
+
+            async def paused(db: Any) -> None:
+                # The workflow row is locked (as_reviewed ran first in this transaction).
+                locked.set()
+                await release.wait()
+                await write(db)
+
+            return paused
+
+        monkeypatch.setattr(Applier, "_record_derived", record_after_a_pause)
+        assert await workflow_free()
+        applying = asyncio.create_task(service.apply_plan(OWNER, record.plan_id, record.plan_hash))
+        try:
+            await asyncio.wait_for(locked.wait(), timeout=30)
+            assert not await workflow_free(), "the apply recorded derivations without the lock"
+        finally:
+            release.set()
+        applied = await asyncio.wait_for(applying, timeout=30)
+        assert await workflow_free()
+        added = await RealTools(env).add_check(legacy.journal, "parcels", GMAIL)
+
+        assert applied.status == "applied", applied
+        assert added["collect_workflow"] == "updated"
+        program = (await collect_definition(env, collect_id))["steps"][0]["program"]
+        assert GMAIL in program["tools"]
+        recorded = await set_recorded_derivations(env, configuration, None)
+        assert list(recorded or {}) == ["/steps/0/program/tools"]
+
+
+async def applied_again_without_derivations(env: PackageEnv, configuration: str) -> str:
+    """A newer applied plan of the setup, as the newest one but deriving nothing."""
+    import uuid
+    from datetime import timedelta
+
+    import sqlalchemy as sa
+
+    from cognis.store.models import PackagePlanRow
+
+    async with env.factory() as db:
+        newest = await db.scalar(
+            sa.select(PackagePlanRow)
+            .where(
+                PackagePlanRow.configuration_id == configuration,
+                PackagePlanRow.status == "applied",
+            )
+            .order_by(PackagePlanRow.claimed_at.desc())
+            .limit(1)
+        )
+        assert newest is not None and newest.claimed_at is not None
+        columns = {c.key: getattr(newest, c.key) for c in PackagePlanRow.__table__.columns}
+        operations = [dict(op) for op in newest.operations]
+        for op in operations:
+            if op["kind"] == "workflow" and op["resource_key"] == "workflow.collect":
+                op["payload"] = {**op["payload"], "derived": {}}
+        plan_id = f"pplan_{uuid.uuid4().hex}"
+        db.add(
+            PackagePlanRow(
+                **{
+                    **columns,
+                    "plan_id": plan_id,
+                    "operations": operations,
+                    "claimed_at": newest.claimed_at + timedelta(seconds=1),
+                }
+            )
+        )
+        await db.commit()
+    return plan_id
+
+
+async def forget_plan(env: PackageEnv, plan_id: str) -> None:
+    from cognis.store.models import PackagePlanRow
+
+    async with env.factory() as db:
+        await db.delete(await db.get(PackagePlanRow, plan_id))
+        await db.commit()
+
+
+async def edit_program_now(env: PackageEnv, workflow_id: str) -> None:
+    program = (await collect_definition(env, workflow_id))["steps"][0]["program"]
+    await update_user_workflow(
+        session_factory=env.factory,
+        workflow_id=workflow_id,
+        owner_email=OWNER,
+        payload={
+            "step_patches": [{"name": "collect", "set": {"program": {**program, "code": "pass\n"}}}]
+        },
+    )

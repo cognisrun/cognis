@@ -1,0 +1,27 @@
+{
+  "type":"explainer","audience":"university","language":"en","title":"Entropy counts possibilities",
+  "blocks":[
+    {"type":"markdown","content":"Four labelled switches can be up or down. If you see only the number up, which reading hides the most information?"},
+    {"type":"model","version":1,"title":"Choose the number pointing up","parameters":{"name":"process","steps":[
+      {"label":"0 up","explanation":"One arrangement: ↓↓↓↓"},
+      {"label":"1 up","explanation":"Four arrangements: ↑↓↓↓, ↓↑↓↓, ↓↓↑↓, ↓↓↓↑"},
+      {"label":"2 up","explanation":"Six arrangements: ↑↑↓↓, ↑↓↑↓, ↑↓↓↑, ↓↑↑↓, ↓↑↓↑, ↓↓↑↑"},
+      {"label":"3 up","explanation":"Four arrangements: ↓↑↑↑, ↑↓↑↑, ↑↑↓↑, ↑↑↑↓"},
+      {"label":"4 up","explanation":"One arrangement: ↑↑↑↑"}
+    ]},"description":"Start with all four down. Each node represents a count, not a time step.","change_description":"As the count rises from zero to four, the number of compatible arrangements goes from 1 to 4 to 6, then back to 4 and 1."},
+    {"type":"chart","title":"Multiplicity Ω by number of switches up","spec_version":"cognis.chart.v1","chart_type":"bar","series":[{"id":"ways","label":"Arrangements","points":[{"x":"0 up","y":1},{"x":"1 up","y":4},{"x":"2 up","y":6},{"x":"3 up","y":4},{"x":"4 up","y":1}]}],"x_axis":{"type":"category"},"y_axis":{"type":"linear"}},
+    {"type":"steps","items":[
+      {"title":"Specify the ensemble","content":"Assume independent, unbiased switches. All sixteen microstates have equal probability. We define a macrostate by the number n pointing up."},
+      {"title":"Count the choices","content":"Choose n labels out of four. For two up, twelve ordered pairs become six unordered pairs because exchanging their order gives the same arrangement."},
+      {"title":"Why a logarithm?","content":"Independent multiplicities multiply. The logarithm makes the entropy of independent constrained systems additive (OpenStax §4.7)."}
+    ]},
+    {"type":"markdown","role":"example","math":true,"content":"**Worked case: two switches up.** The multiplicity counts compatible arrangements:\n\n$$\n\\Omega=\\frac{4!}{n!(4-n)!}\n$$\n\nFor equally likely microstates, Boltzmann entropy is\n\n$$\nS=k_B\\ln\\Omega\n$$\n\nHere \\(k_B\\) is Boltzmann’s constant in J/K. At \\(n=2\\), the six possibilities give \\(S=k_B\\ln 6\\). This is the entropy of that macrostate, not of the unrestricted ensemble."},
+    {"type":"quiz","title":"Check your understanding","id":"check","questions":[
+      {"id":"record","kind":"single","prompt":"Which record leaves more arrangements possible?","options":[{"id":"a","label":"The exact position of each switch."},{"id":"b","label":"Only the fact that two switches are up."}],"solution":{"answer":"b","explanation":"The full record identifies one arrangement. The count alone allows six. The switches have not changed, but the two descriptions group microstates differently, so their Boltzmann entropies differ."}},
+      {"id":"limit","kind":"single","prompt":"If one arrangement alone is possible, what is S?","options":[{"id":"a","label":"Zero"},{"id":"b","label":"Infinite"}],"solution":{"answer":"a","explanation":"The natural logarithm of one is zero."}},
+      {"id":"copies","kind":"single","prompt":"Two independent copies each have three compatible states. How many joint states?","options":[{"id":"a","label":"Six"},{"id":"b","label":"Nine"}],"solution":{"answer":"b","explanation":"Each of three choices pairs with three more."}}
+    ]},
+    {"type":"section","title":"Go deeper","blocks":[{"type":"markdown","content":"How would biased switches change the probability weights?"},{"type":"source_list","title":"Reading"}]}
+  ],
+  "sources":[{"id":"ref","title":"OpenStax · University Physics II, 4.7","url":"https://openstax.org/books/university-physics-volume-2/pages/4-7-entropy-on-a-microscopic-scale"}]
+}

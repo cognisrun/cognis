@@ -37,7 +37,48 @@ const fixtureWindow = window as unknown as { __mapParams: Record<string, unknown
 fixtureWindow.__mapParams = {};
 fixtureWindow.__mapRuns = [];
 
-const payload = {
+// ?app=1: a two-page app. The map selects a place through an enum param with history, its popup
+// lists the people of the place (each opens the person page) and links out to a map site.
+// Lhota A and B share coordinates, so they always cluster and the cluster shows 3 + 4 = 7.
+const app = query.get('app') === '1';
+const appPlaces = [
+  { id: 'praha', lat: 50.087, lon: 14.421, label: 'Praha', region: 'Hlavní město', events: 12, weight: 12 },
+  { id: 'brno', lat: 49.195, lon: 16.608, label: 'Brno', region: 'Jihomoravský kraj', events: 3, weight: 3 },
+  { id: 'cheb', lat: 50.08, lon: 12.37, label: 'Cheb', region: 'Karlovarský kraj', events: 1, weight: 1 },
+  { id: 'ostrava', lat: 49.82, lon: 18.26, label: 'Ostrava', region: 'Moravskoslezský kraj', events: 6, weight: 6 },
+  { id: 'lhota-a', lat: 48.97, lon: 14.47, label: 'Lhota A', region: 'Jihočeský kraj', events: 3, weight: 3 },
+  { id: 'lhota-b', lat: 48.97, lon: 14.47, label: 'Lhota B', region: 'Jihočeský kraj', events: 4, weight: 4 },
+].map(place => ({ ...place, kind: 'town', nearby: place.id === 'praha' ? 'brno' : null,
+  notes: place.id === 'praha' ? 'The family lived here until the great flood washed the mill away. '.repeat(8) : '', maps_url: `https://www.openstreetmap.org/?mlat=${place.lat}&mlon=${place.lon}` }));
+const appPeople = [
+  { point: 'praha', id: 'P1', title: 'Jan Novák', subtitle: '1900–1970' },
+  { point: 'praha', id: 'P2', title: 'Marie Nováková', subtitle: '1905–1980' },
+  { point: 'cheb', id: 'T1', title: 'Josef Dvořák', subtitle: '1920–1950' },
+];
+const appPayload = {
+  title: 'Family app', language: 'en', data_sources: { state: { artifact: 'art_' + 'b'.repeat(32) } },
+  params: {
+    place: { type: 'enum', options: ['', ...appPlaces.map(place => place.id)], default: '', history: true },
+    person: { type: 'text', default: '' },
+  },
+  pages: [
+    { id: 'places', title: 'Places', blocks: [
+      { type: 'select', param: 'place', title: 'Place' },
+      {
+        type: 'map', title: 'Family places', points: { query: 'SELECT * FROM place' }, height: 480, select_param: 'place',
+        point_rows: { query: 'SELECT * FROM place_person' },
+        popup: {
+          subtitle: 'region', fields: [{ label: 'Events', value: 'events' }, { label: 'Notes', value: 'notes' }],
+          list: { title: 'People', link: { page: 'person', param: 'person', value: 'id' }, empty: 'Nobody here yet' },
+          actions: [{ label: 'Open in maps', url: 'maps_url' }, { label: 'Nearby place', link: { param: 'place', value: 'nearby' } }],
+        },
+      },
+    ] },
+    { id: 'person', title: 'Person', blocks: [{ type: 'markdown', content: 'Person page' }] },
+  ],
+};
+
+const payload = app ? appPayload : {
   title: 'Places', language: 'en', data_sources: { state: { artifact: 'art_' + 'b'.repeat(32) } },
   params: { person: { type: 'text', default: '' } },
   actions: {
@@ -54,10 +95,26 @@ const payload = {
     point_actions: [{ run: 'edit_place', icon: 'pencil', label: 'Edit', inputs: { id: 'id', label: 'label' } }],
   }],
 };
+// ?slow=ms: every evaluation after the first answers late, like a slow source.
+const slow = Number(query.get('slow') ?? 0);
+let evaluations = 0;
 const dataClient: DocumentDataClient = {
-  async evaluate(requested) {
-    const params = { person: '', ...(requested ?? {}) };
+  async evaluate(requested, page) {
+    const params = { person: '', ...(app ? { place: '' } : {}), ...(requested ?? {}) };
     fixtureWindow.__mapParams = params;
+    if (slow && evaluations++ > 0) await new Promise(resolve => setTimeout(resolve, slow));
+    if (app) {
+      const blocks = page === 'person' ? {} : {
+        '$.pages[0].blocks[1]': { status: 'fresh', error: null, source_time: null, fields: {
+          points: appPlaces.map(place => ({ ...place })), point_rows: appPeople.map(row => ({ ...row })),
+        } },
+      };
+      return {
+        deliverable_id: id, source_vector: {}, params, invalid_params: [], default_params: { place: '', person: '' },
+        options: { place: appPayload.params.place.options }, blocks,
+        evaluated_at: '2026-12-02T10:00:00Z', evaluator_version: 'rich-data-1',
+      } as never;
+    }
     return {
       deliverable_id: id, source_vector: {}, params, options: {}, invalid_params: [], default_params: { person: '' },
       blocks: { '$.blocks[0]': { status: 'fresh', error: null, source_time: null, fields: { points: places.map(place => ({ ...place })) } } },

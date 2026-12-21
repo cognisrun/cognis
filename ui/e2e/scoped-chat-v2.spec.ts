@@ -264,10 +264,13 @@ test.describe('ScopedChatV2Timeline', () => {
     await expect(shell.getByRole('button', { name: 'Resume live follow' })).toBeVisible();
     const pausedTop = await viewport.evaluate((node) => (node as HTMLElement).scrollTop);
     await page.getByTestId('emit-active-frame').click();
-    await expect(shell.getByText('Parent conversation live frame')).toBeVisible();
+    // The new row waits below the reader, who stays where they are.
+    await expect(shell.locator('[data-scope-key="conversation:fixture-conversation"]')).toHaveAttribute('data-cursor', /:frame$/);
+    await expect(shell.getByText('Parent conversation live frame')).toHaveCount(0);
     expect(await viewport.evaluate((node) => (node as HTMLElement).scrollTop)).toBe(pausedTop);
 
     await shell.getByRole('button', { name: 'Resume live follow' }).click();
+    await expect(shell.getByText('Parent conversation live frame')).toBeVisible();
     await expect.poll(() => viewport.evaluate((node) => {
       const element = node as HTMLElement;
       return Math.round(element.scrollHeight - element.scrollTop - element.clientHeight);
@@ -377,7 +380,9 @@ test.describe('ScopedChatV2Timeline', () => {
     const viewport = shell.getByTestId('scoped-timeline-viewport');
     await expect(scopeNode).toHaveAttribute('data-cursor', /cursor/);
     await page.getByTestId('emit-active-frame').click();
-    await expect(shell.getByRole('navigation', { name: 'Live tail controls' })).toBeVisible();
+    await expect(shell.getByTestId('timeline-running-indicator')).toBeVisible();
+    // The running step shows its indicator before the frame lands; read the cursor the frame moved to.
+    await expect(scopeNode).toHaveAttribute('data-cursor', /:frame$/);
     const cursor = await scopeNode.getAttribute('data-cursor');
     await viewport.hover();
     await page.mouse.wheel(0, -500);
@@ -386,8 +391,8 @@ test.describe('ScopedChatV2Timeline', () => {
 
     await page.getByTestId('set-failed').click();
 
-    await expect(shell.getByTestId('task-step-outcome')).toContainText('failed');
-    await expect(shell.getByRole('navigation', { name: 'Live tail controls' })).toHaveCount(0);
+    await expect(shell.getByTestId('task-step-outcome')).toContainText(/failed/i);
+    await expect(shell.getByTestId('timeline-running-indicator')).toHaveCount(0);
     await expect(scopeNode).toHaveAttribute('data-cursor', cursor ?? '');
     expect(await viewport.evaluate((node) => (node as HTMLElement).scrollTop)).toBe(scrollTop);
   });
@@ -396,7 +401,7 @@ test.describe('ScopedChatV2Timeline', () => {
     await page.getByTestId('scope-child').click();
     const shell = page.getByTestId('scoped-timeline-shell');
     await page.getByTestId('emit-active-frame').click();
-    await expect(shell.getByRole('navigation', { name: 'Live tail controls' })).toBeVisible();
+    await expect(shell.getByTestId('timeline-running-indicator')).toBeVisible();
   });
 
   test('loads full tool output through the exact task-step scope endpoint', async ({ page }) => {

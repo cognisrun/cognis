@@ -42,10 +42,11 @@
     tabLabel?: Snippet<[AccessibleTab]>;
   }>();
 
+  // About the visible width, less the faded edges the cues sit on, so the tab cut at one edge comes out whole.
   function scrollByPage(direction: 1 | -1): void {
     if (!scroller) return;
     const reduce = typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches;
-    scroller.scrollBy({ left: direction * Math.max(120, scroller.clientWidth * 0.7), behavior: reduce ? 'auto' : 'smooth' });
+    scroller.scrollBy({ left: direction * Math.max(120, scroller.clientWidth - 96), behavior: reduce ? 'auto' : 'smooth' });
   }
 
   // Room kept beside the selected tab so its neighbour shows and the row reads as scrollable.
@@ -56,13 +57,11 @@
   // edge so the clipped label reads as more tabs, not a cut-off word.
   let scrolledFromStart = $state(false);
   let moreAfter = $state(false);
-  let reserveCues = $state(false);
 
+  // Scrolling only repaints (the cues and the edge fades); nothing here may change the row's layout, or the
+  // resize observer below would pull the row back to the selected tab in the middle of a swipe.
   function measure(): void {
     if (!scroller) return;
-    // Measure against the full row, not the narrowed scrollport. Keep both
-    // gutters stable while scrolling so a cue never covers an edge tab.
-    reserveCues = scrollCue && scroller.scrollWidth > scroller.parentElement!.clientWidth + 1;
     scrolledFromStart = scroller.scrollLeft > 1;
     moreAfter = scroller.scrollLeft < scroller.scrollWidth - scroller.clientWidth - 1;
   }
@@ -87,11 +86,21 @@
     revealActive();
   });
 
-  // Fonts and the viewport change tab widths after the first layout.
+  // Fonts and the viewport change tab widths after the first layout. Only a real size change reveals the
+  // selected tab again; a size the row already had (the observer's first call) leaves the reader's scroll alone.
   $effect(() => {
     const row = scroller;
     if (!row || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(revealActive);
+    const sizes = new WeakMap<Element, number>();
+    const observer = new ResizeObserver(entries => {
+      let changed = false;
+      for (const entry of entries) {
+        const width = entry.contentRect.width;
+        if (sizes.has(entry.target) && sizes.get(entry.target) !== width) changed = true;
+        sizes.set(entry.target, width);
+      }
+      if (changed) revealActive(); else measure();
+    });
     observer.observe(row);
     if (row.firstElementChild) observer.observe(row.firstElementChild);
     return () => observer.disconnect();
@@ -117,7 +126,7 @@
 </script>
 
 <div class={`${sticky ? 'sticky top-0 z-20 bg-chrome/95 material-chrome' : ''} relative ${divider ? 'border-b border-separator' : ''}`}>
-  <div bind:this={scroller} class:reserveCues class="tabs-scroll overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label={ariaLabel}
+  <div bind:this={scroller} class="tabs-scroll overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label={ariaLabel}
     data-more-before={scrolledFromStart} data-more-after={moreAfter}
     onscroll={measure}>
     <div class={`tabs-track flex min-w-max gap-1 ${edgeFade ? 'pr-8' : ''}`}>
@@ -165,7 +174,7 @@
     border: 1px solid rgb(var(--color-separator)); border-radius: 999px; background: rgb(var(--color-elevated)); color: rgb(var(--color-foreground));
     box-shadow: var(--shadow-card);
   }
-  .reserveCues { margin-inline: 2.75rem; }
+  .tabs-cue:focus-visible { outline: 2px solid rgb(var(--color-accent)); outline-offset: 2px; }
   .tabs-cue.end { right: .25rem; }
   .tabs-cue.start { left: .25rem; }
   @media (pointer: coarse) { .tabs-cue::after { content: ''; position: absolute; inset: -.3125rem; } }

@@ -17,7 +17,7 @@ from sqlalchemy import schema as sa_schema
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from cognis.api.dashboard_issues import collect_dashboard_issues
-from cognis.api.models import LLMProviderRequest, LLMProviderUpdateRequest
+from cognis.api.models import DismissedNotice, LLMProviderRequest, LLMProviderUpdateRequest
 from cognis.bootstrap import run_schema_bootstrap
 from cognis.core.provider_monitor import ProviderMonitor
 from cognis.providers.llm.availability import InferenceAvailability
@@ -332,6 +332,33 @@ async def test_visibility_and_dashboard_issue_recovery(factory):
     await monitor.get("claude", force=True)
     async with sessions() as db:
         assert not (await collect_dashboard_issues(db, user_email="owner@cognis.test")).issues
+
+
+@pytest.mark.asyncio
+async def test_a_dismissed_quota_alert_returns_at_the_next_threshold(factory):
+    sessions, _ = factory
+    await seed(sessions)
+    source = Source()
+    monitor = ProviderMonitor(sessions, source)
+    await monitor.get("claude")
+    async with sessions() as db:
+        (warning,) = (await collect_dashboard_issues(db, user_email="owner@cognis.test")).issues
+    assert warning.severity == "warning"
+    dismissed = {
+        f"{warning.kind}:{warning.id}": DismissedNotice(level="warning"),
+    }
+
+    async def shown(used):
+        source.used = used
+        await monitor.get("claude", force=True)
+        async with sessions() as db:
+            issues = await collect_dashboard_issues(
+                db, user_email="owner@cognis.test", dismissed=dismissed
+            )
+        return [issue.severity for issue in issues.issues]
+
+    assert await shown(86) == []
+    assert await shown(100) == ["critical"]
 
 
 class RecordingInbox:

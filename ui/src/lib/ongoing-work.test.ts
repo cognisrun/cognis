@@ -1,15 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import type { TimelineItem, TurnCycleState, WorkstreamRef } from '$lib/chat-v2/types';
-import type { BackgroundWorkItem, Session } from '$lib/types/api';
+import type { BackgroundWorkItem, Session, WorkItem } from '$lib/types/api';
 import {
   activeRootSessionLineageIds,
   backgroundWorkItemIsRunning,
+  chatWorkFromWorkItems,
   currentCycleDelegations,
   directChildBackgroundWork,
   mergeCurrentCycleDelegations,
   overlayManagedConversationStatus,
   sortBackgroundWorkByActivity,
-  workstreamSessionIds,
 } from './ongoing-work';
 
 function delegation(
@@ -320,17 +320,6 @@ describe('direct child background work', () => {
       'controller-old',
     ]);
   });
-
-  it('uses all physical backing sessions for a logical workstream', () => {
-    expect([...workstreamSessionIds({
-      session_id: 'controller-current',
-      backing_session_ids: ['controller-old', 'controller-current'],
-    } as WorkstreamRef)]).toEqual([
-      'controller-current',
-      'controller-old',
-    ]);
-    expect([...workstreamSessionIds(null)]).toEqual([]);
-  });
 });
 
 describe('backgroundWorkItemIsRunning', () => {
@@ -516,5 +505,31 @@ describe('overlayManagedConversationStatus', () => {
         },
       },
     });
+  });
+});
+
+describe('chatWorkFromWorkItems', () => {
+  const item = (id: string, state: WorkItem['state'], origin: WorkItem['origin']): WorkItem => ({
+    id, kind: id.startsWith('conv:') ? 'conversation' : 'task', title: id, agent_id: 'atlas', project_id: null, origin,
+    external: null, state, waiting: null, step: null, last_result: null, failure: null, open_url: '/',
+    started_at: '2026-12-16T10:00:00Z', updated_at: '2026-12-16T10:00:00Z', actions: ['open'],
+  });
+  const chat = { type: 'chat', id: 'c1', anchor: null } as const;
+
+  it('reports live chat-started tasks and conversations, each by the work store state alone', () => {
+    const rows = chatWorkFromWorkItems([
+      item('task:run', 'running', chat),
+      item('task:ask', 'waiting_for_you', chat),
+      item('conv:worker', 'queued', chat),
+      item('task:done', 'done', chat),
+      item('task:app', 'running', { type: 'document', id: 'd1', anchor: 'action:x' }),
+    ]);
+
+    expect(rows.map((row) => [row.work_id, row.kind, row.status, row.controller_conversation_id])).toEqual([
+      ['task:run', 'task', 'running', 'c1'],
+      ['task:ask', 'task', 'waiting_for_you', 'c1'],
+      ['conv:worker', 'managed_conversation', 'queued', 'c1'],
+    ]);
+    expect(rows.filter(backgroundWorkItemIsRunning).map((row) => row.work_id)).toEqual(['task:run', 'conv:worker']);
   });
 });

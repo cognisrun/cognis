@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { goto } from '$app/navigation';
+  import { openHrefInWorkspace } from '$lib/dashboard/launcher';
 
   import AttentionPanel from '$lib/components/task-cockpit/AttentionPanel.svelte';
   import TaskComments from '$lib/components/tasks/TaskComments.svelte';
@@ -164,7 +164,7 @@
       const result = await api.tasks.rerun(task.task_id);
       changed = !result.created_new;
       if (result.created_new && result.task_id !== task.task_id) {
-        await goto(`/tasks/${result.task_id}`);
+        await openHrefInWorkspace(`/tasks/${result.task_id}`);
         return;
       }
       await refreshAfter('Task re-run started.');

@@ -104,6 +104,32 @@ it('draws the tree around the focus with authorized photos only and opens a pers
   expect(await screen.findByRole('dialog', { name: 'Marie Nováková' })).toBeInTheDocument();
 });
 
+it('expands a line in place without moving the focus, and collapses the tree again', async () => {
+  const line = [...people,
+    { id: 'G1', name: 'Josef Novák', birth: '1920', gender: 'M' },
+    { id: 'G2', name: 'Karel Novák', birth: '1890', gender: 'M' },
+    { id: 'G3', name: 'Václav Novák', birth: '1860', gender: 'M' }];
+  const { container } = show([
+    { type: 'family_tree', title: 'Strom', focus_param: 'focus', open_param: 'person', people: line, home: [{ id: 'I3' }],
+      ancestors: 1, parents: [{ child: 'I3', parent: 'I1' }, { child: 'I3', parent: 'I2' },
+        { child: 'I1', parent: 'G1' }, { child: 'G1', parent: 'G2' }, { child: 'G2', parent: 'G3' }] },
+  ]);
+  const shown = () => [...container.querySelectorAll('.tree-card')].map((card) => card.getAttribute('data-person')).sort();
+  await screen.findByRole('button', { name: 'Petr Novák, * 1980' });
+  expect(shown()).toEqual(['I1', 'I2', 'I3']);
+
+  await fireEvent.click(screen.getByRole('button', { name: 'Rozbalit předky: Jan Novák' }));
+  expect(shown()).toEqual(['G1', 'G2', 'I1', 'I2', 'I3']);
+  expect(screen.getByRole('button', { name: 'Petr Novák, * 1980' })).toHaveAttribute('aria-current', 'true');
+  await fireEvent.click(screen.getByRole('button', { name: 'Rozbalit předky: Karel Novák' }));
+  expect(shown()).toContain('G3');
+
+  await fireEvent.click(screen.getByRole('button', { name: 'Sbalit strom' }));
+  expect(shown()).toEqual(['I1', 'I2', 'I3']);
+  await fireEvent.click(screen.getByRole('button', { name: 'Rozbalit všechny generace' }));
+  expect(shown()).toEqual(['G1', 'G2', 'G3', 'I1', 'I2', 'I3']);
+});
+
 it('shows only the crop of a profile photo in every avatar of the person', async () => {
   const spies = [
     vi.spyOn(HTMLImageElement.prototype, 'naturalWidth', 'get').mockReturnValue(400),

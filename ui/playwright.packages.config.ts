@@ -3,7 +3,7 @@ import base from './playwright.config';
 
 export default defineConfig({
   ...base,
-  testMatch: ['apps-store.spec.ts', 'skill-sharing.spec.ts'],
+  testMatch: ['apps-store.spec.ts', 'skill-sharing.spec.ts', 'mobile-bottom-nav.spec.ts', 'document-return.spec.ts', 'action-failure.spec.ts'],
   testIgnore: [],
   grepInvert: undefined,
   retries: 0,

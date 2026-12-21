@@ -45,6 +45,21 @@ describe('normalizeDayAgenda', () => {
     expect(past.timed[0].state).toBe('past');
   });
 
+  it("shows tomorrow's agenda without a current-time line or a next event", () => {
+    const tomorrow = normalizeDayAgenda({
+      type: 'day_agenda',
+      timezone: 'Europe/Prague',
+      now: '2026-12-15T20:30:00+01:00',
+      items: [
+        { title: 'Pick up the parcel', start: '2026-12-16T07:00:00+01:00' },
+        { title: 'Standup', start: '2026-12-16T09:00:00+01:00' },
+      ],
+    });
+    expect(tomorrow.markerIndex).toBeNull();
+    expect(tomorrow.timed.some((item) => item.isNext)).toBe(false);
+    expect(tomorrow.timed[0].state).toBe('future');
+  });
+
   it('orders cross-midnight and DST instants by absolute chronology', () => {
     const agenda = normalizeDayAgenda({
       type: 'day_agenda',

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { renderInlineMarkdown } from '$lib/markdown';
+  import { renderInlineMarkdown, renderInlineMarkdownNoLinks } from '$lib/markdown';
   import { blockDescription, blockText, blockTitle, type RichBlock } from '$lib/rich-deliverable';
   import { blockSpan, blockSurface, blockTone, deltaText, valueText } from '../block-helpers';
   import RichIcon from '../RichIcon.svelte';
@@ -71,7 +71,7 @@
 >
   <div class="rich-metric-heading">
     {#if block.icon}<RichIcon icon={block.icon} label={blockText(block, 'icon_label')} />{/if}
-    <span>{@html renderInlineMarkdown(blockTitle(block) || 'Metric')}</span>
+    <span class="rich-metric-label">{@html renderInlineMarkdown(blockTitle(block) || 'Metric')}</span>
     {#if blockText(block, 'timestamp') || blockText(block, 'time')}<time>{blockText(block, 'timestamp') || blockText(block, 'time')}</time>{/if}
   </div>
   <div class="metric-reading" aria-busy={block.__data_status === 'loading'}>
@@ -92,7 +92,7 @@
               size="inline"
               class="metric-delta has-detail {typed ? 'typed' : ''}"
               data-delta-tone={typed?.tone}
-            >{#if typed}<span class="metric-delta-arrow" aria-hidden="true">{typed.arrow}</span>{typed.text}{:else}{@html renderInlineMarkdown(delta)}{/if}<span class="sr-only">: {detail}</span></Button>
+            >{#if typed}<span class="metric-delta-arrow" aria-hidden="true">{typed.arrow}</span>{typed.text}{:else}{@html renderInlineMarkdownNoLinks(delta)}{/if}<span class="sr-only">: {detail}</span></Button>
           </Tooltip>
         {:else}
           <em class="metric-delta" class:typed={typed !== null} data-delta-tone={typed?.tone}>{#if typed}<span class="metric-delta-arrow" aria-hidden="true">{typed.arrow}</span>{typed.text}{:else}{@html renderInlineMarkdown(delta)}{/if}</em>

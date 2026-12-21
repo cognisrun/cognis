@@ -28,6 +28,7 @@
   import { appDocumentAudioClient } from '$lib/app-document-audio';
   import DeliverableRevisionBar from '$lib/components/DeliverableRevisionBar.svelte';
   import { goto } from '$app/navigation';
+  import { leaveDocument } from '$lib/navigation/document-return';
   import TextDocument from '$lib/components/TextDocument.svelte';
   import ArtifactPreviewContent from '$lib/components/ArtifactPreviewContent.svelte';
   import { previewKind } from '$lib/attachments/preview';
@@ -60,7 +61,7 @@
   import type { ShareLinkOptions } from '$lib/components/rich/share-options';
   import '$lib/components/rich/document-actions.css';
 
-  let { item, onRevision, onDirtyChange, onBusyChange, onClose, onTrashed, sidebarOpen, onSidebarChange, fullscreen = false }: {
+  let { item, onRevision, onDirtyChange, onBusyChange, onClose, onTrashed, sidebarOpen, onSidebarChange, onRichPayload, fullscreen = false }: {
     item: LibraryItem; onRevision?: (item: LibraryItem) => void;
     /** The document moved to Trash or came back from it (Undo); lists showing it reload. */
     onTrashed?: () => void;
@@ -70,6 +71,8 @@
     fullscreen?: boolean;
     /** In a workspace window the window owns the sidebar's state and its toggle; undefined until the user chooses. */
     sidebarOpen?: boolean; onSidebarChange?: (open: boolean) => void;
+    /** The Rich payload the reader shows once loaded (null when it shows none), so a window can size for it. */
+    onRichPayload?: (payload: unknown) => void;
   } = $props();
   // The window's title bar carries the document controls, the sidebar toggle and the one close button.
   const inWindow = !!getHostedWindow();
@@ -80,7 +83,8 @@
   let truncated = $state(false);
   let richPayload = $state<unknown>(null);
   let error = $state('');
-  let loading = $state(false);
+  // Nothing is shown until the item's content loads: the host hears of no payload before that.
+  let loading = $state(true);
   let revisions = $state<{ id: string; revision: number; is_latest: boolean; created_at: string | null; author_email?: string | null; author_disabled?: boolean; author_agent_id?: string | null }[]>([]);
   let deliverable = $state<Deliverable | null>(null);
   let RichView = $state<typeof import('$lib/components/rich/RichDeliverable.svelte')['default'] | null>(null);
@@ -98,7 +102,8 @@
   const olderRevision = $derived(revisions.some((revision) => revision.id === item.id && !revision.is_latest));
   let reader = $state<HTMLElement>();
   const statusShell = $derived(fullscreen && item.kind === 'deliverable' && (loading || (!!error && !deliverable)));
-  const leaveFullscreen = () => { if (onClose) onClose(); else void goto('/library'); };
+  // A window or modal host closes the reader; a document page returns to where it was opened from.
+  const leaveFullscreen = () => { if (onClose) onClose(); else leaveDocument(item); };
   const contents = provideContentsBridge();
   function searchDocument(event?: MouseEvent) {
     const details = event?.currentTarget instanceof Element ? event.currentTarget.closest('details') : null;
@@ -123,11 +128,27 @@
     loadPeople: () => import('../rich/DocumentPeopleAccess.svelte'),
   });
   const canEdit = $derived(canMutate && item.kind === 'artifact' && (item.size_bytes == null || item.size_bytes <= 1024 * 1024) && (isText || isHTML));
+  // Only the owner's own Rich document can become an app; one that already is shows App details instead.
+  const canMakeApp = $derived(canMutate && item.kind === 'deliverable' && item.format === 'rich' && !item.app_configuration_id
+    && !!$auth.user?.email && item.owner_email === $auth.user.email);
+  let MakeAppDialog = $state<typeof import('$lib/components/packages/MakeAppDialog.svelte')['default'] | null>(null);
+  let makingApp = $state(false);
+  async function openMakeApp(): Promise<void> {
+    try {
+      MakeAppDialog ??= (await import('$lib/components/packages/MakeAppDialog.svelte')).default;
+      makingApp = true;
+    } catch { error = 'Could not open Make this an app. Try again.'; }
+  }
   const dirty = $derived(editing && (displayed !== original || filename !== item.title));
   const validation = $derived(editing ? syntaxError(displayed, item.format, filename) : '');
   const downloadBase = $derived(`/api/v1/deliverables/${encodeURIComponent(item.id)}`);
   const downloadQuery = $derived(accessorConversationId ? `?${new URLSearchParams({ accessor_conversation_id: accessorConversationId })}` : '');
   $effect(() => { onDirtyChange?.(dirty); onBusyChange?.(busy || feedbackBusy); });
+  $effect(() => {
+    if (loading) return;
+    const payload = deliverable ? deliverablePresentation(deliverable) : richPayload;
+    untrack(() => onRichPayload?.(payload ?? null));
+  });
   $effect(() => { if (!editing) displayed = text; });
   beforeNavigate((navigation) => {
     if (busy || (dirty && !confirm('Discard unsaved artifact changes?')) || (feedbackBusy && !confirm('Leave this revision? Its private feedback draft is saved separately.'))) navigation.cancel();
@@ -278,6 +299,11 @@
   {/key}
 {/snippet}
 
+{#if makingApp && MakeAppDialog}
+  <MakeAppDialog documentId={item.id} onClose={() => { makingApp = false; }}
+    onMade={(configurationId) => { item = { ...item, app_configuration_id: configurationId }; }} />
+{/if}
+
 {#if deleting}
   {@const scope = deleting}
   <DeleteResourceDialog kind={item.kind} id={item.id} {scope} name={scope === 'revision' ? `revision ${item.revision ?? ''}`.trim() : item.title || 'this item'}
@@ -340,8 +366,8 @@
         <RichView payload={deliverablePresentation(deliverable)} content={deliverable.content ?? ''} title={deliverable.title ?? ''} instanceId={deliverable.deliverable_id} {accessorConversationId} mediaUrlFor={(key, revisionId) => privateDeliverableMediaUrl(revisionId ?? item.id, key, accessorConversationId)}
           surface="embedded" hosted showHostedHeader conversational inLibrary
           fullscreenOnly={fullscreen || $isRichPhoneViewport}
-          onCloseFullscreen={onClose ?? (() => { void goto('/library'); })}
-          onCloseViewer={onClose ?? (() => { void goto('/library'); })}
+          onCloseFullscreen={leaveFullscreen}
+          onCloseViewer={leaveFullscreen}
           internalUrl={documentLink(item.id)}
           standaloneUrl={`${downloadBase}/view${accessorConversationId ? `?${new URLSearchParams({ accessor_conversation_id: accessorConversationId })}` : ''}`}
           pdfUrl={`${downloadBase}/download.pdf${downloadQuery}`} htmlUrl={`${downloadBase}/download.html${downloadQuery}`}
@@ -362,6 +388,8 @@
             {#if item.app_configuration_id}
               {@const appPage = `/apps/${encodeURIComponent(item.app_configuration_id)}`}
               <span class="contents" data-menu-close><Button variant="ghost" size="sm" type="button" data-testid="reader-app-details" onclick={() => void goto(appPage)}><AppWindow size={18} />App details</Button></span>
+            {:else if canMakeApp}
+              <span class="contents" data-menu-close><Button variant="ghost" size="sm" type="button" data-testid="reader-make-app" onclick={() => void openMakeApp()}><AppWindow size={18} />Make this an app</Button></span>
             {/if}
             {@render deleteActions('sm')}
           {/snippet}

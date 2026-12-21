@@ -10,6 +10,7 @@
   import Input from '$lib/components/ui/Input.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import { auth } from '$lib/stores/auth';
+  import { isCancellation } from '$lib/document-coordination';
 
   let bootstrapping = true;
   let email = '';
@@ -36,7 +37,7 @@
           await goto(returnTarget(), { replaceState: true });
         }
       } catch (caughtError) {
-        error = caughtError instanceof Error ? caughtError.message : 'Unable to verify your session.';
+        if (!isCancellation(caughtError)) error = caughtError instanceof Error ? caughtError.message : 'Unable to verify your session.';
       } finally {
         bootstrapping = false;
       }
@@ -66,7 +67,8 @@
         });
       }
     } catch (caughtError) {
-      error = caughtError instanceof Error ? caughtError.message : 'Unable to log in.';
+      // Another window changed the sign-in meanwhile: nothing failed here.
+      if (!isCancellation(caughtError)) error = caughtError instanceof Error ? caughtError.message : 'Unable to log in.';
     } finally {
       submitting = false;
     }
@@ -83,7 +85,7 @@
         await goto(returnTarget(), { replaceState: true });
       }
     } catch (caughtError) {
-      error = caughtError instanceof Error ? caughtError.message : 'Unable to verify the code.';
+      if (!isCancellation(caughtError)) error = caughtError instanceof Error ? caughtError.message : 'Unable to verify the code.';
     } finally {
       submitting = false;
     }

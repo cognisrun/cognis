@@ -4,11 +4,6 @@
 
 @import './lib/theme/primitives.css';
 
-html[data-native-surface="rail"], html[data-native-surface="rail"] body {
-  background: transparent !important;
-  overflow: hidden;
-}
-
 @layer utilities {
   .touch-target-compact {
     height: 44px;
@@ -50,6 +45,9 @@ html[data-native-surface="rail"], html[data-native-surface="rail"] body {
 }
 
 :root {
+  /* One anchor for Spotlight and the quick composer, so both open in the same place at the same width. */
+  --spotlight-top: clamp(48px, 15vh, 180px);
+  --spotlight-width: 680px;
   --chat-motion-activity: 1.6s;
   --chat-motion-stream: 320ms;
   --chat-motion-disclosure: 180ms;
@@ -145,6 +143,20 @@ body {
   overscroll-behavior: none;
 }
 
+/*
+ * Installed app (set by app.html): no page pinch or double-tap zoom and no overscroll history
+ * navigation. `pan-x pan-y` intersects with every descendant's touch-action, so scrollers still
+ * pan while zoomable canvases (`touch-action: none`) keep handling their own gestures.
+ */
+:root[data-display-mode='standalone'] {
+  touch-action: pan-x pan-y;
+  overscroll-behavior-x: none;
+}
+
+@media (max-width: 600px) {
+  :root { --spotlight-top: max(32px, env(safe-area-inset-top)); }
+}
+
 .app-keyboard-avoiding-chat {
   box-sizing: border-box;
 }
@@ -238,10 +250,10 @@ textarea:focus-visible,
 }
 
 @media (forced-colors: none) {
-  [data-theme-family='paper'] { scrollbar-width: thin; }
-  [data-theme-family='paper'] ::-webkit-scrollbar { width: 6px; height: 6px; }
-  [data-theme-family='paper'] ::-webkit-scrollbar-thumb { background: rgb(var(--color-muted) / .55); }
-  [data-theme-family='paper'] ::-webkit-scrollbar-track { background: transparent; }
+  :is([data-theme-family='paper'], [data-theme-family='porcelain']) { scrollbar-width: thin; }
+  :is([data-theme-family='paper'], [data-theme-family='porcelain']) ::-webkit-scrollbar { width: 6px; height: 6px; }
+  :is([data-theme-family='paper'], [data-theme-family='porcelain']) ::-webkit-scrollbar-thumb { background: rgb(var(--color-muted) / .55); }
+  :is([data-theme-family='paper'], [data-theme-family='porcelain']) ::-webkit-scrollbar-track { background: transparent; }
 }
 
 /* Bubble pairs are separate from action accents. Utilities may still supply
@@ -380,6 +392,26 @@ textarea:focus-visible,
   min-width: 8rem;
   overflow-wrap: normal;
   word-break: normal;
+}
+
+/* A bare Cognis ID in Markdown (lib/cognis-ref.ts); an ID the reader cannot open stays as quiet text. */
+cognis-ref[data-state='unavailable'] {
+  color: rgb(var(--color-muted));
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.875em;
+  cursor: help;
+}
+/* The ID as written, kept for copying, search and comments while its chip shows. */
+cognis-ref .cognis-ref-source {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+cognis-ref[data-state='unavailable'] code {
+  color: inherit;
 }
 
 /* A Markdown image that names a stored file (`![alt](art_…)`), see actions/content-images.ts. */
@@ -571,22 +603,6 @@ img.markdown-content-image {
 /* Soft emphasis while an assistant message is actively streaming. */
 [data-kind='message'][data-streaming='true'] {
   transition: opacity 120ms ease-out;
-}
-
-/* Queued-message banner entry (outside the timeline scroll container). */
-@keyframes chat-queue-in {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.chat-queue-item-enter {
-  animation: chat-queue-in 150ms ease-out both;
 }
 
 /* Floating overlays clear app chrome when present, otherwise raw safe areas. */

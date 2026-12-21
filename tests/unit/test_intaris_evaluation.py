@@ -35,6 +35,11 @@ async def test_evaluate_http_diagnostics_exclude_response_echoes(status: int) ->
                 "ctx": {"error": secret},
             },
             {"loc": ["body", secret], "type": secret},
+            {
+                "loc": ["body", "args"],
+                "type": "args_too_large",
+                "ctx": {"size": 70000, "limit": 65536, "input": secret},
+            },
         ]
         if status == 422
         else {
@@ -76,6 +81,10 @@ async def test_evaluate_http_diagnostics_exclude_response_echoes(status: int) ->
         assert error.response.status_code == status
         assert len(requests) == 1
         assert secret not in str(error)
+        if status == 422:
+            assert "read: Serialized args exceeds limit (70000 > 65536 characters)" in str(error)
+        else:
+            assert "context_insufficient" in str(error)
         assert type(error.__cause__) is httpx.HTTPStatusError
         diagnostic = str(error.__cause__)
         assert secret not in diagnostic

@@ -506,6 +506,11 @@ class ToolScope:
             return channel
         definition = scoped_tool_definition(tool_name, registry)
         if definition is not None:
+            # Full runtimes also register the controller's step contract.
+            # Only direct controller calls get this exception, never inventory
+            # discovery, program children or same-named external tools.
+            if definition.source.type == "builtin" and tool_name in _workflow_contract_names():
+                return True
             return self.admits(definition)
         return controller_tool_route(tool_name) is None
 
@@ -549,6 +554,13 @@ def scoped_tool_definition(tool_name: str, registry: ToolRegistry) -> ToolDefini
 
 
 _CONTROLLER_CAPABILITY_TOOLS: dict[str, ToolDefinition] | None = None
+
+
+def _workflow_contract_names() -> frozenset[str]:
+    from cognis.tools.builtin.workflow import workflow_tools
+
+    capabilities = controller_capability_tool_definitions()
+    return frozenset(tool.name for tool in workflow_tools() if tool.name not in capabilities)
 
 
 def controller_capability_tool_definitions() -> dict[str, ToolDefinition]:
@@ -3918,6 +3930,11 @@ class ToolRouter:
                     session=session,
                     executor=executor,
                     registered_tool=None,
+                    sql_sources=tuple(
+                        item["url"].removeprefix("transfer:")
+                        for item in request.get("downloads", {}).values()
+                        if item["url"].startswith("transfer:")
+                    ),
                     timeout_seconds=120,
                     before_send=before_send if attempt in {"", ".sql-rebase"} else None,
                     on_sent=on_sent if not attempt else None,
@@ -3950,6 +3967,7 @@ class ToolRouter:
         executor: Any,
         registered_tool: Any,
         session: SessionModel,
+        sql_sources: tuple[str, ...] = (),
         local_handler: bool = False,
         timeout_seconds: int | None = None,
         output_chunk_callback: ToolOutputChunkCallback | None = None,
@@ -3978,6 +3996,7 @@ class ToolRouter:
                 session_id=session.session_id,
                 call_id=tool_call.call_id,
                 tool_name=tool_call.name,
+                sql_sources=sql_sources,
                 executor_id=str(
                     getattr(executor, "executor_id", None)
                     or getattr(getattr(executor, "handle", None), "executor_id", "")
@@ -5041,6 +5060,7 @@ class ToolRouter:
         self, artifact_id: str, session: SessionModel, tool_call: ToolCall
     ) -> dict[str, Any]:
         """Authorize before exposing a streaming read capability to an executor."""
+        from cognis.core.packages.privacy import PERSONAL_LINK_ERROR, public_ref_allowed
         from cognis.transfers.models import DownloadDescriptor
 
         scope = {
@@ -5057,6 +5077,8 @@ class ToolRouter:
                 ref = await get_accessible_deliverable_ref(
                     db_session, self.artifact_store, artifact_id, session.user_email, **scope
                 )
+                if ref and not await public_ref_allowed(db_session, ref.artifact_id):
+                    raise ValueError(PERSONAL_LINK_ERROR)
             if ref is None:
                 raise await self._unavailable_content_error(
                     artifact_id, session.user_email, **scope
@@ -5242,6 +5264,12 @@ class ToolRouter:
     ) -> str:
         if self.artifact_store is None:
             raise ValueError("Artifact support not available")
+        from cognis.core.packages.privacy import (
+            PERSONAL_LINK_ERROR,
+            personal_setup,
+            public_ref_allowed,
+        )
+
         ttl_seconds = max(60, min(int(ttl_seconds), 604800))
         if is_deliverable_ref(artifact_id):
             if self._session_factory is None:
@@ -5266,6 +5294,9 @@ class ToolRouter:
                     accessor_agent_id=accessor_agent_id,
                     accessor_session_id=accessor_session_id,
                 )
+            async with self._session_factory() as db_session:
+                if not await public_ref_allowed(db_session, ref.artifact_id):
+                    raise ValueError(PERSONAL_LINK_ERROR)
             await record_deliverable_access(self._session_factory, ref)
             note_content_access("deliverable", ref.artifact_id, "agent")
             return build_deliverable_public_url(
@@ -5280,6 +5311,11 @@ class ToolRouter:
             agent_id=accessor_agent_id,
             session_id=accessor_session_id,
         )
+        if self._session_factory is None:
+            raise ValueError("Artifact support not available")
+        async with self._session_factory() as db_session:
+            if await personal_setup(db_session, row):
+                raise ValueError(PERSONAL_LINK_ERROR)
         url = await self.artifact_store.async_get_public_url(
             row.namespace,
             row.object_id,

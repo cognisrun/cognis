@@ -130,8 +130,10 @@ def test_triage_items_are_due_and_the_users_triage_rules_reach_the_handler(
             "'lumi', 'agent:lumi', 'check:matrix-chats', '!bob:example.org', "
             "'2026-12-07T10:00:00Z', 'open', 'silent', NULL, now(), NULL, NULL, NULL, now(), "
             "current_actor(), now(), current_actor(), NULL)",
+            # The collector records a triage item it adds as a check, which does not
+            # open the handler's batch window (the collector is the handler here).
             "INSERT INTO j.events VALUES (now(), 'chat:!bob:20261207T100000', current_actor(), "
-            "'add', NULL)",
+            "'check', 'matrix-chats: add')",
         ],
         actor="lumi",
         commit="add",

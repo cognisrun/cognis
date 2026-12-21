@@ -1,4 +1,6 @@
 import DOMPurify from 'dompurify';
+import { findCognisIds, isCognisId, mayContainCognisId } from '$lib/cognis-ids';
+import { COGNIS_REF_TAG, defineCognisRefElement } from '$lib/cognis-ref';
 import { HIGHLIGHT_ATTR } from '$lib/syntax/lazy-highlight';
 import { marked, Renderer, type Token } from 'marked';
 
@@ -22,7 +24,7 @@ marked.use({
   },
 });
 
-const markdownRenderPolicyVersion = 'markdown-policy-v4';
+const markdownRenderPolicyVersion = 'markdown-policy-v5';
 const contentImageIdPattern = /^(?:art|att|img)_[0-9a-f]{32}$/;
 /** Marks a Markdown image whose source is a stored file ID; `contentImages` turns it into an image. */
 export const CONTENT_IMAGE_ATTR = 'data-cognis-content-image';
@@ -570,9 +572,96 @@ function linkifyBareUrlsInHtml(html: string): string {
   return template.innerHTML;
 }
 
+function cognisRef(id: string): HTMLElement {
+  const ref = document.createElement(COGNIS_REF_TAG);
+  ref.setAttribute('data-ref', id);
+  return ref;
+}
+
+/**
+ * Wraps bare Cognis IDs in `<cognis-ref>`, which shows what they name (`cognis-ref-element.ts`):
+ * a whole-token ID in prose, or inline code that is exactly one ID. Code blocks, links and
+ * keyboard or sample text stay as written.
+ */
+function markCognisReferences(root: DocumentFragment): boolean {
+  // Text runs on across inline elements (`**art_…**.json`), so a token's edge is judged on the
+  // neighbouring text of the same block, not only on its own text node. A line break separates.
+  const texts: Array<Text | null> = [];
+  const all = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+  while (all.nextNode()) {
+    const node = all.currentNode;
+    if (node.nodeType === Node.TEXT_NODE) texts.push(node as Text);
+    else if ((node as Element).tagName === 'BR') texts.push(null);
+  }
+  const order = new Map(texts.map((node, index) => [node, index]));
+  // Taken before any wrapping: a wrapped text node leaves the tree but keeps its text.
+  const blocks = new Map(texts.map((node) => [
+    node,
+    node?.parentElement?.closest('p, li, td, th, h1, h2, h3, h4, h5, h6, blockquote, dd, dt, div') ?? null,
+  ]));
+  // The text written next to a node on the same line, up to two characters (`.json` needs both).
+  const neighbour = (node: Text, step: -1 | 1): string => {
+    let chars: string[] = [];
+    for (let index = (order.get(node) ?? -2) + step; chars.length < 2; index += step) {
+      const other = texts[index];
+      if (!other || blocks.get(other) !== blocks.get(node)) break;
+      // Whole code points: half of a surrogate pair is no letter.
+      chars = step < 0 ? [...Array.from(other.data), ...chars] : [...chars, ...Array.from(other.data)];
+    }
+    return (step < 0 ? chars.slice(-2) : chars.slice(0, 2)).join('');
+  };
+  // Whole-token IDs within `text`, judged by the in-text rule with the line's text around it.
+  const idsWithin = (text: string, first: Text | undefined, last: Text | undefined) => {
+    const before = first ? neighbour(first, -1) : '';
+    const after = last ? neighbour(last, 1) : '';
+    return findCognisIds(before + text + after)
+      .map(({ id, index }) => ({ id, index: index - before.length }))
+      .filter(({ id, index }) => index >= 0 && index + id.length <= text.length);
+  };
+  const inside = (element: Element) => texts.filter((node): node is Text => !!node && element.contains(node));
+
+  let marked = false;
+  for (const code of Array.from(root.querySelectorAll('code'))) {
+    const id = code.textContent ?? '';
+    if (code.closest('pre, a, kbd, samp') || !isCognisId(id)) continue;
+    const own = inside(code);
+    if (idsWithin(id, own[0], own.at(-1)).length !== 1) continue;
+    const ref = cognisRef(id);
+    code.replaceWith(ref);
+    ref.append(code);
+    marked = true;
+  }
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (node.parentElement?.closest(`a, pre, code, kbd, samp, ${COGNIS_REF_TAG}`)) return NodeFilter.FILTER_REJECT;
+      return mayContainCognisId(node.textContent ?? '') ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+    },
+  });
+  const nodes: Text[] = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode as Text);
+  for (const node of nodes) {
+    const text = node.textContent ?? '';
+    const found = idsWithin(text, node, node);
+    if (!found.length) continue;
+    const fragment = document.createDocumentFragment();
+    let cursor = 0;
+    for (const { id, index } of found) {
+      const ref = cognisRef(id);
+      ref.textContent = id;
+      fragment.append(document.createTextNode(text.slice(cursor, index)), ref);
+      cursor = index + id.length;
+    }
+    fragment.append(document.createTextNode(text.slice(cursor)));
+    node.replaceWith(fragment);
+    marked = true;
+  }
+  return marked;
+}
+
 function postProcessMarkdownHtml(html: string): string {
   if (typeof document === 'undefined') return html;
-  if (!htmlMayContainBareUrl(html) && !html.includes('<a')) return html;
+  const references = mayContainCognisId(html);
+  if (!htmlMayContainBareUrl(html) && !html.includes('<a') && !references) return html;
 
   const template = document.createElement('template');
   template.innerHTML = htmlMayContainBareUrl(html) ? linkifyBareUrlsInHtml(html) : html;
@@ -582,6 +671,7 @@ function postProcessMarkdownHtml(html: string): string {
       link.setAttribute('rel', 'noopener noreferrer');
     }
   });
+  if (references && markCognisReferences(template.content)) defineCognisRefElement();
   return template.innerHTML;
 }
 

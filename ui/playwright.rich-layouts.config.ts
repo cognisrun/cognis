@@ -3,7 +3,7 @@ import base from './playwright.config';
 
 export default defineConfig({
   ...base,
-  testMatch: ['rich-layouts.spec.ts', 'rich-tap-targets.spec.ts'],
+  testMatch: ['rich-layouts.spec.ts', 'rich-tap-targets.spec.ts', 'rich-quiz.spec.ts'],
   testIgnore: [],
   grepInvert: undefined,
   retries: 0,

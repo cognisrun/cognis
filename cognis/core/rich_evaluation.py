@@ -7,6 +7,7 @@ import math
 import os
 import re
 import string
+import uuid
 from collections.abc import Iterable, Iterator
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -16,7 +17,8 @@ from zoneinfo import ZoneInfo
 
 from duckdb import CatalogException, OutOfMemoryException
 
-from cognis.core.evaluation_runtime import LIVE_EXPORT_BOUND_PARAMETERS
+from cognis.core.evaluation_runtime import CATALOG_FILE, LIVE_EXPORT_BOUND_PARAMETERS
+from cognis.core.evaluation_worker import SPILL_LIMIT_BYTES
 from cognis.core.workflow_rendering import AnalyticsRenderer, WorkflowRenderError
 from cognis.data_sql import (
     SQL_ERRORS,
@@ -27,10 +29,15 @@ from cognis.data_sql import (
     export_table,
     run_statements,
     saves_result,
+    schema_change_targets,
     select_cursor,
     stage_sources,
 )
-from cognis.models.deliverable import _normalize_block, _validate_canonical_chart
+from cognis.models.deliverable import (
+    RICH_PAGE_REPEAT_MAX,
+    _normalize_block,
+    _validate_canonical_chart,
+)
 from cognis.models.rich_actions import action_datetime
 from cognis.models.rich_custom import CUSTOM_DATA_MAX_BYTES
 from cognis.models.rich_data import LAST_DAYS_PRESET, VIEWER_EMAIL_PARAM, block_definitions
@@ -44,6 +51,8 @@ from cognis.models.rich_step_timer import (
 )
 
 MAX_ROWS = 20_000
+_UNAVAILABLE_VIEWS_FILE = "unavailable.json"
+_KEPT_CATALOG = "__cognis_kept"
 
 
 class _InvalidSelection(ValueError):
@@ -96,45 +105,131 @@ def _literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _connection_config(directory: str) -> dict[str, str | bool | int | float | list[str]]:
-    return {
-        "threads": "1",
-        # A buffer budget, not a process cap. DuckDB 1.4.3 charges whole 256 KiB
-        # blocks and keeps each hash-join build input's blocks pinned until the
-        # statement ends: about 8 MiB per input (in measured plans, one per
-        # UNION ALL branch of an IN/NOT IN subquery), however few rows it has. A
-        # guard view of 56 integrity checks over a 4 MB file reserved ~385 MiB
-        # (~120 MiB resident). 512 MB fits that; spilling joins and sorts then
-        # peaked at ~1.7 GiB of address space, under the worker's 2 GiB ceiling.
-        "memory_limit": "512MB",
-        "max_temp_directory_size": "64MB",
-        "temp_directory": str(Path(directory) / "spill"),
-        "autoinstall_known_extensions": "false",
-        "autoload_known_extensions": "false",
-        **(
-            {"extension_directory": os.environ["COGNIS_DUCKDB_EXTENSION_DIRECTORY"]}
-            if "COGNIS_DUCKDB_EXTENSION_DIRECTORY" in os.environ
-            else {}
-        ),
-    }
+def _connect(directory: str, database: str = ":memory:", *, read_only: bool = False) -> Any:
+    """A DuckDB connection with the worker's memory and spill budgets."""
+    import duckdb
+
+    connection = duckdb.connect(
+        database,
+        read_only=read_only,
+        config={
+            "threads": "1",
+            # A buffer budget, not a process cap. DuckDB 1.4.3 charges whole 256 KiB
+            # blocks and keeps each hash-join build input's blocks pinned until the
+            # statement ends: about 8 MiB per input (in measured plans, one per
+            # UNION ALL branch of an IN/NOT IN subquery), however few rows it has. A
+            # guard view of 56 integrity checks over a 4 MB file reserved ~385 MiB
+            # (~120 MiB resident). 512 MB fits that; spilling joins and sorts then
+            # peaked at ~1.7 GiB of address space, under the worker's 2 GiB ceiling.
+            "memory_limit": "512MB",
+            "temp_directory": str(Path(directory) / "spill"),
+            "autoinstall_known_extensions": "false",
+            "autoload_known_extensions": "false",
+            **(
+                {"extension_directory": os.environ["COGNIS_DUCKDB_EXTENSION_DIRECTORY"]}
+                if "COGNIS_DUCKDB_EXTENSION_DIRECTORY" in os.environ
+                else {}
+            ),
+        },
+    )
+    try:
+        # DuckDB 1.4.3 lists max_temp_directory_size given at connect time but does not
+        # enforce it; only SET does. Unbounded, a spill file outgrew the worker's file
+        # size limit and failed with the OS's "File too large".
+        connection.execute(f"SET max_temp_directory_size='{SPILL_LIMIT_BYTES}B'")
+    except BaseException:
+        connection.close()
+        raise
+    return connection
 
 
 def _sql_connection(
-    sources: dict[str, Any], directory: str
+    sources: dict[str, Any], directory: str, keep: Path | None = None
 ) -> tuple[Any, dict[tuple[str, str], str]]:
-    """Open the locked evaluation catalog; also return why views were left out of it."""
-    import duckdb
+    """Open the locked evaluation catalog; also return why views were left out of it.
 
-    connection = duckdb.connect(config=_connection_config(directory))
+    With ``keep``, a copy of the finished catalog is also written there for later jobs.
+    Keeping it is optional: when the copy cannot be written, this job evaluates anyway.
+    """
+    from duckdb import IOException
+
+    connection = _connect(directory)
+    partial = None
     try:
+        if keep is not None:
+            partial = keep / f"{uuid.uuid4().hex}.partial"
+            try:
+                keep.mkdir(parents=True, exist_ok=True)
+                # Attached while files may still be opened; views never name another database.
+                connection.execute(f"ATTACH {_literal(str(partial))} AS {_KEPT_CATALOG}")
+            except (OSError, IOException):
+                keep = partial = None
         views = _load_sources(connection, sources)
         connection.execute("SET enable_external_access=false")
         unavailable = _create_views(connection, views)
+        if keep is not None and partial is not None:
+            try:
+                connection.execute(f"COPY FROM DATABASE memory TO {_KEPT_CATALOG}")
+                connection.execute(f"CHECKPOINT {_KEPT_CATALOG}")
+                copied = True
+            except IOException:
+                copied = False
+            # Detached before any document SQL runs on this connection; a catalog that
+            # stays attached would fail the job here rather than be readable by it.
+            connection.execute(f"DETACH {_KEPT_CATALOG}")
+            try:
+                if copied:
+                    # The catalog appears last: a job that finds it also finds why views
+                    # are missing.
+                    (keep / _UNAVAILABLE_VIEWS_FILE).write_text(
+                        json.dumps(
+                            [
+                                [schema, view, message]
+                                for (schema, view), message in unavailable.items()
+                            ]
+                        ),
+                        encoding="utf-8",
+                    )
+                    os.replace(partial, keep / CATALOG_FILE)
+            except OSError:
+                pass
         connection.execute("SET lock_configuration=true")
         return connection, unavailable
     except BaseException:
         connection.close()
         raise
+    finally:
+        if partial is not None:
+            partial.unlink(missing_ok=True)
+            partial.with_name(partial.name + ".wal").unlink(missing_ok=True)
+
+
+def _catalog_connection(job: dict[str, Any]) -> tuple[Any, dict[tuple[str, str], str]]:
+    """The locked evaluation catalog of a job's sources, and why views were left out.
+
+    ``catalog`` is a directory the controller keeps for exactly these source revisions.
+    The first job builds the catalog in memory, as without one, and keeps a copy there;
+    later jobs open that copy read-only, so no job's SQL can change what another reads.
+    """
+    if not job.get("catalog"):
+        return _sql_connection(job["sources"], job["directory"])
+    directory = Path(job["catalog"])
+    if not (directory / CATALOG_FILE).exists():
+        return _sql_connection(job["sources"], job["directory"], keep=directory)
+    unavailable = {
+        (schema, view): message
+        for schema, view, message in json.loads(
+            (directory / _UNAVAILABLE_VIEWS_FILE).read_text(encoding="utf-8")
+        )
+    }
+    connection = _connect(job["directory"], str(directory / CATALOG_FILE), read_only=True)
+    try:
+        connection.execute("SET enable_external_access=false")
+        connection.execute("SET lock_configuration=true")
+    except BaseException:
+        connection.close()
+        raise
+    return connection, unavailable
 
 
 class _StoredView(NamedTuple):
@@ -513,9 +608,7 @@ def export_catalog(job: dict[str, Any]) -> dict[str, Any]:
     time zone and the artifact references the data contains. Bindings run only
     here, so a definition whose bindings read parameters cannot be exported live.
     """
-    import duckdb
-
-    from cognis.rendering.rich_pages import rich_page_roots
+    from cognis.rendering.rich_pages import rich_block_roots, rich_page_roots
 
     payload = job["payload"]
     for definition in payload.get("params", {}).values():
@@ -524,9 +617,7 @@ def export_catalog(job: dict[str, Any]) -> dict[str, Any]:
             if isinstance(value, dict) and "bind" in value and _reads_params(value["bind"]):
                 raise ValueError(LIVE_EXPORT_BOUND_PARAMETERS)
     directory = Path(job["directory"])
-    connection = duckdb.connect(
-        str(directory / LIVE_CATALOG), config=_connection_config(job["directory"])
-    )
+    connection = _connect(job["directory"], str(directory / LIVE_CATALOG))
     try:
         # The browser keeps the options of export time, like bound options.
         if any(
@@ -579,6 +670,14 @@ def export_catalog(job: dict[str, Any]) -> dict[str, Any]:
             for items, root in rich_page_roots(payload, page["id"] or None):
                 visit(items, root, paths)
             pages[page["id"]] = paths
+        # Query conditions of top-level blocks and the live theme run in the browser too.
+        conditions: dict[str, list[str]] = {}
+        for items, root in rich_block_roots(payload):
+            for index, block in enumerate(items):
+                rule = block.get("when") if isinstance(block, dict) else None
+                if isinstance(rule, dict) and "query" in rule:
+                    conditions[f"{root}[{index}]"] = _query_parameters(rule["query"], connection)
+        theme = (payload.get("metadata", {}).get("viewer_identity") or {}).get("theme")
         refs: set[str] = set()
         for schema, table in connection.execute(
             "SELECT table_schema, table_name FROM information_schema.tables "
@@ -592,6 +691,7 @@ def export_catalog(job: dict[str, Any]) -> dict[str, Any]:
                     f"'art_[0-9a-f]{{32}}')) FROM {target} AS row_value"
                 ).fetchall()
             )
+        theme_parameters = _query_parameters(theme["query"], connection) if theme else None
         [(timezone,)] = connection.execute("SELECT current_setting('TimeZone')").fetchall()
         connection.execute("CHECKPOINT")
     finally:
@@ -602,6 +702,8 @@ def export_catalog(job: dict[str, Any]) -> dict[str, Any]:
         "viewer_param": VIEWER_EMAIL_PARAM,
         "blocks": blocks,
         "pages": pages if payload.get("pages") else None,
+        "conditions": conditions,
+        "theme": theme_parameters,
         "refs": sorted(refs),
     }
 
@@ -640,7 +742,7 @@ def data_sql(job: dict[str, Any]) -> dict[str, Any]:
     import duckdb
 
     directory = Path(job["directory"])
-    connection = duckdb.connect(config=_connection_config(str(directory)))
+    connection = _connect(str(directory))
     sources = job["sources"]
     save = job.get("save_as")
     outputs = {name: directory / f"output-{index}" for index, name in enumerate(sources)}
@@ -778,9 +880,42 @@ class _Catalog(NamedTuple):
 
     connection: Any
     unavailable: dict[tuple[str, str], str]
-    # The outcome of each options query by its SQL and parameter values, so the
-    # choices an evaluation offers are the choices it validates against.
-    options: dict[tuple[str, str], tuple[list[Any], list[str | None] | None] | _OptionsFailed]
+    # The outcome of each options query by its SQL and the values of the parameters it
+    # reads (``_option_key``), so the choices an evaluation offers are the choices it
+    # validates against.
+    options: dict[str, tuple[list[Any], list[str | None] | None] | _OptionsFailed]
+
+
+def _option_key(connection: Any, sql: str, params: dict[str, Any]) -> str:
+    """An options query's identity: its SQL and the values of the parameters it binds."""
+    import duckdb
+
+    try:
+        names = _query_parameters(sql, connection)
+    except duckdb.Error:
+        # SQL that does not parse fails the same way whatever the parameters are.
+        names = []
+    return json.dumps([sql, [[name, name in params, params.get(name)] for name in names]])
+
+
+def _known_options(entries: dict[str, Any]) -> dict[str, Any]:
+    """Options outcomes as ``option_queries`` carries them, back into a catalog's memo."""
+    return {
+        key: _OptionsFailed(entry["failed"])
+        if "failed" in entry
+        else (entry["values"], entry["labels"])
+        for key, entry in entries.items()
+    }
+
+
+def _option_queries(catalog: _Catalog) -> dict[str, Any]:
+    """The outcomes of a catalog's options queries, as JSON for the next job's memo."""
+    return {
+        key: {"failed": outcome.diagnostic}
+        if isinstance(outcome, _OptionsFailed)
+        else {"values": outcome[0], "labels": outcome[1]}
+        for key, outcome in catalog.options.items()
+    }
 
 
 def _enum_options(
@@ -795,7 +930,7 @@ def _enum_options(
     # (stale/last-good), not invalid caller parameters, so these raise RuntimeError.
     choices = definition["options"]
     if isinstance(choices, dict) and "query" in choices:
-        key = (choices["query"], json.dumps(params, sort_keys=True))
+        key = _option_key(catalog.connection, choices["query"], params)
         if key not in catalog.options:
             try:
                 catalog.options[key] = _query_options(
@@ -1049,14 +1184,28 @@ def _mapped(rows: list[dict[str, Any]], kind: str, key: str) -> Any:
     return rows
 
 
-def result_limit(job: dict[str, Any]) -> int:
-    """Bytes one job may return: one page's worth for each page it evaluates."""
+def over_result_limit(job: dict[str, Any], value: Any) -> bool:
+    """Whether a job's result is over its budget.
+
+    Evaluated blocks may take one page's worth for each page the job evaluates; the
+    parameters an evaluation resolves itself take their own page's worth, as a
+    separate parameters job would.
+    """
     from cognis.core.evaluation_runtime import MAX_RESULT_BYTES
 
+    def size(item: Any) -> int:
+        return len(json.dumps(item, allow_nan=False, separators=(",", ":")).encode())
+
+    if isinstance(value, dict) and "option_queries" in value:
+        # Learned options outcomes are bounded on their own (``_learned_options``).
+        value = {key: item for key, item in value.items() if key != "option_queries"}
+    if job.get("operation") != "evaluate":
+        return size(value) > MAX_RESULT_BYTES
     pages = job.get("payload", {}).get("pages")
-    if job.get("operation") != "evaluate" or job.get("page") is not None or not pages:
-        return MAX_RESULT_BYTES
-    return MAX_RESULT_BYTES * len(pages)
+    evaluated = len(pages) if job.get("page") is None and pages else 1
+    page = {key: value[key] for key in ("blocks", "page_visibility", "page_tabs")}
+    parameters = {key: item for key, item in value.items() if key not in page}
+    return size(page) > MAX_RESULT_BYTES * evaluated or size(parameters) > MAX_RESULT_BYTES
 
 
 def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
@@ -1065,6 +1214,9 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
         return describe_source(job)
     if job.get("operation") == "data_sql":
         return data_sql(job)
+    if job.get("operation") == "schema_changes":
+        # Only classifies the submitted SQL; nothing is attached or run.
+        return {"names": sorted(schema_change_targets(job["sql"]))}
     if job.get("operation") == "find_strings":
         return find_strings(job)
     if job.get("operation") == "export_catalog":
@@ -1087,131 +1239,40 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
         if any(source["format"] != "json" for source in job["sources"].values()) or _has_query(
             payload
         ):
-            connection, unavailable = _sql_connection(job["sources"], job["directory"])
+            connection, unavailable = _catalog_connection(job)
             for name, source in job["sources"].items():
                 if source["format"] in {"csv", "parquet", "ndjson"}:
                     count = connection.execute(f"SELECT count(*) FROM {_quote(name)}").fetchone()[0]
                     if count <= MAX_ROWS:
                         data[name] = execute_query(connection, f"SELECT * FROM {_quote(name)}", {})
-        catalog = _Catalog(connection, unavailable, {})
-        try:
-            document = _parameters(
-                payload.get("params", {}),
-                job.get("params", {}),
-                data,
-                renderer,
-                job["now"],
-                payload.get("timezone", "UTC"),
-                catalog,
-            )
-            params, options, invalid = document.values, document.options, document.invalid
-            if job.get("operation") == "parameters":
-                defaults = _parameters(
-                    payload.get("params", {}),
-                    {},
-                    data,
-                    renderer,
-                    job["now"],
-                    payload.get("timezone", "UTC"),
-                    catalog,
-                ).values
-        except (TypeError, ValueError, KeyError) as exc:
-            raise ValueError("invalid_parameters") from exc
-        # A run needs only its own action; other actions' bound options must not
-        # make it fail or count toward its result limit.
-        actions = {
-            name: action
-            for name, action in payload.get("actions", {}).items()
-            if job.get("action") is None or name == job["action"]
-        }
-        # Many actions often bind the same list (people, products): each distinct
-        # list is returned once and inputs refer to it by index. New field names,
-        # so a viewer that expects choice lists in `action_options` never gets an index.
-        action_choice_sets: list[list[Any]] = []
-        action_choice_labels: list[list[str | None] | None] = []
-        set_indexes: dict[str, int] = {}
-        action_option_errors: dict[str, dict[str, str]] = {}
-
-        def option_set(action: str, key: str, definition: dict[str, Any]) -> int:
-            try:
-                choices, labels = _enum_options(definition, data, params, renderer, catalog)
-            except _OptionsFailed as exc:
-                choices, labels = [], None
-                action_option_errors.setdefault(action, {})[key] = exc.diagnostic
-            identity = json.dumps([choices, labels], separators=(",", ":"))
-            if identity not in set_indexes:
-                set_indexes[identity] = len(action_choice_sets)
-                action_choice_sets.append(choices)
-                action_choice_labels.append(labels)
-            return set_indexes[identity]
-
-        action_choices = {
-            name: {
-                key: option_set(name, key, definition)
-                for key, definition in action.get("inputs", {}).items()
-                if definition["type"] == "enum"
-            }
-            for name, action in actions.items()
-        }
-        choice_fields = {
-            "action_choices": action_choices,
-            "action_choice_sets": action_choice_sets,
-            "action_choice_labels": action_choice_labels,
-            "action_option_errors": action_option_errors,
-        }
-        action_defaults = {
-            name: {
-                key: value
-                for key, definition in action.get("inputs", {}).items()
-                if isinstance(definition.get("default"), dict)
-                and (value := bound_default(definition, data, params, renderer)) is not None
-            }
-            for name, action in actions.items()
-        }
-        if job.get("action") is not None:
-            try:
-                # Submitted values are checked against the choices this evaluation offers,
-                # so a value an options query does not return (or cannot return) is refused.
-                submitted = _parameters(
-                    payload["actions"][job["action"]].get("inputs", {}),
-                    job.get("inputs", {}),
-                    data,
-                    renderer,
-                    job["now"],
-                    payload.get("timezone", "UTC"),
-                    catalog,
-                    params,
-                )
-                if invalid or submitted.invalid:
-                    raise ValueError("invalid action selection")
-            except (TypeError, ValueError, KeyError) as exc:
-                raise ValueError("invalid_parameters") from exc
-            return {
-                "params": params,
-                "inputs": submitted.values,
-                **choice_fields,
-                "action_defaults": action_defaults,
-                "options": options,
-                "invalid_params": [],
-            }
-        if job.get("operation") == "parameters":
-            return {
-                "params": params,
-                "default_params": defaults,
-                "options": options,
-                "option_labels": document.labels,
-                "option_errors": document.errors,
-                **choice_fields,
-                "action_defaults": action_defaults,
-                "invalid_params": invalid,
-            }
+        catalog = _Catalog(connection, unavailable, _known_options(job.get("option_queries") or {}))
+        # Another page's job of the same vector already resolved the parameters.
+        prepared = job.get("prepared")
+        if prepared is None:
+            prepared = _prepare(job, data, renderer, catalog)
+            if job.get("action") is not None or job.get("operation") == "parameters":
+                return prepared
+        params, invalid = prepared["params"], prepared["invalid_params"]
         blocks = {}
+        block_visibility: dict[str, bool] = {}
+        from cognis.rendering.rich_pages import rich_block_roots, rich_page_roots
+
+        roots = {path for _, path in rich_block_roots(payload)}
 
         def visit(items: list[dict[str, Any]], path: str) -> None:
             for index, block in enumerate(items):
                 address = f"{path}[{index}]"
                 fields = {}
+                rule = block.get("when")
                 try:
+                    if path in roots and isinstance(rule, dict) and "query" in rule:
+                        # Hidden blocks are not evaluated; a failed condition fails the block.
+                        shown = execute_query(connection, rule["query"], params)
+                        block_visibility[address] = (
+                            len(shown) == 1 and shown[0].get("value") is True
+                        )
+                        if not block_visibility[address]:
+                            continue
                     if invalid and set(invalid) & _parameter_dependencies(block, connection):
                         raise _InvalidSelection
                     if block.get("type") == "custom":
@@ -1334,8 +1395,18 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                         "fields": {},
                         "error": "no_data_for_selection",
                     }
-                except (MemoryError, OutOfMemoryException):
+                except MemoryError:
                     raise
+                except OutOfMemoryException:
+                    # DuckDB undid the statement within its memory or spill budget and the
+                    # connection stays usable: only this block is too large to evaluate.
+                    blocks[address] = {
+                        "status": "failed",
+                        "fields": {},
+                        "error": "evaluation_memory_limit",
+                        "diagnostic": "OutOfMemoryException: the query needs more memory "
+                        "and spill space than one evaluation may use",
+                    }
                 except Exception as exc:
                     diagnostic = (
                         exc.__cause__
@@ -1346,7 +1417,9 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                     if unavailable and isinstance(exc, CatalogException):
                         # The query reads a view the catalog left out: say why.
                         queries = [d["query"] for _, d in block_definitions(block) if "query" in d]
-                        message = _unavailable_view(connection, queries, unavailable) or message
+                        view = _unavailable_view(connection, queries, unavailable)
+                        if view:
+                            message = f"{type(exc).__name__}: {view}"
                     blocks[address] = {
                         "status": "failed",
                         "fields": {},
@@ -1360,14 +1433,249 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                             f"{address}.{key}",
                         )
 
-        from cognis.rendering.rich_pages import rich_page_roots
-
         for page_blocks, root_path in rich_page_roots(payload, job.get("page")):
             visit(page_blocks, root_path)
-        return {"params": params, "options": options, "invalid_params": invalid, "blocks": blocks}
+        # Navigation is shared even when the request evaluates only one page.
+        visibility = {}
+        for page in payload.get("pages", []):
+            rule = page.get("when")
+            if not rule:
+                continue
+            if "query" in rule:
+                rows = execute_query(connection, rule["query"], params)
+                visible = len(rows) == 1 and rows[0].get("value") is True
+            else:
+                visible = (
+                    rule["param"] not in invalid and params.get(rule["param"]) == rule["equals"]
+                )
+            visibility[page["id"]] = visible
+        tabs: dict[str, list[dict[str, Any]]] = {}
+        for page in payload.get("pages", []):
+            if "repeat" in page:
+                tabs[page["id"]] = _page_tabs(
+                    execute_query(connection, page["repeat"]["query"], params)
+                )
+        result = {
+            **prepared,
+            "blocks": blocks,
+            "page_visibility": visibility,
+            "page_tabs": tabs,
+            "block_visibility": block_visibility,
+        }
+        theme = (payload.get("metadata", {}).get("viewer_identity") or {}).get("theme")
+        if theme:
+            try:
+                result["theme"] = _theme(execute_query(connection, theme["query"], params))
+            except (MemoryError, OutOfMemoryException):
+                raise
+            except Exception as exc:
+                result["theme"] = {"error": f"{type(exc).__name__}: {str(exc)[:500]}"}
+        return result
     finally:
         if connection:
             connection.close()
+
+
+def _page_tabs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The tabs a repeated page generates: one per distinct non-empty text `value`, capped."""
+    tabs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        value = row.get("value")
+        if not isinstance(value, str) or not value or value in seen:
+            continue
+        label = row.get("label")
+        text = label.strip() if isinstance(label, str) and label.strip() else str(value)
+        tabs.append({"value": value, "label": text[:80]})
+        seen.add(value)
+        if len(tabs) == RICH_PAGE_REPEAT_MAX:
+            break
+    return tabs
+
+
+def _prepare(
+    job: dict[str, Any], data: dict[str, Any], renderer: AnalyticsRenderer, catalog: _Catalog
+) -> dict[str, Any]:
+    """Resolve the document's parameters and action choices, or a run's inputs."""
+    payload = job["payload"]
+    try:
+        document = _parameters(
+            payload.get("params", {}),
+            job.get("params", {}),
+            data,
+            renderer,
+            job["now"],
+            payload.get("timezone", "UTC"),
+            catalog,
+        )
+        params, options, invalid = document.values, document.options, document.invalid
+        if job.get("action") is None:
+            defaults = _parameters(
+                payload.get("params", {}),
+                {},
+                data,
+                renderer,
+                job["now"],
+                payload.get("timezone", "UTC"),
+                catalog,
+            ).values
+    except (TypeError, ValueError, KeyError) as exc:
+        raise ValueError("invalid_parameters") from exc
+    # A run needs only its own action; other actions' bound options must not
+    # make it fail or count toward its result limit.
+    actions = {
+        name: action
+        for name, action in payload.get("actions", {}).items()
+        if job.get("action") is None or name == job["action"]
+    }
+    # Many actions often bind the same list (people, products): each distinct
+    # list is returned once and inputs refer to it by index.
+    action_choice_sets: list[list[Any]] = []
+    action_choice_labels: list[list[str | None] | None] = []
+    set_indexes: dict[str, int] = {}
+    action_option_errors: dict[str, dict[str, str]] = {}
+
+    def option_set(action: str, key: str, definition: dict[str, Any]) -> int:
+        try:
+            choices, labels = _enum_options(definition, data, params, renderer, catalog)
+        except _OptionsFailed as exc:
+            choices, labels = [], None
+            action_option_errors.setdefault(action, {})[key] = exc.diagnostic
+        identity = json.dumps([choices, labels], separators=(",", ":"))
+        if identity not in set_indexes:
+            set_indexes[identity] = len(action_choice_sets)
+            action_choice_sets.append(choices)
+            action_choice_labels.append(labels)
+        return set_indexes[identity]
+
+    action_choices = {
+        name: {
+            key: option_set(name, key, definition)
+            for key, definition in action.get("inputs", {}).items()
+            if definition["type"] == "enum"
+        }
+        for name, action in actions.items()
+    }
+    choice_fields = {
+        "action_choices": action_choices,
+        "action_choice_sets": action_choice_sets,
+        "action_choice_labels": action_choice_labels,
+        "action_option_errors": action_option_errors,
+    }
+    action_defaults = {
+        name: {
+            key: value
+            for key, definition in action.get("inputs", {}).items()
+            if isinstance(definition.get("default"), dict)
+            and (value := bound_default(definition, data, params, renderer)) is not None
+        }
+        for name, action in actions.items()
+    }
+    if job.get("action") is not None:
+        try:
+            # Submitted values are checked against the choices this evaluation offers,
+            # so a value an options query does not return (or cannot return) is refused.
+            submitted = _parameters(
+                payload["actions"][job["action"]].get("inputs", {}),
+                job.get("inputs", {}),
+                data,
+                renderer,
+                job["now"],
+                payload.get("timezone", "UTC"),
+                catalog,
+                params,
+            )
+            if invalid or submitted.invalid:
+                raise ValueError("invalid action selection")
+        except (TypeError, ValueError, KeyError) as exc:
+            raise ValueError("invalid_parameters") from exc
+        return {
+            "params": params,
+            "inputs": submitted.values,
+            **choice_fields,
+            "action_defaults": action_defaults,
+            "options": options,
+            "invalid_params": [],
+        }
+    return {
+        "params": params,
+        "default_params": defaults,
+        "options": options,
+        "option_labels": document.labels,
+        "option_errors": document.errors,
+        **choice_fields,
+        "action_defaults": action_defaults,
+        "invalid_params": invalid,
+        "option_queries": _learned_options(catalog, job.get("option_queries") or {}),
+    }
+
+
+def _learned_options(catalog: _Catalog, known: dict[str, Any]) -> dict[str, Any]:
+    """The options outcomes this job added, for later jobs of the same vector.
+
+    Only a cache: outcomes beyond one page's worth of bytes are left out, and the result
+    limit does not count them (they repeat choices the parameters already carry).
+    """
+    from cognis.core.evaluation_runtime import MAX_RESULT_BYTES
+
+    learned: dict[str, Any] = {}
+    room = MAX_RESULT_BYTES
+    for key, entry in _option_queries(catalog).items():
+        size = len(json.dumps([key, entry], separators=(",", ":")).encode())
+        if key not in known and size <= room:
+            learned[key] = entry
+            room -= size
+    return learned
+
+
+_HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+
+
+def _theme(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """The reader's live accent from ``viewer_identity.theme``: one row, checked columns.
+
+    ``accent`` (hue token, ``#rrggbb`` or ``none``), optional ``accent_end`` (``#rrggbb``, the
+    band's second stop), ``band_tone`` (``dark`` paints a deep band in light themes too),
+    ``celestial`` (``sun``/``moon``) with ``arc`` (0..1 along the arc),
+    and ``refresh_at`` (when the reader should evaluate again). A wrong row is an error the
+    viewer ignores: the authored accent stays.
+    """
+    from cognis.rendering.chart_colors import is_color_pin
+
+    if len(rows) != 1:
+        return {"error": f"theme query returned {len(rows)} rows, expected 1"}
+    row = rows[0]
+    accent = row.get("accent")
+    if not isinstance(accent, str) or not (accent == "none" or is_color_pin(accent)):
+        return {"error": "theme accent must be a hue token, #rrggbb or none"}
+    theme: dict[str, Any] = {"accent": accent.lower()}
+    end = row.get("accent_end")
+    if end is not None:
+        if not isinstance(end, str) or not _HEX_COLOR.fullmatch(end):
+            return {"error": "theme accent_end must be #rrggbb"}
+        theme["accent_end"] = end.lower()
+    tone = row.get("band_tone")
+    if tone is not None:
+        if tone not in ("light", "dark"):
+            return {"error": "theme band_tone must be light or dark"}
+        theme["band_tone"] = tone
+    celestial = row.get("celestial")
+    if celestial is not None:
+        arc = row.get("arc")
+        if celestial not in ("sun", "moon") or not isinstance(arc, (int, float)):
+            return {"error": "theme celestial must be sun or moon with a numeric arc"}
+        theme["celestial"] = celestial
+        theme["arc"] = min(1.0, max(0.0, float(arc)))
+    refresh = row.get("refresh_at")
+    if refresh is not None:
+        try:
+            stamp = datetime.fromisoformat(refresh) if isinstance(refresh, str) else None
+        except ValueError:
+            stamp = None
+        if stamp is None or stamp.tzinfo is None:
+            return {"error": "theme refresh_at must be a TIMESTAMPTZ"}
+        theme["refresh_at"] = stamp.isoformat()
+    return theme
 
 
 def _js_string(value: Any) -> str:

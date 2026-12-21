@@ -37,8 +37,11 @@ async def direct_grant(db: AsyncSession, row: Any, email: str) -> DocumentUserGr
     if model not in (ArtifactRecordRow, DeliverableRow):
         return None
     key = row.deliverable_id if model is DeliverableRow else row.artifact_id
+    from cognis.core.packages.privacy import protecting_setup
+
     result = await db.scalars(
         sa.select(DocumentUserGrant).where(
+            ~protecting_setup(row.lineage_id or key).exists(),
             DocumentUserGrant.kind == ("deliverable" if model is DeliverableRow else "artifact"),
             DocumentUserGrant.lineage_id == (row.lineage_id or key),
             DocumentUserGrant.owner_email == row.owner_email,

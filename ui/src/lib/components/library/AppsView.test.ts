@@ -30,7 +30,7 @@ describe('library apps tab', () => {
     expect(within(home).getByRole('link', { name: 'Journal' })).toHaveAttribute('href', `/library/deliverable/${dashboard.resource_id}`);
     expect(within(home).getByRole('link', { name: 'Journal data' })).toHaveAttribute('href', expect.stringMatching(/^\/library\/artifact\/art_/));
     expect(within(home).queryByText('Handler')).not.toBeInTheDocument();
-    expect(within(home).getByRole('link', { name: /Open app/ })).toHaveAttribute('href', `/d/${dashboard.resource_id}`);
+    expect(within(home).getByRole('link', { name: /Open app/ })).toHaveAttribute('href', `/d/${dashboard.resource_id}?from=apps`);
     expect(screen.getByRole('region', { name: 'Work journal' })).toBeInTheDocument();
     expect(configuration).not.toHaveBeenCalledWith('pcfg_3');
     expect(detail).toHaveBeenCalledTimes(1);

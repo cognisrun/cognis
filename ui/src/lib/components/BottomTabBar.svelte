@@ -2,18 +2,15 @@
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { page } from '$app/stores';
-  import FolderKanban from 'lucide-svelte/icons/folder-kanban';
-  import ListTodo from 'lucide-svelte/icons/list-todo';
-  import MessageSquareText from 'lucide-svelte/icons/message-square-text';
-  import Settings from 'lucide-svelte/icons/settings';
-  import LayoutDashboard from 'lucide-svelte/icons/layout-dashboard';
+  import { mobileTabHrefs, navigationItemActive, navigationItems } from '$lib/navigation';
   import { blockingOverlayActive } from '$lib/stores/overlays';
   import { emitTabReset } from '$lib/stores/tabReset';
   import { viewportMetrics } from '$lib/stores/viewport';
 
   /**
    * Mobile bottom tab bar. Shown only below `lg` breakpoint (matches `isMobile`
-   * store's pivot). Contains the four most-used top-level destinations.
+   * store's pivot). Switches between the five main areas; labels and icons come
+   * from the shared navigation catalog, so the bar and the sidebar never disagree.
    *
    * Hidden inside chat detail screens so the composer owns the bottom safe-area.
    */
@@ -25,22 +22,10 @@
   let { hidden = false }: Props = $props();
   let navEl = $state<HTMLElement | null>(null);
 
-  const tabs = [
-    { href: '/', label: 'Dashboard', icon: LayoutDashboard },
-    { href: '/chat', label: 'Chat', icon: MessageSquareText },
-    { href: '/projects', label: 'Projects', icon: FolderKanban },
-    { href: '/tasks', label: 'Tasks', icon: ListTodo },
-    { href: '/settings', label: 'Settings', icon: Settings }
-  ];
+  const tabs = mobileTabHrefs.map((href) => navigationItems.find((item) => item.href === href)!);
 
-  function isActive(href: string, pathname: string): boolean {
-    if (href === '/') return pathname === '/';
-    if (href === '/chat' && pathname.startsWith('/chat')) return true;
-    return pathname.startsWith(href);
-  }
-
-  // True when the current route is represented by one of the four tabs.
-  const isOnTabRoute = $derived(tabs.some((tab) => isActive(tab.href, $page.url.pathname)));
+  // True when the current route is represented by one of the tabs.
+  const isOnTabRoute = $derived(tabs.some((tab) => navigationItemActive(tab.href, $page.url)));
 
   // Hide the tab bar while the on-screen keyboard is open. The bar is
   // `position: fixed; bottom: 0` anchored to the layout viewport, so when
@@ -101,11 +86,11 @@
   >
     <ul class="grid grid-cols-5">
       {#each tabs as tab}
-        {@const active = isActive(tab.href, $page.url.pathname)}
+        {@const active = navigationItemActive(tab.href, $page.url)}
         {@const Icon = tab.icon}
         <li class="contents">
           <a
-            class={`flex min-h-[48px] flex-col items-center justify-end gap-0.5 px-2 pb-0 pt-1 text-[10px] leading-none transition ${
+            class={`flex min-h-[48px] min-w-0 flex-col items-center justify-end gap-0.5 px-0.5 pb-0 pt-1 text-xs leading-none transition ${
               active
                 ? 'text-accent'
                 : isOnTabRoute

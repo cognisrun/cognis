@@ -19,6 +19,7 @@ from cognis.api.models import (
     WorkflowUpdateRequest,
 )
 from cognis.api.serializers import workflow_to_response
+from cognis.core.packages.ownership import OwnedByAppError
 from cognis.core.step_profile_management import response as step_profile_response
 from cognis.core.workflow_management import (
     create_user_workflow,
@@ -148,6 +149,8 @@ async def workflow_update_route(
             owner_email=user.email,
             payload=payload.model_dump(exclude_unset=True, mode="json"),
         )
+    except OwnedByAppError as exc:
+        raise api_exception(409, exc.code, str(exc), details=exc.details or None) from exc
     except ValueError as exc:
         message = str(exc)
         if message == "Workflow not found":
@@ -256,6 +259,8 @@ async def workflow_delete_route(request: Request, workflow_id: str) -> dict[str,
             workflow_id=workflow_id,
             owner_email=user.email,
         )
+    except OwnedByAppError as exc:
+        raise api_exception(409, exc.code, str(exc), details=exc.details or None) from exc
     except ValueError as exc:
         message = str(exc)
         if message == "Workflow not found":

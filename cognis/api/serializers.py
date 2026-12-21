@@ -164,6 +164,8 @@ def conversation_to_response(
         project_assignable=project_assignment_refusal(row) is None,
         title=row.title,
         title_source=getattr(row, "title_source", "unset"),
+        icon=getattr(row, "icon", None),
+        icon_source=getattr(row, "icon_source", None) or "unset",
         context=ConversationContextModel(
             type=row.context_type if hasattr(row, "context_type") else row.context.type,
             ref=row.context_ref if hasattr(row, "context_ref") else row.context.ref,
@@ -588,6 +590,8 @@ def task_to_response(task: TaskModel) -> TaskResponse:
         created_by_agent_id=task.created_by_agent_id,
         source_type=task.source_type,
         source_ref=task.source_ref,
+        origin=task.origin,
+        external=task.external,
         delivery=task.delivery,
         completion_mode_family=task.completion_delivery.completion_mode_family,
         allow_silent_completion=task.completion_delivery.allow_silent_completion,
@@ -676,8 +680,11 @@ def deliverable_to_response(
 
     from cognis.core.deliverable_icon import deliverable_icon
     from cognis.models.deliverable import rich_payload_for_projection
+    from cognis.models.rich_quiz import reader_payload
 
     rich_payload = _coerce_dict_or_none(getattr(row, "rich_payload", None))
+    if rich_payload:
+        rich_payload = reader_payload(rich_payload)
     render_metadata = _coerce_dict_or_none(getattr(row, "render_metadata", None)) or {}
     return DeliverableResponse(
         author_email=getattr(row, "author_email", None),

@@ -15,7 +15,9 @@
     messages,
     compact = false,
     onMutation,
-    onDelete
+    onDelete,
+    onFailed,
+    loadGeneration
   } = $props<{
     conversationId: string;
     messages: QueueMessage[];
@@ -26,6 +28,10 @@
     ) => void | Promise<void>;
     /** Deletes through another owner of the queue (a channel exchange) instead of Chat v2. */
     onDelete?: (message: QueueMessage) => Promise<void>;
+    /** A request failed for the conversation that was current when it started; the host can reload its queue. */
+    onFailed?: (conversationId: string) => unknown;
+    /** Reads the host's load generation of the shown conversation; a request started under an older one is dropped. */
+    loadGeneration?: () => number;
   }>();
 
   let busyId = $state<string | null>(null);
@@ -36,6 +42,14 @@
   let conversationGeneration = 0;
   let generationConversationId = '';
   const visibleMessages = $derived(visibleQueuedMessages(messages));
+
+  /** Whether the conversation and load that were current now still are. */
+  function ownership(): () => boolean {
+    const target = { conversationId, generation: conversationGeneration, load: loadGeneration?.() };
+    return () => conversationId === target.conversationId
+      && conversationGeneration === target.generation
+      && loadGeneration?.() === target.load;
+  }
 
   $effect(() => {
     if (conversationId === generationConversationId) return;
@@ -87,6 +101,7 @@
     }
     const targetConversationId = conversationId;
     const targetGeneration = conversationGeneration;
+    const owns = ownership();
     busyId = queueId;
     error = '';
     try {
@@ -94,12 +109,13 @@
         client_txn_id: crypto.randomUUID(),
         content
       });
-      if (conversationId !== targetConversationId || conversationGeneration !== targetGeneration) return;
+      if (!owns()) return;
       await onMutation?.(response, { kind: 'update', message, content });
       cancelEdit();
     } catch (caught) {
-      if (conversationId !== targetConversationId || conversationGeneration !== targetGeneration) return;
+      if (!owns()) return;
       error = caught instanceof Error ? caught.message : 'Could not update the queued message.';
+      await onFailed?.(targetConversationId);
     } finally {
       if (conversationGeneration === targetGeneration) busyId = null;
     }
@@ -109,35 +125,33 @@
     if (message.status === 'committing') return;
     const targetConversationId = conversationId;
     const targetGeneration = conversationGeneration;
+    const owns = ownership();
     const confirmed = await confirmAction({
       title: 'Delete queued message?',
       message: 'This message will not be sent. Other queued messages will keep their current order.',
       confirmLabel: 'Delete',
       variant: 'danger'
     });
-    if (
-      !confirmed
-      || conversationId !== targetConversationId
-      || conversationGeneration !== targetGeneration
-    ) return;
+    if (!confirmed || !owns()) return;
     busyId = message.queue_id;
     error = '';
     try {
       if (onDelete) {
         await onDelete(message);
-        if (conversationId !== targetConversationId || conversationGeneration !== targetGeneration) return;
+        if (!owns()) return;
         if (editingId === message.queue_id) cancelEdit();
         return;
       }
       const response = await chatV2Api.deleteQueuedMessage(targetConversationId, message.queue_id, {
         client_txn_id: crypto.randomUUID()
       });
-      if (conversationId !== targetConversationId || conversationGeneration !== targetGeneration) return;
+      if (!owns()) return;
       await onMutation?.(response, { kind: 'delete', message });
       if (editingId === message.queue_id) cancelEdit();
     } catch (caught) {
-      if (conversationId !== targetConversationId || conversationGeneration !== targetGeneration) return;
+      if (!owns()) return;
       error = caught instanceof Error ? caught.message : 'Could not delete the queued message.';
+      await onFailed?.(targetConversationId);
     } finally {
       if (conversationGeneration === targetGeneration) busyId = null;
     }

@@ -50,7 +50,7 @@ for (const viewport of [
     await expect.poll(async () => errors.length || await drawer.count()).toBeGreaterThan(0);
     expect(errors).toEqual([]);
     const todos = drawer.getByRole('list').first();
-    const workHeading = drawer.getByText('Tasks, sessions, and commands', { exact: true });
+    const workHeading = drawer.getByRole('heading', { name: /^Tasks \(/ });
     const assertNoOverlap = async () => {
       const lastTodo = (await todos.getByRole('listitem').last().boundingBox())!;
       const heading = (await workHeading.boundingBox())!;
@@ -111,7 +111,7 @@ for (const width of [393, 1440]) {
       await page.keyboard.press('ArrowRight');
       await expect(tabs.getByRole('tab', { name: 'Work' })).toHaveAttribute('aria-selected', 'true');
       await page.keyboard.press('End');
-      await expect(tabs.getByRole('tab', { name: 'Session' })).toHaveAttribute('aria-selected', 'true');
+      await expect(tabs.getByRole('tab').last()).toHaveAttribute('aria-selected', 'true');
       await page.screenshot({ path: testInfo.outputPath(`inspector-${presentation}-${width}.png`) });
       if (presentation === 'overlay') await page.getByRole('button', { name: 'Close conversation information', exact: true }).click();
       else await page.keyboard.press('Escape');

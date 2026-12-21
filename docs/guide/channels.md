@@ -105,6 +105,12 @@ A channel account binds:
 
 This lets a user talk to a Cognis agent through an external service while keeping the same conversation, session, and safety model.
 
+### Links to Cognis apps and documents
+
+When a reply links a Cognis app or document that the conversation's owner can open, the channel message names it instead of showing a bare URL: `Můj den — Ranní vydání · 16. 12.: https://cognis.example.org/d/dlv_…`. The text is the app name and the link text (or the document title), then the full URL on the instance's public address (`COGNIS_PUBLIC_BASE_URL`). Links the owner cannot open, links in code, and replies in a managed conversation with another person are sent as written.
+
+Channels that build link previews (Signal, Matrix, Slack, iMessage and others) fetch the URL without signing in. For a document an app owns, the page then carries an Open Graph preview with only public package facts: the app's name (`og:title`) and its Store icon as a 512×512 PNG (`og:image`, served from `/api/v1/public/link-previews/<id>/icon.png`). The document title, its content, the setup's own name, the project and the owner are never in a preview. Other documents get no preview.
+
 ## Current support notes
 
 Channel support in Cognis is real, but not every adapter is documented to the same depth yet.

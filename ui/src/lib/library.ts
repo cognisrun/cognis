@@ -259,12 +259,14 @@ export interface TrashedContent { purge_after: string | null; trash_id: string |
 
 const USER_NOUNS: Record<string, string> = {
   document: 'Document', knowledgebase: 'Knowledgebase', task: 'Task', schedule: 'Schedule',
-  audio_job: 'Audio job', video_job: 'Video job', chat: 'Chat', feedback: 'Comment thread', workflow: 'Workflow'
+  audio_job: 'Audio job', video_job: 'Video job', chat: 'Chat', feedback: 'Comment thread', workflow: 'Workflow',
+  app: 'App'
 };
 
 function useHref(kind: string, id: string): string | null {
   const ref = encodeURIComponent(id);
   if (kind === 'document') return `/library/deliverable/${ref}`;
+  if (kind === 'app') return `/apps/${ref}`;
   if (kind === 'chat') return `/chat/${ref}`;
   if (kind === 'task') return `/tasks/${ref}`;
   if (kind === 'knowledgebase') return `/knowledge/${ref}`;

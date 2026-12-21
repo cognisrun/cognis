@@ -21,9 +21,11 @@ const { websocketListeners } = vi.hoisted(() => ({
 vi.mock('$lib/api/client', () => ({
   api: {
     tasks: { controlChat, existingControlChat },
+    agents: { detail: vi.fn(async (agentId: string) => ({ agent_id: agentId, name: agentId })) },
     conversations: {
       detail: conversationDetail,
       sidebar: conversationSidebar,
+      sessions: vi.fn(async () => []),
       markRead,
     },
   },
@@ -40,6 +42,7 @@ vi.mock('$lib/ws/client', () => ({
     releaseChatV2: vi.fn(),
     consumeCatchUp: vi.fn(() => null),
     reconnectNow: vi.fn(),
+    state: { subscribe: (run: (value: unknown) => void) => { run({ status: 'connected', attempts: 0, lastError: null }); return () => undefined; } },
   },
   wsState: { subscribe: (run: (value: unknown) => void) => { run({ status: 'connected', attempts: 0, lastError: null }); return () => undefined; } },
 }));

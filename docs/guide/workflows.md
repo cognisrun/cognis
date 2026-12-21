@@ -196,14 +196,18 @@ every value it receives.
 A program step runs only in a task or schedule that the owner configured in the
 UI or API, or that the owner's own primary agent created or changed in a turn
 the owner started from the owner's chat (web, or a messaging channel where the
-owner is a verified sender) through `create_task`, `manage_schedules`,
+owner is a verified sender) through `package_apply`, `create_task`, `manage_schedules`,
 `compose_and_run_workflow`, `update_task` or `update_workflow`. That agent acts
 for the owner: the step runs exactly like an owner-configured one, and the step
 run records the authorizing agent in `runtime_info` (`scope_authority:
-owner_delegated`, `scope_authorizing_agent_id`). A shared agent used by another
+owner_delegated`, `scope_authorizing_agent_id`). This includes work passed to
+another of the owner's primary agents in a managed agent conversation and
+steps of owner-authorized tasks. Each managed instruction needs its own
+verified link to the owner; earlier instructions do not grant later ones
+authority. A shared agent used by another
 user, another user's agent, an unverified sender on an open channel, a
-system-initiated turn, a delegated child, a task step, a task-control chat or a
-managed agent/channel conversation does not act for the owner; its tasks and
+hook, a delegated specialist, a task-control chat or a
+managed channel conversation does not act for the owner; its tasks and
 schedules are agent-composed and their program steps do not run. Such an agent
 replacing a task's workflow, or editing a workflow that tasks and schedules
 reference, also demotes them. Rerunning a task keeps its origin.

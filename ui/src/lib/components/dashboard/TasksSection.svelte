@@ -1,5 +1,6 @@
 <script lang="ts">
   import '$lib/dashboard/bounded-sections.css';
+  import { hscroll } from '$lib/dashboard/hscroll';
   import { goto } from '$app/navigation';
   import ExternalLink from 'lucide-svelte/icons/external-link';
 
@@ -219,7 +220,7 @@
                     attentionLabel={agentFor(item.agent_id)?.display_name ?? item.agent_id}
                     class="h-8 w-8"
                   />
-                   <div class="min-w-0 flex-1">
+                   <div class="min-w-0 flex-1" use:hscroll>
                     {@render rowTitle(item)}
                     <div class="flex min-w-0 items-center gap-2">
                       <span class="shrink-0 rounded-full border border-control-border bg-surface px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-secondary">
@@ -227,10 +228,10 @@
                       </span>
                       <WorkstreamExecutionStatus label={item.status} active />
                     </div>
-                    {#if metadataForItem}<p class="truncate text-xs text-quiet">{metadataForItem(item)}</p>{/if}
+                    {#if metadataForItem}<p class="whitespace-nowrap text-xs text-quiet">{metadataForItem(item)}</p>{/if}
                     <div class="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted">
                       {#if summary?.current_step_name}
-                        <span class="truncate text-accent">{summary.current_step_name}</span>
+                        <span class="whitespace-nowrap text-accent">{summary.current_step_name}</span>
                         {#if summary.current_step_status && summary.current_step_status.toLowerCase() !== item.status.toLowerCase()}
                           <span>{summary.current_step_status}</span>
                         {/if}
@@ -281,12 +282,12 @@
                   onkeydown={(event) => handleTaskRowKeydown(event, item.task_id)}
                 >
                   <AgentAvatar name={agentFor(item.agent_id)?.display_name ?? item.agent_id} avatarUrl={agentFor(item.agent_id)?.avatar_url ?? null} class="h-8 w-8" />
-                  <div class="min-w-0 flex-1">
+                  <div class="min-w-0 flex-1" use:hscroll>
                     {@render rowTitle(item)}
-                    {#if metadataForItem}<p class="truncate text-xs text-quiet">{metadataForItem(item)}</p>{/if}
+                    {#if metadataForItem}<p class="whitespace-nowrap text-xs text-quiet">{metadataForItem(item)}</p>{/if}
                     <div class="mt-0.5 flex items-center gap-2 text-xs">
                        <WorkstreamExecutionStatus label={dashboardTaskRequiresAction(item) ? 'Action required' : 'Paused'} />
-                      <span class="truncate text-warning" data-testid={`dashboard-task-waiting-reason-${item.task_id}`}>
+                      <span class="whitespace-nowrap text-warning" data-testid={`dashboard-task-waiting-reason-${item.task_id}`}>
                         {dashboardTaskWaitingReason(item)}
                       </span>
                       <span class="shrink-0 text-quiet">{formatRelativeTime(item.updated_at)}</span>
@@ -340,7 +341,7 @@
                 <span data-testid={`dashboard-schedule-agent-${schedule.schedule_id}`}>
                   <AgentAvatar name={agentFor(schedule.agent_id)?.display_name ?? schedule.agent_id} avatarUrl={agentFor(schedule.agent_id)?.avatar_url ?? null} class="h-8 w-8" />
                 </span>
-                <span class="min-w-0 flex-1 truncate text-foreground">{schedule.name}</span>
+                <span class="min-w-0 flex-1 whitespace-nowrap text-foreground" use:hscroll>{schedule.name}</span>
                 <span class="shrink-0 text-muted">{formatRelativeTime(schedule.next_fire_at)}</span>
                 <button
                   type="button"
@@ -380,10 +381,10 @@
                   onkeydown={(event) => handleTaskRowKeydown(event, item.task_id)}
                 >
                   <AgentAvatar name={agentFor(item.agent_id)?.display_name ?? item.agent_id} avatarUrl={agentFor(item.agent_id)?.avatar_url ?? null} class="h-8 w-8" />
-                  <div class="min-w-0 flex-1">
+                  <div class="min-w-0 flex-1" use:hscroll>
                     {@render rowTitle(item)}
-                    {#if metadataForItem}<p class="truncate text-xs text-quiet">{metadataForItem(item)}</p>{/if}
-                    <p class="truncate text-xs text-muted">
+                    {#if metadataForItem}<p class="whitespace-nowrap text-xs text-quiet">{metadataForItem(item)}</p>{/if}
+                    <p class="whitespace-nowrap text-xs text-muted">
                       {item.status} · {formatRelativeTime(item.completed_at ?? item.updated_at)}
                       {#if item.result_summary} · {item.result_summary}{/if}
                     </p>

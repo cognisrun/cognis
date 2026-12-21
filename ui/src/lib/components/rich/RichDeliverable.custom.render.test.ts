@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { request } from '$lib/feedback/transport';
 import RichDeliverable from './RichDeliverable.svelte';
+import Harness from './RichDeliverable.reactive.harness.test.svelte';
 import { CUSTOM_CHANNEL, CUSTOM_FRAME_PATH } from '$lib/rich-custom/protocol';
 import { DOCUMENT_ACTION_CLIENT } from './actions';
 
@@ -59,6 +60,8 @@ function wireOptions(options: Record<string, Record<string, unknown[]>>) {
 }
 let degraded = false;
 let sourceFree = false;
+// How the custom block's own data evaluated; null is fresh.
+let customFailure: { status: string; error: string } | null = null;
 
 beforeAll(async () => {
   await Promise.all([import('./blocks/CustomView.svelte'), import('./blocks/MetricBlock.svelte'),
@@ -66,7 +69,7 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   process = 'All'; posted = []; revision = id; runs = []; actionOptions = null; dataDown = false;
-  degraded = false; sourceFree = false;
+  degraded = false; sourceFree = false; customFailure = null;
   localStorage.clear();
   history.replaceState({}, '', '/brew');
   vi.stubGlobal('EventSource', Events);
@@ -113,7 +116,8 @@ beforeEach(() => {
       invalid_params: [], evaluated_at: '2026-11-26T10:00:00Z', evaluator_version: 'rich-data-2',
       blocks: Object.fromEntries([['$.blocks[0]', '$.blocks[1]'], ['$.pages[1].blocks[0]', '$.pages[0].blocks[0]']]
         .flatMap(([custom, metric]) => [
-          [custom, { status: 'fresh', fields: { data: { stock: newer ? 999 : 640 } }, error: null, source_time: null }],
+          [custom, customFailure ? { ...customFailure, fields: {}, source_time: null }
+            : { status: 'fresh', fields: { data: { stock: newer ? 999 : 640 } }, error: null, source_time: null }],
           [metric, { status: degraded ? 'stale' : 'fresh', fields: { value: process === 'Washed' ? 3 : 9 }, error: null, source_time: null }],
         ])),
     });
@@ -146,7 +150,8 @@ async function connectedFrame() {
   const target = frame.contentWindow!;
   // The font follows init as its own message (covered by bridge.test.ts); these tests follow state.
   vi.spyOn(target, 'postMessage').mockImplementation(message => {
-    if ((message as { type?: string }).type !== 'fonts') posted.push(message as Record<string, unknown>);
+    // The browser structured-clones what is posted; reactive proxies in it would throw.
+    if ((message as { type?: string }).type !== 'fonts') posted.push(structuredClone(message) as Record<string, unknown>);
   });
   // The frame shell stamps every run request with its own activation; tests model a gesture inside the view.
   const send = (data: Record<string, unknown>) => window.dispatchEvent(new MessageEvent('message', {
@@ -173,6 +178,19 @@ describe('custom block in the viewer', { timeout: 15_000 }, () => {
     await waitFor(() => expect(posted.at(-1)).toMatchObject({ state: { data: { stock: 640 }, params: { process: 'All' } } }));
     expect(JSON.stringify(posted)).not.toContain('reorder');
     expect(JSON.stringify(posted)).not.toContain('art_');
+  });
+
+  it('delivers state and actions to the view when the page holds the document in reactive state', async () => {
+    // Like the Journal garden: a multi-choice param whose default is a list.
+    const garden = structuredClone(payload) as typeof payload & { params: Record<string, unknown> };
+    garden.params.hide = { type: 'enum', multiple: true, default: [], options: ['flowers', 'weeds'] };
+    garden.blocks[0].params = ['process', 'hide'];
+    render(Harness, { props: { payload: garden, instanceId: id } });
+    await connectedFrame();
+    const init = posted[0] as { actions: Record<string, unknown>; state: Record<string, unknown> };
+    expect(Object.keys(init.actions)).toEqual(['log']);
+    expect(init.state).toMatchObject({ params: { process: 'All', hide: [] } });
+    await waitFor(() => expect(posted.at(-1)).toMatchObject({ state: { data: { stock: 640 }, params: { process: 'All', hide: [] } } }));
   });
 
   it('sets a declared param that filters another block and resizes itself', async () => {
@@ -629,6 +647,21 @@ describe('custom block in the viewer', { timeout: 15_000 }, () => {
     expect(posted[0]).toMatchObject({ type: 'init', actions: { log: { label: 'Log a brew' } } });
     expect(Object.keys(posted[0].actions as object)).toEqual(['log']);
     expect(posted[0]).toMatchObject({ state: { can_act: false } });
+  });
+
+  it('covers the view until its data arrives and says why its data failed', async () => {
+    let release!: () => void;
+    held = new Promise(resolve => { release = resolve; });
+    customFailure = { status: 'failed', error: 'evaluation_memory_limit' };
+    render(RichDeliverable, { props: { payload, instanceId: id, surface: 'standalone', standaloneUrl: `/api/v1/deliverables/${id}/view` } });
+    await screen.findByTestId('rich-custom-frame');
+    expect(screen.getByRole('status', { name: 'Loading data' })).toBeVisible();
+
+    release();
+    expect(await screen.findByText('This data is too large to show here.')).toBeVisible();
+    expect(screen.getByText('Plan a brew.')).toBeVisible();
+    expect(screen.queryByTestId('rich-custom-frame')).toBeNull();
+    expect(screen.queryByRole('status', { name: 'Loading data' })).toBeNull();
   });
 
   it('shows the declared fallback in an export and never mounts the frame', async () => {

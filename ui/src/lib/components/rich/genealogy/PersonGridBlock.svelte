@@ -3,6 +3,7 @@
   import Button from '$lib/components/ui/Button.svelte';
   import SegmentedControl from '$lib/components/ui/SegmentedControl.svelte';
   import { blockTitle, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
+  import { dataFailureText } from '../data-failure';
   import { getLiveContext } from '../live-data';
   import { getRichViewerContext } from '../viewer-context';
   import PersonAvatar from './PersonAvatar.svelte';
@@ -30,10 +31,12 @@
       && (!needle || fold([person.name, text(person.row.place), person.birth, person.death].join(' ')).includes(needle)));
     const collator = new Intl.Collator(viewer?.language() ?? undefined, { sensitivity: 'base' });
     const surname = (person: Person) => text(person.row.surname) || person.name.split(' ').at(-1) || '';
-    return list.sort((a, b) => sort === 'birth'
+    // Rows marked `sort_last` (e.g. uncertain names) follow the others in every order.
+    const last = (person: Person) => person.row.sort_last === true ? 1 : 0;
+    return list.sort((a, b) => last(a) - last(b) || (sort === 'birth'
       ? (Number.isNaN(year(a.birth)) ? 1 : 0) - (Number.isNaN(year(b.birth)) ? 1 : 0) || year(a.birth) - year(b.birth) || collator.compare(a.name, b.name)
       : sort === 'surname' ? collator.compare(surname(a), surname(b)) || collator.compare(a.name, b.name)
-      : collator.compare(a.name, b.name));
+      : collator.compare(a.name, b.name)));
   });
   $effect(() => { void query; void withPhoto; void sort; shown = PAGE; });
   function open(id: string) { if (openParam) live?.change(openParam, id); }
@@ -54,6 +57,8 @@
   </div>
   {#if block.__data_status === 'loading'}
     <p class="person-grid-empty" role="status">{copy.loading}</p>
+  {:else if block.__data_status === 'failed' || block.__data_status === 'unavailable'}
+    <p class="person-grid-empty" role="status">{dataFailureText(block.__data_status, block.__data_error, viewer?.language() === 'cs')}</p>
   {:else if !filtered.length}
     <p class="person-grid-empty">{query ? copy.noMatch : copy.empty}</p>
   {:else}

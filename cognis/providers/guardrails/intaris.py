@@ -352,6 +352,8 @@ class IntarisProvider:
                 )
             if isinstance(exc, CircuitBreakerError):
                 raise IntarisCircuitBreakerError(exc, operation=metric_operation) from exc
+            if isinstance(exc, IntarisHTTPError):
+                raise
             if isinstance(exc, httpx.HTTPStatusError):
                 raise IntarisHTTPError(exc, operation=metric_operation) from exc
             if isinstance(exc, httpx.RequestError):
@@ -721,11 +723,22 @@ class IntarisProvider:
             "intaris: evaluate",
             extra={"extra_data": {"session_id": session_id, "tool_name": tool_name}},
         )
-        from cognis.providers.guardrails.evaluation_context import fit_evaluation_context
+        from cognis.providers.guardrails.evaluation_context import (
+            fit_artifact_write,
+            fit_evaluation_context,
+        )
 
-        # Fit after the router adds floors/receipts; arguments and binding hashes
-        # remain untouched. Oversized protected context fails before dispatch.
+        # Signed declarations bind exact arguments. Never change those on the wire.
         context = fit_evaluation_context(context)
+        tool = (context or {}).get("tool")
+        if (
+            workflow_binding is None
+            and process_binding is None
+            and tool_name == "artifact_write"
+            and isinstance(tool, dict)
+            and tool.get("id") == "builtin:artifact_write"
+        ):
+            arguments = fit_artifact_write(arguments)
 
         async def _do() -> EvaluationResult:
             extensions: dict[str, Any] = {}
@@ -845,12 +858,37 @@ class IntarisProvider:
                 if response.status_code not in {413, 422}:
                     raise
                 detail = _safe_evaluation_error_detail(response)
-                raise httpx.HTTPStatusError(
+                logger.warning(
+                    "intaris: evaluation request rejected",
+                    extra={
+                        "extra_data": {
+                            "session_id": session_id,
+                            "tool_name": tool_name,
+                            "status_code": response.status_code,
+                            **detail,
+                        }
+                    },
+                )
+                safe_error = httpx.HTTPStatusError(
                     f"Intaris evaluation failed with HTTP {response.status_code}: "
                     f"{json.dumps(detail, separators=(',', ':'))}",
                     request=exc.request,
                     response=exc.response,
-                ) from None
+                )
+                reason = "Invalid evaluation request"
+                if detail:
+                    reason = json.dumps(detail, separators=(",", ":"))
+                    for issue in detail.get("validation", []):
+                        if "size" in issue and "limit" in issue:
+                            field = issue["type"].removesuffix("_too_large")
+                            reason = (
+                                f"Serialized {field} exceeds limit "
+                                f"({issue['size']} > {issue['limit']} characters)"
+                            )
+                            break
+                raise IntarisHTTPError(
+                    safe_error, operation="evaluate", detail=f"{tool_name}: {reason}"
+                ) from safe_error
             data = response.json()
             if process_binding is not None and "process_scope" in extensions:
                 acknowledged = (data.get("evaluation_metadata") or {}).get(

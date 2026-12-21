@@ -44,6 +44,8 @@
     active = false,
     stopping = false,
     compact = false,
+    minRows = 1,
+    showSend = true,
     showMic = true,
     allowQueue = true,
     allowSlashCommands = true,
@@ -79,6 +81,10 @@
     active?: boolean;
     stopping?: boolean;
     compact?: boolean;
+    /** Lines the input starts with; it still grows with its text. */
+    minRows?: number;
+    /** Off when the owner renders its own send button: the recorder then stays next to the input while typing. */
+    showSend?: boolean;
     showMic?: boolean;
     allowQueue?: boolean;
     allowSlashCommands?: boolean;
@@ -387,7 +393,7 @@
       bind:this={textarea}
       bind:value
       data-draft-persisted={draftPersisted || undefined}
-      rows={1}
+      rows={minRows}
       class={`chat-composer-input max-h-[200px] min-w-0 flex-1 resize-none self-center bg-transparent px-1 py-[0.4rem] leading-5 text-foreground placeholder:text-quiet focus:outline-none focus-visible:outline-none focus-visible:ring-0 focus-visible:ring-offset-0 ${compact ? 'min-h-10' : 'min-h-[36px]'}`}
       {placeholder}
       aria-label={ariaLabel}
@@ -408,7 +414,7 @@
     {#if settings && !active}
       {@render settings()}
     {/if}
-    {#if canSend}
+    {#if showSend && canSend}
       <button
         type="button"
         aria-label={sendAriaLabel ?? (active ? 'Queue message' : 'Send')}

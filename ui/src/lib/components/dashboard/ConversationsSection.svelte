@@ -1,6 +1,7 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
   import '$lib/dashboard/bounded-sections.css';
+  import { hscroll } from '$lib/dashboard/hscroll';
   import DashboardRowIndicators from './DashboardRowIndicators.svelte';
   import DashboardRowTitle from './DashboardRowTitle.svelte';
 
@@ -18,7 +19,7 @@
   } from '$lib/dashboard/dashboard';
   import { formatRelativeTime } from '$lib/time';
   import { conversationActivityState } from '$lib/conversation-activity';
-  import { backgroundWork as backgroundWorkStore } from '$lib/stores/backgroundWork';
+  import { chatWork } from '$lib/stores/chatWork';
   import { backgroundWorkItemIsRunning } from '$lib/ongoing-work';
   import { isSidebarConversationWaiting } from '$lib/conversation-sidebar';
   import { isDashboardConversationActive, isDashboardTopicConversation } from '$lib/dashboard/dashboard';
@@ -92,7 +93,7 @@
     onLoadMoreRecent?: () => void;
   }>();
 
-  const backgroundWork = $derived($backgroundWorkStore.items);
+  const backgroundWork = $derived($chatWork);
   const backgroundIds = $derived(new Set(backgroundWork.filter(backgroundWorkItemIsRunning)
     .map((item) => item.controller_conversation_id)));
   const lanes = $derived.by(() => {
@@ -278,11 +279,11 @@
                     state={avatarState(conversation)}
                     class="h-8 w-8"
                   />
-                   <div class="min-w-0 flex-1">
+                   <div class="min-w-0 flex-1" use:hscroll>
                     {@render rowTitle(conversation)}
                     <WorkstreamExecutionStatus label={executionLabel(conversation)} active />
-                     {#if metadataForItem?.(conversation)}<p class="truncate text-xs text-quiet">{metadataForItem(conversation)}</p>{/if}
-                    <p class="truncate text-xs text-muted">
+                     {#if metadataForItem?.(conversation)}<p class="whitespace-nowrap text-xs text-quiet">{metadataForItem(conversation)}</p>{/if}
+                    <p class="whitespace-nowrap text-xs text-muted">
                       {formatRelativeTime(conversation.last_message_at)}
                       {#if evidence(conversation)} · {evidence(conversation)}{/if}
                     </p>
@@ -333,12 +334,12 @@
                      state={avatarState(conversation)}
                      class="h-8 w-8"
                    />
-                  <div class="min-w-0 flex-1">
+                  <div class="min-w-0 flex-1" use:hscroll>
                     {@render rowTitle(conversation)}
-                    {#if metadataForItem?.(conversation)}<p class="truncate text-xs text-quiet">{metadataForItem(conversation)}</p>{/if}
+                    {#if metadataForItem?.(conversation)}<p class="whitespace-nowrap text-xs text-quiet">{metadataForItem(conversation)}</p>{/if}
                     <div class="mt-0.5 flex min-w-0 items-center gap-2 text-xs">
                       <WorkstreamExecutionStatus label={reason ? 'Pending' : 'Unread'} />
-                      <span class={`min-w-0 flex-1 truncate ${reason ? 'text-warning' : 'text-accent'}`} data-testid={`dashboard-conversation-waiting-reason-${conversation.conversation_id}`}>{reason ?? 'Unread messages'}</span>
+                      <span class={`min-w-0 flex-1 whitespace-nowrap ${reason ? 'text-warning' : 'text-accent'}`} data-testid={`dashboard-conversation-waiting-reason-${conversation.conversation_id}`}>{reason ?? 'New messages'}</span>
                       <span class="shrink-0 text-quiet">{formatRelativeTime(conversation.last_message_at)}</span>
                     </div>
                    </div>
@@ -389,10 +390,10 @@
                      state={avatarState(conversation)}
                      class="h-8 w-8"
                    />
-                  <div class="min-w-0 flex-1">
+                  <div class="min-w-0 flex-1" use:hscroll>
                      {@render rowTitle(conversation)}
-                     {#if metadataForItem?.(conversation)}<p class="truncate text-xs text-quiet">{metadataForItem(conversation)}</p>{/if}
-                    <p class="truncate text-xs text-muted">
+                     {#if metadataForItem?.(conversation)}<p class="whitespace-nowrap text-xs text-quiet">{metadataForItem(conversation)}</p>{/if}
+                    <p class="whitespace-nowrap text-xs text-muted">
                       {formatRelativeTime(conversation.last_message_at)}
                       {#if evidence(conversation)} · {evidence(conversation)}{/if}
                     </p>

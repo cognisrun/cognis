@@ -77,7 +77,7 @@
           <p class="mt-2 text-sm opacity-85">{approvalDetails.feedback}</p>
         {/if}
       {:else if isQuestion && currentAnswer}
-        <div class="mt-3 border-t border-current/15 pt-3">
+        <div class="mt-3 border-t border-separator pt-3">
           {#if multipleAnswers}
             <nav class="mb-3 flex items-center justify-between gap-3" aria-label="Question answers">
               <span class="text-xs font-medium text-secondary" aria-live="polite" aria-atomic="true">Answer {answerIndex + 1} / {item.answers.length}</span>

@@ -91,7 +91,8 @@ are sentence case, 14px (`--rich-fs-label`, `max(.875rem, 14px)`: the app's root
 the secondary text colour, with no tracking and no `text-transform`; the accent is not a label colour. Eyebrows
 keep the accent and their uppercase. Monospace is for code and identifiers, never for `th`, badges or labels.
 Page tabs are pills (selected: raised surface, accent ink). A metric is a surface card with `--shadow-surface`
-and no border, its tone a dot before the label; its value is sized against the card (`cqi`), never wraps, and
+and no border. Its tone tints the icon or, without an icon, a dot before the label.
+Its value is sized against the card (`cqi`), never wraps, and
 a trailing unit is a smaller suffix. Dashboard blocks sit 28px apart on the canvas, section titles are 21px
 semibold and tables, charts and cards are borderless surfaces. Take every colour, shadow and radius from the
 palette tokens: `--shadow-surface` (the soft card elevation) is defined for each family and mode, and Paper's flat
@@ -115,6 +116,40 @@ deliverables (dashboards, reports, pulses, apps) open edge to edge at every widt
 the content column keeps its readable width), prose (Markdown, plain, HTML) opens in a modal of reading width,
 and images, JSON, code, audio, video, PDF and other files in a large modal. Dashboard workspace windows and the
 inline chat card are unchanged.
+
+## Content that does not fit the dashboard
+
+On the dashboard home and project dashboards, text and controls that do not fit horizontally scroll
+sideways instead of ending in an ellipsis. Put `use:hscroll` (`$lib/dashboard/hscroll`) on the element
+that clips and keep its lines on one line (`whitespace-nowrap`), not `truncate`. The scrollbar is
+hidden, a soft fade on each edge with more content beyond it is the only affordance, and the action
+keeps it current. Touch, trackpad and shift+wheel scroll it, a vertical gesture still scrolls the
+page, and a focused control scrolls into view clear of the fade. A row keeps its actions outside the
+scroller (they stay in view); a group of actions wider than the row is a scroller of its own. Write
+the behaviour once, in `hscroll.ts` and `hscroll.css`; never copy it into a component.
+
+Truncation stays where a label sits in a fixed tile or a floating surface: tile captions (agents,
+apps, recently opened), window title bars, the dock's drag preview, menus and popover lists.
+
+## Returning to the dashboard, notices and swipes
+
+Coming back to the dashboard paints at once from its last picture (`$lib/dashboard/snapshot`: memory
+plus `sessionStorage`, one entry per account and section) and revalidates in the background; there are
+no skeletons on a return. A cold load shows its sections together (`trackInitialLoad`, at most 1.5 s).
+A list that sorts by activity takes a new order through `createStableList` (`stable-order.ts`): the
+first order is the snapshot's, a later one waits 1.5 s and is taken only while nobody hovers, touches
+or focuses the list (or when it is off screen), and moves with FLIP, never as a jump.
+
+A notice is dismissed by the person, not by the page: × (44 px), a left swipe, or the agent tool
+`dashboard_notices`. The choice is stored in the person's preferences (`display.dismissed_notices`,
+key `<kind>:<id>`), holds on every device and returns only when the notice gets worse or ends and
+comes back (`$lib/dashboard/notices`, mirrored in `cognis/api/dashboard_issues.py`). Always follow a
+dismissal or snooze with an Undo bar (`addUndoBar`).
+
+Dashboard rows swipe on a phone with the item framework's gesture layer (`items/row-swipe.ts`, drawn by
+`SwipeRow`): right is the primary action, left the secondary one, a long press or the context-menu key
+opens the row's menu (`RowMenuSheet`). Cancel is never a direct swipe; it asks first. A row with
+sideways-scrolling text swipes from its non-scrolling part (`[data-hscroll='none']` leaves the drag to the row).
 
 ## One status vocabulary
 

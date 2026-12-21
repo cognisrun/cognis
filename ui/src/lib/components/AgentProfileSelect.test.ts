@@ -63,6 +63,17 @@ it('defaults new chats to Auto and keeps policy values separate from real profil
   expect(select).toHaveValue('mode:default');
 });
 
+it('shows the chosen profile as a compact chip over the native select', async () => {
+  render(AgentProfileSelect, { agents: [agent()], agentId: 'engineer', allowAuto: true, compact: true });
+  const select = screen.getByRole('combobox');
+  const chip = select.closest('label')!;
+  expect(chip).toHaveTextContent('Auto');
+  await fireEvent.change(select, { target: { value: 'profile:routine' } });
+  expect(chip).toHaveTextContent(/routine/i);
+  await fireEvent.change(select, { target: { value: 'mode:default' } });
+  expect(chip).toHaveTextContent('Default');
+});
+
 it('honors agent opt-out and does not offer Auto when disabled', () => {
   render(AgentProfileSelect, { agents: [agent(false)], agentId: 'engineer', allowAuto: true });
   expect(screen.getByRole('combobox')).toHaveValue('mode:default');

@@ -1,11 +1,14 @@
 <script lang="ts">
+  import { onDestroy, tick } from 'svelte';
   import { api } from '$lib/api/client';
+  import PlanReview from '$lib/components/packages/PlanReview.svelte';
+  import { planFailure } from '$lib/packages';
   import Button from '$lib/components/ui/Button.svelte';
   import Panel from '$lib/components/ui/Panel.svelte';
   import {
-    compareFromEach, describeChanges, lifecycleFailure, pendingUpdates, reviewedAudiences, staleUpdates, updatable, type ReleaseComparison,
+    compareFromEach, compareVersions, describeChanges, lifecycleFailure, pendingUpdates, reviewedAudiences, staleUpdates, updatable, type ReleaseComparison,
   } from '$lib/store-lifecycle';
-  import type { StoreAudience, StoreProduct } from '$lib/types/api';
+  import type { PackagePlan, PackagePlanResult, StoreAudience, StoreProduct, StoreUpdateResult } from '$lib/types/api';
   import CapabilityList from './CapabilityList.svelte';
 
   /**
@@ -13,8 +16,9 @@
    * the panel shows what the server says changes for each release they start from, and an accept is bound to
    * exactly the audiences that were shown.
    */
-  let { product, onChanged }: {
+  let { product, onChanged, onApplied }: {
     product: StoreProduct;
+    onApplied?: (result: PackagePlanResult, version: string) => Promise<void>;
     /** Something changed, or what the panel showed was out of date: the page reads the product again and says `notice`. */
     onChanged: (notice: string) => void;
   } = $props();
@@ -23,6 +27,16 @@
   // The failure belongs to the panel whose button was pressed.
   let error = $state('');
   let errorKey = $state('');
+  let active = true;
+  onDestroy(() => { active = false; });
+  let plan = $state.raw<PackagePlan | null>(null);
+  let review = $state<PlanReview>();
+  let choice = $state('');
+  const apps = $derived(product.kind === 'app'
+    ? product.configurations.filter(app => app.can_manage && app.status !== 'removed')
+    : []);
+  const target = $derived(apps.length === 1 ? apps[0] : apps.find(app => app.id === choice));
+  const installed = $derived(product.installed_version);
 
   const pending = $derived(pendingUpdates(product));
   const stale = $derived(staleUpdates(product));
@@ -41,12 +55,44 @@
 
   const names = (audiences: StoreAudience[]): string => audiences.map((item) => item.label).join(', ');
 
-  async function run(key: string, work: () => Promise<string>): Promise<void> {
+  async function run(key: string, version: string, work: () => Promise<StoreUpdateResult | string | null>): Promise<void> {
     if (busy) return;
+    const app = target;
+    const packageId = product.package_id;
+    if (apps.length && !app) {
+      error = 'Choose which app to update.'; errorKey = key;
+      return;
+    }
     busy = key; error = ''; errorKey = '';
     try {
-      onChanged(await work());
+      const result = await work();
+      if (!active) return;
+      if (typeof result === 'string') return onChanged(result);
+      if (!app || compareVersions(app.package_version, version) >= 0) {
+        if (result) onChanged(describeChanges(product, result.changes));
+        return;
+      }
+      if (result && !result.changes.some(change => change.version === version &&
+        (change.outcome === 'updated' || change.outcome === 'accepted'))) {
+        onChanged('Nothing was updated. Check the available version and try again.');
+        return;
+      }
+      busy = 'planning';
+      const next = await api.packages.createPlan({ action: 'configure', package_id: packageId, configuration_id: app.id });
+      if (!active) return;
+      if (next.package_id !== packageId || next.configuration_id !== app.id || next.package_version !== version ||
+          next.action !== 'configure' || next.status !== 'pending') {
+        error = 'The available version changed. Your app was not updated. Reload and try again.';
+        return;
+      }
+      plan = next;
+      await tick();
+      if (active && !next.warnings.length) await review?.apply();
     } catch (caught) {
+      if (busy === 'planning') {
+        error = `Your app was not updated. ${planFailure(caught).message}`;
+        return;
+      }
       const failure = lifecycleFailure(caught, key.startsWith('accept') ? 'accept' : 'update');
       if (failure.refetch) onChanged(failure.message);
       else { error = failure.message; errorKey = key; }
@@ -55,10 +101,8 @@
     }
   }
 
-  const accept = (version: string, reviewed: StoreAudience[]): Promise<void> => run(`accept:${version}`, async () => {
-    const result = await api.store.update(product.package_id, { version, accept: true, expected: reviewedAudiences(reviewed) });
-    return describeChanges(product, result.changes);
-  });
+  const accept = (version: string, reviewed: StoreAudience[]): Promise<void> => run(`accept:${version}`, version, () =>
+    api.store.update(product.package_id, { version, accept: true, expected: reviewedAudiences(reviewed) }));
 
   /**
    * Updating can only wait for an OK; when the person has just been shown what changes, pressing the button is that OK.
@@ -68,12 +112,11 @@
     const packageId = product.package_id;
     const version = latest;
     const reviewed = reviewedAudiences(reviewedForLatest());
-    return run('update', async () => {
+    return run('update', version, async () => {
       const result = await api.store.update(packageId, { version });
-      if (!result.changes.some((change) => change.outcome === 'pending')) return describeChanges(product, result.changes);
+      if (!result.changes.some((change) => change.outcome === 'pending')) return result;
       if (!accepting) return 'This update can do more than before, so it needs your OK. Look at what changes below.';
-      const accepted = await api.store.update(packageId, { version, accept: true, expected: reviewed });
-      return describeChanges(product, accepted.changes);
+      return api.store.update(packageId, { version, accept: true, expected: reviewed });
     });
   }
 </script>
@@ -112,13 +155,39 @@
   </div>
 {/snippet}
 
+{#if error && !errorKey}<p role="alert" class="text-sm text-danger">{error}</p>{/if}
+{#if plan}
+  <Panel title={`Update to ${plan.package_version}`}>
+    {#key plan.plan_id}
+      <PlanReview bind:this={review} {plan} updateVersion={plan.package_version}
+        onApplied={(result) => { if (plan && result.status === 'applied') void onApplied?.(result, plan.package_version); }}
+        onDiscarded={() => { plan = null; onChanged('Your app was not updated.'); }} />
+    {/key}
+  </Panel>
+{:else if busy === 'planning'}
+  <p role="status">Preparing your app update…</p>
+{:else}
+{#if apps.length > 1 && (pending.length || ready.length || (installed && apps.some(app => compareVersions(app.package_version, installed) < 0)))}
+  <fieldset disabled={busy !== null}>
+    <legend>Choose which app to update</legend>
+    {#each apps as app (app.id)}
+      <label class="flex items-center gap-2"><input type="radio" bind:group={choice} value={app.id} />{app.title} · {app.package_version}</label>
+    {/each}
+  </fieldset>
+{/if}
+{#if installed && !pending.length && !ready.length && target && compareVersions(target.package_version, installed) < 0}
+  {@const version = installed}
+  <Panel title="Update available">
+    <Button onclick={() => void run('setup', version, async () => null)}>Update to {version}</Button>
+  </Panel>
+{/if}
 {#each pending as group (group.version)}
   {@const views = compareFromEach(product, group.audiences)}
   <Panel title="Update needs your OK">
     <div class="space-y-4" data-testid="update-needs-ok">
       {#each views as view (view.from)}{@render comparisonView(view)}{/each}
       <Button onclick={() => void accept(group.version, group.audiences)} disabled={busy !== null && busy !== `accept:${group.version}`} aria-busy={busy === `accept:${group.version}`}>
-        {busy === `accept:${group.version}` ? 'Accepting…' : 'Accept'}
+        {busy === `accept:${group.version}` ? 'Accepting…' : apps.length ? 'Update' : 'Accept'}
       </Button>
       {#if error && errorKey === `accept:${group.version}`}<p class="m-0 text-sm text-danger" role="alert">{error}</p>{/if}
     </div>
@@ -139,7 +208,7 @@
       <div class="space-y-4" data-testid="update-needs-ok">
         {#each readyComparisons as view (view.from)}{@render comparisonView(view)}{/each}
         <Button onclick={() => void update(true)} disabled={busy !== null && busy !== 'update'} aria-busy={busy === 'update'}>
-          {busy === 'update' ? 'Accepting…' : 'Accept and update'}
+          {busy === 'update' ? 'Accepting…' : apps.length ? 'Update' : 'Accept and update'}
         </Button>
         {#if error && errorKey === 'update'}<p class="m-0 text-sm text-danger" role="alert">{error}</p>{/if}
       </div>
@@ -159,4 +228,5 @@
       </div>
     </Panel>
   {/if}
+{/if}
 {/if}

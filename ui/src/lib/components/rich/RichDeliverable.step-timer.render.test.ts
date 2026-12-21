@@ -38,12 +38,16 @@ describe('step timer block', () => {
   it('runs on the clock, shows the cumulative target and next step, and stops on pause', async () => {
     vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame', 'performance'] });
     const timer = await open();
-    // Whatever else the viewer schedules is not the timer's loop.
+    // Whatever else the viewer schedules is not the timer's loop. The document toolbar
+    // measures once in the next frame after each DOM change; those frames run out, the loop does not.
+    const settle = () => vi.advanceTimersByTimeAsync(100);
+    await settle();
     const baseline = vi.getTimerCount();
     await fireEvent.click(within(timer).getByRole('button', { name: 'Start' }));
+    await settle();
     expect(vi.getTimerCount()).toBe(baseline + 1);
     expect(wake.keepAwake).toHaveBeenLastCalledWith(expect.anything(), true);
-    await vi.advanceTimersByTimeAsync(50_100);
+    await vi.advanceTimersByTimeAsync(50_000);
     expect(timer.querySelector('[role="timer"]')?.textContent).toBe('0:50');
     expect(timer.querySelector('.st-scale')?.textContent).toContain('100 g');
     expect(timer.querySelector('.st-now')?.textContent).toBe('Second pour');
@@ -51,12 +55,15 @@ describe('step timer block', () => {
     expect(timer.querySelector('[aria-current="step"]')?.textContent).toContain('Second pour');
     await fireEvent.click(within(timer).getByRole('button', { name: 'Pause' }));
     expect(wake.keepAwake).toHaveBeenLastCalledWith(expect.anything(), false);
+    await settle();
     expect(vi.getTimerCount()).toBe(baseline);
+    expect(timer.querySelector('[role="timer"]')?.textContent).toBe('0:50');
     await fireEvent.click(within(timer).getByRole('button', { name: 'Continue' }));
     await vi.advanceTimersByTimeAsync(2_100);
     expect(timer.querySelector('[role="timer"]')?.textContent).toBe('0:52');
     await fireEvent.click(within(timer).getByRole('button', { name: 'Reset' }));
     expect(timer.querySelector('[role="timer"]')?.textContent).toBe('0:00');
+    await settle();
     expect(vi.getTimerCount()).toBe(baseline);
     expect(wake.keepAwake).toHaveBeenLastCalledWith(expect.anything(), false);
   }, 20_000);

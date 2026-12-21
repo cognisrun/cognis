@@ -111,6 +111,12 @@
     <RecapCard item={recap} />
     <HookCard item={hook} />
     <ToolCallGroupBlock row={group} getToolCall={() => managed} />
+    <div data-testid="review-python-failed">
+      <ToolCallBlock item={{ id: 'review-python', kind: 'tool_call', callId: 'review-python', toolName: 'python_execute',
+        status: 'failed', isError: true, timestamp: null,
+        arguments: { description: 'Hourly attempt outcomes for the review day', code: "rows = await call_tool('query_usage', {'start': '2026-01-01'})\nfor row in rows:\n    emit(row)" },
+        result: JSON.stringify({ error: "NameError: name 'call_tool' is not defined" }) }} />
+    </div>
     <ToolCallBlock item={{ id: 'review-memory', kind: 'tool_call', callId: 'review-memory', toolName: 'memory_add',
       status: 'failed', isError: true, timestamp: null, arguments: { content: 'Record the review.', memory_type: 'preference', categories: ['cognis'] }, result }} />
     <section class="bg-surface" aria-label="Local question preview">

@@ -6,6 +6,7 @@ import asyncio
 import os
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -17,12 +18,15 @@ from cognis.bootstrap import run_schema_bootstrap
 from cognis.core.events import EventBus, EventType
 from cognis.core.schedule_precheck import PrecheckError, PrecheckIdle, PrecheckWork
 from cognis.core.scheduler import Scheduler
+from cognis.core.web_push import WebPushRuntimeConfig, WebPushService
+from cognis.core.workflow_engine import WorkflowEngine
 from cognis.core.workflow_registry import WorkflowRegistry
 from cognis.models.workflow import WorkflowState
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import ProjectWorkflowRow, Schedule, ScheduleFireRow, Task
 from cognis.store.queries import (
     create_agent,
+    create_conversation,
     create_project,
     create_schedule,
     create_task,
@@ -85,6 +89,8 @@ class _SeedingTaskQueue:
                 scheduled_for=kwargs["scheduled_for"],
                 workflow_state=state.model_dump(mode="json") if state is not None else None,
             )
+            if (origin := kwargs.get("origin")) is not None:
+                row.origin_type, row.origin_id = origin.type, origin.id
             await session.commit()
         return row
 
@@ -262,6 +268,7 @@ async def test_work_creates_one_task_that_starts_from_the_precheck(database: Any
 
     (task,) = tasks
     assert task.task_id == task_id
+    assert (task.origin_type, task.origin_id) == ("schedule", "schedule-1")
     assert WorkflowState.model_validate(task.workflow_state) == _work_state()
     (fire,) = fires
     assert (fire.status, fire.task_id) == ("dispatched", task_id)
@@ -352,6 +359,142 @@ async def test_repeated_check_failures_disable_the_schedule(database: Any) -> No
         None,
     )
     assert [event.type for event in events] == [EventType.SCHEDULE_DISABLED]
+
+
+def _delivering_scheduler(
+    factory: Any, runner: Any, events: list[Any]
+) -> tuple[Scheduler, list[dict[str, Any]]]:
+    """A scheduler wired like the app, with the pushes it would send recorded."""
+    bus = EventBus()
+
+    async def capture(event: Any) -> None:
+        events.append(event)
+
+    bus.subscribe_all(capture)
+    engine = WorkflowEngine(
+        session_factory=factory,
+        providers=SimpleNamespace(llm=None),
+        agent_loop=SimpleNamespace(),  # type: ignore[arg-type]
+        step_evaluator=SimpleNamespace(),  # type: ignore[arg-type]
+        workflow_registry=SimpleNamespace(),  # type: ignore[arg-type]
+        session_manager=SimpleNamespace(),
+        event_bus=bus,
+        pause_waiter=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    push = WebPushService(
+        session_factory=factory,
+        event_bus=bus,
+        config=WebPushRuntimeConfig(
+            enabled=False, public_key="", private_key="", subject="mailto:owner@example.com"
+        ),
+    )
+    pushes: list[dict[str, Any]] = []
+
+    async def _sent() -> dict[str, int]:
+        return {}
+
+    def send_to_user(**payload: Any) -> Any:
+        pushes.append(payload)
+        return _sent()
+
+    push.send_to_user = send_to_user  # type: ignore[method-assign]
+    scheduler = Scheduler(
+        factory,
+        _SeedingTaskQueue(factory),
+        bus,
+        controller_owner_id="controller-1",
+        precheck_runner=runner,
+        workflow_registry=WorkflowRegistry(factory),
+        failure_follow_up=engine.request_schedule_failure_follow_up,
+    )
+    return scheduler, pushes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completion_mode_family", ["auto", "default", "direct"])
+async def test_a_failed_check_follows_the_schedules_completion_policy(
+    database: Any, completion_mode_family: str
+) -> None:
+    # A failed check is a failure of the schedule's run: like a failed task, it
+    # reaches the owner directly only under direct completion; otherwise the
+    # schedule's agent gets a turn in the chat that receives its results.
+    engine, factory = await _setup(database, completion_mode_family=completion_mode_family)
+    async with factory() as session:
+        chat = await create_conversation(
+            session,
+            "owner@example.com",
+            "agent-1",
+            "web",
+            context_data={"kind": "agent_direct"},
+        )
+        await session.commit()
+    events: list[Any] = []
+    runner = _Runner(PrecheckError("step_failed", "Step 'due' failed: SQL error."))
+    scheduler, pushes = _delivering_scheduler(factory, runner, events)
+    try:
+        await scheduler._fire_schedule("schedule-1")
+        _, fires, tasks = await _state(factory)
+    finally:
+        await engine.dispose()
+
+    assert tasks == []
+    turns = [event.data for event in events if event.type == EventType.FOLLOW_UP_TURN_REQUESTED]
+    if completion_mode_family == "direct":
+        assert turns == []
+        (sent,) = pushes
+        assert sent["user_email"] == "owner@example.com"
+        assert sent["url"] == "/schedules/schedule-1"
+        assert sent["body"] == 'Schedule "Journal" (Agent) failed to start.'
+        return
+    assert pushes == []
+    (turn,) = turns
+    assert turn["conversation_id"] == chat.conversation_id
+    follow_up = turn["follow_up"]
+    assert (follow_up["status"], follow_up["required_action"]) == ("failed", "handle_outcome")
+    assert follow_up["title"] == 'Schedule "Journal" failed'
+    assert follow_up["summary"] == fires[0].last_error
+    assert follow_up["summary"].startswith("Precheck failed (step_failed): Step 'due' failed")
+    assert follow_up["metadata"]["schedule_id"] == "schedule-1"
+    assert follow_up["metadata"]["next_attempt_at"] is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["task_committed", "broken_template"])
+async def test_a_failed_dispatch_goes_to_the_agent_only_without_a_task(
+    database: Any, failure: str
+) -> None:
+    # A task that exists reports its own outcome, so a dispatch that fails after
+    # committing it adds no turn. A dispatch that fails before (here on a
+    # template value the task cannot take) is still handed to the agent.
+    template: dict[str, Any] = {"title": "Journal"}
+    if failure == "broken_template":
+        template["priority"] = "high"
+    engine, factory = await _setup(database, precheck=False, task_template=template)
+    async with factory() as session:
+        await create_conversation(
+            session, "owner@example.com", "agent-1", "web", context_data={"kind": "agent_direct"}
+        )
+        await session.commit()
+    events: list[Any] = []
+    scheduler, pushes = _delivering_scheduler(factory, _Runner(), events)
+    if failure == "task_committed":
+        scheduler._task_queue.stop_after_create = RuntimeError("queue unavailable")  # noqa: SLF001
+    try:
+        await scheduler._fire_schedule("schedule-1")
+        _, fires, tasks = await _state(factory)
+    finally:
+        await engine.dispose()
+
+    assert [fire.status for fire in fires] == ["failed"]
+    assert pushes == []
+    turns = [event.data for event in events if event.type == EventType.FOLLOW_UP_TURN_REQUESTED]
+    if failure == "task_committed":
+        assert len(tasks) == 1
+        assert turns == []
+        return
+    assert tasks == []
+    (turn,) = turns
+    assert turn["follow_up"]["summary"].startswith("ValueError: invalid literal for int()")
 
 
 @pytest.mark.asyncio

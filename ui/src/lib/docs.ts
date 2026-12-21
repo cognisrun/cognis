@@ -99,6 +99,7 @@ const EMBEDDED_DOC_ROUTE_BY_SOURCE_PATH: Record<string, string> = {
 const GITHUB_REPO_URL = 'https://github.com/cognisrun/cognis';
 const DOC_REPO_URLS = new Set([
   'compose.local.yml',
+  'docs/guide/install-script.md',
   'docs/guide/model-support-preflight.md',
   'deploy/helm/cognis',
   'deploy/systemd',

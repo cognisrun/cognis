@@ -2,11 +2,11 @@ import XCTest
 @testable import CompanionContract
 
 final class PanelTargetTests: XCTestCase {
-    func testExplicitAndHistoryLaunchWaitForHydrationAndNeverSelectAnotherTab() throws {
-        func snapshot(_ target: String, pins: String = "[]") throws -> Snapshot {
+    func testExplicitAndHistoryLaunchWaitForAgentDiscovery() throws {
+        func snapshot(ready: Bool) throws -> Snapshot {
             let data = Data("""
-                {"epoch":1,"authenticated":true,"connection":"connected","pins":\(pins),
-                 "agents":[{"agentId":"agent_a","name":"A"}],"panelTargets":\(target)}
+                {"epoch":1,"authenticated":true,"connection":"connected",
+                 "agents":[{"agentId":"agent_a","name":"A"}],"agentsReady":\(ready)}
                 """.utf8)
             let payload = try JSONSerialization.jsonObject(with: data)
             let message: [String: Any] = ["version": 1, "generation": "test-generation",
@@ -17,38 +17,22 @@ final class PanelTargetTests: XCTestCase {
             }
             return snapshot
         }
-        let loading = try snapshot(#"{"ready":false,"pinnedAgents":[]}"#)
+        let loading = try snapshot(ready: false)
         for requested in [nil, "agent_a"] {
-            XCTAssertEqual(PanelTarget.presentation(requested: requested, conversation: nil, direct: false,
-                lastAgent: "agent_a", snapshot: loading), .pending)
+            XCTAssertEqual(PanelTarget.presentation(requested: requested, lastAgent: "agent_a", snapshot: loading), .pending)
         }
-        // A pinned agent with no resolved Home still uses its pinned presentation.
-        let pinned = try snapshot(#"{"ready":true,"pinnedAgents":["agent_a"]}"#)
-        XCTAssertEqual(PanelTarget.presentation(requested: "agent_a", conversation: nil, direct: false,
-            lastAgent: nil, snapshot: pinned), .open(agent: "agent_a", conversation: nil, direct: false))
-        let direct = try snapshot(#"{"ready":true,"pinnedAgents":[]}"#)
-        XCTAssertEqual(PanelTarget.presentation(requested: nil, conversation: nil, direct: false,
-            lastAgent: nil, snapshot: direct), .open(agent: "agent_a", conversation: nil, direct: true))
-        XCTAssertEqual(PanelTarget.presentation(requested: "agent_a", conversation: "conv_missing", direct: false,
-            lastAgent: nil, snapshot: pinned), .unretainedConversation)
-        let retained = try snapshot(#"{"ready":true,"pinnedAgents":["agent_a"]}"#, pins:
-            #"[{"conversationId":"conv_a","agentId":"agent_a","title":"A","agentName":"A","attention":"idle"}]"#)
-        XCTAssertEqual(PanelTarget.presentation(requested: "agent_a", conversation: "conv_a", direct: false,
-            lastAgent: nil, snapshot: retained), .open(agent: "agent_a", conversation: "conv_a", direct: false))
+        let ready = try snapshot(ready: true)
+        XCTAssertEqual(PanelTarget.presentation(requested: "agent_a", lastAgent: nil, snapshot: ready), .open(agent: "agent_a"))
+        XCTAssertEqual(PanelTarget.presentation(requested: nil, lastAgent: nil, snapshot: ready), .open(agent: "agent_a"))
     }
-    func testHistoryThenPinsThenCatalogueWithRemovedAgentFallback() throws {
-        let pin = try JSONDecoder().decode(Pin.self, from: Data("""
-            {"conversationId":"conv_a","agentId":"agent_a","title":"A","agentName":"A","attention":"idle"}
-            """.utf8))
+    func testHistoryThenCatalogueWithRemovedAgentFallback() throws {
         let agents = try JSONDecoder().decode([TrayAgent].self, from: Data("""
             [{"agentId":"agent_b","name":"B"},{"agentId":"agent_c","name":"C"}]
             """.utf8))
-        XCTAssertEqual(PanelTarget.resolve(lastAgent: "agent_c", pins: [pin], agents: agents), "agent_c")
-        XCTAssertEqual(PanelTarget.resolve(lastAgent: "agent_a", pins: [pin], agents: agents), "agent_a")
-        XCTAssertEqual(PanelTarget.resolve(lastAgent: "agent_deleted", pins: [pin], agents: agents), "agent_a")
-        XCTAssertEqual(PanelTarget.resolve(lastAgent: nil, pins: [pin], agents: agents), "agent_a")
-        XCTAssertEqual(PanelTarget.resolve(lastAgent: nil, pins: [], agents: agents), "agent_b")
-        XCTAssertNil(PanelTarget.resolve(lastAgent: "agent_deleted", pins: [], agents: []))
+        XCTAssertEqual(PanelTarget.resolve(lastAgent: "agent_c", agents: agents), "agent_c")
+        XCTAssertEqual(PanelTarget.resolve(lastAgent: "agent_deleted", agents: agents), "agent_b")
+        XCTAssertEqual(PanelTarget.resolve(lastAgent: nil, agents: agents), "agent_b")
+        XCTAssertNil(PanelTarget.resolve(lastAgent: "agent_deleted", agents: []))
     }
     func testProfileHistoryIsDeviceLocalAndSurvivesNewDefaultsInstance() throws {
         let suite = "cz.fpy.cognis.tests.history.\(UUID())"
@@ -59,13 +43,11 @@ final class PanelTargetTests: XCTestCase {
         XCTAssertEqual(UserDefaults(suiteName: suite)!.string(forKey: PanelTarget.historyKey(profile: first)), "agent_b")
         XCTAssertNil(defaults.string(forKey: PanelTarget.historyKey(profile: second)))
     }
-    func testToggleProtectsOwnedInteractionsAndExplicitConversationSelection() {
-        XCTAssertTrue(PanelTarget.shouldDismiss(visible: true, currentAgent: "a", targetAgent: "a",
-            explicitConversation: nil, ownedInteraction: false))
-        for (visible, current, explicit, owned) in [(false, "a", nil, false), (true, "b", nil, false),
-            (true, "a", "conv_a", false), (true, "a", nil, true)] as [(Bool, String, String?, Bool)] {
+    func testToggleProtectsOwnedInteractions() {
+        XCTAssertTrue(PanelTarget.shouldDismiss(visible: true, currentAgent: "a", targetAgent: "a", ownedInteraction: false))
+        for (visible, current, owned) in [(false, "a", false), (true, "b", false), (true, "a", true)] {
             XCTAssertFalse(PanelTarget.shouldDismiss(visible: visible, currentAgent: current, targetAgent: "a",
-                explicitConversation: explicit, ownedInteraction: owned))
+                ownedInteraction: owned))
         }
     }
     func testShortcutDefaultValidationPersistenceAndDisable() throws {

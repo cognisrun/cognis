@@ -22,6 +22,7 @@ from cognis.api.models import (
 )
 from cognis.api.serializers import agent_to_response
 from cognis.core.agent_profiles import resolve_agent_profile
+from cognis.core.packages.ownership import OwnedByAppError
 from cognis.core.schedule_management import (
     delete_user_schedule,
     schedule_update_committed,
@@ -645,6 +646,8 @@ async def update_schedule_route(
             fields["task_template"] = task_template
         try:
             row = await write_schedule_update(db, existing, fields, owner_email=user.email)
+        except OwnedByAppError as exc:
+            raise api_exception(409, exc.code, str(exc), details=exc.details or None) from exc
         except ValueError as exc:
             raise api_exception(400, "validation_error", str(exc)) from exc
         await db.commit()
@@ -689,6 +692,8 @@ async def delete_schedule_route(
         )
     except LookupError as exc:
         raise api_exception(404, "schedule_not_found", "Schedule not found") from exc
+    except OwnedByAppError as exc:
+        raise api_exception(409, exc.code, str(exc), details=exc.details or None) from exc
 
 
 @router.post("/api/v1/schedules/{schedule_id}/trigger", response_model=ScheduleTriggerResponse)

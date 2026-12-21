@@ -219,7 +219,7 @@ test.describe('mobile touch launcher', () => {
     await expect(page.getByText('Results changed. Refresh your search.')).toHaveCount(0);
     const filter = page.getByRole('button', { name: 'Filter result types' });
     await filter.tap();
-    for (const type of ['Main agents', 'Projects', 'App pages', 'Conversations', 'Schedules', 'Documents', 'Actions', 'Settings']) {
+    for (const type of ['Main agents', 'Projects', 'App pages', 'Apps', 'Conversations', 'Schedules', 'Documents', 'Actions', 'Settings']) {
       await page.getByRole('menuitemcheckbox', { name: type, exact: true }).tap();
     }
     await expect(options(page)).toHaveCount(4);
@@ -233,7 +233,7 @@ test.describe('mobile touch launcher', () => {
     await expect(page.getByRole('dialog', { name: 'Command palette', exact: true })).toBeVisible();
     await filter.tap();
     await page.getByRole('menuitem', { name: 'All types', exact: true }).tap();
-    for (const type of ['Main agents', 'Projects', 'Conversations', 'Tasks', 'Schedules', 'Documents', 'Files']) {
+    for (const type of ['Main agents', 'Projects', 'Apps', 'Conversations', 'Tasks', 'Schedules', 'Documents', 'Files']) {
       await page.getByRole('menuitemcheckbox', { name: type, exact: true }).tap();
     }
     const localCount = searches.length;
@@ -376,6 +376,28 @@ test('main-agent activation resolves only on selection and app pages use canonic
   await page.keyboard.press('Enter');
   await expect(page).toHaveURL((url) => url.pathname === '/');
   await expect(page.getByTestId('control-center')).toBeVisible();
+});
+
+test('installed apps are found from the newest reading only', async ({ page }) => {
+  await setup(page);
+  // The first opening reads one app; the next reading fails, as after the access to it was withdrawn.
+  let readings = 0;
+  await page.route('**/api/v1/package-configurations', (route) => {
+    readings++;
+    if (readings > 1) return route.fulfill({ status: 503, json: { detail: 'unavailable' } });
+    return route.fulfill({ json: [{
+      id: 'pcfg_garden', title: 'Garden planner', status: 'active', status_detail: null,
+      entry: { kind: 'deliverable', id: 'dlv_garden', title: 'Garden planner' },
+      app: { icon: { name: 'sprout' }, accent: 'green', category: 'home', entry: 'garden' },
+      icon_url: null, badge: null, health_status: 'ok', updated_at: '2026-10-23T12:00:00Z',
+    }] });
+  });
+  await show(page, 'garden');
+  await expect(options(page).filter({ hasText: 'Garden planner' })).toHaveCount(1);
+  await page.keyboard.press('Escape');
+  await show(page, 'garden');
+  await expect.poll(() => readings).toBe(2);
+  await expect(options(page).filter({ hasText: 'Garden planner' })).toHaveCount(0);
 });
 
 test('project activation overrides the previously selected project tab with Overview', async ({ page }, testInfo) => {

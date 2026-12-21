@@ -24,6 +24,7 @@ from cognis.models.session import (
     SessionEvent,
     SessionModel,
 )
+from cognis.models.task import WorkOrigin
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.queries import (
     create_skill,
@@ -2603,6 +2604,7 @@ async def test_task_slash_command_creates_background_task() -> None:
     assert kwargs["description"] == "inspect task routing"
     assert kwargs["source_type"] == "chat"
     assert kwargs["source_ref"] == "conv-1"
+    assert kwargs["origin"] == WorkOrigin(type="chat", id="conv-1")
     assert kwargs["workflow_id"] is None
     assert kwargs["workspace_root"] == "/repo"
     assert kwargs["working_directory"] == "/repo/src"

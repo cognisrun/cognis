@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Notification } from '$lib/types/api';
 
@@ -550,5 +550,75 @@ describe('ConversationPendingInteractions', () => {
 
     await waitFor(() => expect(mocks.completeMcpOAuth).toHaveBeenCalledWith('mcp-1', callback));
     await waitFor(() => expect(screen.queryByRole('link', { name: 'Open authorization' })).not.toBeInTheDocument());
+  });
+
+  it('shows every pending request oldest first and answers each on its own', async () => {
+    const question = (id: string, createdAt: string, text: string, option: string): Notification => ({
+      ...escalation(),
+      notification_id: id,
+      notification_type: 'step_question',
+      created_at: createdAt,
+      payload: {
+        question: text,
+        questions: [{
+          id: 'choice',
+          question: text,
+          options: [{ id: option.toLowerCase(), label: option, description: null }],
+          multiple: false,
+          allow_custom: false,
+          required: true,
+        }],
+      },
+    });
+    const first = question('question-first', '2026-01-01T10:00:00Z', 'First question?', 'Alpha');
+    const second = question('question-second', '2026-01-01T10:05:00Z', 'Second question?', 'Beta');
+    const signIn: Notification = {
+      ...escalation(),
+      notification_id: 'auth-code',
+      notification_type: 'auth_challenge',
+      created_at: '2026-01-01T10:10:00Z',
+      payload: { label: 'VPN code', message: 'Enter the one-time code.', kind: 'otp_code', required_fields: ['code'] },
+    };
+    // The server lists newest first.
+    mocks.list.mockResolvedValueOnce([signIn, second, first]).mockResolvedValue([signIn, second]);
+    render(ConversationPendingInteractions, { conversationId: 'conversation-one' });
+
+    await screen.findByText('Alpha');
+    const panels = ['question-first', 'question-second', 'auth-code']
+      .map((id) => document.getElementById(`pending-input-${id}`) as HTMLElement);
+    expect(panels.every(Boolean)).toBe(true);
+    expect(panels[0].compareDocumentPosition(panels[1]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(panels[1].compareDocumentPosition(panels[2]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    await fireEvent.click(within(panels[0]).getByText('Alpha'));
+    await fireEvent.click(within(panels[0]).getByRole('button', { name: 'Send response' }));
+
+    await waitFor(() => expect(mocks.resolve).toHaveBeenCalledTimes(1));
+    expect(mocks.resolve).toHaveBeenCalledWith('question-first', expect.objectContaining({ decision: 'continue' }));
+    await waitFor(() => expect(document.getElementById('pending-input-question-first')).toBeNull());
+    expect(document.getElementById('pending-input-question-second')).not.toBeNull();
+    expect(document.getElementById('pending-input-auth-code')).not.toBeNull();
+  });
+
+  it('sends one decision when a credential form is submitted twice in a row', async () => {
+    let finish: () => void = () => {};
+    mocks.resolve.mockImplementation(() => new Promise<void>((done) => { finish = done; }));
+    mocks.list.mockResolvedValue([{
+      ...escalation(),
+      notification_id: 'credential-token',
+      notification_type: 'credential_request',
+      payload: { credential_id: 'service-token', kind: 'token', label: 'Service token', required_fields: ['token'] },
+    }]);
+    render(ConversationPendingInteractions, { conversationId: 'conversation-one' });
+
+    await screen.findByText('Service token');
+    await fireEvent.input(document.querySelector('input[type="password"]') as HTMLInputElement, { target: { value: 'secret-value' } });
+    const save = screen.getByRole('button', { name: 'Save and resume' });
+    void fireEvent.click(save);
+    void fireEvent.click(save);
+    await waitFor(() => expect(mocks.resolve).toHaveBeenCalled());
+
+    expect(mocks.resolve).toHaveBeenCalledTimes(1);
+    finish();
   });
 });

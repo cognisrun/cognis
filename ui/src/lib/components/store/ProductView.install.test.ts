@@ -41,7 +41,7 @@ describe('installing an app from the Store', () => {
     await applyAndWait('done');
     await waitFor(() => expect(addToast).toHaveBeenCalledWith(`${created.title} is ready`, 'success'));
     expect(configuration).toHaveBeenCalledWith(fixture((all) => all.apply.done.configuration_id));
-    expect(goto).toHaveBeenCalledExactlyOnceWith(`/d/${created.entry!.id}`, { replaceState: true });
+    expect(goto).toHaveBeenCalledExactlyOnceWith(`/d/${created.entry!.id}?from=apps`, { replaceState: true });
   });
 
   it('opens the app page when the app has no dashboard', async () => {

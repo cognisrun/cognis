@@ -6,7 +6,7 @@ import asyncio
 import io
 import logging
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis.artifacts.preview import classify_artifact_preview, supports_artifact_view
 from cognis.artifacts.store import ArtifactStore
+from cognis.core.action_outcomes import refusal_from_step_runs
 from cognis.core.cluster_signals import (
     ClusterSignalKind,
     ClusterSignalScope,
@@ -27,6 +28,7 @@ from cognis.core.events import Event, EventBus, EventType
 from cognis.core.feedback.primitives import Actor, FeedbackError, digest, encode
 from cognis.core.feedback.service import FeedbackService
 from cognis.core.image_variants import heif_to_jpeg, is_heif
+from cognis.core.packages.ownership import app_owner
 from cognis.core.project_access import resolve_project_role_by_id
 from cognis.core.rich_data import RichDataService
 from cognis.core.staged_attachments import stage_attachment
@@ -41,13 +43,15 @@ from cognis.models.rich_actions import (
     ActionRunRequest,
     ActionRunResponse,
     ActionRunsResponse,
+    ActionRunUndo,
     ActionStepResponse,
+    ActionUndo,
     FileInput,
     InlineActionWorkflow,
     unmet_require_any,
 )
 from cognis.models.rich_data import SourceRevision
-from cognis.models.task import TaskDelivery
+from cognis.models.task import TaskDelivery, WorkOrigin
 from cognis.models.workflow import (
     CompletionDeliveryPolicy,
     CompletionModeFamily,
@@ -83,6 +87,29 @@ logger = logging.getLogger(__name__)
 # A one-click request identical to a run admitted this recently joins that run.
 ONE_CLICK_DEBOUNCE = timedelta(seconds=5)
 _TERMINAL_RUN = frozenset({"completed", "failed", "cancelled"})
+# A revision's actions and data sources, as far as undo depends on them.
+type _Revision = tuple[dict[str, ActionDefinition], Any]
+_UNDO_REFUSALS = {
+    "undone": "This action was already undone.",
+    "changed": "The item changed after this action, so it can no longer be undone.",
+    "no_result": "This action left nothing to undo.",
+    "other": "Only the person who ran this action can undo it.",
+    "revised": (
+        "The app changed how this action is undone or which data it uses, "
+        "so it can no longer be undone."
+    ),
+}
+HISTORY_PAGE_MAX = 50
+
+
+def _check_key_binding(run: DeliverableActionRun, request: ActionRunRequest) -> None:
+    """Refuse to answer a request with a run its key made for another purpose.
+
+    A retried undo returns its run; a key reused across an undo and a direct run
+    must not pass one off as the other, whichever of them created the run.
+    """
+    if run.undo_of != request.undo_of:
+        raise FeedbackError(409, "idempotency_conflict", "This request key was already used.")
 
 
 class _Joined(Exception):
@@ -166,6 +193,68 @@ def action_identity(actor: Actor) -> str:
 def action_run_id(actor: Actor, lineage: str, action: str, key: str) -> str:
     """Use the same identity for staging and admission."""
     return "run_" + digest(encode([lineage, action, action_identity(actor), key]))[:32]
+
+
+def _row_key_inputs(payload: dict[str, Any], action: str) -> set[str]:
+    """Inputs of ``action`` that receive a row, item or checklist key, per the document."""
+    from cognis.models.rich_items import ITEM_SLOTS
+    from cognis.rendering.rich_pages import rich_block_roots
+
+    found: set[str] = set()
+
+    def keyed(mapping: Any, row_key: str) -> None:
+        if isinstance(mapping, dict) and mapping.get("run") == action:
+            inputs = mapping.get("inputs")
+            if isinstance(inputs, dict):
+                found.update(name for name, column in inputs.items() if column == row_key)
+
+    def visit(blocks: list[Any]) -> None:
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            if block.get("run") == action and block.get("type") in (
+                "checklist",
+                "incident_checklist",
+            ):
+                found.add("id")
+            row_key = block.get("row_key")
+            if isinstance(row_key, str):
+                row_action = block.get("row_action")
+                if isinstance(row_action, dict) and row_action.get("run") == action:
+                    found.add(str(row_action.get("input")))
+                for mapping in block.get("row_actions") or []:
+                    keyed(mapping, row_key)
+                item = block.get("item")
+                if isinstance(item, dict):
+                    for slot in ITEM_SLOTS:
+                        keyed(item.get(slot), row_key)
+            for key in ("blocks", "children", "items"):
+                if isinstance(block.get(key), list):
+                    visit(block[key])
+
+    for blocks, _path in rich_block_roots(payload):
+        visit(blocks)
+    return found
+
+
+def action_work_anchor(payload: dict[str, Any], action: str, inputs: dict[str, Any]) -> str:
+    """Where an action run's work sits in its document (docs/specs/work-items.md).
+
+    ``action:<name>``, plus ``:<key>`` when the document runs the action from a row,
+    item or checklist entry: the key is the admitted value of the input the document
+    maps that row key to. A caller never names the anchor itself. When the document maps
+    row keys of this action to different inputs, the run's row is ambiguous and the
+    work sits under the action alone.
+    """
+    names = _row_key_inputs(payload, action)
+    if len(names) != 1:
+        return f"action:{action}"
+    value = inputs.get(next(iter(names)))
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, str | int | float) or value == "":
+        return f"action:{action}"
+    return f"action:{action}:{value}"
 
 
 def file_binding(actor: Actor, run_id: str, revision: str, name: str) -> str:
@@ -296,12 +385,18 @@ class RichActions:
             existing = await db.get(DeliverableActionRun, run_id)
             viewed = await get_deliverable(db, viewed_id)
         if existing:
+            _check_key_binding(existing, request)
             if existing.submission_id and existing.status in {"pending", "queued"}:
                 await self.feedback.submissions.dispatch(
                     Actor.user(subject.owner_email),
                     existing.submission_id,
                 )
             return await self.get(actor, subject_id, run_id)
+        undone: tuple[DeliverableActionRun, ActionUndo] | None = None
+        if request.undo_of is not None:
+            undone, request = await self._undo_request(
+                actor, subject.lineage_id, action_name, request
+            )
         if (
             viewed is None
             or viewed.lineage_id != head.lineage_id
@@ -388,6 +483,7 @@ class RichActions:
             async with self.factory() as db:
                 winner = await db.get(DeliverableActionRun, run_id)
             if winner is not None:
+                _check_key_binding(winner, request)
                 return await self.get(actor, subject_id, run_id)
             raise
         context = DeliverableActionContext(
@@ -447,7 +543,13 @@ class RichActions:
                 )
             if authorize is not None:
                 await authorize(db, head.deliverable_id)
-            if not definition.confirm_in_view:
+            if undone is not None:
+                # Under the lineage lock: a concurrent change or undo of the item wins.
+                blocked = await self._undo_blocked(db, *undone)
+                if blocked is not None:
+                    raise FeedbackError(409, "undo_unavailable", _UNDO_REFUSALS[blocked])
+            # An undo is its own run: joining an identical direct run would record no reversal.
+            if not definition.confirm_in_view and undone is None:
                 # Under the lineage lock, so identical concurrent requests serialize here.
                 await self._join_identical(db, head, context, evaluated.source_vector, reuse_digest)
             # Adoption competes with expiry cleanup through the same conditional
@@ -493,6 +595,8 @@ class RichActions:
                     else None,
                     inputs=context.inputs,
                     params=context.params,
+                    item_label=request.item_label,
+                    undo_of=undone[0].run_id if undone is not None else None,
                     status="queued",
                     task_id=task_id,
                     submission_id=submission_id,
@@ -539,6 +643,11 @@ class RichActions:
                 winner = await db.get(DeliverableActionRun, run_id)
                 if winner is None or not (winner.task_id or winner.submission_id):
                     raise
+        # A concurrent request under the same key may have created the run instead.
+        async with self.factory() as db:
+            created = await db.get(DeliverableActionRun, run_id)
+        if created is not None:
+            _check_key_binding(created, request)
         await self._changed(run_id)
         return await self.get(actor, subject_id, run_id)
 
@@ -910,10 +1019,19 @@ class RichActions:
         label: str,
         admit: Callable[[AsyncSession, str | None, str | None], Awaitable[None]],
     ) -> None:
+        lineage_id = head.lineage_id or head.deliverable_id
         async with self.factory() as db:
             run = await db.get(DeliverableActionRun, run_id)
             if run is not None and run.task_id:
                 return
+            app = await app_owner(db, ("rich_document",), lineage_id)
+        # An installed app's document runs the app's work; any other document its own.
+        anchor = action_work_anchor(head.rich_payload or {}, context.action, context.inputs)
+        work_origin = (
+            WorkOrigin(type="app", id=app.configuration_id, anchor=anchor)
+            if app is not None
+            else WorkOrigin(type="document", id=lineage_id, anchor=anchor)
+        )
         state = pin_effective_workflow(WorkflowState(action_context=context), workflow)
         assert head.owner_agent_id is not None
 
@@ -953,6 +1071,7 @@ class RichActions:
                 allow_silent_completion=True,
             ),
             creation_participant=attach,
+            origin=work_origin,
         )
 
     async def _chat(
@@ -1021,7 +1140,14 @@ class RichActions:
             destination=destination,
             run_id=run_id,
             instruction=definition.chat or "",
-            context=context.model_dump(mode="json"),
+            # The packet carries the server-derived anchor, so work the chat turn starts
+            # sits under this action (and row) like a workflow run's.
+            context={
+                **context.model_dump(mode="json"),
+                "work_anchor": action_work_anchor(
+                    head.rich_payload or {}, context.action, context.inputs
+                ),
+            },
             creation_participant=attach,
         )
         await self.feedback.submissions.dispatch(
@@ -1043,7 +1169,190 @@ class RichActions:
                 )
             ):
                 raise FeedbackError(404, "not_found", "Action run not found")
-        return self._visible(actor, subject.owner_email, await self._sync(row))
+        response = await self._sync(row)
+        actions = await self._head_actions(subject.lineage_id)
+        response = await self._with_undo(actions, actor, row, response, {})
+        return self._visible(actor, subject.owner_email, response)
+
+    async def _head_actions(self, lineage_id: str) -> dict[str, ActionDefinition]:
+        async with self.factory() as db:
+            head = await get_deliverable_lineage_head(db, lineage_id)
+        if head is None:
+            return {}
+        await hydrate_deliverable_payload(head, self.store)
+        return ACTION_ADAPTER.validate_python((head.rich_payload or {}).get("actions", {}))
+
+    async def _undo_revised(
+        self,
+        original: DeliverableActionRun,
+        head: dict[str, ActionDefinition],
+        revisions: dict[str, _Revision],
+    ) -> bool:
+        """Whether a later revision changed how the run is undone.
+
+        The saved ``outputs.undo`` was written for the inverse and the data sources
+        of the run's own revision; another inverse could read the same inputs
+        differently, and a repointed source alias would apply them to other data.
+        ``revisions`` caches revisions across one listing.
+        """
+        then = await self._revision(original.deliverable_id, revisions)
+        if "head" not in revisions:
+            async with self.factory() as db:
+                row = await get_deliverable_lineage_head(db, original.lineage_id)
+            revisions["head"] = (
+                await self._revision(row.deliverable_id, revisions) if row else ({}, {})
+            )
+        now = (head, revisions["head"][1])
+
+        def binding(
+            revision: _Revision,
+        ) -> tuple[ActionUndo, ActionDefinition | None, Any] | None:
+            actions, sources = revision
+            source = actions.get(original.action)
+            if source is None or source.undo is None:
+                return None
+            return source.undo, actions.get(source.undo.run), sources
+
+        return binding(then) != binding(now)
+
+    async def _revision(self, deliverable_id: str, revisions: dict[str, _Revision]) -> _Revision:
+        """One revision's actions and data sources, cached in ``revisions``."""
+        if deliverable_id not in revisions:
+            async with self.factory() as db:
+                row = await get_deliverable(db, deliverable_id)
+            payload: dict[str, Any] = {}
+            if row is not None:
+                await hydrate_deliverable_payload(row, self.store)
+                payload = row.rich_payload or {}
+            revisions[deliverable_id] = (
+                ACTION_ADAPTER.validate_python(payload.get("actions", {})),
+                payload.get("data_sources", {}),
+            )
+        return revisions[deliverable_id]
+
+    async def _undo_request(
+        self,
+        actor: Actor,
+        lineage_id: str,
+        action_name: str,
+        request: ActionRunRequest,
+    ) -> tuple[tuple[DeliverableActionRun, ActionUndo], ActionRunRequest]:
+        """Resolve an undo: the caller's own completed run and the inputs it returned."""
+        assert request.undo_of is not None
+        async with self.factory() as db:
+            original = await db.get(DeliverableActionRun, request.undo_of)
+        if (
+            original is None
+            or original.lineage_id != lineage_id
+            or original.triggered_by != action_identity(actor)
+        ):
+            raise FeedbackError(404, "not_found", "Action run not found")
+        head = await self._head_actions(lineage_id)
+        source = head.get(original.action)
+        undo = source.undo if source is not None else None
+        if undo is None or undo.run != action_name:
+            raise FeedbackError(409, "undo_unavailable", "This action cannot be undone.")
+        if await self._undo_revised(original, head, {}):
+            raise FeedbackError(409, "undo_unavailable", _UNDO_REFUSALS["revised"])
+        synced = await self._sync(original)
+        async with self.factory() as db:
+            inputs = await self._undo_inputs(db, original)
+        if synced.status != "completed" or inputs is None:
+            raise FeedbackError(409, "undo_unavailable", _UNDO_REFUSALS["no_result"])
+        # The inverse gets exactly what the completed workflow returned and the params the
+        # original ran with (they may scope the item), never caller values.
+        return (original, undo), request.model_copy(
+            update={
+                "inputs": inputs,
+                "params": dict(original.params or {}),
+                "item_label": original.item_label,
+            }
+        )
+
+    @staticmethod
+    async def _undo_inputs(db: AsyncSession, row: DeliverableActionRun) -> dict[str, Any] | None:
+        """The inverse inputs a completed workflow returned as ``outputs.undo``."""
+        task = await db.get(Task, row.task_id) if row.task_id else None
+        if task is None or task.status != "completed":
+            return None
+        state = WorkflowState.model_validate(task.workflow_state or {})
+        steps = (state.effective_workflow_definition or {}).get("steps", [])
+        for step in reversed(steps):
+            output = state.step_outputs.get(step.get("name"))
+            undo = ((output or {}).get("outputs") or {}).get("undo")
+            if isinstance(undo, dict) and undo:
+                return undo
+        return None
+
+    @staticmethod
+    async def _undo_blocked(
+        db: AsyncSession, original: DeliverableActionRun, undo: ActionUndo
+    ) -> Literal["undone", "changed"] | None:
+        """Why the run can no longer be undone: reverted already, or its item changed."""
+        live = DeliverableActionRun.status.not_in(["failed", "cancelled"])
+        reverted = await db.scalar(
+            select(DeliverableActionRun.run_id)
+            .where(DeliverableActionRun.undo_of == original.run_id, live)
+            .limit(1)
+        )
+        if reverted is not None:
+            return "undone"
+        later = (
+            await db.scalars(
+                select(DeliverableActionRun).where(
+                    DeliverableActionRun.lineage_id == original.lineage_id,
+                    DeliverableActionRun.created_at > original.created_at,
+                    DeliverableActionRun.run_id != original.run_id,
+                    live,
+                )
+            )
+        ).all()
+        if undo.item_input is None:
+            return "changed" if later else None
+        item = (original.inputs or {}).get(undo.item_input)
+        if any((run.inputs or {}).get(undo.item_input) == item for run in later):
+            return "changed"
+        return None
+
+    async def _with_undo(
+        self,
+        actions: dict[str, ActionDefinition],
+        actor: Actor,
+        row: DeliverableActionRun,
+        response: ActionRunResponse,
+        revisions: dict[str, _Revision],
+    ) -> ActionRunResponse:
+        definition = actions.get(response.action)
+        undo = definition.undo if definition is not None else None
+        if undo is None or response.status != "completed":
+            return response
+        revised = await self._undo_revised(row, actions, revisions)
+        async with self.factory() as db:
+            current = await db.get(DeliverableActionRun, row.run_id)
+            assert current is not None
+            reason = await self._undo_reason(db, actor, current, undo, revised)
+        return response.model_copy(
+            update={"undo": ActionRunUndo(run=undo.run, available=reason is None, reason=reason)}
+        )
+
+    async def _undo_reason(
+        self,
+        db: AsyncSession,
+        actor: Actor,
+        current: DeliverableActionRun,
+        undo: ActionUndo,
+        revised: bool,
+    ) -> Literal["undone", "changed", "no_result", "other", "revised"] | None:
+        reason: Literal["undone", "changed", "no_result", "other", "revised"] | None
+        if current.triggered_by != action_identity(actor):
+            reason = "other"
+        elif revised:
+            reason = "revised"
+        else:
+            reason = await self._undo_blocked(db, current, undo)
+            if reason is None and await self._undo_inputs(db, current) is None:
+                reason = "no_result"
+        return reason
 
     @staticmethod
     def _visible(actor: Actor, owner: str, run: ActionRunResponse) -> ActionRunResponse:
@@ -1053,30 +1362,77 @@ class RichActions:
             return run
         return run.model_copy(update={"conversation_id": None})
 
-    async def list(self, actor: Actor, subject_id: str) -> ActionRunsResponse:
-        """List retained audits without granting access to other owner tasks."""
+    async def list(
+        self,
+        actor: Actor,
+        subject_id: str,
+        *,
+        mine: bool = False,
+        limit: int | None = None,
+        cursor: str | None = None,
+        action_names: Sequence[str] = (),
+    ) -> ActionRunsResponse:
+        """List retained audits without granting access to other owner tasks.
+
+        Without ``limit`` this is the owner's audit panel (100 newest). With it, a
+        page of the newest runs, older than ``cursor`` when given; ``mine`` keeps
+        only the caller's own runs (their action history) and ``action_names``,
+        when given, only runs of those actions.
+        """
         subject, head, _, caps = await self.read(actor, subject_id)
+        page = min(limit, HISTORY_PAGE_MAX) if limit is not None else 100
+        owner = actor.share_id is None and actor.user_email == subject.owner_email
         async with self.factory() as db:
             agent = await db.get(Agent, head.owner_agent_id) if head.owner_agent_id else None
+            app = await app_owner(db, ("rich_document",), subject.lineage_id) if owner else None
             query = select(DeliverableActionRun).where(
                 DeliverableActionRun.lineage_id == subject.lineage_id
             )
-            if actor.share_id is not None or actor.user_email != subject.owner_email:
+            if mine or actor.share_id is not None or actor.user_email != subject.owner_email:
                 query = query.where(DeliverableActionRun.triggered_by == action_identity(actor))
+            if action_names:
+                query = query.where(DeliverableActionRun.action.in_(list(action_names)))
+            if cursor is not None:
+                after = await db.get(DeliverableActionRun, cursor)
+                if after is None or after.lineage_id != subject.lineage_id:
+                    raise FeedbackError(422, "invalid_cursor", "The history cursor is invalid")
+                query = query.where(
+                    (DeliverableActionRun.created_at < after.created_at)
+                    | (
+                        (DeliverableActionRun.created_at == after.created_at)
+                        & (DeliverableActionRun.run_id > after.run_id)
+                    )
+                )
             rows = (
                 await db.scalars(
                     query.order_by(
                         DeliverableActionRun.created_at.desc(), DeliverableActionRun.run_id
-                    ).limit(100)
+                    ).limit(page + 1)
                 )
             ).all()
+        more = limit is not None and len(rows) > page
+        rows = rows[:page]
+        actions = await self._head_actions(subject.lineage_id) if limit is not None else {}
+        items = []
+        revisions: dict[str, _Revision] = {}
+        for row in rows:
+            response = await self._sync(row)
+            if actions:
+                response = await self._with_undo(actions, actor, row, response, revisions)
+            items.append(self._visible(actor, subject.owner_email, response))
         return ActionRunsResponse(
-            items=[
-                self._visible(actor, subject.owner_email, await self._sync(row)) for row in rows
-            ],
+            items=items,
             agent_name=(agent.display_name or agent.name) if agent else None,
             can_act=caps.act,
-            can_inspect=actor.share_id is None and actor.user_email == subject.owner_email,
+            can_inspect=owner,
+            next_cursor=rows[-1].run_id if more else None,
+            work_origin=(
+                None
+                if not owner
+                else WorkOrigin(type="app", id=app.configuration_id)
+                if app is not None
+                else WorkOrigin(type="document", id=subject.lineage_id)
+            ),
         )
 
     async def _sync(self, row: DeliverableActionRun) -> ActionRunResponse:
@@ -1111,10 +1467,6 @@ class RichActions:
                     state = WorkflowState.model_validate(task.workflow_state or {})
                     if task.status == "completed":
                         row.outcome_summary = (task.result_summary or "Action completed.")[:2048]
-                    elif task.status == "failed":
-                        row.error = (
-                            "Action execution failed. The owner can inspect the run for details."
-                        )
                     owner_attention = state.pending_pause_type
                     recorded = (
                         await db.scalars(
@@ -1127,30 +1479,41 @@ class RichActions:
                         )
                     ).all()
                     definitions = (state.effective_workflow_definition or {}).get("steps", [])
-                    if task.status == "failed" and 0 <= state.current_step_index < len(definitions):
-                        failed_name = definitions[state.current_step_index]["name"]
-                        failed = next(
-                            (step for step in reversed(recorded) if step.step_name == failed_name),
-                            None,
-                        )
-                        info = (
-                            (failed.runtime_info or {})
-                            if failed is not None and failed.status == "failed"
-                            else {}
-                        )
-                        head = info.get("revision_conflict_head")
-                        if isinstance(head, str) and re.fullmatch(
-                            r"(?:art|dlv)_[0-9a-f]{32}", head
-                        ):
-                            row.error = (
-                                f"Source revision conflict. Latest head: {head}. "
-                                "Refresh and run again."
-                            )
-                        elif isinstance(info.get("sql_user_error"), str):
-                            # The document's own check refused the change; its bounded
-                            # error() text is what every reader of the run sees.
-                            row.error = info["sql_user_error"]
+                    # The error follows the task's current outcome: a retry keeps neither the
+                    # last run's refusal nor its conflict.
+                    row.error = None
+                    if task.status == "failed":
+                        refusal = refusal_from_step_runs(state, recorded, task.attempt_number)
+                        if refusal is not None:
+                            # The document's own check refused the change; its bounded error()
+                            # text is what every reader of the run sees.
+                            row.error = refusal
                             error_source = "document"
+                        elif 0 <= state.current_step_index < len(definitions):
+                            failed_name = definitions[state.current_step_index]["name"]
+                            failed = next(
+                                (
+                                    step
+                                    for step in reversed(recorded)
+                                    if step.step_name == failed_name
+                                ),
+                                None,
+                            )
+                            info = (
+                                (failed.runtime_info or {})
+                                if failed is not None and failed.status == "failed"
+                                else {}
+                            )
+                            head = info.get("revision_conflict_head")
+                            if isinstance(head, str) and re.fullmatch(
+                                r"(?:art|dlv)_[0-9a-f]{32}", head
+                            ):
+                                # The document changed under the run: the person refreshes, not retries.
+                                row.error = (
+                                    f"Source revision conflict. Latest head: {head}. "
+                                    "Refresh and run again."
+                                )
+                                error_source = "revision"
                     statuses = {step.step_name: step.status for step in recorded}
                     steps = [
                         ActionStepResponse(

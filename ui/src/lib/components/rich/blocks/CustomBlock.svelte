@@ -12,6 +12,7 @@
   import { loadCustomLibrary, type CustomLibrary } from '$lib/rich-custom/libraries';
   import { customFrameTheme } from '$lib/rich-custom/theme';
   import { canKeepAwake, keepAwake as holdScreen, releaseKeepAwake } from '$lib/rich-custom/wake-lock';
+  import { dataFailureText } from '../data-failure';
   import { getLiveContext, type LiveState } from '../live-data';
   import { ACTION_OVERLAY_TARGET, getActionsContext, type ActionDefinition, type ActionState } from '../actions';
   import { observeViewerTheme } from '../viewer-theme';
@@ -32,7 +33,7 @@
   const liveState = live?.state ?? writable<LiveState>({ definitions: {}, params: {}, options: {}, invalid: [], result: null, error: '', loading: false });
   const actions = getActionsContext();
   const actionState = actions?.state ?? writable<ActionState>({
-    definitions: {}, items: [], pending: [], canAct: false, canInspect: false, interactive: false, open: false, selected: null, error: '', agentName: null,
+    definitions: {}, items: [], pending: [], canAct: false, canInspect: false, interactive: false, open: false, selected: null, error: '', agentName: null, workOrigin: null,
   });
   const overlayTarget = getContext<(() => HTMLElement | null) | undefined>(ACTION_OVERLAY_TARGET);
   const strings = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
@@ -44,6 +45,11 @@
   $: aspectRatio = typeof block.aspect_ratio === 'string' ? block.aspect_ratio.replace(':', ' / ') : '';
   $: fill = block.fill === true;
   $: declaredHeight = typeof block.height === 'number' ? block.height : DEFAULT_FRAME_HEIGHT;
+  // The block's own evaluation: `loading` only until this page's data first arrives (a refresh
+  // keeps the shown values), and a failed evaluation leaves the view nothing to draw.
+  $: dataStatus = block.__data_status;
+  $: dataFailure = dataStatus === 'failed' || dataStatus === 'unavailable'
+    ? dataFailureText(dataStatus, block.__data_error, viewer?.language() === 'cs') : '';
 
   let container: HTMLElement;
   let connection: CustomFrameConnection | null = null;
@@ -127,7 +133,8 @@
       const error = paramValueError(name, definition, value, options, viewer?.timezone() ?? 'UTC');
       if (error) throw new Error(error);
     }
-    for (const [name, value] of Object.entries(values)) live.change(name, value);
+    if (live.changeMany) live.changeMany(values);
+    else for (const [name, value] of Object.entries(values)) live.change(name, value);
   }
 
   function confirmRun(label: string, fields: { label: string; value: string }[]): Promise<boolean> {
@@ -215,7 +222,7 @@
           ...Object.entries(params).map(([key, value]) => ({ label: `Filter: ${key}`, value: shown(value ?? null) })),
         ];
         if (!(await confirmRun(definition.label, fields))) throw new Error('The run was cancelled.');
-        if (connection !== owner || !get(actionState).canAct || !matches(get(liveState))) {
+        if (block.__inactive || connection !== owner || !get(actionState).canAct || !matches(get(liveState))) {
           throw new Error('Running actions is not permitted for this view.');
         }
         const after = get(liveState);
@@ -331,8 +338,18 @@
     // The shell loads once and the block cannot navigate it; a second load is not ours.
     const loaded = () => { if (++loads > 1) close(LEFT); };
     node.addEventListener('load', loaded);
-    stopTheme = observeViewerTheme(container, () => connection?.theme());
-    return { destroy() { node.removeEventListener('load', loaded); releaseScreen(); } };
+    const frame = connection;
+    const stopFrameTheme = observeViewerTheme(container, () => connection?.theme());
+    stopTheme = stopFrameTheme;
+    return {
+      destroy() {
+        node.removeEventListener('load', loaded);
+        // The frame also goes while its data has failed and comes back with a new bridge.
+        if (connection === frame) { connection?.dispose(); connection = null; }
+        stopFrameTheme();
+        releaseScreen();
+      },
+    };
   }
 
   async function loadAssets(names: string[]): Promise<Record<string, Blob | string>> {
@@ -366,7 +383,13 @@
     settleConfirmation(false);
   }
 
-  function push(..._dependencies: unknown[]) { connection?.update(); }
+  function push(..._dependencies: unknown[]) {
+    connection?.active(!block.__inactive);
+    if (block.__inactive) {
+      settleConfirmation(false);
+      if (screenOwner) releaseKeepAwake(screenOwner);
+    } else connection?.update();
+  }
   $: push(connection, block, $liveState, $actionState);
 
   let mounted = false, requested = false, cancelled = false;
@@ -416,8 +439,8 @@
   });
 </script>
 
-{#if viewer?.exportMode || failure}
-  <svelte:component this={fallback} {block} {mediaUrlFor} notice={failure} />
+{#if viewer?.exportMode || failure || dataFailure}
+  <svelte:component this={fallback} {block} {mediaUrlFor} notice={failure || dataFailure} />
 {:else}
   <section class="rich-custom" data-rich-block-type="custom" data-custom-state={prepared ? 'live' : 'loading'}
     bind:this={container}>
@@ -428,6 +451,11 @@
           allow="" data-testid="rich-custom-frame"></iframe>
       {:else}
         <p class="note" role="status">Loading {title}…</p>
+      {/if}
+      {#if dataStatus === 'loading'}
+        <!-- The view loads underneath; it shows nothing of its own before its data arrives. -->
+        <div class="rich-data-placeholder loading" data-loading-type="custom" role="status"
+          aria-label={viewer?.language() === 'cs' ? 'Načítání dat' : 'Loading data'}></div>
       {/if}
     </div>
     <p class="run" role="status" tabindex="-1" data-run-status={run?.status} bind:this={statusLine}>{#if run}<span>{run.label} · {run.status === 'failed' ? `Failed: ${run.error}` : run.status === 'completed' ? 'Done' : run.status === 'submitted' && !run.runId ? 'Starting…' : 'Running…'}</span>{#if run.runId}<Button variant="link" size="inline" onclick={() => actions?.runtime?.open(true, run?.runId ?? null)}>View run</Button>{/if}{/if}</p>
@@ -460,6 +488,7 @@
      `normal` resolves from the host page's color-scheme meta and the OS, which differ per client. */
   iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent; color-scheme: light; }
   .note { margin: 0; padding: var(--rich-space-3, .75rem); color: var(--rich-text-secondary); font-size: var(--rich-fs-sm, .875rem); }
+  .loading { position: absolute; inset: 0; min-block-size: 0; }
   .run { display: flex; flex-wrap: wrap; align-items: center; gap: var(--rich-space-2, .5rem); margin: 0;
     color: var(--rich-text-secondary); font-size: var(--rich-fs-sm, .875rem); }
   .run:not(:empty) { margin-top: var(--rich-space-2, .5rem); }

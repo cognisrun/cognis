@@ -7,7 +7,8 @@
   import type { PackageHealth } from '$lib/types/api';
 
   /** An app's health: its issues, each with what to do next, and a way to look again. */
-  let { health, canChange, canOpenSchedules = true, checking = false, error = '', onCheck, onPlanAgain }: {
+  let { health, canChange, canOpenSchedules = true, checking = false, error = '', onCheck, onPlanAgain, onApprove }: {
+    onApprove?: () => void;
     health: PackageHealth; canChange: boolean; canOpenSchedules?: boolean; checking?: boolean; error?: string; onCheck: () => void; onPlanAgain: () => void;
   } = $props();
 </script>
@@ -20,8 +21,9 @@
   <div data-testid="health-card" aria-live="polite">
     {#if error}<p class="mb-3 text-sm text-danger" role="alert">{error}</p>{/if}
     {#if health.issues.length}
+      {@const approval = health.issues.find((issue) => issue.code === 'needs_owner_approval')}
       <ul class="divide-y divide-separator" aria-label="Health issues">
-        {#each health.issues as issue, index (`${issue.code}:${issue.resource_key ?? index}`)}
+        {#each health.issues.filter((item) => item.code !== 'needs_owner_approval' || item === approval) as issue, index (`${issue.code}:${issue.resource_key ?? index}`)}
           <li class="flex min-w-0 flex-wrap items-start justify-between gap-x-4 gap-y-2 py-3 first:pt-0 last:pb-0" data-testid="health-issue">
             <div class="flex min-w-0 flex-1 flex-col items-start gap-0.5 sm:flex-row sm:gap-2">
               <!-- The severity is written out, so it never depends on colour alone. -->
@@ -35,7 +37,10 @@
               </div>
             </div>
             <div class="flex flex-wrap items-center gap-2">
-              {#each healthActions(issue, canChange, canOpenSchedules) as action (action.label)}
+              {#if issue === approval && canChange && onApprove}
+                <Button size="sm" onclick={onApprove}>Approve</Button>
+              {/if}
+              {#each healthActions(issue, canChange, canOpenSchedules && issue !== approval) as action (action.label)}
                 {#if action.kind === 'link'}
                   <a href={action.href} class="text-sm font-medium text-accent hover:underline">{action.label}</a>
                 {:else}

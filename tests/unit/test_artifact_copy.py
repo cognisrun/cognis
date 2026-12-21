@@ -228,6 +228,26 @@ async def _artifact_count(env) -> int:
 
 
 @pytest.mark.asyncio
+async def test_lazy_media_copy_rechecks_file_access(trash_env, monkeypatch):  # noqa: F811
+    env = trash_env
+    own = await env.file(conversation_id=CHAT, purpose="tool_artifact")
+    foreign = await env.file(owner=OTHER, owner_agent_id=OTHER_AGENT, conversation_id=OTHER_CHAT)
+    ref = f"tool_artifact:{uuid4().hex}:media:1"
+    resolve = AsyncMock()
+    monkeypatch.setattr(
+        "cognis.tools.builtin.artifact_tools.materialize_tool_artifact_ref", resolve
+    )
+    resolve.return_value = SimpleNamespace(is_error=False, metadata={"artifact_id": own})
+    copied = await _copy(env, ref, "cognis__my_day__news")
+    assert not copied.is_error, copied.output
+    assert json.loads(copied.output)["purpose"] == "cognis__my_day__news"
+    count = await _artifact_count(env)
+    resolve.return_value = SimpleNamespace(is_error=False, metadata={"artifact_id": foreign})
+    assert (await _copy(env, ref)).is_error
+    assert await _artifact_count(env) == count
+
+
+@pytest.mark.asyncio
 async def test_a_copy_needs_a_source_the_agent_may_read(trash_env):  # noqa: F811
     env = trash_env
     own = await env.file(conversation_id=CHAT, purpose="action_input")

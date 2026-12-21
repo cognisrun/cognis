@@ -48,9 +48,14 @@ def test_http_video_stream_ranges_preserve_original(tmp_path, monkeypatch):
     store.save("videos", "range-video", "movie.mp4", content, content_type="video/mp4")
     app = FastAPI()
     session = AsyncMock()
+    session.__aenter__.return_value = session
+    # No personal app's setup protects the video (``personal_setup``).
+    session.scalar.return_value = None
     app.state.session_factory = lambda: session
     app.state.artifact_store = store
     record = SimpleNamespace(
+        artifact_id="art_" + "a" * 32,
+        lineage_id=None,
         namespace="videos",
         object_id="range-video",
         filename="movie.mp4",

@@ -16,9 +16,12 @@
   import { confirmAction } from '$lib/stores/confirm';
   import { onTabReset } from '$lib/stores/tabReset';
   import { addToast } from '$lib/stores/toasts';
+  import WorkItemCard from '$lib/components/work/WorkItemCard.svelte';
+  import { waitingWork } from '$lib/dashboard/home';
+  import { onWorkChanged, workClock, workScope } from '$lib/stores/workItems';
   import { workspaceHealth } from '$lib/system';
   import { formatAbsoluteTime, formatRelativeTime } from '$lib/time';
-  import { TASK_BOARD_COLUMNS, boardColumnForStatus, taskBoardColumnFromSearchParams, taskBoardUrlForState, taskFiltersFromSearchParams, type TaskFilterState, type TaskBoardColumnId } from '$lib/tasks';
+  import { TASK_BOARD_COLUMNS, WAITING_COLUMN, boardColumnForStatus, taskBoardColumnFromSearchParams, taskBoardUrlForState, taskFiltersFromSearchParams, type TaskFilterState, type TaskBoardColumnId, type TaskBoardViewColumnId } from '$lib/tasks';
   import type { Agent, Conversation, Project, Skill, TaskBoardDoneGroup, TaskBoardItem, Workflow } from '$lib/types/api';
 
   // ---------------------------------------------------------------------------
@@ -51,9 +54,9 @@
 
   // Mobile column picker: on small screens we show one column at a time with
   // a segmented-style selector instead of a horizontally scrollable kanban.
-  let mobileActiveColumn = $state<TaskBoardColumnId>('running');
+  let mobileActiveColumn = $state<TaskBoardViewColumnId>('running');
 
-  let pollTimer: number | null = null;
+  let boardRefreshTimer: number | null = null;
   let visibilityHandler: (() => void) | null = null;
   let loadTimeoutTimer: number | null = null;
   let boardReplaceRequestId = 0;
@@ -198,6 +201,18 @@
   ]);
   let selectedCount = $derived(selectedIds.size);
 
+  // "Čeká na tebe": work that waits for the person, live from the work store. A waiting task shows
+  // here instead of in its status column. Work has no workflow, so a workflow filter leaves it out.
+  const waitingView = $derived(workScope({
+    states: ['waiting_for_you'], project_id: filters.projectId || null, agent_id: filters.agentId || null,
+  }));
+  const waitingItems = $derived.by(() => {
+    if (filters.workflowId || (filters.status && filters.status !== 'paused' && filters.status !== 'running')) return [];
+    const search = filters.search.trim().toLowerCase();
+    return waitingWork($waitingView.items).filter((item) => !search || item.title.toLowerCase().includes(search));
+  });
+  const waitingTaskIds = $derived(new Set(waitingItems.filter((item) => item.kind === 'task').map((item) => item.id.slice('task:'.length))));
+
   // Bulk action counts
   let submitCount = $derived([...selectedIds].filter((id) => tasks.find((t) => t.task_id === id)?.status === 'draft').length);
   let cancelCount = $derived([...selectedIds].filter((id) => {
@@ -246,11 +261,13 @@
   let doneTaskGroups = $derived(boardColumns.done.groups);
 
   function tasksForColumn(columnId: TaskBoardColumnId): TaskBoardItem[] {
-    return boardColumns[columnId].items;
+    const items = boardColumns[columnId].items;
+    return columnId === 'done' ? items : items.filter((task) => !waitingTaskIds.has(task.task_id));
   }
 
   function taskCountForColumn(columnId: TaskBoardColumnId): number {
-    return boardColumns[columnId].totalCount;
+    const column = boardColumns[columnId];
+    return column.totalCount - (column.items.length - tasksForColumn(columnId).length);
   }
 
   function loadedCountForColumn(columnId: TaskBoardColumnId): number {
@@ -271,7 +288,8 @@
   }
 
   function desktopBoardGridTemplate(): string {
-    return TASK_BOARD_COLUMNS.map((column) => (isDesktopColumnCollapsed(column.id) ? '3.25rem' : 'minmax(15rem, 1fr)')).join(' ');
+    const columns = TASK_BOARD_COLUMNS.map((column) => (isDesktopColumnCollapsed(column.id) ? '3.25rem' : 'minmax(15rem, 1fr)'));
+    return (waitingItems.length || showEmptyDesktopColumns ? ['minmax(15rem, 1fr)', ...columns] : columns).join(' ');
   }
 
   function expandDesktopColumn(columnId: TaskBoardColumnId): void {
@@ -370,7 +388,7 @@
       if (requestId !== boardReplaceRequestId || requestFilterKey !== boardFilterKey()) return;
       applyBoardResponse(nextBoard.columns);
       // Without an explicit column, open the phone board on the first column that has work.
-      if (!$page.url.searchParams.has('col') && taskCountForColumn(mobileActiveColumn) === 0) {
+      if (!$page.url.searchParams.has('col') && mobileActiveColumn !== WAITING_COLUMN.id && taskCountForColumn(mobileActiveColumn) === 0) {
         mobileActiveColumn = TASK_BOARD_COLUMNS.find((column) => taskCountForColumn(column.id) > 0)?.id ?? mobileActiveColumn;
       }
     } catch (caughtError) {
@@ -582,14 +600,14 @@
     }
   }
 
-  function stopPolling(): void {
-    if (pollTimer !== null) { window.clearInterval(pollTimer); pollTimer = null; }
-  }
-
-  function startPolling(): void {
-    stopPolling();
-    if (document.hidden) return;
-    pollTimer = window.setInterval(() => { void refreshTasksOnly(); }, 15000);
+  // The board reads again when work changes (a frame from the server), never on a timer. Bursts
+  // of changes share one read.
+  function scheduleBoardRefresh(): void {
+    if (boardRefreshTimer !== null) return;
+    boardRefreshTimer = window.setTimeout(() => {
+      boardRefreshTimer = null;
+      void refreshTasksOnly();
+    }, 400);
   }
 
   // ---------------------------------------------------------------------------
@@ -800,11 +818,11 @@
     void api.projects.list().then((items) => { projects = items; }).catch((e) => addToast(asApiError(e).message, 'error'));
     void api.skills.list().then((items) => { skills = items; }).catch((e) => addToast(asApiError(e).message, 'error'));
     visibilityHandler = () => {
-      if (document.hidden) stopPolling();
-      else { void refreshTasksOnly(); startPolling(); }
+      if (!document.hidden) void refreshTasksOnly();
     };
     document.addEventListener('visibilitychange', visibilityHandler);
-    void loadBoardData().then(() => startPolling());
+    const stopWorkChanges = onWorkChanged(scheduleBoardRefresh);
+    void loadBoardData();
 
     // Same-tab tap on the bottom tab bar: clear filters, drop expanded
     // UI state, and scroll the content shell to the top. The tab bar
@@ -820,7 +838,8 @@
     });
 
     return () => {
-      stopPolling();
+      stopWorkChanges();
+      if (boardRefreshTimer !== null) window.clearTimeout(boardRefreshTimer);
       if (loadTimeoutTimer !== null) {
         window.clearTimeout(loadTimeoutTimer);
       }
@@ -953,16 +972,35 @@
       {/if}
     </Card>
 
-    {#if filtersActive && TASK_BOARD_COLUMNS.every((column) => taskCountForColumn(column.id) === 0)}
+    {#if filtersActive && waitingItems.length === 0 && TASK_BOARD_COLUMNS.every((column) => taskCountForColumn(column.id) === 0)}
       <Card class="p-6 text-center">
         <p class="text-sm font-medium text-strong" data-testid="task-board-no-match">No tasks match these filters.</p>
         <Button class="mt-3" size="sm" variant="secondary" onclick={clearFilters}>Clear filters</Button>
       </Card>
     {/if}
 
+    {#snippet waitingCards()}
+      {#each waitingItems as item (item.id)}
+        <WorkItemCard {item} now={$workClock} />
+      {/each}
+      {#if waitingItems.length === 0}
+        <p class="py-6 text-center text-sm text-quiet">No tasks.</p>
+      {/if}
+    {/snippet}
+
     <!-- Mobile column picker (below lg) -->
     <div class="lg:hidden">
       <div class="flex gap-2 overflow-x-auto pb-2" role="tablist" aria-label="Task columns">
+        {#if waitingItems.length || mobileActiveColumn === WAITING_COLUMN.id}
+          <Button
+            role="tab"
+            size="sm"
+            variant={mobileActiveColumn === WAITING_COLUMN.id ? 'primary' : 'secondary'}
+            aria-selected={mobileActiveColumn === WAITING_COLUMN.id}
+            class="shrink-0 rounded-full"
+            onclick={() => (mobileActiveColumn = WAITING_COLUMN.id)}
+          >{WAITING_COLUMN.label} {waitingItems.length}</Button>
+        {/if}
         {#each TASK_BOARD_COLUMNS as column}
           {@const count = taskCountForColumn(column.id)}
           <button
@@ -978,6 +1016,11 @@
         {/each}
       </div>
 
+      {#if mobileActiveColumn === WAITING_COLUMN.id}
+        <section class="mt-3 space-y-2" aria-label={WAITING_COLUMN.label} data-testid="task-board-waiting-mobile">
+          {@render waitingCards()}
+        </section>
+      {/if}
       {#each TASK_BOARD_COLUMNS as column}
         {#if mobileActiveColumn === column.id}
           <section class="mt-3 space-y-2" aria-label={column.label}>
@@ -1091,6 +1134,17 @@
       </div>
       <div class="overflow-x-auto">
         <div class="grid gap-4" style={`grid-template-columns: ${desktopBoardGridTemplate()};`}>
+        {#if waitingItems.length || showEmptyDesktopColumns}
+          <Card class="flex h-[min(72vh,900px)] min-h-[600px] flex-col border-warning-border bg-surface/70 p-4">
+            <div class="mb-3" data-testid="task-board-waiting">
+              <p class="text-sm font-semibold text-strong">{WAITING_COLUMN.label}</p>
+              <p class="text-xs text-quiet">{waitingItems.length} {waitingItems.length === 1 ? 'item' : 'items'}</p>
+            </div>
+            <div class="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1" data-task-column-scroll>
+              {@render waitingCards()}
+            </div>
+          </Card>
+        {/if}
         {#each TASK_BOARD_COLUMNS as column}
           {@const columnTaskCount = taskCountForColumn(column.id)}
           {@const columnCollapsed = isDesktopColumnCollapsed(column.id)}

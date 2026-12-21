@@ -5,8 +5,10 @@ from __future__ import annotations
 import html
 import math
 import re
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal, NoReturn, cast
@@ -18,6 +20,7 @@ from jsonschema.exceptions import best_match
 from pydantic import BaseModel, field_validator
 
 from cognis import json_codec as json
+from cognis.models.rich_explainer import DESCRIPTOR, validate_explainer
 from cognis.rendering import chart_time
 from cognis.rendering.chart_colors import CHART_HUE_TOKENS, SERIES_COLORS_KEY, is_color_pin
 from cognis.rendering.rich_pages import rich_block_roots, section_link_href
@@ -57,6 +60,8 @@ RICH_DELIVERABLE_PROJECTION_MAX_BYTES = 64_000
 # A viewer evaluates and mounts one page at a time; exports and previews take the
 # whole document. A document without `pages` is a single page.
 RICH_PAGE_MAX_BLOCKS = 80
+# Tabs one repeated page (`pages[].repeat`) may generate; further rows are left out.
+RICH_PAGE_REPEAT_MAX = 12
 RICH_DELIVERABLE_MAX_BLOCKS = 512
 RICH_PAGE_MAX_QUERIES = 80
 RICH_DELIVERABLE_MAX_QUERIES = 512
@@ -972,6 +977,7 @@ PULSE_DAILY_SKELETON: dict[str, Any] = {
 }
 
 PULSE_PRESENTATION_DESCRIPTOR: dict[str, Any] = {
+    "v3": "For decision-first daily briefings set metadata.pulse_version=3, pulse_variant=daily and edition_at (ISO with offset). Optional focus callout with deadline HH:mm, optional day_agenda; card variant news lead=true, card_grid with 2-4 news cards, optional sections of compact news rows, timeline or charts, source_list. News fields: title, content, source_id, outlet, published_at (ISO with offset), optional topic and media.",
     "schema_version": "cognis.rich.pulse.v2",
     "presentation": "pulse",
     "summary": (
@@ -1044,6 +1050,25 @@ PULSE_PRESENTATION_DESCRIPTOR: dict[str, Any] = {
 }
 
 
+RICH_FOLLOW_UPS_SCHEMA: dict[str, Any] = {
+    "description": (
+        "Labels must be unique after Unicode NFKC normalization, trimming whitespace, "
+        "lowercasing and replacing ß with ss."
+    ),
+    "type": "array",
+    "maxItems": 4,
+    "items": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["label", "comment"],
+        "properties": {
+            "label": {"type": "string", "maxLength": 48, "pattern": r"\S"},
+            "comment": {"type": "string", "maxLength": 500, "pattern": r"\S"},
+        },
+    },
+}
+
+
 def rich_pages_input_schema(block_schema: dict[str, Any]) -> dict[str, Any]:
     """Describe the shared page contract for each Rich authoring presentation."""
     from cognis.models.rich_data import NAME_PATTERN
@@ -1058,6 +1083,34 @@ def rich_pages_input_schema(block_schema: dict[str, Any]) -> dict[str, Any]:
                 "id": {"type": "string", "pattern": NAME_PATTERN},
                 "title": {"type": "string", "minLength": 1, "maxLength": 80, "pattern": "\\S"},
                 "icon": {"type": "string", "enum": sorted(RICH_ICON_SYMBOLS)},
+                "layout": {
+                    "type": "string",
+                    "enum": ["board"],
+                    "description": "First block is a family_tree or map. Remaining blocks float over it.",
+                },
+                "when": {
+                    "type": "object",
+                    "description": "After the first page: query returning one boolean value, or param and equals.",
+                    "properties": {
+                        "query": {"type": "string", "minLength": 1, "maxLength": 16384},
+                        "param": {"type": "string", "pattern": NAME_PATTERN},
+                        "equals": {"type": ["boolean", "string", "number"]},
+                    },
+                    "additionalProperties": False,
+                },
+                "repeat": {
+                    "type": "object",
+                    "description": (
+                        "After the first page: one tab per query row (value, optional label; "
+                        f"at most {RICH_PAGE_REPEAT_MAX}). Selecting a tab sets param to the row's value."
+                    ),
+                    "properties": {
+                        "query": {"type": "string", "minLength": 1, "maxLength": 16384},
+                        "param": {"type": "string", "pattern": NAME_PATTERN},
+                    },
+                    "required": ["query", "param"],
+                    "additionalProperties": False,
+                },
                 "blocks": {"type": "array", "items": block_schema},
             },
             "required": ["id", "title", "blocks"],
@@ -1082,11 +1135,12 @@ PULSE_WRITE_DELIVERABLE_SCHEMA: dict[str, Any] = {
             "properties": {
                 "blocks": {
                     "type": "array",
-                    "minItems": 7,
-                    "maxItems": 10,
+                    "minItems": 2,
+                    "maxItems": 16,
                     "items": PULSE_RICH_BLOCK_INPUT_SCHEMA,
                 },
                 "pages": rich_pages_input_schema(PULSE_RICH_BLOCK_INPUT_SCHEMA),
+                "follow_ups": RICH_FOLLOW_UPS_SCHEMA,
                 "assets": {"type": "array", "items": {"type": "object"}},
                 "sources": {"type": "array", "items": {"type": "object"}},
                 "datasets": {"type": "array", "items": {"type": "object"}},
@@ -1096,7 +1150,7 @@ PULSE_WRITE_DELIVERABLE_SCHEMA: dict[str, Any] = {
                     "properties": {
                         "presentation": {"const": "pulse"},
                         "pulse_variant": {"type": "string", "enum": ["daily"]},
-                        "pulse_version": {"const": 2},
+                        "pulse_version": {"enum": [2, 3]},
                         "toc": {"type": "boolean", "enum": [False]},
                         "show_toc": {"type": "boolean", "enum": [False]},
                     },
@@ -1115,6 +1169,7 @@ PULSE_WRITE_DELIVERABLE_SCHEMA: dict[str, Any] = {
 
 SUPPORTED_RICH_BLOCK_TYPES = {
     "data_table",
+    "action_history",
     "select",
     "date_range",
     "toggle",
@@ -1144,6 +1199,8 @@ SUPPORTED_RICH_BLOCK_TYPES = {
     "timeline",
     "steps",
     "step_timer",
+    "quiz",
+    "model",
     "day_agenda",
     "incident_timeline",
     "incident_checklist",
@@ -1208,6 +1265,7 @@ def _json_depth_exceeds(value: Any, limit: int) -> bool:
 class _Counts:
     blocks: int = 0
     queries: int = 0
+    quiz_ids: set[str] = dataclass_field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -1692,6 +1750,11 @@ def pulse_quality_metadata(payload: dict[str, Any]) -> dict[str, Any]:
             },
         )
     ]
+    if payload.get("metadata", {}).get("pulse_version") == 3:
+        story_items = [
+            b for b, _, _ in walked if b.get("type") == "card" and b.get("variant") == "news"
+        ]
+        cited_stories = [b for b in story_items if str(b.get("source_id")) in source_urls]
     media_items = _media_quality_items(payload)
     unavailable_blocks = [
         block
@@ -2020,10 +2083,139 @@ def _validate_pulse_v2(payload: dict[str, Any]) -> None:
         )
 
 
+def _briefing_error(path: str, expected: str) -> None:
+    raise RichPayloadValidationError(
+        reason="invalid_briefing", path=path, expected=expected, received=None
+    )
+
+
+def _validate_news(payload: dict[str, Any], warnings: list[str]) -> None:
+    metadata = payload.get("metadata", {})
+    sources = {str(s.get("id")): s for s in payload.get("sources", []) if isinstance(s, dict)}
+    for root, base in rich_block_roots(payload):
+        for card, path, _ in _walk_rendered_blocks(root, parent_path=base):
+            if (
+                card.get("type") == "callout"
+                and card.get("variant") == "focus"
+                and "deadline" in card
+                and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", str(card["deadline"]))
+            ):
+                _briefing_error(path + ".deadline", "HH:mm")
+            if card.get("type") != "card" or card.get("variant") != "news":
+                continue
+            for key in ("lead", "compact"):
+                if key in card and not isinstance(card[key], bool):
+                    _briefing_error(path + "." + key, "boolean")
+            for key in ("title", "outlet", "source_id", "topic", "content"):
+                if key == "topic" and key not in card or key == "content" and card.get("compact"):
+                    continue
+                if not _nonempty_text(card.get(key)):
+                    _briefing_error(path + "." + key, "nonempty text")
+            if _rendered_nested_blocks(card) or card.get("run"):
+                _briefing_error(path, "a leaf story without actions")
+            source = sources.get(card["source_id"], {})
+            if not _absolute_url(source.get("url")):
+                _briefing_error(path + ".source_id", "declared article with absolute URL")
+            card["href"] = source["url"]
+            edition = _agenda_timestamp(metadata.get("edition_at"))
+            if not edition:
+                _briefing_error("$.metadata.edition_at", "ISO edition time with offset")
+                continue
+            published = _agenda_timestamp(card.get("published_at"))
+            card["edition_at"] = edition
+            source["publisher"] = card["outlet"]
+            if published:
+                source["date"] = datetime.fromisoformat(published).strftime("%Y-%m-%d %H:%M %z")
+            for key in ("year", "publication"):
+                source.pop(key, None)
+            card["citations"] = [card["source_id"]]
+            if "published_at" not in card:
+                warnings.append(f"{path}: missing publication time; showing outlet only")
+            elif not published or datetime.fromisoformat(published) > datetime.fromisoformat(
+                edition
+            ):
+                _briefing_error(
+                    path + ".published_at", "ISO time with offset no later than edition"
+                )
+            if "media" in card:
+                media = card["media"]
+                if (
+                    not isinstance(media, dict)
+                    or not _renderable_media(card)
+                    or not _nonempty_text(media.get("alt"))
+                    or not _absolute_url(media.get("source_url"))
+                ):
+                    _briefing_error(path + ".media", "image with alt and article source_url")
+            elif not card.get("compact"):
+                warnings.append(f"{path}: text-only news; verify no suitable article image")
+
+
+def _validate_pulse_v3(payload: dict[str, Any]) -> None:
+    meta = payload["metadata"]
+    if (
+        meta.get("pulse_variant") != "daily"
+        or "pages" in payload
+        or meta.get("toc")
+        or meta.get("show_toc")
+    ):
+        _briefing_error("$.metadata", "single daily edition without TOC")
+    blocks = list(payload["blocks"])
+    agenda_first = bool(blocks and blocks[0].get("type") == "day_agenda")
+    if agenda_first:
+        blocks.pop(0)
+    if blocks and blocks[0].get("type") == "callout" and blocks[0].get("variant") == "focus":
+        blocks.pop(0)
+    if not agenda_first and blocks and blocks[0].get("type") == "day_agenda":
+        blocks.pop(0)
+    if len(blocks) < 2 or blocks[-1].get("type") != "source_list":
+        _briefing_error("$.blocks", "lead and closing source_list")
+    lead = blocks.pop(0)
+    blocks.pop()
+    cards = [lead]
+    if blocks and blocks[0].get("type") == "card_grid":
+        cards.extend(_rendered_nested_blocks(blocks.pop(0)))
+    if not (3 <= len(cards) <= 5 or (len(cards) < 3 and meta.get("thin_edition") is True)):
+        _briefing_error(
+            "$.blocks", "one lead and 2–4 secondary stories; thin_edition=true for fewer"
+        )
+    for i, card in enumerate(cards):
+        if (
+            card.get("type") != "card"
+            or card.get("variant") != "news"
+            or bool(card.get("lead")) != (i == 0)
+            or card.get("compact")
+        ):
+            _briefing_error("$.blocks", "one news lead then secondary news cards")
+    for block in blocks:
+        if block.get("type") == "section":
+            rows = _rendered_nested_blocks(block)
+            for row in rows:
+                if str(row.get("topic", "")).casefold() == str(block.get("title", "")).casefold():
+                    row.pop("topic", None)
+            if not rows or any(
+                row.get("type") != "card"
+                or row.get("variant") != "news"
+                or not row.get("compact")
+                or row.get("lead")
+                for row in rows
+            ):
+                _briefing_error("$.blocks", "sections of compact news rows")
+            cards.extend(rows)
+        elif block.get("type") not in ("chart", "timeline", "dashboard"):
+            _briefing_error("$.blocks", "themed rows, timeline or monitoring")
+    if len({str(c.get("source_id")) for c in cards}) != len(cards):
+        _briefing_error("$.blocks", "distinct article sources")
+    if len(cards) != pulse_quality_metadata(payload)["article_count"]:
+        _briefing_error("$.blocks", "news only in designated slots")
+
+
 def _validate_pulse(payload: dict[str, Any]) -> None:
     blocks = payload["blocks"]
     metadata = payload["metadata"]
     version = metadata.get("pulse_version", 1)
+    if version == 3:
+        _validate_pulse_v3(payload)
+        return
     if version == 2:
         _validate_pulse_v2(payload)
         return
@@ -2031,7 +2223,7 @@ def _validate_pulse(payload: dict[str, Any]) -> None:
         raise RichPayloadValidationError(
             reason="unsupported_pulse_version",
             path="$.metadata.pulse_version",
-            expected="2 for new writes, or 1/omitted for persisted Pulse v1",
+            expected="3 or 2 for new writes, or 1/omitted for persisted Pulse v1",
             received=version,
             descriptor=PULSE_PRESENTATION_DESCRIPTOR,
         )
@@ -2213,10 +2405,16 @@ def _validate_dashboard(payload: dict[str, Any]) -> None:
     # A custom block is the working area of a micro app; it replaces the signal and
     # data minimums of an operational dashboard.
     is_app = any(block.get("type") == "custom" for block, _path, _inside_agenda in walked)
+    # Day views express their signals in a decision and timed agenda, not KPI tiles.
+    day_view = {"decision", "day_agenda"} <= {
+        block["layout"]
+        for block, _, _ in walked
+        if block.get("type") == "data_table" and isinstance(block.get("layout"), str)
+    }
     card_count = sum(block.get("type") == "card" for block, _path, _inside_agenda in walked)
     markdown_count = sum(block.get("type") == "markdown" for block, _path, _inside_agenda in walked)
     issues: list[dict[str, str]] = []
-    if signal_count < 2 and not is_app:
+    if signal_count < 2 and not is_app and not day_view:
         issues.append(
             {
                 "reason": "invalid_dashboard_composition",
@@ -2271,6 +2469,9 @@ def _block_text_for_validation(block: dict[str, Any]) -> str:
     )
 
 
+register_rich_presentation(
+    RichPresentationContract(name="explainer", descriptor=DESCRIPTOR, validator=validate_explainer)
+)
 register_rich_presentation(
     RichPresentationContract(
         name="dashboard",
@@ -2752,10 +2953,10 @@ def _validate_table_layout(block: dict[str, Any], block_type: str, path: str) ->
             )
 
 
-RICH_DATA_TABLE_LAYOUTS = ("table", "cards", "list")
+RICH_DATA_TABLE_LAYOUTS = ("table", "cards", "list", "news", "day_agenda", "decision", "items")
 RICH_TABLE_MAX_CHIPS = 3
 RICH_EMPTY_STATE_BLOCKS = frozenset(
-    {"data_table", "grid", "columns", "card_grid", "dashboard", "gallery"}
+    {"data_table", "grid", "columns", "card_grid", "dashboard", "gallery", "action_history"}
 )
 _DATA_TABLE_COLUMN_FIELDS = (
     "title_column",
@@ -2833,6 +3034,7 @@ def _validate_data_table_layout(block: dict[str, Any], block_type: str, path: st
                 received=key,
             )
 
+    _validate_item_declaration(block, path, declared)
     for field in _DATA_TABLE_COLUMN_FIELDS:
         if field in block:
             # tone_column may also name a row field that is not shown as a column.
@@ -2854,6 +3056,52 @@ def _validate_data_table_layout(block: dict[str, Any], block_type: str, path: st
             )
         for index, key in enumerate(chips):
             check_key(_json_path("chip_columns", index), key)
+
+
+def _validate_item_declaration(block: dict[str, Any], path: str, declared: set[Any] | None) -> None:
+    """Validate the `item` declaration of `layout: "items"`; actions are checked later."""
+    from pydantic import ValidationError
+
+    from cognis.models.rich_items import ITEM_ADAPTER
+
+    items_layout = block.get("layout") == "items"
+    if items_layout != ("item" in block):
+        raise RichPayloadValidationError(
+            reason="invalid_rich_table_layout",
+            path=_json_path(path, "item" if "item" in block else "layout"),
+            expected='layout "items" together with an item declaration',
+            received=block.get("item"),
+        )
+    if not items_layout:
+        return
+    if not (isinstance(block.get("row_key"), str) and 0 < len(block["row_key"]) <= 128):
+        raise RichPayloadValidationError(
+            reason="invalid_rich_table_layout",
+            path=_json_path(path, "row_key"),
+            expected='a bounded row_key column for layout "items"',
+            received=block.get("row_key"),
+        )
+    try:
+        item = ITEM_ADAPTER.validate_python(block["item"])
+    except ValidationError as exc:
+        error = exc.errors()[0]
+        field_path = _json_path(path, "item")
+        for part in error["loc"][:3]:
+            field_path = _json_path(field_path, part)
+        raise RichPayloadValidationError(
+            reason="invalid_rich_table_layout",
+            path=field_path,
+            expected=str(error["msg"]).removeprefix("Value error, "),
+        ) from exc
+    if declared is not None:
+        for column in sorted(item.columns() - {*declared, block["row_key"]}):
+            raise RichPayloadValidationError(
+                reason="invalid_rich_table_layout",
+                path=_json_path(path, "item"),
+                expected="columns the item reads must be declared columns",
+                received=column,
+            )
+    block["item"] = item.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
 def _validate_empty_state(block: dict[str, Any], block_type: str, path: str) -> None:
@@ -3475,6 +3723,11 @@ def _normalize_block(
             expected="block object with a supported string type",
             received=block,
         )
+    if "when" in block:
+        # Visibility is common metadata, not part of individual strict block schemas.
+        unconditional = dict(block)
+        condition = unconditional.pop("when")
+        return {**_normalize_block(unconditional, path, budget, depth), "when": condition}
     raw_type = block.get("type")
     if not isinstance(raw_type, str) or not raw_type.strip():
         raise RichPayloadValidationError(
@@ -3501,12 +3754,18 @@ def _normalize_block(
     # An authored gallery (a list of figures) stays as before; an `image_purpose` there is
     # inert and grants nothing (`is_live_block` requires data items).
     query_gallery = block_type == "gallery" and isinstance(normalized.get("items"), dict)
-    if block_type in {"map", "calendar", "video", "step_timer"} or query_gallery:
+    if (
+        block_type in {"map", "calendar", "video", "step_timer", "quiz", "model", "action_history"}
+        or query_gallery
+    ):
         from pydantic import ValidationError
 
         from cognis.models.rich_calendar import CalendarBlock
         from cognis.models.rich_gallery import GalleryQueryBlock
+        from cognis.models.rich_items import ActionHistoryBlock
         from cognis.models.rich_map import MapBlock
+        from cognis.models.rich_native import NativeBlock
+        from cognis.models.rich_quiz import QuizBlock
         from cognis.models.rich_step_timer import StepTimerBlock
         from cognis.models.rich_video import VideoBlock
 
@@ -3515,7 +3774,10 @@ def _normalize_block(
             "calendar": CalendarBlock,
             "video": VideoBlock,
             "step_timer": StepTimerBlock,
+            "quiz": QuizBlock,
+            "model": NativeBlock,
             "gallery": GalleryQueryBlock,
+            "action_history": ActionHistoryBlock,
         }
         model = block_models[block_type]
         try:
@@ -3525,13 +3787,21 @@ def _normalize_block(
         except ValidationError as exc:
             error = exc.errors()[0]
             field_path = path
-            for part in error["loc"][:2]:
+            for part in error["loc"][: 3 if block_type == "quiz" else 2]:
                 field_path = _json_path(field_path, part)
             raise RichPayloadValidationError(
                 reason=f"invalid_{block_type}_block",
                 path=field_path,
                 expected=str(error["msg"]).removeprefix("Value error, "),
             ) from exc
+    if block_type == "quiz" and budget is not None:
+        if normalized["id"] in budget.document.quiz_ids:
+            raise RichPayloadValidationError(
+                reason="invalid_quiz_block",
+                path=f"{path}.id",
+                expected="unique quiz ID in document",
+            )
+        budget.document.quiz_ids.add(normalized["id"])
     if block_type in {"family_tree", "person_profile", "person_grid", "photo_grid"}:
         normalized = _normalize_genealogy_block(normalized, path)
     from cognis.models.rich_data import BINDABLE_FIELDS, block_definitions, field_definition
@@ -4024,14 +4294,27 @@ def _normalize_viewer_identity(metadata: dict[str, Any]) -> None:
             expected="object with label and/or registered semantic icon",
             received=value,
         )
-    unknown = set(value) - {"label", "icon", "accent", "header"}
+    unknown = set(value) - {"label", "icon", "accent", "header", "theme"}
     if unknown:
         key = sorted(unknown)[0]
         raise RichPayloadValidationError(
             reason="unknown_viewer_identity_field",
             path=_json_path(path, key),
-            expected="one of label, icon, accent, header",
+            expected="one of label, icon, accent, header, theme",
             received=value[key],
+        )
+    theme = value.get("theme")
+    if theme is not None and not (
+        isinstance(theme, dict)
+        and set(theme) == {"query"}
+        and isinstance(theme["query"], str)
+        and 0 < len(theme["query"].strip()) <= 20_000
+    ):
+        raise RichPayloadValidationError(
+            reason="invalid_viewer_identity_theme",
+            path=_json_path(path, "theme"),
+            expected="object with one SQL query over the document's data sources",
+            received=theme,
         )
     accent = value.get("accent")
     if accent is not None and accent != VIEWER_ACCENT_NONE and not is_color_pin(accent):
@@ -4128,6 +4411,8 @@ def _normalize_viewer_identity(metadata: dict[str, Any]) -> None:
             received=value,
         )
     normalized: dict[str, Any] = {}
+    if isinstance(theme, dict):
+        normalized["theme"] = {"query": theme["query"]}
     if isinstance(accent, str):
         normalized["accent"] = accent.lower()
     if isinstance(header, str):
@@ -4310,6 +4595,17 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
             f"{RICH_BLOCK_MAX_DEPTH} levels deep",
         )
     size_bytes = _json_size_bytes(value)
+    meta = value.get("metadata")
+    legacy = meta.get("presentation") if isinstance(meta, dict) else None
+    if "explainer" in (legacy, value.get("type")):
+        if legacy not in (None, "explainer") or value.get("type", "explainer") != "explainer":
+            raise RichPayloadValidationError(
+                reason="conflicting_presentation", path="$.type", expected="explainer"
+            )
+        if size_bytes > 65536:
+            raise RichPayloadValidationError(
+                reason="explainer_too_large", path="$", expected="64 KiB maximum"
+            )
     if size_bytes > RICH_DELIVERABLE_MAX_BYTES:
         raise RichPayloadValidationError(
             reason="rich_payload_too_large",
@@ -4319,6 +4615,23 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
         )
 
     normalized = dict(value)
+    if "follow_ups" in normalized:
+        suggestions = normalized["follow_ups"]
+        if not Draft202012Validator(RICH_FOLLOW_UPS_SCHEMA).is_valid(suggestions) or len(
+            {
+                unicodedata.normalize("NFKC", item["label"]).strip().lower().replace("ß", "ss")
+                for item in suggestions
+            }
+        ) != len(suggestions):
+            raise RichPayloadValidationError(
+                reason="invalid_follow_ups",
+                path="$.follow_ups",
+                expected="up to four unique nonblank labels (max 48) with comments (max 500)",
+            )
+        normalized["follow_ups"] = [
+            {"label": item["label"].strip(), "comment": item["comment"].strip()}
+            for item in suggestions
+        ]
     if "media_manifest" in normalized:
         raise RichPayloadValidationError(
             reason="reserved_rich_media_manifest",
@@ -4362,7 +4675,15 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
         normalized["pages"] = []
         for index, page in enumerate(pages):
             path = f"$.pages[{index}]"
-            if not isinstance(page, dict) or set(page) - {"id", "title", "icon", "blocks"}:
+            if not isinstance(page, dict) or set(page) - {
+                "id",
+                "title",
+                "icon",
+                "blocks",
+                "when",
+                "repeat",
+                "layout",
+            }:
                 raise RichPayloadValidationError(
                     reason="invalid_rich_page",
                     path=path,
@@ -4408,6 +4729,16 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
                 _normalize_block(block, f"{path}.blocks[{i}]", budget)
                 for i, block in enumerate(blocks)
             ]
+            if "layout" in page and (
+                page["layout"] != "board"
+                or not page["blocks"]
+                or page["blocks"][0]["type"] not in ("family_tree", "map")
+            ):
+                raise RichPayloadValidationError(
+                    reason="invalid_rich_page_layout",
+                    path=f"{path}.layout",
+                    expected="board with a family_tree or map first",
+                )
             normalized["pages"].append(page)
     else:
         blocks = normalized["blocks"]
@@ -4488,11 +4819,12 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
             "report",
             "dashboard",
             "pulse",
+            "explainer",
         }:
             raise RichPayloadValidationError(
                 reason="invalid_rich_type",
                 path="$.type",
-                expected="report, dashboard, or pulse",
+                expected="report, dashboard, explainer, or pulse",
                 received=payload_type,
             )
         if payload_type == "report":
@@ -4522,6 +4854,7 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
             expected="'pulse' when metadata.pulse_variant is present",
             received=presentation,
         )
+    _validate_news(normalized, warnings)
     if not presentation_present:
         pass
     elif (
@@ -4550,6 +4883,9 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
                 "blocks": [block for root, _path in rich_block_roots(normalized) for block in root],
             }
         _RICH_PRESENTATIONS[presentation].validator(presentation_payload)
+    from cognis.rendering.rich_math import formulas
+
+    formulas(normalized)
     return normalized, warnings
 
 
@@ -4632,12 +4968,12 @@ def rich_render_metadata(
         "warnings": warnings or [],
         "viewer_identity": _render_viewer_identity(metadata, media_manifest),
     }
-    if presentation == "pulse" and pulse_version == 2 and isinstance(payload, dict):
+    if presentation == "pulse" and pulse_version in (2, 3) and isinstance(payload, dict):
         quality = pulse_quality_metadata(payload)
         result["pulse_quality"] = {
             **quality,
             "quality_gate_passed": (
-                quality["visual_count"] >= 1
+                (pulse_version == 3 or quality["visual_count"] >= 1)
                 and quality["uncited_story_count"] == 0
                 and quality["unavailable_count"] <= 1
                 and quality["media_alt_count"] == quality["media_count"]
@@ -4725,6 +5061,7 @@ class DeliverableRevisionError(ValueError):
         latest_revision: int | None = None,
         lineage_id: str | None = None,
         path: str = "$.supersedes",
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.path = path
@@ -4734,11 +5071,14 @@ class DeliverableRevisionError(ValueError):
         self.latest_revision = latest_revision
         # Set when the latest revision must still be resolved after rollback.
         self.lineage_id = lineage_id
+        # Fields the caller acts on, such as the app that owns the document.
+        self.details = dict(details or {})
 
     def to_tool_result(self) -> dict[str, Any]:
         """Return the model-facing rejection payload."""
 
         payload: dict[str, Any] = {
+            **self.details,
             "status": "rejected",
             "reason": self.code,
             "path": self.path,
@@ -4770,6 +5110,7 @@ class ArtifactRevisionError(DeliverableRevisionError):
         latest_revision: int | None = None,
         lineage_id: str | None = None,
         path: str = "$.supersedes",
+        details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             code,
@@ -4778,6 +5119,7 @@ class ArtifactRevisionError(DeliverableRevisionError):
             latest_revision=latest_revision,
             lineage_id=lineage_id,
             path=path,
+            details=details,
         )
 
     @property

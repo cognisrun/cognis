@@ -22,6 +22,14 @@ from typing import Any
 import sqlalchemy as sa
 
 from cognis.core.management import validate_workflow_definition
+from cognis.core.packages.adoption import (
+    IN_PLACE,
+    NotAdoptable,
+    adoptable,
+    adopted_title,
+    adopted_write,
+    in_place,
+)
 from cognis.core.packages.config_schema import pointer_get, widget_values
 from cognis.core.packages.expressions import (
     COMPUTED_AT_APPLY,
@@ -49,8 +57,10 @@ from cognis.core.packages.locales import (
     document_catalogs,
     localize,
     package_catalogs,
+    preferred_language,
 )
 from cognis.core.packages.manifest import (
+    AdoptedSpec,
     ArtifactGrantSpec,
     DuckDBArtifactSpec,
     DuckDBRowsSpec,
@@ -63,14 +73,18 @@ from cognis.core.packages.manifest import (
     read_package_image,
 )
 from cognis.core.packages.naming import document_title, grant_title, schedule_title
+from cognis.core.packages.ownership import CONTENT_KINDS, AppRelease
 from cognis.core.packages.references import (
     document_paths,
     foreign_paths,
     foreign_purposes,
+    purpose_namespace,
     unchecked_link_paths,
     written_fields,
     written_schedule,
 )
+from cognis.models.deliverable import RichPayloadValidationError, normalize_required_rich_payload
+from cognis.models.rich_items import ITEM_SLOTS
 from cognis.models.schedule import describe_cron
 from cognis.store.models import (
     PackageConfigurationRow,
@@ -98,6 +112,10 @@ _WORKFLOW_FIELDS = (
     "presentation",
 )
 _DELETE_ORDER = {"schedule": 0, "workflow": 1, "artifact_grant": 2}
+# What an uninstall that deletes the app's data moves to Trash: its documents, data
+# files and pictures, after everything else, so the schedules and workflows it deletes
+# no longer use them.
+TRASH_KINDS = CONTENT_KINDS
 _DIFF_LIMIT = 60
 # An adopt operation changes nothing in the object; the setup only starts to manage it.
 _ADOPTED = "Already as the app needs it. The app starts managing it."
@@ -317,6 +335,14 @@ def resolve_package_images(
     return document
 
 
+def _custom_sources(document: dict[str, Any]) -> list[str]:
+    return [
+        block["source"]
+        for block in _template_blocks(document)
+        if str(block.get("type")).strip() == "custom" and "source" in block
+    ]
+
+
 def _template_blocks(document: dict[str, Any]) -> Iterator[dict[str, Any]]:
     """Every block of a template as written, through the block containers only.
 
@@ -338,10 +364,10 @@ def _template_blocks(document: dict[str, Any]) -> Iterator[dict[str, Any]]:
         for key in ("blocks", "children"):
             if isinstance(block.get(key), list):
                 pending.extend(block[key])
-        if block.get("type") in {"accordion", "gallery", "modal", "tabs"} and isinstance(
-            block.get("items"), list
-        ):
-            pending.extend(block["items"])
+        kind = str(block.get("type")).strip()
+        items = block.get("items")
+        if kind in {"accordion", "gallery", "modal", "tabs"} and isinstance(items, list):
+            pending.extend(items)
 
 
 def refuse_package_image_refs(value: Any, path: str) -> None:
@@ -360,6 +386,37 @@ def refuse_package_image_refs(value: Any, path: str) -> None:
             f"{path}: pkg: image references go only in media references "
             "(media.ref, custom assets, gallery fallback_image.ref, the header icon)"
         )
+
+
+def adopted_document(
+    text: str, images: Mapping[str, str], header_only: str | None = None
+) -> dict[str, Any]:
+    """An adopted document's template as the app writes it: the payload as written, with
+    only its ``pkg:<name>`` image references resolved, normalized as publishing does.
+
+    It has no labels or bindings, so ``${...}`` text (a custom view's script, SQL) stays
+    as written. Raises ``ValueError`` for a template that is not a Rich payload.
+    """
+    document = resolve_package_images(json.loads(text), images, header_only)
+    if not isinstance(document, dict):
+        raise ValueError("the template must be a Rich document object")
+    normalized, _ = normalize_required_rich_payload(document)
+    return normalized
+
+
+async def live_document(head: Any, store: Any) -> dict[str, Any]:
+    """A revision's payload as its author wrote it, normalized as publishing does: without
+    the media manifest Cognis keeps beside it, so its media stay named by their keys."""
+    from cognis.store.deliverable_storage import hydrate_deliverable_payload
+
+    await hydrate_deliverable_payload(head, store)
+    payload = {
+        name: copy.deepcopy(value)
+        for name, value in (head.rich_payload or {}).items()
+        if name != "media_manifest"
+    }
+    normalized, _ = normalize_required_rich_payload(payload)
+    return normalized
 
 
 def image_revisions(detail: dict[str, Any] | None) -> list[str]:
@@ -397,6 +454,11 @@ class PlanContext:
     # The language an existing setup's documents are in where its ledger does not
     # record it (setups made before Cognis recorded it); see PackageService.
     setup_language: str | None = None
+    # The release may adopt the owner's existing objects in place: an owner-only
+    # personal release, checked by the service (``adoption.adoption_refusal``).
+    adopt_in_place: bool = False
+    # A remove plan that also moves the app's documents, data and pictures to Trash.
+    trash_data: bool = False
 
     @property
     def grants(self) -> bool:
@@ -423,10 +485,18 @@ class Planner:
         artifact_store: Any,
         package: LoadedPackage,
         context: PlanContext,
+        lifecycle: Any = None,
     ) -> None:
         self.package = package
         self.manifest = package.manifest
         self.context = context
+        # Trash, which previews what an uninstall with the app's data may move there.
+        self.lifecycle = lifecycle
+        # Removal operations of the documents, data and pictures such an uninstall
+        # moves to Trash or keeps, by resource key (``_trash_removals``), and the deleted
+        # workflows whose documents go first (by workflow ID, those documents' keys).
+        self.trashing: dict[str, dict[str, Any]] = {}
+        self.held_workflows: dict[str, set[str]] = {}
         self.owner = context.owner_email
         self.reader = LiveReader(session_factory, artifact_store, context.owner_email)
         self.catalogs = package_catalogs(package.manifest, package.files)
@@ -437,6 +507,7 @@ class Planner:
         self.warnings: list[str] = []
         self.sentinels: dict[str, str] = {}
         self.res: dict[str, Any] = {}
+        self.connections: dict[str, dict[str, str]] = {}
         self.matched: dict[str, Any] = {}
         self.inputs: dict[str, str] = {}
         # Lineages of this setup's own DuckDB documents, as planned.
@@ -445,6 +516,8 @@ class Planner:
         self.new_documents: set[str] = set()
         # Lineages (or stand-ins) of the setup's own Rich documents, as planned.
         self.rich_documents: set[str] = set()
+        # Objects the plan adopts in place: the app's own to name, never to write.
+        self.adopted: set[str] = set()
         self.agent_names: dict[str, str] = {}
         self.adopt_slots: dict[str, Schedule] = {}
         self.kept_schedules: list[tuple[str, Schedule]] = []
@@ -490,6 +563,7 @@ class Planner:
             "owner_email": self.owner,
             "configuration_id": self._configuration_identity(),
             "res": self.res,
+            "connections": self.connections,
             "matched": self.matched,
             "input": self.inputs,
         }
@@ -617,6 +691,12 @@ class Planner:
             if not ref:
                 raise PackageError(422, "adopt_invalid", f"Choose the {input_spec.title.lower()}.")
             artifact = await self.reader.artifact(ref)
+            if artifact is not None and self.context.project_id:
+                from cognis.core.packages.privacy import personal_setup
+
+                async with self.reader.factory() as db:
+                    if await personal_setup(db, artifact):
+                        raise PackageError(422, "adopt_invalid", "Choose a shareable document.")
             if artifact is None or any(
                 getattr(artifact, key, None) != value
                 for key, value in (input_spec.filter or {}).items()
@@ -744,6 +824,12 @@ class Planner:
         """Operations that bring the live state to ``config``; ``picked`` are the
         documents the person picked (``PackageService._picks``), counted only in the
         document fields of ``config``."""
+        if (
+            self.manifest.app
+            and self.manifest.app.personal_only
+            and self.context.project_id is not None
+        ):
+            raise PackageError(422, "invalid_config", "Set up this app for yourself only.")
         context = self.base_context(config)
         self.picked = set(picked) & set(
             widget_values(self.manifest.config_schema, config, "artifact")
@@ -797,9 +883,17 @@ class Planner:
         its live actions run (``_retained_runs``).
         """
         named = dict(self.named_workflows)
+        # The app's own workflows a removal could delete; adopted ones are only let go.
+        managed = {
+            row.resource_id
+            for row in self.context.ledger.values()
+            if row.kind == "workflow" and not in_place(row.detail)
+        }
         for op in self.ops:
             if op["kind"] == "rich_document" and op["action"] in {"create", "update"}:
-                named[op["resource_key"]] = _action_workflows(op["payload"]["document"])
+                runs = _action_workflows(op["payload"]["document"])
+                # An adopted document may run any of its owner's workflows (``adopted_write``).
+                named[op["resource_key"]] = runs & managed if adopted_write(op) else runs
         for key, workflows in named.items():
             if not workflows <= self.workflow_ids:
                 logger.warning(
@@ -826,14 +920,225 @@ class Planner:
 
     async def remove(self) -> list[dict[str, Any]]:
         """Operations of a remove plan: everything the configuration's ledger records,
-        by the delete rules."""
+        by the delete rules; with ``trash_data`` its documents, data and pictures go to
+        Trash unless something outside the app uses them or others share them."""
         owned = self.context.ledger
+        if self.context.trash_data:
+            self.trashing = await self._trash_removals(owned)
+        held = {
+            key: set(documents)
+            for key, row in owned.items()
+            if (documents := self.held_workflows.get(row.resource_id)) and row.kind == "workflow"
+        }
         for key in sorted(
-            owned,
+            (name for name in owned if name not in self.trashing and name not in held),
             key=lambda name: (_DELETE_ORDER.get(owned[name].kind, 3), name),
         ):
             self._append(await self._removal(key, owned))
+        # In the order they can go: each only once nothing left behind uses it. The
+        # workflows a document's actions run go right after it, so a document a failed
+        # step leaves behind keeps them.
+        for key, removal in self.trashing.items():
+            self._append(removal)
+            for workflow, documents in held.items():
+                documents.discard(key)
+                if not documents:
+                    self._append(await self._removal(workflow, owned))
+            held = {workflow: documents for workflow, documents in held.items() if documents}
         return self._finish()
+
+    async def _trash_removals(self, owned: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """What an uninstall with the app's data does with each document, data file and
+        picture of the setup: move it to Trash, or keep it, saying why; those it moves
+        first, in the order they can go.
+
+        Kept is anything used from outside the app (Trash's in-use check, plain links
+        included, as for anything automatic) or shared with other people. Uses by the
+        schedules and workflows the same plan deletes first do not count. An object goes
+        only after everything of the app that uses it went (apply moves them one by
+        one, and nothing may leave a broken use behind if a later step fails). A
+        document that goes no longer keeps the workflows its actions run, so this is
+        decided again until nothing more stays.
+        """
+        if self.lifecycle is None:
+            raise PackageError(
+                503, "trash_unavailable", "Moving the app's data to Trash is not available."
+            )
+        entries = {key: row for key, row in owned.items() if row.kind in TRASH_KINDS}
+        heads: dict[str, Any] = {}
+        gone: dict[str, dict[str, Any]] = {}
+        for key, row in entries.items():
+            head = await (
+                self.reader.deliverable_head(row.resource_id)
+                if row.kind == "rich_document"
+                else self.reader.artifact(row.resource_id)
+            )
+            if head is None:
+                gone[key] = {
+                    "resource_key": key,
+                    "kind": row.kind,
+                    "resource_id": row.resource_id,
+                    "action": "kept",
+                    "title": KIND_TITLES.get(row.kind, "App item"),
+                    "summary": "Already in Trash or deleted.",
+                    "payload": {},
+                    "detail": "detached",
+                }
+            else:
+                heads[key] = head
+        runs = {
+            key: _action_workflows(await self._live_payload(head))
+            for key, head in heads.items()
+            if entries[key].kind == "rich_document"
+        }
+        schedules = {
+            str(op["resource_id"])
+            for key, row in owned.items()
+            if row.kind == "schedule"
+            and (op := await self._removal(key, owned))["action"] == "delete"
+        }
+        going = set(heads)
+        reasons: dict[str, str] = {}
+        while True:
+            workflows = await self._deleted_workflows(owned, schedules, runs, going)
+            # A deleted workflow a document that goes runs is deleted only after it.
+            self.held_workflows = {
+                workflow: {key for key in going if workflow in runs.get(key, set())}
+                for workflow in workflows
+            }
+            self.held_workflows = {
+                workflow: documents
+                for workflow, documents in self.held_workflows.items()
+                if documents
+            }
+            deleted = {("schedule", ref) for ref in schedules} | {
+                ("workflow", ref) for ref in workflows
+            }
+            order, stays = await self._trash_order(
+                entries, heads, going, deleted, self.held_workflows
+            )
+            reasons.update(stays)
+            if not stays:
+                break
+            going -= set(stays)
+        removals: dict[str, dict[str, Any]] = {}
+        for key in [*order, *sorted(set(heads) - set(order))]:
+            row, head = entries[key], heads[key]
+            title = head.title if row.kind == "rich_document" else head.filename
+            common = {
+                "resource_key": key,
+                "kind": row.kind,
+                "resource_id": row.resource_id,
+                "title": title or KIND_TITLES.get(row.kind, "App item"),
+                "payload": {},
+            }
+            if key in reasons:
+                removals[key] = {
+                    **common,
+                    "action": "kept",
+                    "summary": reasons[key],
+                    "detail": "detached",
+                }
+                continue
+            summary = "Moves to Trash. You can restore it from Trash for a while."
+            if runs.get(key, set()) & workflows:
+                summary = (
+                    "Moves to Trash. You can restore it from Trash for a while, but its "
+                    "actions will not run again: their workflows are deleted."
+                )
+            removals[key] = {**common, "action": "trash", "summary": summary, "risk": "deletes"}
+        return {**removals, **gone}
+
+    async def _deleted_workflows(
+        self,
+        owned: dict[str, Any],
+        schedules: set[str],
+        runs: dict[str, set[str]],
+        going: set[str],
+    ) -> set[str]:
+        """The app's workflows a removal deletes when ``going`` documents go to Trash: the
+        same rule as ``_workflow_removal``, with only the documents left behind running
+        their actions' workflows."""
+        kept_runs: set[str] = set()
+        if self.context.published:
+            for key, row in owned.items():
+                if row.kind == "rich_document" and key not in going:
+                    kept_runs |= runs.get(key, set())
+        deleted = set()
+        for row in owned.values():
+            if row.kind != "workflow" or in_place(row.detail):
+                continue
+            if row.resource_id in kept_runs or await self.reader.workflow(row.resource_id) is None:
+                continue
+            if not await self.reader.workflow_in_use(
+                row.resource_id, self._configuration_id(), frozenset(schedules)
+            ):
+                deleted.add(row.resource_id)
+        return deleted
+
+    async def _trash_order(
+        self,
+        entries: dict[str, Any],
+        heads: dict[str, Any],
+        going: set[str],
+        deleted: set[tuple[str, str]],
+        held: dict[str, set[str]],
+    ) -> tuple[list[str], dict[str, str]]:
+        """An order in which ``going`` can move to Trash one by one, documents first, and
+        why the rest cannot: used outside the app, by what stays, or shared. ``deleted``
+        users are gone by then, except a ``held`` workflow, gone only once every
+        document that runs it went."""
+        from cognis.core.content_lifecycle import ContentLifecycleError, LifecycleActor
+
+        objects = frozenset(entries[key].resource_id for key in going)
+        pending = sorted(going, key=lambda key: (entries[key].kind != "rich_document", key))
+        order: list[str] = []
+        reasons: dict[str, str] = {}
+        progress = True
+        while pending and progress:
+            progress = False
+            for key in list(pending):
+                row, head = entries[key], heads[key]
+                document = row.kind == "rich_document"
+                release = AppRelease(
+                    self._configuration_id(),
+                    objects,
+                    before=frozenset(entries[done].resource_id for done in order),
+                )
+                try:
+                    impact = await self.lifecycle.deletion_impact(
+                        LifecycleActor(kind="person", email=self.owner),
+                        "deliverable" if document else "artifact",
+                        head.deliverable_id if document else head.artifact_id,
+                        release=release,
+                    )
+                except ContentLifecycleError as exc:
+                    if exc.status == 503:
+                        raise PackageError(503, exc.code, exc.message) from exc
+                    reasons[key] = "Stays: Cognis keeps it."
+                    continue
+                gone = deleted - {
+                    ("workflow", workflow)
+                    for workflow, documents in held.items()
+                    if not documents <= set(order)
+                }
+                uses = [
+                    use
+                    for use in [*impact.in_use, *impact.links]
+                    if (use.user_kind, use.user_id) not in gone
+                ]
+                shared = await self.reader.people_shared_with(
+                    "deliverable" if document else "artifact", row.resource_id
+                )
+                reason = _kept_reason(uses, shared)
+                if reason is None:
+                    order.append(key)
+                    pending.remove(key)
+                    reasons.pop(key, None)
+                    progress = True
+                else:
+                    reasons[key] = reason
+        return order, {key: reasons[key] for key in pending}
 
     def _instances(
         self, spec: Any, context: dict[str, Any]
@@ -858,7 +1163,7 @@ class Planner:
         return list(found.items())
 
     def _append(self, op: dict[str, Any]) -> None:
-        if self.context.published and self.context.action != "remove":
+        if self.context.published and self.context.action != "remove" and not adopted_write(op):
             self._check_references(op)
         op = {
             "index": len(self.ops),
@@ -883,11 +1188,12 @@ class Planner:
             set(self.sentinels.values())
             | self.documents
             | self.rich_documents
+            | self.adopted
             | self.picked
             | {
                 row.resource_id
                 for row in self.context.ledger.values()
-                if row.kind in {"duckdb_artifact", "rich_document"}
+                if row.kind in {"duckdb_artifact", "rich_document", "data_artifact"}
             }
             | {
                 revision
@@ -992,7 +1298,19 @@ class Planner:
         return list(ops)
 
     async def _plan_resource(self, spec: Any, key: str, context: dict[str, Any]) -> dict[str, Any]:
+        held = self.context.ledger.get(key)
+        if held is not None and in_place(held.detail) != isinstance(spec, AdoptedSpec):
+            # An object adopted as it is never becomes one the app manages (it would be
+            # rendered over, deleted or hidden), nor the other way round.
+            raise PackageError(
+                422,
+                "adopt_invalid",
+                f"{self.manifest.name}: {key} was adopted as it is, or made by the app; "
+                "it can't change between the two. Give the new resource a new key.",
+            )
         try:
+            if isinstance(spec, AdoptedSpec):
+                return await self._plan_in_place(spec, key)
             if isinstance(spec, DuckDBArtifactSpec):
                 return await self._plan_artifact(spec, key, context)
             if isinstance(spec, ArtifactGrantSpec):
@@ -1007,6 +1325,200 @@ class Planner:
             return await self._plan_rows(spec, key, context)
         except LiveReadError as exc:
             raise read_failure(exc, f"{self.manifest.name}: ", adopting=False) from exc
+
+    # -- adopted in place -------------------------------------------------------------
+
+    async def _plan_in_place(self, spec: AdoptedSpec, key: str) -> dict[str, Any]:
+        """Adopt one of the owner's existing objects as it is (``adoption``).
+
+        The operation changes nothing in the object: applying only records it in the
+        setup's ledger, after checking it again under its lock.
+        """
+        if not self.context.adopt_in_place:
+            raise PackageError(
+                422,
+                "adopt_unsupported",
+                "Only your own personal apps can adopt documents, data, workflows and "
+                "schedules you already have.",
+            )
+        async with self.reader.factory() as db:
+            try:
+                found = await adoptable(
+                    db,
+                    self.owner,
+                    spec.kind,
+                    spec.adopt,
+                    project_id=self.context.project_id,
+                    configuration_id=self._configuration_identity(),
+                )
+            except NotAdoptable as exc:
+                raise PackageError(422, "adopt_invalid", exc.message) from exc
+        if spec.kind == "workflow":
+            self.workflow_ids.add(found.id)
+        elif spec.kind == "rich_document":
+            self.rich_documents.add(found.id)
+        self.adopted.add(found.id)
+        self._set_res(key, found.id)
+        ledger = self.context.ledger.get(key)
+        if ledger is not None and (ledger.kind, ledger.resource_id) != (spec.kind, found.id):
+            # Another object under the key would let the adopted one go unlisted.
+            raise PackageError(
+                422,
+                "adopt_invalid",
+                f"{self.manifest.name}: {key} adopted another item. Give the new one a new key.",
+            )
+        if spec.template is not None:
+            return await self._plan_adopted_document(spec, key, found, ledger)
+        kept = ledger is not None
+        return {
+            "resource_key": key,
+            "kind": spec.kind,
+            "action": "noop" if kept else "adopt",
+            "resource_id": found.id,
+            "title": found.title,
+            "summary": (
+                "Part of the app, as it is."
+                if kept
+                else "Becomes part of the app as it is. Nothing in it changes."
+            ),
+            "payload": {"adopt": found.id},
+            "detail": IN_PLACE,
+            # Apply checks again that the owner may still adopt it.
+            "expect": {"adoptable": True},
+        }
+
+    async def _plan_adopted_document(
+        self, spec: AdoptedSpec, key: str, found: Any, ledger: PackageLedgerRow | None
+    ) -> dict[str, Any]:
+        """An adopted document the app ships a template of: kept, recorded, or updated in
+        place as the next revision of the same lineage.
+
+        The template (its ``pkg:`` images resolved) and the live head are compared as
+        written, both normalized as publishing normalizes them. The ledger records the
+        digest of the document the app last wrote or found equal to its template, and
+        that revision (``observed_revision``), as for the documents an app makes:
+
+        - a template unchanged since then plans nothing, whatever the head is now;
+        - a changed template equal to the head records it (``noop``): how an app made
+          before documents had templates takes its document's payload as its own;
+        - any other is an ``update`` whose diff is the change to the live head. When the
+          head is no longer the revision the app recorded, the update says so
+          (``changed_locally``) and the plan warns: applying replaces those changes,
+          which stay in the document's history.
+
+        A document the app adopts now must equal its template: adopting changes nothing.
+        """
+        assert spec.template is not None
+        head = await self.reader.deliverable_head(found.id)
+        if head is None:
+            raise PackageError(422, "adopt_invalid", "The document is in Trash. Restore it first.")
+        try:
+            desired = adopted_document(
+                self.package.read_asset(spec.template), self.images, self.svg_icon
+            )
+        except ValueError as exc:
+            raise PackageError(
+                422, "invalid_manifest_value", "The app could not prepare the document."
+            ) from exc
+        digest = canonical_hash(desired)
+        common = {
+            "resource_key": key,
+            "kind": "rich_document",
+            "resource_id": found.id,
+            "title": found.title,
+        }
+        if ledger is not None and ledger.payload_digest == digest:
+            return {
+                **common,
+                "action": "noop",
+                "summary": "Part of the app, as it is.",
+                "payload": {"adopt": found.id},
+                "detail": IN_PLACE,
+                "expect": {"adoptable": True},
+            }
+        try:
+            live = await live_document(head, self.reader.store)
+        except RichPayloadValidationError as exc:
+            raise PackageError(
+                422,
+                "adopt_invalid",
+                f"{self.manifest.name}: its document is no longer a Rich document. Restore "
+                "its Rich revision first.",
+            ) from exc
+        # What apply records: the reviewed head, under the document's lock.
+        recorded = {
+            "adopt": found.id,
+            "head": head.deliverable_id,
+            "digest": digest,
+        }
+        if ledger is None:
+            if desired != live:
+                raise PackageError(
+                    422,
+                    "adopt_invalid",
+                    f"{self.manifest.name}: an app adopts its document as it is. Make the "
+                    "template the document as it is now, and change it in a later version.",
+                )
+            return {
+                **common,
+                "action": "adopt",
+                "summary": "Becomes part of the app as it is. Nothing in it changes.",
+                "payload": recorded,
+                "detail": IN_PLACE,
+                "expect": {"adoptable": True, "head": head.deliverable_id},
+            }
+        if desired == live:
+            return {
+                **common,
+                "action": "noop",
+                "summary": "Part of the app, as it is.",
+                "payload": recorded,
+                "detail": IN_PLACE,
+                "expect": {"adoptable": True, "head": head.deliverable_id},
+            }
+        # Only an update passes the document to apply.
+        if "chat" in desired:
+            # A person's own publication declares no chat (``publish_human_rich_document``).
+            raise PackageError(
+                422,
+                "invalid_manifest_value",
+                f"{self.manifest.name}: the app can't yet change a document that has a chat. "
+                "Keep its template as the document is.",
+            )
+        if holds_placeholder(desired):
+            # Apply fills in what the plan creates in what it writes (``substitute``).
+            raise PackageError(
+                422,
+                "invalid_manifest_value",
+                f'{self.manifest.name}: the app can\'t change a document with a "$new" key '
+                "in it. Keep its template as the document is.",
+            )
+        changed_locally = ledger.observed_revision not in {None, head.deliverable_id}
+        if changed_locally:
+            self.warnings.append(
+                "A document of the app was changed outside the app since the app last wrote "
+                "it. Applying replaces those changes with the app's version; they stay in "
+                "the document's history."
+            )
+        return {
+            **common,
+            "action": "update",
+            "summary": (
+                "Replace the document's changes made outside the app with the app's version."
+                if changed_locally
+                else "Update the document with the app's latest version."
+            ),
+            "payload": {
+                "lineage_id": found.id,
+                "head": head.deliverable_id,
+                "execution_agent": head.owner_agent_id,
+                "document": desired,
+                "in_place": True,
+            },
+            "diff": json_diff(live, desired)[:_DIFF_LIMIT],
+            "detail": "changed_locally" if changed_locally else None,
+            "expect": {"head": head.deliverable_id},
+        }
 
     # -- duckdb_artifact --------------------------------------------------------------
 
@@ -1028,7 +1540,12 @@ class Planner:
         self, spec: DuckDBArtifactSpec, lineage: str, *, adopting: bool
     ) -> dict[str, str]:
         read = await self.reader.table(
-            lineage, spec.alias, spec.meta.table, spec.meta.key_column, spec.meta.value_column
+            lineage,
+            spec.alias,
+            spec.meta.table,
+            spec.meta.key_column,
+            spec.meta.value_column,
+            keys={spec.version.key, *(item.digest_row for item in spec.maintain)},
         )
         if read.values.get(spec.version.key) != spec.version.value:
             raise PackageError(
@@ -1059,6 +1576,9 @@ class Planner:
             ident = self._new(key, "art_")
             self.new_documents.add(ident)
             self._set_res(key, ident)
+            label = purpose_namespace(self.manifest.id) if spec.use_package_label else None
+            if spec.use_package_label and not label:
+                raise PackageError(422, "resource_invalid", "This app has no file label.")
             return {
                 "resource_key": key,
                 "kind": "duckdb_artifact",
@@ -1069,6 +1589,7 @@ class Planner:
                     "alias": spec.alias,
                     "version_key": spec.version.key,
                     "filename": "dataset.duckdb",
+                    **({"purpose": label} if label else {}),
                     "create_sql": self.evaluate(spec.create_sql, context, f"{key}.create_sql"),
                     "create_params": self.evaluate(
                         spec.create_params, context, f"{key}.create_params"
@@ -1275,8 +1796,10 @@ class Planner:
         from cognis.core.workflow_management import workflow_definition_digest
 
         masked = list(spec.derived)
-        desired_cmp = normalized_workflow(_without_tag(definition, spec.digest_tag), masked)
-        live_cmp = normalized_workflow(_without_tag(live_definition or {}, spec.digest_tag), masked)
+        desired_cmp = normalized_workflow(without_digest_tag(definition, spec.digest_tag), masked)
+        live_cmp = normalized_workflow(
+            without_digest_tag(live_definition or {}, spec.digest_tag), masked
+        )
         diff = json_diff(live_cmp, desired_cmp)
         for pointer in masked:
             before = pointer_get(live_definition, pointer)
@@ -1348,6 +1871,20 @@ class Planner:
         if self.context.published:
             self.named_workflows[key] = {str(desired["workflow_id"])}
         row = await self._live_schedule(spec, key, desired)
+        recorded = self.context.ledger.get(key)
+        if (
+            row is not None
+            and recorded is not None
+            and recorded.resource_id == row.schedule_id
+            and bool(row.enabled) != desired["enabled"]
+            # Resumed, or paused by a person or agent: not stopped by the scheduler
+            # after failures or by revoked access, which the app's plan turns back on.
+            and (row.enabled or row.disabled_reason == "disabled_by_user")
+            and self._wants_as_before(spec, key, context, desired["enabled"])
+        ):
+            # Paused or resumed outside the app (only that is allowed there): whether it
+            # runs stays as it is until the app's own setting for it changes.
+            desired["enabled"] = bool(row.enabled)
         workflow_expect = await self._workflow_expectation(desired["workflow_id"])
         agent_id = desired["agent_id"]
         agent_name = self.agent_names.get(agent_id)
@@ -1437,6 +1974,23 @@ class Planner:
             "expect": expect,
         }
 
+    def _wants_as_before(
+        self, spec: ScheduleSpec, key: str, context: dict[str, Any], wanted: bool
+    ) -> bool:
+        """Whether the app wanted the schedule on (or off) under the setup's applied config
+        just as it does now: then a different live state is the owner's pause or resume."""
+        configuration = self.context.configuration
+        if configuration is None:
+            return False
+        try:
+            before = self.evaluate(
+                spec.enabled, {**context, "config": configuration.config}, f"{key}.enabled"
+            )
+        except PackageError:
+            # The applied config no longer evaluates: the app's setting decides.
+            return False
+        return bool(before) == wanted
+
     async def _live_schedule(
         self, spec: ScheduleSpec, key: str, desired: dict[str, Any]
     ) -> Schedule | None:
@@ -1504,6 +2058,120 @@ class Planner:
 
     # -- rich_document ----------------------------------------------------------------
 
+    async def _connect_sources(
+        self,
+        spec: RichDocumentSpec,
+        context: dict[str, Any],
+        document: dict[str, Any],
+        source: dict[str, Any],
+        language: str,
+    ) -> None:
+        """Resolve optional personal integrations without granting document access."""
+        import sqlalchemy as sa
+
+        from cognis.core.packages.manifest import bundled_packages
+
+        if self.context.published or not self.manifest.app or not self.manifest.app.personal_only:
+            raise PackageError(
+                422, "resource_invalid", "Connections require a personal bundled app."
+            )
+        config = context["config"]
+        labels = self._document_catalogs(spec).texts[language]
+        for alias, link in spec.optional_sources.items():
+            resolved = self.connections.setdefault(spec.key, {})
+            resolved[alias] = ""
+            if config.get(link.enabled_by) is not True:
+                continue
+            provider = bundled_packages().get(link.package)
+            if not provider:
+                continue
+            setup = PackageConfigurationRow
+            ledger = PackageLedgerRow
+            async with self.reader.factory() as db:
+                matches = (
+                    await db.scalars(
+                        sa.select(ledger.resource_id)
+                        .join(setup, setup.configuration_id == ledger.configuration_id)
+                        .where(
+                            setup.owner_email == self.reader.owner,
+                            setup.project_id.is_(None),
+                            # A setup whose last update failed still owns its live data.
+                            setup.status.in_(("active", "needs_attention")),
+                            setup.package_id == link.package,
+                            ledger.kind == "duckdb_artifact",
+                            ledger.resource_key == link.resource,
+                        )
+                        .limit(2)
+                    )
+                ).all()
+            if not matches:
+                continue
+            if len(matches) != 1:
+                raise PackageError(422, "invalid_config", "More than one personal source matches.")
+            lineage = matches[0]
+            resolved[alias] = lineage
+            document.setdefault("data_sources", {})[alias] = {"artifact": lineage}
+            params = {**source["bindings"], "source": lineage}
+            blocks = fill_template(self.package.read_asset(link.blocks), labels, params)
+            actions = {}
+            if link.actions_by and config.get(link.actions_by) is True:
+                path = provider.manifest.action_exports.get(link.resource)
+                if not path:
+                    raise PackageError(422, "resource_invalid", "This source has no actions.")
+                # The provider's labels, in the document's language when it has that catalog.
+                provided = package_catalogs(provider.manifest, provider.files)
+                offered = fill_template(
+                    provider.read_asset(path),
+                    provided.text(preferred_language(provided, language)) if provided else {},
+                    {"source": lineage},
+                )
+                for name in link.actions:
+                    if name not in offered or name in document.get("actions", {}):
+                        raise PackageError(422, "resource_invalid", "An action is unavailable.")
+                    actions[name] = offered[name]
+                for action in actions.values():
+                    # An inverse the document does not import cannot run: no undo then.
+                    undo = action.get("undo")
+                    if isinstance(undo, dict) and undo.get("run") not in actions:
+                        action.pop("undo")
+                document.setdefault("actions", {}).update(actions)
+            groups = blocks if isinstance(blocks, dict) else {None: blocks}
+            targets = {page["id"]: page for page in document.get("pages", [])}
+            for page_id, additions in groups.items():
+                target = document if page_id is None else targets.get(page_id)
+                if not target or "blocks" not in target or not isinstance(additions, list):
+                    raise PackageError(422, "resource_invalid", "Invalid source placement.")
+                position = link.before_index
+                # `$at` names a block of the template as written: the source block and the
+                # ones after it go before that block, wherever earlier insertions moved it.
+                written = list(target["blocks"])
+                for block in additions:
+                    at = block.pop("$at", None)
+                    # `$acts`: the block exists only to act (an action history, say).
+                    acts_only = block.pop("$acts", False)
+                    if not actions and (
+                        acts_only or block.get("run") or block.get("type") == "actions"
+                    ):
+                        continue
+                    if not actions:
+                        block.pop("row_actions", None)
+                        # Without the actions an item list reads, nothing in it runs.
+                        if isinstance(block.get("item"), dict):
+                            for gesture in (*ITEM_SLOTS, "capture"):
+                                block["item"].pop(gesture, None)
+                    if at is not None:
+                        if type(at) is not int or not 0 <= at < len(written):
+                            raise PackageError(422, "resource_invalid", "Invalid source placement.")
+                        position = next(
+                            i for i, item in enumerate(target["blocks"]) if item is written[at]
+                        )
+                    if position is None:
+                        target["blocks"].append(block)
+                    else:
+                        target["blocks"].insert(position, block)
+                        position += 1
+            source.setdefault("connections", {})[alias] = canonical_hash([lineage, blocks, actions])
+
     def render_document(
         self, spec: RichDocumentSpec, context: dict[str, Any]
     ) -> tuple[dict[str, Any], dict[str, Any], str]:
@@ -1511,7 +2179,7 @@ class Planner:
 
         The template, the catalogs and the bindings decide whether a later plan
         updates the document, and so does a change of its language (``_plan_document``);
-        patches apply when it is written.
+        custom views also depend on source files supplied by patches.
         """
         catalogs = self._document_catalogs(spec)
         if spec.labels is None:
@@ -1691,6 +2359,8 @@ class Planner:
         self, spec: RichDocumentSpec, key: str, context: dict[str, Any]
     ) -> dict[str, Any]:
         document, source, language = self.render_document(spec, context)
+        if spec.optional_sources:
+            await self._connect_sources(spec, context, document, source, language)
         self._require_flagged(bool(document.get("actions")), key)
         content_digest = canonical_hash(source)
         agent = self.evaluate(spec.execution_agent, context, f"{key}.execution_agent")
@@ -1783,6 +2453,13 @@ class Planner:
                 "you no longer chose. The app leaves it as it is."
             )
         unchanged = content_digest == ledger.payload_digest and not switched and not outdated
+        # Compare resolved sources against the actual revision, not the package
+        # version: an earlier update may have advanced it without writing the view.
+        if unchanged and spec.patches and not adopted:
+            views = _custom_sources(document)
+            if views or live is not None:
+                current = live if live is not None else await self._live_payload(head)
+                unchanged = views == _custom_sources(current)
         if live is not None and (unchanged or changed_locally):
             # Left as it is (``noop`` or ``kept``): the workflows its live actions run
             # stay (``_workflow_removal``).
@@ -1819,10 +2496,21 @@ class Planner:
         }
 
     async def _live_payload(self, head: Any) -> dict[str, Any]:
-        """A live document of the setup as the app wrote it."""
-        from cognis.store.deliverable_storage import hydrate_deliverable_payload
+        """A live document of the setup as the app wrote it.
 
-        await hydrate_deliverable_payload(head, self.reader.store)
+        Empty when the head's stored file is gone or does not match its record: a lost
+        document shows, names and runs nothing, and its setup must stay plannable to
+        repair it (as ``document_title`` names it).
+        """
+        from cognis.store.deliverable_storage import (
+            DeliverablePayloadIntegrityError,
+            hydrate_deliverable_payload,
+        )
+
+        try:
+            await hydrate_deliverable_payload(head, self.reader.store)
+        except (FileNotFoundError, DeliverablePayloadIntegrityError):
+            return {}
         payload = head.rich_payload or {}
         # Cognis writes the media manifest and names media by its key there; the app
         # named the file itself (its own pictures), so compare that.
@@ -1913,12 +2601,30 @@ class Planner:
     # -- removal ----------------------------------------------------------------------
 
     async def _removal(self, key: str, owned: dict[str, Any]) -> dict[str, Any]:
+        if key in self.trashing:
+            return self.trashing[key]
         ledger = owned[key]
         common = {
             "resource_key": key,
             "kind": ledger.kind,
             "resource_id": ledger.resource_id,
         }
+        if in_place(ledger.detail):
+            # Adopted in place: never deleted, only let go, exactly as it is.
+            async with self.reader.factory() as db:
+                title = await adopted_title(db, self.owner, ledger.kind, ledger.resource_id)
+            return {
+                **common,
+                "action": "kept",
+                "title": title,
+                "summary": (
+                    "Stays exactly as it is: workflows and schedules don't go to Trash."
+                    if self.context.trash_data
+                    else "Stays exactly as it is. The app lets it go."
+                ),
+                "payload": {},
+                "detail": "detached",
+            }
         if ledger.kind == "schedule":
             row = await self.reader.schedule(ledger.resource_id)
             if self.context.published and ledger.resource_id not in await self._made_schedules():
@@ -1960,11 +2666,16 @@ class Planner:
             "action": "kept",
             "title": {
                 "duckdb_artifact": f"{self.manifest.name} data",
+                "data_artifact": f"{self.manifest.name} data",
                 "duckdb_rows": f"{self.manifest.name} settings",
                 "rich_document": f"{self.manifest.name} document",
                 "package_image": f"{self.manifest.name} image",
             }.get(ledger.kind, "App item"),
-            "summary": "Keep this in place without managing it through the app.",
+            "summary": (
+                "Settings inside the app's data: they stay or go with it."
+                if self.context.trash_data and ledger.kind == "duckdb_rows"
+                else "Keep this in place without managing it through the app."
+            ),
             "payload": {},
             "detail": "detached",
         }
@@ -2041,7 +2752,7 @@ class Planner:
             op["resource_key"]
             for op in self.ops
             if op["kind"] == "rich_document" and op["action"] in {"create", "update"}
-        }
+        } | {key for key, op in self.trashing.items() if op["action"] == "trash"}
         for key, entry in self.context.ledger.items():
             if entry.kind != "rich_document" or key in written or key in self.retained:
                 continue
@@ -2124,6 +2835,48 @@ class Planner:
         }
 
 
+KIND_TITLES = {
+    "rich_document": "Document",
+    "duckdb_artifact": "Data file",
+    "data_artifact": "Data file",
+    "package_image": "Picture",
+}
+_USER_NOUNS = {
+    "document": ("document", "documents"),
+    "knowledgebase": ("knowledge base", "knowledge bases"),
+    "task": ("task", "tasks"),
+    "schedule": ("schedule", "schedules"),
+    "audio_job": ("audio job", "audio jobs"),
+    "video_job": ("video job", "video jobs"),
+    "chat": ("chat", "chats"),
+    "feedback": ("comment thread", "comment threads"),
+    "workflow": ("workflow", "workflows"),
+    "app": ("other app", "other apps"),
+}
+
+
+def _kept_reason(uses: list[Any], shared: int) -> str | None:
+    """Why an uninstall keeps an object, by kind and count only: a plan may be read by an
+    agent that may not open what uses it."""
+    counts: dict[str, set[Any]] = {}
+    for index, use in enumerate(uses):
+        # A user the viewer may not name is listed once already (``_use_views``).
+        counts.setdefault(use.user_kind, set()).add(use.user_id or ("unnamed", index))
+    parts = [
+        f"{len(found)} {_USER_NOUNS.get(kind, (kind, kind + 's'))[len(found) != 1]}"
+        for kind, found in sorted(counts.items())
+    ]
+    reasons = []
+    if parts:
+        users = parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} and {parts[-1]}"
+        reasons.append(f"still used by {users}")
+    if shared:
+        reasons.append(f"shared with {shared} {'person' if shared == 1 else 'people'}")
+    if not reasons:
+        return None
+    return f"Stays: {'; '.join(reasons)}."
+
+
 async def live_language(head: Any, catalogs: Catalogs, store: Any) -> str | None:
     """The language a live document is in: the catalog with the most of its own texts
     in it, or None when no single catalog has the most.
@@ -2151,7 +2904,8 @@ async def live_language(head: Any, catalogs: Catalogs, store: Any) -> str | None
     return winners[0] if best and len(winners) == 1 else None
 
 
-def _without_tag(definition: dict[str, Any], prefix: str | None) -> dict[str, Any]:
+def without_digest_tag(definition: dict[str, Any], prefix: str | None) -> dict[str, Any]:
+    """A workflow definition without the tags apply computes (``digest_tag``)."""
     result = dict(definition)
     if prefix:
         result["tags"] = [

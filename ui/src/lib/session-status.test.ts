@@ -5,7 +5,6 @@ import {
   isEffectiveSessionRunning,
   isTerminalExecutionState,
   isTerminalSessionStatus,
-  updateRuntimeActiveSessions,
 } from './session-status';
 
 describe('session status', () => {
@@ -17,27 +16,6 @@ describe('session status', () => {
       expect(displaySessionStatus(status, 'ongoing', true)).not.toBe('Running');
     },
   );
-
-  it('cannot retain a terminated child runtime override', () => {
-    const current = new Set(['session-child']);
-    expect(updateRuntimeActiveSessions(
-      current,
-      'session-child',
-      true,
-      'terminated',
-      'ongoing',
-    )).toEqual(new Set());
-  });
-
-  it('retains runtime activity only for nonterminal sessions', () => {
-    expect(updateRuntimeActiveSessions(
-      new Set(),
-      'session-child',
-      true,
-      'active',
-      'active',
-    )).toEqual(new Set(['session-child']));
-  });
 
   describe('server-owned execution_state (additive)', () => {
     it('maps idle to Idle even when a stale runtime overlay says active', () => {

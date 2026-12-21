@@ -1,4 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { get } from 'svelte/store';
+import { quickChatRequest } from '$lib/chat/quick-chat';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LibraryItem } from '$lib/library';
 import type { RecordingTranscript, RecordingView } from '$lib/types/api';
@@ -6,11 +8,7 @@ import RecordingViewer from './RecordingViewer.svelte';
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(), transcript: vi.fn(), patch: vi.fn(), transcribe: vi.fn(), cancel: vi.fn(), remove: vi.fn(),
-  confirm: vi.fn(), goto: vi.fn(), listeners: [] as ((event: unknown) => void)[], startSeeded: vi.fn(),
-}));
-vi.mock('$lib/chat/start-conversation', () => ({
-  newStartAttempt: () => ({ conversationId: null, clientTxnId: 'txn', clientMessageId: 'msg' }),
-  startSeededConversation: mocks.startSeeded,
+  confirm: vi.fn(), goto: vi.fn(), listeners: [] as ((event: unknown) => void)[],
 }));
 vi.mock('$app/navigation', () => ({ goto: mocks.goto, beforeNavigate: vi.fn() }));
 vi.mock('$lib/stores/confirm', () => ({ confirmAction: mocks.confirm }));
@@ -22,8 +20,6 @@ vi.mock('$lib/api/client', async (importOriginal) => {
   return { ApiError: original.ApiError, api: {
     recordings: { get: mocks.get, transcript: mocks.transcript, patch: mocks.patch, transcribe: mocks.transcribe, cancel: mocks.cancel, delete: mocks.remove },
     library: { favorite: vi.fn() },
-    agents: { listAll: async () => [{ agent_id: 'agent-a', name: 'Riker', agent_type: 'primary', status: 'active' }] },
-    projects: { list: async () => [] },
   } };
 });
 
@@ -159,7 +155,8 @@ describe('recording viewer', () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(await screen.findByText('Good morning.')).toBeInTheDocument();
     mocks.listeners.forEach((listener) => listener({ type: 'recording_updated', recording_id: ID, deleted: true }));
-    await waitFor(() => expect(mocks.goto).toHaveBeenCalledWith('/library'));
+    // The deleted recording's history entry gives way to the library, so Back does not reopen it.
+    await waitFor(() => expect(mocks.goto).toHaveBeenCalledWith('/library', { replaceState: true }));
   });
 
   it('deletes only after confirmation and leaves the viewer', async () => {
@@ -188,21 +185,15 @@ describe('recording viewer', () => {
     expect(screen.queryByText('Not found')).toBeNull();
   });
 
-  it('starts a conversation about the recording and opens it', async () => {
+  it('opens the quick composer with the recording attached, outside any project', async () => {
     mocks.get.mockResolvedValue(view());
-    mocks.startSeeded.mockResolvedValue('conv-9');
     renderViewer();
     await screen.findByText('Good morning.');
     await fireEvent.click(screen.getByRole('button', { name: 'Start conversation' }));
-    await waitFor(() => expect(screen.getByRole('combobox', { name: /Primary agent/ })).toHaveValue('agent-a'));
-    await fireEvent.input(screen.getByLabelText(/Message/), { target: { value: 'List the decisions' } });
-    await fireEvent.click(screen.getByRole('button', { name: 'Start and send' }));
-    await waitFor(() => expect(mocks.goto).toHaveBeenCalledWith('/chat/conv-9'));
-    expect(mocks.startSeeded).toHaveBeenCalledWith(
-      expect.objectContaining({ agentId: 'agent-a' }),
-      { message: 'List the decisions', attachments: [expect.objectContaining({ artifact_id: ID, kind: 'recording' })] },
-      expect.objectContaining({ clientTxnId: 'txn' }),
-    );
+    expect(get(quickChatRequest)).toMatchObject({
+      title: 'Discuss this recording', projectId: null, text: '',
+      attachments: [{ artifact_id: ID, kind: 'recording', filename: 'Weekly sync', size_bytes: 10 }],
+    });
   });
 
   it('offers no delete or edits to a reader', async () => {

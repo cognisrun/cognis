@@ -16,6 +16,8 @@ export interface MapPoint {
   kind: string;
   detail: string;
   photo: string;
+  /** The row's `weight` (a finite number of at least 0), null when it has none. */
+  weight: number | null;
   row: Row;
 }
 
@@ -42,6 +44,7 @@ export const COPY = {
     map: 'Mapa', search: 'Hledat místo', noMatch: 'Nic neodpovídá', fit: 'Zobrazit vše', add: 'Přidat bod',
     addHint: 'Klepněte do mapy na místo nového bodu.', cancel: 'Zrušit', move: 'Přesunout',
     moveHint: 'Přetáhněte bod nebo klepněte na nové místo.', close: 'Zavřít', open: 'Otevřít', noCoordinates: 'bez souřadnic',
+    nothingHere: 'Nic tu není.',
     missing: (count: number) => `${count} ${count === 1 ? 'místo' : count >= 2 && count <= 4 ? 'místa' : 'míst'} bez souřadnic`,
     points: (count: number) => `${count} ${count === 1 ? 'bod' : count >= 2 && count <= 4 ? 'body' : 'bodů'}`,
     filter: 'Kategorie', tilesUnavailable: 'Podkladová mapa není dostupná.', loading: 'Načítám mapu…',
@@ -51,6 +54,7 @@ export const COPY = {
     map: 'Map', search: 'Search places', noMatch: 'Nothing matches', fit: 'Show all', add: 'Add point',
     addHint: 'Click the map where the new point belongs.', cancel: 'Cancel', move: 'Move',
     moveHint: 'Drag the point or tap its new place.', close: 'Close', open: 'Open', noCoordinates: 'no coordinates',
+    nothingHere: 'Nothing here yet.',
     missing: (count: number) => `${count} ${count === 1 ? 'place' : 'places'} without coordinates`,
     points: (count: number) => `${count} ${count === 1 ? 'point' : 'points'}`,
     filter: 'Categories', tilesUnavailable: 'The base map is unavailable.', loading: 'Loading map…',
@@ -60,7 +64,12 @@ export const COPY = {
 export type Copy = (typeof COPY)[Language];
 
 export function mapCopy(language: Language | undefined): Copy {
-  return COPY[language ?? browserTimeRangeLocale()];
+  return COPY[mapLanguage(language)];
+}
+
+/** The document's language, else the reader's browser language. */
+export function mapLanguage(language: Language | undefined): Language {
+  return language ?? browserTimeRangeLocale();
 }
 
 const text = (value: unknown): string =>
@@ -84,10 +93,110 @@ export function toPoints(rows: Row[], copy: Copy): MapPoint[] {
     const located = lat !== null && lon !== null;
     points.push({
       id, lat: located ? lat : null, lon: located ? lon : null,
-      label: text(row.label).trim() || copy.unknown, kind: text(row.kind), detail: text(row.detail), photo: text(row.photo), row,
+      label: text(row.label).trim() || copy.unknown, kind: text(row.kind), detail: text(row.detail), photo: text(row.photo),
+      weight: typeof row.weight === 'number' && Number.isFinite(row.weight) && row.weight >= 0 ? row.weight : null, row,
     });
   }
   return points;
+}
+
+/** The point a param value names: its row id compared as text, as params carry it. */
+export function pointByValue(points: MapPoint[], value: unknown): MapPoint | null {
+  const wanted = text(value);
+  return wanted ? points.find(point => text(point.row.id) === wanted) ?? null : null;
+}
+
+export const MARKER_MIN = 20;
+export const MARKER_MAX = 44;
+
+/** The largest weight of the points, or null when no point is weighted. */
+export function maxWeight(points: MapPoint[]): number | null {
+  let max: number | null = null;
+  for (const point of points) if (point.weight !== null) max = Math.max(max ?? 0, point.weight);
+  return max;
+}
+
+/**
+ * Marker diameter in pixels: the area above the MARKER_MIN marker (no or zero weight) grows in
+ * proportion to the weight, up to MARKER_MAX for the heaviest point. Unweighted maps keep the
+ * default 22 px marker.
+ */
+export function markerSize(weight: number | null, max: number | null): number {
+  if (max === null) return 22;
+  if (!weight || max <= 0) return MARKER_MIN;
+  const share = Math.min(weight, max) / max;
+  return Math.round(Math.sqrt(MARKER_MIN ** 2 + (MARKER_MAX ** 2 - MARKER_MIN ** 2) * share));
+}
+
+/** Cluster diameter: by point count, or by the summed weight on a weighted map. */
+export function clusterSize(count: number, weight: number | null): number {
+  if (weight === null) return count < 10 ? 34 : count < 100 ? 40 : 48;
+  return Math.round(Math.min(60, 34 + 7 * Math.log10(1 + weight)));
+}
+
+/** A summed weight as cluster text: compact (1.2k), at most one decimal. */
+export function formatWeight(value: number, language: Language): string {
+  return new Intl.NumberFormat(language, { notation: 'compact', maximumFractionDigits: 1 }).format(value);
+}
+
+/** A param link of the map: `value` names a column of the row it is used with. */
+export type PopupLink = { param: string; value: string; page?: string; label?: string };
+/** The block's declared `popup`. */
+export type PopupSpec = {
+  subtitle?: string;
+  fields?: { label: string; value: string }[];
+  list?: { title?: string; link?: PopupLink; empty?: string };
+  actions?: { label: string; url?: string; link?: PopupLink }[];
+};
+
+/** A row of a popup list: the `point_rows` row of one point. */
+export interface PointRow {
+  key: string;
+  title: string;
+  subtitle: string;
+  photo: string;
+  crop: unknown;
+  row: Row;
+}
+
+/** The `point_rows` of a point, in query order. */
+export function rowsForPoint(rows: Row[], point: MapPoint): PointRow[] {
+  const id = text(point.row.id);
+  const result: PointRow[] = [];
+  for (const [index, row] of rows.entries()) {
+    if (text(row.point) !== id || !text(row.title).trim()) continue;
+    result.push({
+      key: `${index}`, title: text(row.title).trim(), subtitle: text(row.subtitle), photo: text(row.photo),
+      crop: row.photo_crop, row,
+    });
+  }
+  return result;
+}
+
+/** An http(s) address from data, or '' for anything else (javascript:, relative, malformed). */
+export function externalUrl(value: unknown): string {
+  if (typeof value !== 'string' || /[\u0000-\u001f\u007f]/.test(value)) return '';
+  try {
+    const url = new URL(value.trim());
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : '';
+  } catch {
+    return '';
+  }
+}
+
+/** Text of a popup value column; numbers as written, anything else empty. */
+export const cellText = (value: unknown): string => text(value).trim();
+
+/** A popup row value longer than this (or with a line break) is shown below its label. */
+export const FIELD_INLINE_LENGTH = 32;
+/** The most characters of one popup row value; the rest is cut with an ellipsis. */
+export const FIELD_LIMIT = 400;
+
+/** One key-value row of a popup: the value capped, and whether it needs the full width below its label. */
+export function popupField(label: string, value: string): { label: string; value: string; long: boolean } {
+  const characters = Array.from(value);
+  const shown = characters.length > FIELD_LIMIT ? `${characters.slice(0, FIELD_LIMIT - 1).join('').trimEnd()}…` : value;
+  return { label, value: shown, long: characters.length > FIELD_INLINE_LENGTH || value.includes('\n') };
 }
 
 export const located = (point: MapPoint): point is MapPoint & { lat: number; lon: number } =>

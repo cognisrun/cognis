@@ -13,6 +13,7 @@ questions, todo, the discovery kernel, ...) are owned by the step contract in
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
@@ -160,6 +161,7 @@ _SEED_DEFERRED_BUILTINS = (
     "search_channel_targets",
     "send_channel_message",
     "summarize_conversation",
+    "conversation_update",
     "convert_timezone",
     "format_datetime",
     "image_edit",
@@ -190,6 +192,10 @@ _SEED_DEFERRED_BUILTINS = (
     "web_map",
     # Rarely used and large (recursive rule conditions); found through search_tools.
     "artifact_lifecycle_rule",
+    # Changing the person's dashboard dock is occasional.
+    "dashboard_dock",
+    # Dismissing dashboard notices is occasional.
+    "dashboard_notices",
     # Testing a document's actions and custom views is occasional work.
     "deliverable_action_run",
     "deliverable_action_get",
@@ -200,12 +206,15 @@ _SEED_DEFERRED_BUILTINS = (
     "package_plan",
     "package_apply",
     "package_discard",
+    "package_status",
     # Publishing and installing packages is rarer still.
     "package_publish",
     "package_export",
     "package_install",
     "package_update",
     "package_uninstall",
+    "package_make_app",
+    "package_release",
 )
 SEED_DEFAULT_DEFERRED: tuple[str, ...] = (
     "source:local_mcp",
@@ -650,9 +659,22 @@ def definition_from_row(row: Any) -> StepProfileDefinition:
     )
 
 
-def tool_matches_selector(tool: ToolDefinition, selector: str) -> bool:
-    """Match a tool name, stable tool ID, skill raw name, or ``source:<type>``."""
+def matches_mcp_tool(tool: ToolDefinition, server_pattern: str, raw_name: str) -> bool:
+    """Match a server glob and one exact MCP tool name, never a visible alias."""
+    source = tool.source
+    return (
+        source.type in {"local_mcp", "intaris_mcp"}
+        and (source.raw_tool_name or tool.name) == raw_name
+        and fnmatch.fnmatchcase(source.server_name or source.server_id or "", server_pattern)
+    )
 
+
+def tool_matches_selector(tool: ToolDefinition, selector: str) -> bool:
+    """Match an identifier, source type or ``mcp-server:<glob>:<raw name>``."""
+
+    if selector.startswith("mcp-server:"):
+        pattern, _, name = selector.removeprefix("mcp-server:").partition(":")
+        return bool(pattern and name) and matches_mcp_tool(tool, pattern, name)
     if selector.startswith(SOURCE_SELECTOR_PREFIX):
         return tool.source.type == selector.removeprefix(SOURCE_SELECTOR_PREFIX)
     return tool_matches_identifier(tool, selector)

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.document_sharing import owned_document
 from cognis.core.feedback.primitives import FeedbackError, affected
+from cognis.core.packages.privacy import personal_setup
 from cognis.store.document_visibility import (
     person_grant_deliverable_clause,
     unmanaged_deliverable_clause,
@@ -99,6 +100,8 @@ async def set_person(
 ) -> PeoplePage:
     """Serialize with document edits; CAS fences concurrent grants and revocation."""
     row = await owned_document(db, kind, ref, email, lock=True)
+    if await personal_setup(db, row):
+        raise LookupError("Personal app documents cannot be shared.")
     principal = request.principal_email.strip().lower()
     # A channel output's existing participant grant can be changed or revoked;
     # sharing it with anyone new needs a regular chat to publish it first.
@@ -251,6 +254,8 @@ async def grant_person_on_send(
     output is shared only with its own channel's participant.
     """
     row = await owned_document(db, kind, ref, owner_email, lock=True)
+    if await personal_setup(db, row):
+        raise LookupError("Personal app documents cannot be shared.")
     principal = principal_email.strip().lower()
     if kind == "deliverable" and not await db.scalar(
         sa.select(person_grant_deliverable_clause(row, principal))

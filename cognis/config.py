@@ -151,6 +151,8 @@ class CognisConfig:
     host: str
     port: int
     runtime_mode: str
+    # all | api | worker: which share of an HA cluster's work this process runs.
+    process_role: str
     schema_mode: str
     controller_id: str
     controller_internal_url: str
@@ -166,6 +168,10 @@ class CognisConfig:
 
     # Database
     database_url: str
+    # PostgreSQL connections this process keeps open, and how many more it may open
+    # for a burst (closed again when returned).
+    db_pool_size: int
+    db_max_overflow: int
 
     # Keys
     jwt_private_key_path: Path
@@ -297,6 +303,17 @@ def load_config() -> CognisConfig:
     runtime_mode = os.environ.get("COGNIS_RUNTIME_MODE", "simple").strip().lower()
     if runtime_mode not in {"simple", "ha"}:
         raise ValueError("COGNIS_RUNTIME_MODE must be 'simple' or 'ha'")
+    process_role = os.environ.get("COGNIS_PROCESS_ROLE", "all").strip().lower()
+    if process_role not in {"all", "api", "worker"}:
+        raise ValueError("COGNIS_PROCESS_ROLE must be 'all', 'api' or 'worker'")
+    if process_role != "all" and runtime_mode != "ha":
+        raise ValueError("COGNIS_PROCESS_ROLE 'api' and 'worker' require COGNIS_RUNTIME_MODE=ha")
+    db_pool_size = int(os.environ.get("COGNIS_DB_POOL_SIZE", "15"))
+    db_max_overflow = int(os.environ.get("COGNIS_DB_MAX_OVERFLOW", "0"))
+    if db_pool_size < 1 or db_max_overflow < 0:
+        raise ValueError(
+            "COGNIS_DB_POOL_SIZE must be at least 1 and COGNIS_DB_MAX_OVERFLOW at least 0"
+        )
     schema_mode = (
         os.environ.get("COGNIS_SCHEMA_MODE", "validate" if runtime_mode == "ha" else "auto")
         .strip()
@@ -312,7 +329,8 @@ def load_config() -> CognisConfig:
     cors_origins = [origin.strip() for origin in cors_raw.split(",") if origin.strip()]
 
     serve_ui_raw = os.environ.get("COGNIS_SERVE_UI", "true").strip().lower()
-    serve_ui = serve_ui_raw not in {"0", "false", "no", "off"}
+    # A worker has no clients, so it never serves the UI.
+    serve_ui = serve_ui_raw not in {"0", "false", "no", "off"} and process_role != "worker"
     e2e_mode = os.environ.get("COGNIS_E2E_MODE", "false").strip().lower() in {
         "1",
         "true",
@@ -341,6 +359,7 @@ def load_config() -> CognisConfig:
         host=os.environ.get("COGNIS_HOST", "0.0.0.0"),
         port=int(os.environ.get("COGNIS_PORT", "8080")),
         runtime_mode=runtime_mode,
+        process_role=process_role,
         schema_mode=schema_mode,
         controller_id=os.environ.get("COGNIS_CONTROLLER_ID", "").strip()
         or f"controller-{uuid.uuid4().hex}",
@@ -359,6 +378,8 @@ def load_config() -> CognisConfig:
         public_intaris_ui_url=public_intaris_ui_url,
         public_base_url=os.environ.get("COGNIS_PUBLIC_BASE_URL", "").rstrip("/"),
         database_url=os.environ.get("DATABASE_URL", default_db_url),
+        db_pool_size=db_pool_size,
+        db_max_overflow=db_max_overflow,
         jwt_private_key_path=_expand_path(
             os.environ.get(
                 "COGNIS_JWT_PRIVATE_KEY_PATH",

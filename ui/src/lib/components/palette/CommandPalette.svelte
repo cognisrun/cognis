@@ -15,17 +15,27 @@
   import { wsClient, isMetadataRefreshOnlyScope } from '$lib/ws/client';
   import { formatRelativeTime, formatAbsoluteTime } from '$lib/time';
   import { getDashboardLauncher } from '$lib/dashboard/launcher';
+  import { currentProjectContext, openQuickChat, quickChatAgentChoices, quickChatAgents } from '$lib/chat/quick-chat';
+  import { preferredNewChatAgentId } from '$lib/chat/new-chat-agent';
+  import { QuickChatRouter } from '$lib/chat/quick-chat-router';
+  import { sendTextAsNewChat } from '$lib/chat/quick-chat-send';
+  import { newStartAttempt } from '$lib/chat/start-conversation';
   import { addToast } from '$lib/stores/toasts';
   import { PaletteSearch } from '$lib/palette/search';
   import { PaletteThumbnails } from '$lib/palette/thumbnails';
   import { PaletteHistory } from '$lib/palette/history';
-  import { numberedResultIndex } from '$lib/palette/shortcuts';
-  import { identity, labels, localItems, highlighted, destinationLabel, shouldOpenWindow, normalize, resultTypes, isEntityKind, isWindowKind, type PaletteItem } from '$lib/palette/model';
+  import { isQuickChatShortcut, numberedResultIndex, quickChatShortcutLabel } from '$lib/palette/shortcuts';
+  import type { Agent, ConversationAgentRoute, PackageConfigurationSummary, Project } from '$lib/types/api';
+  import { appItems, identity, labels, localItems, highlighted, destinationLabel, shouldOpenWindow, normalize, offersQuickChat, resultTypes, isEntityKind, isWindowKind, looksLikeSentence, quickChatItem, type PaletteItem } from '$lib/palette/model';
+  import QuickChatAgentPicker from '$lib/components/chat/QuickChatAgentPicker.svelte';
+  import ChevronDown from 'lucide-svelte/icons/chevron-down';
+  import Button from '$lib/components/ui/Button.svelte';
   import ResultIcon from './ResultIcon.svelte';
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
   import TypeFilter from './TypeFilter.svelte';
+  import ProjectFilter from './ProjectFilter.svelte';
 
-  const search = new PaletteSearch((query, cursor, signal, types) => api.search.palette(query, cursor, signal, types));
+  const search = new PaletteSearch((query, cursor, signal, types, projectId) => api.search.palette(query, cursor, signal, types, projectId));
   const thumbnails = new PaletteThumbnails((id) => api.artifacts.signedUrl(id, 60, 'download'));
   let open = $state(false);
   let leaving = $state(false);
@@ -46,8 +56,89 @@
   let hasHistory = $state(false), browsingHistory = $state(false);
   let rememberOnClose = true;
   const mod = $state({ label: '⌘' });
-  const suggestions = $derived(localItems(query, $auth.user?.role === 'admin', $auth.user?.role !== 'viewer', $usageAnalyticsEnabled)
-    .filter(item => selectedTypes.includes(item.kind)));
+  // Installed apps are searched on the device, like the dock's All panel. Every opening and every access
+  // change reads them again for the account of that moment; an older answer is dropped.
+  let apps = $state<PackageConfigurationSummary[]>([]);
+  let appsRequest = 0;
+  function loadApps(): void {
+    apps = [];
+    const request = ++appsRequest;
+    void api.packages.configurations().then(
+      (items) => { if (request === appsRequest && open) apps = items; },
+      () => undefined, // The palette still searches everything else.
+    );
+  }
+  // The agent a new conversation from the typed text would start with: the router's pick, until the person
+  // chooses one. Agents load once the first text is typed; the router asks as the composer's does.
+  let agents = $state<Agent[]>([]);
+  let agentsRequest = 0;
+  let offerAgentId = $state('');
+  let offerAlternatives = $state<ConversationAgentRoute['alternatives']>([]);
+  let offerRouter: QuickChatRouter | null = null;
+  let agentMenu = $state<{ top: number; right: number } | null>(null);
+  const offerAgents = $derived(quickChatAgents(agents, currentProjectContext()));
+  const offerAgent = $derived(offerAgents.find((item) => item.agent_id === offerAgentId) ?? null);
+  const offerChoices = $derived(quickChatAgentChoices(offerAgents, offerAlternatives, offerAgentId));
+  function startOffer(): void {
+    offerRouter?.dispose();
+    offerRouter = new QuickChatRouter(
+      (text, project, signal) => api.conversations.routeAgent({ text, project_id: project }, { signal }),
+      (route) => {
+        // The answer can arrive before the agent list: keep it, and the list decides once it is here.
+        if (agents.length > 0 && !offerAgents.some((item) => item.agent_id === route.agent_id)) return;
+        offerAgentId = route.agent_id;
+        offerAlternatives = route.alternatives;
+      },
+    );
+    offerAgentId = ''; offerAlternatives = []; agentMenu = null;
+    const request = ++agentsRequest;
+    void api.agents.listAll().then(
+      (loaded) => {
+        if (request !== agentsRequest) return;
+        agents = loaded;
+        const usable = quickChatAgents(loaded, currentProjectContext());
+        if (!usable.some((item) => item.agent_id === offerAgentId)) offerAgentId = preferredNewChatAgentId(usable, []);
+      },
+      () => undefined, // Without agents the offer still sends: the send picks one itself.
+    );
+  }
+  function stopOffer(): void {
+    offerRouter?.dispose(); offerRouter = null; agentsRequest++; agentMenu = null;
+  }
+  function pickOfferAgent(item: Agent): void {
+    offerAgentId = item.agent_id;
+    offerRouter?.lock();
+    agentMenu = null;
+    input?.focus();
+  }
+  function toggleAgentMenu(event: MouseEvent): void {
+    if (agentMenu) { agentMenu = null; return; }
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    agentMenu = { top: rect.bottom + 4, right: Math.max(8, window.innerWidth - rect.right) };
+  }
+  /** Start a conversation with the typed text and the agent shown on the offer. */
+  function startChat(text: string): void {
+    const agentId = offerAgentId;
+    close(false);
+    void sendTextAsNewChat(text, newStartAttempt(), agentId || undefined);
+  }
+  // The project results are narrowed to; empty for all projects. Opening from a project dashboard presets it.
+  let projectFilter = $state('');
+  let projects = $state<Project[]>([]);
+  let projectsRequest = 0;
+  function loadProjects(): void {
+    const request = ++projectsRequest;
+    void api.projects.list().then(
+      (items) => { if (request === projectsRequest && open) projects = items; },
+      () => undefined, // Without the list the filter still shows and clears the preset project.
+    );
+  }
+  const canCreate = $derived($auth.user?.role !== 'viewer');
+  // Pages, settings and apps belong to no project; they stay out of a project's results.
+  const suggestions = $derived([
+    ...localItems(query, $auth.user?.role === 'admin', canCreate, $usageAnalyticsEnabled),
+    ...appItems(apps, query),
+  ].filter(item => selectedTypes.includes(item.kind) && (!projectFilter || item.kind === 'action')));
   const metadataItems = $derived($search.items);
   const items = $derived.by(() => {
     const needle = normalize(query.trim());
@@ -58,9 +149,15 @@
       if (needle && normalize(item.title) === needle) exact.push(item);
       else if (item.kind === 'setting') settings.push(item);
       else if (item.kind === 'action') actions.push(item);
-      else if (item.kind === 'page') pages.push(item);
+      else if (item.kind === 'page' || item.kind === 'app') pages.push(item);
     }
-    return needle ? [...exact, ...pages, ...actions, ...metadataItems, ...settings] : [...actions, ...metadataItems];
+    // Typed text always offers a new conversation unless it is exactly a name. A sentence is more likely a
+    // message than a name: it leads, unless a page matches; other text keeps its matches first.
+    const quick = canCreate && offersQuickChat(query, [...suggestions, ...metadataItems]) ? [quickChatItem(query)] : [];
+    const leading = looksLikeSentence(query) && pages.length === 0;
+    return needle
+      ? [...exact, ...(leading ? quick : []), ...pages, ...actions, ...(leading ? [] : quick), ...metadataItems, ...settings]
+      : [...actions, ...metadataItems];
   });
   const activeIndex = $derived(Math.max(0, items.findIndex((item) => identity(item) === selected)));
   const active = $derived(items[activeIndex]);
@@ -69,24 +166,33 @@
   const activeOption = $derived(active && activeIndex >= start && activeIndex < start + 18 ? `palette-option-${activeIndex}` : undefined);
   const statusText = $derived($search.loading ? 'Searching Cognis…' : $search.error ? 'Search unavailable' : `${items.length} results${$search.cursor ? ', more available' : ''}`);
 
-  export async function show() {
+  export async function show(initialQuery = '') {
     if (!$auth.user || $auth.status !== 'authenticated') return;
-    if (open && !leaving) { input?.focus(); return; }
+    if (open && !leaving) {
+      if (initialQuery) { query = initialQuery; updateQuery(); }
+      input?.focus();
+      return;
+    }
     if (get(overlayStack).length > 0 && !overlay) return;
     if (closeTimer) clearTimeout(closeTimer);
     previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     history.open($auth.user.email);
     hasHistory = history.size > 0; browsingHistory = false; rememberOnClose = true;
-    query = ''; selected = ''; scroll = 0; leaving = false; open = true;
+    query = initialQuery; selected = ''; scroll = 0; leaving = false; open = true;
+    projectFilter = currentProjectContext() ?? '';
     overlay ??= registerOverlay({ kind: 'blocking', blocksChrome: true, root: () => panel ?? null });
-    search.setQuery('', entityTypes);
+    search.setQuery(initialQuery, entityTypes, projectFilter || null);
+    startOffer();
+    offerRouter?.update(initialQuery, currentProjectContext());
+    loadApps();
+    loadProjects();
     await tick();
     input?.focus({ preventScroll: true });
   }
   function close(restore = true, remember = true) {
     if (!open || leaving) return;
     if (remember && rememberOnClose) history.remember(query);
-    search.close(); leaving = true;
+    search.close(); stopOffer(); leaving = true;
     overlay?.unregister(); overlay = null;
     if (restore && previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
     previousFocus = null;
@@ -95,7 +201,8 @@
   function updateQuery() {
     selected = ''; scroll = 0;
     if (results) results.scrollTop = 0;
-    search.setQuery(query, entityTypes);
+    search.setQuery(query, entityTypes, projectFilter || null);
+    offerRouter?.update(query, currentProjectContext());
   }
   function onInput() {
     history.reset(); browsingHistory = false; rememberOnClose = true;
@@ -108,6 +215,11 @@
   function changeTypes(types: PaletteItem['kind'][]) {
     selectedTypes = types;
     updateQuery();
+  }
+  function changeProject(projectId: string) {
+    projectFilter = projectId;
+    updateQuery();
+    input?.focus();
   }
   function select(index: number) {
     const item = items[index];
@@ -125,7 +237,18 @@
     activating = true;
     const launcher = getDashboardLauncher();
     const windowed = shouldOpenWindow(item, launcher, forceRoute);
+    const draft = query.trim();
     close(false);
+    if (item.kind === 'action' && item.id === 'quick-chat') {
+      startChat(draft);
+      activating = false;
+      return;
+    }
+    if (item.kind === 'action' && item.id === 'new-conversation') {
+      openQuickChat();
+      activating = false;
+      return;
+    }
     try {
       if (windowed && launcher && isWindowKind(item.kind)) {
         await launcher.open({ ...item, kind: item.kind });
@@ -144,6 +267,12 @@
   function handleKey(event: KeyboardEvent) {
     if (event.isComposing || event.repeat) return;
     const modifier = event.metaKey || event.ctrlKey;
+    if (isQuickChatShortcut(event) && open && !leaving && isTopOverlay(overlay?.id ?? null)) {
+      // Open the composer with what is typed here.
+      event.preventDefault(); event.stopImmediatePropagation();
+      if (canCreate) { const text = query.trim(); close(false); openQuickChat({ text }); }
+      return;
+    }
     if (modifier && !event.altKey && event.key.toLowerCase() === 'k' && !event.shiftKey) {
       if (get(overlayStack).length > 0 && !isTopOverlay(overlay?.id ?? null)) return;
       event.preventDefault(); event.stopImmediatePropagation();
@@ -174,11 +303,19 @@
       void activate(items[numberedIndex]); return;
     }
     if (event.key === 'Escape') {
-      event.preventDefault(); event.stopImmediatePropagation(); close(); return;
+      event.preventDefault(); event.stopImmediatePropagation();
+      if (agentMenu) { agentMenu = null; input?.focus(); return; }
+      close(); return;
     }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault(); event.stopImmediatePropagation();
       select(Math.max(0, Math.min(items.length - 1, activeIndex + (event.key === 'ArrowDown' ? 1 : -1)))); return;
+    }
+    if (event.key === 'Enter' && modifier && event.shiftKey) {
+      event.preventDefault(); event.stopImmediatePropagation();
+      const text = query.trim();
+      if (text && canCreate) startChat(text);
+      return;
     }
     if (event.key === 'Enter' && (event.target === input || modifier)) {
       event.preventDefault(); event.stopImmediatePropagation(); void activate(active, modifier); return;
@@ -190,6 +327,21 @@
       if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
       else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
     }
+  }
+  const agentName = (item: Agent) => item.display_name ?? item.name;
+  function onAgentMenuKey(event: KeyboardEvent) {
+    if (event.key === 'Escape' && agentMenu) {
+      event.preventDefault(); event.stopPropagation(); agentMenu = null; input?.focus(); return;
+    }
+    if (!agentMenu || !['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+    event.preventDefault();
+    const options = [...panel?.querySelectorAll<HTMLButtonElement>('[data-agent-menu] button') ?? []];
+    const index = options.indexOf(document.activeElement as HTMLButtonElement);
+    const next = event.key === 'ArrowDown' ? (index + 1) % options.length : (index <= 0 ? options.length : index) - 1;
+    options[next]?.focus();
+  }
+  function outsideAgentMenu(event: PointerEvent) {
+    if (agentMenu && event.target instanceof Element && !event.target.closest('[data-agent-menu], [data-agent-chip]')) agentMenu = null;
   }
   function onScroll() {
     if (!results) return;
@@ -210,12 +362,15 @@
     const stopAuth = auth.subscribe((state) => {
       const next = state.status === 'authenticated' ? state.user?.email ?? '' : '';
       if (next !== user) {
-        search.clear(); thumbnails.clear(); close(true, false); user = next;
+        search.clear(); thumbnails.clear(); apps = []; appsRequest++; projects = []; projectsRequest++; projectFilter = '';
+        close(true, false); user = next;
         history.open(next || null); hasHistory = history.size > 0;
         browsingHistory = false; query = '';
       }
     });
     const stopSocket = wsClient.subscribe((event) => {
+      // Access may have changed, also while the socket was away.
+      if ((event.type === 'scope_invalidated' || event.type === 'reconnected') && open) loadApps();
       if (event.type === 'scope_invalidated' && (isMetadataRefreshOnlyScope(event.reason, event.metadata_only) || event.reason === 'event_store_session_invalidated')) search.invalidate();
       else if (['scope_invalidated', 'sidebar_conversation_removed', 'reconnected'].includes(event.type)) search.invalidate(true);
       else if (['conversation_updated', 'sidebar_conversation_upsert'].includes(event.type)) search.invalidate();
@@ -245,7 +400,10 @@
         <div class="search-progress" class:loading={$search.loading}></div>
         <div class="palette-section-heading">
           <span>{query ? 'Search results' : 'Jump back in'}</span>
-          <TypeFilter selected={selectedTypes} onchange={changeTypes} />
+          <div class="palette-filters">
+            <ProjectFilter {projects} selected={projectFilter} onchange={changeProject} />
+            <TypeFilter selected={selectedTypes} onchange={changeTypes} />
+          </div>
         </div>
         <div bind:this={results} class="palette-results" onscroll={onScroll}>
           <div id="palette-results" role="listbox" aria-label="Search results" style={`height:${items.length * 68}px;position:relative;`}>
@@ -276,6 +434,21 @@
                     {#if item.updated_at}<time class="result-updated" datetime={item.updated_at} title={formatAbsoluteTime(item.updated_at)}>Updated {formatRelativeTime(item.updated_at)}</time>{/if}
                   </span>
                 </button>
+                {#if item.id === 'quick-chat'}
+                  <Button variant="ghost" data-testid="palette-offer-agent" data-agent-chip data-palette-filter
+                    class="ml-2 h-[30px] min-h-0 max-w-[150px] shrink-0 gap-1.5 rounded-lg px-1.5 py-0 text-xs font-normal text-muted hover:text-foreground md:min-h-0 md:py-0"
+                    data-open={agentMenu !== null} aria-haspopup="listbox" aria-expanded={agentMenu !== null}
+                    aria-label={offerAgent ? `Agent: ${agentName(offerAgent)}. Change agent` : 'Choose agent'}
+                    disabled={offerAgents.length === 0} onclick={toggleAgentMenu} onkeydown={onAgentMenuKey}>
+                    {#if offerAgent}
+                      <AgentAvatar name={agentName(offerAgent)} avatarUrl={offerAgent.avatar_url} draggable={false} class="h-5 w-5 shrink-0 rounded-full text-xs" />
+                      <span class="min-w-0 truncate">{agentName(offerAgent)}</span>
+                    {:else}
+                      <span class="h-5 w-5 shrink-0 rounded-full bg-raised" aria-hidden="true"></span>
+                    {/if}
+                    <ChevronDown size={12} class="shrink-0" />
+                  </Button>
+                {/if}
                 {#if index < 9}<kbd class="number-hint">{mod.label === '⌘' ? '⌃⇧' : 'Ctrl+Shift+'}{index + 1}</kbd>{/if}
                 {#if item.kind !== 'action'}
                   <a class="redirect-button" href={item.href} aria-label={`Open ${item.title} in ${destinationLabel(item)}`}
@@ -304,21 +477,33 @@
         <div class="palette-footer">
           <div><kbd>↑</kbd><kbd>↓</kbd><span>{browsingHistory ? 'history · → results' : !query.trim() && hasHistory ? 'history / results' : 'navigate'}</span><kbd><CornerDownLeft size={11} /></kbd><span>open</span></div>
           <div class="footer-redirect"><kbd>{mod.label}<CornerDownLeft size={11} /></kbd><span>go to page</span></div>
+          {#if canCreate && query.trim()}<div class="footer-redirect"><kbd>{mod.label}⇧<CornerDownLeft size={11} /></kbd><span>start chat</span></div>{/if}
+          {#if canCreate}<div class="footer-redirect"><kbd>{quickChatShortcutLabel()}</kbd><span>new chat</span></div>{/if}
           {#if hasHistory}<button type="button" class="history-clear" onclick={clearHistory} aria-label="Clear search history">Clear history</button>{/if}
           <Command size={14} strokeWidth={1.5} class="footer-brand" />
         </div>
+        {#if agentMenu}
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div class="agent-menu" data-agent-menu data-palette-filter data-open="true" onkeydown={onAgentMenuKey}
+            style={`top:${agentMenu.top}px;right:${agentMenu.right}px`}>
+            <QuickChatAgentPicker class="max-h-64" testId="palette-offer-agent-picker"
+              suggested={offerChoices.suggested} others={offerChoices.others} onPick={pickOfferAgent} />
+          </div>
+        {/if}
         <span class="sr-only" role="status" aria-live="polite">{statusText}</span>
       </div>
     </div>
   </div>
 {/if}
 
+<svelte:window onpointerdown={outsideAgentMenu} />
+
 <style>
   /* Keep the standard filter last: the production minifier coalesces aliases. */
   .palette-layer{--foreground:rgb(var(--color-foreground));--muted:rgb(var(--color-muted));--separator:rgb(var(--color-separator));--elevated:rgb(var(--color-elevated));--accent:rgb(var(--color-accent));position:fixed;inset:0;z-index:200;color:var(--foreground);-webkit-backdrop-filter:blur(9px);backdrop-filter:blur(9px);}
   .palette-backdrop{position:absolute;inset:0;width:100%;height:100%;background:rgb(3 6 14 / .38);animation:veil-in .14s ease-out both;}
-  .palette-position{position:absolute;inset:0;display:flex;justify-content:center;align-items:flex-start;padding:clamp(48px,15vh,180px) max(16px,env(safe-area-inset-right)) 24px max(16px,env(safe-area-inset-left));pointer-events:none;}
-  .palette-panel{pointer-events:auto;display:flex;flex-direction:column;width:680px;max-width:100%;max-height:min(650px,75dvh);border:1px solid color-mix(in srgb,var(--foreground) 18%,transparent);border-radius:20px;background:var(--elevated);box-shadow:0 30px 100px #0006,0 4px 16px #0003,inset 0 1px 0 color-mix(in srgb,var(--foreground) 7%,transparent);animation:palette-in .15s cubic-bezier(.16,1,.3,1) both;}
+  .palette-position{position:absolute;inset:0;display:flex;justify-content:center;align-items:flex-start;padding:var(--spotlight-top) max(16px,env(safe-area-inset-right)) 24px max(16px,env(safe-area-inset-left));pointer-events:none;}
+  .palette-panel{pointer-events:auto;display:flex;flex-direction:column;width:var(--spotlight-width);max-width:100%;max-height:min(650px,75dvh);border:1px solid color-mix(in srgb,var(--foreground) 18%,transparent);border-radius:20px;background:var(--elevated);box-shadow:0 30px 100px #0006,0 4px 16px #0003,inset 0 1px 0 color-mix(in srgb,var(--foreground) 7%,transparent);animation:palette-in .15s cubic-bezier(.16,1,.3,1) both;}
   .leaving{pointer-events:none;}
   .leaving .palette-panel{animation:palette-out .09s ease-in both;}
   .leaving .palette-backdrop{animation:veil-out .09s ease-in both;}
@@ -329,6 +514,7 @@
   .escape-key{border:1px solid var(--separator);border-radius:6px;padding:2px 5px;font-size:10px;line-height:16px;color:var(--muted);}
   .search-progress{height:1px;background:var(--separator);position:relative;overflow:hidden;flex:none;}
   .search-progress.loading::after{content:'';position:absolute;inset:0;width:35%;background:var(--accent);animation:search-progress 1.1s ease-in-out infinite;}
+  .palette-filters{display:flex;align-items:center;gap:4px;min-width:0;}
   .palette-section-heading{display:flex;justify-content:space-between;align-items:center;padding:17px 23px 9px;font-size:10px;font-weight:600;letter-spacing:.09em;text-transform:uppercase;color:var(--muted);flex:none;}
   .palette-results{min-height:90px;max-height:440px;overflow:auto;overscroll-behavior:contain;padding:0 10px 8px;scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--foreground) 16%,transparent) transparent;}
   .palette-option{position:absolute;left:0;right:0;top:0;height:64px;display:flex;align-items:center;border:1px solid transparent;border-radius:11px;transition:background .075s ease;}
@@ -344,6 +530,7 @@
   .separator{opacity:.45;}
   .number-hint{font-size:10px;color:var(--muted);opacity:.45;letter-spacing:.03em;margin:0 3px 0 8px;white-space:nowrap;}
   .selected .number-hint{opacity:.85;}
+  .agent-menu{position:fixed;z-index:5;width:240px;padding:5px;border:1px solid color-mix(in srgb,var(--foreground) 18%,transparent);border-radius:12px;background:var(--elevated);box-shadow:0 12px 32px #0004;}
   .redirect-button{display:flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:6px;margin:0 8px 0 3px;color:var(--muted);opacity:.45;}
   .selected .redirect-button,.redirect-button:focus-visible{opacity:1;}
   .redirect-button:hover{background:color-mix(in srgb,var(--foreground) 9%,transparent);color:var(--foreground);}
@@ -363,7 +550,7 @@
   @keyframes veil-in{from{opacity:0}to{opacity:1}}
   @keyframes veil-out{to{opacity:0}}
   @keyframes search-progress{from{transform:translateX(-110%)}to{transform:translateX(400%)}}
-  @media(max-width:600px){.palette-position{padding-top:max(32px,env(safe-area-inset-top));}.palette-panel{border-radius:16px;max-height:calc(100dvh - 70px);}.palette-input-row{padding:18px;gap:12px}input{font-size:20px}.footer-redirect{display:none!important}.palette-footer{padding:12px 16px}.number-hint{display:none}}
+  @media(max-width:600px){.palette-panel{border-radius:16px;max-height:calc(100dvh - 70px);}.palette-input-row{padding:18px;gap:12px}input{font-size:20px}.footer-redirect{display:none!important}.palette-footer{padding:12px 16px}.number-hint{display:none}}
   @media(prefers-reduced-motion:reduce){*,*::after{animation:none!important;transition:none!important}}
   @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.palette-layer{-webkit-backdrop-filter:none;backdrop-filter:none}.palette-backdrop{background:rgb(3 6 14 / .65)}}
 </style>

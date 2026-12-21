@@ -74,6 +74,18 @@ export interface UserDisplayPreferences {
   conversation_sidebar_sections: boolean;
   conversation_project_badge?: 'name' | 'icon' | 'monochrome' | 'hidden';
   conversation_sidebar_dense: boolean;
+  /** Agents and apps kept in the dashboard dock, in order: `agent:<id>` or `app:<id>`. */
+  dock_pins: string[];
+  /** Dashboard notices the person dismissed or snoozed, by notice key (`<kind>:<issue id>`). */
+  dismissed_notices: Record<string, DismissedNotice>;
+}
+
+/** A notice stays hidden while its severity is at or below `level`, and for a snooze until `until`. */
+export interface DismissedNotice {
+  level: 'critical' | 'warning' | 'info';
+  until: string | null;
+  /** When the server stored it; absent on a choice the page has not yet had confirmed. */
+  at?: string | null;
 }
 
 export interface UserChatPreferences {
@@ -223,6 +235,8 @@ export interface DashboardIssue {
   dismiss_token?: string | null;
   task_id?: string | null;
   task_retry_available?: boolean;
+  /** The key a dismissal of this notice is stored under; the server names its own, the page its own. */
+  notice_key?: string;
 }
 
 export interface DashboardIssuesSummary {
@@ -376,6 +390,9 @@ export interface Conversation {
     project_assignable?: boolean;
     title: string | null;
     title_source: string;
+    /** Topic icon as `lucide:<name>` from the conversation icon allowlist. */
+    icon?: string | null;
+    icon_source?: 'unset' | 'cognis' | 'manual';
     context: ConversationContext;
     active_session_id: string | null;
     active_executor_id: string | null;
@@ -568,6 +585,14 @@ export interface LastOpenedConversationCandidate {
   agent_id?: string | null;
   agent_profile_id?: string | null;
   context_type?: string | null;
+}
+
+/** The agent suggested for a new conversation (`POST /api/v1/conversations/route`). */
+export interface ConversationAgentRoute {
+  agent_id: string;
+  confidence: number | null;
+  reason: string;
+  alternatives: { agent_id: string; confidence: number | null }[];
 }
 
 export interface ConversationTitleSuggestion {
@@ -2831,6 +2856,8 @@ export interface Task {
   created_by_agent_id: string | null;
   source_type: string;
   source_ref: string | null;
+  origin?: WorkOrigin | null;
+  external?: WorkExternal | null;
   delivery: TaskDelivery;
   on_finish_instructions?: string | null;
   completion_mode_family: CompletionModeFamily;
@@ -4548,6 +4575,41 @@ export interface WebSocketWorkInvalidatedEvent {
   work_scope_key: string;
 }
 
+/** Work items (`cognis/core/work_items.py`, docs/specs/work-items.md). */
+export type WorkItemState = 'queued' | 'running' | 'waiting_for_you' | 'paused' | 'done' | 'failed' | 'cancelled';
+export type WorkItemAction = 'answer' | 'approve' | 'deny' | 'retry' | 'cancel' | 'open' | 'send';
+export type WorkOriginType = 'app' | 'document' | 'chat' | 'schedule' | 'task' | 'api';
+/** Where a task started (`cognis/models/task.py` WorkOrigin), stamped by the server. */
+export interface WorkOrigin { type: WorkOriginType; id: string | null; anchor: string | null }
+/** The external item (a PR, an issue, a ledger row) a piece of work is about. */
+export interface WorkExternal { system: string; key: string; url: string | null; title: string | null }
+export interface WorkItemOrigin { type: WorkOriginType; id: string | null; label?: string | null; anchor: string | null }
+export interface WorkItem {
+  id: string;
+  kind: 'task' | 'conversation';
+  title: string;
+  agent_id: string | null;
+  project_id: string | null;
+  origin: WorkItemOrigin | null;
+  external: WorkExternal | null;
+  state: WorkItemState;
+  waiting: { kind: 'question' | 'gate' | 'approval' | 'credential'; prompt: string | null; options: string[]; since: string | null } | null;
+  step: { name: string; index: number; count: number } | null;
+  last_result: { summary: string | null; deliverable_id: string | null; at: string | null } | null;
+  failure: { reason: string | null; at: string | null } | null;
+  open_url: string;
+  started_at: string | null;
+  updated_at: string;
+  actions: WorkItemAction[];
+}
+export interface WorkItemList { items: WorkItem[]; next_cursor: string | null; revision: number }
+export interface WorkItemQuery {
+  origin_type?: WorkOriginType; origin_id?: string; origin_anchor?: string; external_key?: string;
+  state?: WorkItemState | WorkItemState[]; project_id?: string; agent_id?: string; limit?: number;
+}
+/** One action's input; an inline answer names an option label (`option`) and/or text (`note`). */
+export interface WorkItemActionInput { answers?: QuestionSetAnswer[]; option?: string; note?: string; instruction?: string }
+
 export interface WebSocketSessionRecoveredEvent {
   type: 'session_recovered';
   conversation_id?: string;
@@ -4912,6 +4974,7 @@ export type CognisWebSocketEvent =
   | { type: 'document_changed'; view_id: string; lineage_id: string; head_id: string | null; heads: Record<string, string | null>; unavailable?: boolean }
   | WebSocketExecutorMonitorEvent
   | { type: 'inbox_changed' }
+  | { type: 'preferences_changed' }
   | ({ type: 'recording_updated' } & RecordingUpdatedEvent)
   | WebSocketAuthenticatedEvent
   | WebSocketChunkEvent
@@ -5009,11 +5072,11 @@ export type PackageConfigurationStatus = 'active' | 'needs_attention' | 'removed
 export type PackageHealthStatus = 'ok' | 'warning' | 'error';
 export type PackageHealthSeverity = 'warning' | 'error';
 export type PackageHealthCode =
-  | 'apply_failed' | 'resource_missing' | 'schedule_disabled' | 'task_failed' | 'task_waiting';
+  | 'apply_failed' | 'resource_missing' | 'schedule_disabled' | 'task_failed' | 'task_waiting' | 'needs_owner_approval';
 export type PackagePlanStatus =
   | 'pending' | 'applying' | 'applied' | 'failed' | 'stale' | 'interrupted' | 'discarded' | 'expired';
 export type PackagePlanAction = 'configure' | 'adopt' | 'remove';
-export type PackageOperationAction = 'create' | 'update' | 'delete' | 'adopt' | 'kept' | 'noop';
+export type PackageOperationAction = 'create' | 'update' | 'delete' | 'adopt' | 'kept' | 'noop' | 'trash';
 export type PackageOperationRisk = 'deletes' | 'runs_code' | 'grants_access';
 export type PackageOperationStatus = 'running' | 'done' | 'failed';
 
@@ -5041,6 +5104,7 @@ export type PackageSchemaType = 'object' | 'array' | 'string' | 'integer' | 'num
 
 /** The config schema subset of the contract, with the Cognis `x-cognis*` extensions. */
 export interface PackageConfigSchema {
+  'x-cognis-readers'?: Record<string, {builtin?:string; requires?:string; mcp_tool?:string; server?:string; package?:string; urls?:string}>;
   type?: PackageSchemaType | PackageSchemaType[];
   title?: string;
   description?: string;
@@ -5094,6 +5158,59 @@ export interface PackageEntryRef {
   title: string | null;
 }
 
+/** The app a chat link names: what its chip shows. */
+export interface AppLinkTarget {
+  configuration_id: string;
+  package_id: string;
+  title: string;
+  app: PackageAppInfo | null;
+  icon_url: string | null;
+  entry: PackageEntryRef | null;
+}
+
+/** The current revision of a linked document the reader may open. */
+export interface LinkPreviewDocument {
+  kind: 'deliverable' | 'artifact';
+  id: string;
+  lineage_id: string;
+  title: string;
+  format: string;
+  icon: DeliverableIcon | null;
+}
+
+export type LinkPreviewObjectKind = 'conversation' | 'managed_conversation' | 'session' | 'task' | 'schedule'
+  | 'project' | 'step_run' | 'workflow' | 'draft';
+
+/** A linked conversation, task, schedule or other object the reader may open. */
+export interface LinkPreviewObject {
+  kind: LinkPreviewObjectKind;
+  id: string;
+  title: string;
+  /** The object's own state word (`running`, `failed`, `paused`); null when it is unremarkable. */
+  status: string | null;
+  agent: { agent_id: string; name: string; avatar_url: string | null } | null;
+  /** What a step run belongs to. */
+  parent_title: string | null;
+  next_run_at: string | null;
+  timezone: string | null;
+  /** A conversation's topic icon (`lucide:<name>`), if it has one. */
+  icon: string | null;
+  /** The conversation is an agent's main chat, which has no topic. */
+  agent_main_chat: boolean;
+}
+
+/** What one Cognis link or bare ID in a message shows; unavailable for unknown, deleted and unreadable targets. */
+export interface LinkPreviewItem {
+  link: string;
+  available: boolean;
+  kind: 'app' | 'document' | LinkPreviewObjectKind | null;
+  /** Null for an available target with no page of its own (an agent's private draft). */
+  open_href: string | null;
+  app: AppLinkTarget | null;
+  document: LinkPreviewDocument | null;
+  object?: LinkPreviewObject | null;
+}
+
 export interface PackageConfigurationSummary {
   id: string;
   package_id: string;
@@ -5108,16 +5225,25 @@ export interface PackageConfigurationSummary {
   entry: PackageEntryRef | null;
   /** How many items need the owner; null when the package reports none. */
   badge: number | null;
+  /** The app's own one-line status for the dashboard; none (or missing on older backends) when it has no fresh line. */
+  status_line?: PackageStatusLine | null;
   updated_at: string;
   /** The worst severity of the configuration's health issues, or ok. */
   health_status: PackageHealthStatus;
   health_issue_count: number;
+  needs_owner_approval: boolean;
   /** The project of a project app (null for a personal one), its owner, and whether the caller may change it. */
   project_id: string | null;
   owner_email: string;
   /** The owner's name as people know them; null for an account without one. */
   owner_name: string | null;
   can_manage: boolean;
+}
+
+export interface PackageStatusLine {
+  text: string;
+  tone: 'neutral' | 'attention';
+  updated_at: string;
 }
 
 export type StoreCategoryId =
@@ -5439,7 +5565,7 @@ export interface PackagePlanOperation {
   payload: Record<string, unknown>;
   diff: PackageDiffEntry[] | null;
   risk: PackageOperationRisk | null;
-  /** A machine code: `unselected`, `changed_locally`, `detached`, `in_use`, `gone`, `repair_provenance`, `created`, `upgraded`, `observed`. */
+  /** A machine code: `unselected`, `changed_locally`, `detached`, `in_use`, `gone`, `repair_provenance`, `created`, `upgraded`, `observed`, `in_place` (an existing object adopted as it is). */
   detail: string | null;
 }
 
@@ -5485,6 +5611,72 @@ export interface PackagePlanResult {
   operation_results: PackageOperationResult[];
 }
 
+export type PackageAdoptedKind = 'rich_document' | 'data_artifact' | 'workflow' | 'schedule';
+
+/** One of the person's objects an app made from a document adopts as it is, may adopt, or leaves out. */
+export interface PackageAppObject {
+  kind: PackageAdoptedKind;
+  id: string;
+  title: string;
+  /** Why it belongs to the app, or why it stays out. */
+  reason: string;
+}
+
+/** Make an app from one of the person's Rich documents; `include` adds offered writers, `exclude` drops found ones. */
+export interface PackageMakeAppRequest {
+  document_id: string;
+  include?: string[];
+  exclude?: string[];
+  /** The app's icon instead of the document's: a picture (img_/art_) or a Lucide name. */
+  icon?: string | null;
+}
+
+/** What making an app from a document adopts; nothing is written to preview it. */
+export interface PackageMakeAppPreview {
+  document_id: string;
+  name: string;
+  package_id: string;
+  version: string;
+  project_id: string | null;
+  /** The app the document already is; making it again gives a new version. */
+  configuration_id: string | null;
+  summary: string;
+  adopts: PackageAppObject[];
+  /** Workflows and schedules that only mention the data: left out unless included. */
+  optional: PackageAppObject[];
+  left_out: PackageAppObject[];
+}
+
+export interface PackageMakeAppResult extends PackageMakeAppPreview {
+  source_artifact_id: string;
+  plan: PackagePlan;
+}
+
+/** Release the next version of one of the person's own apps: an archive, or files over its source. */
+export interface PackageReleaseRequest {
+  package_id: string;
+  source_artifact_id?: string | null;
+  files?: Record<string, string | null> | null;
+  version?: string | null;
+}
+
+export interface PackageReleasePlan {
+  configuration_id: string;
+  plan: PackagePlan | null;
+  error: string | null;
+  message: string | null;
+}
+
+/** A released version and one plan per setup; none is applied. */
+export interface PackageReleaseResult {
+  package_id: string;
+  version: string;
+  release_digest: string;
+  source_artifact_id: string;
+  waiting_for_ok: boolean;
+  plans: PackageReleasePlan[];
+}
+
 export interface PackagePlanRequest {
   package_id: string;
   configuration_id?: string;
@@ -5494,6 +5686,8 @@ export interface PackagePlanRequest {
   config?: Record<string, unknown>;
   /** Adopt inputs by name, plus `select` (slot to schedule id) after `adopt_ambiguous`. */
   adopt?: { select?: Record<string, string> } & Record<string, string | Record<string, string> | undefined>;
+  /** Remove only: also move the app's documents, data and pictures to Trash. */
+  trash_data?: boolean;
 }
 
 /** A schedule that could fill an adopt slot (`details.candidates` of `adopt_ambiguous`). */

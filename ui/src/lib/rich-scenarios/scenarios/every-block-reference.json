@@ -82,6 +82,11 @@
             ]
           },
           {
+            "type": "action_history",
+            "title": "Recent treat decisions",
+            "limit": 5
+          },
+          {
             "type": "metric",
             "label": "Door-opening response",
             "value": "0.4s",
@@ -301,6 +306,39 @@
                {"label": "Temperature", "value": "96 °C"}
              ]
            },
+          {
+            "type": "quiz",
+            "id": "cat-facts",
+            "title": "Cat facts check",
+            "questions": [
+              {
+                "id": "sleep",
+                "kind": "single",
+                "prompt": "How long does an adult cat usually sleep each day?",
+                "options": [
+                  {"id": "short", "label": "About 4 hours"},
+                  {"id": "long", "label": "About 15 hours"}
+                ],
+                "solution": {"answer": "long", "explanation": "Most adult cats sleep 12 to 16 hours a day."}
+              },
+              {
+                "id": "morning",
+                "kind": "ordering",
+                "prompt": "Put the morning routine in order.",
+                "options": [
+                  {"id": "breakfast", "label": "Breakfast"},
+                  {"id": "wake", "label": "Wake the human"}
+                ],
+                "solution": {"answer": ["wake", "breakfast"], "explanation": "Breakfast needs an awake human."}
+              }
+            ]
+          },
+          {
+            "type": "model",
+            "version": 1,
+            "title": "Heated cat bed circuit",
+            "parameters": {"name": "circuit", "voltage": 6, "resistance": 6}
+          },
           {
             "type": "day_agenda",
             "eyebrow": "Thursday, July 16",

@@ -7,7 +7,14 @@
   const state = live?.state;
   const filterParams = live?.filterParams;
   $: names = $filterParams ?? [];
-  $: dirty = $state?.defaults && $state.result && names.some(name =>
+  $: sole = names.length === 1 ? $state?.definitions[names[0]] : undefined;
+  $: onlyDay = sole?.type === 'date_range' && sole.max_span_days === 1;
+  // Navigation params (the shown day, the focused person) are never saved as defaults.
+  $: savable = names.filter(name => {
+    const definition = $state?.definitions[name];
+    return !(definition && 'transient' in definition && definition.transient);
+  });
+  $: dirty = $state?.defaults && $state.result && savable.some(name =>
     JSON.stringify($state?.result?.params[name]) !== JSON.stringify($state?.defaults?.[name]));
   let buttonModule: Promise<typeof import('../ui/Button.svelte')> | undefined;
   $: showSave = live && $state?.canEdit && dirty && saveDefaults;
@@ -25,7 +32,7 @@
   }).length : 0;
 </script>
 
-<details class="rich-filter-group" open={!$isRichPhoneViewport || expanded}
+<details class="rich-filter-group" class:inline-day={onlyDay} open={onlyDay || !$isRichPhoneViewport || expanded}
   on:toggle={event => { if ($isRichPhoneViewport) expanded = event.currentTarget.open; }}>
   <summary><SlidersHorizontal aria-hidden="true" /><span>Filters</span>{#if activeCount}<span class="filter-count" aria-label={`${activeCount} active filters`}>{activeCount}</span>{/if}</summary>
   <div class="filter-controls"><slot /></div>
@@ -34,7 +41,7 @@
       {#if module}
         <svelte:component this={module.default} variant="secondary" size="sm"
           disabled={$state.savingDefaults || $state.loading || $state.invalid.length > 0}
-          onclick={() => live.saveDefaults(names)}>{$state.savingDefaults ? 'Saving defaults…' : 'Save filters as defaults'}</svelte:component>
+          onclick={() => live.saveDefaults(savable)}>{$state.savingDefaults ? 'Saving defaults…' : 'Save filters as defaults'}</svelte:component>
       {/if}
     {:catch}
       <p role="alert">The save-defaults control could not load. Reload the page to retry.</p>
@@ -49,6 +56,7 @@
   .filter-controls :global(.rich-block-anchor) { flex: 0 1 auto; width: auto; min-width: 0; max-width: 100%; }
   summary { display: none; cursor: pointer; font-family: var(--rich-font-ui); font-weight: 600; }
   summary::-webkit-details-marker { display: none; }
+  .inline-day > summary { display: none; }
   summary :global(svg) { width: 1.125rem; height: 1.125rem; flex: none; }
   .filter-count {
     min-width: 1.375rem; padding: .125rem .375rem; border-radius: 999px; text-align: center;

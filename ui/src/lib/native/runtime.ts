@@ -1,9 +1,6 @@
 import { get } from 'svelte/store';
 import { auth } from '$lib/stores/auth';
 import { wsClient, wsState } from '$lib/ws/client';
-import { conversationWorkspace, retainedConversationId } from '$lib/dashboard/conversation-workspace';
-import { pinnedAgents, pinnedConversations, pinnedBackgroundWork } from '$lib/dashboard/conversation-workspace-runtime';
-import { conversationActivityState } from '$lib/conversation-activity';
 import { isNativeHost, isNativeRoute, nativeConfiguration, nativeComposerFocus, postNative, receiveNativeVisibility } from './host';
 import { installResidentNotifications } from './notifications';
 import { receiveNotificationStatus } from './notification-status';
@@ -21,15 +18,27 @@ export function installNativeRuntime(navigate: (path: string) => Promise<unknown
   let owner: string | null | undefined;
   let epoch = 0;
   let lastAppearance = '';
+  // The app colour the last appearance painted, and the colour the title bar has now.
+  let appColour = '';
+  let lastTop = '';
   const appearance = () => {
     const style = getComputedStyle(document.documentElement);
     const background = style.getPropertyValue('--app-chrome-bg').trim();
-    if (!/^#[0-9a-f]{6}$/i.test(background)) return;
-    const theme = style.colorScheme.includes('dark') ? 'dark' : 'light';
-    const key = document.documentElement.dataset.themeFamily + theme + background;
-    if (lastAppearance !== key) {
-      lastAppearance = key;
-      postNative('appearance', { theme, background });
+    if (/^#[0-9a-f]{6}$/i.test(background)) {
+      const theme = style.colorScheme.includes('dark') ? 'dark' : 'light';
+      const key = document.documentElement.dataset.themeFamily + theme + background;
+      if (lastAppearance !== key) {
+        lastAppearance = key;
+        appColour = lastTop = background.toLowerCase();
+        postNative('appearance', { theme, background });
+      }
+    }
+    // The title bar takes the colour an open app band paints at its top edge (reader-chrome.ts), else the app colour.
+    const band = style.getPropertyValue('--app-top-chrome-bg').trim().toLowerCase();
+    const top = /^#[0-9a-f]{6}$/.test(band) ? band : appColour;
+    if (top && lastTop !== top) {
+      lastTop = top;
+      postNative('top-chrome', { background: top });
     }
   };
   const publish = () => {
@@ -38,45 +47,12 @@ export function installNativeRuntime(navigate: (path: string) => Promise<unknown
     const state = get(auth);
     const email = state.status === 'authenticated' ? state.user?.email ?? null : null;
     if (owner !== email) { owner = email; epoch++; }
-    const workspace = conversationWorkspace.snapshot();
-    const candidates = [
-      ...workspace.entries.map((entry) => ({
-        id: retainedConversationId(entry.window), agentId: entry.window.agentId, title: entry.window.title
-      })),
-      ...workspace.agents.map((agent) => ({
-        id: agent.homeConversationId, agentId: agent.agentId, title: ''
-      }))
-    ];
-    const seen = new Set<string>();
-    const pins = email && workspace.owner === email ? candidates.flatMap((entry) => {
-      const id = entry.id;
-      // Unresolved agent shortcuts must not silently create a conversation.
-      if (!id || seen.has(id)) return [];
-      const conversation = get(pinnedConversations)[id];
-      const agentId = conversation?.agent_id ?? entry.agentId;
-      if (!agentId) return [];
-      seen.add(id);
-      const agent = get(pinnedAgents).find((item) => item.agent_id === agentId);
-      const activity = conversationActivityState(conversation ?? null, {
-        backgroundWork: get(pinnedBackgroundWork)
-      });
-      return [{
-        conversationId: id, agentId,
-        title: (entry.title || conversation?.title || agent?.name || 'Conversation').slice(0, 160),
-        agentName: (agent?.name || 'Agent').slice(0, 80),
-        attention: activity.error ? 'error' : activity.attention ? 'attention'
-          : activity.active || activity.background ? 'active' : activity.unread ? 'unread' : 'idle'
-      }];
-    }) : [];
     postNative('snapshot', {
-      epoch, authenticated: Boolean(email), connection: get(wsState).status, pins,
+      epoch, authenticated: Boolean(email), connection: get(wsState).status,
       agents: email ? get(nativeAgents).map((agent) => ({
         agentId: agent.agent_id, name: (agent.display_name || agent.name).replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 80)
       })) : [],
-      panelTargets: {
-        ready: Boolean(email) && get(nativeAgentsReady) && workspace.owner === email,
-        pinnedAgents: email ? workspace.agents.map((agent) => agent.agentId) : [],
-      },
+      agentsReady: Boolean(email) && get(nativeAgentsReady),
     });
     appearance();
   };
@@ -89,12 +65,10 @@ export function installNativeRuntime(navigate: (path: string) => Promise<unknown
       if (owner !== email) {
         owner = email; epoch++;
         // Do not coalesce away a logout/account transition before clearing native panels.
-        postNative('snapshot', { epoch, authenticated: false, connection: 'idle', pins: [], agents: [] });
+        postNative('snapshot', { epoch, authenticated: false, connection: 'idle', agents: [], agentsReady: false });
       }
       schedule();
-    }), wsState.subscribe(schedule), conversationWorkspace.subscribe(schedule),
-    pinnedAgents.subscribe(schedule), pinnedConversations.subscribe(schedule),
-     pinnedBackgroundWork.subscribe(schedule), nativeAgents.subscribe(schedule), nativeAgentsReady.subscribe(schedule)
+    }), wsState.subscribe(schedule), nativeAgents.subscribe(schedule), nativeAgentsReady.subscribe(schedule)
   ];
   window.__cognisNativeReceive = (value: unknown) => {
     if (!value || typeof value !== 'object') return;
@@ -115,14 +89,6 @@ export function installNativeRuntime(navigate: (path: string) => Promise<unknown
       receiveNotificationStatus(command);
     } else if (command.type === 'resume') {
       if (get(auth).status === 'authenticated' && !get(auth).offline) wsClient.reconnectNow();
-    } else if (command.type === 'workspace' || command.type === 'workspace-reset') {
-      window.dispatchEvent(new CustomEvent('cognis-workspace', {
-        detail: command.type === 'workspace-reset' ? null : command.frame
-      }));
-    } else if (command.type === 'rail-state') {
-      window.dispatchEvent(new CustomEvent('cognis-rail', { detail: command }));
-    } else if (command.type === 'rail-tuck') {
-      window.dispatchEvent(new Event('cognis-rail-tuck'));
     } else if (command.type === 'navigate' && isNativeRoute(command.path)) {
       void navigate(command.path);
     }

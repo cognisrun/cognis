@@ -7,7 +7,7 @@ import contextlib
 import inspect
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
@@ -288,6 +288,125 @@ class BackgroundDirectTurnFence:
     ) -> None:
         """Fence child settlement without modifying the parent tool journal."""
         await self.assert_current()
+
+
+@dataclass
+class JoinedDirectTurnFence:
+    """Fence a joined delegate child, which may outlive its parent's wait.
+
+    While the parent waits, the child shares the parent's fence and recovery
+    journal. When the parent yields the wait and continues its turn, ``detach``
+    makes the child background work under ``BackgroundDirectTurnFence`` rules:
+    the parent's successful completion no longer ends it, and it no longer
+    writes the parent's recovery phase. Calls journaled before the detach stay
+    on the parent's record until that turn settles; their dispatch bindings
+    keep updating it while the parent holds its fence, so restart recovery sees
+    their real delivery state and settles them from the child's canonical
+    history. A child session rotation already committing with the parent's
+    lease when the parent yields and settles fails as lost ownership.
+    """
+
+    parent: DirectTurnExecutionFence
+    background: BackgroundDirectTurnFence | None = None
+    journaled_call_ids: set[str] = field(default_factory=set)
+
+    def detach(self) -> None:
+        """Continue as background work; the parent turn no longer waits."""
+        if self.background is None:
+            self.background = BackgroundDirectTurnFence(self.parent)
+
+    @property
+    def lease(self) -> Lease | None:
+        """The waiting parent's lease; a detached child holds none."""
+        return self.parent.lease if self.background is None else None
+
+    async def _on_parent(
+        self,
+        operation: Callable[[], Awaitable[None]],
+        *,
+        session: AsyncSession | None = None,
+        journaled: bool = False,
+    ) -> None:
+        """Run a parent-fenced operation, or judge the child as background work.
+
+        An operation that started while joined fails with a lost fence when the
+        parent yields and settles meanwhile; it is judged again as background
+        work instead of failing the child. ``journaled`` operations update the
+        parent's record also after the detach, while the parent holds its fence.
+        """
+        if self.background is None or journaled:
+            try:
+                await operation()
+                return
+            except StaleDirectTurnOwner:
+                if self.background is None:
+                    raise
+        assert self.background is not None
+        await self.background.assert_current(session)
+
+    async def assert_current(self, session: AsyncSession | None = None) -> None:
+        await self._on_parent(lambda: self.parent.assert_current(session), session=session)
+
+    async def checkpoint(self, phase: str, **metadata: Any) -> None:
+        await self._on_parent(lambda: self.parent.checkpoint(phase, **metadata))
+
+    async def record_tool_dispatch(
+        self,
+        *,
+        session_id: str,
+        turn_id: str | None,
+        descriptors: list[dict[str, Any]],
+    ) -> None:
+        async def journal() -> None:
+            await self.parent.record_tool_dispatch(
+                session_id=session_id, turn_id=turn_id, descriptors=descriptors
+            )
+            self.journaled_call_ids.update(str(descriptor["call_id"]) for descriptor in descriptors)
+
+        await self._on_parent(journal)
+
+    async def complete_tool_dispatch(
+        self,
+        *,
+        session_id: str,
+        turn_id: str | None,
+        call_ids: list[str],
+    ) -> None:
+        await self._on_parent(
+            lambda: self.parent.complete_tool_dispatch(
+                session_id=session_id, turn_id=turn_id, call_ids=call_ids
+            )
+        )
+        self.journaled_call_ids.difference_update(call_ids)
+
+    async def bind_tool_dispatch(
+        self,
+        call_id: str,
+        executor_id: str,
+        executor_instance_id: str | None,
+        *,
+        session_id: str,
+        turn_id: str | None,
+        dispatch_state: Literal["dispatching", "sent"],
+        executor_retry_attempt: int = 0,
+    ) -> None:
+        if self.background is not None and call_id not in self.journaled_call_ids:
+            # A background dispatch has no parent journal entry to bind.
+            if dispatch_state == "dispatching":
+                await self.background.assert_current()
+            return
+        await self._on_parent(
+            lambda: self.parent.bind_tool_dispatch(
+                call_id,
+                executor_id,
+                executor_instance_id,
+                session_id=session_id,
+                turn_id=turn_id,
+                dispatch_state=dispatch_state,
+                executor_retry_attempt=executor_retry_attempt,
+            ),
+            journaled=True,
+        )
 
 
 ExecuteClaimedTurn = Callable[

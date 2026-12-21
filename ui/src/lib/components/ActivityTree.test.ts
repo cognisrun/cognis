@@ -2,7 +2,6 @@ import { fireEvent, render, screen } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import ActivityTree from './ActivityTree.svelte';
 import type { WorkstreamRef } from '$lib/chat-v2/types';
-import { traverseInspectorSession, type InspectorTraversalState } from '$lib/inspectorTreeNavigation';
 
 function node(key: string, parent_key: string | null, state: 'ongoing' | 'active' | 'closed', files = 2): WorkstreamRef {
   return {
@@ -508,43 +507,18 @@ describe('ActivityTree', () => {
     unmountIdle();
   });
 
-  it('dismisses an overlay drawer while keeping the Work tab and child scope synchronized', async () => {
-    let state: InspectorTraversalState = {
-      drawerOpen: true,
-      activeTab: 'work',
-      presentation: 'overlay',
-      focusedSessionId: 'session-a',
-      middleSessionId: 'session-a',
-      workSessionId: 'session-a',
-    };
+  it('opens a sibling of the focused session', async () => {
+    const opened: string[] = [];
     const root = node('root', null, 'ongoing');
     const sessionA = node('a', 'root', 'closed');
     const sessionB = node('b', 'root', 'closed');
     render(ActivityTree, {
       nodes: [root, sessionA, sessionB],
       focusedSessionId: 'session-a',
-      onViewSession: (sessionId: string) => {
-        state = traverseInspectorSession(state, sessionId);
-      },
+      onViewSession: (sessionId: string) => { opened.push(sessionId); },
     });
     // root auto-expands because the focused session is its descendant.
     await fireEvent.click(screen.getByRole('button', { name: 'View session b' }));
-    expect(state).toMatchObject({
-      drawerOpen: false,
-      activeTab: 'work',
-      presentation: 'closed',
-      focusedSessionId: 'session-b',
-      middleSessionId: 'session-b',
-      workSessionId: 'session-b',
-    });
-    state = traverseInspectorSession(state, 'session-a');
-    expect(state).toMatchObject({
-      drawerOpen: false,
-      activeTab: 'work',
-      presentation: 'closed',
-      focusedSessionId: 'session-a',
-      middleSessionId: 'session-a',
-      workSessionId: 'session-a',
-    });
+    expect(opened).toEqual(['session-b']);
   });
 });

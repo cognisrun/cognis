@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -214,6 +215,31 @@ async def test_search_pushes_domain_filter_into_upstream_query() -> None:
     assert params["q"] == "site:github.com pallets flask"
     assert "categories" not in params
     assert "pallets/flask" in result.output
+
+
+@pytest.mark.asyncio
+async def test_news_day_recovers_dated_articles_from_engines_without_time_filters() -> None:
+    backend = SearxngBackend(base_url="http://localhost:8888")
+    now = datetime.now(UTC)
+    backend._request = AsyncMock(
+        side_effect=[
+            {"results": [{"title": "Undated", "url": "https://example.org/unknown"}]},
+            {
+                "results": [
+                    {
+                        "title": f"Report {hours}",
+                        "url": f"https://example.org/{hours}",
+                        "publishedDate": (now - timedelta(hours=hours)).isoformat(),
+                    }
+                    for hours in (30, 2, -3)
+                ]
+            },
+        ]
+    )
+    result = await backend.search("report", options={"search_mode": "news", "time_range": "day"})
+    assert "https://example.org/2" in result.output
+    assert "https://example.org/30" not in result.output
+    assert "https://example.org/-3" not in result.output
 
 
 @pytest.mark.asyncio

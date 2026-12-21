@@ -81,20 +81,37 @@ _CONTENT_ARGUMENTS = frozenset(
 )
 
 
+# Where a Rich ``map`` block names a point column under a ``url`` key: the button of a popup
+# declares the column that holds its address, not a link of its own.
+_MAP_COLUMN_URL = ("popup", "actions", "url")
+
+
 def _strings(
-    value: Any, pointer: str = "", key: str | None = None
+    value: Any,
+    pointer: str = "",
+    key: str | None = None,
+    column_path: tuple[str, ...] | None = None,
 ) -> Iterator[tuple[str, str, str | None]]:
     """Every string in a JSON value, keys included, with its JSON pointer and the key it
-    is the value of (list items take their list's key)."""
+    is the value of (list items take their list's key). A string that names a column is
+    given no key, so it is not read as the link its key would otherwise make it;
+    ``column_path`` is what remains of the path to such a string."""
     if isinstance(value, str):
-        yield pointer, value, key
+        yield pointer, value, None if column_path == () else key
     elif isinstance(value, dict):
+        is_map = value.get("type") == "map"
         for name, item in value.items():
+            if column_path and name == column_path[0]:
+                below: tuple[str, ...] | None = column_path[1:]
+            elif is_map and name == _MAP_COLUMN_URL[0]:
+                below = _MAP_COLUMN_URL[1:]
+            else:
+                below = None
             yield f"{pointer}/{name}", str(name), None
-            yield from _strings(item, f"{pointer}/{name}", str(name))
+            yield from _strings(item, f"{pointer}/{name}", str(name), below)
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            yield from _strings(item, f"{pointer}/{index}", key)
+            yield from _strings(item, f"{pointer}/{index}", key, column_path)
 
 
 def _inline_destination(text: str, start: int) -> str:

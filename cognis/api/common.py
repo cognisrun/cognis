@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
@@ -79,6 +79,22 @@ def error_response(
             custom_encoder={Exception: str},
         ),
     )
+
+
+def validation_error_message(errors: Sequence[Any]) -> str:
+    """Name the first rejected input so a client can show why a request failed."""
+    if not errors:
+        return "Request validation failed"
+    first = errors[0]
+    message = str(first.get("msg", "Invalid value")).removeprefix("Value error, ")
+    location = [str(part) for part in first.get("loc", ())]
+    if location and location[0] in ("body", "query", "path", "header", "cookie"):
+        location = location[1:]
+    if location:
+        message = f"{'.'.join(location)}: {message}"
+    if len(errors) > 1:
+        message = f"{message} (and {len(errors) - 1} more)"
+    return message
 
 
 def require_current_user(request: Request) -> AuthenticatedUser:
@@ -273,10 +289,14 @@ def apply_project_access_metadata(project: Any, access: ProjectAccess) -> Any:
     return project
 
 
+def can_mutate(request: Request) -> bool:
+    """Apply the account role gate before resource-specific mutation checks."""
+    return require_current_user(request).role != "viewer"
+
+
 def forbid_mutation_for_viewer(request: Request) -> None:
     """Reject mutation attempts from viewer accounts."""
-    user = require_current_user(request)
-    if user.role == "viewer":
+    if not can_mutate(request):
         raise api_exception(403, "forbidden", "Viewer accounts are read-only")
 
 

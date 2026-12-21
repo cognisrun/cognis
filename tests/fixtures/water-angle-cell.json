@@ -1,0 +1,5 @@
+[
+  {"type":"model","version":1,"title":"Kam se vrátí kapka?","parameters":{"name":"water_cycle","route":"river"}},
+  {"type":"model","version":1,"title":"Co určuje velikost úhlu?","parameters":{"name":"angle","degrees":60,"length":5}},
+  {"type":"model","version":1,"title":"Co najdeš v buňce?","parameters":{"name":"cell","kind":"plant"}}
+]

@@ -1,5 +1,8 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, setContext } from 'svelte';
+  import { DOCUMENT_WATCH, type DocumentWatcher } from '../../../src/lib/components/rich/live-data';
+  import { wsClient } from '../../../src/lib/ws/client';
+  import { provideFeedbackContext } from '../../../src/lib/feedback/context';
   import { projectAppearance } from '../../../src/lib/theme/appearance';
   import { rememberStartupAppearance } from '../../../src/lib/theme/startup-appearance';
   import '../../../src/app.css';
@@ -15,6 +18,19 @@
   import { artifactId, deliverableId, imageId, libraryItem } from './data';
   const params = new URLSearchParams(location.search);
   const surface = params.get('surface') ?? 'library-deliverable';
+  const chat = params.get('chat');
+  if (chat) provideFeedbackContext({ context: { kind: 'chat', conversation_id: chat } });
+  // As the app layout: document changes arrive over the realtime client. Specs read the watched
+  // view IDs to deliver a `document_changed` frame for one view.
+  const views = ((window as unknown as { __documentViews: string[] }).__documentViews = []);
+  setContext<DocumentWatcher>(DOCUMENT_WATCH, (viewId, id, mode, changed, accessorConversationId) => {
+    views.push(viewId);
+    const unsubscribe = wsClient.subscribe(event => {
+      if (event.type === 'document_changed' && event.view_id === viewId) changed(event);
+    });
+    const unwatch = wsClient.watchDocument(viewId, id, mode, accessorConversationId);
+    return () => { unwatch(); unsubscribe(); };
+  });
   const theme = params.get('theme') ?? 'dark';
   document.documentElement.dataset.themeFamily = params.get('family') ?? 'paper';
   document.documentElement.dataset.resolvedTheme = theme;

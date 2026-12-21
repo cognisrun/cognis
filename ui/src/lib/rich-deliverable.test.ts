@@ -41,11 +41,6 @@ describe('rich data response', () => {
     expect(result.action_options).toEqual({ edit: { person: people, parent: people }, rate: { stars: [1, 2, 3] }, note: {} });
     expect(result).not.toHaveProperty('action_choices');
   });
-
-  it('keeps the choice lists of a controller from before shared lists', () => {
-    const result = resolveDataResponse({ ...base, action_options: { edit: { person: ['Anna'] } } });
-    expect(result.action_options).toEqual({ edit: { person: ['Anna'] } });
-  });
 });
 
 describe('rich media display URL', () => {

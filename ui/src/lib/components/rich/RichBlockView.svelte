@@ -2,6 +2,7 @@
   import { blockType, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
   import { getRichViewerContext } from './viewer-context';
   import { tableNeedsValueFormat, tableRows } from './block-helpers';
+  import { dataFailureText } from './data-failure';
   import CalloutBlock from './blocks/CalloutBlock.svelte';
   import CardBlock from './blocks/CardBlock.svelte';
   import ChartBlock from './blocks/ChartBlock.svelte';
@@ -107,7 +108,7 @@
 {:else if block.__data_status === 'empty' && type === 'markdown'}
   <!-- Bound text with nothing to say for this selection renders nothing. -->
 {:else if type !== 'hero' && (block.__data_status === 'unavailable' || block.__data_status === 'failed' || (block.__data_status === 'empty' && type !== 'data_table'))}
-  <p role="status">{block.__data_status === 'empty' ? 'No data for this selection.' : block.__data_status === 'unavailable' ? 'Source unavailable.' : 'Data evaluation failed.'}</p>
+  <p role="status">{block.__data_status === 'empty' ? 'No data for this selection.' : dataFailureText(block.__data_status, block.__data_error, viewer?.language() === 'cs')}</p>
 {:else if analyticsComponent}
   {#await analyticsComponent}
     {#if type === 'metric'}<p role="status">Loading metric…</p>{/if}
@@ -149,7 +150,7 @@
 {:else if type === 'modal'}
   <ModalBlock {block} {sources} {mediaUrlFor} />
 {:else if type === 'markdown'}
-  <MarkdownBlock {block} />
+  <MarkdownBlock {block} cs={viewer?.language() === 'cs'} />
 {:else if type === 'raw_html'}
   <RawHtmlBlock {block} />
 {:else if type === 'callout'}
@@ -184,6 +185,32 @@
     <svelte:component this={module.default} {block} {mediaUrlFor} {viewer} />
   {:catch}
     <p role="status" data-rich-block-error>This block could not be loaded. Reload the page to try again.</p>
+  {/await}
+{:else if type === 'model'}
+  {#await import('./blocks/ModelBlock.svelte')}
+    <div role="status">{viewer?.language() === 'cs' ? 'Načítání…' : 'Loading…'}</div>
+  {:then module}
+    {#key JSON.stringify([viewer?.revision(), block])}
+      <svelte:component this={module.default} {block} cs={viewer?.language() === 'cs'} />
+    {/key}
+  {:catch}
+    <p role="status" data-rich-block-error>{viewer?.language() === 'cs' ? 'Model nelze načíst.' : 'Model unavailable.'}</p>
+  {/await}
+{:else if type === 'quiz'}
+  {#await import('./blocks/QuizBlock.svelte').then(m => m ?? Promise.reject(new Error('Quiz unavailable')))}
+    <div class="rich-data-placeholder" data-loading-type={type} role="status">{viewer?.language() === 'cs' ? 'Načítání…' : 'Loading…'}</div>
+  {:then module}
+    <svelte:component this={module.default} {block} {viewer} />
+  {:catch}
+    <p role="status" data-rich-block-error>{viewer?.language() === 'cs' ? 'Kvíz nelze načíst.' : 'Quiz unavailable.'}</p>
+  {/await}
+{:else if type === 'action_history'}
+  {#await import('./blocks/ActionHistoryBlock.svelte')}
+    <div class="rich-data-placeholder" data-loading-type={type} role="status">{viewer?.language() === 'cs' ? 'Načítání…' : 'Loading…'}</div>
+  {:then module}
+    <module.default {block} />
+  {:catch}
+    <p role="status" data-rich-block-error>{viewer?.language() === 'cs' ? 'Historii nelze načíst.' : 'History unavailable.'}</p>
   {/await}
 {:else if type === 'step_timer'}
   {#await import('./blocks/StepTimerBlock.svelte')}

@@ -67,6 +67,53 @@ async def disable(env: PackageEnv, schedule_id: str) -> None:
 
 
 @BACKENDS
+async def test_agent_setup_needs_owner_approval(tmp_path: Path, backend: str) -> None:
+    from tests.unit.test_app_notifications import dashboard_client
+    from tests.unit.test_app_notifications import issues as notifications
+    from tests.unit.test_package_tools import TASK_STEP, schedules, tools_for
+
+    async with package_env(tmp_path, backend) as env:
+        service = await make_service(env)
+        tools = tools_for(service)
+        setup = await tools["package_plan"](
+            {"package_id": "cognis.journal", "action": "configure", "config": NEW_CONFIG},
+            TASK_STEP,
+        )
+        result = await tools["package_apply"](
+            {"plan_id": setup["plan_id"], "plan_hash": setup["plan_hash"]}, TASK_STEP
+        )
+        assert result["status"] == "applied", result
+        configuration = result["configuration_id"]
+        ids = sorted(row.schedule_id for row in await schedules(env))
+        assert ids
+        health = await health_of(service, configuration)
+        async with dashboard_client(env, OWNER) as client:
+            notice = next(i for i in await notifications(client) if i["kind"] == "app_unhealthy")
+            assert notice["action_label"] == "Approve"
+            assert notice["action_url"] == f"/apps/{configuration}?approve=1"
+        repair = await plan(
+            service, action="configure", configuration_id=configuration, config=NEW_CONFIG
+        )
+        updates = [op for op in repair.operations if op.action == "update"]
+        assert len(updates) == len(ids)
+        assert all("Restore your approval" in op.summary for op in updates)
+        applied = await service.apply_plan(OWNER, repair.plan_id, repair.plan_hash)
+        assert applied.status == "applied"
+        assert await health_of(service, configuration) == {"status": "ok", "issues": []}
+        assert (
+            health["status"],
+            sorted(
+                i["schedule_id"] for i in health["issues"] if i["code"] == "needs_owner_approval"
+            ),
+            result.get("needs_owner_approval"),
+        ) == (
+            "error",
+            ids,
+            {"schedule_ids": ids, "instruction": "Ask the person to approve the app in Cognis"},
+        )
+
+
+@BACKENDS
 async def test_a_fresh_configuration_is_ok(tmp_path: Path, backend: str) -> None:
     async with package_env(tmp_path, backend) as env:
         service, configuration = await configured(env)
@@ -79,17 +126,19 @@ async def test_a_deleted_schedule_and_a_revoked_grant_are_missing(
     tmp_path: Path, backend: str
 ) -> None:
     from cognis.core.artifact_sharing import manage_document_shares
+    from tests.unit.package_env import as_before_apps_owned_their_resources
 
     async with package_env(tmp_path, backend) as env:
         service, configuration = await configured(env)
         ledger = await ledger_of(env, configuration)
-        await delete_user_schedule(
-            session_factory=env.factory,
-            scheduler=None,
-            notification_service=None,
-            owner_email=OWNER,
-            schedule_id=ledger["schedule.collect"],
-        )
+        with as_before_apps_owned_their_resources():
+            await delete_user_schedule(
+                session_factory=env.factory,
+                scheduler=None,
+                notification_service=None,
+                owner_email=OWNER,
+                schedule_id=ledger["schedule.collect"],
+            )
         async with env.factory() as db:
             await manage_document_shares(
                 db,
@@ -209,7 +258,9 @@ async def test_an_entry_document_whose_file_is_gone_leaves_the_detail_readable(
         detail = await service.get_configuration(OWNER, configuration)
 
         assert detail.entry is not None and detail.entry.title is None
-        await plan(service, action="configure", configuration_id=configuration)
+        # The repair is planned from here: the app writes its document again.
+        again = await plan(service, action="configure", configuration_id=configuration)
+        assert {op.resource_key: op.action for op in again.operations}["dashboard"] == "update"
 
 
 @BACKENDS

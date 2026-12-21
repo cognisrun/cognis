@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { LatestRequestGate, searchResetAction } from './request-gate';
+import { LatestRequestGate } from './request-gate';
 
 function deferred<T>(): {
   promise: Promise<T>;
@@ -47,19 +47,4 @@ describe('LatestRequestGate', () => {
       expect(visibleError).toBeNull();
     },
   );
-});
-
-describe('searchResetAction', () => {
-  it('restores the current scope after changed input reverts before debounce', () => {
-    expect(searchResetAction('', false, 'needle')).toBe('invalidate');
-    expect(searchResetAction('', true, '   ')).toBe('restore');
-  });
-
-  it('does not invalidate pagination for no-op whitespace input', () => {
-    expect(searchResetAction('', false, '   ')).toBe('none');
-  });
-
-  it('reschedules the latest changed input after synchronous invalidation', () => {
-    expect(searchResetAction('', true, 'ne')).toBe('reschedule');
-  });
 });

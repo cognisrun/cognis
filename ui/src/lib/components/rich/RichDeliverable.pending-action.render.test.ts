@@ -98,6 +98,42 @@ const starsCell = () => within(row()).getAllByRole('cell')[1];
 // The pending marker sits in the first cell; the row action popover also lives in the row.
 const marker = () => document.querySelector('.row-state');
 
+describe('Rich checklist', () => {
+  beforeAll(async () => {
+    await Promise.all([import('./ActionControl.svelte'), import('./ActionRunsPanel.svelte')]);
+  });
+  function show(run = true, exportMode = false) {
+    render(RichDeliverable, { props: { instanceId: id, surface: 'standalone', exportMode, payload: {
+      actions: { rate: { label: 'Update', workflow: 'update', inputs: { id: { type: 'text', max_length: 100 }, done: { type: 'boolean' } } } },
+      blocks: [{ type: 'incident_checklist', ...(run ? { run: 'rate' } : {}),
+        items: [{ id: 'A', title: 'Review' }, { id: 'B', title: 'Ship', done: true }] }],
+    } } });
+  }
+  it.each(['unbound', 'export', 'viewer'])('shows %s status without an input', async mode => {
+    if (mode === 'viewer') vi.mocked(request).mockResolvedValue({ items: [], can_act: false, can_inspect: false });
+    show(mode !== 'unbound', mode === 'export');
+    await screen.findByText('Review');
+    expect(document.querySelector('.rich-incident-checklist input')).toBeNull();
+    expect(screen.getByRole('checkbox', { name: 'Ship' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Review' })).toHaveAttribute('aria-disabled', 'true');
+  });
+  it.each(['completed', 'failed'])('waits for the %s run before changing state', async status => {
+    show();
+    const box = await screen.findByLabelText('Review', { selector: 'input' });
+    await fireEvent.click(box);
+    expect(box).toBeDisabled();
+    expect(box).not.toBeChecked();
+    expect(await screen.findByText(/Saving…|Running…/)).toBeVisible();
+    const post = vi.mocked(request).mock.calls.find(([, init]) => init?.method === 'POST')!;
+    expect(post[0]).toContain('/actions/rate/runs');
+    expect(JSON.parse(String(post[1]?.body)).inputs).toEqual({ id: 'A', done: true });
+    runs = [runWith(status, status === 'failed' ? 'Cannot update' : null)];
+    await screen.findByText(status === 'failed' ? /Cannot update/ : /Saved|^Done$/, {}, { timeout: 5000 });
+    expect((box as HTMLInputElement).checked).toBe(status === 'completed');
+    expect(screen.getByRole('checkbox', { name: 'Ship' })).toBeChecked();
+  }, 10000);
+});
+
 describe('pending Rich row action', () => {
   beforeAll(async () => {
     await Promise.all([import('./blocks/DataTableBlock.svelte'), import('./ActionControl.svelte'), import('./ActionRunsPanel.svelte')]);
@@ -116,7 +152,7 @@ describe('pending Rich row action', () => {
     expect(starsCell()).toHaveTextContent('5');
     expect(marker()).toHaveTextContent('Saving…');
     admission.open();
-    const status = await within(dialog).findByRole('button', { name: 'In progress · View run' });
+    const status = await within(dialog).findByRole('button', { name: /^Started · .+ · View run$/ });
     // The disabled submit button and one badge are the whole form status.
     expect(within(dialog).getByRole('button', { name: 'Rate purchase' })).toBeDisabled();
     expect(within(dialog).queryByText('Saving…')).toBeNull();
@@ -134,11 +170,11 @@ describe('pending Rich row action', () => {
     expect(starsCell()).toHaveTextContent('5');
     expect(marker()).toHaveTextContent('Saving…');
 
-    expect(within(dialog).getByRole('button', { name: 'In progress · View run' })).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: /^Started · .+ · View run$/ })).toBeVisible();
     stars = 5; data.open();
     await waitFor(() => expect(marker()).toHaveTextContent('Saved'));
     expect(starsCell()).toHaveTextContent('5');
-    expect(within(dialog).getByRole('button', { name: 'Done · View run' })).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: /^Done · .+ · View run$/ })).toBeVisible();
     expect(within(dialog).getByRole('button', { name: 'Rate purchase' })).toBeEnabled();
     await waitFor(() => expect(marker()).toBeNull(), { timeout: 4000 });
     expect(starsCell()).toHaveTextContent('5');
@@ -147,7 +183,7 @@ describe('pending Rich row action', () => {
   it('reverts the value and shows the run error when the run fails', async () => {
     const dialog = await openRatingForm();
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Rate purchase' }));
-    await within(dialog).findByRole('button', { name: 'In progress · View run' });
+    await within(dialog).findByRole('button', { name: /^Started · .+ · View run$/ });
     expect(starsCell()).toHaveTextContent('5');
     runs = [runWith('failed', 'Revision conflict.')];
     Events.current!.runsChanged('r1');
@@ -162,7 +198,7 @@ describe('pending Rich row action', () => {
   it('shows a document check refusal exactly as the document wrote it', async () => {
     const dialog = await openRatingForm();
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Rate purchase' }));
-    await within(dialog).findByRole('button', { name: 'In progress · View run' });
+    await within(dialog).findByRole('button', { name: /^Started · .+ · View run$/ });
     const reason = 'Osoba už má vlastního otce. <b>Nic</b> nebylo uloženo.';
     runs = [{ ...runWith('failed', reason), error_source: 'document' }];
     Events.current!.runsChanged('r1');
@@ -190,7 +226,7 @@ describe('pending Rich row action', () => {
     const submit = screen.getByRole('button', { name: 'Add coffee' });
     await waitFor(() => expect(submit).toBeEnabled());
     await fireEvent.click(submit);
-    await screen.findByRole('button', { name: 'In progress · View run' });
+    await screen.findByRole('button', { name: /^Started · .+ · View run$/ });
     const posts = () => vi.mocked(request).mock.calls.filter(call => call[1]?.method === 'POST').length;
     await fireEvent.keyDown(name, { key: 'Enter' });
     await new Promise(resolve => setTimeout(resolve, 50));
@@ -201,14 +237,14 @@ describe('pending Rich row action', () => {
     await new Promise(resolve => setTimeout(resolve, 300));
     runs = [{ ...runWith('completed'), action: 'add' }];
     Events.current!.runsChanged('r2', headId);
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Done · View run' })).toBeVisible(), { timeout: 5000 });
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Done · .+ · View run$/ })).toBeVisible(), { timeout: 5000 });
     expect(screen.getByRole('button', { name: 'Add coffee' })).toBeEnabled();
   }, 15_000);
 
   it('does not confirm a completed run when the reloaded data is stale', async () => {
     const dialog = await openRatingForm();
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Rate purchase' }));
-    await within(dialog).findByRole('button', { name: 'In progress · View run' });
+    await within(dialog).findByRole('button', { name: /^Started · .+ · View run$/ });
     staleData = true;
     runs = [runWith('completed')];
     Events.current!.runsChanged('r1');

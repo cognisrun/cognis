@@ -279,14 +279,19 @@ runtime failures.
 A program runs only from a pinned workflow whose task (and, for a scheduled
 task, schedule) carries a granting origin: `owner_configured` (the owner in the
 UI or API) or `owner_delegated` (the owner's own primary agent, in a turn the
-owner's authenticated input started in the owner's root chat, through
+owner's authenticated input started in the owner's chat, through `package_apply`,
 `create_task`, `manage_schedules`, `compose_and_run_workflow`, `update_task`
 or `update_workflow`). `agent_creation_origin` in
 `cognis/core/workflow_step_scope.py` owns that decision; shared agents used by
 another user, other users' agents, unverified senders on an open channel,
-system-initiated turns, delegated children, task steps, task-control chats and
-managed agent or channel conversations produce `agent_composed`, and the
-workflow engine rejects their program steps before dispatch. Replacing a
+hooks, delegated children, task-control chats and managed channels produce
+`agent_composed`. An owner's primary agent can inherit authority from a
+task it runs for that owner (`owner_configured` or `owner_delegated`) or
+from a qualifying controller turn. The scheduler records that qualification
+in the managed agent turn's admission transaction, outside user metadata.
+Missing or legacy links grant nothing. This adds no locks, external calls,
+retry or cancellation paths and does not change Intaris evaluation. The
+workflow engine rejects agent-composed program steps before dispatch. Replacing a
 task's workflow or editing a referenced workflow re-derives the origin of the
 affected tasks and schedules from the editing agent the same way. Both granting
 origins declare `authorized_by: owner_configured` to Intaris (the frozen v1

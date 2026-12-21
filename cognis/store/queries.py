@@ -36,6 +36,7 @@ from cognis.models.deliverable import (
     rich_render_metadata,
 )
 from cognis.models.session import INTERNAL_CHILD_DELEGATION_MODES, ConversationLineage
+from cognis.models.task import WorkExternal
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.store.content_liveness import (
     artifact_has_newer_live_revision,
@@ -1009,13 +1010,32 @@ async def get_user_ui_state(
     session: AsyncSession,
     user_email: str,
     key: str,
+    *,
+    for_update: bool = False,
 ) -> UserUiState | None:
-    result = await session.execute(
-        select(UserUiState).where(
-            UserUiState.user_email == user_email,
-            UserUiState.key == key,
-        )
+    query = select(UserUiState).where(
+        UserUiState.user_email == user_email,
+        UserUiState.key == key,
     )
+    if for_update:
+        # A lock needs a row: create an empty one first so concurrent first
+        # writers serialize too. The insert also takes SQLite's write lock,
+        # which ignores FOR UPDATE. The row rolls back with a failed caller.
+        dialect_name = session.get_bind().dialect.name
+        if dialect_name in {"postgresql", "sqlite"}:
+            insert: Any = (
+                postgresql_insert(UserUiState)
+                if dialect_name == "postgresql"
+                else sqlite_insert(UserUiState)
+            )
+            now = _utcnow()
+            await session.execute(
+                insert.values(
+                    user_email=user_email, key=key, value={}, created_at=now, updated_at=now
+                ).on_conflict_do_nothing(index_elements=["user_email", "key"])
+            )
+        query = query.with_for_update()
+    result = await session.execute(query)
     return result.scalar_one_or_none()
 
 
@@ -1023,8 +1043,10 @@ async def get_user_ui_state_value(
     session: AsyncSession,
     user_email: str,
     key: str,
+    *,
+    for_update: bool = False,
 ) -> dict[str, Any] | None:
-    row = await get_user_ui_state(session, user_email, key)
+    row = await get_user_ui_state(session, user_email, key, for_update=for_update)
     return dict(row.value or {}) if row is not None else None
 
 
@@ -2137,6 +2159,16 @@ async def delete_project_source(session: AsyncSession, source_id: str) -> bool:
 async def attach_project_workflow(
     session: AsyncSession, project_id: str, workflow_id: str
 ) -> ProjectWorkflowRow:
+    """Bind a workflow to a project, under the workflow's row lock.
+
+    The lock orders a binding against an app adopting the workflow, which reads its
+    projects under the same lock (``packages.adoption.owned_object``).
+    """
+    await session.execute(
+        select(WorkflowRow.workflow_id)
+        .where(WorkflowRow.workflow_id == workflow_id)
+        .with_for_update()
+    )
     row = await session.get(
         ProjectWorkflowRow, {"project_id": project_id, "workflow_id": workflow_id}
     )
@@ -3189,6 +3221,7 @@ async def create_managed_conversation_link(
     completion_policy: str = "turn",
     owner_epoch: int = 1,
     creation_policy_snapshot: dict[str, Any] | None = None,
+    external: WorkExternal | None = None,
 ) -> ManagedConversationLink:
     """Create a durable controller-to-target managed conversation link."""
 
@@ -3238,6 +3271,10 @@ async def create_managed_conversation_link(
         completion_policy=completion_policy,
         owner_epoch=owner_epoch,
         creation_policy_snapshot=creation_policy_snapshot,
+        external_system=external.system if external else None,
+        external_key=external.key if external else None,
+        external_url=external.url if external else None,
+        external_title=external.title if external else None,
         conversation_state="open",
         turn_state=turn_state,
         active_turn_id=active_turn_id,
@@ -5056,6 +5093,27 @@ async def initialize_conversation_title(
             Conversation.status != "deleted",
         )
         .values(title=title, title_source=title_source, updated_at=datetime.now(UTC))
+        .execution_options(synchronize_session=False)
+    )
+    return int(getattr(result, "rowcount", 0) or 0) == 1
+
+
+async def initialize_conversation_icon(
+    session: AsyncSession,
+    conversation_id: str,
+    *,
+    icon: str,
+) -> bool:
+    """Set a generated icon atomically; never overwrite a manual or existing icon."""
+    result = await session.execute(
+        update(Conversation)
+        .where(
+            Conversation.conversation_id == conversation_id,
+            Conversation.icon_source == "unset",
+            Conversation.icon.is_(None),
+            Conversation.status != "deleted",
+        )
+        .values(icon=icon, icon_source="cognis", updated_at=datetime.now(UTC))
         .execution_options(synchronize_session=False)
     )
     return int(getattr(result, "rowcount", 0) or 0) == 1
@@ -6953,6 +7011,62 @@ async def list_stale_active_sessions(
     return list(result.scalars().all())
 
 
+async def list_session_execution_refs(
+    session: AsyncSession, sessions: Sequence[Session]
+) -> dict[str, tuple[set[str], str | None]]:
+    """Map root sessions to tasks with an unfinished step in them, and their task context ref.
+
+    Step runs match by session and by conversation, because compaction
+    continues a step in a successor root of the same conversation before the
+    step run names it. A schedule precheck has no step run; it runs in a task
+    conversation whose context ref is the schedule ID.
+    """
+
+    if not sessions:
+        return {}
+    session_ids = sorted({row.session_id for row in sessions})
+    conversation_ids = sorted({row.conversation_id for row in sessions})
+    step_rows = await session.execute(
+        select(StepRun.session_id, StepRun.conversation_id, StepRun.task_id)
+        .where(
+            StepRun.status.in_(["pending", "running", "evaluating", "paused"]),
+            sa.or_(
+                StepRun.session_id.in_(session_ids),
+                StepRun.conversation_id.in_(conversation_ids),
+            ),
+        )
+        .distinct()
+    )
+    tasks_by_session: dict[str, set[str]] = {}
+    tasks_by_conversation: dict[str, set[str]] = {}
+    for step_session_id, step_conversation_id, task_id in step_rows.all():
+        if step_session_id:
+            tasks_by_session.setdefault(step_session_id, set()).add(task_id)
+        if step_conversation_id:
+            tasks_by_conversation.setdefault(step_conversation_id, set()).add(task_id)
+    task_context_refs = dict(
+        (
+            await session.execute(
+                select(Conversation.conversation_id, Conversation.context_ref).where(
+                    Conversation.conversation_id.in_(conversation_ids),
+                    Conversation.context_type == "task",
+                    Conversation.context_ref.is_not(None),
+                )
+            )
+        )
+        .tuples()
+        .all()
+    )
+    return {
+        row.session_id: (
+            tasks_by_session.get(row.session_id, set())
+            | tasks_by_conversation.get(row.conversation_id, set()),
+            task_context_refs.get(row.conversation_id),
+        )
+        for row in sessions
+    }
+
+
 async def delete_sessions_for_conversation(session: AsyncSession, conversation_id: str) -> int:
     """Hard-delete all sessions for a conversation."""
 
@@ -7876,6 +7990,26 @@ async def update_task_execution_paths(
     return int(getattr(result, "rowcount", 0) or 0) > 0
 
 
+def task_work_link_conditions(
+    *,
+    origin_type: str | None = None,
+    origin_id: str | None = None,
+    origin_anchor: str | None = None,
+    external_key: str | None = None,
+) -> list[Any]:
+    """Task filters on the work links (docs/specs/work-items.md)."""
+    conditions: list[Any] = []
+    if origin_type:
+        conditions.append(Task.origin_type == origin_type)
+    if origin_id:
+        conditions.append(Task.origin_id == origin_id)
+    if origin_anchor:
+        conditions.append(Task.origin_anchor == origin_anchor)
+    if external_key:
+        conditions.append(Task.external_key == external_key)
+    return conditions
+
+
 async def list_tasks_for_agent(
     session: AsyncSession,
     agent_id: str,
@@ -7887,6 +8021,10 @@ async def list_tasks_for_agent(
     created_by: str | None = None,
     schedule_id: str | None = None,
     project_id: str | None = None,
+    origin_type: str | None = None,
+    origin_id: str | None = None,
+    origin_anchor: str | None = None,
+    external_key: str | None = None,
 ) -> list[Task]:
     """List tasks owned by or created from a specific agent.
 
@@ -7912,6 +8050,13 @@ async def list_tasks_for_agent(
         query = query.where(Task.created_by == created_by)
     if project_id:
         query = query.where(Task.project_id == project_id)
+    link_conditions = task_work_link_conditions(
+        origin_type=origin_type,
+        origin_id=origin_id,
+        origin_anchor=origin_anchor,
+        external_key=external_key,
+    )
+    query = query.where(*link_conditions)
     if deliverable_id or action:
         from cognis.store.models import DeliverableActionRun
 
@@ -7923,7 +8068,8 @@ async def list_tasks_for_agent(
             query = query.where(DeliverableActionRun.lineage_id == document.lineage_id)
         if action:
             query = query.where(DeliverableActionRun.action == action)
-    else:
+    elif not link_conditions:
+        # Action runs are named by their links; unfiltered lists hide them.
         query = query.where(Task.queue_name != "actions")
     if statuses:
         query = query.where(Task.status.in_(statuses))

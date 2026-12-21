@@ -1,26 +1,30 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import WorkspaceWindow from '../../src/lib/components/dashboard/WorkspaceWindow.svelte';
-  import CompactConversationChat from '../../src/lib/components/chat-v2/CompactConversationChat.svelte';
-  import ConversationModalWorkspace from '../../src/lib/components/dashboard/ConversationModalWorkspace.svelte';
-  import PinnedConversationPanel from '../../src/lib/components/chat/PinnedConversationPanel.svelte';
-  import type { PinnedPanel } from '../../src/lib/components/chat/pinned-panel.svelte';
-  import type { Agent, BackgroundWorkItem, Conversation } from '../../src/lib/types/api';
-  import type { RetainedConversation } from '../../src/lib/dashboard/conversation-workspace';
+  import SurfaceConversation from '../../src/lib/components/chat-surface/SurfaceConversation.svelte';
+  import ChatSurface from '../../src/lib/components/chat-surface/ChatSurface.svelte';
+  import ChatPanel from '../../src/lib/components/chat-surface/ChatPanel.svelte';
+  import AgentQuickChatModal from '../../src/lib/components/dashboard/AgentQuickChatModal.svelte';
+  import type { Agent, BackgroundWorkItem } from '../../src/lib/types/api';
   import SessionLogsDrawer from '../../src/lib/components/tasks/SessionLogsDrawer.svelte';
-  import ChildChatView from '../../src/lib/components/chat-v2/ChildChatView.svelte';
+  import SurfaceSession from '../../src/lib/components/chat-surface/SurfaceSession.svelte';
+  import SessionDetailsButton from '../../src/lib/components/session/SessionDetailsButton.svelte';
   import TimelineOngoingWorkDrawer from '../../src/lib/components/timeline/TimelineOngoingWorkDrawer.svelte';
   import SharedInspectorTabs from '../../src/lib/components/inspector/SharedInspectorTabs.svelte';
   import ConversationInfoDrawer from '../../src/lib/components/ConversationInfoDrawer.svelte';
-  import { DEFAULT_USER_PREFERENCES } from '../../src/lib/user-preferences';
   import type { WorkstreamRef } from '../../src/lib/chat-v2/types';
   import type { StepRun } from '../../src/lib/types/api';
   import { WorkspaceManager, serializeWorkspaceWindows } from '../../src/lib/dashboard/workspace';
   import { ConversationWorkspace } from '../../src/lib/dashboard/conversation-workspace';
-  import { conversationTimelineScope } from '../../src/lib/chat-v2/types';
+  import { conversationTimelineScope, sessionTimelineScope } from '../../src/lib/chat-v2/types';
+  import { offlineCache } from '../../src/lib/offline/cache';
 
   const count = Number(new URLSearchParams(location.search).get('windows') ?? 1);
   const surface = new URLSearchParams(location.search).get('surface');
+  // A signed-in account shares one controller and timeline per conversation, as in the app.
+  const owner = new URLSearchParams(location.search).get('owner');
+  let ownerReady = $state(!owner);
+  if (owner) void offlineCache.setOwner(owner).then(() => { ownerReady = true; });
   let logsOpen = $state(false);
   let childInspectorOpen = $state(false);
   const childNode: WorkstreamRef = {
@@ -30,35 +34,9 @@
     agent_id: 'acceptance-agent', status: 'running', execution_state: 'running',
     current: true, superseded: false, activity_state: 'active',
   };
-  const pinnedEntry: RetainedConversation = {
-    window: {
-      key: 'conversation:acceptance-conversation-3', kind: 'conversation', entityId: 'acceptance-conversation-3',
-      resolvedConversationId: 'acceptance-conversation-3', agentId: 'acceptance-agent', title: 'Synthetic maintenance chat',
-      canonicalHref: '/chat/acceptance-conversation-3', rect: { x: 0, y: 0, width: 1100, height: 800 },
-      minimized: false, zOrder: 1, switcherOrder: 0, restoreRect: null, refreshToken: 0, focusRevision: 0,
-    },
-    projectId: null, layouts: {},
-  };
-  const pinnedGroup = {
-    id: 'acceptance-agent', entries: [pinnedEntry], lastSelectedKey: pinnedEntry.window.key, activityAt: 0,
-    state: 'idle' as const, agent: { agent_id: 'acceptance-agent', name: 'Demo agent' } as Agent,
-  };
-  const pinnedPanel: PinnedPanel = {
-    groups: [pinnedGroup], selectedKey: pinnedEntry.window.key, selected: pinnedEntry,
-    selectedId: 'acceptance-conversation-3', group: pinnedGroup,
-    conversation: {
-      conversation_id: 'acceptance-conversation-3', agent_id: 'acceptance-agent', active_session_id: 'acceptance-session-3',
-      title: 'Synthetic maintenance chat', has_active_turn: false,
-    } as Conversation,
-    picker: false, resolving: false, error: '', creating: false,
-    activity: () => 'idle', refresh: async () => {}, observe: () => {}, close: () => {},
-    select: async () => {}, openAgent: async () => {}, openConversation: async () => {}, unpin: async () => {},
-    newConversation: async () => {}, command: async () => {}, loaded: () => {}, unpinAgent: async () => {},
-  };
   const attemptCount = new URLSearchParams(location.search).get('attempts') === '5' ? 5 : 3;
   const latestStatus = new URLSearchParams(location.search).get('status') ?? 'running';
   const footerFixture = new URLSearchParams(location.search).has('footer');
-  let managedTurnState = $state('running');
   let childOpen = $state(true);
   let drawerOpenedSession = $state('');
   let inspectorFixtureOpen = $state(true);
@@ -73,19 +51,7 @@
     { work_id: 'drawer-command', kind: 'background_command', title: `Command: ${drawerLongTitle}`, status: 'running', controller_conversation_id: 'drawer-controller', agent_id: 'agent-1', todos: [] },
     { work_id: 'drawer-task', kind: 'task', title: `Task: ${drawerLongTitle}`, status: 'running', controller_conversation_id: 'drawer-controller', task_id: 'drawer-task', agent_id: 'agent-1', todos: [] },
     { work_id: 'drawer-unlinked', kind: 'delegated_session', title: `Unavailable subsession: ${drawerLongTitle}`, status: 'running', controller_conversation_id: 'drawer-controller', agent_id: 'agent-1', todos: [] },
-  ];
-  const managedTarget = $derived({
-    conversation_id: 'acceptance-managed-child', title: 'Subsession with ongoing verification',
-    has_active_turn: managedTurnState === 'running',
-    managed_agent: { channel: 'agent_work', conversation_state: 'open', turn_state: managedTurnState,
-      controller_conversation_id: 'acceptance-conversation-3' },
-  } as Conversation);
-  const childWork: BackgroundWorkItem[] = Array.from({ length: new URLSearchParams(location.search).has('crowded') ? 24 : 1 }, (_, index) => ({
-    work_id: index ? `acceptance-verification-command-${index}` : 'acceptance-verification-command',
-    kind: 'background_command', title: index ? `Verification command ${index + 1}` : 'Verification command',
-    controller_conversation_id: 'acceptance-conversation-3', agent_id: 'acceptance-agent',
-    session_id: 'acceptance-delegate', status: 'running', todos: [],
-  }));
+  ].map(item => ({ ...item, actions: [] }) as BackgroundWorkItem);
   const attempts = Array.from({ length: attemptCount }, (_, index) => index + 1).map(attempt => ({
     step_run_id: `acceptance-step-${attempt}`, task_id: 'acceptance-task', step_name: 'execute',
     conversation_id: `acceptance-conversation-${attempt}`, session_id: `acceptance-session-${attempt}`,
@@ -142,7 +108,9 @@
   });
 </script>
 
-{#if surface}
+{#if surface && !ownerReady}
+  <p>Signing in…</p>
+{:else if surface}
   <main class="flex h-dvh flex-col bg-canvas text-foreground">
     <header class="flex h-14 shrink-0 items-center justify-between border-b border-separator px-4">
       <h1 class="text-sm font-semibold">Unified chat acceptance · synthetic data</h1>
@@ -175,24 +143,37 @@
       {/if}
     </div>
   {:else if surface === 'child' && childOpen}
-      <ChildChatView
-        view={footerFixture
-          ? { kind: 'managed', conversationId: 'acceptance-managed-child', sessionId: 'acceptance-delegate', controllerRootConversationId: 'acceptance-conversation-3', nodeKey: childNode.key }
-          : { kind: 'delegate', conversationId: 'acceptance-conversation-3', sessionId: 'acceptance-delegate', controllerRootConversationId: 'acceptance-conversation-3', nodeKey: childNode.key }}
-        node={footerFixture ? { ...childNode, kind: 'managed', execution_state: managedTurnState === 'running' ? 'running' : 'idle' } : childNode}
+      <SurfaceSession
+        session={footerFixture
+          ? { sessionId: 'acceptance-delegate', conversationId: 'acceptance-managed-child', title: 'Subsession with ongoing verification',
+            node: { ...childNode, kind: 'managed', conversation_id: 'acceptance-managed-child', execution_state: 'running' } }
+          : { sessionId: 'acceptance-delegate', conversationId: 'acceptance-conversation-3', title: childNode.title, node: childNode }}
+        scope={footerFixture ? conversationTimelineScope('acceptance-managed-child') : sessionTimelineScope('acceptance-delegate', 'acceptance-conversation-3')}
+        parentConversationId="acceptance-conversation-3"
         agent={{ agent_id: 'acceptance-agent', name: 'Research delegate' } as Agent}
-        work={footerFixture ? childWork : []} managedConversation={footerFixture ? managedTarget : null}
-        onManagedStop={() => { managedTurnState = 'idle'; }} onManagedSend={() => {}} onManagedTakeControl={() => {}}
-        preferences={DEFAULT_USER_PREFERENCES} inspectorOpen={childInspectorOpen}
+        managedControls={footerFixture}
+        search
         onBack={() => { location.search = '?surface=task&attempts=5&status=failed'; }}
-        onClose={() => { if (footerFixture) childOpen = false; else location.search = '?surface=task'; }} onViewSession={() => {}}
-        onToggleInspector={() => { childInspectorOpen = !childInspectorOpen; }}
-      />
+        onNavigateParent={() => { childOpen = false; return true; }}
+        onOpenConversation={() => {}}
+        onViewSession={() => {}}
+      >
+        {#snippet actions()}
+          <SessionDetailsButton compact open={childInspectorOpen} ariaControls="child-inspector" testId="child-header-info" onclick={() => { childInspectorOpen = !childInspectorOpen; }} />
+        {/snippet}
+      </SurfaceSession>
     {:else if surface !== 'task'}
-      {#if surface === 'pinned'}
-        <PinnedConversationPanel panel={pinnedPanel} onMinimize={() => {}} />
+      {#if surface === 'panel'}
+        <!-- An app page with the conversation in its side panel (a full sheet on a phone). -->
+        <div class="flex min-h-0 flex-1" data-testid="panel-host">
+          <section class="min-w-0 flex-1 p-4 text-sm text-muted">Synthetic app content beside the conversation.</section>
+          <ChatPanel conversationId="acceptance-conversation-3" title="Synthetic maintenance chat" onClose={() => {}} />
+        </div>
+      {:else if surface === 'main'}
+        <!-- An agent's main chat as a dashboard window: resolved from the agent, not opened by id. -->
+        <AgentQuickChatModal agent={{ agent_id: 'engineer', name: 'Engineer' } as Agent} onClose={() => {}} embedded inspectorControlInHeader />
       {:else}
-        <ConversationModalWorkspace conversationId="acceptance-conversation-3" sessionId="acceptance-session-3" />
+        <ChatSurface variant="window" conversationId="acceptance-conversation-3" sessionId="acceptance-session-3" />
       {/if}
     {:else if logsOpen}
       {@const latest = attempts[attempts.length - 1]}
@@ -207,9 +188,9 @@
   <WorkspaceWindow window={windowState} {manager}>
     {#if originalScopePath}
       <!-- Preserve the original failing prop path for the sync owner's regression. -->
-      <CompactConversationChat conversationId={windowState.entityId} embedded />
+      <SurfaceConversation conversationId={windowState.entityId} embedded />
     {:else}
-      <CompactConversationChat conversationId={scope.conversation_id!} timelineScope={scope} embedded />
+      <SurfaceConversation conversationId={scope.conversation_id!} timelineScope={scope} embedded />
     {/if}
   </WorkspaceWindow>
 {/each}

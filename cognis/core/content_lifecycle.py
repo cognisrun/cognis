@@ -61,6 +61,7 @@ from cognis.core.content_references import (
     references_ready,
 )
 from cognis.core.maintenance_lease import run_periodic_maintenance
+from cognis.core.packages.ownership import RESOURCE_OWNED_BY_APP, AppRelease, holds_claim
 from cognis.logging import get_logger
 from cognis.store.content_liveness import (
     DELIVERABLE_MIRROR_PURPOSE,
@@ -88,6 +89,7 @@ from cognis.store.models import (
     DeliverableRow,
     DocumentFavorite,
     DocumentUserGrant,
+    PackageConfigurationRow,
 )
 from cognis.store.queries import get_setting_value
 
@@ -159,11 +161,26 @@ class ContentLifecycleError(Exception):
 
 
 class ContentInUseError(ContentLifecycleError):
-    """The content is still used; ``uses`` lists every user the actor may learn of."""
+    """The content is still used; ``uses`` lists every user the actor may learn of.
 
-    def __init__(self, message: str, uses: list[ContentUseItem]) -> None:
+    An installed app among the users makes it ``resource_owned_by_app``: uninstalling
+    the app is the way out, and ``details`` name the app and its setup when the actor
+    may learn of them.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        uses: list[ContentUseItem],
+        *,
+        code: str = "in_use",
+        details: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(
-            409, "in_use", message, {"in_use": [use.model_dump(mode="json") for use in uses]}
+            409,
+            code,
+            message,
+            {**(details or {}), "in_use": [use.model_dump(mode="json") for use in uses]},
         )
         self.uses = uses
 
@@ -428,6 +445,7 @@ async def _named_users(
     """Users the viewer may learn by name: their own, and for a person documents they
     can open (design: "documents the person can open by title and link"). An agent's
     reads are narrower than its person's, so it learns only the person's own users."""
+    from cognis.core.packages.access import readable_configurations
     from cognis.store.document_people import person_may_read_document
 
     viewer_email = viewer.email if viewer is not None else None
@@ -440,7 +458,17 @@ async def _named_users(
         return named
     for use in uses:
         key: tuple[str, str] = (use.user_kind, use.user_id)
-        if use.user_kind != "document" or key in named:
+        if key in named:
+            continue
+        if use.user_kind == "app":
+            # A project's apps are open to its members (``packages.access``).
+            readable = readable_configurations(viewer_email).where(
+                PackageConfigurationRow.configuration_id == use.user_id
+            )
+            if await session.scalar(readable.with_only_columns(sa.literal(1))):
+                named.add(key)
+            continue
+        if use.user_kind != "document":
             continue
         document = await session.get(DeliverableRow, use.user_id)
         if document is not None and await person_may_read_document(session, document, viewer_email):
@@ -505,6 +533,7 @@ _USER_NAMES = {
     "chat": "chat",
     "feedback": "comment thread",
     "workflow": "workflow",
+    "app": "app",
 }
 
 
@@ -528,6 +557,25 @@ def in_use_message(label: str, uses: Sequence[ContentUseItem]) -> str:
     return (
         f"{label} is in use and cannot be deleted. Used by: {', '.join(named)}. "
         "Remove these uses first."
+    )
+
+
+def in_use_error(label: str, uses: Sequence[ContentUseItem]) -> ContentInUseError:
+    """The refusal of a delete these uses block; an installed app among them comes first."""
+    app = next((use for use in uses if use.user_kind == "app" and use.blocking), None)
+    if app is None:
+        return ContentInUseError(in_use_message(label, uses), list(uses))
+    if app.user_id is None:
+        message = (
+            f"Used by an app of {app.owner_email or 'another person'}. "
+            "It has to be uninstalled first."
+        )
+        return ContentInUseError(message, list(uses), code=RESOURCE_OWNED_BY_APP)
+    return ContentInUseError(
+        f"Used by app {app.title}. Uninstall it first.",
+        list(uses),
+        code=RESOURCE_OWNED_BY_APP,
+        details={"app": app.title, "configuration_id": app.user_id},
     )
 
 
@@ -853,6 +901,7 @@ class ContentLifecycleService:
         verdict: PurposeVerdict | None,
         *,
         chat_attachments: bool,
+        release: AppRelease | None = None,
     ) -> tuple[list[ContentUse], dict[str, list[ArtifactRecordRow]]]:
         """Uses of the plan's rows, and the dependencies no outside user holds."""
         uses = await content_uses(
@@ -861,6 +910,7 @@ class ContentLifecycleService:
             purpose=verdict,
             chat_attachments=chat_attachments,
             unfinished_turns=actor.kind == "rule",
+            release=release,
         )
         held: set[str] = set()
         for lineage_id, rows in plan.dependencies.items():
@@ -956,9 +1006,15 @@ class ContentLifecycleService:
     # ------------------------------------------------------------------ transitions
 
     async def deletion_impact(
-        self, actor: LifecycleActor, kind: ContentKind, ref: str, *, scope: TrashScope = "document"
+        self,
+        actor: LifecycleActor,
+        kind: ContentKind,
+        ref: str,
+        *,
+        scope: TrashScope = "document",
+        release: AppRelease | None = None,
     ) -> DeletionImpact:
-        """Preview a Trash request; no writes."""
+        """Preview a Trash request; no writes. ``release`` previews an app's uninstall."""
         async with self._session_factory() as session:
             plan = await self._plan(session, actor, kind, ref, scope, lock=False)
             candidates = set(plan.targets(with_dependencies=True).artifact_ids)
@@ -968,7 +1024,7 @@ class ContentLifecycleService:
             plan = await self._plan(session, actor, kind, ref, scope, lock=False)
             await self._require_chat_index(session, plan)
             uses, exclusive = await self._evaluate(
-                session, actor, plan, verdict, chat_attachments=True
+                session, actor, plan, verdict, chat_attachments=True, release=release
             )
             return await self._impact(session, actor, plan, uses, exclusive, ref)
 
@@ -985,6 +1041,7 @@ class ContentLifecycleService:
         allow_chat_attachments: bool = False,
         guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
         record: Callable[[AsyncSession, str], Awaitable[None]] | None = None,
+        release: AppRelease | None = None,
     ) -> TrashResult:
         """Move a document, or one non-head revision, to Trash if nothing uses it.
 
@@ -993,7 +1050,9 @@ class ContentLifecycleService:
         content a plain link uses, and its ``guard`` re-plans the content under the
         Trash locks, raising a ``ContentLifecycleError`` when the rule no longer
         selects it. ``record`` writes the rule's outcome for the new Trash entry in
-        the same transaction.
+        the same transaction. ``release`` lets an app's own uninstall move its data
+        to Trash; it counts only while its claim is the setup's live apply claim,
+        checked under the Trash locks.
         """
         if allow_chat_attachments and actor.kind != "rule":
             raise ContentLifecycleError(
@@ -1006,6 +1065,16 @@ class ContentLifecycleService:
         now = datetime.now(UTC)
         async with self._session_factory() as session:
             await self._require_index(session)
+            if release is not None and release.before:
+                # A restore takes its documents' lineages exclusively: none of the
+                # documents this uninstall moved before comes back to use what goes now
+                # until it commits (document lineages come first in the lock order).
+                await lock_document_lineages(
+                    session,
+                    DeliverableRow,
+                    sorted(ref for ref in release.before if ref.startswith("dlv_")),
+                    shared=True,
+                )
             plan = await self._plan(session, actor, kind, ref, scope, lock=True)
             if not allow_chat_attachments:
                 await self._require_chat_index(session, plan)
@@ -1013,8 +1082,20 @@ class ContentLifecycleService:
                 _refuse_held([*plan.deliverables, *plan.artifacts], ref, now)
             if guard is not None:
                 await guard(session)
+            if release is not None and (
+                release.claim is None
+                or not await holds_claim(session, release.configuration_id, release.claim)
+            ):
+                raise ContentLifecycleError(
+                    409, "plan_not_applying", "The app's removal is no longer in progress."
+                )
             uses, exclusive = await self._evaluate(
-                session, actor, plan, verdict, chat_attachments=not allow_chat_attachments
+                session,
+                actor,
+                plan,
+                verdict,
+                chat_attachments=not allow_chat_attachments,
+                release=release,
             )
             impact = await self._impact(session, actor, plan, uses, exclusive, ref)
             if impact_digest is not None and impact.impact_digest != impact_digest:
@@ -1024,8 +1105,9 @@ class ContentLifecycleService:
                     "What this delete affects changed since it was previewed; review it again.",
                     {"impact": impact.model_dump(mode="json")},
                 )
-            # A plain link only warns a person; nothing automatic removes linked content.
-            automatic = actor.kind == "rule"
+            # A plain link only warns a person; nothing automatic removes linked content,
+            # nor does an app's uninstall, which keeps what anything outside it uses.
+            automatic = actor.kind == "rule" or release is not None
             dependency_ids = {
                 value
                 for item in impact.exclusive_dependencies
@@ -1048,7 +1130,7 @@ class ContentLifecycleService:
                     *(impact.dependency_links if include_exclusive_dependencies else []),
                 ]
                 shown = [*impact.in_use, *(links if automatic else [])]
-                raise ContentInUseError(in_use_message(ref, shown), shown)
+                raise in_use_error(ref, shown)
             rows: list[Any] = [*plan.deliverables, *plan.artifacts]
             dependency_rows = (
                 [row for group in exclusive.values() for row in group]
@@ -1454,7 +1536,7 @@ class ContentLifecycleService:
                 )
                 named = await _named_users(session, uses, actor)
                 views = _use_views(uses, named, await _document_lineages(session, uses))
-                return ContentInUseError(in_use_message(trash_id, views), views)
+                return in_use_error(trash_id, views)
             original = sum(
                 _original_bytes(row)
                 for row in [*deliverables, *artifacts]

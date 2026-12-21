@@ -63,6 +63,20 @@ def _published(content: bytes, tmp_path: Path, query: str) -> list[tuple[object,
         return connection.execute(query).fetchall()
 
 
+@pytest.fixture
+def sqlite_extension_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, duckdb_sqlite_extension: Path
+) -> None:
+    """An executor home whose DuckDB already has the signed SQLite extension.
+
+    Executor working copies only load it (no download), from DuckDB's home cache.
+    """
+    home = tmp_path / "home"
+    (home / ".duckdb").mkdir(parents=True)
+    (home / ".duckdb" / "extensions").symlink_to(duckdb_sqlite_extension)
+    monkeypatch.setenv("HOME", str(home))
+
+
 _CATALOG = (
     "SELECT table_name, string_agg(column_name, ',' ORDER BY column_index) "
     "FROM duckdb_columns() WHERE database_name = current_database() "
@@ -135,6 +149,7 @@ async def test_a_schema_statement_publishes_the_written_source(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("sqlite_extension_home")
 async def test_a_sqlite_source_changes_its_schema(tmp_path: Path) -> None:
     import sqlite3
 
@@ -484,6 +499,7 @@ async def test_a_written_source_of_an_unusual_schema_publishes_every_row(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("sqlite_extension_home")
 @pytest.mark.parametrize("collated", [False, True])
 async def test_a_written_sqlite_source_is_published_without_free_pages(
     tmp_path: Path, collated: bool

@@ -54,12 +54,12 @@
         "github_url": null,
         "bio": null
       },
-      "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/icon.svg",
-      "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/banner.webp",
+      "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/icon.svg",
+      "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/banner.webp",
       "accent": "amber",
       "source": "bundled",
-      "latest_version": "1.3.0",
-      "installed_version": "1.3.0",
+      "latest_version": "1.4.1",
+      "installed_version": "1.4.1",
       "update_available": false,
       "configuration_count": 2,
       "health_status": "error",
@@ -89,15 +89,49 @@
           "github_url": null,
           "bio": null
         },
-        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/icon.svg",
-        "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/banner.webp",
+        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/icon.svg",
+        "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/banner.webp",
         "accent": "amber",
         "source": "bundled",
-        "latest_version": "1.3.0",
-        "installed_version": "1.3.0",
+        "latest_version": "1.4.1",
+        "installed_version": "1.4.1",
         "update_available": false,
         "configuration_count": 2,
         "health_status": "error",
+        "available_for": [],
+        "install_blocked": null,
+        "requires_cognis": null,
+        "comes_with": null
+      },
+      {
+        "package_id": "cognis.my-day",
+        "name": "My Day",
+        "tagline": "One place for what matters now",
+        "category": "productivity",
+        "keywords": [
+          "agenda",
+          "journal",
+          "news",
+          "daily brief"
+        ],
+        "kind": "app",
+        "publisher": {
+          "id": "cognis",
+          "name": "Cognis",
+          "verified": true,
+          "avatar_url": null,
+          "github_url": null,
+          "bio": null
+        },
+        "icon_url": "/api/v1/store/packages/cognis.my-day/versions/0.4.3/media/media/icon.svg",
+        "banner_url": null,
+        "accent": "amber",
+        "source": "bundled",
+        "latest_version": "0.4.3",
+        "installed_version": "0.4.3",
+        "update_available": false,
+        "configuration_count": 0,
+        "health_status": null,
         "available_for": [],
         "install_blocked": null,
         "requires_cognis": null,
@@ -128,12 +162,12 @@
       "github_url": null,
       "bio": null
     },
-    "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/icon.svg",
-    "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/banner.webp",
+    "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/icon.svg",
+    "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/banner.webp",
     "accent": "amber",
     "source": "bundled",
-    "latest_version": "1.3.0",
-    "installed_version": "1.3.0",
+    "latest_version": "1.4.1",
+    "installed_version": "1.4.1",
     "update_available": false,
     "configuration_count": 2,
     "health_status": "error",
@@ -141,26 +175,406 @@
     "install_blocked": null,
     "requires_cognis": null,
     "comes_with": null,
-    "description_md": "# Journal\n\nThe journal keeps your open loops in one place: commitments, things you wait\nfor, reminders, deadlines, watches and decisions. Your agents add items from\nchats, mail, calendars and checks, handle them when they are due, and ask you\nonly when something needs you.\n\nSetting it up creates:\n\n- the journal itself (a data artifact you own),\n- write access to it for the agents that handle items,\n- the handler, collect and optional export and review workflows,\n- one schedule per handler agent, a collect schedule and the optional ones,\n- a dashboard with one readable list per kind of item (what waits for you, what\n  you wait for and what is coming), plus a Garden where finished items bloom as\n  flowers and open ones grow as weeds.\n\nAn existing journal set up earlier with the cognis-journal skill can be adopted\nas it is: its schedules keep their times, working days and on/off state, and\nits dashboard stays as you know it.\n\nRemoving the setup deletes its schedules and workflows. The journal and the\ndashboard stay in your Library.\n",
+    "description_md": "# Journal\n\nThe journal keeps your open loops in one place: commitments, things you wait\nfor, reminders, deadlines, watches and decisions. Your agents add items from\nchats, mail, calendars and checks, handle them when they are due, and ask you\nonly when something needs you.\n\nSetting it up creates:\n\n- the journal itself (a data artifact you own),\n- write access to it for the agents that handle items,\n- the handler, collect and optional export and review workflows,\n- one schedule per handler agent, a collect schedule and the optional ones,\n- a dashboard with one readable list per kind of item (what waits for you, what\n  you wait for and what is coming), plus a Garden where finished items bloom as\n  flowers and open ones grow as weeds. You finish, snooze, edit, decide, hand\n  over or drop an item right in the list, add one in a line, and undo what you\n  did from the bar that follows or from History.\n\nAn existing journal set up earlier with the cognis-journal skill can be adopted\nas it is: its schedules keep their times, working days and on/off state, and\nits dashboard stays as you know it.\n\nRemoving the setup deletes its schedules and workflows. The journal and the\ndashboard stay in your Library.\n",
     "screenshots": [
       {
-        "url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/screenshot-1.webp",
+        "url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/screenshot-1.webp",
         "caption": "Dashboard overview"
       },
       {
-        "url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/screenshot-2.webp",
+        "url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/screenshot-2.webp",
         "caption": "What was added and closed"
       },
       {
-        "url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/screenshot-3.webp",
+        "url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/screenshot-3.webp",
         "caption": "What your agents carry"
       },
       {
-        "url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/screenshot-garden.webp",
+        "url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/screenshot-garden.webp",
         "caption": "Finished items bloom in the Garden"
       }
     ],
     "versions": [
+      {
+        "version": "1.4.1",
+        "released_at": "2026-12-17",
+        "notes_md": "### Fixed\n\n- \"Waiting on you\" and \"You wait for others\" in the heading no longer count snoozed items, so the totals match the lists. A snoozed item is not on you until it wakes. My Day reads the same numbers.\n- On the Activity page the empty table and the note follow the language of the Journal.",
+        "capabilities": [
+          {
+            "code": "creates_schedules",
+            "label": "Runs on a schedule",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_agents",
+            "label": "Lets your agents work on it",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "writes_data",
+            "label": "Keeps its own data in your Cognis",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "creates_documents",
+            "label": "Adds documents to your Library",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "grants_access",
+            "label": "Gives the agents you choose access to its data",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_program_tools",
+            "label": "Runs its own small programs",
+            "detail": [
+              "Add check",
+              "Export",
+              "Migrate"
+            ],
+            "technical": [
+              "journal_add_check",
+              "journal_export",
+              "journal_migrate"
+            ]
+          },
+          {
+            "code": "uses_tools",
+            "label": "Can change things in your Cognis",
+            "detail": [
+              "Documents and files",
+              "Its data tables",
+              "Schedules",
+              "Workflows"
+            ],
+            "technical": [
+              "builtin:artifact_get_content",
+              "builtin:artifact_write",
+              "builtin:data_sql",
+              "builtin:get_workflow",
+              "builtin:manage_schedules",
+              "builtin:update_workflow",
+              "data_sql"
+            ]
+          }
+        ],
+        "capabilities_grew": false,
+        "withdrawn": false,
+        "executable": false,
+        "release_digest": null,
+        "install_blocked": null,
+        "requires_cognis": null
+      },
+      {
+        "version": "1.4.0",
+        "released_at": "2026-12-16",
+        "notes_md": "### Changed\n\n- Every list is a list of items you act on directly: Done, Snooze until a time you pick (later today, tomorrow, next week or a date), Edit, Decide (the options your agent offers, or your own answer), Hand to agent and Drop. Tap an item for its details, notes, where it came from and its history.\n- Done, Snooze and Drop can be undone right after, from the bar at the bottom or from \"What I did\" on the History page. Drop no longer asks first.\n- Add something in one line at the top of For you; with a time (\"tomorrow at 9\") it becomes a reminder. What you just added shows right under it.\n- Snoozed items leave their lists until their time and wait in a Snoozed list on the overview.\n- Waiting for others on the overview shows the first five, with \"Show all\" for the rest; the Agents page lists them all.\n- Other apps that use the Journal's actions (My Day) get the same actions, in your language.",
+        "capabilities": [
+          {
+            "code": "creates_schedules",
+            "label": "Runs on a schedule",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_agents",
+            "label": "Lets your agents work on it",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "writes_data",
+            "label": "Keeps its own data in your Cognis",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "creates_documents",
+            "label": "Adds documents to your Library",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "grants_access",
+            "label": "Gives the agents you choose access to its data",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_program_tools",
+            "label": "Runs its own small programs",
+            "detail": [
+              "Add check",
+              "Export",
+              "Migrate"
+            ],
+            "technical": [
+              "journal_add_check",
+              "journal_export",
+              "journal_migrate"
+            ]
+          },
+          {
+            "code": "uses_tools",
+            "label": "Can change things in your Cognis",
+            "detail": [
+              "Documents and files",
+              "Its data tables",
+              "Schedules",
+              "Workflows"
+            ],
+            "technical": [
+              "builtin:artifact_get_content",
+              "builtin:artifact_write",
+              "builtin:data_sql",
+              "builtin:get_workflow",
+              "builtin:manage_schedules",
+              "builtin:update_workflow",
+              "data_sql"
+            ]
+          }
+        ],
+        "capabilities_grew": false,
+        "withdrawn": false,
+        "executable": false,
+        "release_digest": null,
+        "install_blocked": null,
+        "requires_cognis": null
+      },
+      {
+        "version": "1.3.3",
+        "released_at": "2026-12-16",
+        "notes_md": "A list shows the first 4,000 characters of a long note, ending with \"\u2026\". A note longer than a dashboard value may hold made its whole list fail, and with it every update of the Journal.",
+        "capabilities": [
+          {
+            "code": "creates_schedules",
+            "label": "Runs on a schedule",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_agents",
+            "label": "Lets your agents work on it",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "writes_data",
+            "label": "Keeps its own data in your Cognis",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "creates_documents",
+            "label": "Adds documents to your Library",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "grants_access",
+            "label": "Gives the agents you choose access to its data",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_program_tools",
+            "label": "Runs its own small programs",
+            "detail": [
+              "Add check",
+              "Export",
+              "Migrate"
+            ],
+            "technical": [
+              "journal_add_check",
+              "journal_export",
+              "journal_migrate"
+            ]
+          },
+          {
+            "code": "uses_tools",
+            "label": "Can change things in your Cognis",
+            "detail": [
+              "Documents and files",
+              "Its data tables",
+              "Schedules",
+              "Workflows"
+            ],
+            "technical": [
+              "builtin:artifact_get_content",
+              "builtin:artifact_write",
+              "builtin:data_sql",
+              "builtin:get_workflow",
+              "builtin:manage_schedules",
+              "builtin:update_workflow",
+              "data_sql"
+            ]
+          }
+        ],
+        "capabilities_grew": false,
+        "withdrawn": false,
+        "executable": false,
+        "release_digest": null,
+        "install_blocked": null,
+        "requires_cognis": null
+      },
+      {
+        "version": "1.3.2",
+        "released_at": "2026-12-16",
+        "notes_md": "The journal defines once what needs you (`v_attention`): overdue, due today, on you and waiting for others. The heading counts and My Day read the same view, so both apps show the same numbers. An item is overdue once its time has passed (an item due at midnight the next day), and on you counts only items you act on, not notes, watches or triage.",
+        "capabilities": [
+          {
+            "code": "creates_schedules",
+            "label": "Runs on a schedule",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_agents",
+            "label": "Lets your agents work on it",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "writes_data",
+            "label": "Keeps its own data in your Cognis",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "creates_documents",
+            "label": "Adds documents to your Library",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "grants_access",
+            "label": "Gives the agents you choose access to its data",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_program_tools",
+            "label": "Runs its own small programs",
+            "detail": [
+              "Add check",
+              "Export",
+              "Migrate"
+            ],
+            "technical": [
+              "journal_add_check",
+              "journal_export",
+              "journal_migrate"
+            ]
+          },
+          {
+            "code": "uses_tools",
+            "label": "Can change things in your Cognis",
+            "detail": [
+              "Documents and files",
+              "Its data tables",
+              "Schedules",
+              "Workflows"
+            ],
+            "technical": [
+              "builtin:artifact_get_content",
+              "builtin:artifact_write",
+              "builtin:data_sql",
+              "builtin:get_workflow",
+              "builtin:manage_schedules",
+              "builtin:update_workflow",
+              "data_sql"
+            ]
+          }
+        ],
+        "capabilities_grew": false,
+        "withdrawn": false,
+        "executable": false,
+        "release_digest": null,
+        "install_blocked": null,
+        "requires_cognis": null
+      },
+      {
+        "version": "1.3.1",
+        "released_at": "2026-12-15",
+        "notes_md": "The collector closes schedule failure alerts when the next complete schedule check confirms recovery.",
+        "capabilities": [
+          {
+            "code": "creates_schedules",
+            "label": "Runs on a schedule",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_agents",
+            "label": "Lets your agents work on it",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "writes_data",
+            "label": "Keeps its own data in your Cognis",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "creates_documents",
+            "label": "Adds documents to your Library",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "grants_access",
+            "label": "Gives the agents you choose access to its data",
+            "detail": [],
+            "technical": []
+          },
+          {
+            "code": "runs_program_tools",
+            "label": "Runs its own small programs",
+            "detail": [
+              "Add check",
+              "Export",
+              "Migrate"
+            ],
+            "technical": [
+              "journal_add_check",
+              "journal_export",
+              "journal_migrate"
+            ]
+          },
+          {
+            "code": "uses_tools",
+            "label": "Can change things in your Cognis",
+            "detail": [
+              "Documents and files",
+              "Its data tables",
+              "Schedules",
+              "Workflows"
+            ],
+            "technical": [
+              "builtin:artifact_get_content",
+              "builtin:artifact_write",
+              "builtin:data_sql",
+              "builtin:get_workflow",
+              "builtin:manage_schedules",
+              "builtin:update_workflow",
+              "data_sql"
+            ]
+          }
+        ],
+        "capabilities_grew": false,
+        "withdrawn": false,
+        "executable": false,
+        "release_digest": null,
+        "install_blocked": null,
+        "requires_cognis": null
+      },
       {
         "version": "1.3.0",
         "released_at": "2026-12-14",
@@ -701,12 +1115,14 @@
           "category": "work",
           "entry": "dashboard"
         },
-        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/icon.svg",
+        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/icon.svg",
         "entry": null,
         "badge": null,
+        "status_line": null,
         "updated_at": "2026-12-11T12:01:00",
         "health_status": "error",
         "health_issue_count": 1,
+        "needs_owner_approval": false,
         "project_id": null,
         "owner_email": "alice@example.org",
         "owner_name": "Alice",
@@ -730,12 +1146,14 @@
           "category": "work",
           "entry": "dashboard"
         },
-        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/icon.svg",
+        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/icon.svg",
         "entry": null,
         "badge": null,
+        "status_line": null,
         "updated_at": "2026-12-11T12:00:00",
         "health_status": "ok",
         "health_issue_count": 0,
+        "needs_owner_approval": false,
         "project_id": null,
         "owner_email": "alice@example.org",
         "owner_name": "Alice",
@@ -804,12 +1222,12 @@
         "github_url": null,
         "bio": null
       },
-      "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/icon.svg",
-      "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/banner.webp",
+      "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/icon.svg",
+      "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/banner.webp",
       "accent": "amber",
       "source": "bundled",
-      "latest_version": "1.3.0",
-      "installed_version": "1.3.0",
+      "latest_version": "1.4.1",
+      "installed_version": "1.4.1",
       "update_available": false,
       "configuration_count": 0,
       "health_status": null,
@@ -839,12 +1257,46 @@
           "github_url": null,
           "bio": null
         },
-        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/icon.svg",
-        "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/banner.webp",
+        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/icon.svg",
+        "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/banner.webp",
         "accent": "amber",
         "source": "bundled",
-        "latest_version": "1.3.0",
-        "installed_version": "1.3.0",
+        "latest_version": "1.4.1",
+        "installed_version": "1.4.1",
+        "update_available": false,
+        "configuration_count": 0,
+        "health_status": null,
+        "available_for": [],
+        "install_blocked": null,
+        "requires_cognis": null,
+        "comes_with": null
+      },
+      {
+        "package_id": "cognis.my-day",
+        "name": "My Day",
+        "tagline": "One place for what matters now",
+        "category": "productivity",
+        "keywords": [
+          "agenda",
+          "journal",
+          "news",
+          "daily brief"
+        ],
+        "kind": "app",
+        "publisher": {
+          "id": "cognis",
+          "name": "Cognis",
+          "verified": true,
+          "avatar_url": null,
+          "github_url": null,
+          "bio": null
+        },
+        "icon_url": "/api/v1/store/packages/cognis.my-day/versions/0.4.3/media/media/icon.svg",
+        "banner_url": null,
+        "accent": "amber",
+        "source": "bundled",
+        "latest_version": "0.4.3",
+        "installed_version": "0.4.3",
         "update_available": false,
         "configuration_count": 0,
         "health_status": null,
@@ -1271,12 +1723,12 @@
           "github_url": null,
           "bio": null
         },
-        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/icon.svg",
-        "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/banner.webp",
+        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/icon.svg",
+        "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/banner.webp",
         "accent": "amber",
         "source": "bundled",
-        "latest_version": "1.3.0",
-        "installed_version": "1.3.0",
+        "latest_version": "1.4.1",
+        "installed_version": "1.4.1",
         "update_available": false,
         "configuration_count": 0,
         "health_status": null,
@@ -1287,6 +1739,40 @@
           "version": "9.0.0",
           "requires_cognis": "99.0.0"
         }
+      },
+      {
+        "package_id": "cognis.my-day",
+        "name": "My Day",
+        "tagline": "One place for what matters now",
+        "category": "productivity",
+        "keywords": [
+          "agenda",
+          "journal",
+          "news",
+          "daily brief"
+        ],
+        "kind": "app",
+        "publisher": {
+          "id": "cognis",
+          "name": "Cognis",
+          "verified": true,
+          "avatar_url": null,
+          "github_url": null,
+          "bio": null
+        },
+        "icon_url": "/api/v1/store/packages/cognis.my-day/versions/0.4.3/media/media/icon.svg",
+        "banner_url": null,
+        "accent": "amber",
+        "source": "bundled",
+        "latest_version": "0.4.3",
+        "installed_version": "0.4.3",
+        "update_available": false,
+        "configuration_count": 0,
+        "health_status": null,
+        "available_for": [],
+        "install_blocked": null,
+        "requires_cognis": null,
+        "comes_with": null
       },
       {
         "package_id": "acme.notes",
@@ -1599,12 +2085,12 @@
         "github_url": null,
         "bio": null
       },
-      "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/icon.svg",
-      "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/banner.webp",
+      "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/icon.svg",
+      "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/banner.webp",
       "accent": "amber",
       "source": "bundled",
-      "latest_version": "1.3.0",
-      "installed_version": "1.3.0",
+      "latest_version": "1.4.1",
+      "installed_version": "1.4.1",
       "update_available": false,
       "configuration_count": 0,
       "health_status": null,
@@ -1634,12 +2120,46 @@
           "github_url": null,
           "bio": null
         },
-        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/icon.svg",
-        "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.3.0/media/media/banner.webp",
+        "icon_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/icon.svg",
+        "banner_url": "/api/v1/store/packages/cognis.journal/versions/1.4.1/media/media/banner.webp",
         "accent": "amber",
         "source": "bundled",
-        "latest_version": "1.3.0",
-        "installed_version": "1.3.0",
+        "latest_version": "1.4.1",
+        "installed_version": "1.4.1",
+        "update_available": false,
+        "configuration_count": 0,
+        "health_status": null,
+        "available_for": [],
+        "install_blocked": null,
+        "requires_cognis": null,
+        "comes_with": null
+      },
+      {
+        "package_id": "cognis.my-day",
+        "name": "My Day",
+        "tagline": "One place for what matters now",
+        "category": "productivity",
+        "keywords": [
+          "agenda",
+          "journal",
+          "news",
+          "daily brief"
+        ],
+        "kind": "app",
+        "publisher": {
+          "id": "cognis",
+          "name": "Cognis",
+          "verified": true,
+          "avatar_url": null,
+          "github_url": null,
+          "bio": null
+        },
+        "icon_url": "/api/v1/store/packages/cognis.my-day/versions/0.4.3/media/media/icon.svg",
+        "banner_url": null,
+        "accent": "amber",
+        "source": "bundled",
+        "latest_version": "0.4.3",
+        "installed_version": "0.4.3",
         "update_available": false,
         "configuration_count": 0,
         "health_status": null,

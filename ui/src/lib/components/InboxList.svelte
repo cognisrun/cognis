@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { goto } from '$app/navigation';
+  import { openHrefInWorkspace } from '$lib/dashboard/launcher';
   import Bell from 'lucide-svelte/icons/bell';
   import Check from 'lucide-svelte/icons/check';
   import { inbox, markInboxRead, refreshInbox, setInboxUnreadOnly } from '$lib/stores/inbox';
@@ -15,7 +15,7 @@
   async function open(item: InboxItem): Promise<void> {
     if (!item.read_at) await markInboxRead([item.notification_id]);
     // Notifications never authorize access; destination routes check current grants.
-    if (item.href.startsWith('/') && !item.href.startsWith('//') && !item.href.includes('\\')) void goto(item.href);
+    if (item.href.startsWith('/') && !item.href.startsWith('//') && !item.href.includes('\\')) void openHrefInWorkspace(item.href);
   }
 </script>
 

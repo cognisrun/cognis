@@ -467,17 +467,11 @@ def test_revision_thinning_keeps_the_intersection_of_keep_sets() -> None:
     enforced = instance("E", "enforced", IMAGES, {"type": "trash_revisions", "keep_last": 3})
     lenient = spec("U", IMAGES, {"type": "trash_revisions", "keep_last": 4})
     strict = spec("U", IMAGES, {"type": "trash_revisions", "keep_last": 2})
-    assert removed(plan(document(), [enforced, lenient])) == [("E", "art_2"), ("E", "art_1")]
-    assert removed(plan(document(), [enforced, strict])) == [
-        ("U", "art_3"),
-        ("E", "art_2"),
-        ("E", "art_1"),
-    ]
+    # The first revision (art_1) names the document and always stays.
+    assert removed(plan(document(), [enforced, lenient])) == [("E", "art_2")]
+    assert removed(plan(document(), [enforced, strict])) == [("U", "art_3"), ("E", "art_2")]
     # A person's keep leaves only the enforced keep set.
-    assert removed(plan(document(), [enforced, spec("K", IMAGES, KEEP)])) == [
-        ("E", "art_2"),
-        ("E", "art_1"),
-    ]
+    assert removed(plan(document(), [enforced, spec("K", IMAGES, KEEP)])) == [("E", "art_2")]
 
 
 def test_holds_and_regex_timeouts_protect_content() -> None:

@@ -1,0 +1,130 @@
+{
+  "type":"dashboard","title":"${t:title}",
+  "metadata":{"viewer_identity":{"label":"${t:title}","theme":{"query":"SELECT CASE phase WHEN 'morning' THEN '#e98a5f' WHEN 'day' THEN '#3a8fd6' WHEN 'golden' THEN '#de7a25' WHEN 'evening' THEN '#5145b8' WHEN 'night' THEN '#27306b' ELSE 'none' END AS accent, CASE phase WHEN 'morning' THEN '#f4c26b' WHEN 'day' THEN '#7cc8ef' WHEN 'golden' THEN '#f0b64a' WHEN 'evening' THEN '#9a5bc4' WHEN 'night' THEN '#3d3f8a' END AS accent_end, CASE WHEN phase IN ('evening','night') THEN 'dark' END AS band_tone, celestial, arc, CASE WHEN viewed=today THEN now() + INTERVAL 5 MINUTE END AS refresh_at FROM (${sky}) sky"}}},
+  "timezone":"${timezone}",
+  "number_format":{"locale":"${t:language}"},
+  "params":{"day":{"type":"date_range","default":"today","max_span_days":1,"transient":true}},
+  "data_sources":{"ledger":{"artifact":"${ledger}"}},
+  "pages":[
+    {"id":"overview","title":"${t:overview}","blocks":[
+      {"type":"date_range","param":"day","title":"${t:day}"},
+      {
+        "type":"data_table","layout":"decision","row_key":"heading",
+        "columns":["heading","stamp","deadline","decision","recap","focus","facts","notice"],
+        "rows":{"query":"WITH sky AS (${sky}), d AS (SELECT viewed AS dt, phase AS mode, CASE WHEN phase IN ('evening','past','night') THEN 'evening' ELSE 'morning' END AS prefer FROM sky), e AS (SELECT d.*, e.* FROM d LEFT JOIN ledger.editions e ON e.local_date=d.dt AND mode NOT IN ('night','future') ORDER BY e.phase=prefer DESC LIMIT 1), labels AS (SELECT *, CASE WHEN '${q:language}'='cs' THEN ['Pondělí','Úterý','Středa','Čtvrtek','Pátek','Sobota','Neděle'][isodow(dt)] || ' ' || day(dt) || '. ' || ['ledna','února','března','dubna','května','června','července','srpna','září','října','listopadu','prosince'][month(dt)] ELSE strftime(dt,'%A %-d %B') END AS date_label, strftime(timezone(zone,edition_at),'%H:%M') AS clock_label FROM e) SELECT CASE WHEN mode='evening' AND phase='evening' THEN '${q:how_day}' ELSE date_label END AS heading, CASE WHEN mode='evening' AND phase='evening' THEN date_label || ' · ' || clock_label ELSE CASE mode WHEN 'morning' THEN '${q:greeting}' WHEN 'day' THEN '${q:greet_day}' WHEN 'golden' THEN '${q:greet_golden}' WHEN 'evening' THEN '${q:goodnight}' WHEN 'night' THEN '${q:greet_night}' WHEN 'past' THEN '${q:archive}' ELSE '${q:plan}' END || CASE WHEN mode IN ('morning','past') THEN ' · ' || clock_label ELSE '' END END AS stamp, CASE WHEN phase='morning' THEN (SELECT value FROM ledger.meta WHERE key='deadline:'||edition_id) END AS deadline, CASE WHEN phase='morning' THEN decision END AS decision, CASE WHEN phase='evening' THEN recap || coalesce(chr(10) || '${q:start_with}: ' || decision, '') END AS recap, CASE WHEN mode='past' THEN '${q:decided}' ELSE '${q:focus}' END AS focus, CASE WHEN phase='morning' AND mode IN ('morning','day','golden') THEN (SELECT value FROM ledger.meta WHERE key='facts:'||edition_id) END AS facts, CASE WHEN phase IS NULL THEN CASE WHEN mode='past' THEN '${q:empty}' WHEN mode IN ('night','future') THEN NULL WHEN ${scheduled} AND now()<timezone('${timezone}', dt + TIME '${clock}') THEN '${q:soon} ${clock}' ELSE '${q:unpublished}' END END AS notice FROM labels"}
+      },
+      {
+        "type":"data_table","layout":"decision","hide_when_empty":true,"row_key":"notice","columns":["heading","notice"],
+        "when":{"query":"SELECT phase IN ('golden','evening') AS value FROM (${sky}) sky"},
+        "rows":{"query":"SELECT '${q:evening}' AS heading, '${q:later} ${night_clock}' AS notice FROM (${sky}) sky WHERE ${night} AND evening_at IS NULL AND now()<timezone('${timezone}', today + TIME '${night_clock}')"}
+      },
+      {
+        "type":"data_table","layout":"day_agenda","hide_when_empty":true,"row_key":"idx",
+        "when":{"query":"SELECT phase IN ('morning','day','golden') AS value FROM (${sky}) sky"},
+        "columns":["idx","zone","title","start","description","preview"],
+        "rows":{"query":"SELECT upcoming.*, CASE WHEN phase='golden' THEN '${q:still_today}' ELSE '${q:next}' END AS preview FROM (${events}) upcoming, (${sky}) sky WHERE try_cast(start AS TIMESTAMPTZ)>=now() OR try_cast(start AS TIMESTAMPTZ)=CAST($day[1] AS TIMESTAMPTZ) ORDER BY try_cast(start AS TIMESTAMPTZ)=CAST($day[1] AS TIMESTAMPTZ),try_cast(start AS TIMESTAMPTZ),idx LIMIT 5"}
+      },
+      {
+        "type":"data_table","layout":"decision","hide_when_empty":true,"row_key":"id",
+        "when":{"query":"SELECT phase IN ('evening','past') AS value FROM (${sky}) sky"},
+        "columns":["id","item","glyph","hue","section_heading","stamp","delta","total","target_page"],
+        "rows":{"query":"WITH sky AS (${sky}), done AS (SELECT 'done' || d.key AS id, d.value->>'$' AS item, 'check' AS glyph, 'teal' AS hue, NULL AS stamp, NULL AS delta, 0 AS kind, NULL AS started FROM sky, ledger.editions e JOIN ledger.meta m ON m.key='evening:'||e.edition_id JOIN LATERAL json_each(m.value, '$.done') d ON true WHERE e.phase='evening' AND e.local_date=sky.viewed UNION ALL SELECT 'event' || a.key, a.value->>'title', 'calendar', 'sky', strftime(timezone(e.zone, CAST(a.value->>'start' AS TIMESTAMPTZ)),'%Y-%m-%dT%H:%M'), CASE WHEN sky.viewed=sky.today THEN 0 END, 1, CAST(a.value->>'start' AS TIMESTAMPTZ) FROM sky, ledger.editions e JOIN ledger.meta m ON m.key='agenda:'||e.edition_id JOIN LATERAL json_each(m.value) a ON true WHERE e.phase='morning' AND e.local_date=sky.viewed AND CAST(a.value->>'start' AS TIMESTAMPTZ)<now() AND CAST(a.value->>'start' AS TIMESTAMPTZ)<>CAST($day[1] AS TIMESTAMPTZ)) SELECT id, item, glyph, hue, stamp, delta, count(*) OVER () AS total, CASE kind WHEN 1 THEN 'agenda' ELSE 'evening' END AS target_page, CASE WHEN viewed=today THEN '${q:today_done}' ELSE '${q:done_day}' END AS section_heading FROM done, sky ORDER BY kind, started, id"}
+      },
+      {
+        "type":"data_table","layout":"decision","hide_when_empty":true,"row_key":"id",
+        "when":{"query":"SELECT phase IN ('evening','past') AS value FROM (${sky}) sky"},
+        "columns":["id","item","glyph","hue","section_heading","total","target_page"],
+        "rows":{"query":"SELECT 'open' || o.key AS id, o.value->>'$' AS item, 'clock' AS glyph, 'amber' AS hue, '${q:open}' AS section_heading, count(*) OVER () AS total, 'evening' AS target_page FROM (${sky}) sky, ledger.editions e JOIN ledger.meta m ON m.key='evening:'||e.edition_id JOIN LATERAL json_each(m.value, '$.open') o ON true WHERE e.phase='evening' AND e.local_date=sky.viewed ORDER BY CAST(o.key AS INTEGER)"}
+      },
+      {
+        "type":"data_table","layout":"day_agenda","hide_when_empty":true,"row_key":"idx",
+        "when":{"query":"SELECT phase IN ('golden','evening','night','future') AS value FROM (${sky}) sky"},
+        "columns":["idx","heading","zone","title","start","description","all_day"],
+        "rows":{"query":"WITH sky AS (${sky}), morning AS (SELECT 'm' || a.key AS idx, e.zone, a.value->>'title' AS title, a.value->>'start' AS start, a.value->>'description' AS description, coalesce(strftime(timezone(e.zone,try_cast(a.value->>'start' AS TIMESTAMPTZ)),'%H:%M')='00:00',false) AS all_day FROM sky, ledger.editions e JOIN ledger.meta m ON m.key='agenda:'||e.edition_id JOIN LATERAL json_each(m.value) a ON true WHERE e.phase='morning' AND e.local_date=sky.coming), evening AS (SELECT 'e' || a.key, e.zone, a.value->>'title', a.value->>'start', a.value->>'description', coalesce(strftime(timezone(e.zone,try_cast(a.value->>'start' AS TIMESTAMPTZ)),'%H:%M')='00:00',false) FROM sky, ledger.editions e JOIN ledger.meta m ON m.key='evening:'||e.edition_id JOIN LATERAL json_each(m.value, '$.tomorrow') a ON true WHERE e.phase='evening' AND e.local_date=sky.coming-1) SELECT x.*, CASE WHEN coming=today THEN '${q:agenda}' WHEN coming=today+1 THEN '${q:tomorrow}' ELSE '${q:day_agenda}' END AS heading FROM (SELECT * FROM morning UNION ALL SELECT * FROM evening WHERE NOT EXISTS (SELECT 1 FROM morning)) x, sky ORDER BY try_cast(start AS TIMESTAMPTZ), idx"}
+      },
+      {
+        "type":"data_table","layout":"list","hide_when_empty":true,"row_key":"id","title_column":"item",
+        "when":{"query":"SELECT phase NOT IN ('night','future') AS value FROM (${sky}) sky"},
+        "columns":["item","body_md","url","source_label",{"key":"section_heading","label":"${t:sections}","hidden":true}],
+        "rows":{"query":"SELECT s.key AS id, s.value->>'section' AS section_heading, s.value->>'title_md' AS item, s.value->>'body_md' AS body_md, s.value->>'url' AS url, s.value->>'source_label' AS source_label FROM (${sky}) sky, ledger.editions e JOIN ledger.meta m ON m.key='sections:'||e.edition_id JOIN LATERAL json_each(m.value) s ON true WHERE e.local_date=sky.viewed AND e.phase=CASE WHEN sky.phase IN ('evening','past') THEN 'evening' ELSE 'morning' END ORDER BY CAST(s.key AS INTEGER)"}
+      },
+      {
+        "type":"data_table","layout":"decision","hide_when_empty":true,"row_key":"reflection","columns":["reflection","write_label"],
+        "when":{"query":"SELECT phase IN ('evening','past') AS value FROM (${sky}) sky"},
+        "rows":{"query":"SELECT reflection, '${q:write}' AS write_label FROM ledger.editions WHERE phase='evening' AND local_date=${date} AND reflection IS NOT NULL"}
+      },
+      {
+        "type":"data_table","layout":"news","row_key":"rank","hide_when_empty":true,
+        "when":{"query":"SELECT phase IN ('morning','day') AS value FROM (${sky}) sky"},
+        "columns":[{"key":"rank","label":"#"},{"key":"title","label":"${t:news}"},{"key":"image_ref","label":"${t:news}","format":"image","image_purpose":"cognis__my_day__news"},"consequence","outlet","url","published_at","edition_at","topic","alt","lead","preview"],
+        "rows":{"query":"SELECT *, '${q:news}' AS preview FROM (${stories}) selected ORDER BY image_ref IS NULL,rank LIMIT 3"}
+      },
+      {
+        "type":"accordion",
+        "when":{"query":"SELECT phase IN ('evening','past') AND EXISTS (SELECT 1 FROM ledger.editions WHERE phase='morning' AND local_date=viewed) AS value FROM (${sky}) sky"},
+        "items":[{"type":"section","title":"${t:morning}","blocks":[
+          {
+            "type":"data_table","layout":"decision","hide_when_empty":true,"row_key":"heading","columns":["heading","stamp","decision","focus"],
+            "rows":{"query":"SELECT '${q:morning}' AS heading, strftime(timezone(zone,edition_at),'%H:%M') AS stamp, CASE (SELECT value FROM ledger.meta WHERE key='outcome:'||edition_id) WHEN 'done' THEN '${q:yes} · ' WHEN 'open' THEN '${q:no} · ' ELSE '' END || decision AS decision, '${q:focus}' AS focus FROM ledger.editions WHERE phase='morning' AND local_date=${date}"}
+          },
+          {
+            "type":"data_table","layout":"day_agenda","row_key":"idx","hide_when_empty":true,"columns":["idx","heading","zone","title","start","description","all_day"],
+            "rows":{"query":"SELECT *, '${q:agenda}' AS heading FROM (${events}) agenda ORDER BY try_cast(start AS TIMESTAMPTZ),idx"}
+          },
+          {
+            "type":"data_table","layout":"news","row_key":"rank","hide_when_empty":true,
+            "columns":[{"key":"rank","label":"#"},{"key":"title","label":"${t:news}"},{"key":"image_ref","label":"${t:news}","format":"image","image_purpose":"cognis__my_day__news"},"consequence","outlet","url","published_at","edition_at","topic","alt","lead","preview"],
+            "rows":{"query":"SELECT *, '${q:news}' AS preview FROM (${stories}) selected ORDER BY image_ref IS NULL,rank"}
+          }
+        ]}]
+      }
+    ]},
+    {"id":"news","title":"${t:news}","blocks":[
+      {"type":"date_range","param":"day","title":"${t:day}"},
+      {
+        "type":"data_table","layout":"decision","hide_when_empty":true,"row_key":"notice","columns":["notice"],
+        "rows":{"query":"SELECT CASE WHEN ${published} THEN '${q:no_news}' WHEN ${scheduled} AND now()<timezone('${timezone}', ${date} + TIME '${clock}') THEN '${q:soon} ${clock}' ELSE '${q:empty}' END AS notice WHERE NOT EXISTS (${stories})"}
+      },
+      {
+        "type":"data_table","layout":"news","row_key":"rank","hide_when_empty":true,
+        "columns":[{"key":"rank","label":"#"},{"key":"title","label":"${t:news}"},{"key":"image_ref","label":"${t:news}","format":"image","image_purpose":"cognis__my_day__news"},"consequence","outlet","url","published_at","edition_at","topic","alt","lead"],
+        "rows":{"query":"SELECT * FROM (${stories}) selected ORDER BY image_ref IS NULL,rank"}
+      }
+    ]},
+    {"id":"tasks","title":"${t:tasks}","blocks":[
+      {"type":"date_range","param":"day","title":"${t:day}"}
+    ]},
+    {"id":"agenda","title":"${t:calendar}","blocks":[
+      {"type":"date_range","param":"day","title":"${t:day}"},
+      {
+        "type":"data_table","layout":"decision","hide_when_empty":true,"row_key":"notice","columns":["notice"],
+        "rows":{"query":"SELECT CASE WHEN ${published} THEN '${q:quiet}' WHEN ${scheduled} AND now()<timezone('${timezone}', ${date} + TIME '${clock}') THEN '${q:soon} ${clock}' ELSE '${q:empty}' END AS notice WHERE NOT EXISTS (${events})"}
+      },
+      {
+        "type":"data_table","layout":"day_agenda","row_key":"idx","hide_when_empty":true,"columns":["idx","heading","zone","title","start","description","all_day"],
+        "rows":{"query":"SELECT *, '${q:agenda}' AS heading FROM (${events}) agenda ORDER BY try_cast(start AS TIMESTAMPTZ),idx"}
+      }
+    ]},
+    {"id":"evening","title":"${t:night}","when":{"query":"SELECT ${has_evening} AS value"},"blocks":[
+      {"type":"date_range","param":"day","title":"${t:day}"},
+      {
+        "type":"data_table","layout":"decision","row_key":"heading","columns":["heading","stamp","recap","reflection","write_label","notice"],
+        "rows":{"query":"SELECT '${q:evening}' AS heading,strftime(timezone(zone,edition_at),'%H:%M') AS stamp,recap || coalesce(chr(10) || '${q:start_with}: ' || decision, '') AS recap,reflection,'${q:write}' AS write_label,CASE WHEN phase IS NULL THEN CASE WHEN ${night} AND now()<timezone('${timezone}', dt + TIME '${night_clock}') THEN '${q:later} ${night_clock}' ELSE '${q:no_night}' END END AS notice FROM (SELECT ${date} AS dt) d LEFT JOIN ledger.editions ON local_date=dt AND phase='evening'"}
+      },
+      {
+        "type":"data_table","layout":"list","icon":"check","color":"teal","count":true,"hide_when_empty":true,"row_key":"id","title":"${t:finished}","title_column":"item","icon_column":"glyph","color_column":"hue",
+        "columns":["item"],
+        "rows":{"query":"SELECT 'done' || d.key AS id, d.value->>'$' AS item, 'check' AS glyph, 'teal' AS hue, 8 AS fold_after FROM ledger.editions e JOIN ledger.meta m ON m.key='evening:'||e.edition_id JOIN LATERAL json_each(m.value, '$.done') d ON true WHERE e.phase='evening' AND e.local_date=${date} ORDER BY CAST(d.key AS INTEGER)"}
+      },
+      {
+        "type":"data_table","layout":"list","icon":"clock","color":"amber","count":true,"hide_when_empty":true,"row_key":"id","title":"${t:open}","title_column":"item","icon_column":"glyph","color_column":"hue",
+        "columns":["item"],
+        "rows":{"query":"SELECT 'open' || o.key AS id, o.value->>'$' AS item, 'clock' AS glyph, 'amber' AS hue, 8 AS fold_after FROM ledger.editions e JOIN ledger.meta m ON m.key='evening:'||e.edition_id JOIN LATERAL json_each(m.value, '$.open') o ON true WHERE e.phase='evening' AND e.local_date=${date} ORDER BY CAST(o.key AS INTEGER)"}
+      },
+      {
+        "type":"data_table","layout":"decision","hide_when_empty":true,"row_key":"idx","columns":["idx","heading","stamp","decision","outcome","agenda","zone","title","start","description"],
+        "rows":{"query":"SELECT coalesce(a.key,'-') AS idx,'${q:morning}' AS heading,strftime(timezone(zone,edition_at),'%H:%M') AS stamp,decision,CASE (SELECT value FROM ledger.meta WHERE key='outcome:'||edition_id) WHEN 'done' THEN '${q:yes}' WHEN 'open' THEN '${q:no}' END AS outcome,'${q:agenda}' AS agenda,e.zone AS zone,a.value->>'title' AS title,a.value->>'start' AS start,a.value->>'description' AS description FROM ledger.editions e LEFT JOIN ledger.meta m ON m.key='agenda:'||e.edition_id LEFT JOIN LATERAL json_each(m.value) a ON true WHERE phase='morning' AND local_date=${date} AND ${has_evening} ORDER BY 9"}
+      }
+    ]}
+  ]
+}

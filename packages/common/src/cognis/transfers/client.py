@@ -7,6 +7,7 @@ import base64
 import contextlib
 import hashlib
 import os
+import re
 import tempfile
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -274,7 +275,14 @@ class BinaryTransferClient:
             assert target is not None and staging is not None
             digest = hashlib.sha256()
             total = 0
-            async with self._http() as http, http.stream("GET", descriptor.url) as response:
+            url = descriptor.url
+            headers = {}
+            if url.startswith("transfer:"):
+                if self.grant is None or not re.fullmatch(r"transfer:art_[a-f0-9]{32}", url):
+                    raise ValueError("Invalid SQL transfer source")
+                url = f"{self.grant.url}/sources/{url.removeprefix('transfer:')}"
+                headers["Authorization"] = f"Bearer {self.grant.token}"
+            async with self._http() as http, http.stream("GET", url, headers=headers) as response:
                 response.raise_for_status()
                 async for chunk in response.aiter_bytes(TRANSFER_CHUNK_BYTES):
                     total += len(chunk)

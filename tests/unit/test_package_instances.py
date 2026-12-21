@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -72,7 +73,9 @@ def _cold_release_cache() -> None:
     releases._cache.clear()
 
 
-async def upload(env: PackageEnv, data: bytes, owner: str = PUBLISHER) -> str:
+async def upload(
+    env: PackageEnv, data: bytes, owner: str = PUBLISHER, supersedes: str | None = None
+) -> str:
     record, _ = await write_artifact_document(
         session_factory=env.factory,
         artifact_store=env.store,
@@ -82,6 +85,7 @@ async def upload(env: PackageEnv, data: bytes, owner: str = PUBLISHER) -> str:
         mime_type="application/zip",
         kind="file",
         purpose="user_artifact",
+        supersedes=supersedes,
     )
     return str(record.artifact_id)
 
@@ -97,10 +101,54 @@ async def publish(
     **package: Any,
 ) -> None:
     data = notes_release(tmp_path, version, hosts=hosts, **package)
-    result = await releases.publish(
-        env.factory, env.store, PUBLISHER, await upload(env, data), visibility, targets or []
+    await publish_personal(env, data, visibility=visibility, targets=targets or [])
+
+
+async def publish_personal(
+    env: PackageEnv,
+    data: bytes,
+    *,
+    owner: str = PUBLISHER,
+    visibility: str = "everyone",
+    targets: list[str] | tuple[str, ...] = (),
+) -> None:
+    """Publish a version of one of ``owner``'s personal apps as Cognis does.
+
+    The first version's archive becomes the app's source; later versions are made from
+    that source, as package_release makes them (its publish step, without moving anyone's
+    audience or planning setups): package_publish refuses an archive from elsewhere.
+    """
+    from cognis.core.packages.files import ZipPackageFiles
+
+    package_id = json.loads(ZipPackageFiles(data).read_text("cognis-package.json"))["id"]
+    async with env.factory() as db:
+        own = sorted(
+            await db.scalars(
+                sa.select(PackageVersionRow).where(
+                    PackageVersionRow.package_id == package_id,
+                    PackageVersionRow.published_by == owner,
+                )
+            ),
+            key=lambda row: releases.version_key(row.version),
+            reverse=True,
+        )
+        head = await releases.source_head(db, owner, own)
+    if head is None:
+        result = await releases.publish(
+            env.factory, env.store, owner, await upload(env, data, owner), visibility, list(targets)
+        )
+        assert result.published, result.report.errors
+        return
+    await releases.publish_source(
+        env.factory,
+        env.store,
+        owner,
+        data,
+        base=releases.ReleaseBase(own[0].version, own[0].release_digest),
+        previous=head.artifact_id,
+        visibility=visibility,
+        targets=list(targets),
     )
-    assert result.published, result.report.errors
 
 
 def lifecycle(env: PackageEnv) -> PackageLifecycle:
@@ -912,6 +960,7 @@ async def test_upgrade_and_remove_refuse_while_tasks_run(tmp_path: Path, backend
 async def test_a_fire_defers_while_its_configuration_applies(tmp_path: Path, backend: str) -> None:
     from cognis.core.events import EventBus
     from cognis.core.scheduler import Scheduler
+    from cognis.models.task import WorkOrigin
     from tests.unit.test_schedule_precheck import _SeedingTaskQueue
 
     async with package_env(tmp_path, backend) as env:
@@ -929,9 +978,10 @@ async def test_a_fire_defers_while_its_configuration_applies(tmp_path: Path, bac
             )
             await db.commit()
 
+        queue = _SeedingTaskQueue(env.factory)
         scheduler = Scheduler(
             env.factory,
-            _SeedingTaskQueue(env.factory),
+            queue,
             EventBus(),
             controller_owner_id="controller:t",
         )
@@ -952,6 +1002,8 @@ async def test_a_fire_defers_while_its_configuration_applies(tmp_path: Path, bac
         assert await scheduler._fire_schedule(schedule_id) is not None
         async with env.factory() as db:
             assert len(list(await db.scalars(sa.select(ScheduleFireRow)))) == 1
+        # The app's schedule runs the app's work.
+        assert queue.submitted[-1]["origin"] == WorkOrigin(type="app", id=configuration_id)
 
 
 @BACKENDS
@@ -1051,7 +1103,9 @@ async def test_withdraw_export_and_reaper(tmp_path: Path, backend: str) -> None:
             404,
             "package_not_found",
         )
-        exported = await releases.export(env.factory, env.store, OTHER, PACKAGE_ID, "1.0.0")
+        exported, _version = await releases.export(
+            env.factory, env.store, OTHER, PACKAGE_ID, "1.0.0"
+        )
         async with env.factory() as db:
             record = await db.get(ArtifactRecordRow, exported)
         assert record is not None and record.owner_email == OTHER

@@ -8,7 +8,6 @@ import {
   parseWorkspaceWindows,
   serializeWorkspaceWindows,
   workspaceKeyboardOwner,
-  defaultWorkspaceRect,
   WorkspaceManager,
   MAX_RETAINED_WORKSPACE_WINDOWS,
   WORKSPACE_DOCK_GAP,
@@ -124,10 +123,10 @@ describe('workspace geometry interaction sessions', () => {
       manager.previewInteraction(token, 550, 280);
       if (action === 'minimize') manager.minimize(original.key);
       if (action === 'close') await manager.close(original.key);
-      if (action === 'geometry') manager.move(original.key, safe.x, safe.y);
+      if (action === 'geometry') manager.move(original.key, safe.x + 50, safe.y);
       if (action === 'projection') {
         manager.replaceProjection(manager.snapshot().map((window) => window.key === original.key
-          ? { ...window, rect: { ...window.rect, x: safe.x } } : window));
+          ? { ...window, rect: { ...window.rect, x: safe.x + 50 } } : window));
       }
       if (action === 'remove') manager.replaceProjection([]);
       expect(manager.isInteractionActive(token)).toBe(false);
@@ -150,8 +149,15 @@ describe('workspace geometry interaction sessions', () => {
     const smaller = { x: 300, y: 100, width: 600, height: 400 };
     manager.setSafeRect(smaller);
     expect(manager.isInteractionActive(token)).toBe(true);
+    // The reflow refits the default-sized window to the smaller area; the move keeps that size inside it.
+    const reflowed = get(manager)[0].rect;
     manager.finishInteraction(token);
-    expect(get(manager)[0].rect).toEqual(smaller);
+    const { x, y, width, height } = get(manager)[0].rect;
+    expect({ width, height }).toEqual({ width: reflowed.width, height: reflowed.height });
+    expect(x).toBeGreaterThanOrEqual(smaller.x);
+    expect(y).toBeGreaterThanOrEqual(smaller.y);
+    expect(x + width).toBeLessThanOrEqual(smaller.x + smaller.width);
+    expect(y + height).toBeLessThanOrEqual(smaller.y + smaller.height);
   });
 
   it('recomputes obsolete snap and unclamped geometry when safe bounds change before finish', () => {
@@ -217,6 +223,386 @@ describe('workspace geometry interaction sessions', () => {
   return { kind, entityId, title: entityId, canonicalHref: `/chat/${entityId}` };
 }
 
+describe('window placement', () => {
+  // Safe areas of a 1440 × 900 and a 1920 × 1080 dashboard (app sidebar on the left, dock clearance below).
+  // New windows open 28 px below the safe top, clear of the maximize zone: y 16 + 28 = 44.
+  const safe1440 = { x: 264, y: 16, width: 1152, height: 780 };
+  const safe1920 = { x: 264, y: 16, width: 1632, height: 960 };
+  const chat = (id: string) => input(id);
+  const doc = (id: string) => ({ kind: 'deliverable' as const, entityId: id, title: id, canonicalHref: `/library/deliverable/${id}` });
+  const rects = (manager: WorkspaceManager) => Object.fromEntries(manager.snapshot().map((window) => [window.entityId, window.rect]));
+  const state = (manager: WorkspaceManager, key: string) => manager.snapshot().find((window) => window.key === key)!;
+
+  it('centres the first window at its text column width and the full height below the maximize zone', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    // (1152 - 688) / 2 = 232 from the left edge; 780 - 28 = 752 high.
+    expect(rects(manager).c).toEqual({ x: 496, y: 44, width: 688, height: 752 });
+    const documents = new WorkspaceManager('desktop', safe1920);
+    documents.open(doc('d'));
+    // (1632 - 720) / 2 = 456.
+    expect(rects(documents).d).toEqual({ x: 720, y: 44, width: 720, height: 932 });
+    const schedule = new WorkspaceManager('desktop', safe1440);
+    schedule.open(input('s', 'schedule'));
+    expect(rects(schedule).s).toEqual({ x: 560, y: 44, width: 560, height: 752 });
+  });
+
+  it('puts a second window beside the first, centred as a pair, when both fit (1920)', () => {
+    const manager = new WorkspaceManager('desktop', safe1920);
+    manager.open(chat('c'));
+    manager.open(doc('d'));
+    // 688 + 12 + 720 = 1420; (1632 - 1420) / 2 = 106.
+    expect(rects(manager)).toEqual({
+      c: { x: 370, y: 44, width: 688, height: 932 },
+      d: { x: 1070, y: 44, width: 720, height: 932 },
+    });
+  });
+
+  it('stacks the pair at the edges when it does not fit, the second on top (1440)', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    manager.open(doc('d'));
+    // The document ends at the right edge: 264 + 1152 - 720 = 696; the two overlap by 952 - 696 = 256.
+    expect(rects(manager)).toEqual({
+      c: { x: 264, y: 44, width: 688, height: 752 },
+      d: { x: 696, y: 44, width: 720, height: 752 },
+    });
+    expect(manager.focusedTopVisibleKey()).toBe('deliverable:d');
+  });
+
+  it('opens the third window centred and cascades later ones by 24 px', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    for (const id of ['a', 'b', 'c', 'd']) manager.open(chat(id));
+    expect(rects(manager).c).toEqual({ x: 496, y: 44, width: 688, height: 752 });
+    expect(rects(manager).d).toEqual({ x: 520, y: 68, width: 688, height: 728 });
+  });
+
+  it('keeps a moved or resized window where the user put it and opens the next one away from it', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    manager.resize('conversation:c', 900, 600);
+    manager.move('conversation:c', 280, 100);
+    manager.open(doc('d'));
+    expect(rects(manager)).toEqual({
+      c: { x: 280, y: 100, width: 900, height: 600 },
+      d: { x: 696, y: 44, width: 720, height: 752 },
+    });
+    // No size is learned: the next chat of the same kind opens at its text column again.
+    const next = new WorkspaceManager('desktop', safe1440);
+    next.open(chat('e'));
+    expect(rects(next).e.width).toBe(688);
+  });
+
+  it('gives a wide document the full safe width and leaves a resized one alone', () => {
+    const manager = new WorkspaceManager('desktop', safe1920);
+    manager.open(doc('wide'));
+    manager.setWideContent('deliverable:wide', true);
+    expect(rects(manager).wide).toEqual({ x: 264, y: 44, width: 1632, height: 932 });
+    const resized = new WorkspaceManager('desktop', safe1920);
+    resized.open(doc('mine'));
+    resized.resize('deliverable:mine', 800, 700);
+    resized.setWideContent('deliverable:mine', true);
+    expect(rects(resized).mine.width).toBe(800);
+  });
+
+  it('grows a window by its side panel so the column keeps its width, and shrinks it back', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    // 1152 - 688 = 464 beside the column.
+    expect(manager.sidePanelRoom('conversation:c')).toBe(464);
+    manager.setSidebar('conversation:c', 352);
+    // 688 + 352 = 1040 no longer fits from x 496 (496 + 1040 > 1416): it moves left to 1416 - 1040 = 376.
+    expect(rects(manager).c).toEqual({ x: 376, y: 44, width: 1040, height: 752 });
+    expect(state(manager, 'conversation:c').sidebar).toEqual({ open: true, extraWidth: 352 });
+    expect(manager.sidebarDocked('conversation:c')).toBe(true);
+    manager.setSidebar('conversation:c', 0);
+    expect(rects(manager).c).toEqual({ x: 496, y: 44, width: 688, height: 752 });
+    expect(state(manager, 'conversation:c').sidebar).toEqual({ open: false, extraWidth: 0 });
+  });
+
+  it('gives back exactly the width a side panel added after the window moved', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    manager.setSidebar('conversation:c', 352);
+    manager.resize('conversation:c', 1040, 600);
+    manager.move('conversation:c', 300, 120);
+    manager.setSafeRect({ ...safe1440, height: 760 });
+    manager.setSidebar('conversation:c', 0);
+    // 1040 - 352 = 688, wherever the window went since.
+    expect(rects(manager).c).toEqual({ x: 300, y: 120, width: 688, height: 600 });
+  });
+
+  it('does not grow a window that cannot keep its column beside the panel; the panel overlays', () => {
+    const narrow = new WorkspaceManager('desktop', { x: 0, y: 0, width: 900, height: 700 });
+    narrow.open(chat('n'));
+    const before = rects(narrow).n;
+    // 900 - 688 = 212 beside the column is less than the 352 panel: it overlays, and the window is unchanged.
+    narrow.setSidebar('conversation:n', 352, true);
+    expect(rects(narrow).n).toEqual(before);
+    expect(state(narrow, 'conversation:n').sidebar).toEqual({ open: true, extraWidth: 0 });
+    expect(narrow.sidebarDocked('conversation:n')).toBe(false);
+    // A maximized window keeps its rect; 1152 - 352 = 800 leaves the 688 column its width.
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('m'));
+    manager.applyPreset('conversation:m', 'maximize');
+    manager.setSidebar('conversation:m', 352);
+    expect(rects(manager).m).toEqual(safe1440);
+    expect(manager.sidebarDocked('conversation:m')).toBe(true);
+  });
+
+  it('overlays a panel a resized window cannot grow by in full, keeping its width', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    manager.resize('conversation:c', 1000, 600);
+    const before = rects(manager).c;
+    // 1000 + 352 > 1152: the window could grow by 152 only, so the panel overlays the chat.
+    manager.setSidebar('conversation:c', 352);
+    expect(rects(manager).c).toEqual(before);
+    expect(state(manager, 'conversation:c').sidebar).toEqual({ open: true, extraWidth: 0 });
+    expect(manager.sidebarDocked('conversation:c')).toBe(false);
+    manager.setSidebar('conversation:c', 352, false);
+    expect(rects(manager).c).toEqual(before);
+  });
+
+  it('drops a window dragged out of maximized at its own width when the screen narrows mid-drag', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    manager.resize('conversation:c', 800, 700);
+    manager.setSidebar('conversation:c', 352);
+    expect(rects(manager).c.width).toBe(1152);
+    manager.applyPreset('conversation:c', 'maximize');
+    const drag = manager.beginInteraction('conversation:c', 'move', 700, 30)!;
+    manager.previewInteraction(drag, 700, 200);
+    // 800 + 352 no longer fits in 950: the panel overlays, and the window keeps the 800 the user gave it.
+    manager.setSafeRect({ ...safe1440, width: 950 });
+    manager.previewInteraction(drag, 690, 300);
+    manager.finishInteraction(drag);
+    expect(state(manager, 'conversation:c')).toMatchObject({
+      maximized: false, rect: { width: 800, height: 700 }, sidebar: { open: true, extraWidth: 0 },
+    });
+    manager.setSidebar('conversation:c', 352, false);
+    expect(rects(manager).c.width).toBe(800);
+  });
+
+  it('gives a maximized or snapped window its own width back on restore, grown again by an open panel', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    manager.setSidebar('conversation:c', 352);
+    manager.applyPreset('conversation:c', 'maximize');
+    expect(state(manager, 'conversation:c').sidebar).toEqual({ open: true, extraWidth: 0 });
+    manager.setSidebar('conversation:c', 352, false);
+    manager.applyPreset('conversation:c', 'restore');
+    expect(rects(manager).c.width).toBe(688);
+    manager.setSidebar('conversation:c', 352);
+    manager.applyPreset('conversation:c', 'left');
+    manager.applyPreset('conversation:c', 'restore');
+    expect(rects(manager).c.width).toBe(1040);
+    expect(state(manager, 'conversation:c').sidebar.extraWidth).toBe(352);
+  });
+
+  it('saves a window snapped by dragging without its side panel, and grows it again on restore', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    manager.setSidebar('conversation:c', 352);
+    manager.move('conversation:c', 300, 300);
+    const drag = manager.beginInteraction('conversation:c', 'move', 400, 310)!;
+    expect(manager.previewInteraction(drag, 400, safe1440.y + 5)?.snapTarget).toBe('maximize');
+    manager.finishInteraction(drag);
+    expect(state(manager, 'conversation:c')).toMatchObject({ maximized: true, sidebar: { open: true, extraWidth: 0 } });
+    expect(state(manager, 'conversation:c').restoreRect?.width).toBe(688);
+    const saved = new WorkspaceManager('desktop', safe1440);
+    saved.hydrate(serializeWorkspaceWindows(manager.snapshot()));
+    expect(state(saved, 'conversation:c').restoreRect?.width).toBe(688);
+    manager.applyPreset('conversation:c', 'restore');
+    expect(rects(manager).c.width).toBe(1040);
+  });
+
+  it('drags a maximized window out at its own width, grown again by an open panel', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    manager.setSidebar('conversation:c', 352);
+    manager.applyPreset('conversation:c', 'maximize');
+    const drag = manager.beginInteraction('conversation:c', 'move', 800, safe1440.y + 10)!;
+    expect(manager.previewInteraction(drag, 800, 300)?.rect.width).toBe(1040);
+    manager.finishInteraction(drag);
+    expect(rects(manager).c.width).toBe(1040);
+    expect(state(manager, 'conversation:c')).toMatchObject({ maximized: false, sidebar: { open: true, extraWidth: 352 } });
+    manager.setSidebar('conversation:c', 352, false);
+    expect(rects(manager).c.width).toBe(688);
+  });
+
+  it('keeps a resized window its own width when dragged from one preset to another', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    manager.resize('conversation:c', 720, 600);
+    manager.setSidebar('conversation:c', 352);
+    manager.applyPreset('conversation:c', 'maximize');
+    const drag = manager.beginInteraction('conversation:c', 'move', 800, safe1440.y + 10)!;
+    expect(manager.previewInteraction(drag, safe1440.x + 2, 400)?.snapTarget).toBe('left');
+    manager.finishInteraction(drag);
+    expect(state(manager, 'conversation:c').snap).toBe('left');
+    manager.setSidebar('conversation:c', 352, false);
+    manager.applyPreset('conversation:c', 'restore');
+    expect(rects(manager).c.width).toBe(720);
+  });
+
+  it('restores a default-sized window at its content width in the current safe area', () => {
+    const small = { x: 0, y: 0, width: 600, height: 700 };
+    const manager = new WorkspaceManager('desktop', small);
+    manager.open(chat('c'));
+    manager.applyPreset('conversation:c', 'maximize');
+    manager.setSafeRect(safe1440);
+    manager.applyPreset('conversation:c', 'restore');
+    expect(rects(manager).c.width).toBe(688);
+  });
+
+  it('applies a side panel to a minimized window so it comes back at the right width', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    manager.minimize('conversation:c');
+    manager.setSidebar('conversation:c', 352);
+    manager.restore('conversation:c');
+    expect(rects(manager).c.width).toBe(1040);
+  });
+
+  it('lets default-sized windows follow a wider safe area, recovering a width the screen clamped', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(doc('wide'));
+    manager.setWideContent('deliverable:wide', true);
+    manager.setSafeRect(safe1920);
+    expect(rects(manager).wide).toEqual({ x: 264, y: 44, width: 1632, height: 932 });
+    const small = { x: 0, y: 0, width: 600, height: 700 };
+    const clamped = new WorkspaceManager('desktop', small);
+    clamped.open(chat('c'));
+    expect(rects(clamped).c.width).toBe(600);
+    clamped.setSafeRect(safe1440);
+    expect(rects(clamped).c).toEqual({ x: 496, y: 44, width: 688, height: 752 });
+  });
+
+  it('refits only default-sized windows when the text size changes', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    manager.setContentWidths({ conversation: 740, document: 780, compact: 560 });
+    // (1152 - 740) / 2 = 206.
+    expect(rects(manager).c).toEqual({ x: 470, y: 44, width: 740, height: 752 });
+    manager.open(chat('d'));
+    expect(rects(manager).d.width).toBe(740);
+    // Resized back to exactly the default width, it is still the user's size.
+    manager.resize('conversation:c', 740, 752);
+    manager.applyPreset('conversation:d', 'maximize');
+    manager.setContentWidths({ conversation: 700, document: 780, compact: 560 });
+    expect(rects(manager).c.width).toBe(740);
+    expect(rects(manager).d).toEqual(safe1440);
+  });
+
+  it('keeps a maximized window maximized across safe-area changes even when it is not the full rect', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('m'));
+    manager.applyPreset('conversation:m', 'maximize');
+    const smaller = { ...safe1440, height: 700 };
+    manager.setSafeRect(smaller);
+    expect(rects(manager).m).toEqual(smaller);
+    expect(state(manager, 'conversation:m').maximized).toBe(true);
+    // A window the user sized to the whole safe area is not maximized: it is clamped, not refit.
+    const sized = new WorkspaceManager('desktop', safe1440);
+    sized.open(chat('s'));
+    sized.resize('conversation:s', safe1440.width, safe1440.height);
+    sized.move('conversation:s', safe1440.x, safe1440.y);
+    expect(state(sized, 'conversation:s').maximized).toBe(false);
+  });
+
+  it('maximizes only when the window is moved up into the top zone', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    manager.move('conversation:c', 400, safe1440.y);
+    const sideways = manager.beginInteraction('conversation:c', 'move', 500, safe1440.y + 10)!;
+    expect(manager.previewInteraction(sideways, 700, safe1440.y + 10)?.snapTarget).toBeNull();
+    manager.finishInteraction(sideways);
+    expect(state(manager, 'conversation:c').maximized).toBe(false);
+    manager.move('conversation:c', 400, 300);
+    const upward = manager.beginInteraction('conversation:c', 'move', 500, 310)!;
+    expect(manager.previewInteraction(upward, 500, safe1440.y + 5)?.snapTarget).toBe('maximize');
+  });
+
+  it('moves a window the screen narrowed mid-drag at its new width, and its side panel closes back to the user\'s', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    manager.resize('conversation:c', 800, 700);
+    manager.move('conversation:c', 300, 100);
+    manager.setSidebar('conversation:c', 352);
+    expect(rects(manager).c.width).toBe(1152);
+    const drag = manager.beginInteraction('conversation:c', 'move', 500, 110)!;
+    manager.previewInteraction(drag, 480, 130);
+    // 950 px leaves no room to grow by 352 beside 800 px: the panel overlays, the window is the user's 800 again.
+    manager.setSafeRect({ ...safe1440, width: 950 });
+    expect(rects(manager).c.width).toBe(800);
+    manager.previewInteraction(drag, 470, 140);
+    manager.finishInteraction(drag);
+    expect(rects(manager).c.width).toBe(800);
+    manager.setSidebar('conversation:c', 0);
+    expect(rects(manager).c.width).toBe(800);
+  });
+
+  it('drops a window dragged out of maximized at its own size when its title changes mid-drag', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    manager.resize('conversation:c', 800, 700);
+    manager.applyPreset('conversation:c', 'maximize');
+    const drag = manager.beginInteraction('conversation:c', 'move', 700, 30)!;
+    manager.previewInteraction(drag, 700, 200);
+    manager.updateMetadata('conversation:c', { title: 'Renamed' });
+    manager.previewInteraction(drag, 690, 300);
+    manager.finishInteraction(drag);
+    expect(state(manager, 'conversation:c')).toMatchObject({ maximized: false, rect: { width: 800, height: 700 } });
+  });
+
+  it('keeps a document window\'s Details and Contents open across a reload', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open({ kind: 'deliverable', entityId: 'dlv_1', title: 'Report', canonicalHref: '/library/dlv_1' });
+    manager.updateMetadata('deliverable:dlv_1', { sidebarOpen: true, contentsOpen: true });
+    const restored = parseWorkspaceWindows(serializeWorkspaceWindows(manager.snapshot()), safe1440);
+    expect(restored[0]).toMatchObject({ sidebarOpen: true, contentsOpen: true });
+    manager.updateMetadata('deliverable:dlv_1', { sidebarOpen: false, contentsOpen: false });
+    const closed = parseWorkspaceWindows(serializeWorkspaceWindows(manager.snapshot()), safe1440);
+    expect(closed[0].sidebarOpen).toBeUndefined();
+    expect(closed[0].contentsOpen).toBeUndefined();
+  });
+
+  it('persists the size kind and saves the width without the side panel', () => {
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.open(chat('c'));
+    manager.open(chat('u'));
+    manager.resize('conversation:u', 600, 500);
+    manager.setSidebar('conversation:c', 352);
+    const restored = new WorkspaceManager('desktop', safe1440);
+    restored.hydrate(serializeWorkspaceWindows(manager.snapshot()));
+    // Saved without the panel's growth, with the panel still open: it grows the window again once it reports.
+    expect(state(restored, 'conversation:c')).toMatchObject({
+      sizing: 'default', sidebar: { open: true, extraWidth: 0 }, rect: { width: 688 },
+    });
+    expect(state(restored, 'conversation:u')).toMatchObject({ sizing: 'user', rect: { width: 600 } });
+    restored.setContentWidths({ conversation: 740, document: 780, compact: 560 });
+    expect(rects(restored).c.width).toBe(740);
+    expect(rects(restored).u.width).toBe(600);
+    restored.setSidebar('conversation:c', 352);
+    expect(rects(restored).c.width).toBe(740 + 352);
+    restored.setSidebar('conversation:c', 0);
+    expect(rects(restored).c.width).toBe(740);
+  });
+
+  it('keeps layouts saved before windows recorded their size kind as the user made them', () => {
+    const legacy = JSON.stringify({ version: 1, windows: [{
+      ...chat('old'), key: 'conversation:old', rect: { x: 300, y: 16, width: 688, height: 780 },
+      restoreRect: null, minimized: false, zOrder: 1, switcherOrder: 1,
+    }] });
+    const manager = new WorkspaceManager('desktop', safe1440);
+    manager.hydrate(legacy);
+    expect(state(manager, 'conversation:old').sizing).toBe('user');
+    manager.setContentWidths({ conversation: 740, document: 780, compact: 560 });
+    expect(rects(manager).old).toEqual({ x: 300, y: 16, width: 688, height: 780 });
+  });
+});
+
 describe('workspace geometry', () => {
   it('classifies devices and enforces their caps', () => {
     expect(workspaceDeviceClass(767, false)).toBe('phone');
@@ -239,7 +625,8 @@ describe('workspace geometry', () => {
   });
 
   it('produces centered and exact split/maximize presets', () => {
-    expect(defaultWorkspaceRect(safe, 'desktop')).toMatchObject({ x: 360, width: 960 });
+    // Centred below the 28 px maximize zone.
+    expect(workspacePresetRect('center', safe, 'desktop')).toEqual({ x: 496, y: 92, width: 688, height: 772 });
     expect(workspacePresetRect('left', safe, 'desktop')).toEqual({
       x: 240, y: 64, width: 600, height: 800,
     });
@@ -564,8 +951,8 @@ describe('WorkspaceManager', () => {
     const manager = new WorkspaceManager('desktop', safe);
     manager.open(input('one'));
     manager.open(input('agent-one', 'agent'));
-    manager.move('conversation:one', 310, 120);
     manager.resize('conversation:one', 720, 510);
+    manager.move('conversation:one', 310, 120);
     manager.minimize('conversation:one');
     manager.setResolvedConversation('agent:agent-one', 'resolved-conversation');
     const serialized = serializeWorkspaceWindows(manager.snapshot());

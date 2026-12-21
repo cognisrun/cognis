@@ -1,0 +1,31 @@
+/*
+ * Content that does not fit horizontally on the dashboard scrolls sideways under a hidden scrollbar
+ * (`use:hscroll`, ./hscroll.ts), with a fade on each edge that has more beyond it. The action sets
+ * data-hscroll to none | start | end | both.
+ */
+[data-hscroll] {
+  overflow-x: auto;
+  /* Hidden, not auto: a vertical swipe or wheel over the row has nothing to scroll here and moves the page. */
+  overflow-y: hidden;
+  /* A horizontal fling stops at the row's end instead of dragging the page or navigating back. */
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  /* A focused control scrolls clear of the faded edges. */
+  scroll-padding-inline: 1.5rem;
+}
+/* Nothing to scroll sideways: a horizontal drag belongs to the row's swipe (SwipeRow), not to this element. */
+[data-hscroll='none'] {
+  touch-action: pan-y;
+}
+[data-hscroll]::-webkit-scrollbar {
+  display: none;
+}
+[data-hscroll='end'] {
+  mask-image: linear-gradient(to right, black calc(100% - 1.5rem), transparent);
+}
+[data-hscroll='start'] {
+  mask-image: linear-gradient(to left, black calc(100% - 1.5rem), transparent);
+}
+[data-hscroll='both'] {
+  mask-image: linear-gradient(to right, transparent, black 1.5rem, black calc(100% - 1.5rem), transparent);
+}

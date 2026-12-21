@@ -10,7 +10,8 @@
    * toolbar and a workspace window's title bar both render it, so a document has one set of controls
    * wherever it is shown.
    */
-  let { toc = false, tocOpen = false, onToggleToc, themeToggle = false, lead, children }: {
+  let { toc = false, tocOpen = false, onToggleToc, themeToggle = false, lead, children, menu = false }: {
+    menu?: boolean;
     toc?: boolean;
     tocOpen?: boolean;
     onToggleToc?: () => void;
@@ -35,7 +36,7 @@
       aria-expanded={tocOpen} onclick={() => onToggleToc?.()}><ViewerIcon name="contents" /></Button>
   {/if}
   {@render lead?.()}
-  <div class="document-toolbar-actions" data-find-actions>
+  <div class={menu ? 'menu-controls' : 'document-toolbar-actions'} data-find-actions>
     {#if themeToggle && Button}
       <Button variant="ghost" size="icon" class="document-icon-action theme-control" data-theme-mode={currentTheme}
         aria-label={themeLabel} title={themeLabel} onclick={() => setViewerTheme(nextTheme)}><ViewerIcon name={currentTheme} /></Button>
@@ -47,6 +48,7 @@
 <style>
   /* No box of its own: the controls lay out in the row that hosts them. */
   .document-controls { display: contents; }
+  .menu-controls { display: contents; }
   .document-toolbar-actions { display: flex; align-items: center; gap: .25rem; margin-left: auto; flex: none; }
   /* Icons keep the shared size and glyph rules; in a bar they drop their own frame. */
   .document-controls :global(.document-icon-action.document-icon-action) {

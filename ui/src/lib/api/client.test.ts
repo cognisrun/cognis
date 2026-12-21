@@ -3,7 +3,7 @@ import { authenticatedFixtureResponse, assertFixtureAccount, loginFixtureAccount
 
 import { ApiError, api, asApiError } from '$lib/api/client';
 import { auth } from '$lib/stores/auth';
-import { documentCoordination } from '$lib/document-coordination';
+import { documentCoordination, StaleDocumentError } from '$lib/document-coordination';
 
 const jsonHeaders = { 'Content-Type': 'application/json' };
 beforeEach(loginFixtureAccount);
@@ -29,6 +29,10 @@ describe('asApiError', () => {
     const source = new ApiError('Not found', { code: 'not_found', status: 404 });
 
     expect(asApiError(source)).toBe(source);
+  });
+
+  it('throws a request cancelled by an account change on instead of giving it a message to show', () => {
+    expect(() => asApiError(new StaleDocumentError())).toThrow(StaleDocumentError);
   });
 });
 

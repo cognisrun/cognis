@@ -3,6 +3,7 @@ import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SUPPORTED_RICH_BLOCK_TYPES, type RichBlock } from '$lib/rich-deliverable';
+import { findRichScenarioBlock } from '$lib/rich-scenarios/blocks';
 import { requireRichScenario } from '$lib/rich-scenarios/registry';
 import RichDeliverable from './RichDeliverable.svelte';
 import './RichChart.svelte';
@@ -17,7 +18,9 @@ const mocks = vi.hoisted(() => ({
   addToast: vi.fn(),
 }));
 
-vi.mock('$lib/stores/toasts', () => ({
+// Blocks with an undo bar mount the real toast viewport.
+vi.mock('$lib/stores/toasts', async (original) => ({
+  ...await original<typeof import('$lib/stores/toasts')>(),
   addToast: mocks.addToast,
 }));
 
@@ -40,6 +43,26 @@ class WideResizeObserver {
 // Contents open collapsed; these tests exercise the open layout, as a reader who opened it on purpose.
 beforeEach(() => localStorage.setItem('cognis.document.panels.v2', JSON.stringify({ contents: true })));
 afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); });
+
+it('shows the embedded Pulse masthead in the edition offset', async () => {
+  render(RichDeliverable, {surface:'embedded',title:'Morning Pulse',payload:{
+    type:'pulse',metadata:{presentation:'pulse',pulse_version:3,edition_at:'2026-12-14T07:00:00+09:00'},
+    blocks:[{type:'callout',variant:'focus',title:'Reserve seats',deadline:'09:00'}]
+  }});
+  const date = await screen.findByText('Monday 14 Dec · 07:00');
+  expect(date.previousElementSibling?.textContent?.trim()).toBe('Morning Pulse');
+});
+
+it('shows edition age, a linked headline and the decision deadline in Czech', async () => {
+  render(RichDeliverable, {payload: {type:'pulse', number_format:{locale:'cs-CZ'}, blocks:[
+    {type:'callout',variant:'focus',deadline:'09:00',title:'Jízdenky',content:'Rezervovat'},
+    {type:'card',variant:'news',title:'Noční vlak',outlet:'Denní list',href:'https://example.org/article',
+      published_at:'2026-02-01T04:00:00Z',edition_at:'2026-02-01T07:00:00+01:00'}
+  ]}});
+  expect(await screen.findByText('Denní list · před 2 h')).toBeTruthy();
+  expect(screen.getByText('Noční vlak').getAttribute('href')).toBe('https://example.org/article');
+  expect(screen.getByText('09:00').parentElement?.textContent).toContain('Rozhodnout do');
+});
 
 describe('RichDeliverable component rendering', () => {
   it('opens fullscreen document find from Close, then dismisses find before the fullscreen view', async () => {
@@ -710,9 +733,15 @@ describe('RichDeliverable component rendering', () => {
       if (type === 'chart') return { ...base, rows: [{ label: 'A', value: 1 }] };
       if (type === 'mermaid') return { ...base, source: 'graph TD; A-->B' };
       if (type === 'link' || type === 'link_preview') return { ...base, url: 'https://example.com', site: 'Example' };
-      if (type === 'source_list') return { ...base, sources: [{ title: 'Source', url: 'https://example.com' }] };
-      return base;
+       if (type === 'source_list') return { ...base, sources: [{ title: 'Source', url: 'https://example.com' }] };
+       // Quizzes and native models are only valid with their full definition.
+       if (type === 'quiz' || type === 'model') {
+         return findRichScenarioBlock(requireRichScenario('every-block-reference').payload.blocks, type, 0)!;
+       }
+       return base;
     };
+    // Native models animate only while visible; jsdom has no IntersectionObserver.
+    vi.stubGlobal('IntersectionObserver', class { observe() {} disconnect() {} });
     const supportedTypes = Array.from(SUPPORTED_RICH_BLOCK_TYPES) as string[];
     const blocks = supportedTypes.map(blockFor);
     const { container } = render(RichDeliverable, { payload: { blocks, params: {

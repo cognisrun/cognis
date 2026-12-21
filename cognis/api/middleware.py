@@ -407,10 +407,16 @@ _PUBLIC_DELIVERABLE_SHARE_PATH = re.compile(
 _PUBLIC_DOCUMENT_LINK_PATH = re.compile(
     r"/api/v1/artifacts/latest/[a-z]{2,12}_[A-Za-z0-9_]+/(?:view|download)"
 )
+# The Open Graph image of an app document link: only the app package's public icon.
+_PUBLIC_LINK_PREVIEW_ICON_PATH = re.compile(
+    r"/api/v1/public/link-previews/dlv_[0-9a-f]{32}/icon\.png"
+)
 _MAP_TILE_PATH = re.compile(r"/api/v1/deliverables/[^/]+/map-tiles/[0-9]+/[0-9]+/[0-9]+\.png")
 _PUBLIC_STANDALONE_ASSET_PATH = re.compile(
     r"/api/v1/deliverables/standalone-assets/assets/[A-Za-z0-9_./-]+"
 )
+# Only worker processes mount it (cognis.api.routes.internal_offload).
+_INTERNAL_OFFLOAD_PATH = re.compile(r"/api/internal/offload/[a-z_]{1,20}\.[a-z_]{1,40}")
 
 
 def _hash_api_key(api_key: str) -> str:
@@ -540,9 +546,9 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
         if (request.method.upper(), request.url.path) in PUBLIC_ROUTES:
             return await call_next(request)
-        if (
-            request.method.upper() == "GET"
-            and _PUBLIC_STANDALONE_ASSET_PATH.fullmatch(request.url.path) is not None
+        if request.method.upper() == "GET" and (
+            _PUBLIC_STANDALONE_ASSET_PATH.fullmatch(request.url.path) is not None
+            or _PUBLIC_LINK_PREVIEW_ICON_PATH.fullmatch(request.url.path) is not None
         ):
             return await call_next(request)
         public_share_token = (
@@ -592,11 +598,21 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
                 and re.fullmatch(r"/api/v1/transfers/[a-f0-9]{32}", request.url.path)
             )
             or (
+                request.method.upper() == "GET"
+                and re.fullmatch(r"/api/v1/transfers/sources/art_[a-f0-9]{32}", request.url.path)
+            )
+            or (
                 request.method.upper() == "PUT"
                 and re.fullmatch(r"/api/v1/transfers/[a-f0-9]{32}/content", request.url.path)
             )
         ):
             # Exact routes independently validate a revocable call-scoped capability.
+            return await call_next(request)
+        if (
+            request.method.upper() == "POST"
+            and _INTERNAL_OFFLOAD_PATH.fullmatch(request.url.path) is not None
+        ):
+            # Worker processes authenticate the calling controller in the route.
             return await call_next(request)
         if request.method.upper() == "GET" and request.url.path.startswith(
             "/api/v1/artifacts/content/"

@@ -1,12 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import {
-  gettingStartedIssue,
-  mergeDashboardIssues,
-  providerNoticeOwnsSocketError,
-  providerNotices,
-  providerNoticeIssues,
-} from '$lib/provider-notices';
+import { gettingStartedIssue, mergeDashboardIssues, providerNotices, providerNoticeIssues } from '$lib/provider-notices';
 import type { HealthResponse } from '$lib/types/api';
 
 function health(providers: HealthResponse['providers']): HealthResponse {
@@ -50,21 +44,6 @@ describe('provider notices', () => {
       guardrails: { name: 'guardrails', status: 'healthy' },
       llm: { name: 'llm', status: 'healthy' },
     }))).toEqual([]);
-  });
-
-  it('suppresses only socket errors represented by the current service notice', () => {
-    const unavailableLlm = health({
-      llm: { name: 'llm', status: 'unavailable', error: 'Connection refused' },
-    });
-    const healthyLlm = health({
-      llm: { name: 'llm', status: 'healthy' },
-    });
-
-    expect(providerNoticeOwnsSocketError('provider_unreachable:guardrails', null)).toBe(true);
-    expect(providerNoticeOwnsSocketError('provider_unreachable:memory', null)).toBe(true);
-    expect(providerNoticeOwnsSocketError('provider_not_configured:llm', unavailableLlm)).toBe(true);
-    expect(providerNoticeOwnsSocketError('provider_error:llm', unavailableLlm)).toBe(true);
-    expect(providerNoticeOwnsSocketError('provider_error:llm', healthyLlm)).toBe(false);
   });
 
   it('merges service and quickstart state into regular dashboard notifications', () => {

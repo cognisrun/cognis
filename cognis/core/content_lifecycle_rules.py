@@ -296,7 +296,7 @@ def targets_chat_attachments(condition: Condition) -> bool:
 
 
 class TrashRevisionsAction(BaseModel):
-    """Trash non-head revisions outside the keep set; the head always stays.
+    """Trash non-head revisions outside the keep set; the head and the first revision stay.
 
     The keep set is the newest ``keep_last`` revisions, every revision younger
     than ``keep_all_younger_than``, and the newest revision of each of the last
@@ -847,7 +847,9 @@ def plan_candidate(
     if not thinning:
         return plan
     for revision in _newest_first(candidate.revisions):
-        if revision.revision_id == facts.head_id or not revision.trashable:
+        # The first revision's ID is the document's ID: setups, grants, schedules and
+        # links name the document by it, so thinning never takes it.
+        if revision.revision_id in (facts.head_id, facts.lineage_id) or not revision.trashable:
             continue
         rule = next((rule for rule, kept in thinning if revision.revision_id not in kept), None)
         if rule is None:

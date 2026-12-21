@@ -270,13 +270,16 @@ class StepEvaluator:
     def _pulse_quality_failure(step_output: StepOutput) -> str | None:
         metadata = step_output.metadata if isinstance(step_output.metadata, dict) else {}
         render_metadata = metadata.get("deliverable_render_metadata")
-        if not isinstance(render_metadata, dict) or render_metadata.get("pulse_version") != 2:
+        if not isinstance(render_metadata, dict) or render_metadata.get("pulse_version") not in (
+            2,
+            3,
+        ):
             return None
         quality = render_metadata.get("pulse_quality")
         if isinstance(quality, dict) and quality.get("quality_gate_passed") is True:
             return None
         return (
-            "Revise the Pulse v2 deliverable so its measurable quality metadata passes; "
+            f"Revise the Pulse v{render_metadata['pulse_version']} deliverable so its measurable quality metadata passes; "
             "do not approve structural-only composition."
         )
 

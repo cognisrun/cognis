@@ -32,7 +32,7 @@
     <ResourceThumb {item} />
     <div class="min-w-0 flex-1">
       {#if runStart}<p class="mb-0.5 text-xs font-medium tabular-nums text-secondary" data-testid="resource-run">{runStart}</p>{/if}
-      <a href={libraryHref(item)} onclick={(event) => {
+      <a href={libraryHref(item)} data-workspace-launch onclick={(event) => {
         if (onOpen && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0) {
           event.preventDefault(); onOpen(item);
         }

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
-from typing import Any, Literal
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
     EmailStr,
     Field,
+    StringConstraints,
     field_serializer,
     field_validator,
     model_validator,
@@ -18,19 +19,37 @@ from pydantic_core import PydanticCustomError
 
 from cognis.api.datetimes import utc_datetime
 from cognis.api.package_models import ProjectApp
+from cognis.core.conversation_icons import normalize_icon_input
 from cognis.core.deliverable_icon import DeliverableIcon
 from cognis.core.question_sets import normalize_questions, normalize_reply
+from cognis.core.work_items import WorkItem
 from cognis.models.config import GenerationPerformanceSnapshot, TokenUsage
 from cognis.models.conversation_state import ConversationStateEnvelope
 from cognis.models.deliverable import TaskDeliverableFreshness, TaskOutputPresentation
 from cognis.models.executor_resources import ExecutorResourceSnapshot
 from cognis.models.runtime_capabilities import RuntimeCapabilityReport
 from cognis.models.skill import ProjectSkill, SkillShareAudience
-from cognis.models.task import TaskDelivery
+from cognis.models.task import TaskDelivery, WorkExternal, WorkOrigin
 from cognis.models.workflow import SessionPolicy, WorkflowState
 from cognis.providers.llm.monitoring import MonitoringOptions
 
 InteractionModeOverride = Literal["none", "explicit_gates", "step_requests"]
+
+MAX_DOCK_PINS = 48
+DockPin = Annotated[
+    str,
+    StringConstraints(
+        pattern=r"^(agent|app|project|conversation):[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$"
+    ),
+]
+MAX_DISMISSED_NOTICES = 200
+# ``<kind>:<subject>`` of a dashboard notice: an issue's kind and id, or ``work:<id>`` for a snoozed row.
+NoticeKey = Annotated[
+    str, StringConstraints(pattern=r"^[a-z_]+:[A-Za-z0-9][A-Za-z0-9_.:@-]{0,199}$")
+]
+# Notices only the page can compute, and rows that wait for the person (dismissed, or snoozed with ``until``).
+PAGE_NOTICE_KINDS = frozenset({"provider_unavailable", "getting_started"})
+ROW_NOTICE_KINDS = frozenset({"work", "attention", "notification"})
 
 
 class ErrorBody(BaseModel):
@@ -80,6 +99,36 @@ class DashboardIssue(BaseModel):
     dismiss_token: str | None = None
     task_id: str | None = None
     task_retry_available: bool = False
+    # The key the person's dismissal of this notice is stored under (see ``notice_key``).
+    notice_key: str = ""
+
+
+class DismissedNotice(BaseModel):
+    """A notice the person dismissed, and what must change before it shows again.
+
+    The notice stays hidden while its severity is at or below ``level`` (a quota
+    alert dismissed at ``warning`` returns when it crosses to ``critical``) and,
+    for a snooze, until ``until``.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    level: DashboardIssueSeverity
+    until: datetime | None = None
+    # When it was dismissed: a re-dismissal is a different entry, so a cleanup that read the old one
+    # never removes the new one.
+    at: datetime | None = None
+
+    @field_validator("until", "at")
+    @classmethod
+    def _utc(cls, value: datetime | None) -> datetime | None:
+        """Keep every stored time in UTC; a time without an offset is UTC."""
+        if value is None:
+            return None
+        try:
+            return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError("time is out of range") from exc
 
 
 class DashboardIssueDismissRequest(BaseModel):
@@ -358,7 +407,7 @@ class UserDisplayPreferences(BaseModel):
     model_config = {"extra": "forbid"}
 
     theme: Literal["system", "dark", "light"] = "system"
-    theme_family: Literal["porcelain", "classic", "gruvbox", "paper"] = "classic"
+    theme_family: Literal["porcelain", "classic", "gruvbox", "paper"] = "porcelain"
     language: str = "auto"
     dashboard_workspace_windows: bool = True
     pinned_agents_collapsed: bool = True
@@ -366,6 +415,19 @@ class UserDisplayPreferences(BaseModel):
     conversation_sidebar_sections: bool = True
     conversation_project_badge: Literal["name", "icon", "monochrome", "hidden"] = "name"
     conversation_sidebar_dense: bool = False
+    # Agents, apps and projects kept in the dashboard dock, in the person's order:
+    # ``agent:<agent_id>``, ``app:<package configuration id>`` or ``project:<project_id>``.
+    dock_pins: list[DockPin] = Field(default_factory=list, max_length=MAX_DOCK_PINS)
+    # Dashboard notices the person dismissed or snoozed, by notice key. Changed only through the
+    # notice operations (pages and agents act concurrently), never by a whole-preferences save.
+    dismissed_notices: dict[NoticeKey, DismissedNotice] = Field(
+        default_factory=dict, max_length=MAX_DISMISSED_NOTICES
+    )
+
+    @field_validator("dock_pins")
+    @classmethod
+    def _unique_dock_pins(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(value))
 
     @field_validator("language")
     @classmethod
@@ -381,6 +443,30 @@ class UserDisplayPreferences(BaseModel):
                 "language must be 'auto' or a BCP-47-like language tag",
             )
         return normalized
+
+
+class DockPinChangeRequest(BaseModel):
+    """Keep one agent or app in the dashboard dock, or stop keeping it."""
+
+    model_config = {"extra": "forbid"}
+
+    action: Literal["pin", "unpin"]
+    item: DockPin
+    # Zero-based place among the kept items for pin; omitted adds it last.
+    position: int | None = Field(default=None, ge=0)
+
+
+class DismissedNoticeChangeRequest(BaseModel):
+    """Dismiss or snooze one dashboard notice, or bring it back."""
+
+    model_config = {"extra": "forbid"}
+
+    action: Literal["dismiss", "restore"]
+    key: NoticeKey
+    # The severity the notice has now; it shows again only if it gets worse.
+    level: DashboardIssueSeverity = "info"
+    # A snooze: shows again at this time even if nothing changed.
+    until: datetime | None = None
 
 
 class UserChatPreferences(BaseModel):
@@ -578,6 +664,38 @@ class ConversationResolveRequest(BaseModel):
     scope: Literal["latest", "agent_direct"] = "latest"
 
 
+class AgentRoutingRequest(BaseModel):
+    """Message to route to the most suitable primary agent.
+
+    Only the first 2000 characters are classified; longer bodies up to 20000 are accepted.
+    """
+
+    text: str = Field(max_length=20_000)
+    project_id: str | None = None
+
+
+class AgentRoutingAlternative(BaseModel):
+    """Another candidate and its classifier probability."""
+
+    agent_id: str
+    confidence: float
+
+
+class AgentRoutingResponse(BaseModel):
+    """Suggested agent for a new conversation; the client decides what to start.
+
+    ``confidence`` is the classifier probability for ``agent_id`` and is null when no
+    model call decided the result (single candidate, empty text, classifier failure).
+    ``reason`` is one of ``classified``, ``default``, ``low_confidence``, ``ambiguous``,
+    ``single_candidate``, ``empty_text``, ``too_many_candidates``, ``classifier_failure``.
+    """
+
+    agent_id: str
+    confidence: float | None = None
+    reason: str
+    alternatives: list[AgentRoutingAlternative] = Field(default_factory=list)
+
+
 class ConversationOpenCandidate(BaseModel):
     """Timestamped browser-local last-opened candidate."""
 
@@ -645,6 +763,13 @@ class ConversationCreateRequest(BaseModel):
 
 class ConversationUpdateRequest(BaseModel):
     title: str | None = None
+    icon: str | None = Field(
+        default=None,
+        description=(
+            "Topic icon as lucide:<name> from the conversation icon allowlist, "
+            "or explicitly null or empty to show no icon. A set value is never regenerated."
+        ),
+    )
     project_id: str | None = Field(
         default=None,
         description="Set to a project ID to assign, or explicitly to null to clear.",
@@ -657,6 +782,11 @@ class ConversationUpdateRequest(BaseModel):
         max_length=80,
         description="Set to a step profile ID to limit this chat's tools, or explicitly to null to clear.",
     )
+
+    @field_validator("icon")
+    @classmethod
+    def _validate_icon(cls, value: str | None) -> str | None:
+        return normalize_icon_input(value)
 
 
 AttentionActionKind = Literal[
@@ -769,6 +899,8 @@ class ConversationResponse(BaseModel):
     project_assignable: bool = True
     title: str | None = None
     title_source: str = "unset"
+    icon: str | None = None
+    icon_source: str = "unset"
     context: ConversationContextModel
     active_session_id: str | None = None
     active_executor_id: str | None = None
@@ -1892,6 +2024,8 @@ class TaskCreateRequest(BaseModel):
     workspace_root: str | None = None
     working_directory: str | None = None
     created_by_agent_id: str | None = None
+    # The external item this task is about. Its origin is stamped by the server.
+    external: WorkExternal | None = None
 
     @field_validator("agent_profile_id", "workflow_id", "project_id", "skill_id", mode="before")
     @classmethod
@@ -2145,6 +2279,8 @@ class TaskResponse(BaseModel):
     created_by_agent_id: str | None = None
     source_type: str
     source_ref: str | None = None
+    origin: WorkOrigin | None = None
+    external: WorkExternal | None = None
     delivery: TaskDelivery = Field(default_factory=TaskDelivery)
     completion_mode_family: str = "auto"
     allow_silent_completion: bool = False
@@ -3323,3 +3459,31 @@ class WebSocketTtsSentenceReady(BaseModel):
     message_id: str
     sentence_index: int
     text: str
+
+
+class WorkItemListResponse(BaseModel):
+    """A page of work items and the Work revision it was read at.
+
+    ``revision`` is the caller's ``work_invalidated`` watermark: refetch when a
+    frame carries a higher one.
+    """
+
+    items: list[WorkItem]
+    next_cursor: str | None = None
+    revision: int
+
+
+class WorkItemActionRequest(BaseModel):
+    """Input for one work item action; each action reads only its own fields."""
+
+    answers: list[QuestionSetAnswer] | None = None
+    mode: Literal["structured", "plain_text"] = "structured"
+    option: str | None = Field(
+        default=None,
+        description=(
+            "Gate action to approve or deny with, or the option label that answers the one"
+            " waiting question; it must be offered."
+        ),
+    )
+    note: str | None = Field(default=None, max_length=4000)
+    instruction: str | None = Field(default=None, min_length=1)

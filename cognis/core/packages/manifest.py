@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import zlib
 from dataclasses import dataclass
 from datetime import date
 from functools import cache
@@ -20,7 +21,15 @@ from urllib.parse import quote
 
 from markdown_it import MarkdownIt
 from PIL import Image, ImageSequence
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    Tag,
+    ValidationError,
+    model_validator,
+)
 
 from cognis.core.deliverable_media import RICH_MEDIA_MAX_DIMENSION, RICH_MEDIA_MAX_PIXELS
 from cognis.core.packages.config_schema import check_schema
@@ -65,6 +74,7 @@ class AppSpec(_Model):
     category: str
     # Resource key of the document the tile opens.
     entry: str
+    personal_only: bool = False
 
 
 PACKAGE_IMAGE_NAME = r"^[a-z][a-z0-9_]{0,47}$"
@@ -201,6 +211,7 @@ class DuckDBArtifactSpec(_Resource):
     """A DuckDB data artifact the owner publishes; never deleted by the package."""
 
     kind: Literal["duckdb_artifact"]
+    use_package_label: bool = False
     alias: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")]
     title: str
     adopt_input: str | None = None
@@ -279,11 +290,24 @@ class ScheduleSpec(_Resource):
     adopt_slot: str | None = None
 
 
+class OptionalSource(_Model):
+    """A provider's named data resource and explicitly exported actions."""
+
+    package: str
+    resource: str
+    enabled_by: str
+    blocks: str
+    before_index: int | None = Field(default=None, ge=0)
+    actions_by: str | None = None
+    actions: list[str] = Field(default_factory=list)
+
+
 class RichDocumentSpec(_Resource):
     """A Rich document created from a template once and kept unless changed locally."""
 
     kind: Literal["rich_document"]
     template: str
+    optional_sources: dict[str, OptionalSource] = Field(default_factory=dict)
     # Releases made for Cognis 0.24: a per-document labels file and its literal language
     # (``locales.document_catalogs``). Packages now use ``locales/``.
     labels: str | None = None
@@ -300,14 +324,71 @@ class RichDocumentSpec(_Resource):
         return self
 
 
+# The kinds of existing objects a personal package may adopt, with the shape of their IDs.
+ADOPTABLE_IDS = {
+    "rich_document": r"dlv_[0-9a-f]{32}",
+    "data_artifact": r"art_[0-9a-f]{32}",
+    "workflow": r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}",
+    "schedule": r"sched_[0-9a-f]{32}",
+}
+
+
+class AdoptedSpec(_Resource):
+    """An existing object of the setup's owner that a personal package adopts in place.
+
+    The package never creates, changes or deletes it: applying records it in the setup's
+    ledger (so the app groups and opens it) and removing the setup lets it go. Only an
+    owner-only personal release adopts, and only the owner's own objects
+    (``cognis.core.packages.adoption``). ``data_artifact`` exists only adopted: a file
+    of any type (JSON in practice) the app's documents read. ``adopt`` is the lineage
+    ID of a document or file, or the ID of a workflow or schedule.
+
+    An adopted ``rich_document`` may name a ``template``: a file of the app holding the
+    document's payload as the app wants it (``documents/<slug>.rich.json``). It is the
+    one exception to "never changes": a release whose template differs from the
+    document updates it in place, as the next revision of the same lineage, through the
+    plan the owner reviews (``Planner._plan_adopted_document``).
+    """
+
+    kind: Literal["rich_document", "data_artifact", "workflow", "schedule"]
+    adopt: str
+    title: str | None = Field(default=None, max_length=200)
+    template: str | None = None
+
+    @model_validator(mode="after")
+    def _one_object(self) -> AdoptedSpec:
+        if (
+            self.when is not None
+            or self.for_each is not None
+            or self.for_each_key is not None
+            or self.distinct
+        ):
+            raise ValueError(f"{self.key}: an adopted object takes no when or for_each")
+        if not re.fullmatch(ADOPTABLE_IDS[self.kind], self.adopt):
+            raise ValueError(f"{self.key}: adopt must be the ID of a {self.kind}")
+        if self.template is not None and self.kind != "rich_document":
+            raise ValueError(f"{self.key}: only an adopted rich_document takes a template")
+        return self
+
+
+def _resource_tag(value: Any) -> str | None:
+    """A resource's model: an adopted object (``adopt``, or the adopt-only
+    ``data_artifact``), else the one its ``kind`` names."""
+    if isinstance(value, dict):
+        kind = value.get("kind")
+        return "adopted" if "adopt" in value or kind == "data_artifact" else kind
+    return "adopted" if isinstance(value, AdoptedSpec) else getattr(value, "kind", None)
+
+
 ResourceSpec = Annotated[
-    DuckDBArtifactSpec
-    | DuckDBRowsSpec
-    | ArtifactGrantSpec
-    | WorkflowSpec
-    | ScheduleSpec
-    | RichDocumentSpec,
-    Field(discriminator="kind"),
+    Annotated[DuckDBArtifactSpec, Tag("duckdb_artifact")]
+    | Annotated[DuckDBRowsSpec, Tag("duckdb_rows")]
+    | Annotated[ArtifactGrantSpec, Tag("artifact_grant")]
+    | Annotated[WorkflowSpec, Tag("workflow")]
+    | Annotated[ScheduleSpec, Tag("schedule")]
+    | Annotated[RichDocumentSpec, Tag("rich_document")]
+    | Annotated[AdoptedSpec, Tag("adopted")],
+    Discriminator(_resource_tag),
 ]
 
 
@@ -327,6 +408,7 @@ class PackageManifest(_Model):
     requires_cognis: Annotated[str, Field(pattern=_SEMVER)] | None = None
     skills: list[str] = Field(default_factory=list)
     app: AppSpec | None = None
+    action_exports: dict[str, str] = Field(default_factory=dict)
     store: StoreSpec | None = None
     config_schema: dict[str, Any]
     # The ``locales/`` catalog that has every key; required when the package has catalogs.
@@ -351,6 +433,9 @@ class PackageManifest(_Model):
             for resource in self.resources
         ):
             raise ValueError("app.entry must name a rich_document resource")
+        adopted = [(spec.kind, spec.adopt) for spec in self.adopted]
+        if len(adopted) != len(set(adopted)):
+            raise ValueError("each adopted object must be named once")
         names = [image.name for image in self.images]
         if len(names) != len(set(names)):
             raise ValueError("image names must be unique")
@@ -380,6 +465,16 @@ class PackageManifest(_Model):
     def resource(self, key: str) -> Any:
         """The resource spec with this key."""
         return next(resource for resource in self.resources if resource.key == key)
+
+    @property
+    def adopted(self) -> list[AdoptedSpec]:
+        """The existing objects this package adopts in place."""
+        return [resource for resource in self.resources if isinstance(resource, AdoptedSpec)]
+
+    @property
+    def managed(self) -> list[Any]:
+        """The resources this package creates and keeps as it declares them."""
+        return [resource for resource in self.resources if not isinstance(resource, AdoptedSpec)]
 
     def image(self, name: str) -> PackageImageSpec:
         """The declared image with this name."""
@@ -473,6 +568,45 @@ class _EndOfDataTracker(BytesIO):
         if not data and size is not None and size > 0:
             self.read_past_end = True
         return data
+
+
+def _check_png_data(content: bytes) -> None:
+    """Raise ``OSError`` unless every PNG chunk is intact and every frame inflates fully.
+
+    With ``ImageFile.LOAD_TRUNCATED_IMAGES`` set (see ``_EndOfDataTracker``) Pillow skips
+    the checksums of ancillary chunks such as APNG frame data (``fdAT``) and ignores
+    decoder errors, so a corrupted frame would load as filler.
+    """
+    frames: list[bytearray] = []
+    previous = b""
+    position = 8  # the signature; Pillow already identified the file as a PNG
+    while position < len(content):
+        if position + 12 > len(content):
+            raise OSError("PNG chunk is truncated")
+        length = int.from_bytes(content[position : position + 4], "big")
+        kind = content[position + 4 : position + 8]
+        end = position + 12 + length
+        if end > len(content):
+            raise OSError("PNG chunk is truncated")
+        data = content[position + 8 : end - 4]
+        if zlib.crc32(kind + data) != int.from_bytes(content[end - 4 : end], "big"):
+            raise OSError("PNG chunk checksum does not match")
+        if kind in (b"IDAT", b"fdAT"):
+            if kind != previous:
+                frames.append(bytearray())
+            # A frame data chunk starts with its sequence number.
+            frames[-1] += data[4:] if kind == b"fdAT" else data
+        previous = kind
+        position = end
+    for frame in frames:
+        inflater = zlib.decompressobj()
+        pending = bytes(frame)
+        while not inflater.eof:
+            # Bounded output: only the stream's integrity matters here.
+            output = inflater.decompress(pending, 1 << 20)
+            pending = inflater.unconsumed_tail
+            if not output and not pending:
+                raise OSError("PNG frame data is incomplete")
 
 
 def store_media_limit(name: str, kind: Literal["icon", "banner", "screenshot"]) -> int:
@@ -613,6 +747,8 @@ def read_package_image(
                 frame.load()
         if stream.read_past_end:
             raise OSError("image data is truncated")
+        if image_format == "PNG":
+            _check_png_data(content)
         return content, f"image/{image_format.lower()}"
     except _TooLarge:
         raise ManifestError(
@@ -720,6 +856,7 @@ def load_package_dir(root: Path) -> LoadedPackage:
                 spec.template
                 for spec in (manifest.adopt.discover.values() if manifest.adopt else [])
             ],
+            *[spec.template for spec in manifest.adopted],
         )
         if path
     ]

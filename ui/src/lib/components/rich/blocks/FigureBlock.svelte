@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { editionLanguage } from '../edition';
+  const cs = editionLanguage();
   import { renderInlineMarkdown } from '$lib/markdown';
   import {
     blockText,
@@ -60,11 +62,11 @@
   {#if sourceLabel || sourceUrl || timestamp}
     <p class="rich-figure-source">
       {#if sourceLabel || sourceUrl}
-        Source:
+        {cs() ? 'Zdroj' : 'Source'}:
         {#if sourceUrl}<a href={sourceUrl} target="_blank" rel="noreferrer">{sourceLabel || sourceUrl}</a>{:else}{@html renderInlineMarkdown(sourceLabel)}{/if}
         {#if timestamp} · {/if}
       {:else}
-        Updated:
+        {cs() ? 'Aktualizováno' : 'Updated'}:
       {/if}
       {timestamp}
     </p>

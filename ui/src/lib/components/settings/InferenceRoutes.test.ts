@@ -127,4 +127,21 @@ describe('route target editor', () => {
     expect(routes.create).not.toHaveBeenCalled();
     expect(screen.getByRole('alert')).toHaveTextContent('Choose a model for every target');
   });
+
+  it('does not offer a provider/model another target already uses', async () => {
+    render(InferenceRoutes, { providers });
+    await fireEvent.click(screen.getByRole('button', { name: 'Add route' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Target 1' }));
+    await fireEvent.input(screen.getByRole('combobox'), { target: { value: 'opus' } });
+    await fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Enter' });
+    await fireEvent.click(screen.getByRole('button', { name: 'Add target' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Target 2' }));
+    const offered = screen.getAllByRole('option').map(option => option.textContent);
+    expect(offered).toHaveLength(2);
+    expect(offered.join(' ')).not.toContain('claude-opus-5-5');
+    await fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' });
+    // The target keeps offering its own selection.
+    await fireEvent.click(screen.getByRole('button', { name: 'Target 1' }));
+    expect(screen.getAllByRole('option')).toHaveLength(3);
+  });
 });

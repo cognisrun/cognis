@@ -1,4 +1,4 @@
-"""Portable, idempotent bootstrap shared with the packages migrations (214–219)."""
+"""Portable, idempotent bootstrap shared with the packages migrations (214–221)."""
 
 from __future__ import annotations
 
@@ -22,6 +22,10 @@ PLAN_PROJECT_COLUMN = "project_id"
 # The documents the person picked in a published package's form fields (migration 219):
 # (table, column).
 PICK_COLUMNS = (("package_plans", "config_picks"), ("package_configurations", "picks"))
+# The artifact an instance release was published from: its package source (migration 221).
+RELEASE_SOURCE_COLUMN = "source_artifact_id"
+# The line an app shows on the dashboard (migration 223): (table, column).
+STATUS_LINE_COLUMN = ("package_configurations", "status_line")
 
 
 def ensure_packages(connection: Connection) -> None:
@@ -47,6 +51,16 @@ def ensure_package_plan_project(connection: Connection) -> None:
         )
 
 
+def ensure_package_release_source(connection: Connection) -> None:
+    """Add the artifact a release was published from; releases made before stay null
+    (nothing to open again), as do bundled and Cognis Store releases."""
+    columns = {column["name"] for column in inspect(connection).get_columns("package_versions")}
+    if RELEASE_SOURCE_COLUMN not in columns:
+        connection.execute(
+            text(f"ALTER TABLE package_versions ADD COLUMN {RELEASE_SOURCE_COLUMN} VARCHAR")
+        )
+
+
 def ensure_package_picks(connection: Connection) -> None:
     """Add the recorded document picks; rows made before stay null (a pending plan then
     names no picked document, and a 0.24 setup's picks come from its pinned release)."""
@@ -54,3 +68,10 @@ def ensure_package_picks(connection: Connection) -> None:
         columns = {item["name"] for item in inspect(connection).get_columns(table)}
         if column not in columns:
             connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} JSON"))
+
+
+def ensure_package_status_line(connection: Connection) -> None:
+    """Add the status line; setups made before show none."""
+    table, column = STATUS_LINE_COLUMN
+    if column not in {item["name"] for item in inspect(connection).get_columns(table)}:
+        connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} JSON"))

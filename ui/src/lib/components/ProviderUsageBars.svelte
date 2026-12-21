@@ -1,14 +1,10 @@
 <script lang="ts">
+  import { usageWindowName } from '$lib/provider-usage-windows';
   import type { CodexUsageWindow, ProviderUsage } from '$lib/types/api';
 
   let { usage, compact = false }: { usage: ProviderUsage; compact?: boolean } = $props();
-  function label(window: CodexUsageWindow, position: string): string {
-    const minutes = window.window_duration_mins ?? 0;
-    if (minutes === 300) return compact ? '5-hour' : '5-hour rolling limit';
-    if (minutes >= 10080) return compact ? 'Weekly' : 'Weekly rolling limit';
-    if (minutes >= 1440) return compact ? 'Long-term' : 'Long-term rolling limit';
-    return position === 'primary' ? 'Short-term' : 'Secondary';
-  }
+  const label = (window: CodexUsageWindow, position: 'primary' | 'secondary'): string =>
+    usageWindowName(window, position, compact);
   const windows = $derived([
     ...(usage.primary ? [{ id: 'primary', name: label(usage.primary, 'primary'), window: usage.primary }] : []),
     ...(usage.secondary ? [{ id: 'secondary', name: label(usage.secondary, 'secondary'), window: usage.secondary }] : []),

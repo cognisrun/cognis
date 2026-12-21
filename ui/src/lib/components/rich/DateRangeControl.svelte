@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getContext } from 'svelte';
+  import Button from '../ui/Button.svelte';
   import { addDays, browserTimeRangeLocale, isWholeMonths, rangeDays, shiftDateRange, type ShiftUnit } from '$lib/time-range';
   import { ACTION_OVERLAY_TARGET } from './actions';
   import { datePresetChoices, datePresetLabel, type DateRangeDefinition } from './date-presets';
@@ -20,6 +21,14 @@
 
   const overlayTarget = getContext<(() => HTMLElement | null) | undefined>(ACTION_OVERLAY_TARGET);
   const locale = browserTimeRangeLocale();
+  function dayLabel(value: string) {
+    if (!value) return label;
+    const date = new Date(`${value}T00:00:00Z`);
+    const weekday = date.toLocaleDateString(locale, { weekday: 'short', timeZone: 'UTC' });
+    const month = locale === 'cs' ? `. ${date.getUTCMonth() + 1}.`
+      : ` ${date.toLocaleDateString('en-GB', { month: 'short', timeZone: 'UTC' })}`;
+    return `${weekday[0].toUpperCase()}${weekday.slice(1)} ${date.getUTCDate()}${month}`;
+  }
   $: quickRanges = datePresetChoices(definition).map(id => ({ id, label: datePresetLabel(id, locale) }));
   // Server values carry the document offset, so their date part is the document-local date.
   $: start = Array.isArray(dates) && dates[0] ? String(dates[0]).slice(0, 10) : '';
@@ -41,8 +50,31 @@
   }
 </script>
 
+{#if definition.max_span_days === 1}
+  <div class="one-day" role="group" aria-label={label}>
+    <Button variant="ghost" aria-label={locale === 'cs' ? 'Předchozí den' : 'Previous day'} disabled={disabled || !start} onclick={() => shift(-1)}>‹</Button>
+    <span class="picker">{dayLabel(start)}
+    <input type="date" aria-label={label} {disabled} value={start}
+      onclick={event => event.currentTarget.showPicker?.()}
+      onchange={(event) => {
+        const date = event.currentTarget.value;
+        if (date) apply(date, date);
+        else event.currentTarget.value = start;
+      }} /></span>
+    <Button variant="ghost" aria-label={locale === 'cs' ? 'Další den' : 'Next day'} disabled={disabled || !start} onclick={() => shift(1)}>›</Button>
+    <Button variant="ghost" {disabled} onclick={() => onchange('today')}>{datePresetLabel('today', locale)}</Button>
+  </div>
+{:else}
 {#await import('../ui/TimeRangePicker.svelte') then module}
   <svelte:component this={module.default} {label} {quickRanges} selected={preset} from={start} to={through} {locale} {disabled}
     portalTarget={overlayTarget?.() ?? undefined} onquick={onchange} onapply={apply}
     onshift={start && through ? shift : undefined} />
 {/await}
+{/if}
+
+<style>
+  .one-day { display: flex; align-items: center; gap: .25rem; flex-wrap: wrap; }
+  .picker { position: relative; font-weight: 600; padding: .6rem .25rem; }
+  .picker:focus-within { outline: 2px solid var(--rich-accent); }
+  input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+</style>

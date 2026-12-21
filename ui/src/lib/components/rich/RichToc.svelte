@@ -5,6 +5,15 @@
   import { nestTocItems } from './publication';
   import RichTocList from './RichTocList.svelte';
   import ViewerIcon from './ViewerIcon.svelte';
+  import { editionLanguage } from './edition';
+  import { getRichViewerContext } from './viewer-context';
+
+  // The document's declared language, else the language of its number format (as the chart labels); the
+  // entries change with the document, so read it again with them.
+  const viewer = getRichViewerContext();
+  const czechNumbers = editionLanguage();
+  const language = () => viewer?.language() ?? (czechNumbers() ? 'cs' : 'en');
+  $: heading = items && language() === 'cs' ? 'Obsah' : 'Contents';
 
   export let items: TocItem[] = [];
   export let onNavigate: (item: TocItem) => void;
@@ -246,7 +255,7 @@
         scroll-spy highlighted via activeAnchor (see RichTocList). -->
   <aside class="rich-toc" aria-label="Table of contents" data-testid="rich-deliverable-toc">
     {#if dismissibleSidebar}<header>
-      <strong>Contents</strong>
+      <strong>{heading}</strong>
       <button type="button" aria-label="Close table of contents" on:click={() => void closeSidebar()}>
         <ViewerIcon name={side === 'right' ? 'expand' : 'collapse'} />
       </button>
@@ -288,7 +297,7 @@
         on:keydown={handleKeydown}
       >
         <header>
-          <strong>Contents</strong>
+          <strong>{heading}</strong>
           <button bind:this={closeButton} type="button" aria-label="Close table of contents" on:click={() => closeDrawer()}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
           </button>
@@ -299,7 +308,7 @@
    {:else if visible}
     <div class="rich-toc-drawer-root" data-testid="rich-deliverable-toc">
       <nav class="rich-toc-drawer" class:right={side === 'right'} aria-label="Table of contents">
-        <header><strong>Contents</strong></header>
+        <header><strong>{heading}</strong></header>
         <RichTocList {nodes} {activeAnchor} onNavigate={navigate} />
       </nav>
      </div>

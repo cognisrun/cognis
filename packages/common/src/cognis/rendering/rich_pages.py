@@ -97,7 +97,7 @@ def rich_export_blocks(payload: dict[str, Any]) -> list[dict[str, Any]]:
         block
         for page in payload["pages"]
         for block in [
-            {"type": "markdown", "content": f"# {page['title']}"},
+            {"type": "markdown", "content": f"# {page['title']}", "page_heading": True},
             *page["blocks"],
         ]
     ]

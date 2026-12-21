@@ -12,7 +12,7 @@ const props = (overrides: Record<string, unknown> = {}) => ({
 describe('app tile', () => {
   it('launches the entry document on a plain click', () => {
     render(AppTile, props());
-    expect(screen.getByTestId('tile')).toHaveAttribute('href', '/d/dlv_entry1');
+    expect(screen.getByTestId('tile')).toHaveAttribute('href', '/d/dlv_entry1?from=apps');
   });
 
   it('launches the app page when the app has no entry document', () => {
@@ -25,7 +25,7 @@ describe('app tile', () => {
     const notPrevented = await fireEvent.contextMenu(screen.getByTestId('tile'));
     expect(notPrevented).toBe(false);
     const menu = screen.getByRole('menu', { name: 'Team Journal options' });
-    expect(within(menu).getByRole('menuitem', { name: 'Open' })).toHaveAttribute('href', '/d/dlv_entry1');
+    expect(within(menu).getByRole('menuitem', { name: 'Open' })).toHaveAttribute('href', '/d/dlv_entry1?from=apps');
     expect(within(menu).getByRole('menuitem', { name: 'App details' })).toHaveAttribute('href', '/apps/pcfg_1');
   });
 

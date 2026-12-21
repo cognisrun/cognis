@@ -21,6 +21,7 @@
   import { streamReveal } from '$lib/chat-v2/stream-reveal';
   import { mermaidDiagrams } from '$lib/actions/mermaid-diagrams';
   import { contentImageResolver, contentImages } from '$lib/content-images';
+  import { cognisLinkChips } from '$lib/cognis-link-chips';
   import { CODE_COPY_FEEDBACK_MS, CODE_COPY_ICON, CODE_COPIED_ICON, CODE_EXPAND_ICON } from '$lib/chat-code-controls';
   import { chatArrivalContext, messageArrival, type ChatArrivalRegistry } from '$lib/chat-v2/motion';
   import { api } from '$lib/api/client';
@@ -385,6 +386,9 @@
     for (const mark of Array.from(node.querySelectorAll<HTMLElement>('mark[data-chat-search-highlight="1"]'))) {
       mark.replaceWith(document.createTextNode(mark.textContent ?? ''));
     }
+    for (const ref of Array.from(node.querySelectorAll('cognis-ref[data-chat-search-hit]'))) {
+      ref.removeAttribute('data-chat-search-hit');
+    }
     node.normalize();
   }
 
@@ -399,6 +403,11 @@
     if (!q) return;
 
     const regex = new RegExp(escapeRegExp(q), 'gi');
+    // A Cognis ID shown as a chip keeps its text hidden; the chip itself shows the match.
+    for (const ref of Array.from(node.querySelectorAll<HTMLElement>('cognis-ref[data-ref]'))) {
+      regex.lastIndex = 0;
+      if (regex.test(ref.dataset.ref ?? '')) ref.setAttribute('data-chat-search-hit', '');
+    }
     const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, {
       acceptNode(textNode) {
         if (shouldSkipHighlightNode(textNode)) return NodeFilter.FILTER_REJECT;
@@ -627,7 +636,7 @@
     <article data-message-role={item.role} class={flat ? `min-w-0 ${sizeClass()} ${searchRingClass()}`
       : `chat-message-bubble overflow-hidden rounded-[1.4rem] px-3 py-2.5 shadow-card transition sm:rounded-3xl sm:px-4 sm:py-3 ${sizeClass()} ${bubbleClass()} ${modeClass()} ${searchRingClass()}`}>
       {#if item.html !== undefined && item.html !== null}
-        <div class:streaming-markdown={item.streaming} use:chatTextFeedback={feedbackOptions} use:explainMarks={explainOptions} use:chatBlockPicker={{ active: commentMode, enabled: feedbackOptions.enabled }} use:addCodeCopyButtons={item.html} use:mermaidDiagrams={{ html: item.html, streaming: item.streaming }} use:contentImages={{ html: item.html, resolve: resolveContentImage, onShown: (ids) => { shownInline = ids; } }} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} use:streamReveal={{ html: item.html, streaming: Boolean(item.streaming) }} class={`chat-markdown prose max-w-none overflow-x-auto break-words prose-pre:overflow-x-auto ${proseClass()}`}>{@html item.html}</div>
+        <div class:streaming-markdown={item.streaming} use:chatTextFeedback={feedbackOptions} use:explainMarks={explainOptions} use:chatBlockPicker={{ active: commentMode, enabled: feedbackOptions.enabled }} use:addCodeCopyButtons={item.html} use:mermaidDiagrams={{ html: item.html, streaming: item.streaming }} use:contentImages={{ html: item.html, resolve: resolveContentImage, onShown: (ids) => { shownInline = ids; } }} use:cognisLinkChips={{ html: item.html, enabled: !item.streaming }} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} use:streamReveal={{ html: item.html, streaming: Boolean(item.streaming) }} class={`chat-markdown prose max-w-none overflow-x-auto break-words prose-pre:overflow-x-auto ${proseClass()}`}>{@html item.html}</div>
       {:else}
         <p use:chatTextFeedback={feedbackOptions} use:explainMarks={explainOptions} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} class="chat-message-text whitespace-pre-wrap break-words leading-6 [overflow-wrap:anywhere]">{item.content}</p>
       {/if}
@@ -759,7 +768,7 @@
       <p class="mb-2 text-xs font-medium opacity-80" data-copy-exclude>Private instruction · Not shared</p>
     {/if}
     {#if item.html}
-      <div use:addCodeCopyButtons={item.html} use:mermaidDiagrams={{ html: item.html }} use:contentImages={{ html: item.html, resolve: resolveContentImage, onShown: (ids) => { shownInline = ids; } }} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} class={`chat-markdown prose max-w-none overflow-x-auto break-words prose-pre:overflow-x-auto ${proseClass()}`}>{@html item.html}</div>
+      <div use:addCodeCopyButtons={item.html} use:mermaidDiagrams={{ html: item.html }} use:contentImages={{ html: item.html, resolve: resolveContentImage, onShown: (ids) => { shownInline = ids; } }} use:cognisLinkChips={{ html: item.html }} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} class={`chat-markdown prose max-w-none overflow-x-auto break-words prose-pre:overflow-x-auto ${proseClass()}`}>{@html item.html}</div>
     {:else}
       <p use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} class="chat-message-text whitespace-pre-wrap break-words leading-6 [overflow-wrap:anywhere]">{item.content}</p>
     {/if}
@@ -850,9 +859,9 @@
   .chat-message-assistant > .chat-markdown > :global(:not(.markdown-table-wrap, .chat-code-wrap, pre)) {
     max-width: var(--chat-assistant-measure);
   }
-  /* Paper has no bubble or leading avatar; assistant text keeps the tool rows' inset (px-3). */
-  :global([data-theme-family='paper']) .chat-leading-avatar { display: none; }
-  :global([data-theme-family='paper']) .chat-message-assistant {
+  /* Paper and Porcelain have no bubble or leading avatar; assistant text keeps the tool rows' inset (px-3). */
+  :global(:is([data-theme-family='paper'], [data-theme-family='porcelain'])) .chat-leading-avatar { display: none; }
+  :global(:is([data-theme-family='paper'], [data-theme-family='porcelain'])) .chat-message-assistant {
     padding-inline: 0.75rem;
     border-inline-width: 0;
   }
@@ -879,6 +888,15 @@
     padding: 0 0.08em;
   }
   :global(.chat-search-current .chat-search-mark) {
+    background: rgb(var(--color-accent) / 0.3);
+  }
+  /* A matching ID: its chip, or its inline code while it is not a chip (text marks skip code). */
+  :global(cognis-ref[data-chat-search-hit][data-state='chip'] .cognis-ref-chip),
+  :global(cognis-ref[data-chat-search-hit]:not([data-state='chip']) > code) {
+    background: rgb(var(--color-warning) / 0.3);
+  }
+  :global(.chat-search-current cognis-ref[data-chat-search-hit][data-state='chip'] .cognis-ref-chip),
+  :global(.chat-search-current cognis-ref[data-chat-search-hit]:not([data-state='chip']) > code) {
     background: rgb(var(--color-accent) / 0.3);
   }
 </style>

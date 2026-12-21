@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import hashlib
-import stat
 from io import BytesIO
 from pathlib import Path
 from typing import Annotated
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+from zipfile import ZipFile
 
 import typer
 import yaml
@@ -19,6 +18,7 @@ from cognis.core.packages.files import (
     MAX_PACKAGE_ENTRIES,
     DirectoryPackageFiles,
     PackageFileError,
+    pack_archive,
 )
 from cognis.core.packages.manifest import MANIFEST_FILENAME, PackageManifest
 from cognis.core.packages.validate import validate_archive
@@ -28,17 +28,6 @@ from cognis.tools.skill_service import export_cognis_package
 
 app = typer.Typer(no_args_is_help=True)
 _SKIP_NOTICE = "Skipped version-order and publisher checks (offline; no database)."
-
-
-def _zip(entries: dict[str, bytes]) -> bytes:
-    buffer = BytesIO()
-    with ZipFile(buffer, "w", compression=ZIP_DEFLATED) as archive:
-        for path, data in sorted(entries.items()):
-            info = ZipInfo(path, date_time=(1980, 1, 1, 0, 0, 0))
-            info.create_system = 3
-            info.external_attr = (stat.S_IFREG | 0o644) << 16
-            archive.writestr(info, data, compress_type=ZIP_DEFLATED)
-    return buffer.getvalue()
 
 
 def _pack_skill(entries: dict[str, bytes], path: str) -> bytes:
@@ -59,7 +48,7 @@ def _pack_skill(entries: dict[str, bytes], path: str) -> bytes:
         # The exporter owns the skill format, but its members use wall-clock
         # timestamps. Rewrite just the ZIP container for reproducible builds.
         with ZipFile(BytesIO(export_cognis_package(skill, assets))) as archive:
-            return _zip({member: archive.read(member) for member in archive.namelist()})
+            return pack_archive({member: archive.read(member) for member in archive.namelist()})
     except (ValueError, RecursionError, yaml.YAMLError) as exc:
         raise PackageFileError(f"{path}/{candidate}", str(exc)) from exc
 
@@ -86,7 +75,7 @@ def _pack_dir(root: Path, output: Path | None = None) -> bytes:
     for local_id, skill_entries in skills.items():
         path = f"skills/{local_id}"
         entries[f"{path}.cognispkg"] = _pack_skill(skill_entries, path)
-    return _zip(entries)
+    return pack_archive(entries)
 
 
 @app.command()

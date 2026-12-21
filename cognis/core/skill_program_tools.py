@@ -9,13 +9,13 @@ runs them in a fresh kernel and returns exactly one emitted value.
 
 from __future__ import annotations
 
-import fnmatch
 import hashlib
 import json
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
+from cognis.core.step_profiles import matches_mcp_tool
 from cognis.guardrails_redaction import redact_secret_values
 from cognis.models.skill import (
     PROGRAM_RECIPE_MODE,
@@ -28,7 +28,6 @@ from cognis.models.tool import ToolCall, ToolDefinition, ToolResult, stable_tool
 SKILL_PROGRAM_SCOPE_PREFIX = "skill-tool:"
 # Runtime metadata key the agent loop fills for the router's dispatch.
 SKILL_PROGRAM_DISPATCH_KEY = "skill_program"
-_MCP_SOURCE_TYPES = frozenset({"local_mcp", "intaris_mcp"})
 _SOURCE_CACHE_BYTES = 32 * 1024 * 1024
 _STDOUT_ON_ERROR_CHARS = 4000
 
@@ -216,12 +215,7 @@ def resolve_program_allowlist(
 
 
 def _selector_matches(selector: SkillProgramToolSelector, definition: ToolDefinition) -> bool:
-    source = definition.source
-    if source.type not in _MCP_SOURCE_TYPES:
-        return False
-    raw_name = source.raw_tool_name or definition.name
-    server = source.server_name or source.server_id or ""
-    return raw_name == selector.mcp_tool and fnmatch.fnmatchcase(server, selector.server)
+    return matches_mcp_tool(definition, selector.server, selector.mcp_tool)
 
 
 def skill_program_dispatch_call(

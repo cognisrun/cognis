@@ -12,7 +12,9 @@ from sqlalchemy import inspect, text
 
 from cognis.store.packages_schema import (
     PACKAGE_TABLES,
+    RELEASE_SOURCE_COLUMN,
     ensure_package_plan_callers,
+    ensure_package_release_source,
     ensure_packages,
 )
 from tests.unit.test_schedule_triggers_migration import _engines
@@ -41,6 +43,8 @@ COLUMNS = {
         "withdrawn_at": True,
         "capabilities": True,
         "executable": False,
+        # Added by migration 221.
+        "source_artifact_id": True,
     },
     "package_configurations": {
         "configuration_id": False,
@@ -58,6 +62,8 @@ COLUMNS = {
         "ledger_version": False,
         # Added by migration 216; 214 creates the table from the current model.
         "dismissed_health_token": True,
+        # Added by migration 223.
+        "status_line": True,
         "created_at": False,
         "updated_at": False,
     },
@@ -224,6 +230,64 @@ async def test_plans_made_before_agents_could_apply_gain_their_columns(
         _run(conn, "upgrade", callers)
         _assert_current(conn)
         assert plans(conn) == [("pplan_1", "h", "pending")]
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(exercise)
+    finally:
+        await engine.dispose()
+        if admin is not None:
+            async with admin.begin() as conn:
+                await conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+            await admin.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("upgrade_path", ["bootstrap", "alembic"])
+async def test_releases_published_before_sources_were_recorded_gain_the_column(
+    tmp_path, backend, upgrade_path
+):
+    """A database at 220 keeps its releases and gains their (empty) source column."""
+    schema = f"packages_{uuid.uuid4().hex}"
+    admin, engine = await _engines(tmp_path, backend, schema)
+    source = ("cognis.store.migrations.versions.221_package_release_source",)
+
+    def releases(conn) -> list[tuple]:
+        return list(
+            conn.execute(text("SELECT package_id, version, content_hash FROM package_versions"))
+        )
+
+    def exercise(conn):
+        ensure_packages(conn)
+        ensure_package_plan_callers(conn)
+        conn.execute(text(f"ALTER TABLE package_versions DROP COLUMN {RELEASE_SOURCE_COLUMN}"))
+        conn.execute(
+            text(
+                "INSERT INTO package_versions (package_id, version, source, manifest, "
+                "content_hash, created_at, visibility, executable) VALUES ('local.alice.notes', "
+                "'1.0.0', 'instance', '{}', 'h', '2026-12-01 08:00:00+00:00', 'private', false)"
+            )
+        )
+        if upgrade_path == "bootstrap":
+            ensure_package_release_source(conn)
+            ensure_package_release_source(conn)
+        else:
+            _run(conn, "upgrade", source)
+            _run(conn, "upgrade", source)
+        _assert_current(conn)
+        assert list(
+            conn.execute(text(f"SELECT version, {RELEASE_SOURCE_COLUMN} FROM package_versions"))
+        ) == [("1.0.0", None)]
+        if upgrade_path == "bootstrap":
+            return
+        _run(conn, "downgrade", source)
+        columns = {column["name"] for column in inspect(conn).get_columns("package_versions")}
+        assert RELEASE_SOURCE_COLUMN not in columns
+        assert releases(conn) == [("local.alice.notes", "1.0.0", "h")]
+        _run(conn, "upgrade", source)
+        _assert_current(conn)
+        assert releases(conn) == [("local.alice.notes", "1.0.0", "h")]
 
     try:
         async with engine.begin() as conn:

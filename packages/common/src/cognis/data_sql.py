@@ -119,6 +119,34 @@ def engine_error(exc: Exception, index: int | None, statement: str | None) -> SQ
     return SQLError("sql_invalid_statement", message, **fields)
 
 
+def _parts(sql: str | list[str]) -> list[str]:
+    """The batch's parts between semicolon operators, each a statement or nothing."""
+    import duckdb
+
+    parts = []
+    for text in [sql] if isinstance(sql, str) else sql:
+        encoded = text.encode()
+        ends = [
+            position
+            for position, kind in duckdb.tokenize(text)
+            if kind == duckdb.token_type.operator and encoded[position : position + 1] == b";"
+        ]
+        start = 0
+        for end in [*ends, len(encoded)]:
+            parts.append(encoded[start:end].decode())
+            start = end + 1
+    return parts
+
+
+def _statement_text(part: str) -> str:
+    """A part's statement text from its first token, as the allowlist classifies it."""
+    import duckdb
+
+    tokens = duckdb.tokenize(part)
+    first = tokens[0][0] if tokens else 0
+    return part.encode()[first:].decode().strip()
+
+
 def _statements(connection: Any, sql: str | list[str]) -> list[tuple[str, list[Any]]]:
     """Split a batch into the statements the caller wrote: text from its first token, parse.
 
@@ -129,35 +157,55 @@ def _statements(connection: Any, sql: str | list[str]) -> list[tuple[str, list[A
     import duckdb
 
     statements: list[tuple[str, list[Any]]] = []
-    for text in [sql] if isinstance(sql, str) else sql:
-        encoded = text.encode()
-        ends = [
-            position
-            for position, kind in duckdb.tokenize(text)
-            if kind == duckdb.token_type.operator and encoded[position : position + 1] == b";"
-        ]
-        start = 0
-        for end in [*ends, len(encoded)]:
-            part, start = encoded[start:end].decode(), end + 1
-            try:
-                parsed = connection.extract_statements(part)
-            except duckdb.Error as exc:
-                raise engine_error(exc, len(statements), None) from exc
-            if not parsed:
-                continue
-            if len(parsed) > 1 and not (
-                all(_generated(statement) for statement in parsed)
-                and all(statement.type.name == "CREATE" for statement in parsed[:-1])
-            ):
-                raise SQLError(
-                    "sql_invalid_statement",
-                    "DuckDB read several statements here; separate them with semicolons.",
-                    statement_index=len(statements),
-                )
-            tokens = duckdb.tokenize(part)
-            first = tokens[0][0] if tokens else 0
-            statements.append((part.encode()[first:].decode().strip(), parsed))
+    for part in _parts(sql):
+        try:
+            parsed = connection.extract_statements(part)
+        except duckdb.Error as exc:
+            raise engine_error(exc, len(statements), None) from exc
+        if not parsed:
+            continue
+        if len(parsed) > 1 and not (
+            all(_generated(statement) for statement in parsed)
+            and all(statement.type.name == "CREATE" for statement in parsed[:-1])
+        ):
+            raise SQLError(
+                "sql_invalid_statement",
+                "DuckDB read several statements here; separate them with semicolons.",
+                statement_index=len(statements),
+            )
+        statements.append((_statement_text(part), parsed))
     return statements
+
+
+def schema_change_targets(sql: str | list[str]) -> set[str]:
+    """The names schema statements of the batch change, lowercased like source aliases.
+
+    Reads the batch as :func:`run_statements` classifies it (same parts, same text, same
+    allowlist) without a database: a CREATE, ALTER or DROP of a table or view yields the
+    first part of its name, which is the alias of the source it changes. ``run_statements``
+    runs such a statement on a source only when that name is the source's alias, so a
+    caller that refuses these names for a source refuses every schema change of it.
+    """
+    import duckdb
+
+    names: set[str] = set()
+    for part in _parts(sql):
+        text = _statement_text(part)
+        if not duckdb.tokenize(text):
+            # Whitespace or comments only: DuckDB reads no statement here.
+            continue
+        head = _classified_text(text)
+        if match := _ALTER.match(head):
+            # As ``_mutation_target`` resolves it: a staged flat source is a table in
+            # ``temp.main``; any other qualified name starts with the source alias.
+            parts = _identifiers(match[1])
+            names.add(parts[-1] if parts[:-1] == ["temp", "main"] else parts[0])
+            continue
+        for pattern in (_SOURCE_CREATE, _SOURCE_DROP, _SOURCE_ALTER):
+            if match := pattern.match(head):
+                names.add(_identifiers(match[1])[0])
+                break
+    return names
 
 
 def _generated(statement: Any) -> bool:

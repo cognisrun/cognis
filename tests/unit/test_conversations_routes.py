@@ -9,7 +9,6 @@ from unittest.mock import ANY, AsyncMock, call
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
 
 import cognis.api.routes.conversations as conversations_routes
 from cognis.api.app import create_app
@@ -17,7 +16,7 @@ from cognis.api.routes.conversations import (
     _CHAT_LAST_OPENED_GLOBAL_STATE_KEY,
     _remember_chat_last_opened,
 )
-from cognis.store.models import DirectTurnRequestRow, Task
+from cognis.store.models import Task
 from cognis.store.queries import (
     create_agent,
     create_conversation,
@@ -29,7 +28,6 @@ from cognis.store.queries import (
     get_conversation,
     get_user_ui_state_value,
     update_conversation_active_session,
-    update_managed_conversation_link,
 )
 
 
@@ -644,7 +642,7 @@ def test_create_conversation_emits_sidebar_upsert(monkeypatch: object, tmp_path:
         _assert_sidebar_upsert_call(send_sidebar_update, conversation_id)
 
 
-def test_sidebar_projects_open_managed_work_and_active_delegations(
+def test_sidebar_background_work_is_chat_local_and_leaves_tasks_and_managed_work_to_work_items(
     monkeypatch: object,
     tmp_path: Path,
 ) -> None:
@@ -654,7 +652,7 @@ def test_sidebar_projects_open_managed_work_and_active_delegations(
     with _create_test_client(monkeypatch, tmp_path) as client:
         app = cast(Any, client.app)
 
-        async def _seed() -> tuple[str, str, str]:
+        async def _seed() -> str:
             await _seed_user_and_agent(app)
             async with app.state.session_factory() as session:
                 controller = await create_conversation(
@@ -691,7 +689,7 @@ def test_sidebar_projects_open_managed_work_and_active_delegations(
                     context_type="agent_work",
                     title="Managed target",
                 )
-                link = await create_managed_conversation_link(
+                await create_managed_conversation_link(
                     session,
                     user_email="user@example.com",
                     controller_agent_id="agent-chat",
@@ -701,22 +699,6 @@ def test_sidebar_projects_open_managed_work_and_active_delegations(
                     target_conversation_id=target.conversation_id,
                     target_session_id=None,
                     title="Managed target",
-                )
-                session.add(
-                    DirectTurnRequestRow(
-                        request_id="dtr_sidebar",
-                        turn_id="turn_live",
-                        conversation_id=target.conversation_id,
-                        session_id=None,
-                        agent_id="agent-chat",
-                        user_id="user@example.com",
-                        idempotency_scope="sidebar-test",
-                        idempotency_key="sidebar-test",
-                        admission_hash="admission",
-                        payload_hash="payload",
-                        payload={},
-                        status="running",
-                    )
                 )
                 session.add(
                     Task(
@@ -743,28 +725,9 @@ def test_sidebar_projects_open_managed_work_and_active_delegations(
                     )
                 )
                 await session.commit()
-                return controller.conversation_id, target.conversation_id, link.link_id
+                return controller.conversation_id
 
-        controller_id, target_id, link_id = client.portal.call(_seed)
-        scheduler_durable_running = app.state.turn_scheduler.durable_running_turn_state
-        scheduler_durable_running_many = app.state.turn_scheduler.durable_running_turn_states
-        target_running = True
-
-        async def _durable_running_turn_state(conversation_id: str, *, session=None):
-            if conversation_id == target_id and target_running:
-                return {"turn_id": "turn_live"}
-            return await scheduler_durable_running(conversation_id, session=session)
-
-        app.state.turn_scheduler.durable_running_turn_state = _durable_running_turn_state
-
-        async def _durable_running_turn_states(conversation_ids: list[str], *, session=None):
-            assert session is not None
-            states = await scheduler_durable_running_many(conversation_ids, session=session)
-            if target_id in conversation_ids and target_running:
-                states[target_id] = {"turn_id": "turn_live"}
-            return states
-
-        app.state.turn_scheduler.durable_running_turn_states = _durable_running_turn_states
+        controller_id = client.portal.call(_seed)
         response = client.get(
             "/api/v1/conversations/sidebar",
             headers=_auth_headers(app, email="user@example.com"),
@@ -773,35 +736,18 @@ def test_sidebar_projects_open_managed_work_and_active_delegations(
         assert response.status_code == 200
         initial_body = response.json()
         background_work = initial_body["background_work"]
-        assert background_work["active_count"] == 3
+        # The running task and the managed conversation are work items, not background work.
+        assert background_work["active_count"] == 1
         assert background_work["truncated"] is False
-        assert {
+        assert [
             (item["kind"], item["controller_conversation_id"], item["status"])
             for item in background_work["items"]
-        } == {
-            ("delegated_session", controller_id, "active"),
-            ("managed_conversation", controller_id, "running"),
-            ("task", controller_id, "running"),
-        }
-        managed = next(
-            item for item in background_work["items"] if item["kind"] == "managed_conversation"
-        )
-        delegated = next(
-            item for item in background_work["items"] if item["kind"] == "delegated_session"
-        )
-        task = next(item for item in background_work["items"] if item["kind"] == "task")
-        assert managed["target_conversation_id"] == target_id
-        assert managed["controller_session_id"] == "sess_parent"
-        assert managed["parent_session_id"] is None
+        ] == [("delegated_session", controller_id, "active")]
+        delegated = background_work["items"][0]
         assert delegated["parent_session_id"] == "sess_parent"
         assert delegated["controller_session_id"] is None
         # Delegated children are not stoppable from the drawer in this release.
         assert delegated["actions"] == []
-        assert managed["actions"] == ["stop"]
-        assert task["task_id"] == "task_sidebar"
-        assert task["controller_session_id"] == "sess_parent"
-        assert task["title"] == "Investigate task activity"
-        assert all(item["work_id"] != "task_unrelated_api" for item in background_work["items"])
 
         unchanged_delta = client.get(
             "/api/v1/conversations/sidebar",
@@ -815,97 +761,6 @@ def test_sidebar_projects_open_managed_work_and_active_delegations(
         assert unchanged_delta.json()["is_delta"] is True
         assert unchanged_delta.json()["background_work_changed"] is True
         assert unchanged_delta.json()["background_work"] is not None
-
-        async def _settle_durable_turn() -> None:
-            async with app.state.session_factory() as session:
-                row = (
-                    await session.execute(
-                        select(DirectTurnRequestRow).where(
-                            DirectTurnRequestRow.request_id == "dtr_sidebar"
-                        )
-                    )
-                ).scalar_one()
-                row.status = "completed"
-                row.updated_at = datetime.now(UTC)
-                await session.commit()
-
-        client.portal.call(_settle_durable_turn)
-        target_running = False
-        scheduler_delta = client.get(
-            "/api/v1/conversations/sidebar",
-            params={
-                "changed_since": initial_body["sync_timestamp"],
-                "sidebar_revision": initial_body["sidebar_revision"],
-            },
-            headers=_auth_headers(app, email="user@example.com"),
-        )
-        assert scheduler_delta.status_code == 200
-        scheduler_body = scheduler_delta.json()
-        assert scheduler_body["is_delta"] is False
-        target_sidebar_row = next(
-            item
-            for item in scheduler_body["conversations"]["items"]
-            if item["conversation_id"] == target_id
-        )
-        assert target_sidebar_row["has_active_turn"] is False
-        assert scheduler_body["background_work_changed"] is True
-        scheduler_managed = next(
-            item
-            for item in scheduler_body["background_work"]["items"]
-            if item["kind"] == "managed_conversation"
-        )
-        assert scheduler_managed["status"] == "active"
-
-        async def _leave_stale_running_state() -> None:
-            async with app.state.session_factory() as session:
-                await update_managed_conversation_link(
-                    session,
-                    link_id,
-                    turn_state="running",
-                    active_turn_id="turn_stale",
-                )
-                await session.commit()
-
-        client.portal.call(_leave_stale_running_state)
-        app.state.turn_scheduler.durable_running_turn_state = scheduler_durable_running
-        app.state.turn_scheduler.durable_running_turn_states = scheduler_durable_running_many
-        idle_response = client.get(
-            "/api/v1/conversations/sidebar",
-            params={"changed_since": initial_body["sync_timestamp"]},
-            headers=_auth_headers(app, email="user@example.com"),
-        )
-        assert idle_response.status_code == 200
-        assert idle_response.json()["background_work_changed"] is True
-        idle_background_work = idle_response.json()["background_work"]
-        assert idle_background_work["active_count"] == 2
-        idle_managed = next(
-            item for item in idle_background_work["items"] if item["kind"] == "managed_conversation"
-        )
-        assert idle_managed["status"] == "active"
-
-        async def _settle_cancelled_turn() -> None:
-            async with app.state.session_factory() as session:
-                await update_managed_conversation_link(
-                    session,
-                    link_id,
-                    turn_state="interrupted",
-                    clear_active_turn_id=True,
-                    last_error="The turn was cancelled",
-                )
-                await session.commit()
-
-        client.portal.call(_settle_cancelled_turn)
-        cancelled_response = client.get(
-            "/api/v1/conversations/sidebar",
-            headers=_auth_headers(app, email="user@example.com"),
-        )
-        assert cancelled_response.status_code == 200
-        cancelled_managed = next(
-            item
-            for item in cancelled_response.json()["background_work"]["items"]
-            if item["kind"] == "managed_conversation"
-        )
-        assert cancelled_managed["status"] == "cancelled"
 
 
 def test_update_conversation_title_star_archive_and_project_emit_sidebar_upserts(

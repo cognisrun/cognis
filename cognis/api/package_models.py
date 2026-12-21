@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from cognis.core.packages.manifest import StoreCategoryId
 
 PackagePlanAction = Literal["configure", "adopt", "remove"]
-PackageOperationAction = Literal["create", "update", "delete", "adopt", "kept", "noop"]
+PackageOperationAction = Literal["create", "update", "delete", "adopt", "kept", "noop", "trash"]
 PackagePlanStatus = Literal[
     "pending", "applying", "applied", "failed", "stale", "interrupted", "discarded", "expired"
 ]
@@ -21,7 +21,12 @@ PackageConfigurationStatus = Literal["active", "needs_attention", "removed"]
 PackageHealthStatus = Literal["ok", "warning", "error"]
 PackageHealthSeverity = Literal["warning", "error"]
 PackageHealthCode = Literal[
-    "apply_failed", "resource_missing", "schedule_disabled", "task_failed", "task_waiting"
+    "needs_owner_approval",
+    "apply_failed",
+    "resource_missing",
+    "schedule_disabled",
+    "task_failed",
+    "task_waiting",
 ]
 
 
@@ -95,6 +100,17 @@ class PackageHealth(BaseModel):
     issues: list[PackageHealthIssue]
 
 
+PackageStatusTone = Literal["neutral", "attention"]
+
+
+class PackageStatusLine(BaseModel):
+    """The one short line an app shows on the dashboard; never shown once it is stale."""
+
+    text: str
+    tone: PackageStatusTone = "neutral"
+    updated_at: datetime
+
+
 class PackageConfigurationSummary(BaseModel):
     """One of the caller's configurations."""
 
@@ -110,9 +126,12 @@ class PackageConfigurationSummary(BaseModel):
     icon_url: str | None = None
     entry: PackageEntryRef | None = None
     badge: int | None = None
+    # The app's own status line; null when it has none or it is older than 18 hours.
+    status_line: PackageStatusLine | None = None
     updated_at: datetime
     health_status: PackageHealthStatus
     health_issue_count: int
+    needs_owner_approval: bool
     # The project the app belongs to; its members (viewer and above) can read it.
     project_id: str | None = None
     owner_email: str
@@ -129,6 +148,17 @@ class ProjectApp(BaseModel):
     package_id: str
     title: str
     health_status: PackageHealthStatus
+    icon_url: str | None = None
+    entry: PackageEntryRef | None = None
+
+
+class AppLinkTarget(BaseModel):
+    """The app a link names, as a chat reference shows it: name, icon and what it opens."""
+
+    configuration_id: str
+    package_id: str
+    title: str
+    app: PackageAppInfo | None = None
     icon_url: str | None = None
     entry: PackageEntryRef | None = None
 
@@ -541,6 +571,9 @@ class PackagePlanRequest(BaseModel):
     # A new setup (configure without configuration_id, or adopt) is created in this
     # project; the caller needs role member or above in it.
     project_id: str | None = None
+    # Remove only: also move the app's documents, data and pictures, made or adopted,
+    # to Trash; what something outside the app uses or others share stays.
+    trash_data: bool = False
 
 
 class PackageDiffEntry(BaseModel):
@@ -623,3 +656,101 @@ class PackagePlanResult(BaseModel):
     configuration_id: str | None = None
     applied_by_agent_id: str | None = None
     operation_results: list[PackageOperationResult] = Field(default_factory=list)
+
+
+AdoptedKind = Literal["rich_document", "data_artifact", "workflow", "schedule"]
+
+
+class PackageAppObject(BaseModel):
+    """An existing object of the person that an app made from a document adopts as it is,
+    may adopt, or leaves out."""
+
+    kind: AdoptedKind
+    id: str
+    title: str
+    # Why it belongs to the app, or why it stays out, in plain words.
+    reason: str
+
+
+class PackageMakeAppRequest(BaseModel):
+    """Make an app from one of the person's Rich documents (any revision ID of it).
+
+    ``include`` adds offered workflows and schedules (``optional``); ``exclude`` leaves
+    out ones found to keep the data current (``adopts``). Neither names anything else.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str = Field(min_length=4, max_length=64)
+    include: list[str] = Field(default_factory=list, max_length=50)
+    exclude: list[str] = Field(default_factory=list, max_length=50)
+    # The app's icon instead of the document's: a picture (img_/art_) or a Lucide name.
+    icon: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class PackageMakeAppPreview(BaseModel):
+    """What making an app from a document does; nothing is written to preview it.
+
+    ``adopts`` is what the app takes in as it is with the default choice: the document,
+    the data files its live data reads and the workflows and schedules found to keep them
+    current. ``optional`` are workflows and schedules that only mention that data: left
+    out unless named in ``include``. ``left_out`` cannot be adopted, each with why.
+    ``configuration_id`` is the app the document already is: a new version of it then.
+    """
+
+    document_id: str
+    name: str
+    package_id: str
+    version: str
+    project_id: str | None = None
+    configuration_id: str | None = None
+    summary: str
+    adopts: list[PackageAppObject]
+    optional: list[PackageAppObject] = Field(default_factory=list)
+    left_out: list[PackageAppObject] = Field(default_factory=list)
+
+
+class PackageMakeAppResult(PackageMakeAppPreview):
+    """The made app: its source file, its release and the plan to review and apply."""
+
+    source_artifact_id: str
+    plan: PackagePlan
+
+
+class PackageReleaseRequest(BaseModel):
+    """Release the next version of one of the person's own apps from its source.
+
+    The source is an archive (``source_artifact_id``, e.g. an exported and edited source
+    file) or ``files``: text files by path, written over the app's current source (null
+    deletes a file). ``version`` defaults to the next patch version, or to the source's
+    own version when that is newer.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    package_id: str = Field(min_length=3, max_length=128)
+    source_artifact_id: str | None = Field(default=None, min_length=4, max_length=64)
+    files: dict[str, str | None] | None = Field(default=None, max_length=200)
+    version: str | None = Field(default=None, pattern=r"^\d+\.\d+\.\d+$")
+
+
+class PackageReleasePlan(BaseModel):
+    """The update plan of one of the person's setups of the released app, or why none."""
+
+    configuration_id: str
+    plan: PackagePlan | None = None
+    error: str | None = None
+    message: str | None = None
+
+
+class PackageReleaseResult(BaseModel):
+    """A released version: its source revision, and a plan per setup, none applied."""
+
+    package_id: str
+    version: str
+    release_digest: str
+    source_artifact_id: str
+    # Set when the version brings capabilities the person has not accepted: the setups
+    # move to it only after they accept it (package_update with accept).
+    waiting_for_ok: bool = False
+    plans: list[PackageReleasePlan] = Field(default_factory=list)

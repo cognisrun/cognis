@@ -24,7 +24,7 @@ describe('project apps section', () => {
     expect(tiles[0]).toHaveTextContent(/^\s*Team Journal\s+\S+ Error\s*$/);
     expect(tiles[1]).toHaveTextContent(/^\s*Launch Journal\s*$/);
     expect(tiles[0]).toHaveAttribute('href', '/apps/pcfg_1');
-    expect(tiles[1]).toHaveAttribute('href', '/d/dlv_entry2');
+    expect(tiles[1]).toHaveAttribute('href', '/d/dlv_entry2?from=apps');
     expect(tiles[1].querySelector('img')).toHaveAttribute('src', '/api/v1/store/packages/cognis.journal/versions/1.0.0/media/media/icon.svg');
     expect(within(tiles[0]).getByRole('img', { name: 'Health: Error' })).toBeInTheDocument();
     expect(within(tiles[1]).getByRole('img', { name: 'Health: Healthy' })).toBeInTheDocument();

@@ -755,6 +755,51 @@ async def test_failed_responses_event_is_error_without_raw_provider_message():
     assert "secret" not in final.model_dump_json()
 
 
+def _wrapped_provider_error(code: str) -> Exception:
+    """Shape LiteLLM produces: its own error raised while handling the SDK error."""
+    import httpx
+    import litellm
+    import openai
+
+    response = httpx.Response(429, request=httpx.Request("POST", "https://provider.test"))
+    try:
+        try:
+            raise openai.RateLimitError(
+                "secret content",
+                response=response,
+                body={"message": "secret content", "type": code, "code": code},
+            )
+        except openai.RateLimitError:
+            raise litellm.RateLimitError(  # noqa: B904 - LiteLLM keeps the implicit context
+                message="secret content", llm_provider="openai", model="m", response=response
+            )
+    except litellm.RateLimitError as exc:
+        return exc
+    raise AssertionError("unreachable")
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [("insufficient_quota", "insufficient_quota"), ("secret content", None)],
+)
+async def test_failed_attempt_records_allowlisted_provider_error_code(code, expected):
+    sink = Sink()
+    req = request(sink)
+    error = _wrapped_provider_error(code)
+
+    async def dispatch():
+        raise error
+
+    with pytest.raises(type(error)):
+        await req.call(dispatch, selection=selection(req))
+    final = sink.offers[-1]
+    assert final.outcome == "error"
+    assert final.error.summary_code == "provider_rate_limited"
+    assert final.error.http_status == 429
+    assert final.error.provider_error_code == expected
+    assert "secret" not in final.model_dump_json()
+
+
 def test_async_or_missing_sink_is_a_startup_configuration_error():
     class AsyncSink:
         async def try_emit(self, observation):

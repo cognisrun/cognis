@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { getContext, onDestroy } from 'svelte';
+  import { getContext, onDestroy, setContext } from 'svelte';
+  import { CHAT_FEEDBACK_OUTBOX } from '$lib/feedback/context';
   import { documentLink } from '$lib/share-links';
   import FeedbackHost from '$lib/components/feedback/FeedbackHost.svelte';
   import DocumentCommentCount from './DocumentCommentCount.svelte';
@@ -47,6 +48,7 @@
   export let agent: Agent | null = null;
   export let showMessageIdentity = false;
   const sharingPermission = getContext<Readable<boolean>>(DELIVERABLE_SHARING_CONTEXT) ?? readable(true);
+  setContext(CHAT_FEEDBACK_OUTBOX, () => import('$lib/chat-v2/feedback-outbox'));
 
   // `baseDeliverable` is the revision this card represents; `revisionView` is a
   // revision the user opened from its history, rendered in place.
@@ -395,6 +397,6 @@
   @media (min-width: 640px) {
     .assistant-deliverable-wrapper.conversational { padding-left: calc(3.75rem + 1px); }
   }
-  /* Paper has no leading avatar; documents share the tool rows' inset (px-3) with its messages. */
-  :global([data-theme-family='paper']) .assistant-deliverable-wrapper.conversational { padding-left: 0.75rem; }
+  /* Paper and Porcelain have no leading avatar; documents share the tool rows' inset (px-3) with their messages. */
+  :global(:is([data-theme-family='paper'], [data-theme-family='porcelain'])) .assistant-deliverable-wrapper.conversational { padding-left: 0.75rem; }
 </style>

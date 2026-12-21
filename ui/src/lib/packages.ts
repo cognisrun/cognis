@@ -1,5 +1,5 @@
 import { libraryHref } from '$lib/library';
-import { documentLink } from '$lib/share-links';
+import { APP_LAUNCH_MARKER, documentLink } from '$lib/share-links';
 import type {
   Agent,
   CredentialMetadata,
@@ -52,7 +52,7 @@ export function packageIconId(icon: { name?: string | null } | null | undefined)
 
 /** Where tapping an app goes: its entry document in the document viewer (newest revision), else its app page. */
 export function appLaunchHref(app: { id: string; entry: { id: string } | null }): string {
-  return app.entry ? documentLink(app.entry.id) : appDetailsHref(app.id);
+  return app.entry ? `${documentLink(app.entry.id)}?${APP_LAUNCH_MARKER.name}=${APP_LAUNCH_MARKER.value}` : appDetailsHref(app.id);
 }
 
 export const appDetailsHref = (configurationId: string): string => `/apps/${encodeURIComponent(configurationId)}`;
@@ -119,7 +119,8 @@ export function formatPlanValue(value: unknown): string {
 
 /** What a resource kind is called to people: singular, then plural for group headings. */
 const kindLabels: Record<string, [string, string]> = {
-  duckdb_artifact: ['Data', 'Data'], duckdb_rows: ['Settings', 'Settings'], artifact_grant: ['Agent access', 'Agent access'],
+  duckdb_artifact: ['Data', 'Data'], data_artifact: ['Data', 'Data'], duckdb_rows: ['Settings', 'Settings'],
+  artifact_grant: ['Agent access', 'Agent access'],
   workflow: ['Workflow', 'Workflows'], schedule: ['Schedule', 'Schedules'], rich_document: ['Dashboard', 'Dashboards'],
   package_image: ['Picture', 'Pictures'],
 };
@@ -164,8 +165,26 @@ export function planRisks(operations: PackagePlanOperation[]): { risk: string; l
 }
 
 export const actionLabels: Record<string, string> = {
-  create: 'Create', update: 'Update', delete: 'Delete', adopt: 'Adopt', kept: 'Kept', noop: 'No change',
+  create: 'Create', update: 'Update', delete: 'Delete', adopt: 'Adopt', kept: 'Kept', noop: 'No change', trash: 'To Trash',
 };
+
+/** A removal that also moves the app's data to Trash. */
+export function trashesData(plan: Pick<PackagePlan, 'action' | 'operations'>): boolean {
+  return plan.action === 'remove' && plan.operations.some((operation) => operation.action === 'trash');
+}
+
+const CONTENT_KINDS = ['rich_document', 'duckdb_artifact', 'data_artifact', 'package_image'];
+
+/** The one sentence of such a removal: what goes to Trash, and how much stays. */
+export function trashSummary(plan: Pick<PackagePlan, 'operations'>): string {
+  const count = (items: number, one: string, many: string) => `${items} ${items === 1 ? one : many}`;
+  const going = plan.operations.filter((operation) => operation.action === 'trash').length;
+  // Documents, data and pictures that stay because something outside the app uses or shares them.
+  const staying = plan.operations.filter((operation) => operation.action === 'kept' && CONTENT_KINDS.includes(operation.kind)).length;
+  const moves = `${count(going, 'item moves', 'items move')} to Trash, where you can restore ${going === 1 ? 'it' : 'them'} for a while`;
+  if (!staying) return `${moves}.`;
+  return `${moves}; ${count(staying, 'item stays', 'items stay')} because something else uses or shares ${staying === 1 ? 'it' : 'them'}.`;
+}
 
 /** What an operation's machine `detail` code means to the owner; unknown codes show nothing. */
 const detailLabels: Record<string, string> = {
@@ -183,6 +202,48 @@ export const operationDetailLabel = (detail: string | null | undefined): string 
 
 export const operationStatusLabels: Record<string, string> = { running: 'Running', done: 'Done', failed: 'Failed' };
 
+// --- Apps made from a document ------------------------------------------------
+
+/** What a person calls an object an app made from a document adopts. */
+const adoptedKindLabels: Record<string, string> = {
+  rich_document: 'Document', data_artifact: 'Data file', workflow: 'Workflow', schedule: 'Schedule',
+};
+export const adoptedKindLabel = (kind: string): string => adoptedKindLabels[kind] ?? kindLabel(kind);
+
+/**
+ * The one sentence people read before an app takes their objects in as they are; the same
+ * words as the backend's `adoption_summary`, from the objects it lists.
+ */
+export function adoptionSummary(name: string, objects: { kind: string; title: string }[], existing = false): string {
+  const data = objects.filter((item) => item.kind === 'data_artifact').map((item) => item.title);
+  const parts = ['your document'];
+  if (data.length) parts.push(`its data (${data.join(', ')})`);
+  for (const [kind, one, many] of [['workflow', 'workflow', 'workflows'], ['schedule', 'schedule', 'schedules']]) {
+    const count = objects.filter((item) => item.kind === kind).length;
+    if (count) parts.push(`${count} ${count === 1 ? one : many}`);
+  }
+  const kept = parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
+  return `${name} ${existing ? 'gets a new version' : 'becomes an app'}. It keeps ${kept}. Nothing is copied or deleted.`;
+}
+
+/** A plan that only adopts the person's objects in place (and lets go of ones it adopted): an app made from a document. */
+export function adoptsInPlace(plan: Pick<PackagePlan, 'operations'>): boolean {
+  return plan.operations.some((operation) => operation.detail === 'in_place')
+    && plan.operations.every((operation) => operation.detail === 'in_place' || (operation.action === 'kept' && operation.detail === 'detached'));
+}
+
+/** The short sentences of an in-place plan: what the app keeps, and what it lets go. */
+export function inPlaceSummary(plan: Pick<PackagePlan, 'operations'>): string[] {
+  const kept = plan.operations.filter((operation) => operation.detail === 'in_place');
+  const entry = kept.find((operation) => operation.kind === 'rich_document');
+  // A new app only adopts; a new version of one keeps what it had (noop) or lets go (kept).
+  const existing = plan.operations.some((operation) => operation.action !== 'adopt');
+  const sentences = [adoptionSummary(entry?.title ?? 'The document', kept, existing)];
+  const released = plan.operations.filter((operation) => operation.action === 'kept').length;
+  if (released) sentences.push(`It lets go of ${released} ${released === 1 ? 'item, which stays' : 'items, which stay'} as before.`);
+  return sentences;
+}
+
 // --- Resources of a configuration --------------------------------------------
 
 /** Where a ledger resource opens in the app; only kinds with a page of their own link. */
@@ -190,6 +251,7 @@ export function resourceHref(resource: Pick<PackageLedgerResource, 'kind' | 'res
   switch (resource.kind) {
     case 'rich_document': return libraryHref({ kind: 'deliverable', id: resource.resource_id });
     case 'duckdb_artifact':
+    case 'data_artifact':
     case 'package_image': return libraryHref({ kind: 'artifact', id: resource.resource_id });
     case 'schedule': return `/schedules/${encodeURIComponent(resource.resource_id)}`;
     default: return null;
@@ -232,6 +294,7 @@ export function replanRequestOf(plan: PackagePlan): PackagePlanRequest | null {
     // An existing app keeps its project: only a new setup names one.
     ...(plan.configuration_id ? { configuration_id: plan.configuration_id } : plan.project_id ? { project_id: plan.project_id } : {}),
     ...(plan.action === 'configure' ? { config: plan.config } : {}),
+    ...(trashesData(plan) ? { trash_data: true } : {}),
   };
 }
 

@@ -78,6 +78,14 @@ describe('pinned agent display preferences', () => {
   });
 });
 
+describe('dock pins', () => {
+  it('keeps pinned chats with the other kinds, in order, and drops unknown kinds', () => {
+    expect(normalizeUserPreferences({ display: {
+      dock_pins: ['conversation:c1', 'agent:a', 'chat:c2', 'conversation:', 'project:p', 'conversation:c1'],
+    } }).display.dock_pins).toEqual(['conversation:c1', 'agent:a', 'project:p']);
+  });
+});
+
 describe('chat composer preference', () => {
   it('defaults legacy payloads to Enter-to-send', () => {
     expect(DEFAULT_USER_PREFERENCES.chat.enter_to_send).toBe(true);

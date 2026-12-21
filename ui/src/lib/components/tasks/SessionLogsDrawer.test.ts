@@ -9,8 +9,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock('$lib/components/chat-v2/ScopedChatV2Timeline.svelte', async () => ({
   default: (await import('$lib/components/LoadingState.svelte')).default,
 }));
-vi.mock('$lib/components/chat-v2/CompactConversationChat.svelte', async () => (
-  import('$lib/components/dashboard/ConversationModalWorkspace.chat-test-fixture.svelte')
+vi.mock('$lib/components/chat-surface/SurfaceConversation.svelte', async () => (
+  import('$lib/components/chat-surface/ChatSurface.chat-test-fixture.svelte')
 ));
 
 vi.mock('$lib/api/client', () => ({
@@ -78,22 +78,69 @@ describe('SessionLogsDrawer', () => {
     expect(screen.getAllByRole('dialog')).toHaveLength(1);
   });
 
-  it('binds pending approvals to the displayed child instead of keeping root approvals', async () => {
-    const { api } = await import('$lib/api/client');
-    vi.mocked(api.notifications.list).mockImplementation(async (_conversationId, options) => [{
-      notification_id: `approval-${options?.sessionId}`, notification_type: 'escalation', status: 'pending',
-      conversation_id: 'conversation-one', task_id: null, step_name: null, step_run_id: null,
-      session_id: options?.sessionId ?? null, created_at: new Date().toISOString(), resolution: null, resolved_at: null,
-      payload: { tool_name: options?.sessionId === 'session-one' ? 'root-action' : 'child-action', timeout_seconds: 300 },
-    }] satisfies AppNotification[]);
+  function pendingItem(overrides: Partial<AppNotification>): AppNotification {
+    return {
+      notification_id: 'notification', notification_type: 'escalation', status: 'pending',
+      conversation_id: 'conversation-one', task_id: null, step_name: null, step_run_id: null, session_id: null,
+      created_at: new Date().toISOString(), resolution: null, resolved_at: null, payload: {}, ...overrides,
+    };
+  }
+  const approval = (id: string, sessionId: string, tool: string) => pendingItem({
+    notification_id: id, session_id: sessionId, payload: { tool_name: tool, timeout_seconds: 300 },
+  });
+
+  it('shows the approvals of the session lineage, also while a child is open, and no other session\'s', async () => {
+    mocks.notifications.mockResolvedValue([
+      approval('approval-other', 'session-other', 'other-action'),
+      approval('approval-root', 'session-one', 'root-action'),
+    ]);
     render(SessionLogsDrawer, {
       conversationId: 'conversation-one', sessionId: 'session-one', onclose: vi.fn(),
     });
     await waitFor(() => expect(screen.getByRole('button', { name: 'Approval required · root-action' })).toBeTruthy());
     await fireEvent.click(screen.getByRole('button', { name: 'View child session' }));
+    // The root's request is still pending; opening a child never hides it.
+    expect(screen.getByRole('button', { name: 'Approval required · root-action' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Approval required · other-action' })).toBeNull();
+  });
+
+  it('shows the approval of a delegate in the work tree of the displayed session', async () => {
+    const base = await mocks.activityOverview();
+    mocks.activityOverview.mockImplementation(async (scope: unknown) => ({
+      ...base,
+      scope,
+      workstreams: [
+        { key: 'root', root_key: 'root', session_id: 'session-two', backing_session_ids: ['session-two'] },
+        { key: 'child', root_key: 'root', parent_key: 'root', session_id: 'session-two-child', backing_session_ids: ['session-two-child'] },
+      ],
+    }));
+    mocks.notifications.mockResolvedValue([approval('approval-child', 'session-two-child', 'child-action')]);
+    render(SessionLogsDrawer, {
+      conversationId: 'conversation-two', sessionId: 'session-two', onclose: vi.fn(),
+    });
     await waitFor(() => expect(screen.getByRole('button', { name: 'Approval required · child-action' })).toBeTruthy());
-    expect(screen.queryByRole('button', { name: 'Approval required · root-action' })).toBeNull();
-    expect(api.notifications.list).toHaveBeenLastCalledWith('conversation-one', { sessionId: 'session-child' });
+  });
+
+  it('shows the questions of its step from the task, not those of the task\'s other steps', async () => {
+    const run = {
+      step_run_id: 'step-1', task_id: 'task-1', step_name: 'execute', session_id: 'session-one',
+      conversation_id: 'conversation-one', attempt: 1, status: 'running', agent_id: 'iris',
+    } as unknown as StepRun;
+    const question = (id: string, stepRunId: string, text: string) => pendingItem({
+      notification_id: id, notification_type: 'step_question', task_id: 'task-1', step_run_id: stepRunId,
+      step_name: 'execute', session_id: null, conversation_id: 'conversation-source', payload: { question: text },
+    });
+    mocks.notifications.mockResolvedValue([
+      question('question-other', 'step-2', 'Which region for the other step?'),
+      question('question-mine', 'step-1', 'Which region for this step?'),
+    ]);
+    render(SessionLogsDrawer, {
+      conversationId: 'conversation-one', sessionId: 'session-one', stepRunId: 'step-1', taskId: 'task-1',
+      stepName: 'execute', stepRun: run, initialTab: 'transcript', onclose: vi.fn(),
+    });
+    expect(await screen.findByText('Which region for this step?')).toBeVisible();
+    expect(screen.queryByText('Which region for the other step?')).toBeNull();
+    expect(mocks.notifications).toHaveBeenCalledWith(null, expect.objectContaining({ taskId: 'task-1' }));
   });
 
   it('stops a handled top-overlay Escape before parent window handlers', async () => {

@@ -15,7 +15,7 @@
     categoryLabel, comesWithCognis, comesWithText, discoverRows, heroListings, launcherOrder, listingAction, productHref, searchListings,
     sourceLabels,
   } from '$lib/store';
-  import { lifecycleFailure } from '$lib/store-lifecycle';
+  import { appUpdateVersion, lifecycleFailure } from '$lib/store-lifecycle';
   import { packageHealthPresentation } from '$lib/status';
   import { auth } from '$lib/stores/auth';
   import type { PackageConfigurationSummary, Project, StoreCatalog, StoreListing } from '$lib/types/api';
@@ -106,7 +106,10 @@
   const heroes = $derived(catalog ? heroListings(catalog) : []);
   const bundled = $derived(catalog ? comesWithCognis(catalog) : []);
   const yourApps = $derived(launcherOrder(apps));
-  const updates = $derived(new Set(catalog?.listings.filter((item) => item.update_available).map((item) => item.package_id) ?? []));
+  const listingsById = $derived(new Map(catalog?.listings.map(item => [item.package_id, item])));
+  const setupUpdates = $derived(new Set(apps
+    .filter(app => appUpdateVersion(listingsById.get(app.package_id), app))
+    .map(app => app.package_id)));
   const counts = $derived(catalog ? Object.fromEntries(catalog.categories.map((item) => [item.id, catalog!.listings.filter((listing) => listing.category === item.id).length])) : {});
   const inCategory = $derived(catalog && category ? catalog.listings.filter((item) => item.category === category) : []);
 </script>
@@ -163,7 +166,7 @@
             <ul class="-mx-1 flex gap-2 overflow-x-auto px-1 pb-1 pt-2 [scrollbar-width:none] sm:gap-4" aria-label="Your apps">
               {#each yourApps.slice(0, YOUR_APPS_SHOWN) as app (app.id)}
                 <li class="w-[5.25rem] shrink-0 sm:w-24">
-                  <YourAppTile {app} compact updateHref={updates.has(app.package_id) && !viewer ? productHref(app.package_id) : null} />
+                  <YourAppTile {app} compact updateHref={appUpdateVersion(listingsById.get(app.package_id), app) && !viewer ? productHref(app.package_id) : null} />
                 </li>
               {/each}
             </ul>
@@ -271,7 +274,7 @@
                   {:else}
                     <span class="text-xs text-muted">Not set up</span>
                   {/if}
-                  {#if listing.update_available && !viewer}<a href={productHref(listing.package_id, projectId)} class="text-sm font-medium text-accent hover:underline">Update to {listing.latest_version}</a>
+                  {#if !viewer && (listing.update_available || setupUpdates.has(listing.package_id))}<a href={productHref(listing.package_id, projectId)} class="text-sm font-medium text-accent hover:underline">Update to {listing.update_available ? listing.latest_version : listing.installed_version}</a>
                   {:else if comesWithText(listing)}<span class="text-xs text-muted" data-testid="comes-with">{comesWithText(listing)}</span>{/if}
                   {#if listing.source !== 'bundled' && $auth.user?.role !== 'viewer'}
                     <Button variant="ghost" size="sm" aria-label={`Remove ${listing.name}`} onclick={() => { notice = ''; removeError = ''; removing = listing; }}>Remove</Button>

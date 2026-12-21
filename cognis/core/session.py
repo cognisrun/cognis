@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis.core.agent_direct import AGENT_DIRECT_KIND, agent_direct_context_ref
@@ -41,6 +42,7 @@ from cognis.core.initial_profile_selection import (
 from cognis.core.session_cache import CachedEvent, drop_prompt_token_calibration_if_oversized
 from cognis.core.session_event_types import INTARIS_APPENDABLE_EVENT_TYPES
 from cognis.core.session_fork import fork_session_events
+from cognis.core.task_execution import task_lease_key
 from cognis.logging import get_logger
 from cognis.models.agent import AgentDefinition
 from cognis.models.session import (
@@ -64,10 +66,14 @@ from cognis.runtime_context import (
     scoped_runtime_context,
 )
 from cognis.store import queries
-from cognis.store.coordination import DatabaseLeaseStore, Lease
+from cognis.store.coordination import DatabaseLeaseStore, Lease, live_lease_keys_holding_expired
+from cognis.store.direct_turns import conversation_lease_key
 from cognis.store.models import Session as SessionRow
+from cognis.store.schedule_fires import schedule_lease_key
 
 SessionCreationParticipant = Callable[[AsyncSession, SessionRow, bool], Awaitable[None]]
+
+_STALE_RECOVERY_ATTEMPTS = 3
 
 logger = get_logger(__name__)
 
@@ -2716,47 +2722,33 @@ class SessionManager:
             )
 
     async def recover_stale_sessions(self, stale_after_seconds: int = 300) -> list[str]:
-        """Mark stale active sessions idle on controller startup."""
+        """Mark stale active sessions idle on controller startup.
+
+        Sessions whose execution another live replica still owns are kept.
+        """
 
         updated_before = datetime.now(UTC) - timedelta(seconds=stale_after_seconds)
-        recovered_ids: list[str] = []
-        recovered_child_sessions: list[Any] = []
-        recovered_rows: dict[str, Any] = {}
-        async with self.session_factory() as db_session:
+        for attempt in range(1, _STALE_RECOVERY_ATTEMPTS + 1):
             try:
-                stale_sessions = await queries.list_stale_active_sessions(
-                    db_session, updated_before
+                (
+                    stale_sessions,
+                    recovered_ids,
+                    recovered_rows,
+                    recovered_child_sessions,
+                ) = await self._recover_stale_rows(updated_before)
+                break
+            except DBAPIError as exc:
+                # Only an owner whose lease already expired can hold a row the
+                # sweep waits for while it waits for a lease the sweep holds.
+                if (
+                    getattr(exc.orig, "sqlstate", None) != "40P01"
+                    or attempt == _STALE_RECOVERY_ATTEMPTS
+                ):
+                    raise
+                logger.warning(
+                    "session: stale session recovery deadlocked; retrying",
+                    extra={"extra_data": {"attempt": attempt}},
                 )
-                for stale_session in stale_sessions:
-                    if stale_session.parent_session_id is not None:
-                        continue
-                    if stale_session.session_id in recovered_ids:
-                        continue
-                    await queries.set_session_idle(
-                        db_session,
-                        stale_session.session_id,
-                        idle_since=datetime.now(UTC),
-                    )
-                    recovered_ids.append(stale_session.session_id)
-                    recovered_rows[stale_session.session_id] = stale_session
-                    child_ids = await self._fail_active_descendants(
-                        db_session,
-                        parent_session_id=stale_session.session_id,
-                        completed_at=datetime.now(UTC),
-                        recovered_children=recovered_child_sessions,
-                    )
-                    recovered_ids.extend(child_ids)
-                    recovered_rows.update(
-                        {
-                            child.session_id: child
-                            for child in recovered_child_sessions
-                            if child.session_id in child_ids
-                        }
-                    )
-                await db_session.commit()
-            except Exception:
-                await db_session.rollback()
-                raise
 
         # Local recovery is authoritative. Recording the explanatory Intaris
         # event is best-effort and must not roll back recovered rows or abort
@@ -3013,6 +3005,86 @@ class SessionManager:
     def _build_child_intention(self, agent: AgentDefinition, task_description: str) -> str:
         description_prefix = f"{agent.name}: " if agent.name else ""
         return f"{description_prefix}{task_description}".strip()
+
+    async def _recover_stale_rows(
+        self, updated_before: datetime
+    ) -> tuple[list[SessionRow], list[str], dict[str, Any], list[Any]]:
+        """Mark abandoned stale roots idle and fail their active descendants in one transaction."""
+
+        recovered_ids: list[str] = []
+        recovered_child_sessions: list[Any] = []
+        recovered_rows: dict[str, Any] = {}
+        async with self.session_factory() as db_session:
+            try:
+                stale_sessions = await queries.list_stale_active_sessions(
+                    db_session, updated_before
+                )
+                live_session_ids = await self._sessions_with_live_execution(
+                    db_session,
+                    [row for row in stale_sessions if row.parent_session_id is None],
+                )
+                for stale_session in stale_sessions:
+                    if stale_session.parent_session_id is not None:
+                        continue
+                    if stale_session.session_id in recovered_ids:
+                        continue
+                    if stale_session.session_id in live_session_ids:
+                        continue
+                    await queries.set_session_idle(
+                        db_session,
+                        stale_session.session_id,
+                        idle_since=datetime.now(UTC),
+                    )
+                    recovered_ids.append(stale_session.session_id)
+                    recovered_rows[stale_session.session_id] = stale_session
+                    child_ids = await self._fail_active_descendants(
+                        db_session,
+                        parent_session_id=stale_session.session_id,
+                        completed_at=datetime.now(UTC),
+                        recovered_children=recovered_child_sessions,
+                    )
+                    recovered_ids.extend(child_ids)
+                    recovered_rows.update(
+                        {
+                            child.session_id: child
+                            for child in recovered_child_sessions
+                            if child.session_id in child_ids
+                        }
+                    )
+                await db_session.commit()
+            except Exception:
+                await db_session.rollback()
+                raise
+        return stale_sessions, recovered_ids, recovered_rows, recovered_child_sessions
+
+    async def _sessions_with_live_execution(
+        self, db_session: AsyncSession, sessions: Sequence[SessionRow]
+    ) -> set[str]:
+        """Return sessions whose turn, task step or precheck a live controller still owns.
+
+        ``updated_at`` moves only on status changes, so a long run on another
+        replica looks stale by age alone. Its owner holds the conversation's
+        direct-turn lease, the task's lease or the schedule's fire lease for the
+        whole run and stops renewing it when it dies. Expired leases stay locked
+        until the sweep commits, so a replica that takes one over reads the
+        recovered session instead of resuming it while it is being marked idle.
+        """
+
+        refs = await queries.list_session_execution_refs(db_session, sessions)
+        lease_keys: dict[str, set[str]] = {}
+        for row in sessions:
+            task_ids, task_context_ref = refs[row.session_id]
+            keys = {conversation_lease_key(row.conversation_id)}
+            keys.update(task_lease_key(task_id) for task_id in task_ids)
+            if task_context_ref is not None:
+                # A precheck conversation's ref is its schedule; a task's is the
+                # task ID, which no schedule lease uses.
+                keys.add(schedule_lease_key(task_context_ref))
+            lease_keys[row.session_id] = keys
+        live_keys = await live_lease_keys_holding_expired(
+            db_session, {key for keys in lease_keys.values() for key in keys}
+        )
+        return {session_id for session_id, keys in lease_keys.items() if keys & live_keys}
 
     async def _fail_active_descendants(
         self,

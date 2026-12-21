@@ -114,11 +114,26 @@ def _document(
     attributes: str,
     embedded: str = "",
 ) -> str:
+    from cognis.models.rich_quiz import reader_payload
+    from cognis.rendering.math_worker import assets
+    from cognis.rendering.rich_math import formulas
+
+    math_script = math_styles = ""
+    if formulas(template_data["payload"]):
+        math_script, math_styles = assets()
+    template_data["payload"] = reader_payload(template_data["payload"])
+    # Neither the snapshot nor the live app has an authenticated feedback host.
+    template_data["payload"] = {
+        key: value for key, value in template_data["payload"].items() if key != "follow_ups"
+    }
     script = (manifest.directory / manifest.script).read_text(encoding="utf-8")
     styles = "\n".join(
         (manifest.directory / path).read_text(encoding="utf-8") for path in manifest.styles
     )
     # Trusted build output still must not terminate its HTML raw-text container.
+    if math_script:
+        script = math_script + ";\n" + script
+        styles += math_styles
     script = re.sub(r"</script", r"<\\/script", script, flags=re.IGNORECASE)
     styles = re.sub(r"</style", r"<\\/style", styles, flags=re.IGNORECASE)
     title = str(getattr(row, "title", "") or "Deliverable")

@@ -1,7 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
 vi.mock('$lib/api/client', () => ({ api: { conversations: { detail: async (id: string) => conversation(id) } } }));
 import type { Conversation } from '$lib/types/api';
-import { ConversationWorkspace, conversationWorkspaceStorageKey, retainedConversationId } from './conversation-workspace';
+import {
+  ConversationWorkspace, conversationWorkspaceStorageKey, legacyConversationWorkspaceStorageKey, retainedConversationId,
+} from './conversation-workspace';
 import { WorkspaceManager, serializeWorkspaceWindows, dashboardWorkspaceStorageKey } from './workspace';
 
 const safe = { x: 0, y: 0, width: 1440, height: 900 };
@@ -18,19 +20,6 @@ function setup() {
 function manager() { return new WorkspaceManager('desktop', safe); }
 
 describe('shared retained conversations', () => {
-  it('defaults half-hide only when unset and preserves an explicit stored false', () => {
-    expect(setup().snapshot().tucked).toBe(true);
-    localStorage.setItem(conversationWorkspaceStorageKey('explicit@cognis.test'),
-      JSON.stringify({ version: 1, entries: [], agents: [], tucked: false }));
-    const explicit = new ConversationWorkspace();
-    explicit.setOwner('explicit@cognis.test', localStorage);
-    expect(explicit.snapshot().tucked).toBe(false);
-    localStorage.setItem(conversationWorkspaceStorageKey('unset@cognis.test'),
-      JSON.stringify({ version: 1, entries: [], agents: [] }));
-    const unset = new ConversationWorkspace();
-    unset.setOwner('unset@cognis.test', localStorage);
-    expect(unset.snapshot().tucked).toBe(true);
-  });
   it('projects pin/unpin into dashboards without losing native task windows', async () => {
     const workspace = setup();
     const main = manager();
@@ -44,6 +33,54 @@ describe('shared retained conversations', () => {
     expect(workspace.snapshot().entries).toHaveLength(0);
     expect(main.snapshot()[0].kind).toBe('task');
     stop();
+  });
+
+  it('places chats pinned from the dashboard in the dashboard\'s own safe area, side by side', async () => {
+    const workspace = setup();
+    // A 1920 × 1080 dashboard: app sidebar 264 px, 16 px inset, dock clearance below.
+    const dashboard = new WorkspaceManager('desktop', { x: 264, y: 16, width: 1632, height: 960 });
+    const stop = workspace.bind(dashboard, null, dashboardWorkspaceStorageKey(email));
+    await workspace.pin(conversation('first'));
+    await workspace.pin(conversation('second'));
+    // 688 + 12 + 688 = 1388; (1632 - 1388) / 2 = 122; 28 px below the safe top, 960 - 28 high.
+    expect(dashboard.snapshot().map((window) => window.rect)).toEqual([
+      { x: 386, y: 44, width: 688, height: 932 },
+      { x: 1086, y: 44, width: 688, height: 932 },
+    ]);
+    stop();
+  });
+
+  it('keeps chats saved before windows recorded their size kind or side panels, with their layouts', () => {
+    const window = {
+      key: 'conversation:old', kind: 'conversation', entityId: 'old', title: 'Old chat', status: null,
+      canonicalHref: '/chat/old', rect: { x: 300, y: 16, width: 700, height: 780 }, restoreRect: null,
+      minimized: false, zOrder: 1, switcherOrder: 1,
+    };
+    localStorage.setItem(legacyConversationWorkspaceStorageKey('legacy@cognis.test'), JSON.stringify({
+      version: 1, agents: [], tucked: true,
+      entries: [{ window, projectId: null, layouts: { dashboard: { ...window, rect: { ...window.rect, width: 620 } } } }],
+    }));
+    const legacy = new ConversationWorkspace();
+    legacy.setOwner('legacy@cognis.test', localStorage);
+    const [entry] = legacy.snapshot().entries;
+    expect(entry.window).toMatchObject({ sizing: 'user', rect: { width: 700 }, sidebar: { open: false, extraWidth: 0 } });
+    expect(entry.layouts.dashboard).toMatchObject({ sizing: 'user', rect: { width: 620 } });
+  });
+
+  it('brings a chat sized wider than 1440 back at its size on a wide dashboard', async () => {
+    const workspace = setup();
+    const wide = { x: 264, y: 16, width: 1632, height: 960 };
+    const dashboard = new WorkspaceManager('desktop', wide);
+    const stop = workspace.bind(dashboard, null, dashboardWorkspaceStorageKey(email));
+    await workspace.pin(conversation('wide'));
+    dashboard.resize('conversation:wide', 1600, 900);
+    stop();
+    const reloaded = new ConversationWorkspace();
+    reloaded.setOwner(email, localStorage);
+    const again = new WorkspaceManager('desktop', wide);
+    const stopAgain = reloaded.bind(again, null, dashboardWorkspaceStorageKey(email));
+    expect(again.snapshot()[0]).toMatchObject({ sizing: 'user', rect: { width: 1600, height: 900 } });
+    stopAgain();
   });
 
   it('retains window chats when navigating out and closes from either presentation', async () => {
@@ -95,14 +132,12 @@ describe('shared retained conversations', () => {
     stop();
   });
 
-  it('persists per account, fences account switches, and clamps dock position', async () => {
+  it('persists per account, and fences account switches', async () => {
     const workspace = setup();
     await workspace.pin(conversation('chat-one'));
-    workspace.setPosition(5);
     const restored = new ConversationWorkspace();
     restored.setOwner(email, localStorage);
     expect(restored.snapshot().entries).toHaveLength(1);
-    expect(restored.snapshot().position).toBe(1);
     restored.setOwner('other@cognis.test', localStorage);
     expect(restored.snapshot().entries).toEqual([]);
     restored.setOwner(null, null);
@@ -128,46 +163,6 @@ describe('shared retained conversations', () => {
     const restored = new ConversationWorkspace();
     restored.setOwner(email, localStorage);
     expect(restored.snapshot().entries).toEqual([]);
-  });
-
-  it('remembers selection per agent across reloads without accepting another agent tab', async () => {
-    const workspace = setup();
-    await workspace.pin(conversation('chat-one'));
-    await workspace.pin({ ...conversation('chat-two'), agent_id: 'agent-two' });
-    await workspace.rememberSelection('agent-one', 'conversation:chat-one');
-    await workspace.rememberSelection('agent-one', 'conversation:chat-two');
-    await workspace.rememberSelection('agent-two', 'home:agent-two');
-    const restored = new ConversationWorkspace();
-    restored.setOwner(email, localStorage);
-    expect(restored.snapshot().agents.map((agent) => agent.lastSelectedKey))
-      .toEqual(['conversation:chat-one', 'home:agent-two']);
-    await restored.unpin('conversation:chat-one');
-    restored.setOwner('other@cognis.test', localStorage);
-    expect(restored.snapshot().agents).toEqual([]);
-  });
-
-  it('retains agent Home independently of closing its dashboard windows or final tab', async () => {
-    const workspace = setup();
-    await workspace.pin(conversation('chat-one'));
-    workspace.setHome('agent-one', conversation('home-one'));
-    const main = manager();
-    const stop = workspace.bind(main, null, 'main-layout');
-    await workspace.unpin('conversation:chat-one');
-    expect(workspace.snapshot().entries).toEqual([]);
-    expect(workspace.snapshot().agents).toEqual([{ agentId: 'agent-one', homeConversationId: 'home-one' }]);
-    expect(main.snapshot()).toEqual([]);
-    workspace.setTucked(true);
-    const restored = new ConversationWorkspace();
-    restored.setOwner(email, localStorage);
-    expect(restored.snapshot().agents).toEqual(workspace.snapshot().agents);
-    expect(restored.snapshot().tucked).toBe(true);
-    await workspace.pin(conversation('home-one'));
-    await main.close('conversation:home-one');
-    expect(workspace.snapshot().agents[0].homeConversationId).toBe('home-one');
-    await workspace.unpinAgent('agent-one');
-    expect(workspace.snapshot().agents).toEqual([]);
-    expect(workspace.snapshot().entries).toEqual([]);
-    stop();
   });
 
   it('minimizes excess dashboard projections instead of losing pins', async () => {

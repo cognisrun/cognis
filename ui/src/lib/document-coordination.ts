@@ -9,6 +9,15 @@ export class StaleDocumentError extends Error {
   }
 }
 
+/**
+ * Work that was cancelled, not work that failed: the account, server or login it was started for
+ * is no longer the verified one. Its screen goes away with that account, so callers drop it
+ * quietly; it is never shown, put in an address or reported as an error.
+ */
+export function isCancellation(error: unknown): error is StaleDocumentError {
+  return error instanceof StaleDocumentError;
+}
+
 export interface DocumentLease {
   readonly owner: string | null;
   readonly signal: AbortSignal;
@@ -43,6 +52,7 @@ export class DocumentCoordination {
   private controller = new AbortController();
   private verifiedAccount: string | null = null;
   private readonly listeners = new Set<(reason: DocumentInvalidationReason) => void>();
+  private readonly verifiedListeners = new Set<() => void>();
   private readonly unsubscribe: () => void;
 
   constructor(private readonly environment: CoordinationEnvironment) {
@@ -149,6 +159,7 @@ export class DocumentCoordination {
     await this.synchronize();
     if (this.current.blocked || this.current.account !== email.trim().toLowerCase()) return false;
     this.verifiedAccount = this.current.account;
+    this.notifyVerified();
     return true;
   }
   get refreshVersion(): string { return this.current.refresh; }
@@ -173,6 +184,30 @@ export class DocumentCoordination {
         type: 'BIND_MEDIA_SCOPE', owner: `${this.profile}\n${account}`, epoch: this.current.epoch,
       });
     }
+    this.notifyVerified();
+  }
+
+  /**
+   * A current lease with the identity of `lease`: the same account and server (owner) and login
+   * (epoch). Lost storage ends every lease without changing that identity, so work that holds one
+   * continues once the same account is verified again. Throws StaleDocumentError until then, and
+   * for good after a different account, server or login.
+   */
+  renew(lease: DocumentLease): DocumentLease {
+    if (!lease.signal.aborted) return lease;
+    const next = this.capture();
+    if (!lease.owner || next.owner !== lease.owner || next.epoch !== lease.epoch) throw new StaleDocumentError();
+    return next;
+  }
+
+  private notifyVerified(): void {
+    for (const listener of this.verifiedListeners) listener();
+  }
+
+  /** Called each time this document has a verified account again, for example after storage came back. */
+  onVerified(listener: () => void): () => void {
+    this.verifiedListeners.add(listener);
+    return () => this.verifiedListeners.delete(listener);
   }
 
   async invalidate(blocked = true, lease = this.capture(false)): Promise<void> {
@@ -270,6 +305,7 @@ export class DocumentCoordination {
     this.unsubscribe();
     this.controller.abort(new StaleDocumentError());
     this.listeners.clear();
+    this.verifiedListeners.clear();
   }
 }
 

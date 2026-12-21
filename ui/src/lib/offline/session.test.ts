@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   store: null as unknown as ReturnType<typeof writable<{ status: string; user: { email: string } | null }>>,
   setOwner: vi.fn(async (_owner: string | null) => {}),
   reset: vi.fn(),
+  clearPreviews: vi.fn(),
 }));
 vi.mock('$lib/stores/auth', () => ({ auth: {
   subscribe: (run: Parameters<typeof mocks.store.subscribe>[0]) => mocks.store.subscribe(run),
@@ -17,6 +18,7 @@ vi.mock('./cache', () => ({ offlineCache: { setOwner: mocks.setOwner } }));
 vi.mock('$lib/chat-v2/timeline-controller.svelte', () => ({ clearTimelineMemory: vi.fn() }));
 vi.mock('$lib/chat-v2/attachment-uploads', () => ({ attachmentUploads: { reset: mocks.reset } }));
 vi.mock('./quarantine', () => ({ inspectRetainedData: vi.fn(async () => {}) }));
+vi.mock('$lib/cognis-links', () => ({ linkPreviews: { clear: mocks.clearPreviews } }));
 
 describe('offline session ownership', () => {
   let coordination: DocumentCoordination;
@@ -77,6 +79,8 @@ describe('offline session ownership', () => {
     await logout();
     expect(get(session.deviceDataReady)).toBe(false);
     expect(mocks.reset).toHaveBeenCalledOnce();
+    // Titles of links and IDs were what account A may read.
+    expect(mocks.clearPreviews).toHaveBeenCalled();
     expect(mocks.setOwner).toHaveBeenLastCalledWith(null);
     expect(localStorage.getItem('cognis:chat-v2-draft:legacy')).toBe('retained original bytes');
   });

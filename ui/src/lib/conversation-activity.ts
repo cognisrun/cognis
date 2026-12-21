@@ -60,8 +60,13 @@ export function conversationActivityState(
   const attentionTone = conversation ? conversationAttentionTone(conversation) : 'default';
   const error = attentionTone === 'rose';
   const attention = Boolean(conversation && conversationHasAttention(conversation) && attentionTone === 'amber');
+  // A task or managed conversation started here that waits for the person (the work store's word).
+  const waitingWork = Boolean(conversation && options.backgroundWork?.some((item) => (
+    item.controller_conversation_id === conversation.conversation_id && item.status === 'waiting_for_you'
+  )));
   const waiting = conversation?.is_readonly_for_caller
-    ? null : pendingInputState(conversation?.pending_notification_types);
+    ? null : pendingInputState(conversation?.pending_notification_types)
+      ?? (waitingWork ? { label: 'Waiting for you', critical: false } : null);
   const emptyTaskControl = Boolean(
     conversation
     && isTaskControlConversationSummary(conversation as Conversation)

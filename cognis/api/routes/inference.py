@@ -505,7 +505,21 @@ async def embeddings(request: Request, payload: EmbeddingRequest) -> Any:
         raise
     except Exception as exc:
         observe_error(request, exc)
-        return upstream_failure(exc)
+        logger.warning(
+            "inference_provider_error",
+            extra={
+                "extra_data": {
+                    "request_id": request_id,
+                    "operation": "embeddings",
+                    "provider_id": target.provider_id,
+                    "model": target.model,
+                    **safe_inference_error(exc),
+                }
+            },
+        )
+        response = upstream_failure(exc)
+        response.headers["x-request-id"] = request_id
+        return response
     finally:
         observe_outcome(request, outcome)
         service.observe(

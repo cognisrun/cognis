@@ -96,7 +96,14 @@ from cognis.core.workflow_management import (
 from cognis.models.agent import AgentDefinition
 from cognis.models.deliverable import TaskDeliverableFreshness
 from cognis.models.session import ConversationContext, ConversationLineage, SessionEvent
-from cognis.models.task import TaskDelivery, TaskModel, validate_task_delivery
+from cognis.models.task import (
+    TaskDelivery,
+    TaskModel,
+    WorkOrigin,
+    validate_task_delivery,
+    work_external_of,
+    work_origin_of,
+)
 from cognis.models.workflow import CompletionDeliveryPolicy, SessionPolicy, WorkflowState
 from cognis.runtime_context import RuntimeAccessContext, scoped_runtime_context
 from cognis.store.content_liveness import deliverable_readable_clause, deliverable_row_is_readable
@@ -138,6 +145,7 @@ from cognis.store.queries import (
     mark_task_control_conversation_ready,
     remove_task_dependency,
     set_conversation_status,
+    task_work_link_conditions,
     update_task_comment,
 )
 
@@ -477,8 +485,9 @@ def _task_filter_conditions(
     project_id: str | None = None,
     workflow_id: str | None = None,
     q: str | None = None,
+    link_conditions: list[Any] | None = None,
 ) -> list[Any]:
-    conditions: list[Any] = [Task.created_by == user_email]
+    conditions: list[Any] = [Task.created_by == user_email, *(link_conditions or [])]
     if statuses is not None:
         conditions.append(Task.status.in_(statuses))
     elif status is not None:
@@ -490,7 +499,8 @@ def _task_filter_conditions(
         conditions.append(Task.agent_id == agent_id)
     if queue is not None:
         conditions.append(Task.queue_name == queue)
-    else:
+    elif not link_conditions:
+        # Action runs are named by their links; unfiltered lists hide them.
         conditions.append(Task.queue_name != "actions")
     if priority is not None:
         conditions.append(Task.priority == priority)
@@ -687,6 +697,7 @@ async def _fetch_task_page(
     workflow_id: str | None = None,
     q: str | None = None,
     require_attention: bool = False,
+    link_conditions: list[Any] | None = None,
 ) -> tuple[list[Task], str | None, bool, int]:
     conditions = _task_filter_conditions(
         user_email=user_email,
@@ -698,6 +709,7 @@ async def _fetch_task_page(
         project_id=project_id,
         workflow_id=workflow_id,
         q=q,
+        link_conditions=link_conditions,
     )
     if require_attention:
         conditions.append(Task.workflow_state["pending_pause_type"].as_string().is_not(None))
@@ -1040,6 +1052,10 @@ async def task_list(
     project_id: str | None = None,
     workflow_id: str | None = None,
     q: str | None = Query(default=None, max_length=200),
+    origin_type: str | None = None,
+    origin_id: str | None = None,
+    origin_anchor: str | None = None,
+    external_key: str | None = None,
 ) -> CursorPage[TaskResponse]:
     user = require_current_user(request)
     async with request.app.state.session_factory() as session:
@@ -1055,6 +1071,12 @@ async def task_list(
             project_id=project_id,
             workflow_id=workflow_id,
             q=q,
+            link_conditions=task_work_link_conditions(
+                origin_type=origin_type,
+                origin_id=origin_id,
+                origin_anchor=origin_anchor,
+                external_key=external_key,
+            ),
         )
     items = [task_to_response(_row_to_task(row)) for row in rows]
     return CursorPage(items=items, cursor=next_cursor, has_more=has_more)
@@ -1306,6 +1328,10 @@ async def task_board_done_group_tasks(
     )
 
 
+# A REST caller cannot name where its work started; its origin is always the API.
+API_WORK_ORIGIN = WorkOrigin(type="api")
+
+
 @router.post("/api/v1/tasks", response_model=TaskResponse)
 async def task_create(request: Request, payload: TaskCreateRequest) -> TaskResponse:
     forbid_mutation_for_viewer(request)
@@ -1439,6 +1465,8 @@ async def task_create(request: Request, payload: TaskCreateRequest) -> TaskRespo
                 working_directory=payload.working_directory,
                 source_type=payload.source_type,
                 source_ref=payload.source_ref,
+                origin=API_WORK_ORIGIN,
+                external=payload.external,
             )
         else:
             task = await queue.submit(
@@ -1463,6 +1491,8 @@ async def task_create(request: Request, payload: TaskCreateRequest) -> TaskRespo
                 workspace_root=payload.workspace_root,
                 working_directory=payload.working_directory,
                 status=create_status,
+                origin=API_WORK_ORIGIN,
+                external=payload.external,
             )
     except Exception:
         if created_workflow_id is not None:
@@ -3181,6 +3211,8 @@ def _row_to_task(row: Any) -> TaskModel:
         created_by_agent_id=getattr(row, "created_by_agent_id", None),
         source_type=row.source_type,
         source_ref=row.source_ref,
+        origin=work_origin_of(row),
+        external=work_external_of(row),
         delivery=TaskDelivery(mode=row.delivery_mode, target=row.delivery_target),
         completion_delivery=CompletionDeliveryPolicy(
             completion_mode_family=getattr(row, "completion_mode_family", "default"),

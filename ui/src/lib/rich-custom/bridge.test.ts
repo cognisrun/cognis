@@ -7,7 +7,8 @@ function setup(overrides: Partial<CustomFrameHost> = {}) {
   document.body.append(frame);
   const posted: Record<string, unknown>[] = [];
   const frameWindow = frame.contentWindow!;
-  vi.spyOn(frameWindow, 'postMessage').mockImplementation(message => { posted.push(message as Record<string, unknown>); });
+  // Like the browser, which structured-clones what it posts: a reactive proxy throws here.
+  vi.spyOn(frameWindow, 'postMessage').mockImplementation(message => { posted.push(structuredClone(message) as Record<string, unknown>); });
   const host: CustomFrameHost = {
     source: '<p>view</p>', libraries: [], assets: [], asset: vi.fn(async () => ({})), actions: {},
     state: () => ({ data: { total: 1 }, params: { process: 'All' }, status: 'fresh', error: null, can_act: true }),
@@ -33,6 +34,19 @@ async function started() {
 afterEach(() => { document.body.replaceChildren(); vi.restoreAllMocks(); });
 
 describe('custom frame bridge', () => {
+  it('suspends inactive views and only accepts requests again on resume', async () => {
+    const { connection, send, host, posted, instance } = await started();
+    const resize = { channel: CUSTOM_CHANNEL, instance, type: 'resize', height: 290 };
+    connection.active(false);
+    expect(posted.at(-1)?.type).toBe('suspend');
+    send(resize);
+    expect(host.resize).not.toHaveBeenCalled();
+    connection.active(true);
+    expect(posted.at(-1)?.type).toBe('resume');
+    send(resize);
+    expect(host.resize).toHaveBeenCalledWith(290);
+    connection.dispose();
+  });
   it('answers ready with the declared source, state and theme only', async () => {
     const { init } = await started();
     expect(init).toMatchObject({
@@ -41,6 +55,29 @@ describe('custom frame bridge', () => {
       theme: { mode: 'dark', tokens: { '--cognis-text': 'rgb(1, 2, 3)' } },
     });
     expect(JSON.stringify(init)).not.toMatch(/bearer|cookie|https?:|\/api\/|art_/i);
+  });
+
+  it('delivers state, params and actions that are reactive proxies', async () => {
+    // What a runes parent hands down: nested proxies, which structuredClone rejects.
+    const proxied = <T extends object>(value: T): T => new Proxy(value, {});
+    const state = {
+      data: proxied({ garden_hide: proxied(['done']) }), params: proxied({ hide: proxied(['done']) }),
+      status: 'fresh', error: null, can_act: true,
+    };
+    const { connection, send, posted } = setup({
+      state: () => proxied(state),
+      actions: proxied({ log: proxied({ label: 'Log', inputs: proxied({}) }) }),
+      theme: () => proxied({ mode: 'light' as const, tokens: proxied({ '--cognis-text': 'rgb(1, 2, 3)' }), series: proxied(['#111']) }),
+    });
+    send({ channel: CUSTOM_CHANNEL, type: 'ready' });
+    expect(posted[0]).toMatchObject({
+      type: 'init', actions: { log: { label: 'Log' } },
+      state: { data: { garden_hide: ['done'] }, params: { hide: ['done'] } }, theme: { series: ['#111'] },
+    });
+    state.data.garden_hide.push('later');
+    connection.update();
+    expect(posted.at(-1)).toMatchObject({ type: 'state', state: { data: { garden_hide: ['done', 'later'] } } });
+    connection.dispose();
   });
 
   it('sends Archivo after init, and a failed font fetch is retried by the next view', async () => {

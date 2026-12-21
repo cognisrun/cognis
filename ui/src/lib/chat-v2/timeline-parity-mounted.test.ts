@@ -62,7 +62,9 @@ vi.mock('$lib/offline/cache', async (importOriginal) => {
   offlineCache: {
   get currentOwner() { return fixture.realCache ? original.offlineCache.currentOwner : fixture.owner; },
   onOwnerChange: (listener: () => void) => {
-    fixture.changed = listener;
+    // Every module that listens hears the change, whatever order they were imported in.
+    const previous = fixture.changed;
+    fixture.changed = () => { previous(); listener(); };
     return original.offlineCache.onOwnerChange(() => { if (fixture.realCache) listener(); });
   },
   get: async (...args: Parameters<typeof original.offlineCache.get>) => fixture.realCache
@@ -76,7 +78,7 @@ vi.mock('$lib/offline/cache', async (importOriginal) => {
 });
 
 import FullChat from '../../routes/(app)/chat/[conversationId]/+page.svelte';
-import CompactConversationChat from '$lib/components/chat-v2/CompactConversationChat.svelte';
+import SurfaceConversation from '$lib/components/chat-surface/SurfaceConversation.svelte';
 import { conversationComposer } from './conversation-composer';
 import { conversationFeedback } from '$lib/feedback/staging';
 import { feedbackApi } from '$lib/feedback/api';
@@ -237,7 +239,7 @@ describe('mounted full and embedded timeline parity (synthetic local data only)'
         return { ...snapshot(), scope: target, conversation: { ...conversation, conversation_id: target.conversation_id! } };
       });
       const mainView = surface === 'main' ? render(FullChat) : null;
-      const compactView = surface === 'compact' ? render(CompactConversationChat, { conversationId: id, agent: agent as never }) : null;
+      const compactView = surface === 'compact' ? render(SurfaceConversation, { conversationId: id, agent: agent as never }) : null;
       const view = mainView ?? compactView!;
       await tick();
       detail.resolve(conversation);
@@ -280,7 +282,9 @@ describe('mounted full and embedded timeline parity (synthetic local data only)'
       expect(stop).toHaveBeenCalledWith(otherId);
       await settleFixtureOutboxWork();
       await documentCoordination().beginLogin();
-      expect(() => composer.update(id, included)).toThrow();
+      // A revoked composer drops a late view write quietly and cannot be read again.
+      expect(() => composer.update(id, included)).not.toThrow();
+      expect(() => composer.hydrate(id)).toThrow('The account or server changed');
     },
     MOUNTED_SCENARIO_TIMEOUT_MS,
   );
@@ -351,7 +355,7 @@ describe('mounted full and embedded timeline parity (synthetic local data only)'
     const composer = screen.getByRole('textbox', { name: 'Chat message' }) as HTMLTextAreaElement;
     await fireEvent.input(composer, { target: { value } });
     await waitFor(() => expect(hydrateComposer(new DocumentDrafts(), fixture.conversationId).input.text).toBe(value));
-    await fireEvent.submit(composer.closest('form')!);
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
     await waitFor(() => expect(kind === 'command' ? command : resolve).toHaveBeenCalledOnce());
     await waitFor(() => expect(composer.value).toBe(''));
     await waitFor(() => expect(hydrateComposer(new DocumentDrafts(), fixture.conversationId).input.text).toBe(''));
@@ -378,8 +382,9 @@ describe('mounted full and embedded timeline parity (synthetic local data only)'
     const held = new Promise<void>(resolve => { release = resolve; });
     const validate = vi.fn(async () => { await held; await lease.validate(); });
     vi.spyOn(owner, 'capture').mockReturnValue({ ...lease, validate });
-    await fireEvent.submit(composer.closest('form')!);
-    await waitFor(() => expect(validate).toHaveBeenCalledOnce());
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    // Background reads (the work tree, side threads) also validate the held lease; the command waits behind it.
+    await waitFor(() => expect(validate).toHaveBeenCalled());
     await fireEvent.input(composer, { target: { value: 'Newer input' } });
     await waitFor(() => expect(hydrateComposer(new DocumentDrafts(), fixture.conversationId).input.text).toBe('Newer input'));
     release();
@@ -410,7 +415,7 @@ describe('mounted full and embedded timeline parity (synthetic local data only)'
     await waitFor(() => expect(composer.value).toBe('/help'));
     await screen.findByText('failed.zip');
 
-    await fireEvent.submit(composer.closest('form')!);
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
 
     await waitFor(() => expect(command).toHaveBeenCalledOnce());
     expect(command.mock.calls[0][2]).toBe('/help');
@@ -475,7 +480,11 @@ describe('mounted full and embedded timeline parity (synthetic local data only)'
       const scopedViewport = scoped.container.querySelector<HTMLElement>('[data-testid="scoped-timeline-viewport"]')!;
       await waitFor(() => expect(scopedViewport.classList.contains('invisible')).toBe(false));
       for (let page = 1; page <= 2; page++) {
-        await fireEvent.wheel(scopedViewport, { deltaY: -100 });
+        // The scoped view mounts its loaded rows above the window before it fetches an older page.
+        for (let wheel = 0; wheel < 4 && vi.mocked(chatV2Api.timeline).mock.calls.length < page; wheel++) {
+          await fireEvent.wheel(scopedViewport, { deltaY: -100 });
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
         await waitFor(() => expect(chatV2Api.timeline).toHaveBeenCalledTimes(page));
         await waitFor(() => expect(scoped.container.textContent).toContain(`Synthetic history row ${-page * 8}`));
         expect(keys()).toEqual(before);
@@ -715,7 +724,6 @@ describe('mounted full and embedded timeline parity (synthetic local data only)'
       if (authority.status === 'ready' && authority.baseAccepted) completedAuthorities.push(authority);
       return authority;
     });
-    const backfill = vi.spyOn(chatPage, 'backfillInitialVisibleHistory');
     const projectedAdmissions = vi.spyOn(ChatV2Store.prototype, 'applySend');
     let settledRefreshes = 0;
     const refresh = chatPage.startCachedTimelineRefresh;
@@ -728,8 +736,6 @@ describe('mounted full and embedded timeline parity (synthetic local data only)'
     const expectCompletion = async (id: string, previous: number) => {
       await waitFor(() => expect(completedFor(id).length).toBeGreaterThan(previous));
       expect(completedFor(id).at(-1)).toMatchObject({ status: 'ready', baseAccepted: true });
-      expect(backfill).toHaveBeenCalled();
-      await expect(backfill.mock.results.at(-1)!.value).resolves.toMatch(/visible|exhausted|budget_exhausted/);
     };
     let pendingReads = 0;
     const list = vi.mocked(CoordinatedOutbox.prototype.list).getMockImplementation()!;
@@ -860,7 +866,9 @@ describe('mounted full and embedded timeline parity (synthetic local data only)'
         }
         admissionGate.resolve();
         await settleFixtureOutboxWork();
-        if (scenario === 'overlap-after' || scenario === 'overlap-interrupted-after') {
+        // Queued messages belong to the conversation, not the view: leaving its route or closing the page does not
+        // stop them. Only a lost account stops sending.
+        if (scenario !== 'overlap-account-after') {
           await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
           expect(send.mock.calls.map(call => call.slice(0, 2))).toEqual([
             [originalId, id], [originalId, `${id}-next`],
@@ -893,14 +901,19 @@ describe('mounted full and embedded timeline parity (synthetic local data only)'
         admissionGate.resolve();
         await waitFor(() => expect(recoveryCompleted).toBe(true));
         await settleFixtureOutboxWork();
-        expect(send).toHaveBeenCalledTimes(scenario.endsWith('-after') ? 1 : 0);
+        // A message the conversation already sends continues after its route is left; nothing starts after that.
+        const sends = scenario === 'route-after' ? 2 : scenario.endsWith('-after') ? 1 : 0;
+        await waitFor(() => expect(send).toHaveBeenCalledTimes(sends));
         if (send.mock.calls.length) {
           expect(send.mock.calls[0].slice(0, 2)).toEqual([conversation.conversation_id, id]);
           expect(send.mock.calls[0][2]).toMatchObject({ client_message_id: messageId });
         }
         if (scenario.startsWith('route-')) {
           expect((await outbox.get(id))?.client_message_id).toBe(messageId);
-          if (scenario.endsWith('-after')) expect((await outbox.get(`${id}-next`))?.status).toBe('failed');
+          if (scenario.endsWith('-after')) {
+            expect(send.mock.calls[1].slice(0, 2)).toEqual([conversation.conversation_id, `${id}-next`]);
+            await waitFor(async () => expect((await outbox.get(`${id}-next`))?.status).toBe('acked'));
+          }
         } else {
           await owner.verified('other-mounted-account@cognis.test');
           expect(await createIndexedDbChatV2Outbox().list()).toEqual([]);
@@ -1001,7 +1014,9 @@ describe('mounted full and embedded timeline parity (synthetic local data only)'
     const fullAgain = render(FullChat);
     await screen.findByText('Canonical mounted parity row');
     await waitFor(() => expect(chatV2Api.sync).toHaveBeenCalled());
-    await waitFor(() => expect(chatV2Api.sync).toHaveBeenCalledTimes(2));
+    // The page syncs its cached view, then goes live once its controller loads and catches up what happened
+    // between that sync and the subscription.
+    await waitFor(() => expect(chatV2Api.sync).toHaveBeenCalledTimes(3));
     await waitFor(() => expect(canonicalView.controller.phase).toBe('ready'));
     expect(chatV2Api.snapshot).toHaveBeenCalledTimes(1);
     expect(chatV2Api.timeline).not.toHaveBeenCalled();
@@ -1119,7 +1134,8 @@ describe('mounted full and embedded timeline parity (synthetic local data only)'
         if (phase === 'body') await waitFor(() => expect(bodyReader).toHaveBeenCalledOnce());
         if (phase === 'ready') {
           await waitFor(() => expect(screen.getAllByText('Canonical mounted parity row')).toHaveLength(2));
-          await waitFor(() => expect(acquire).toHaveBeenCalledTimes(2));
+          // Both views are live through the conversation's one timeline: one wire acquisition.
+          await waitFor(() => expect(acquire).toHaveBeenCalledOnce());
           await settleFixtureOutboxWork();
         }
       }
@@ -1131,7 +1147,7 @@ describe('mounted full and embedded timeline parity (synthetic local data only)'
       expect(screen.queryByText('Canonical mounted parity row')).toBeNull();
       expect(timelineResourceCounts()).toEqual({ entries: 0, retained: 0 });
       if (phase === 'body') await waitFor(() => expect(cancelBody).toHaveBeenCalledOnce());
-      if (phase === 'ready') expect(release).toHaveBeenCalledTimes(2);
+      if (phase === 'ready') expect(release).toHaveBeenCalledOnce();
       finishCache({ state: { cursor: 'late-owner' } });
       finishSnapshot(snapshot());
       await tick();

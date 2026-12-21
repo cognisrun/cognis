@@ -5,13 +5,20 @@ import { documentCoordination } from '$lib/document-coordination';
 import { chatV2Api, type ChatV2ApiClient } from './api';
 import { ChatV2Store } from './store.svelte';
 import { isAcceptedUserInput, isConfirmedUserEcho, type ChatV2ClientState } from './sync-engine';
-import type { ChatSnapshot, MessageTimelineItem, TimelineBackfillResponse, TimelineScope } from './types';
-import type { WebSocketScopeInvalidatedEvent } from '$lib/types/api';
+import type { ChatRealtimeFrame, ChatSnapshot, MessageTimelineItem, QueueMessage, TimelineBackfillResponse, TimelineScope } from './types';
+import type { CognisWebSocketEvent, WebSocketScopeInvalidatedEvent } from '$lib/types/api';
 import { invalidatesTimeline } from './invalidation';
 import { unconfirmedCompactionIds } from './compaction-scope';
 
 type TimelineApi = Pick<ChatV2ApiClient, 'snapshot' | 'sync' | 'timeline'>
   & Partial<Pick<ChatV2ApiClient, 'messageAdmission' | 'messageAdmissionByClient' | 'activityOverview'>>;
+/** The realtime socket surface a timeline uses: the event stream and the ref-counted wire subscription. */
+export interface TimelineRealtime {
+  subscribe: (listener: (event: any) => void) => () => void;
+  acquireChatV2: (scope: TimelineScope, cursor: string) => void;
+  updateChatV2Cursor: (scope: TimelineScope, cursor: string) => void;
+  releaseChatV2: (scopeKey: string) => void;
+}
 export type TimelinePhase = 'idle' | 'loading' | 'ready' | 'error' | 'identity-required';
 export class TimelineOwnershipError extends Error {
   readonly code = 'timeline_owner_changed';
@@ -22,6 +29,32 @@ export class TimelineOwnershipError extends Error {
 }
 const RESIDENT_LIMIT = 20;
 const MAX_SYNC_PAGES = 8;
+const LIVE_SAVE_DEBOUNCE_MS = 1_500;
+const TURN_RECONCILE_DELAY_MS = 40;
+/** Events after which a conversation's canonical history can differ from what its frames carried:
+ * turn boundaries, finished delegations and workflows, and session lifecycle (compaction rotation, reset, recap,
+ * handoff). */
+const TURN_EVENTS = new Set([
+  'queued_messages_updated', 'user_message', 'turn_started', 'message_complete', 'turn_settled',
+  'delegation_completed', 'delegation_failed', 'workflow_step_completed',
+  'workflow_completed', 'workflow_failed', 'workflow_cancelled',
+  'session_compacted', 'session_reset', 'recap_available', 'handoff_available',
+]);
+
+interface LiveView { background: boolean; onSync: () => void }
+interface LiveState {
+  realtime: TimelineRealtime;
+  views: Set<LiveView>;
+  unsubscribe: () => void;
+  /** The controller's own interest in the loads it starts; aborted when the last view detaches. */
+  consumer: AbortController;
+  wireScopeKey: string | null;
+  turnTimer: ReturnType<typeof setTimeout> | null;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  saveTimer: ReturnType<typeof setTimeout> | null;
+  /** Queued messages that just left the queue, so their admission echo can be promoted in place. */
+  recentQueued: Map<string, QueueMessage>;
+}
 const registry = new Map<string, TimelineController>();
 
 async function yieldBeforeProjection(): Promise<void> {
@@ -100,6 +133,7 @@ export class TimelineController {
   private compactionDirty = false;
   private flight: Flight<ChatSnapshot | null> | null = null;
   private backfills = new Map<string, Flight<TimelineBackfillResponse | null>>();
+  private live: LiveState | null = null;
 
   constructor(readonly scope: TimelineScope, readonly owner: string | null, private readonly api: TimelineApi) {
     let store!: ChatV2Store;
@@ -133,6 +167,7 @@ export class TimelineController {
     this.phase = 'identity-required';
     this.error = error;
     this.ownership.abort(error);
+    this.stopLive();
     this.flight?.controller.abort(error);
     for (const flight of this.backfills.values()) flight.controller.abort(error);
     this.disposeProjection();
@@ -193,6 +228,178 @@ export class TimelineController {
       this.revalidateHistoryStart = !state.hasMoreBefore && state.historyStartConfirmed !== true;
       this.phase = 'ready';
       this.persist();
+    }
+  }
+
+  /** Attach a view to the one realtime listener of this timeline. The listener
+   * applies frames, admits invalidations, catches up after a reconnect and
+   * reconciles turn events once, however many views show the timeline. Each
+   * load it starts is announced through `onSync` so a view can join it.
+   * Background views spread their reconnect catch-up; one foreground view
+   * makes it immediate.
+   */
+  attachLive(realtime: TimelineRealtime, options: { background?: boolean; onSync?: () => void } = {}): () => void {
+    if (!this.current || this.scope.missing_stream === true) return () => undefined;
+    if (this.live && this.live.realtime !== realtime) {
+      throw new Error('This timeline is already live on another realtime client.');
+    }
+    const loadedBeforeLive = !this.live && this.store.snapshot.cursor !== null && this.flight === null;
+    const live = this.live ?? this.startLive(realtime);
+    const view: LiveView = { background: options.background === true, onSync: options.onSync ?? (() => undefined) };
+    live.views.add(view);
+    // A foreground view does not wait out a background view's reconnect jitter.
+    if (!view.background && live.reconnectTimer !== null) this.scheduleReconnect(live);
+    this.publishCursor();
+    // History loaded before the stream was subscribed can miss what happened in between (a view that attaches
+    // after its own load, a resident timeline shown again); the subscription does not replay it. Catch up once;
+    // a view's own load joins this flight.
+    if (loadedBeforeLive) void this.liveLoad(false);
+    let attached = true;
+    return () => {
+      if (!attached) return;
+      attached = false;
+      live.views.delete(view);
+      if (this.live === live && live.views.size === 0) this.stopLive();
+    };
+  }
+
+  private startLive(realtime: TimelineRealtime): LiveState {
+    const live: LiveState = {
+      realtime, views: new Set(), unsubscribe: () => undefined, consumer: new AbortController(),
+      wireScopeKey: null, turnTimer: null, reconnectTimer: null, saveTimer: null, recentQueued: new Map(),
+    };
+    this.live = live;
+    live.unsubscribe = realtime.subscribe((event: CognisWebSocketEvent | ChatRealtimeFrame) => this.receive(live, event));
+    return live;
+  }
+
+  private stopLive(): void {
+    const live = this.live;
+    if (!live) return;
+    this.live = null;
+    live.unsubscribe();
+    for (const timer of [live.turnTimer, live.reconnectTimer, live.saveTimer]) {
+      if (timer !== null) clearTimeout(timer);
+    }
+    live.consumer.abort();
+    if (live.wireScopeKey) live.realtime.releaseChatV2(live.wireScopeKey);
+    if (this.current) this.saveLive();
+  }
+
+  private saveLive(): void {
+    this.persist();
+    void this.reconcileAdmissions();
+    void this.reconcileCompactions();
+  }
+
+  /** Subscribe the wire at the current cursor, or move the subscription forward. */
+  private publishCursor(cursor = this.store.snapshot.cursor): void {
+    const live = this.live;
+    if (!live || !cursor || !this.current) return;
+    const scope = this.store.snapshot.scope ?? this.scope;
+    if (scope.missing_stream === true) return;
+    if (live.wireScopeKey === scope.key) {
+      live.realtime.updateChatV2Cursor(scope, cursor);
+      return;
+    }
+    if (live.wireScopeKey) live.realtime.releaseChatV2(live.wireScopeKey);
+    live.realtime.acquireChatV2(scope, cursor);
+    live.wireScopeKey = scope.key;
+  }
+
+  /** Bring a shown timeline up to date after a local change such as an admission
+   * receipt; attached views join the load. A timeline no view shows is only
+   * saved: its next open catches up from the cursor.
+   */
+  reconcile(): Promise<void> {
+    if (!this.current) return Promise.resolve();
+    if (this.live) return this.liveLoad(false);
+    this.persist();
+    return Promise.resolve();
+  }
+
+  /** One reconciliation for every attached view; each view joins the flight. */
+  private liveLoad(invalidate: boolean): Promise<void> {
+    if (!this.current) return Promise.resolve();
+    const live = this.live;
+    const pending = this.load({ signal: live?.consumer.signal, invalidate }).then(() => undefined, () => {
+      // Views that joined report the failure; the next event or reconnect retries.
+    });
+    for (const view of [...live?.views ?? []]) view.onSync();
+    return pending;
+  }
+
+  /** Catch up history missed while disconnected. Background views are spread
+   * out so a reconnect does not burst REST syncs.
+   */
+  private scheduleReconnect(live: LiveState): void {
+    if (live.reconnectTimer !== null) clearTimeout(live.reconnectTimer);
+    const foreground = [...live.views].some(view => !view.background);
+    live.reconnectTimer = setTimeout(() => {
+      live.reconnectTimer = null;
+      if (this.live === live) void this.liveLoad(true);
+    }, foreground ? TURN_RECONCILE_DELAY_MS : 150 + Math.round(Math.random() * 850));
+  }
+
+  private receive(live: LiveState, event: CognisWebSocketEvent | ChatRealtimeFrame): void {
+    if (this.live !== live || !this.current) return;
+    const scope = this.scope;
+    if ('conversation_id' in event && event.conversation_id && event.conversation_id !== scope.conversation_id) return;
+    if (event.type === 'chat_v2_frame') {
+      if ((event.scope?.key ?? scope.key) !== scope.key) return;
+      const result = this.store.applyRealtime(event);
+      if (result.outcome === 'cursor_mismatch' || result.outcome === 'reset_required') {
+        void this.liveLoad(true);
+        return;
+      }
+      // A frame the store already holds changes nothing.
+      if (result.outcome === 'duplicate') return;
+      // The store's accepted cursor: a runtime-only frame does not advance it.
+      this.publishCursor();
+      if (live.saveTimer !== null) clearTimeout(live.saveTimer);
+      live.saveTimer = setTimeout(() => {
+        live.saveTimer = null;
+        if (this.live === live && this.current) this.saveLive();
+      }, LIVE_SAVE_DEBOUNCE_MS);
+      return;
+    }
+    if (event.type === 'scope_invalidated') {
+      // A running load already re-reads: admitInvalidation marked it dirty.
+      if (this.admitInvalidation(event) && !this.flight) void this.liveLoad(false);
+      return;
+    }
+    if (event.type === 'reconnected') {
+      this.scheduleReconnect(live);
+      return;
+    }
+    if (scope.kind !== 'conversation') return;
+    if (event.type === 'queued_messages_updated') {
+      const next = new Set(event.messages.map(message => message.client_message_id).filter(Boolean));
+      for (const queued of this.store.visibleQueue.messages) {
+        if (queued.client_message_id && !next.has(queued.client_message_id)) {
+          live.recentQueued.set(queued.client_message_id, queued);
+        }
+      }
+      this.store.replaceQueue({ messages: event.messages, queued_count: event.queued_count });
+    }
+    if (event.type === 'user_message' && event.client_message_id) {
+      const admitted = this.store.visibleQueue.messages.find(queued => queued.client_message_id === event.client_message_id)
+        ?? live.recentQueued.get(event.client_message_id);
+      this.store.promoteQueuedUser({
+        content: event.content || admitted?.content || '',
+        attachments: event.attachments ?? admitted?.attachments,
+        clientMessageId: event.client_message_id,
+        createdAt: admitted?.created_at ?? event.timestamp ?? undefined,
+        chatMode: event.chat_mode,
+      });
+      live.recentQueued.delete(event.client_message_id);
+    }
+    if (TURN_EVENTS.has(event.type)) {
+      if (live.turnTimer !== null) clearTimeout(live.turnTimer);
+      live.turnTimer = setTimeout(() => {
+        live.turnTimer = null;
+        if (this.live === live) void this.liveLoad(true);
+      }, TURN_RECONCILE_DELAY_MS);
     }
   }
 
@@ -374,6 +581,7 @@ export class TimelineController {
             if (flight.dirty) await yieldBeforeProjection();
           } while (flight.dirty);
           this.reconciled = true;
+          this.publishCursor();
           return snapshot;
         },
         { signal: AbortSignal.any([controller.signal, this.ownerSignal]), timeoutMs: 15_000 },
@@ -436,6 +644,8 @@ export class TimelineController {
     try {
       await this.hydrate();
       this.assertCurrent(signal);
+      // A cached copy subscribes before its catch-up so no frame falls in between.
+      this.publishCursor();
       if (!forceSnapshot && !this.revalidateHistoryStart && this.store.snapshot.cursor) {
         const seen = new Set<string>();
         for (let page = 0; page < MAX_SYNC_PAGES; page += 1) {

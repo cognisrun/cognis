@@ -31,6 +31,7 @@ _ACCESS_NEUTRAL_KINDS = frozenset(
         ClusterSignalKind.TASK_QUEUE_CHANGED,
         ClusterSignalKind.NOTIFICATION_STATE_CHANGED,
         ClusterSignalKind.INBOX_CHANGED,
+        ClusterSignalKind.PREFERENCES_CHANGED,
         ClusterSignalKind.SIDE_THREAD_CHANGED,
         ClusterSignalKind.SCHEDULE_ACTION_CHANGED,
         ClusterSignalKind.EXECUTOR_STATE_CHANGED,
@@ -212,6 +213,10 @@ class DocumentWatches:
         try:
             row = await watch.resolve()
             if row is None:
+                logger.info(
+                    "Document watch: document unavailable",
+                    extra={"extra_data": {"deliverable_id": watch.definition.deliverable_id}},
+                )
                 return None
             lineage = row.lineage_id or row.deliverable_id
             heads: dict[str, str | None] = {lineage: row.deliverable_id}
@@ -232,7 +237,19 @@ class DocumentWatches:
                     heads[source_lineage] = source.artifact_id
                 dependencies.add(source_lineage)
             return lineage, row.deliverable_id, heads, dependencies
-        except (PermissionError, RichPayloadValidationError):
+        except (PermissionError, RichPayloadValidationError) as exc:
+            # The view ends with "Source unavailable."; say which source and why.
+            logger.warning(
+                "Document watch: source unavailable",
+                extra={
+                    "extra_data": {
+                        "deliverable_id": watch.definition.deliverable_id,
+                        "error_class": type(exc).__name__,
+                        "reason": getattr(exc, "reason", None),
+                        "path": getattr(exc, "path", None),
+                    }
+                },
+            )
             return None
         finally:
             watch.reading = False

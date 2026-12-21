@@ -19,12 +19,13 @@ class IntarisDependencyError(Exception):
 class IntarisHTTPError(httpx.HTTPStatusError, IntarisDependencyError):
     """An exhausted Intaris request, retaining its response and original cause."""
 
-    def __init__(self, error: httpx.HTTPStatusError, *, operation: str) -> None:
+    def __init__(self, error: httpx.HTTPStatusError, *, operation: str, detail: str = "") -> None:
         self.operation = operation
         self.status_code = error.response.status_code
         self.transient = self.status_code == 429 or 500 <= self.status_code < 600
         super().__init__(
-            f"Intaris {operation} failed (HTTP {self.status_code}).",
+            f"Intaris {operation} failed (HTTP {self.status_code})."
+            + (f" {detail}" if detail else ""),
             request=error.request,
             response=error.response,
         )

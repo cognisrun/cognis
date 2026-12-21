@@ -3389,7 +3389,9 @@ async def test_run_child_session_resolves_fresh_runtime(specialist_id: str | Non
         monkeypatch.undo()
 
     assert output is not None
-    assert stale_output is None
+    assert output.error is None
+    assert stale_output is not None
+    assert stale_output.error == "RuntimeError: task lease lost"
     assert runtime_calls == [
         (specialist_id or "agent-a", "user@example.com"),
         (specialist_id or "agent-a", "user@example.com"),
@@ -3734,33 +3736,31 @@ async def test_run_child_session_settles_after_repeated_tool_call_ceilings(
         2,
         3,
     ]
+    # Reaching the limit is a failure even when saved tool work is kept.
+    assert output is not None
+    assert output.error is not None
+    assert "repeated automatic continuations" in output.error
+    assert not session_manager.completed
+    assert "repeated automatic continuations" in session_manager.failed[0]["result_summary"]
+    assert any(event.type is EventType.DELEGATION_FAILED for event in event_bus.events)
+    failure = next(
+        event
+        for event in writes.recorded_events
+        if event.type == "delegation" and event.data.get("status") == "failed"
+    )
+    assert "repeated automatic continuations" in failure.data["error"]
     if has_current_evidence:
-        assert output is not None
         assert "Evidence recorded before the ceiling" in output.content
         assert "read_tool_output(call_id='new-call')" in output.content
         assert "Inherited evidence" not in output.content
         assert "old-call" not in output.content
-        assert "repeated automatic continuations" in output.outputs["original_error"]
-        assert not session_manager.failed
-        assert session_manager.completed == [
-            {
-                "session_id": "child",
-                "result_summary": "Partial delegated result recovered from saved tool outputs.",
-                "result_content": output.content,
-            }
-        ]
-        completion = next(
-            event
-            for event in writes.recorded_events
-            if event.type == "delegation" and event.data.get("status") == "completed"
-        )
-        assert completion.data["result_partial"] is True
-        assert completion.data["result_content"] == output.content
+        assert session_manager.failed[0]["result_content"] == output.content
+        assert failure.data["result_partial"] is True
+        assert failure.data["result_content"] == output.content
     else:
-        assert output is None
-        assert not session_manager.completed
-        assert "repeated automatic continuations" in session_manager.failed[0]["result_summary"]
-        assert any(event.type is EventType.DELEGATION_FAILED for event in event_bus.events)
+        assert output.content == ""
+        assert session_manager.failed[0]["result_content"] is None
+        assert "result_content" not in failure.data
 
 
 @pytest.mark.asyncio
@@ -4335,7 +4335,13 @@ async def test_run_child_session_treats_step_output_error_as_failure(monkeypatch
         async def mark_completed(self, session_id: str, **_: object) -> None:
             completed.append(session_id)
 
-        async def mark_failed(self, session_id: str, result_summary: str | None = None) -> None:
+        async def mark_failed(
+            self,
+            session_id: str,
+            result_summary: str | None = None,
+            result_content: str | None = None,
+        ) -> None:
+            assert result_content is None
             failed.append((session_id, result_summary))
 
     class _Guardrails:
@@ -4410,7 +4416,8 @@ async def test_run_child_session_treats_step_output_error_as_failure(monkeypatch
         parent_intaris_session_id="parent-intaris",
     )
 
-    assert output is None
+    assert output is not None
+    assert output.error == "RuntimeError: Delegation step failed: IntegrityError: duplicate key"
     assert completed == []
     assert failed == [
         (
@@ -4482,7 +4489,7 @@ async def test_run_child_session_prefers_rotated_saved_work_over_partial_error_o
         conversation_id=TOOL_OUTPUT_CONVERSATION,
     )
     completed: list[tuple[str, str | None, str | None]] = []
-    failed: list[str] = []
+    failed: list[tuple[str, str | None, str | None]] = []
     published: list[object] = []
     recorded_events: list[object] = []
 
@@ -4521,8 +4528,14 @@ async def test_run_child_session_prefers_rotated_saved_work_over_partial_error_o
         ) -> None:
             completed.append((session_id, result_summary, result_content))
 
-        async def mark_failed(self, session_id: str, **_: object) -> None:
-            failed.append(session_id)
+        async def mark_failed(
+            self,
+            session_id: str,
+            *,
+            result_summary: str | None = None,
+            result_content: str | None = None,
+        ) -> None:
+            failed.append((session_id, result_summary, result_content))
 
     class _Guardrails:
         async def record_events(self, **kwargs: object) -> EventAppendResult:
@@ -4672,8 +4685,9 @@ async def test_run_child_session_prefers_rotated_saved_work_over_partial_error_o
         parent_turn_cycle_index=2,
     )
 
+    # The provider error fails the delegation; the saved tool work travels with it.
     assert output is not None
-    assert output.outputs["recovered_from_saved_tool_results"] is True
+    assert output.error == "RuntimeError: Delegation step failed: provider stream failed"
     assert output.metadata["delegation_result_source"] == "saved_tool_results"
     assert "Partial delegated result recovered from saved tool outputs" in output.content
     assert "cognis/core/agent_loop.py:3144: no step output" in output.content
@@ -4700,38 +4714,37 @@ async def test_run_child_session_prefers_rotated_saved_work_over_partial_error_o
             else f"Full output for {call_id}"
         )
         assert expected in result.output
-    assert completed and completed[0][0] == "child-successor"
-    assert completed[0][2] and "call_saved" in completed[0][2]
-    assert failed == []
-    completion = next(
+    assert completed == []
+    assert [(session_id, summary) for session_id, summary, _ in failed] == [
+        (
+            "child-successor",
+            "Delegation failed: RuntimeError: Delegation step failed: provider stream failed",
+        )
+    ]
+    assert failed[0][2] == output.content
+    failure = next(
         event
         for event in recorded_events
         if getattr(event, "type", None) == "delegation"
-        and getattr(event, "data", {}).get("status") == "completed"
+        and getattr(event, "data", {}).get("status") == "failed"
         and getattr(event, "data", {}).get("child_session_id") == "child"
         and getattr(event, "data", {}).get("turn_cycle_index") == 2
     )
-    assert completion.data["result_content"] == output.content
-    bounded_replay = events_to_messages([completion])[0]["content"]
+    assert failure.data["result_content"] == output.content
+    assert failure.data["result_partial"] is True
+    bounded_replay = events_to_messages([failure])[0]["content"]
+    assert 'status="failed"' in bounded_replay
+    assert "Error: RuntimeError: Delegation step failed: provider stream failed" in bounded_replay
     assert "Delegation replay truncated" in bounded_replay
     assert "read_tool_output(call_id='call_child_3')" in bounded_replay
     assert "read_tool_output(call_id='call_child_66')" in bounded_replay
     assert "read_tool_output(call_id='call-parent')" not in bounded_replay
-    replayed = events_to_messages(
-        [completion],
-        projection_decisions={
-            "call-parent": [
-                {
-                    "operation": "compact_delegation_result",
-                    "rendering_policy_version": 1,
-                    "parameters": {},
-                }
-            ]
-        },
+    assert "No verified recovery link is available" in bounded_replay
+    assert not any(
+        getattr(event, "type", None) == EventType.DELEGATION_COMPLETED for event in published
     )
-    assert "No verified recovery link is available" in replayed[0]["content"]
     assert any(
-        getattr(event, "type", None) == EventType.DELEGATION_COMPLETED
+        getattr(event, "type", None) == EventType.DELEGATION_FAILED
         and getattr(event, "data", {}).get("child_session_id") == "child"
         and getattr(event, "data", {}).get("turn_cycle_index") == 2
         for event in published
@@ -10788,6 +10801,83 @@ async def test_handle_delegate_defaults_to_sync_from_managed_agent_conversation(
 
 
 @pytest.mark.asyncio
+async def test_joined_delegate_reports_failed_child_with_reason_and_saved_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _fake_handle_delegate_tool_call(*args: object, **kwargs: object):
+        return ToolResult(output=json.dumps({"status": "started"})), SimpleNamespace(
+            session_id="child-1",
+            intaris_session_id="child-1",
+            agent_id="system:explore",
+        )
+
+    async def _failed_child(**_kwargs: object) -> StepOutput:
+        return StepOutput(
+            summary="Delegation failed: RuntimeError: Delegation step failed: rate limited",
+            content="Saved tool work",
+            error="RuntimeError: Delegation step failed: rate limited",
+            metadata={
+                "delegation_result_source": "saved_tool_results",
+                "delegation_result_anchors": [],
+            },
+        )
+
+    agent_loop = AgentLoop(
+        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        session_manager=_NoopSessionManager(),
+        session_cache=_NoopSessionCache(),
+        context_assembler=_FakeContextAssembler(),
+        compaction_strategy=SimpleNamespace(),
+        tool_router=SimpleNamespace(),
+        remember_queue=_NoopRememberQueue(),
+        event_bus=_NoopEventBus(),
+        session_lock=SessionLock(),
+        pause_waiter=PauseWaiter(),
+    )
+    monkeypatch.setattr(
+        "cognis.core.agent_loop.handle_delegate_tool_call",
+        _fake_handle_delegate_tool_call,
+    )
+    monkeypatch.setattr(agent_loop, "_run_child_session", _failed_child)
+    monkeypatch.setattr(agent_loop, "_record_events_strict", AsyncMock(return_value=True))
+    ctx = StepContext(
+        step_definition=StepDefinition(name="managed", type="run", prompt=""),
+        session=_SessionStub(
+            session_id="sess-1",
+            intaris_session_id="sess-1",
+            user_email="user@example.com",
+            agent_id="worker",
+        ),
+        conversation=ConversationModel(
+            conversation_id="conv-1",
+            user_email="user@example.com",
+            agent_id="worker",
+            context=ConversationContext(type="agent_work", platform_data={"kind": "agent_work"}),
+        ),
+        agent=AgentDefinition(agent_id="worker", owner_email="user@example.com", name="Worker"),
+        policy=CHAT_POLICY,
+        orchestration_mode=OrchestrationMode.FULL,
+    )
+
+    result = await agent_loop._handle_delegate(
+        ToolCall(
+            call_id="call-1",
+            name="delegate",
+            arguments={"task": "Investigate.", "agent_id": "system:explore"},
+        ),
+        ctx=ctx,
+        events_to_record=[],
+    )
+
+    payload = json.loads(result.output)
+    assert result.is_error is True
+    assert payload["status"] == "failed"
+    assert payload["error"] == "RuntimeError: Delegation step failed: rate limited"
+    assert payload["result"] == "Saved tool work"
+    assert payload["result_partial"] is True
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stop", [False, True])
 async def test_joined_delegate_yields_to_scheduler_question_and_preserves_cancellation(
     monkeypatch: pytest.MonkeyPatch,
@@ -10950,6 +11040,223 @@ async def test_joined_delegate_yields_to_scheduler_question_and_preserves_cancel
         await asyncio.wait_for(done.wait(), timeout=1)
         assert completions[0].data["follow_up"]["status"] == "completed"
     assert "sess-1" not in loop._active_children
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_outcome", ["completed", "cancelled"])
+async def test_joined_delegate_outlives_parent_turn_after_yielding_to_user_input(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    parent_outcome: str,
+) -> None:
+    from cognis.core.events import Event, EventBus
+    from cognis.core.turn_scheduler import TurnScheduler, _QueuedMessage
+    from cognis.store.direct_turns import DirectTurnStatus, read_tool_dispatch_groups
+    from tests.unit.test_direct_turn_runtime import (
+        _pending_descriptor,
+        _running_tool_turn,
+        _stores,
+    )
+
+    engine, store, leases = await _stores(tmp_path)
+    request_id, lease = await _running_tool_turn(store, leases, "joined-yield")
+    bus = EventBus()
+    loop = AgentLoop(
+        providers=SimpleNamespace(llm=SimpleNamespace(), guardrails=_NoopGuardrails()),
+        session_manager=_NoopSessionManager(),
+        session_cache=_NoopSessionCache(),
+        context_assembler=_FakeContextAssembler(),
+        compaction_strategy=SimpleNamespace(),
+        tool_router=SimpleNamespace(),
+        remember_queue=_NoopRememberQueue(),
+        event_bus=bus,
+        session_lock=SessionLock(),
+        pause_waiter=PauseWaiter(),
+    )
+    scheduler = TurnScheduler(
+        session_factory=SimpleNamespace(),
+        workflow_engine=SimpleNamespace(),
+        decision_engine=SimpleNamespace(),
+        task_queue=SimpleNamespace(),
+        session_manager=SimpleNamespace(),
+        session_cache=SimpleNamespace(),
+        compaction_strategy=SimpleNamespace(),
+        agent_loop=loop,
+        pause_waiter=loop.pause_waiter,
+        notification_service=SimpleNamespace(),
+        providers=SimpleNamespace(),
+        artifact_store=SimpleNamespace(),
+        workflow_registry=SimpleNamespace(),
+        event_bus=EventBus(),
+    )
+    completions: list[Event] = []
+    delivered = asyncio.Event()
+
+    async def intake(event: Event) -> None:
+        completions.append(event)
+        delivered.set()
+
+    bus.subscribe(EventType.FOLLOW_UP_TURN_REQUESTED, intake)
+    parent_continued = asyncio.Event()
+    detached_work_done = asyncio.Event()
+    parent_settled = asyncio.Event()
+    write_stalled = asyncio.Event()
+    child_stopped = asyncio.Event()
+    joined_phase: list[str] = []
+    stalled_writes: list[str] = []
+    store_checkpoint = store.checkpoint
+
+    async def stalling_checkpoint(*args: Any, **kwargs: Any) -> Any:
+        # The child's first write stalls in the database until the parent settled.
+        if kwargs["phase"] == "intaris_append" and not stalled_writes:
+            stalled_writes.append(kwargs["phase"])
+            write_stalled.set()
+            await parent_settled.wait()
+        return await store_checkpoint(*args, **kwargs)
+
+    monkeypatch.setattr(store, "checkpoint", stalling_checkpoint)
+
+    async def child(**kwargs: Any) -> StepOutput:
+        fence = kwargs["execution_fence"]
+        # While the parent waits, the child's tools are on the parent's journal.
+        await fence.record_tool_dispatch(
+            session_id="child-1", turn_id="turn-child", descriptors=[_pending_descriptor("c1")]
+        )
+        row = await store.get(request_id)
+        assert row is not None and row.outcome is not None
+        joined_phase.append(row.outcome["phase"])
+        in_flight = asyncio.create_task(fence.checkpoint("intaris_append", session_id="child-1"))
+        await write_stalled.wait()
+        # The user writes while the parent still waits for this child.
+        scheduler._queued_messages["conv-1"].append(
+            _QueuedMessage(content="Also look at the logs.", user_email="user@example.com")
+        )
+        scheduler._signal_boundary_input_change("conv-1")
+        await parent_continued.wait()
+        try:
+            # The yielded child no longer writes the parent's recovery phase, but
+            # its journaled call still records that the executor received it.
+            await fence.checkpoint("intaris_append", session_id="child-1")
+            await fence.bind_tool_dispatch(
+                "c1",
+                "executor-1",
+                None,
+                session_id="child-1",
+                turn_id="turn-child",
+                dispatch_state="sent",
+            )
+            detached_work_done.set()
+            await parent_settled.wait()
+            # The write that was in flight across the yield and the parent's
+            # settlement, and the child's later work, outlive the parent turn.
+            await in_flight
+            await fence.complete_tool_dispatch(
+                session_id="child-1", turn_id="turn-child", call_ids=["c1"]
+            )
+            await fence.record_tool_dispatch(
+                session_id="child-1",
+                turn_id="turn-child",
+                descriptors=[_pending_descriptor("c2")],
+            )
+            await fence.complete_tool_dispatch(
+                session_id="child-1", turn_id="turn-child", call_ids=["c2"]
+            )
+            await fence.assert_current()
+        except asyncio.CancelledError:
+            child_stopped.set()
+            raise
+        return StepOutput(summary="Root cause found in the logs.", content="Full report.")
+
+    async def create_child(*args: Any, **kwargs: Any) -> Any:
+        return ToolResult(output=json.dumps({"status": "started"})), SimpleNamespace(
+            session_id="child-1",
+            intaris_session_id="child-1",
+            agent_id="system:explore",
+        )
+
+    monkeypatch.setattr(agent_loop_module, "handle_delegate_tool_call", create_child)
+    monkeypatch.setattr(loop, "_run_child_session", child)
+    monkeypatch.setattr(loop, "_record_events_strict", AsyncMock(return_value=True))
+    ctx = StepContext(
+        step_definition=StepDefinition(name="parent", type="run", prompt=""),
+        session=_SessionStub(
+            session_id="sess-1",
+            intaris_session_id="sess-1",
+            user_email="user@example.com",
+            agent_id="worker",
+        ),
+        conversation=ConversationModel(
+            conversation_id="conv-1",
+            user_email="user@example.com",
+            agent_id="worker",
+            context=ConversationContext(type="agent_work", platform_data={"kind": "agent_work"}),
+        ),
+        agent=AgentDefinition(agent_id="worker", owner_email="user@example.com", name="Worker"),
+        policy=CHAT_POLICY,
+        orchestration_mode=OrchestrationMode.FULL,
+        wait_for_boundary_input=lambda generation: scheduler.wait_for_boundary_input(
+            "conv-1",
+            after_generation=generation,
+        ),
+        get_boundary_action_generation=lambda: scheduler.boundary_action_generation("conv-1"),
+        execution_fence=DirectTurnExecutionFence(store=store, request_id=request_id, lease=lease),
+    )
+    try:
+        result = await asyncio.wait_for(
+            loop._handle_delegate(
+                ToolCall(
+                    call_id="delegate-1",
+                    name="delegate",
+                    arguments={"task": "Investigate.", "agent_id": "system:explore"},
+                ),
+                ctx=ctx,
+                events_to_record=[],
+            ),
+            timeout=5,
+        )
+        assert json.loads(result.output)["wait_yield_reason"] == "queued_user_input"
+        assert joined_phase == ["tool_in_flight"]
+
+        # The parent continues with the user's message.
+        await ctx.execution_fence.checkpoint("model_wait", session_id="sess-1")
+        parent_continued.set()
+        await asyncio.wait_for(detached_work_done.wait(), timeout=5)
+        row = await store.get(request_id)
+        assert row is not None and row.outcome is not None
+        assert row.outcome["deferred_phase"] == "model_wait"
+        assert row.outcome["session_id"] == "sess-1"
+        (child_group,) = read_tool_dispatch_groups(
+            row.outcome, fallback_session_id=row.session_id, fallback_turn_id=row.turn_id
+        )
+        assert child_group.session_id == "child-1"
+        assert [
+            (descriptor["call_id"], descriptor["dispatch_state"], descriptor.get("executor_id"))
+            for descriptor in child_group.tool_calls
+        ] == [("c1", "sent", "executor-1")]
+
+        # The parent turn settles as the scheduler would, releasing its lease.
+        assert await store.mark_terminal(
+            request_id, lease=lease, status=DirectTurnStatus(parent_outcome)
+        )
+        assert await leases.release(lease)
+        parent_settled.set()
+
+        if parent_outcome == "completed":
+            await asyncio.wait_for(delivered.wait(), timeout=5)
+            follow_up = completions[0].data["follow_up"]
+            assert follow_up["origin_kind"] == "delegation_result"
+            assert follow_up["child_session_id"] == "child-1"
+            assert follow_up["status"] == "completed"
+            assert follow_up["result_summary"] == "Root cause found in the logs."
+        else:
+            # A Stop of the parent still ends the background child.
+            await asyncio.wait_for(child_stopped.wait(), timeout=5)
+            if loop._joined_child_observers:
+                await asyncio.gather(*loop._joined_child_observers)
+            assert completions == []
+        assert "sess-1" not in loop._active_children
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -14765,7 +15072,7 @@ def test_static_surface_reduces_schemas_without_losing_managed_controls() -> Non
     previous_names = {tool.name for tool in previous_default_surface}
     reduced_names = {tool.name for tool in reduced_surface}
 
-    assert len(deferred_builtin_names) == 51
+    assert len(deferred_builtin_names) == 57
     assert previous_names & deferred_builtin_names == deferred_builtin_names
     assert not reduced_names & deferred_builtin_names
     assert sum(
@@ -27316,7 +27623,16 @@ async def test_create_workflow_tool_returns_created_workflow(
             name="Workflow",
             description="desc",
             version=1,
-            definition={"criteria": "", "tags": [], "interaction": {}, "defaults": {}, "steps": []},
+            # The stored definition is the whole workflow, as create_user_workflow writes it.
+            definition={
+                "workflow_id": "wf-1",
+                "name": "Workflow",
+                "criteria": "",
+                "tags": [],
+                "interaction": {},
+                "defaults": {},
+                "steps": [],
+            },
             is_system=False,
             owner_email="user@example.com",
         )

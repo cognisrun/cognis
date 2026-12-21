@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 from time import monotonic
 from types import SimpleNamespace
 
@@ -311,6 +313,80 @@ async def test_api_follows_sources_without_deliverable_revision(dashboard) -> No
     assert second.json()["deliverable_id"] == row.deliverable_id
 
 
+async def test_later_evaluations_reuse_the_catalog_of_the_same_source_revisions(
+    dashboard,
+) -> None:
+    client, factory, actor, source, row, _service = dashboard
+    url = f"/api/v1/deliverables/{row.deliverable_id}/data"
+
+    async def evaluate(factor: int) -> tuple[int, bool]:
+        response = await client.get(url, params={"params": json.dumps({"factor": factor})})
+        assert response.status_code == 200, response.text
+        timing = response.headers["server-timing"]
+        assert re.search(r"(^|, )total;dur=\d+\.\d", timing), timing
+        return (
+            response.json()["blocks"]["$.blocks[0]"]["fields"]["value"],
+            "catalog_cache;desc=hit" in timing,
+        )
+
+    await evaluate(2)
+    # Other parameters miss the response cache; the sources' catalog is reused.
+    assert await evaluate(1) == (750, True)
+
+    await write_artifact_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        content=b'{"stock":500}',
+        filename="state.json",
+        mime_type="application/json",
+        kind="file",
+        purpose="artifact_write",
+        supersedes=source.artifact_id,
+    )
+    # The new revision is read, never the catalog of the old one.
+    assert (await evaluate(2))[0] == 1000
+    assert await evaluate(1) == (500, True)
+
+
+async def test_started_workers_serve_jobs_and_close_reaps_them(tmp_path) -> None:
+    import psutil
+
+    runtime = EvaluationRuntime(workers=2)
+    runtime.start()
+
+    def workers() -> list[psutil.Process]:
+        return [
+            child
+            for child in psutil.Process().children()
+            if "cognis.core.evaluation_worker" in " ".join(child.cmdline())
+        ]
+
+    try:
+        began = monotonic()
+        while len(workers()) < 2:
+            assert monotonic() - began < 10
+            await asyncio.sleep(0.01)
+        started = {child.pid for child in workers()}
+        result = await runtime.evaluate(
+            {
+                "operation": "evaluate",
+                "sources": {},
+                "params": {},
+                "directory": str(tmp_path),
+                "now": "2026-11-14T00:00:00Z",
+                "payload": {
+                    "blocks": [{"type": "metric", "label": "Seven", "value": {"bind": "{{ 7 }}"}}]
+                },
+            }
+        )
+        assert result["blocks"]["$.blocks[0]"]["fields"]["value"] == 7
+        assert {child.pid for child in workers()} == started
+    finally:
+        await runtime.close()
+    assert workers() == []
+
+
 async def test_api_returns_saved_defaults_independently_of_current_filters(dashboard) -> None:
     client, _, _, _, row, _ = dashboard
     response = await client.get(
@@ -320,6 +396,80 @@ async def test_api_returns_saved_defaults_independently_of_current_filters(dashb
     assert response.status_code == 200
     assert response.json()["params"] == {"factor": 2}
     assert response.json()["default_params"] == {"factor": 1}
+
+
+async def test_api_evaluates_block_conditions_and_the_live_theme(dashboard) -> None:
+    client, factory, actor, source, _row, _service = dashboard
+    authoring = await resolve_deliverable_authoring(
+        {
+            "action": "rich",
+            "payload": {
+                "title": "Phases",
+                "params": {"factor": {"type": "number", "min": 1, "max": 3, "default": 1}},
+                "data_sources": {"state": {"artifact": source.artifact_id}},
+                "metadata": {
+                    "viewer_identity": {
+                        "label": "Phases",
+                        "accent": "#d47722",
+                        "theme": {
+                            "query": "SELECT CASE $factor WHEN 1 THEN 'teal' WHEN 2 THEN '#5145B8'"
+                            " ELSE 'not a colour' END AS accent, '#9a5bc4' AS accent_end,"
+                            " 'dark' AS band_tone, 'sun' AS celestial, 1.4 AS arc FROM state"
+                        },
+                    }
+                },
+                "blocks": [
+                    {
+                        "type": "metric",
+                        "label": "Always",
+                        "value": {"query": "SELECT stock AS value FROM state"},
+                    },
+                    {
+                        "type": "metric",
+                        "label": "Large",
+                        "when": {"query": "SELECT stock * $factor > 1000 AS value FROM state"},
+                        "value": {"query": "SELECT stock * $factor AS value FROM state"},
+                    },
+                ],
+            },
+        },
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        owner_email=actor.user_email,
+        conversation_id=actor.conversation_id,
+        agent_id=actor.agent_id,
+    )
+    row = await write_deliverable_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        turn_id="phases",
+        step_run_id=None,
+        authoring=authoring,
+    )
+    url = f"/api/v1/deliverables/{row.deliverable_id}/data"
+
+    small = (await client.get(url, params={"params": '{"factor":1}'})).json()
+    # A hidden block is not evaluated at all.
+    assert small["block_visibility"] == {"$.blocks[1]": False}
+    assert small["blocks"].keys() == {"$.blocks[0]"}
+    assert small["theme"] == {
+        "accent": "teal",
+        "accent_end": "#9a5bc4",
+        "band_tone": "dark",
+        "celestial": "sun",
+        "arc": 1.0,
+        "refresh_at": None,
+    }
+
+    large = (await client.get(url, params={"params": '{"factor":2}'})).json()
+    assert large["block_visibility"] == {"$.blocks[1]": True}
+    assert large["blocks"]["$.blocks[1]"]["fields"]["value"] == 1500
+    assert large["theme"]["accent"] == "#5145b8"
+
+    # A refused row leaves no accent, so the viewer keeps the authored one.
+    refused = (await client.get(url, params={"params": '{"factor":3}'})).json()
+    assert refused["theme"]["accent"] is None
 
 
 async def _paged_dashboard(factory, actor, source):
@@ -349,6 +499,7 @@ async def _paged_dashboard(factory, actor, source):
                     {
                         "id": "detail",
                         "title": "Detail",
+                        "when": {"query": "SELECT stock * $factor > 1000 AS value FROM state"},
                         "blocks": [
                             {
                                 "type": "metric",
@@ -401,6 +552,9 @@ async def test_api_evaluates_one_page_with_its_header_and_shared_params(dashboar
     assert overview.json()["blocks"].keys() == {"$.pages[0].blocks[0]", "$.pages[0].blocks[1]"}
     assert overview.json()["blocks"]["$.pages[0].blocks[1]"]["fields"]["value"] == 1500
     assert overview.json()["params"] == {"factor": 2}
+    assert overview.json()["page_visibility"] == {"detail": True}
+    hidden = await client.get(url, params={"page": "overview", "params": '{"factor":1}'})
+    assert hidden.json()["page_visibility"] == {"detail": False}
     revalidated = await client.get(
         url,
         params={"params": params, "page": "overview"},
@@ -424,6 +578,158 @@ async def test_api_evaluates_one_page_with_its_header_and_shared_params(dashboar
     )
     assert shared.status_code == 200, shared.text
     assert shared.json()["blocks"].keys() == {"$.pages[0].blocks[0]", "$.pages[1].blocks[0]"}
+
+
+def _repeat_payload(source_id: str, rule: dict) -> dict:
+    return {
+        "title": "Garage",
+        "params": {"car": {"type": "text", "max_length": 20, "default": "a5"}},
+        "data_sources": {"state": {"artifact": source_id}},
+        "pages": [
+            {
+                "id": "garage",
+                "title": "Garage",
+                "blocks": [{"type": "markdown", "content": "Cars"}],
+            },
+            {
+                "id": "car",
+                "title": "Car",
+                "repeat": rule,
+                "blocks": [
+                    {
+                        "type": "metric",
+                        "label": "Stock",
+                        "value": {"query": "SELECT stock AS value FROM state"},
+                    }
+                ],
+            },
+        ],
+    }
+
+
+async def test_a_repeated_page_lists_one_tab_per_row(dashboard) -> None:
+    from cognis.core.artifact_revisions import write_artifact_document
+    from cognis.core.rich_data import evaluated_payload
+    from cognis.models.rich_data import DeliverableDataResponse
+
+    client, factory, actor, source, _row, _service = dashboard
+    cars = (
+        "SELECT value, label FROM (VALUES (1, 'a5', 'Audi A5'), (2, 'a6', NULL), (3, 'a5', 'Again'),"
+        " (4, NULL, 'No id')) t(o, value, label)"
+        " WHERE value <> 'a6' OR (SELECT stock FROM state) > 600 ORDER BY o"
+    )
+    authoring = await resolve_deliverable_authoring(
+        {
+            "action": "rich",
+            "payload": _repeat_payload(source.artifact_id, {"query": cars, "param": "car"}),
+        },
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        owner_email=actor.user_email,
+        conversation_id=actor.conversation_id,
+        agent_id=actor.agent_id,
+    )
+    row = await write_deliverable_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        turn_id="repeat",
+        step_run_id=None,
+        authoring=authoring,
+    )
+    url = f"/api/v1/deliverables/{row.deliverable_id}/data"
+
+    # Every page's response carries the tabs, so navigation does not depend on the page shown.
+    for page in ("garage", "car"):
+        response = await client.get(url, params={"page": page, "params": '{"car":"a6"}'})
+        assert response.status_code == 200, response.text
+        assert response.json()["page_tabs"] == {
+            "car": [{"value": "a5", "label": "Audi A5"}, {"value": "a6", "label": "a6"}]
+        }
+    # A static copy shows the repeated page once, titled by the current tab.
+    shown = DeliverableDataResponse.model_validate(response.json())
+    pages = evaluated_payload(authoring.rich, shown)["pages"]
+    assert [(page["id"], page["title"], "repeat" in page) for page in pages] == [
+        ("garage", "Garage", False),
+        ("car", "a6", False),
+    ]
+
+    # A row that disappears from the source loses its tab.
+    await write_artifact_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        content=b'{"stock":500}',
+        filename="state.json",
+        mime_type="application/json",
+        kind="file",
+        purpose="artifact_write",
+        supersedes=source.artifact_id,
+    )
+    after = await client.get(url, params={"page": "garage", "params": '{"car":"a6"}'})
+    assert after.json()["page_tabs"] == {"car": [{"value": "a5", "label": "Audi A5"}]}
+
+
+async def test_a_repeated_page_generates_at_most_twelve_tabs(dashboard) -> None:
+    client, factory, actor, source, _row, _service = dashboard
+    authoring = await resolve_deliverable_authoring(
+        {
+            "action": "rich",
+            "payload": _repeat_payload(
+                source.artifact_id,
+                {"query": "SELECT i::VARCHAR AS value FROM range(20) t(i)", "param": "car"},
+            ),
+        },
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        owner_email=actor.user_email,
+        conversation_id=actor.conversation_id,
+        agent_id=actor.agent_id,
+    )
+    row = await write_deliverable_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        turn_id="repeat-cap",
+        step_run_id=None,
+        authoring=authoring,
+    )
+    response = await client.get(f"/api/v1/deliverables/{row.deliverable_id}/data")
+    assert response.json()["page_tabs"]["car"] == [
+        {"value": str(index), "label": str(index)} for index in range(12)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("change", "path"),
+    [
+        (lambda p: p["pages"][1]["repeat"].update(param="missing"), "$.pages[1].repeat.param"),
+        (lambda p: p["pages"][1]["repeat"].update(max=3), "$.pages[1].repeat"),
+        (lambda p: p["pages"].reverse(), "$.pages[0].repeat"),
+        (
+            lambda p: p["pages"][1].update(when={"query": "SELECT true AS value"}),
+            "$.pages[1].repeat",
+        ),
+    ],
+)
+async def test_a_repeated_page_needs_a_later_page_and_a_linkable_param(
+    dashboard, change, path
+) -> None:
+    from cognis.models.deliverable import RichPayloadValidationError
+
+    _client, factory, actor, source, _row, _service = dashboard
+    payload = _repeat_payload(source.artifact_id, {"query": "SELECT 'a5' AS value", "param": "car"})
+    change(payload)
+    with pytest.raises(RichPayloadValidationError) as error:
+        await resolve_deliverable_authoring(
+            {"action": "rich", "payload": payload},
+            session_factory=factory,
+            artifact_store=factory.artifact_store,
+            owner_email=actor.user_email,
+            conversation_id=actor.conversation_id,
+            agent_id=actor.agent_id,
+        )
+    assert error.value.path == path
 
 
 async def test_api_series_colors_cover_every_page_and_ignore_params(dashboard) -> None:
@@ -1754,29 +2060,24 @@ async def test_runtime_timeout_replaces_worker_and_controller_is_responsive(tmp_
 
 async def test_runtime_memory_limit_replaces_worker(tmp_path) -> None:
     runtime = EvaluationRuntime(workers=1)
-    request = {
-        "operation": "evaluate",
-        "sources": {},
-        "params": {},
-        "directory": str(tmp_path),
-        "now": "2026-11-14T00:00:00Z",
-        "payload": {
-            "blocks": [
-                {
-                    "type": "metric",
-                    "label": "Over budget",
-                    "value": {"query": "SELECT list(i) AS value FROM range(1000000000) t(i)"},
-                }
-            ]
-        },
-    }
     try:
         with pytest.raises(EvaluationError, match="evaluation_memory_limit"):
-            await runtime.evaluate(request)
+            await runtime.evaluate(
+                {
+                    "operation": "data_sql",
+                    "actor": "agent-a",
+                    "directory": str(tmp_path),
+                    "sql": "SELECT list(repeat('x', 1000)) AS value FROM range(10000000) t(i)",
+                    "sources": {},
+                }
+            )
         result = await runtime.evaluate(
             {
-                **request,
                 "operation": "evaluate",
+                "sources": {},
+                "params": {},
+                "directory": str(tmp_path),
+                "now": "2026-11-14T00:00:00Z",
                 "payload": {
                     "blocks": [
                         {"type": "metric", "label": "Recovered", "value": {"bind": "{{ 7 }}"}}
@@ -1787,6 +2088,270 @@ async def test_runtime_memory_limit_replaces_worker(tmp_path) -> None:
         assert result["blocks"]["$.blocks[0]"]["fields"]["value"] == 7
     finally:
         await runtime.close()
+
+
+def _spilling_ledger(path, rows: int) -> None:
+    """A small file with a view that sorts far more than the worker's memory budget."""
+    import duckdb
+
+    connection = duckdb.connect(str(path))
+    try:
+        connection.execute(
+            f"CREATE TABLE person AS SELECT printf('person-%08d', range) AS handle FROM range({rows})"
+        )
+        # About 3 KB a row: sorting the rows spills them to the job's temp directory.
+        connection.execute(
+            "CREATE VIEW v_heavy AS SELECT handle, repeat(md5(handle), 100) AS payload "
+            "FROM person ORDER BY md5(handle)"
+        )
+    finally:
+        connection.close()
+
+
+# The limit keeps the view's sort and the filter keeps its wide column.
+_HEAVY_COUNT = (
+    "SELECT count(*) AS value FROM (SELECT * FROM ledger.v_heavy LIMIT 1000000000) "
+    "WHERE payload <> ''"
+)
+
+
+def _spill_job(tmp_path, ledger, blocks: list[dict]) -> dict:
+    directory = tmp_path / "job"
+    directory.mkdir()
+    return {
+        "operation": "evaluate",
+        "sources": {"ledger": {"path": str(ledger), "format": "duckdb"}},
+        "params": {},
+        "directory": str(directory),
+        "now": "2026-12-15T00:00:00Z",
+        "payload": {"data_sources": {"ledger": {"artifact": "art_" + "0" * 32}}, "blocks": blocks},
+    }
+
+
+async def test_a_query_that_spills_past_the_worker_file_size_limit_evaluates(tmp_path) -> None:
+    # A family tree's data quality view spilled more than the worker's file size limit,
+    # so every configure apply failed with an OS "File too large" on one block.
+    ledger = tmp_path / "ledger.duckdb"
+    _spilling_ledger(ledger, 300_000)
+    runtime = EvaluationRuntime(workers=1, timeout=120)
+    try:
+        result = await runtime.evaluate(
+            _spill_job(
+                tmp_path,
+                ledger,
+                [
+                    {
+                        "type": "metric",
+                        "label": "Findings",
+                        "value": {"query": _HEAVY_COUNT},
+                    }
+                ],
+            )
+        )
+    finally:
+        await runtime.close()
+    block = result["blocks"]["$.blocks[0]"]
+    assert block["status"] == "fresh", block
+    assert block["fields"]["value"] == 300_000
+
+
+async def test_a_query_over_the_spill_budget_fails_alone_with_the_memory_limit(tmp_path) -> None:
+    ledger = tmp_path / "ledger.duckdb"
+    _spilling_ledger(ledger, 900_000)
+    runtime = EvaluationRuntime(workers=1, timeout=120)
+    try:
+        result = await runtime.evaluate(
+            _spill_job(
+                tmp_path,
+                ledger,
+                [
+                    {"type": "metric", "label": "Findings", "value": {"query": _HEAVY_COUNT}},
+                    {
+                        "type": "metric",
+                        "label": "People",
+                        "value": {"query": "SELECT count(*) AS value FROM ledger.person"},
+                    },
+                ],
+            )
+        )
+    finally:
+        await runtime.close()
+    over, people = result["blocks"]["$.blocks[0]"], result["blocks"]["$.blocks[1]"]
+    assert (over["status"], over["error"]) == ("failed", "evaluation_memory_limit")
+    assert over["diagnostic"].startswith("OutOfMemoryException:")
+    assert "File too large" not in over["diagnostic"]
+    assert (people["status"], people["fields"]["value"]) == ("fresh", 900_000)
+
+
+async def _write_rich(factory, actor, payload: dict, turn_id: str):
+    authoring = await resolve_deliverable_authoring(
+        {"action": "rich", "payload": payload},
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        owner_email=actor.user_email,
+        conversation_id=actor.conversation_id,
+        agent_id=actor.agent_id,
+    )
+    return await write_deliverable_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        turn_id=turn_id,
+        step_run_id=None,
+        authoring=authoring,
+    )
+
+
+async def test_options_follow_the_parameters_they_read_and_the_source_revision(dashboard) -> None:
+    client, factory, actor, _source, _row, _service = dashboard
+
+    async def write_people(rows: list[dict], supersedes: str | None = None):
+        written, _ = await write_artifact_document(
+            session_factory=factory,
+            artifact_store=factory.artifact_store,
+            actor=actor,
+            content=json.dumps(rows).encode(),
+            filename="people.json",
+            mime_type="application/json",
+            kind="file",
+            purpose="artifact_write",
+            supersedes=supersedes,
+        )
+        return written
+
+    people = await write_people([{"name": "Ann", "team": "a"}, {"name": "Bob", "team": "b"}])
+    row = await _write_rich(
+        factory,
+        actor,
+        {
+            "title": "Teams",
+            # Parameters resolve in name order, so the one an options query reads comes first.
+            "params": {
+                "crew": {"type": "enum", "options": ["a", "b"], "default": "a"},
+                "person": {
+                    "type": "enum",
+                    "options": {"query": "SELECT name FROM people WHERE team = $crew ORDER BY 1"},
+                },
+            },
+            "data_sources": {"people": {"artifact": people.artifact_id}},
+            "blocks": [
+                {
+                    "type": "metric",
+                    "label": "Crew",
+                    "value": {"query": "SELECT count(*) AS value FROM people WHERE team = $crew"},
+                }
+            ],
+        },
+        "teams",
+    )
+    url = f"/api/v1/deliverables/{row.deliverable_id}/data"
+
+    async def view(params: dict) -> dict:
+        response = await client.get(url, params={"params": json.dumps(params)})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    assert (await view({}))["options"]["person"] == ["Ann"]
+    # The person choices read the crew, so another crew offers its own people.
+    assert (await view({"crew": "b"}))["options"]["person"] == ["Bob"]
+    # A new revision of the source reaches the choices and the data at once.
+    await write_people(
+        [{"name": "Ann", "team": "a"}, {"name": "Bob", "team": "b"}, {"name": "Cid", "team": "b"}],
+        supersedes=people.artifact_id,
+    )
+    revised = await view({"crew": "b"})
+    assert revised["options"]["person"] == ["Bob", "Cid"]
+    assert revised["blocks"]["$.blocks[0]"]["fields"]["value"] == 2
+
+
+async def test_large_filter_choices_fit_the_parameter_budget_on_every_selection(
+    dashboard,
+) -> None:
+    client, factory, actor, source, _row, _service = dashboard
+    # About 1.2 MB of choices for each crew: within the 2 MB budget of the parameters.
+    choices = (
+        "SELECT crew || '-' || range::VARCHAR || repeat('x', 1200) AS value "
+        "FROM range(1000), (SELECT $crew AS crew) ORDER BY range"
+    )
+    row = await _write_rich(
+        factory,
+        actor,
+        {
+            "title": "Crews",
+            "params": {
+                "crew": {"type": "enum", "options": ["a", "b"], "default": "a"},
+                "person": {"type": "enum", "options": {"query": choices}},
+            },
+            "data_sources": {"state": {"artifact": source.artifact_id}},
+            "blocks": [
+                {
+                    "type": "metric",
+                    "label": "Stock",
+                    "value": {"query": "SELECT stock AS value FROM state"},
+                },
+                # Over the page budget for crew b only, so its parameters resolve on their own.
+                {
+                    "type": "table",
+                    "rows": {
+                        "query": "SELECT range AS id, repeat('x', 1000) AS note FROM range(2500) "
+                        "WHERE $crew = 'b' OR range = 0"
+                    },
+                },
+            ],
+        },
+        "crews",
+    )
+    url = f"/api/v1/deliverables/{row.deliverable_id}/data"
+    for crew in ("a", "b", "a"):
+        response = await client.get(url, params={"params": json.dumps({"crew": crew})})
+        assert response.status_code == 200, response.text[:300]
+        person = response.json()["options"]["person"]
+        assert (len(person), person[0][:2]) == (1000, f"{crew}-")
+        table = response.json()["blocks"]["$.blocks[1]"]
+        expected = ("failed", "evaluation_output_limit") if crew == "b" else ("fresh", None)
+        assert (table["status"], table["error"]) == expected
+
+
+async def test_strict_document_evaluation_holds_each_page_to_a_readers_budget(dashboard) -> None:
+    from cognis.models.deliverable import RichPayloadValidationError
+
+    _client, factory, actor, source, _row, _service = dashboard
+    # About 2.5 MB of rows: over the result budget of one page, which is all a reader's
+    # request for that page may return, though under the budget of two pages.
+    heavy = "SELECT range AS id, repeat('x', 1000) AS note FROM range(2500)"
+    with pytest.raises(RichPayloadValidationError) as refused:
+        await _write_rich(
+            factory,
+            actor,
+            {
+                "title": "Pages",
+                "data_sources": {"state": {"artifact": source.artifact_id}},
+                "pages": [
+                    {
+                        "id": "light",
+                        "title": "Light",
+                        "blocks": [
+                            # The document header: every page's evaluation carries it.
+                            {"type": "markdown", "content": {"bind": "# {{ data.state.stock }}"}},
+                            {
+                                "type": "metric",
+                                "label": "Stock",
+                                "value": {"query": "SELECT stock AS value FROM state"},
+                            },
+                        ],
+                    },
+                    {
+                        "id": "heavy",
+                        "title": "Heavy",
+                        "blocks": [{"type": "table", "rows": {"query": heavy}}],
+                    },
+                ],
+            },
+            "pages",
+        )
+    issues = refused.value.issues
+    assert [issue["path"] for issue in issues] == ["$.pages[1].blocks[0]"], issues
+    assert "evaluation_output_limit" in issues[0]["expected"]
 
 
 async def test_data_sql_guard_view_of_many_checks_over_a_small_file_completes(tmp_path) -> None:
@@ -2221,6 +2786,13 @@ async def _staging_service(dashboard):
     return RichDataService(factory, factory.artifact_store, EvaluationRuntime()), row, other
 
 
+def _staged_copies(directory: str) -> list[str]:
+    """Staged source copies are files; kept evaluation catalogs are directories beside them."""
+    import os
+
+    return [name for name in os.listdir(directory) if os.path.isfile(os.path.join(directory, name))]
+
+
 def _track_staging_directories(monkeypatch) -> list[str]:
     import tempfile
 
@@ -2315,7 +2887,7 @@ async def _held_two_source_evaluation(dashboard, monkeypatch):
     )
     await hydrate_deliverable_payload(both, factory.artifact_store)
     await service.evaluate(row, {})
-    (warm_name,) = os.listdir(created[0])
+    (warm_name,) = _staged_copies(created[0])
     # Every unpinned copy is evictable on the next release from now on.
     monkeypatch.setattr(rich_data, "_STAGED_IDLE_SECONDS", -1)
     warm = os.path.join(created[0], warm_name)
@@ -2419,7 +2991,6 @@ async def test_cancelled_directory_creation_leaves_one_directory(dashboard, monk
 
 
 async def test_cancelled_staging_leaves_no_untracked_file(dashboard, monkeypatch) -> None:
-    import os
     import threading
 
     from cognis.core import rich_data
@@ -2453,7 +3024,7 @@ async def test_cancelled_staging_leaves_no_untracked_file(dashboard, monkeypatch
         result = await service.evaluate(row, {})
         assert next(iter(result.blocks.values())).fields["value"] == 750
         # Only the copy the cache tracks remains; the orphaned write was removed.
-        assert len(os.listdir(created[0])) == 1
+        assert len(_staged_copies(created[0])) == 1
     finally:
         finish.set()
         await service.close()
@@ -2625,10 +3196,11 @@ async def test_bindings_over_an_empty_selection_write_and_render_empty(dashboard
     assert chosen[1].fields["content"] == "Kenya"
 
 
-async def test_failed_binding_write_names_the_block_and_the_cause(dashboard) -> None:
+async def test_failed_binding_write_names_the_block_and_the_cause(dashboard, caplog) -> None:
     from cognis.models.deliverable import RichPayloadValidationError
 
     _client, factory, actor, *_ = dashboard
+    caplog.set_level(logging.WARNING, logger="cognis.core.rich_data")
     with pytest.raises(RichPayloadValidationError) as exc_info:
         await _calendar_document(
             factory,
@@ -2649,6 +3221,17 @@ async def test_failed_binding_write_names_the_block_and_the_cause(dashboard) -> 
     assert exc_info.value.reason == "rich_binding_failed"
     assert exc_info.value.path == "$.blocks[1]"
     assert "forbidden" in exc_info.value.expected
+    # Operators see which block failed and how, never the definition or its values.
+    logged = [
+        record.extra_data
+        for record in caplog.records
+        if record.getMessage() == "rich data: block failed"
+    ]
+    assert [(entry["block"], entry["code"], entry["strict"]) for entry in logged] == [
+        ("$.blocks[1]", "binding_failed", True)
+    ]
+    assert re.fullmatch(r"[A-Za-z_][\w.]*", logged[0]["error_class"])
+    assert "d.name" not in json.dumps(logged)
 
 
 async def test_artifact_write_of_a_rich_source_names_every_failed_binding(dashboard) -> None:

@@ -2,12 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import {
   clearQuestionDraft,
-  optimisticUserMessagesStorageKey,
   questionDraftStorageKey,
-  readOptimisticUserMessageDrafts,
   readQuestionDraft,
-  removeOptimisticUserMessageDraft,
-  saveOptimisticUserMessageDraft,
   writeQuestionDraft,
 } from './interactive-drafts';
 
@@ -90,55 +86,7 @@ describe('interactive drafts', () => {
         q1: { selected: [], custom: 'draft' },
       }, storage);
       clearQuestionDraft('conv_1', 'notif_1', storage);
-      saveOptimisticUserMessageDraft({
-        conversationId: 'conv_1',
-        clientMessageId: 'cmsg_1',
-        content: 'hello',
-        attachments: [],
-        createdAt: 100,
-      }, storage, 100);
-      removeOptimisticUserMessageDraft('conv_1', 'cmsg_1', storage, 100);
     }).not.toThrow();
     expect(readQuestionDraft('conv_1', 'notif_1', storage)).toEqual({});
-    expect(readOptimisticUserMessageDrafts('conv_1', storage, 100)).toEqual([]);
-  });
-
-  it('persists optimistic user message drafts until canonical reconciliation removes them', () => {
-    const storage = new MemoryStorage();
-
-    saveOptimisticUserMessageDraft({
-      conversationId: 'conv_1',
-      clientMessageId: 'cmsg_1',
-      content: 'hello',
-      attachments: [],
-      createdAt: 100,
-    }, storage, 100);
-
-    expect(storage.getItem(optimisticUserMessagesStorageKey('conv_1'))).toBeTruthy();
-    expect(readOptimisticUserMessageDrafts('conv_1', storage, 100)).toEqual([
-      {
-        conversationId: 'conv_1',
-        clientMessageId: 'cmsg_1',
-        content: 'hello',
-        attachments: [],
-        createdAt: 100,
-      },
-    ]);
-
-    removeOptimisticUserMessageDraft('conv_1', 'cmsg_1', storage, 100);
-    expect(readOptimisticUserMessageDrafts('conv_1', storage, 100)).toEqual([]);
-  });
-
-  it('drops stale optimistic user message drafts', () => {
-    const storage = new MemoryStorage();
-    saveOptimisticUserMessageDraft({
-      conversationId: 'conv_1',
-      clientMessageId: 'cmsg_1',
-      content: 'hello',
-      attachments: [],
-      createdAt: 100,
-    }, storage, 100);
-
-    expect(readOptimisticUserMessageDrafts('conv_1', storage, 100 + 11 * 60 * 1000)).toEqual([]);
   });
 });

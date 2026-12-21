@@ -90,19 +90,3 @@ export function displaySessionStatus(
     ? 'Running'
     : 'Active';
 }
-
-export function updateRuntimeActiveSessions(
-  current: Set<string>,
-  sessionId: string,
-  active: boolean,
-  status: string | null | undefined,
-  activityState: string | null | undefined,
-): Set<string> {
-  const next = new Set(current);
-  if (active && !isTerminalSessionStatus(status) && activityState !== 'closed') {
-    next.add(sessionId);
-  } else {
-    next.delete(sessionId);
-  }
-  return next;
-}

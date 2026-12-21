@@ -17,6 +17,7 @@ from cognis.rendering.rich_pages import (
     live_block_static_note,
     rich_export_blocks,
 )
+from cognis.rendering.rich_quiz import quiz_answer, quiz_lines
 from cognis.rendering.rich_step_timer import describe_step_timer
 from cognis.rendering.rich_video import parse_video_source, video_empty_note, video_link_label
 from cognis.rendering.rich_visuals import (
@@ -223,6 +224,37 @@ def render_rich_markdown(
     if link_section:
         bounded.append(link_section)
     return "\n\n".join(section.strip() for section in bounded if section.strip())
+
+
+def render_quiz_worksheet(payload: dict[str, Any], *, title: str) -> str:
+    """Explicit, untruncated print download, never a channel preview."""
+    language = payload.get("language")
+    questions: list[str] = []
+    answers: list[str] = []
+
+    def collect(blocks: list[dict[str, Any]]) -> None:
+        for block in blocks:
+            if block.get("type") == "quiz":
+                questions.append("## " + _escape_markdown_inline(block["title"]))
+                for question in block["questions"]:
+                    number = len(answers) + 1
+                    lines = quiz_lines(question, language)
+                    prompt = "  \n   ".join(map(_escape_markdown_inline, lines))
+                    questions.append(f"{number}. {prompt}  \n   `________________`")
+                    answers.append(
+                        f"{number}. {_escape_markdown_inline(quiz_answer(question, language))}"
+                    )
+            else:
+                for key in ("blocks", "children", "items"):
+                    collect(_objects(block.get(key)))
+
+    collect(rich_export_blocks(payload))
+    if not answers:
+        return ""
+    heading = "Řešení" if language == "cs" else "Answer key"
+    return "\n\n".join(
+        ["# " + _escape_markdown_inline(title), *questions, "---", "## " + heading, *answers]
+    )
 
 
 def render_text_markdown(
@@ -445,6 +477,18 @@ def _render_block(
         if heading:
             parts.append(heading)
         parts.extend(_render_timeline(block, context=context))
+    elif block_type == "model":
+        if heading:
+            parts.append(heading)
+        for field in ("description", "change_description"):
+            if block.get(field):
+                parts.append(_escape_markdown_inline(block[field]))
+    elif block_type == "quiz":
+        if heading:
+            parts.append(heading)
+        for index, question in enumerate(block["questions"], 1):
+            lines = quiz_lines(question, context.language)
+            parts.append(f"{index}. " + "  \n   ".join(map(_escape_markdown_inline, lines)))
     elif block_type == "step_timer":
         if heading:
             parts.append(heading)
@@ -506,6 +550,15 @@ def _render_block(
         if dek:
             parts.append(dek)
         parts.extend(_render_products(block, context=context, depth=depth + 1))
+    elif (
+        block_type == "data_table"
+        and block.get("layout") == "items"
+        and isinstance(block.get("item"), dict)
+        and isinstance(block.get("rows"), list)
+    ):
+        if heading:
+            parts.append(heading)
+        parts.append(_render_item_list(block["item"], block["rows"]))
     elif block_type in _TABLE_TYPES:
         if heading:
             parts.append(heading)
@@ -897,6 +950,29 @@ def _render_products(block: dict[str, Any], *, context: ProjectionContext, depth
         ]
         parts.append("\n".join(table))
     return parts
+
+
+def _render_item_list(item: dict[str, Any], rows: list[Any]) -> str:
+    """`layout: "items"`: one bullet per item, its kind and due after the title."""
+    kinds = item.get("kinds")
+    if not isinstance(kinds, dict):
+        kinds = {}
+    lines = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        title = _text(row.get(item.get("title_column") or ""))
+        facts = []
+        kind = _text(row.get(item.get("kind_column") or ""))
+        if kind:
+            declared = kinds.get(kind)
+            facts.append(_text(declared.get("label")) if isinstance(declared, dict) else kind)
+        due = _text(row.get(item.get("due_column") or ""))
+        if due:
+            facts.append(due)
+        suffix = f" — {', '.join(map(_escape_markdown_inline, facts))}" if facts else ""
+        lines.append(f"- {_escape_markdown_inline(title)}{suffix}")
+    return "\n".join(lines)
 
 
 def _render_table(block: dict[str, Any], *, context: ProjectionContext) -> str:

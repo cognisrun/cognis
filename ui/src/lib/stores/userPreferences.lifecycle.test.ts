@@ -195,11 +195,11 @@ describe('authenticated document preference lifecycle', () => {
     stop = store.startUserPreferences();
     expect(get(store.userPreferences).display.theme_family).toBe('gruvbox');
     stop(); stop = undefined;
-    expect(get(store.userPreferences).display.theme_family).toBe('classic');
+    expect(get(store.userPreferences).display.theme_family).toBe('porcelain');
     environment.owner = 'https://other.test\nfirst@cognis.test';
     environment.epoch = 'other-profile';
     stop = store.startUserPreferences();
-    expect(get(store.userPreferences).display.theme_family).toBe('classic');
+    expect(get(store.userPreferences).display.theme_family).toBe('porcelain');
   });
 
   it('does not send a queued save after revocation', async () => {

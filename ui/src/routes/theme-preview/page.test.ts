@@ -45,9 +45,9 @@ it('preserves explicit family/mode through startup writes without changing accou
   expect(document.documentElement.dataset.resolvedTheme).toBe('light');
   await fireEvent.change(screen.getByRole('combobox', { name: 'Family' }), { target: { value: 'paper' } });
   expectProjection('paper', 'light', '#f3f3f0');
-  expect(get(userPreferences).display.theme_family).toBe('classic');
+  expect(get(userPreferences).display.theme_family).toBe('porcelain');
   view.unmount();
-  expectProjection('classic', 'dark', '#1c2220');
+  expectProjection('porcelain', 'dark', '#1c2220');
   stopPreferences();
   stopAppearance();
 });
@@ -65,7 +65,7 @@ it('switches real shared controls between light, dark and system without account
   await waitFor(() => expect(screen.getByTestId('theme-preview')).toHaveAttribute('data-theme', 'light'));
   expect(screen.getByRole('button', { name: 'Approve' })).toHaveClass('bg-accent', 'text-on-accent');
   await fireEvent.change(appearance, { target: { value: 'dark' } });
-  expectProjection('classic', 'dark', '#1c2220');
+  expectProjection('porcelain', 'dark', '#1c2220');
   await fireEvent.change(appearance, { target: { value: 'light' } });
   expect(document.documentElement.dataset.resolvedTheme).toBe('light');
   await fireEvent.change(appearance, { target: { value: 'system' } });

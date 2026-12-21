@@ -20,7 +20,9 @@ and the relational users of content where they live:
   it only when it ends;
 * comment subjects anchored on an exact revision;
 * action-run input files of a document;
-* literal IDs in stored workflow definitions.
+* literal IDs in stored workflow definitions;
+* an installed app (package setup) whose ledger records the document or data file,
+  created or adopted: the app owns it until it is uninstalled (``packages.ownership``).
 
 A reference that follows a document's head (an unpinned data source, a ``/latest``
 URL, a schedule trigger) blocks Trash of the whole document, while older
@@ -41,7 +43,8 @@ workflow saves, audio jobs and knowledgebase retries use
 its input rows; knowledgebase and chat attachment update the exact file row under
 a liveness condition (a chat attachment also records its chat in
 ``chat_attachments``); action runs lock their document's lineage and adopt only
-temporary uploads, which Trash never takes.
+temporary uploads, which Trash never takes; a setup records an existing document or
+data file in its ledger only under that lineage's lock, after checking it is live.
 """
 
 from __future__ import annotations
@@ -66,6 +69,7 @@ from cognis.core.content_references import (
     literal_content_ids,
     stored_payload,
 )
+from cognis.core.packages.ownership import CONTENT_KINDS, AppRelease
 from cognis.logging import get_logger
 from cognis.models.task import TaskStatus
 from cognis.models.video import TERMINAL_VIDEO_STATES
@@ -85,6 +89,8 @@ from cognis.store.models import (
     DirectTurnRequestRow,
     KnowledgebaseArtifactRow,
     KnowledgebaseRow,
+    PackageConfigurationRow,
+    PackageLedgerRow,
     Schedule,
     StepRun,
     Task,
@@ -104,6 +110,7 @@ UseKind = Literal[
     "chat",
     "feedback",
     "workflow",
+    "app",
 ]
 
 TASK_TERMINAL_STATUSES = (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED)
@@ -183,6 +190,7 @@ async def content_uses(
     purpose: PurposeVerdict | None = None,
     chat_attachments: bool = True,
     unfinished_turns: bool = False,
+    release: AppRelease | None = None,
 ) -> list[ContentUse]:
     """Every use of ``targets`` from outside the set; ``blocking=False`` are links.
 
@@ -191,13 +199,15 @@ async def content_uses(
     ``chat_attachments=False`` is only for a rule that explicitly targets chat
     attachments (decision Q14). ``unfinished_turns`` is for rules: what a running
     turn wrote stays until the turn has presented it. A person or agent may still
-    remove it, for example the agent's own scratch output.
+    remove it, for example the agent's own scratch output. ``release`` is only for
+    the uninstall that moves an app's data to Trash: the setup's hold on what goes and
+    the uses of what went before it do not count (the caller checked its claim).
     """
     if not targets.ids and not targets.lineages:
         return []
     uses: list[ContentUse] = []
-    uses += await _payload_uses(session, targets)
-    uses += await _purpose_uses(session, targets, purpose)
+    uses += await _payload_uses(session, targets, release)
+    uses += await _purpose_uses(session, targets, purpose, release)
     uses += await _knowledgebase_uses(session, targets)
     uses += await _step_output_uses(session, targets)
     uses += await _schedule_uses(session, targets)
@@ -207,21 +217,38 @@ async def content_uses(
     if unfinished_turns:
         uses += await _turn_output_uses(session, targets)
     uses += await _feedback_uses(session, targets)
-    uses += await _action_input_uses(session, targets)
+    uses += await _action_input_uses(session, targets, release)
     uses += await _workflow_uses(session, targets)
+    uses += await _app_uses(session, targets, release)
     return sorted(
         set(uses),
         key=lambda use: (not use.blocking, use.target_id, use.user_kind, use.user_id, use.ref_kind),
     )
 
 
-def _referrer(model: Any, targets: TrashSet) -> Any:
+def _released(model: Any, release: AppRelease | None) -> Any:
+    """Referrer revisions an app's uninstall no longer counts: of documents it moves to
+    Trash earlier in the same uninstall, and while applying only those really in Trash,
+    so a referrer restored meanwhile or left live by a failed step still counts."""
+    if release is None or not release.before:
+        return sa.false()
+    clause: Any = sa.func.coalesce(model.lineage_id, model.deliverable_id).in_(release.before)
+    if release.claim is not None:
+        clause = sa.and_(clause, model.status == CONTENT_TRASHED_STATUS)
+    return clause
+
+
+def _referrer(model: Any, targets: TrashSet, release: AppRelease | None = None) -> Any:
     return sa.and_(
-        model.status.in_(REFERRER_STATUSES), model.deliverable_id.not_in(targets.deliverable_ids)
+        model.status.in_(REFERRER_STATUSES),
+        model.deliverable_id.not_in(targets.deliverable_ids),
+        sa.not_(_released(model, release)),
     )
 
 
-async def _payload_uses(session: AsyncSession, targets: TrashSet) -> list[ContentUse]:
+async def _payload_uses(
+    session: AsyncSession, targets: TrashSet, release: AppRelease | None
+) -> list[ContentUse]:
     ref = ContentReferenceRow
     source = aliased(DeliverableRow)
     exact = sa.and_(
@@ -244,7 +271,11 @@ async def _payload_uses(session: AsyncSession, targets: TrashSet) -> list[Conten
             source.owner_email,
         )
         .join(source, source.deliverable_id == ref.source_id)
-        .where(ref.target_kind != "purpose", _referrer(source, targets), sa.or_(exact, follows))
+        .where(
+            ref.target_kind != "purpose",
+            _referrer(source, targets, release),
+            sa.or_(exact, follows),
+        )
     )
     uses = []
     for ref_kind, target_id, lineage_id, source_id, title, owner in rows.tuples():
@@ -283,9 +314,14 @@ async def purpose_targets(
 
 
 async def purpose_declarations(
-    session: AsyncSession, pairs: list[tuple[str, str]], *, exclude: frozenset[str] = frozenset()
+    session: AsyncSession,
+    pairs: list[tuple[str, str]],
+    *,
+    exclude: frozenset[str] = frozenset(),
+    release: AppRelease | None = None,
 ) -> list[tuple[Any, ...]]:
-    """Referrer revisions declaring one of ``pairs``.
+    """Referrer revisions declaring one of ``pairs``, but none in ``exclude`` (revision
+    IDs) or that an app's uninstall no longer counts (``release``).
 
     Rows are (declared owner, purpose, revision ID, revision title, revision owner).
     """
@@ -306,6 +342,7 @@ async def purpose_declarations(
             ref.ref_kind == PURPOSE,
             source.status.in_(REFERRER_STATUSES),
             source.deliverable_id.not_in(exclude),
+            sa.not_(_released(source, release)),
             sa.or_(
                 *(
                     sa.and_(ref.target_owner == owner, ref.target_purpose == purpose)
@@ -342,11 +379,17 @@ async def _stale_revisions(session: AsyncSession, verdict: PurposeVerdict) -> se
 
 
 async def _purpose_uses(
-    session: AsyncSession, targets: TrashSet, verdict: PurposeVerdict | None
+    session: AsyncSession,
+    targets: TrashSet,
+    verdict: PurposeVerdict | None,
+    release: AppRelease | None,
 ) -> list[ContentUse]:
     grouped = await purpose_targets(session, targets.artifact_ids)
     declarations = await purpose_declarations(
-        session, list(grouped), exclude=targets.deliverable_ids
+        session,
+        list(grouped),
+        exclude=targets.deliverable_ids,
+        release=release,
     )
     stale = await _stale_revisions(session, verdict) if verdict and declarations else set()
     uses = []
@@ -581,7 +624,9 @@ async def _feedback_uses(session: AsyncSession, targets: TrashSet) -> list[Conte
     ]
 
 
-async def _action_input_uses(session: AsyncSession, targets: TrashSet) -> list[ContentUse]:
+async def _action_input_uses(
+    session: AsyncSession, targets: TrashSet, release: AppRelease | None
+) -> list[ContentUse]:
     run = DeliverableActionRun
     document = aliased(DeliverableRow)
     rows = await session.execute(
@@ -599,7 +644,7 @@ async def _action_input_uses(session: AsyncSession, targets: TrashSet) -> list[C
         .where(
             ArtifactRecordRow.artifact_id.in_(targets.artifact_ids),
             ArtifactRecordRow.purpose == "action_input",
-            _referrer(document, targets),
+            _referrer(document, targets, release),
         )
     )
     return [
@@ -633,6 +678,40 @@ async def _workflow_uses(session: AsyncSession, targets: TrashSet) -> list[Conte
                         ContentUse(needle, "workflow", workflow_id, name, owner, "workflow_arg")
                     )
     return uses
+
+
+async def _app_uses(
+    session: AsyncSession, targets: TrashSet, release: AppRelease | None
+) -> list[ContentUse]:
+    # The app holds the whole document; older revisions are its history and can go.
+    if not targets.lineages:
+        return []
+    config, ledger = PackageConfigurationRow, PackageLedgerRow
+    statement = (
+        sa.select(
+            ledger.resource_id,
+            config.configuration_id,
+            config.title,
+            config.owner_email,
+        )
+        .join(config, config.configuration_id == ledger.configuration_id)
+        .where(
+            ledger.resource_id.in_(targets.lineages),
+            ledger.kind.in_(CONTENT_KINDS),
+            config.status != "removed",
+        )
+    )
+    if release is not None and release.objects:
+        statement = statement.where(
+            sa.or_(
+                config.configuration_id != release.configuration_id,
+                ledger.resource_id.not_in(release.objects),
+            )
+        )
+    return [
+        ContentUse(str(lineage), "app", configuration_id, title, owner, "app_resource")
+        for lineage, configuration_id, title, owner in (await session.execute(statement)).tuples()
+    ]
 
 
 class RichPurposeChecker:

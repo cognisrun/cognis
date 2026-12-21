@@ -1,27 +1,46 @@
 <script lang="ts">
   import { WaitingActivity } from '$lib/complete-waiting';
   import { conversationWorkspace } from '$lib/dashboard/conversation-workspace';
-  import { registerDashboardLauncher, type DashboardLaunchInput } from '$lib/dashboard/launcher';
+  import { openHrefInWorkspace, registerDashboardLauncher, type DashboardLaunchInput } from '$lib/dashboard/launcher';
   import { workspaceOpenFailureMessage } from '$lib/dashboard/workspace-open-result';
   import type { WorkspaceOpenResult } from '$lib/dashboard/workspace';
-  import { onMount } from 'svelte';
-  import Search from 'lucide-svelte/icons/search';
-  import X from 'lucide-svelte/icons/x';
+  import { setWorkItemOpener } from '$lib/components/work/work-opener';
+  import { onMount, untrack } from 'svelte';
+  import { get } from 'svelte/store';
 
-  import NewChatModal from '$lib/components/NewChatModal.svelte';
-  import { createWebConversation } from '$lib/chat/start-conversation';
-  import { preferredNewChatAgentId } from '$lib/chat/new-chat-agent';
+  import { goto } from '$app/navigation';
+  import { openQuickChat } from '$lib/chat/quick-chat';
   import AttentionActionDialog from '$lib/components/attention/AttentionActionDialog.svelte';
+  import ResourceModal from '$lib/components/library/ResourceModal.svelte';
   import CreateTaskModal from '$lib/components/tasks/CreateTaskModal.svelte';
   import AgentQuickChatModal from '$lib/components/dashboard/AgentQuickChatModal.svelte';
-  import ConversationsSection from '$lib/components/dashboard/ConversationsSection.svelte';
+  import AgentsDock from '$lib/components/dashboard/AgentsDock.svelte';
+  import AppsDock from '$lib/components/dashboard/AppsDock.svelte';
   import DashboardEntityModal from '$lib/components/dashboard/DashboardEntityModal.svelte';
-  import DashboardHealthStrip from '$lib/components/dashboard/DashboardHealthStrip.svelte';
-  import TasksSection from '$lib/components/dashboard/TasksSection.svelte';
+  import HomeHeading from '$lib/components/dashboard/HomeHeading.svelte';
+  import NeedsYouSection from '$lib/components/dashboard/NeedsYouSection.svelte';
+  import PaletteLauncher from '$lib/components/dashboard/PaletteLauncher.svelte';
+  import RecentConversationsSection from '$lib/components/dashboard/RecentConversationsSection.svelte';
+  import RecentDocumentsRow from '$lib/components/dashboard/RecentDocumentsRow.svelte';
+  import StarredSection from '$lib/components/dashboard/StarredSection.svelte';
+  import UsageCard from '$lib/components/dashboard/UsageCard.svelte';
+  import WorkInFlightSection from '$lib/components/dashboard/WorkInFlightSection.svelte';
   import WorkspaceLayer from '$lib/components/dashboard/WorkspaceLayer.svelte';
-  import Input from '$lib/components/ui/Input.svelte';
   import { api, asApiError } from '$lib/api/client';
-  import { isDashboardTopicConversation } from '$lib/dashboard/dashboard';
+  import { agentStripEntries, DASHBOARD_WORK_STATES, isHomeConversation, needsYouWork } from '$lib/dashboard/home';
+  import { refreshWork, seedWorkScope, workScope, type ShownWorkItem } from '$lib/stores/workItems';
+  import {
+    dashboardSettling, flushSnapshots, readSnapshot, settleInitialLoads, trackInitialLoad, writeSnapshot,
+  } from '$lib/dashboard/snapshot';
+  import { preloadRichViewer } from '$lib/components/rich/preload';
+  import { APP_LAUNCH_MARKER } from '$lib/share-links';
+  import { recentItems, recordRecentItem } from '$lib/dashboard/recent-items';
+  import { DOCK_CAPS, type DockAgentEntry, type DockAppEntry, type DockLauncher } from '$lib/dashboard/dock';
+  import { dockAgentEntry, dockAppEntries, dockChangeSaved, dockChatEntries, dockProjectEntries } from '$lib/dashboard/dock-entries';
+  import { dockChatSummaries, followDockChats, loadDockChats } from '$lib/dashboard/dock-chats';
+  import { dockChatPinIds } from '$lib/dashboard/dock';
+  import { chatWork } from '$lib/stores/chatWork';
+  import { appLaunchHref } from '$lib/packages';
   import { addToast } from '$lib/stores/toasts';
   import { useSectionConnectivity } from '$lib/connectivity-section.svelte';
   import { auth } from '$lib/stores/auth';
@@ -32,8 +51,13 @@
     providerNoticeIssues,
   } from '$lib/provider-notices';
   import { workspaceHealth } from '$lib/system';
+  import { endedPageNotices } from '$lib/dashboard/notices';
   import {
     loadUserPreferences,
+    saveUserPreferences,
+    moveDockPin,
+    setDockPinned as storeDockPinned,
+    restoreNotice,
     userPreferences,
     userPreferencesReady,
   } from '$lib/stores/userPreferences';
@@ -59,9 +83,11 @@
     AttentionActionTombstones,
     reconcileConversationProjection,
   } from '$lib/dashboard/conversation-reconciliation';
-  import { LatestRequestGate, searchResetAction } from '$lib/dashboard/request-gate';
+  import { LatestRequestGate } from '$lib/dashboard/request-gate';
+  import { RefreshCooldown, SidebarRefreshController } from '$lib/sidebar-refresh';
   import type {
     Agent,
+    AgentDirectChat,
     AttentionActionDetail,
     AttentionActionSummary,
     Conversation,
@@ -83,25 +109,68 @@
    * failure so one flaky source never blanks the whole page.
    */
 
-  let issues = $state<DashboardIssuesResponse | null>(null);
-  let issuesLoading = $state(true);
+  // Coming back to the dashboard paints the picture of the last visit at once; every read below then
+  // revalidates it in the background.
+  interface HomeSnapshot {
+    issues: DashboardIssuesResponse | null;
+    diagnostics: SystemDiagnostics | null;
+    agents: Agent[];
+    board: TaskBoard | null;
+    boardScopeKey: string;
+    schedules: Schedule[] | null;
+    conversations: Conversation[] | null;
+    waitingConversations: Conversation[];
+    waitingScopeKey: string | null;
+    conversationsScopeKey: string;
+    conversationsCursor: string | null;
+    conversationsHasMore: boolean;
+    directChats: AgentDirectChat[];
+    projects: Project[];
+    apps: PackageConfigurationSummary[];
+    selectedProjectId: string;
+    work: ShownWorkItem[];
+  }
+  const snapshotOwner = auth.getSnapshot().user?.email ?? null;
+  const home = readSnapshot<HomeSnapshot>(snapshotOwner, 'home');
+  if (home) seedWorkScope({ states: DASHBOARD_WORK_STATES, project_id: home.selectedProjectId || null }, home.work);
+  // A cold dashboard shows its sections together once their first reads answered (or after a moment).
+  let revealed = $state(home !== null);
+
+  let issues = $state<DashboardIssuesResponse | null>(home?.issues ?? null);
+  let issuesLoading = $state(!home);
   let issuesError = $state<string | null>(null);
-  let diagnostics = $state<SystemDiagnostics | null>(null);
-  const displayedIssues = $derived(mergeDashboardIssues(issues, [
+  let diagnostics = $state<SystemDiagnostics | null>(home?.diagnostics ?? null);
+  const pageIssues = $derived([
     ...providerNoticeIssues($workspaceHealth.health),
     ...gettingStartedIssue(Boolean(
       diagnostics
       && shouldOfferOnboarding(diagnostics)
     )),
-  ]));
+  ]);
+  const displayedIssues = $derived(mergeDashboardIssues(issues, pageIssues));
 
-  let agents = $state<Agent[]>([]);
-  let agentsLoading = $state(true);
+  // A page-only notice that is gone has ended its incident: its dismissal must not hide the next one.
+  // Only judged from what this visit has read (the snapshot's diagnostics may be old), once per key.
+  let diagnosticsRead = $state(false);
+  const endedAttempted = new Set<string>();
+  $effect(() => {
+    if (!$workspaceHealth.health || !diagnosticsRead || !$userPreferencesReady) return;
+    const choices = $userPreferences.display.dismissed_notices;
+    // A forgotten dismissal may be made and forgotten again later in this visit.
+    for (const key of endedAttempted) if (!(key in choices)) endedAttempted.delete(key);
+    for (const key of endedPageNotices(choices, pageIssues)) {
+      if (endedAttempted.has(key)) continue;
+      endedAttempted.add(key);
+      void restoreNotice(key).catch(() => undefined);
+    }
+  });
+
+  let agents = $state<Agent[]>(home?.agents ?? []);
   let agentsError = $state<string | null>(null);
 
-  let board = $state<TaskBoard | null>(null);
-  let boardScopeKey = $state('');
-  let boardLoading = $state(true);
+  let board = $state<TaskBoard | null>(home?.board ?? null);
+  let boardScopeKey = $state(home?.boardScopeKey ?? '');
+  let boardLoading = $state(!home?.board);
   let boardError = $state<string | null>(null);
   let boardLoadGeneration = 0;
   let boardLoadController: AbortController | null = null;
@@ -109,13 +178,13 @@
   let recentTasksLoading = $state(false);
   let recentTasksError = $state<string | null>(null);
 
-  let schedules = $state<Schedule[] | null>(null);
+  let schedules = $state<Schedule[] | null>(home?.schedules ?? null);
   let schedulesError = $state<string | null>(null);
 
-  let conversations = $state<Conversation[] | null>(null);
-  let waitingConversations = $state<Conversation[]>([]);
+  let conversations = $state<Conversation[] | null>(home?.conversations ?? null);
+  let waitingConversations = $state<Conversation[]>(home?.waitingConversations ?? []);
   let waitingLoadError = $state<string | null>(null);
-  let waitingScopeKey = $state<string | null>(null);
+  let waitingScopeKey = $state<string | null>(home?.waitingScopeKey ?? null);
   const waitingActivity = new WaitingActivity();
   let workspaceConversationMetadata = $state<Record<string, Conversation>>({});
   const pendingConversationInitialLoads = new Set<string>();
@@ -127,11 +196,11 @@
   let workspaceConversationGeneration = 0;
   const requestedWorkspaceConversationIds = new Set<string>();
   const attentionActionTombstones = new AttentionActionTombstones();
-  let conversationsLoading = $state(true);
+  let conversationsLoading = $state(!home?.conversations);
   let conversationsError = $state<string | null>(null);
   let conversationsAppendError = $state<string | null>(null);
-  let conversationsCursor = $state<string | null>(null);
-  let conversationsHasMore = $state(false);
+  let conversationsCursor = $state<string | null>(home?.conversationsCursor ?? null);
+  let conversationsHasMore = $state(home?.conversationsHasMore ?? false);
   let conversationsAppendLoading = $state(false);
 
   // Notice precedence ($lib/connectivity): sections hide load errors while the
@@ -147,20 +216,20 @@
   const shown = (error: string | null): string | null => (net.hideErrors ? null : error);
   // A section whose first load failed meanwhile shows its loading state.
   const waiting = (error: string | null): boolean => net.hideErrors && Boolean(error);
-  let conversationsScopeKey = $state('');
+  let conversationsScopeKey = $state(home?.conversationsScopeKey ?? '');
   let conversationLoadController: AbortController | null = null;
   let conversationAppendController: AbortController | null = null;
-  let searchInput = $state('');
-  let searchQuery = $state('');
-  let selectedProjectId = $state('');
-  let projects = $state<Project[]>([]);
-  let apps = $state<PackageConfigurationSummary[]>([]);
+  let selectedProjectId = $state(home?.selectedProjectId ?? '');
+  let projects = $state<Project[]>(home?.projects ?? []);
+  let apps = $state<PackageConfigurationSummary[]>(home?.apps ?? []);
   let appLoadGeneration = 0;
   let projectLoadGeneration = 0;
-  let searchDebounce: ReturnType<typeof setTimeout> | null = null;
-  let pendingSearchReset = false;
-
+  let directChats = $state<AgentDirectChat[]>(home?.directChats ?? []);
+  let directChatsGeneration = 0;
   let selectedAgent = $state<Agent | null>(null);
+  let selectedDocument = $state<{ kind: 'artifact' | 'deliverable'; id: string } | null>(null);
+  let documentModal = $state<ResourceModal | undefined>();
+
   let selectedAttentionId = $state<string | null>(null);
   let selectedAttentionTitle = $state('');
   let selectedAttentionOrigin = $state<HTMLElement | null>(null);
@@ -243,17 +312,73 @@
             : window.resolvedConversationId ? [window.resolvedConversationId] : []
         )),
   );
+  const agentEntries = $derived(agentStripEntries(agents, directChats, waitingConversations));
+
+  // The dock's left group (desktop and tablet). An agent shows the most urgent state of its main and topic
+  // chats and of the background work it runs; its last activity follows the design's definition.
+  const dockAgents = $derived.by((): DockAgentEntry[] => {
+    const now = Date.now();
+    const work = $chatWork;
+    return agentEntries.map((entry) => {
+      const agentId = entry.agent.agent_id;
+      return dockAgentEntry({
+        agent: entry.agent,
+        directActivity: entry.lastActivity,
+        chats: [
+          ...directChats.filter((chat) => chat.agent.agent_id === agentId).map((chat) => chat.conversation),
+          ...waitingConversations.filter((conversation) => conversation.agent_id === agentId),
+        ],
+        topics: (conversations ?? []).filter((conversation) => conversation.agent_id === agentId),
+        work,
+        openConversationIds: openWorkspaceConversationIds,
+      }, now);
+    });
+  });
+  const dockApps = $derived.by((): DockAppEntry[] => dockAppEntries(apps, $recentItems, Date.now()));
+  const dockLauncher = $derived<DockLauncher>({
+    agents: dockAgents,
+    apps: dockApps,
+    projects: dockProjectEntries(projects),
+    chats: dockChatEntries({
+      pins: $userPreferences.display.dock_pins, summaries: $dockChatSummaries, agents, work: $chatWork,
+      openConversationIds: openWorkspaceConversationIds,
+    }),
+    pins: $userPreferences.display.dock_pins,
+    caps: workspaceDevice === 'tablet' ? DOCK_CAPS.tablet : DOCK_CAPS.desktop,
+    openAgent: (agent) => void selectAgent(agent),
+    newTopicChat: (agent) => openNewChat(agent.agent_id),
+    showRunningWork: (entry) => {
+      if (entry.runningWorkConversationId) void openConversation(entry.runningWorkConversationId);
+    },
+    // Like an app tile: the entry document opens in a window, an app without one on its page.
+    openApp: (app) => void openHrefInWorkspace(appLaunchHref({ id: app.id, entry: app.entry })),
+    openProject: (project) => void goto(`/projects/${encodeURIComponent(project.project_id)}`),
+    openChat: (conversation) => void openConversation(conversation.conversation_id),
+    setPinned: setDockPinned,
+    movePin: (key, position) => dockChangeSaved(moveDockPin(key, position), reportDockError),
+    // No agent, so the quick composer routes; the project is the dashboard's own.
+    newChat: () => openQuickChat(),
+  });
+  const dockShown = $derived(workspaceGateEnabled && workspaceDevice !== 'phone');
+  // Kept chats are read once each and follow live changes; the phone lists them in its switcher.
+  $effect(() => loadDockChats($auth.user?.email ?? null, dockChatPinIds($userPreferences.display.dock_pins)));
+  onMount(followDockChats);
+  const dockTasks = $derived(Object.values(board?.columns ?? {}).flatMap((column) => column.items));
+
+  /** Keeps or removes a dock item; the pins live in display preferences, which agents manage too. */
+  function setDockPinned(key: string, pinned: boolean): Promise<boolean> {
+    return dockChangeSaved(storeDockPinned(key, pinned), reportDockError);
+  }
+
+  const reportDockError = (caught: unknown) => addToast(asApiError(caught).message || 'Could not update the Dock.', 'error');
+  // Needs you and Work in flight read one live list of the person's work (the project's, when one is chosen).
+  const workView = $derived(workScope({ states: DASHBOARD_WORK_STATES, project_id: selectedProjectId || null }));
+  const waitingItems = $derived(needsYouWork($workView.items));
   const canonicalWorkspaceConversations = $derived(
     Object.values(workspaceConversationMetadata),
   );
 
   let showCreateTaskModal = $state(false);
-  let showNewChatModal = $state(false);
-  let newChatCreating = $state(false);
-  let newChatError = $state('');
-  let newChatAgentId = $state('');
-  let newChatAgentProfileId = $state('');
-  let newChatAgentProfileMode = $state<'auto' | 'default' | null>(null);
   let creatingTask = $state(false);
   let createTaskDeps = $state<{ workflows: Workflow[]; projects: Project[]; skills: Skill[]; conversations: Conversation[] } | null>(null);
 
@@ -270,27 +395,29 @@
   }
 
   async function loadDiagnostics(): Promise<void> {
-    if (auth.getSnapshot().user?.role !== 'admin') {
-      diagnostics = null;
-      return;
-    }
     try {
-      diagnostics = await api.system.diagnostics();
-    } catch {
-      diagnostics = null;
+      if (auth.getSnapshot().user?.role !== 'admin') {
+        diagnostics = null;
+        return;
+      }
+      try {
+        diagnostics = await api.system.diagnostics();
+      } catch {
+        diagnostics = null;
+        return;
+      }
+    } finally {
+      diagnosticsRead = true;
     }
   }
 
   async function loadAgents(): Promise<void> {
-    agentsLoading = true;
     try {
       const items = await api.agents.listAll({ include_system: false, include_contacts: true });
       agents = items.filter((agent) => !agent.hidden && !agent.disabled && !agent.is_system);
       agentsError = null;
     } catch (caught) {
       agentsError = asApiError(caught).message || 'Could not load agents.';
-    } finally {
-      agentsLoading = false;
     }
   }
 
@@ -300,7 +427,7 @@
     } = {},
   ): Promise<void> {
     const generation = ++boardLoadGeneration;
-    const requestScopeKey = `${searchQuery}\u0000${selectedProjectId}`;
+    const requestScopeKey = selectedProjectId;
     if (waitingScopeKey !== requestScopeKey) {
       waitingScopeKey = requestScopeKey;
       waitingConversations = [];
@@ -312,8 +439,8 @@
     boardLoading = true;
     try {
       let nextBoard = await api.tasks.board({
-        limit: 5,
-        q: searchQuery || null,
+        // Deep enough to count what finished today.
+        limit: 20,
         project_id: selectedProjectId || null,
         include_progress_summary: 1,
         include_attention_actions: 1,
@@ -329,7 +456,6 @@
             limit: 100,
             include_progress_summary: 1,
             progress_limit: 100,
-            q: searchQuery || null,
             project_id: selectedProjectId || null,
             include_attention_actions: 1,
           }, { signal }),
@@ -371,7 +497,7 @@
   async function loadMoreRecentTasks(): Promise<void> {
     const done = board?.columns.done;
     if (boardLoading || !done?.has_more || !done.cursor || recentTasksLoading) return;
-    const requestScope = `${searchQuery}\u0000${selectedProjectId}`;
+    const requestScope = selectedProjectId;
     const appendTicket = recentTaskAppendGate.start();
     const appendController = appendTicket.controller;
     const requestCursor = done.cursor;
@@ -381,14 +507,13 @@
       const page = await api.tasks.boardColumn('done', {
         cursor: done.cursor,
         limit: 20,
-        q: searchQuery || null,
         project_id: selectedProjectId || null,
         include_attention_actions: 1,
       }, { signal: appendController.signal });
       if (
         appendController.signal.aborted
         || !board
-        || requestScope !== `${searchQuery}\u0000${selectedProjectId}`
+        || requestScope !== selectedProjectId
         || !recentTaskAppendGate.isCurrent(appendTicket)
       ) return;
       board = {
@@ -409,7 +534,7 @@
     } catch (caught) {
       if (
         !appendController.signal.aborted
-        && requestScope === `${searchQuery}\u0000${selectedProjectId}`
+        && requestScope === selectedProjectId
         && recentTaskAppendGate.isCurrent(appendTicket)
       ) {
         recentTasksError = asApiError(caught).message || 'Could not load more tasks.';
@@ -440,6 +565,7 @@
   }
 
   let schedulesRequest = 0;
+  let launcherRow = $state<HTMLElement | null>(null);
 
   async function loadSchedules(): Promise<void> {
     // Only the latest load may commit; an older one can settle later.
@@ -466,7 +592,7 @@
     if (append && (!conversationsHasMore || !conversationsCursor || conversationsAppendLoading)) {
       return;
     }
-    const requestScopeKey = `${searchQuery}\u0000${selectedProjectId}`;
+    const requestScopeKey = selectedProjectId;
     const metadataGeneration = ++workspaceConversationGeneration;
     const loadGeneration = append ? null : conversationProjectionGate.begin();
     if (!append) {
@@ -488,7 +614,7 @@
     if (append) conversationsAppendError = null;
     const isCurrent = () => (
       !requestController?.signal.aborted
-      && requestScopeKey === `${searchQuery}\u0000${selectedProjectId}`
+      && requestScopeKey === selectedProjectId
       && (loadGeneration === null || conversationProjectionGate.isCurrent(loadGeneration))
     );
     // Waiting has its own completion boundary; a failed or slow history read
@@ -497,13 +623,12 @@
       void api.conversations.waiting({
         contextType: 'web',
         projectId: selectedProjectId || null,
-        query: searchQuery || null,
       }, {
         signal: requestController?.signal, activity: waitingActivity,
         scope: JSON.stringify([auth.getSnapshot().user?.email, requestScopeKey]),
       }).then(items => {
         if (!isCurrent()) return;
-        waitingConversations = items.filter(isDashboardTopicConversation)
+        waitingConversations = items.filter(isHomeConversation)
           .map(item => cacheConversationMetadata(item, metadataGeneration));
         waitingLoadError = null;
         if (observeOpenUnread) void readTracker.observe(waitingConversations);
@@ -518,9 +643,8 @@
           contextType: 'web',
           includeAgentDirect: false,
           includeAttentionActions: true,
-        projectId: selectedProjectId || null,
-        query: searchQuery || null,
-        limit: 20,
+          projectId: selectedProjectId || null,
+          limit: 20,
         }, { signal: requestController?.signal }),
         Promise.all([...reconcileIds].map((conversationId) => (
           api.conversations.detail(conversationId, {
@@ -530,10 +654,10 @@
         ))),
       ]);
       if (
-        requestScopeKey !== `${searchQuery}\u0000${selectedProjectId}`
+        requestScopeKey !== selectedProjectId
         || (loadGeneration !== null && !conversationProjectionGate.isCurrent(loadGeneration))
       ) return;
-      const next = page.items.filter(isDashboardTopicConversation);
+      const next = page.items.filter(isHomeConversation);
       const canonicalNext = next.map((conversation) => (
         cacheConversationMetadata(conversation, metadataGeneration)
       ));
@@ -569,14 +693,16 @@
       );
       const retainedCursor = preserveLoadedTail ? conversationsCursor : null;
       const retainedHasMore = preserveLoadedTail ? conversationsHasMore : false;
-      conversationsCursor = repeatedCursor ? null : (retainedCursor ?? page.cursor);
-      conversationsHasMore = (retainedCursor ? retainedHasMore : page.has_more) && !repeatedCursor;
+      // A refresh must not reopen a tail already paged to its end: the first page's cursor would repeat rows.
+      const exhaustedTail = preserveLoadedTail && !conversationsHasMore && (conversations?.length ?? 0) > page.items.length;
+      conversationsCursor = repeatedCursor || exhaustedTail ? null : (retainedCursor ?? page.cursor);
+      conversationsHasMore = (retainedCursor ? retainedHasMore : page.has_more) && !repeatedCursor && !exhaustedTail;
       conversationsScopeKey = requestScopeKey;
       conversationsError = null;
       if (observeOpenUnread) void readTracker.observe([...canonicalNext, ...waitingConversations]);
     } catch (caught) {
       if (
-        requestScopeKey !== `${searchQuery}\u0000${selectedProjectId}`
+        requestScopeKey !== selectedProjectId
         || (loadGeneration !== null && !conversationProjectionGate.isCurrent(loadGeneration))
       ) return;
       if (append) {
@@ -594,52 +720,43 @@
   }
 
   function matchesDashboardConversationFilters(conversation: Conversation): boolean {
-    if (!isDashboardTopicConversation(conversation) || conversation.status !== 'active') return false;
-    if (selectedProjectId && conversation.project_id !== selectedProjectId) return false;
-    // Text search is server-owned. Previously loaded rows retain canonical
-    // membership until a later server page supersedes them.
-    return true;
+    if (!isHomeConversation(conversation) || conversation.status !== 'active') return false;
+    return !selectedProjectId || conversation.project_id === selectedProjectId;
   }
 
-  function applySearchFilters(): void {
-    const next = searchInput.trim();
-    pendingSearchReset = false;
-    if (next === searchQuery) return;
-    searchQuery = next;
-    void Promise.allSettled([loadBoard(), loadConversations({ reset: true })]);
+  // The agents' direct chats feed the agents strip (what waits for an answer, what is unread). They are
+  // not part of the paged conversation list.
+  async function loadDirectChats(): Promise<void> {
+    const generation = ++directChatsGeneration;
+    try {
+      const read = await api.conversations.backgroundWork({ includeAgentDirect: true });
+      if (generation !== directChatsGeneration) return;
+      directChats = read.agent_direct_chats ?? [];
+      // A chat that is open stays read when a reply arrives.
+      void readTracker.observe(directChats.map((chat) => chat.conversation));
+    } catch {
+      // The strip keeps its last badges; the next refresh retries.
+    }
   }
 
-  function scheduleSearch(): void {
-    if (searchDebounce) clearTimeout(searchDebounce);
-    const action = searchResetAction(searchQuery, pendingSearchReset, searchInput);
-    if (action === 'none') return;
-    if (action === 'restore') {
-      pendingSearchReset = false;
-      void loadBoard();
+  async function selectAgent(agent: Agent): Promise<void> {
+    if (effectiveWorkspaceDevice() === 'phone') {
+      await openAgentChatPage(agent);
       return;
     }
-    if (action === 'invalidate') {
-      invalidateRecentTaskAppend();
-      pendingSearchReset = true;
-    }
-    searchDebounce = setTimeout(applySearchFilters, 250);
-  }
-
-  function clearSearch(): void {
-    searchInput = '';
-    if (searchDebounce) clearTimeout(searchDebounce);
-    const action = searchResetAction(searchQuery, pendingSearchReset, searchInput);
-    if (action === 'none') return;
-    if (action === 'restore') {
-      pendingSearchReset = false;
-      void loadBoard();
+    if (useWorkspaceWindows()) {
+      const result = await workspaceManager.requestOpen({
+        kind: 'agent',
+        entityId: agent.agent_id,
+        title: agent.display_name ?? agent.name,
+        status: 'direct chat',
+        agentId: agent.agent_id,
+        canonicalHref: `/chat/new?agent=${encodeURIComponent(agent.agent_id)}`,
+      });
+      reportWorkspaceOpen(result);
       return;
     }
-    if (action === 'invalidate') {
-      invalidateRecentTaskAppend();
-      pendingSearchReset = true;
-    }
-    applySearchFilters();
+    selectedAgent = agent;
   }
 
   function changeProject(event: Event): void {
@@ -724,6 +841,10 @@
     waitingConversations = waitingConversations.map((item) => item.conversation_id === patch.conversation_id
       ? { ...item, ...patch }
       : item);
+    // The agents strip reads the direct chats: a reply, a read or a running turn shows on its avatar at once.
+    directChats = directChats.map((chat) => chat.conversation.conversation_id === patch.conversation_id
+      ? { ...chat, conversation: { ...chat.conversation, ...patch } }
+      : chat);
     const current = workspaceConversationMetadata[patch.conversation_id];
     const relevant = Boolean(
       current
@@ -778,8 +899,10 @@
     const metadataGeneration = ++workspaceConversationGeneration;
     requestedWorkspaceConversationIds.add(conversationId);
     try {
+      // The same read as the list's reconciliation of a changed chat, so the live change that triggers both
+      // sends one request.
       cacheConversationMetadata(
-        await api.conversations.detail(conversationId, { includeState: false }),
+        await api.conversations.detail(conversationId, { includeState: false, includeAttentionActions: true }),
         metadataGeneration,
       );
     } catch {
@@ -789,14 +912,11 @@
     }
   }
 
+  // A failed read keeps the last list and rejects, so a paced caller retries it.
   async function loadProjects(): Promise<void> {
     const generation = ++projectLoadGeneration;
-    try {
-      const items = await api.projects.list({ order_by_activity: true });
-      if (generation === projectLoadGeneration) projects = items;
-    } catch {
-      // Preserve the last list on transient failure; later refreshes retry.
-    }
+    const items = await api.projects.list({ order_by_activity: true });
+    if (generation === projectLoadGeneration) projects = items;
   }
 
   async function loadApps(): Promise<void> {
@@ -810,6 +930,7 @@
   }
 
   async function refreshAll(): Promise<void> {
+    refreshWork();
     await Promise.allSettled([
       loadIssues(),
       loadDiagnostics(),
@@ -819,11 +940,22 @@
       loadBoard(),
       loadSchedules(),
       loadConversations(),
+      loadDirectChats(),
     ]);
   }
 
+  // The project filter follows chat and task changes (new projects, renames, activity order), but running
+  // agents send several changes a second: read it at most twice a minute, one read at a time, and once more
+  // after the last change.
+  const projectsRefresh = new SidebarRefreshController(
+    () => loadProjects(),
+    new RefreshCooldown(),
+    30_000,
+  );
+
   function flushRealtimeLoads(batch: DashboardRealtimeBatch): void {
-    if (batch.loads.has('conversations') || batch.loads.has('tasks')) void loadProjects();
+    const owner = auth.getSnapshot().user?.email;
+    if (owner && (batch.loads.has('conversations') || batch.loads.has('tasks'))) void projectsRefresh.request(owner);
     for (const patch of batch.conversationPatches) patchConversationMetadata(patch);
     if (batch.loads.has('conversations')) {
       const changedIds = new Set([
@@ -833,6 +965,7 @@
           .map((detail) => detail.id),
       ]);
       void loadConversations({ reconcileIds: changedIds });
+      void loadDirectChats();
     }
     if (batch.loads.has('tasks')) {
       const invalidatedTaskIds = new Set(
@@ -848,7 +981,25 @@
     for (const detail of batch.modalDetails) {
       workspaceManager.invalidate(detail.kind, detail.id);
       if (detail.kind === 'conversation') void refreshWorkspaceConversation(detail.id);
+      if (detail.kind === 'task') void refreshKeptTaskOffBoard(detail.id);
     }
+  }
+
+  // A kept task the project filter keeps off the board still needs its live status on the phone's switcher.
+  // Only the newest lookup per task writes, so an older response never overwrites a newer status.
+  const keptTaskLookups = new Map<string, number>();
+  let keptTaskLookupSeq = 0;
+  async function refreshKeptTaskOffBoard(taskId: string): Promise<void> {
+    if (workspaceDevice !== 'phone' || dockTasks.some((task) => task.task_id === taskId)) return;
+    if (!workspaceManager.snapshot().some((window) => window.kind === 'task' && window.entityId === taskId)) return;
+    const generation = ++keptTaskLookupSeq;
+    keptTaskLookups.set(taskId, generation);
+    const task = await api.tasks.summary(taskId).catch(() => null);
+    // The board owns the status of a task it shows, including one it started showing during the lookup.
+    if (keptTaskLookups.get(taskId) !== generation || workspaceDevice !== 'phone'
+      || dockTasks.some((item) => item.task_id === taskId)) return;
+    const kept = workspaceManager.snapshot().find((window) => window.kind === 'task' && window.entityId === taskId);
+    if (task && kept && task.status !== kept.status) workspaceManager.updateMetadata(kept.key, { status: task.status });
   }
 
   function useWorkspaceWindows(): boolean {
@@ -874,9 +1025,48 @@
     );
   }
 
-  async function launchWorkspace(input: DashboardLaunchInput): Promise<void> {
-    if (!mounted || !useWorkspaceWindows()) throw new Error('Dashboard workspace is unavailable.');
+  // Without windows (a phone, or windows turned off) what is launched opens as a modal over the dashboard:
+  // the entity modal for a chat, task or schedule, the resource modal for a document. Closing returns here.
+  function launchModal(input: DashboardLaunchInput): 'declined' | void {
+    if (input.kind === 'artifact' || input.kind === 'deliverable') {
+      // A document being edited asks before another replaces it, like closing it does.
+      if (selectedDocument && !documentModal?.confirmClose()) return 'declined';
+      // A chat the document covers is not being read: its replies stay unread until the document closes.
+      if (selectedEntity?.kind === 'conversation') readTracker.suspend(selectedEntity.id);
+      selectedDocument = { kind: input.kind, id: input.id };
+      recordRecentItem(`/d/${input.id}`);
+    } else if (input.kind === 'conversation') void openConversation(input.id);
+    else if (input.kind === 'task') openTask(input.id);
+    else showEntity({ kind: 'schedule', id: input.id });
+  }
+
+  // The modal shows one entity. Showing another replaces it, so the chat it showed stops being tracked as
+  // open (its replies are unread again) exactly as when the modal is dismissed.
+  function showEntity(next: NonNullable<typeof selectedEntity>): void {
+    const previous = selectedEntity;
+    if (previous?.kind === 'conversation' && !(next.kind === 'conversation' && next.id === previous.id)) {
+      conversationProjectionGate.invalidate();
+      pendingConversationInitialLoads.delete(previous.id);
+      readTracker.close(previous.id);
+    }
+    selectedEntity = next;
+  }
+
+  function closeDocumentModal(): void {
+    selectedDocument = null;
+    if (selectedEntity?.kind === 'conversation') readTracker.open(selectedEntity.id);
+  }
+
+  async function launchWorkspace(input: DashboardLaunchInput): Promise<'declined' | void> {
+    if (!mounted) throw new Error('Dashboard workspace is unavailable.');
+    if (!useWorkspaceWindows()) return launchModal(input);
     if (input.kind === 'conversation') conversationProjectionGate.invalidate();
+    // An app opens its entry document, a dashboard: on an empty desktop its window starts at the full width
+    // such a document asks for instead of growing once it has loaded. The document still reports the width it
+    // wants; beside other windows the hint is not used, so a narrower entry never moves them for nothing.
+    const appEntry = input.kind === 'deliverable'
+      && new URL(input.href, location.origin).searchParams.get(APP_LAUNCH_MARKER.name) === APP_LAUNCH_MARKER.value
+      && !workspaceManager.snapshot().some((window) => !window.minimized);
     const result = await workspaceManager.requestOpen({
       kind: input.kind,
       entityId: input.id,
@@ -884,9 +1074,14 @@
       status: input.kind === 'artifact' || input.kind === 'deliverable' ? null : input.status,
       agentId: input.agent_id,
       canonicalHref: input.href,
+      wideContent: appEntry || undefined,
     });
     if (input.kind === 'conversation') {
       if (result.status === 'opened' || result.status === 'focused') readTracker.open(input.id);
+    }
+    // A document in a window is opened without navigating, so the layout never sees it.
+    if ((input.kind === 'artifact' || input.kind === 'deliverable') && (result.status === 'opened' || result.status === 'focused')) {
+      recordRecentItem(`/d/${input.id}`);
     }
     reportWorkspaceOpen(result);
   }
@@ -913,11 +1108,30 @@
       reportWorkspaceOpen(result);
       return;
     }
-    selectedEntity = { kind: 'task', id: taskId };
+    showEntity({ kind: 'task', id: taskId });
+  }
+
+  // A phone has no windows: a chat opened from the dashboard is the chat page itself (header, actions,
+  // Ongoing work, composer, keyboard), and Back returns to the dashboard.
+  function openChatPage(conversationId: string): void {
+    void goto(`/chat/${encodeURIComponent(conversationId)}`);
+  }
+
+  async function openAgentChatPage(agent: Agent): Promise<void> {
+    try {
+      const conversation = await api.conversations.resolve({ agent_id: agent.agent_id, scope: 'agent_direct' });
+      openChatPage(conversation.conversation_id);
+    } catch (caught) {
+      addToast(asApiError(caught).message || 'Could not open this agent.', 'error');
+    }
   }
 
   async function openConversation(conversationId: string): Promise<void> {
     conversationProjectionGate.invalidate();
+    if (effectiveWorkspaceDevice() === 'phone') {
+      openChatPage(conversationId);
+      return;
+    }
     if (useWorkspaceWindows()) {
       const conversation = conversations?.find((item) => item.conversation_id === conversationId);
       const result = await workspaceManager.requestOpen({
@@ -935,8 +1149,12 @@
       }
       return;
     }
+    showEntity({ kind: 'conversation', id: conversationId });
     readTracker.open(conversationId);
-    selectedEntity = { kind: 'conversation', id: conversationId };
+  }
+
+  function scheduleWindowStatus(schedule: Schedule): string | null {
+    return schedule.consecutive_errors > 0 || schedule.last_run_status === 'failed' ? 'failed' : schedule.last_run_status;
   }
 
   function openSchedule(schedule: Schedule): void {
@@ -945,16 +1163,14 @@
         kind: 'schedule',
         entityId: schedule.schedule_id,
         title: schedule.name,
-        status: schedule.consecutive_errors > 0 || schedule.last_run_status === 'failed'
-          ? 'failed'
-          : schedule.last_run_status,
+        status: scheduleWindowStatus(schedule),
         agentId: schedule.agent_id,
         canonicalHref: `/schedules/${schedule.schedule_id}`,
       });
       reportWorkspaceOpen(result);
       return;
     }
-    selectedEntity = { kind: 'schedule', id: schedule.schedule_id };
+    showEntity({ kind: 'schedule', id: schedule.schedule_id });
   }
 
   function openAttention(action: AttentionActionSummary, origin: HTMLElement): void {
@@ -982,6 +1198,23 @@
     selectedAttentionId = action.action_id;
   }
 
+  // The phone has no windows: its switcher opens a window's chat, task, schedule, request or document the
+  // way the phone opens anything from the dashboard.
+  function openWindowOnPhone(window: WorkspaceWindowState): void {
+    if (window.kind === 'agent') {
+      const agent = agents.find((item) => item.agent_id === window.entityId);
+      if (window.resolvedConversationId) void openConversation(window.resolvedConversationId);
+      else if (agent) void openAgentChatPage(agent);
+    } else if (window.kind === 'attention') {
+      selectedAttentionOrigin = null;
+      selectedAttentionFallback = null;
+      selectedAttentionTitle = window.title;
+      selectedAttentionId = window.entityId;
+    } else {
+      launchModal({ kind: window.kind, id: window.entityId, title: window.title, project_id: null, href: window.canonicalHref ?? '' });
+    }
+  }
+
   function closeAttentionDialog(): void {
     selectedAttentionId = null;
     selectedAttentionTitle = '';
@@ -999,8 +1232,13 @@
     if (element?.isConnected) element.focus({ preventScroll: true });
   }
 
+  // A change this page just made reads the work again at once; the server's frame follows for everyone else.
   async function attentionSettled(action: AttentionActionDetail): Promise<void> {
+    refreshWork();
     if (selectedAttentionId === action.action_id) closeAttentionDialog();
+    // A request settled from the phone's dialog no longer waits in a window kept from a larger screen.
+    const kept = workspaceManager.snapshot().find((window) => window.kind === 'attention' && window.entityId === action.action_id);
+    if (kept) void workspaceManager.close(kept.key);
     await Promise.allSettled([
       action.source.task_id
         ? loadBoard({
@@ -1012,10 +1250,12 @@
   }
 
   async function attentionUnavailable(): Promise<void> {
+    refreshWork();
     await Promise.allSettled([loadBoard(), loadConversations()]);
   }
 
   async function taskMutationSettled(taskId: string, changed: boolean): Promise<void> {
+    if (changed) refreshWork();
     await loadBoard({
       invalidatedTaskIds: changed ? new Set([taskId]) : new Set(),
     });
@@ -1046,30 +1286,6 @@
     void refreshWorkspaceConversation(conversationId);
   }
 
-  async function selectAgent(agent: Agent): Promise<void> {
-    if (agent.is_contact_only && agent.contact_conversation_id) {
-      await openConversation(agent.contact_conversation_id);
-      return;
-    }
-    if (useWorkspaceWindows()) {
-      const result = await workspaceManager.requestOpen({
-        kind: 'agent',
-        entityId: agent.agent_id,
-        title: agent.display_name ?? agent.name,
-        status: 'direct chat',
-        agentId: agent.agent_id,
-        canonicalHref: `/chat/new?agent=${encodeURIComponent(agent.agent_id)}`,
-      });
-      reportWorkspaceOpen(result);
-      return;
-    }
-    selectedAgent = agent;
-  }
-
-  function closeAgentModal(): void {
-    selectedAgent = null;
-  }
-
   async function ensureCreateTaskDeps(): Promise<void> {
     if (createTaskDeps) return;
     try {
@@ -1096,6 +1312,7 @@
       await api.tasks.create(form);
       showCreateTaskModal = false;
       addToast('Draft task created.', 'success');
+      refreshWork();
       await loadBoard();
     } catch (caught) {
       addToast(asApiError(caught).message || 'Could not create the task.', 'error');
@@ -1104,55 +1321,59 @@
     }
   }
 
-  function openNewChat(): void {
-    const focusedKey = workspaceManager.focusedTopVisibleKey();
-    const focused = workspaceManager.snapshot().find((window) => window.key === focusedKey);
-    const focusedAgentId = focused?.kind === 'agent' ? focused.entityId
-      : focused?.agentId ?? conversations?.find((item) => item.conversation_id === focused?.entityId)?.agent_id;
-    newChatAgentId = preferredNewChatAgentId(agents ?? [], [focusedAgentId, newChatAgentId]);
-    newChatAgentProfileId = '';
-    newChatAgentProfileMode = null;
-    newChatError = '';
-    showNewChatModal = true;
+  /** Opens the quick composer; a given `agentId` is used as chosen, else the router picks. */
+  function openNewChat(agentId?: string): void {
+    openQuickChat({ agentId, projectId: selectedProjectId || null });
   }
 
-  function closeNewChat(): void {
-    if (newChatCreating) return;
-    showNewChatModal = false;
-    newChatError = '';
-  }
-
-  async function createNewChat(): Promise<void> {
-    if (!newChatAgentId) {
-      newChatError = 'Create or activate a primary agent before starting a conversation.';
-      return;
-    }
-    newChatCreating = true;
-    newChatError = '';
-    try {
-      // An agent shared only through a project works only there.
-      const projectId = (agents ?? []).find((agent) => agent.agent_id === newChatAgentId)
-        ?.shared_via_project_ids?.[0] ?? null;
-      const conversation = await createWebConversation({
-        agentId: newChatAgentId, agentProfileId: newChatAgentProfileId, agentProfileMode: newChatAgentProfileMode,
-        projectId,
-      });
-      conversations = [conversation, ...(conversations ?? []).filter(
-        (item) => item.conversation_id !== conversation.conversation_id,
-      )];
-      showNewChatModal = false;
-      openConversation(conversation.conversation_id);
-      void loadConversations();
-    } catch (caught) {
-      newChatError = asApiError(caught).message || 'Could not start a new chat.';
-    } finally {
-      newChatCreating = false;
-    }
-  }
-
+  let firstReadStarted = false;
   $effect(() => {
-    void refreshAll();
+    const read = refreshAll();
+    if (firstReadStarted) return;
+    firstReadStarted = true;
+    if (revealed) return;
+    // Cold: every section's first read is registered by now (children run before this effect).
+    trackInitialLoad(read);
+    dashboardSettling.set(true);
+    void settleInitialLoads().then(() => {
+      revealed = true;
+      dashboardSettling.set(false);
+    });
   });
+
+  /** Keeps what is on screen as the next visit's first picture. */
+  function captureSnapshot(flush = false): void {
+    // Leaving before anything loaded must not replace a good picture with an empty one.
+    if (!snapshotOwner || (!conversations && !board && !agents.length)) return;
+    const value: HomeSnapshot = {
+      issues, diagnostics, agents, board, boardScopeKey, schedules, conversations, waitingConversations,
+      waitingScopeKey, conversationsScopeKey, conversationsCursor, conversationsHasMore, directChats, projects,
+      apps, selectedProjectId, work: get(workView).items,
+    };
+    writeSnapshot(snapshotOwner, 'home', $state.snapshot(value));
+    if (flush) flushSnapshots(snapshotOwner);
+  }
+
+  // The picture follows the page (a moment after it settles), so leaving never depends on a last-moment read.
+  $effect(() => {
+    void [issues, diagnostics, agents, board, schedules, conversations, waitingConversations, directChats, projects, apps, selectedProjectId, $workView.items];
+    const timer = setTimeout(() => captureSnapshot(), 400);
+    return () => clearTimeout(timer);
+  });
+
+  // Apps open as Rich documents: their viewer loads while the dashboard is idle, not on the click.
+  onMount(() => {
+    const supportsIdle = typeof window.requestIdleCallback === 'function';
+    const idle = supportsIdle ? window.requestIdleCallback(preloadRichViewer, { timeout: 4000 }) : window.setTimeout(preloadRichViewer, 2000);
+    return () => { if (supportsIdle) window.cancelIdleCallback(idle); else clearTimeout(idle); };
+  });
+
+  // Work cards on the dashboard open their task or chat here instead of navigating away.
+  onMount(() => setWorkItemOpener((target) => {
+    if (target.kind === 'task') openTask(target.id);
+    else void openConversation(target.id);
+    return true;
+  }));
 
   onMount(() => {
     workspaceOwner = auth.getSnapshot().user?.email ?? null;
@@ -1182,7 +1403,15 @@
     syncDevice();
     window.addEventListener('resize', syncDevice, { passive: true });
     const unsubscribe = subscribeDashboardRealtime(wsClient, flushRealtimeLoads);
+    const flushNow = () => captureSnapshot(true);
+    const hidden = () => { if (document.visibilityState === 'hidden') flushNow(); };
+    document.addEventListener('visibilitychange', hidden);
+    window.addEventListener('pagehide', flushNow);
     return () => {
+      flushNow();
+      document.removeEventListener('visibilitychange', hidden);
+      window.removeEventListener('pagehide', flushNow);
+      dashboardSettling.set(false);
       mounted = false;
       projectLoadGeneration += 1;
       boardLoadController?.abort();
@@ -1190,7 +1419,7 @@
       conversationLoadController?.abort();
       conversationAppendController?.abort();
       attentionActionTombstones.clear();
-      if (searchDebounce) clearTimeout(searchDebounce);
+      projectsRefresh.dispose();
       unsubscribe();
       window.removeEventListener('resize', syncDevice);
     };
@@ -1198,14 +1427,14 @@
 
   const signedInEmail = $derived($auth.user?.email ?? null);
   $effect(() => {
-    if (!mounted || workspaceDevice === 'phone' || !useWorkspaceWindows()) return;
+    if (!mounted) return;
     const owner = signedInEmail;
     if (!owner || owner !== workspaceOwner) return;
     return registerDashboardLauncher({
       projectId: selectedProjectId || null,
       open: async (input) => {
         if (auth.getSnapshot().user?.email !== owner) throw new Error('Dashboard owner changed.');
-        await launchWorkspace(input);
+        return launchWorkspace(input);
       },
     });
   });
@@ -1243,6 +1472,19 @@
     return () => { unsubscribePersistence(); stopProjection(); };
   });
 
+  // A phone mounts no window, so nothing refreshes the status of a task or schedule window kept from a larger
+  // screen; the switcher pill reads it, so it follows the dashboard's live task board and schedules.
+  $effect(() => {
+    if (workspaceDevice !== 'phone') return;
+    const taskStatus = new Map(dockTasks.map((task) => [task.task_id, task.status]));
+    const scheduleStatus = new Map((schedules ?? []).map((schedule) => [schedule.schedule_id, scheduleWindowStatus(schedule)]));
+    for (const window of untrack(() => workspaceManager.snapshot())) {
+      const live = window.kind === 'task' ? taskStatus.get(window.entityId)
+        : window.kind === 'schedule' ? scheduleStatus.get(window.entityId) : undefined;
+      if (live !== undefined && live !== window.status) workspaceManager.updateMetadata(window.key, { status: live });
+    }
+  });
+
   $effect(() => {
     for (const workspaceWindow of $workspaceManager) {
       const conversationId = workspaceWindow.kind === 'conversation'
@@ -1259,75 +1501,66 @@
   <title>Cognis</title>
 </svelte:head>
 
+<!--
+  Home. One column on a phone in the order of the `order-*` classes: heading, launcher, Needs you (nothing
+  when empty), agents and Apps, work summary, recent conversations, usage, starred, recently opened.
+  Two columns from lg up, where the column wrappers dissolve into the grid on a phone.
+-->
 <div
-  class="mx-auto flex w-full min-w-0 max-w-[100rem] flex-col gap-4 px-3 py-3 sm:px-5 lg:px-6 md:h-full md:min-h-0"
+  class="mx-auto grid w-full min-w-0 max-w-[100rem] grid-cols-1 content-start gap-x-6 gap-y-4 px-3 pt-4 pb-[calc(1rem+var(--workspace-dock-clearance,0px))] sm:px-5 lg:grid-cols-2 lg:gap-y-5 lg:px-6"
   data-testid="control-center"
 >
-  <div class="shrink-0">
-    <DashboardHealthStrip
-      {projects}
-      {apps}
+  <HomeHeading {apps} class="order-1 lg:col-start-1 lg:row-start-1 lg:self-end" />
+
+  <!-- Search is the command palette (⌘K); the project filter narrows the lists below. -->
+  <div class="order-2 flex min-w-0 items-center gap-2 lg:col-start-2 lg:row-start-1 lg:self-end" data-testid="dashboard-launcher-row" bind:this={launcherRow}>
+    <PaletteLauncher class="flex-1" />
+    {#if projects.length}
+      <select class="h-9 max-w-40 shrink-0 rounded-xl border border-control-border bg-canvas px-3 text-xs text-foreground" aria-label="Filter dashboard by project" value={selectedProjectId} onchange={changeProject}>
+        <option value="">All projects</option>
+        {#each projects as project (project.project_id)}
+          <option value={project.project_id}>{project.name}</option>
+        {/each}
+      </select>
+    {/if}
+  </div>
+
+  <!-- With the dock (desktop, tablet) agents and apps live in it; the phone keeps the strips. -->
+  {#if !dockShown}
+    <AgentsDock entries={agentEntries} openConversationIds={openWorkspaceConversationIds} onSelectAgent={(agent) => void selectAgent(agent)} class={`order-4 lg:order-none lg:col-start-1 lg:row-start-2 ${revealed ? '' : 'invisible'}`} />
+
+    <AppsDock {apps} class={`order-5 lg:order-none lg:col-start-2 lg:row-start-2 ${revealed ? '' : 'invisible'}`} />
+  {/if}
+
+  <div class={`contents min-w-0 lg:col-start-1 lg:flex lg:flex-col lg:gap-5 ${revealed ? '' : 'invisible'} ${dockShown ? 'lg:row-start-2' : 'lg:row-start-3'}`}>
+    <NeedsYouSection
+      class="order-3 lg:order-none"
       issues={displayedIssues}
-      loading={issuesLoading || waiting(issuesError)}
+      work={waitingItems}
+      tasks={dockTasks}
+      conversations={waitingConversations}
+      {agents}
       error={shown(issuesError)}
       onRetry={() => void refreshAll()}
       onDismiss={loadIssues}
-      onMonitorChange={() => void loadIssues()}
+      onOpenAttention={openAttention}
     />
-  </div>
-
-  <div class="flex shrink-0 items-center gap-2" data-testid="dashboard-search-filters">
-    <div class="relative min-w-0 flex-1">
-      <Search class="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-quiet" />
-      <Input
-        bind:value={searchInput}
-        find={{ dashboardPrimary: true }}
-        class="pl-9 pr-9"
-        placeholder="Search"
-        aria-label="Search tasks and conversations"
-        oninput={scheduleSearch}
-      />
-      {#if searchInput}
-        <button type="button" aria-label="Clear dashboard search" class="absolute right-2 top-1.5 rounded-lg p-1 text-quiet hover:bg-raised hover:text-strong" onclick={clearSearch}>
-          <X class="h-4 w-4" />
-        </button>
-      {/if}
-    </div>
-    <select class="h-9 max-w-48 rounded-xl border border-control-border bg-canvas px-3 text-xs text-foreground" aria-label="Filter dashboard by project" value={selectedProjectId} onchange={changeProject}>
-      <option value="">All projects</option>
-      {#each projects as project (project.project_id)}
-        <option value={project.project_id}>{project.name}</option>
-      {/each}
-    </select>
-    {#if boardLoading || conversationsLoading}<span class="sr-only" role="status">Loading search results</span>{/if}
-  </div>
-
-  <div
-    class="grid min-w-0 grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)] md:min-h-0 md:flex-1"
-    data-testid="control-center-primary-grid"
-  >
-    <TasksSection
-      {projects} {selectedProjectId} onToggleProject={toggleProjectFilter}
+    <WorkInFlightSection
+      class="order-6 lg:order-none"
+      work={$workView.items}
       {board}
       {schedules}
-      {agents}
-      loading={boardLoading || waiting(boardError)}
-      error={shown(boardError)}
-      schedulesError={shown(schedulesError)}
-      onOpenTask={openTask}
-      onOpenSchedule={openSchedule}
-      onOpenAttention={openAttention}
+      loading={!$workView.loaded || waiting($workView.error)}
+      error={shown($workView.error)}
       onNewTask={() => void openNewTask()}
-      onRetry={() => void loadBoard()}
-      onSchedulesRetry={() => void loadSchedules()}
-      recentHasMore={board?.columns.done?.has_more ?? false}
-      recentLoading={recentTasksLoading}
-      recentError={shown(recentTasksError)}
-      onLoadMoreRecent={() => void loadMoreRecentTasks()}
+      onRetry={refreshWork}
     />
+    <StarredSection class="order-9 lg:order-none" projectId={selectedProjectId} {apps} />
+  </div>
 
-    <ConversationsSection
-      {projects} {selectedProjectId} onToggleProject={toggleProjectFilter} onToggleStar={$auth.user?.role !== 'viewer' ? toggleConversationStar : undefined}
+  <div class={`contents min-w-0 lg:col-start-2 lg:flex lg:flex-col lg:gap-5 ${revealed ? '' : 'invisible'} ${dockShown ? 'lg:row-start-2' : 'lg:row-start-3'}`}>
+    <RecentConversationsSection
+      class="order-7 lg:order-none"
       {conversations}
       {waitingConversations}
       waitingError={shown(waitingLoadError)}
@@ -1335,23 +1568,20 @@
       {agents}
       loading={conversationsLoading || waiting(conversationsError)}
       error={shown(conversationsError)}
-      agentsLoading={agentsLoading || waiting(agentsError)}
-      agentsError={shown(agentsError)}
       openConversationId={selectedEntity?.kind === 'conversation' ? selectedEntity.id : null}
       openConversationIds={openWorkspaceConversationIds}
+      hasMore={conversationsHasMore}
+      loadingMore={conversationsAppendLoading}
+      loadMoreError={shown(conversationsAppendError)}
+      loadMoreStalled={Boolean(conversationsAppendError)}
       onOpenConversation={openConversation}
-      onOpenAttention={openAttention}
-      onSelectAgent={selectAgent}
-      onNewChat={openNewChat}
+      onNewChat={() => openNewChat()}
+      onLoadMore={() => void loadConversations({ append: true })}
       onRetry={() => void loadConversations()}
-      onAgentsRetry={() => void loadAgents()}
-      recentHasMore={conversationsHasMore}
-      recentLoading={conversationsAppendLoading}
-      recentError={shown(conversationsAppendError)}
-      onLoadMoreRecent={() => void loadConversations({ append: true })}
     />
+    <UsageCard class="order-8 lg:order-none" onMonitorChange={() => void loadIssues()} />
+    <RecentDocumentsRow class="order-10 lg:order-none" {apps} />
   </div>
-
 </div>
 
 {#if selectedEntity}
@@ -1380,7 +1610,17 @@
     onAttentionUnavailable={attentionUnavailable}
     onTaskMutationSettled={taskMutationSettled}
     deviceClass={effectiveWorkspaceDevice()}
+    dockLauncher={dockShown || workspaceDevice === 'phone' ? dockLauncher : null}
+    {dockTasks}
+    onPhoneOpen={openWindowOnPhone}
+    onPhoneEmptied={() => launcherRow?.querySelector<HTMLElement>('button')?.focus()}
   />
+{/if}
+
+{#if selectedDocument}
+  {#key `${selectedDocument.kind}:${selectedDocument.id}`}
+    <ResourceModal bind:this={documentModal} kind={selectedDocument.kind} ref={selectedDocument.id} onClose={closeDocumentModal} />
+  {/key}
 {/if}
 
 {#if selectedAttentionId}
@@ -1394,22 +1634,7 @@
 {/if}
 
 {#if selectedAgent}
-  <AgentQuickChatModal agent={selectedAgent} onClose={closeAgentModal} />
-{/if}
-
-{#if showNewChatModal}
-  <NewChatModal
-    {agents}
-    bind:selectedAgentId={newChatAgentId}
-    bind:selectedAgentProfileId={newChatAgentProfileId}
-    bind:selectedAgentProfileMode={newChatAgentProfileMode}
-    title="Start a new chat"
-    description="Choose the primary agent and profile for this new web conversation."
-    busy={newChatCreating}
-    error={newChatError}
-    oncancel={closeNewChat}
-    onconfirm={() => void createNewChat()}
-  />
+  <AgentQuickChatModal agent={selectedAgent} onClose={() => { selectedAgent = null; }} />
 {/if}
 
 {#if showCreateTaskModal && createTaskDeps}

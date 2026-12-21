@@ -12,6 +12,11 @@
   import { isTopOverlay, registerOverlay } from '$lib/stores/overlays';
   import ChevronLeft from 'lucide-svelte/icons/chevron-left';
   import ChevronRight from 'lucide-svelte/icons/chevron-right';
+  import ZoomIn from 'lucide-svelte/icons/zoom-in';
+  import Button from './ui/Button.svelte';
+  import ZoomOut from 'lucide-svelte/icons/zoom-out';
+  import Maximize from 'lucide-svelte/icons/maximize';
+  import MoveHorizontal from 'lucide-svelte/icons/move-horizontal';
   import AttachmentSaveButton from './AttachmentSaveButton.svelte';
   import CompactHeaderActions from './CompactHeaderActions.svelte';
   import DocumentFavoriteButton from './DocumentFavoriteButton.svelte';
@@ -48,7 +53,7 @@
     revisions?: number;
   };
 
-  let { src, alt = 'Image', filename = null, images = null, index = 0, onIndexChange = undefined, onClose } = $props<{
+  let { src, alt = 'Image', filename = null, images = null, index = 0, onIndexChange = undefined, onClose }: {
     src: string;
     alt?: string;
     filename?: string | null;
@@ -56,7 +61,7 @@
     index?: number;
     onIndexChange?: (index: number) => void;
     onClose: () => void;
-  }>();
+  } = $props();
 
   let overlayId = $state<string | null>(null);
   let currentIndex = $state(0);
@@ -64,6 +69,10 @@
   let translateX = $state(0);
   let translateY = $state(0);
   let dragging = $state(false);
+  let stage: HTMLDivElement;
+  let backdropPress = false;
+  const canZoom = $derived(!feedback?.binding || feedback.binding.mode === 'view');
+  const maxScale = 32;
 
   type Point = { x: number; y: number };
 
@@ -106,7 +115,7 @@
     const index = currentIndex;
     const generation = ++revisionGeneration;
     revisionError = '';
-    if (id === listed.artifact_id) { revisionView = null; return; }
+    if (id === listed.artifact_id) { revisionView = null; resetTransform(); return; }
     try {
       const { url } = await api.artifacts.signedUrl(id, 3600, 'download');
       if (generation === revisionGeneration && index === currentIndex) {
@@ -181,6 +190,42 @@
     translateY = 0;
   }
 
+  function zoom(next: number): void {
+    if (next <= 1) return resetTransform();
+    const target = Math.min(next, maxScale);
+    translateX *= target / scale;
+    translateY *= target / scale;
+    scale = target;
+  }
+
+  function imageSize() {
+    const image = stage.querySelector('img');
+    if (!image?.naturalWidth) return null;
+    // Layout dimensions exclude the current transform, even during a zoom transition.
+    const size = getComputedStyle(image);
+    return { width: parseFloat(size.width), height: parseFloat(size.height) };
+  }
+
+  function fitWidth(): void {
+    const size = imageSize();
+    if (!size?.width) return;
+    scale = clamp(stage.clientWidth / size.width, 1, maxScale);
+    translateX = 0;
+    translateY = Math.max(0, (size.height * scale - stage.clientHeight) / 2);
+  }
+
+  function handleWheel(event: WheelEvent): void {
+    if (!canZoom || scale <= 1 || event.ctrlKey || event.metaKey) return;
+    const size = imageSize();
+    if (!size) return;
+    event.preventDefault();
+    const x = Math.max(0, (size.width * scale - stage.clientWidth) / 2);
+    const y = Math.max(0, (size.height * scale - stage.clientHeight) / 2);
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? stage.clientHeight : 1;
+    translateX = clamp(translateX - event.deltaX * unit, -x, x);
+    translateY = clamp(translateY - event.deltaY * unit, -y, y);
+  }
+
   function navigate(delta: number): void {
     if (!canNavigate) return;
     const next = (currentIndex + delta + items.length) % items.length;
@@ -201,13 +246,15 @@
   }
 
   function handlePointerDown(event: PointerEvent): void {
-    if (feedback?.binding?.mode !== 'view' && feedback?.binding) return;
+    if (!canZoom) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
     event.preventDefault();
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
     dragging = true;
-    gestureMoved = false;
+    // Capture retargets the ensuing click to the stage even over the image.
+    backdropPress = !(event.target as Element).closest('img, [data-feedback-image-transform]');
+    gestureMoved = pointers.size > 1;
 
     if (pointers.size === 1) {
       singleStart = { x: event.clientX, y: event.clientY };
@@ -227,7 +274,7 @@
       const [first, second] = Array.from(pointers.values());
       if (!first || !second) return;
       const nextMidpoint = midpoint(first, second);
-      const nextScale = clamp(pinchStartScale * (distance(first, second) / pinchStartDistance), 1, 5);
+      const nextScale = clamp(pinchStartScale * (distance(first, second) / pinchStartDistance), 1, maxScale);
       scale = nextScale;
       translateX = pinchStartTranslateX + (nextMidpoint.x - pinchStartMidpoint.x);
       translateY = pinchStartTranslateY + (nextMidpoint.y - pinchStartMidpoint.y);
@@ -281,20 +328,18 @@
   }
 
   function handleStageClick(event: MouseEvent): void {
-    if (gestureMoved) return;
+    if (!canZoom || !backdropPress || gestureMoved) return;
     if (event.target === event.currentTarget) onClose();
   }
 
   function handleDoubleClick(event: MouseEvent): void {
-    if (feedback?.binding && feedback.binding.mode !== 'view') return;
+    if (!canZoom) return;
     event.stopPropagation();
     if (scale > 1) {
       resetTransform();
       return;
     }
-    scale = 2;
-    translateX = 0;
-    translateY = 0;
+    zoom(2);
   }
 </script>
 
@@ -376,8 +421,11 @@
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
+    bind:this={stage}
     class="app-safe-fullscreen__content flex items-center justify-center overflow-hidden rounded-[1.75rem] bg-scrim/30" data-image-stage
+    style:cursor={canZoom && scale > 1 ? dragging ? 'grabbing' : 'grab' : undefined}
     onclick={handleStageClick}
+    onwheel={handleWheel}
     onpointerdown={handlePointerDown}
     onpointermove={handlePointerMove}
     onpointerup={handlePointerUp}
@@ -397,7 +445,8 @@
     <img
       src={active.src}
       alt={active.alt ?? 'Image'}
-      class="max-h-full max-w-full select-none rounded-2xl object-contain shadow-2xl"
+      class="max-h-full max-w-full select-none object-contain shadow-2xl"
+      class:rounded-2xl={scale === 1}
       draggable="false"
       style={`transform: translate3d(${translateX}px, ${translateY}px, 0) scale(${scale}); transition: ${dragging ? 'none' : 'transform 180ms cubic-bezier(.32,.72,0,1)'};`}
       onclick={(event) => event.stopPropagation()}
@@ -428,13 +477,20 @@
     </button>
   {/if}
 
-  <div class="app-safe-fullscreen__toolbar flex justify-center sm:hidden" onclick={(event) => event.stopPropagation()}>
-    <button
-      type="button"
-      class="inline-flex min-h-11 items-center justify-center rounded-full border border-control-border bg-elevated/95 px-6 text-sm font-medium text-foreground shadow-lg backdrop-blur transition hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
-      onclick={onClose}
-    >
-      Close image
-    </button>
-  </div>
+  {#if canZoom}
+    <div class="app-safe-fullscreen__toolbar flex items-center justify-center gap-2 self-center rounded-2xl bg-elevated p-1">
+      <Button variant="ghost" size="icon-mobile" aria-label="Zoom out" title="Zoom out" disabled={scale <= 1} onclick={() => zoom(scale / 1.5)}>
+        <ZoomOut class="h-5 w-5" />
+      </Button>
+      <Button variant="ghost" size="icon-mobile" aria-label="Zoom in" title="Zoom in" disabled={scale >= maxScale} onclick={() => zoom(scale * 1.5)}>
+        <ZoomIn class="h-5 w-5" />
+      </Button>
+      <Button variant="ghost" size="icon-mobile" aria-label="Fit width" title="Fit width" onclick={fitWidth}>
+        <MoveHorizontal class="h-5 w-5" />
+      </Button>
+      <Button variant="ghost" size="icon-mobile" aria-label="Fit image" title="Fit image" disabled={scale <= 1} onclick={resetTransform}>
+        <Maximize class="h-5 w-5" />
+      </Button>
+    </div>
+  {/if}
 </div>

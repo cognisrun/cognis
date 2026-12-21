@@ -40,6 +40,16 @@ function excludePrivateFavoriteControls(mode: string): Plugin {
     name: 'cognis-standalone-private-favorites',
     enforce: 'pre',
     resolveId(source) {
+      if (offline && source === './math-engine') {
+        return fileURLToPath(new URL('./src/lib/components/rich/math-offline.ts', import.meta.url));
+      }
+      // Standalone documents are never an owner's view: no live work, realtime client or session.
+      if (/\/stores\/workItems(?:\.ts)?$/.test(source)) {
+        return fileURLToPath(new URL('./src/lib/stores/workItemsDisabled.ts', import.meta.url));
+      }
+      if (source.endsWith('/work/WorkAnchor.svelte')) {
+        return fileURLToPath(new URL('./src/lib/components/work/WorkAnchorDisabled.svelte', import.meta.url));
+      }
       if (source.endsWith('/DocumentFavoriteButton.svelte')) {
         return fileURLToPath(new URL('./src/lib/components/DocumentFavoriteButtonDisabled.svelte', import.meta.url));
       }

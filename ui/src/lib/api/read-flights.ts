@@ -2,7 +2,12 @@ export class MetadataReadInvalidatedError extends Error {
   constructor() { super('Metadata changed while the read was pending.'); }
 }
 
-export type MetadataInvalidationOwner = 'transport' | 'refresh';
+/**
+ * 'refresh': the controller queues a trailing read on realtime hints, so hints do not restart
+ * the transport. 'event': the same, and the controller also drops an answer that a later
+ * server event overtook, so this client's own mutations need not restart it either.
+ */
+export type MetadataInvalidationOwner = 'transport' | 'refresh' | 'event';
 
 /** In-flight metadata reads only: no settled values or authorization decisions. */
 type Flight = {
@@ -15,11 +20,12 @@ export class ReadFlights {
   /** Pending flights new reads no longer join; invalidation still fences them. */
   private sealed = new Set<Flight>();
 
-  invalidate(options: { preserveRefreshOwned?: boolean } = {}): void {
+  invalidate(options: { preserveRefreshOwned?: boolean; preserveEventOwned?: boolean } = {}): void {
     for (const [key, flight] of this.flights) {
       // Realtime hints queue one trailing refresh at the owning controller.
-      // Mutation/account invalidation still uses the unconditional default.
-      if (options.preserveRefreshOwned && flight.invalidationOwner === 'refresh') continue;
+      // Data and account invalidation still uses the unconditional default.
+      if (options.preserveRefreshOwned && flight.invalidationOwner !== 'transport') continue;
+      if (options.preserveEventOwned && flight.invalidationOwner === 'event') continue;
       this.flights.delete(key);
       flight.controller.abort(new MetadataReadInvalidatedError());
     }
@@ -38,7 +44,7 @@ export class ReadFlights {
    */
   seal(): void {
     for (const [key, flight] of this.flights) {
-      if (flight.invalidationOwner === 'refresh') continue;
+      if (flight.invalidationOwner !== 'transport') continue;
       this.flights.delete(key);
       this.sealed.add(flight);
     }

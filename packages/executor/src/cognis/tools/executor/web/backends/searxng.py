@@ -167,6 +167,38 @@ class SearxngBackend:
             num_results=num_results,
             options=opts,
         )
+        # A time filter excludes entire SearXNG engines, including ones
+        # that return timestamps. Keep the requested window on our side.
+        if (
+            automatic_category == "news"
+            and params.get("time_range") == "day"
+            and (results or _engine_failures(payload))
+            and not any(row.get("freshness") == "current" for row in results)
+        ):
+            news_params = {k: v for k, v in params.items() if k != "time_range"}
+            try:
+                more = await self._breaker.call(
+                    lambda: self._request_without_counting_client_errors(news_params)
+                )
+            except (CircuitBreakerError, httpx.HTTPError) as exc:
+                logger.warning("web: dated news lookup failed: %s", type(exc).__name__)
+            else:
+                if not isinstance(more, ToolResult):
+                    candidates = self._format_results(
+                        more, query=query, num_results=len(more.get("results") or []), options=opts
+                    )
+                    dated = [row for row in candidates if row.get("freshness") == "current"]
+                    if dated:
+                        seen = {row["url"] for row in dated}
+                        results = (dated + [row for row in results if row["url"] not in seen])[
+                            :num_results
+                        ]
+                        payload = {
+                            **payload,
+                            "unresponsive_engines": _merge_engine_failures(
+                                _engine_failures(payload), _engine_failures(more)
+                            ),
+                        }
         initial_payload = payload
         initial_results = results
         effective_params = params
@@ -832,8 +864,11 @@ def _freshness_label(value: Any, requested: Any) -> str:
         return "unknown"
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
-    age_days = (datetime.now(UTC) - parsed.astimezone(UTC)).days
-    limits = {"day": 2, "week": 8, "month": 32, "year": 370}
+    age = datetime.now(UTC) - parsed.astimezone(UTC)
+    if requested == "day":
+        return "current" if 0 <= age.total_seconds() <= 86400 else "stale"
+    age_days = age.days
+    limits = {"week": 8, "month": 32, "year": 370}
     limit = limits.get(str(requested or "").lower())
     if limit is None:
         return "known"

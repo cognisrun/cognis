@@ -3,7 +3,7 @@
   import type { AgentCommentReply } from '$lib/feedback/agent-replies';
   import type { FeedbackThread } from '$lib/feedback/types';
   import { feedbackApi } from '$lib/feedback/api';
-  import { documentCoordination } from '$lib/document-coordination';
+  import { documentCoordination, StaleDocumentError, type DocumentLease } from '$lib/document-coordination';
   import { getCommentWorkspace } from '$lib/feedback/comment-workspace';
   import { revealComment } from '$lib/feedback/locate-target';
   import { targetSummary } from '$lib/feedback/target-summary';
@@ -18,7 +18,10 @@
   const commentIds = $derived([...new Set(replies.map(reply => reply.commentId))].join('\n'));
   $effect(() => {
     const ids = commentIds.split('\n').filter(Boolean);
-    const lease = documentCoordination().capture();
+    let lease: DocumentLease;
+    // Without a verified account the replies stay unloaded; that is not a screen failure.
+    try { lease = documentCoordination().capture(); }
+    catch (error) { if (error instanceof StaleDocumentError) return; throw error; }
     const request = new AbortController();
     let alive = true;
     comments = {}; unavailable = []; error = '';

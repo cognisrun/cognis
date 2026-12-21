@@ -19,17 +19,17 @@
   --porcelain-light-accent-hover: 16 81 63;
   --porcelain-light-on-accent: 255 255 255;
   --porcelain-light-accent-subtle: 226 230 228;
-  --porcelain-light-success: 53 95 73;
-  --porcelain-light-success-subtle: 233 241 235;
-  --porcelain-light-warning: 118 87 36;
-  --porcelain-light-warning-subtle: 245 238 223;
-  --porcelain-light-danger: 150 61 66;
-  --porcelain-light-danger-subtle: 248 233 233;
-  --porcelain-light-info: 61 96 114;
-  --porcelain-light-info-subtle: 231 239 243;
-  --porcelain-light-violet-tone: 112 86 128;
+  --porcelain-light-success: 28 112 68;
+  --porcelain-light-success-subtle: 233 242 236;
+  --porcelain-light-warning: 138 86 12;
+  --porcelain-light-warning-subtle: 246 239 224;
+  --porcelain-light-danger: 176 50 48;
+  --porcelain-light-danger-subtle: 249 234 233;
+  --porcelain-light-info: 32 98 152;
+  --porcelain-light-info-subtle: 232 239 245;
+  --porcelain-light-violet-tone: 104 72 158;
   --porcelain-light-violet-subtle: 239 234 242;
-  --porcelain-light-cyan-tone: 60 105 112;
+  --porcelain-light-cyan-tone: 16 106 116;
   --porcelain-light-cyan-subtle: 229 240 240;
   --porcelain-dark-chrome-hex: #18191a;
   --porcelain-dark-canvas: 17 18 19;
@@ -42,25 +42,25 @@
   --porcelain-dark-foreground: 238 239 240;
   --porcelain-dark-secondary: 193 194 195;
   --porcelain-dark-muted: 162 163 164;
-  --porcelain-dark-separator: 59 60 61;
+  --porcelain-dark-separator: 48 49 50;
   --porcelain-dark-control-border: 104 105 106;
   --porcelain-dark-border-strong: 162 163 164;
   --porcelain-dark-accent: 119 190 159;
   --porcelain-dark-accent-hover: 147 209 181;
   --porcelain-dark-on-accent: 17 24 20;
   --porcelain-dark-accent-subtle: 43 48 45;
-  --porcelain-dark-success: 176 210 191;
-  --porcelain-dark-success-subtle: 38 60 48;
-  --porcelain-dark-warning: 223 206 170;
-  --porcelain-dark-warning-subtle: 62 53 38;
-  --porcelain-dark-danger: 228 182 182;
-  --porcelain-dark-danger-subtle: 66 46 48;
-  --porcelain-dark-info: 184 205 214;
-  --porcelain-dark-info-subtle: 41 60 71;
-  --porcelain-dark-violet-tone: 207 195 220;
-  --porcelain-dark-violet-subtle: 55 48 64;
-  --porcelain-dark-cyan-tone: 176 205 208;
-  --porcelain-dark-cyan-subtle: 41 61 64;
+  --porcelain-dark-success: 128 200 158;
+  --porcelain-dark-success-subtle: 35 44 39;
+  --porcelain-dark-warning: 226 186 110;
+  --porcelain-dark-warning-subtle: 46 42 35;
+  --porcelain-dark-danger: 236 140 134;
+  --porcelain-dark-danger-subtle: 48 38 39;
+  --porcelain-dark-info: 134 182 222;
+  --porcelain-dark-info-subtle: 35 40 46;
+  --porcelain-dark-violet-tone: 184 166 230;
+  --porcelain-dark-violet-subtle: 40 38 46;
+  --porcelain-dark-cyan-tone: 118 196 204;
+  --porcelain-dark-cyan-subtle: 35 42 43;
   /* Unchanged Classic category colors inherited by the approved dark preset.
      Keep them here as well for the attribute-less dark boot state. */
   --fallback-dark-pink-tone: 249 168 212;
@@ -150,7 +150,36 @@
   --color-violet-subtle: var(--porcelain-dark-violet-subtle);
   --color-cyan-tone: var(--porcelain-dark-cyan-tone);
   --color-cyan-subtle: var(--porcelain-dark-cyan-subtle);
-  --shadow-card: 0 1px 4px rgb(0 0 0 / .035);
+  --shadow-card: none;
   --shadow-surface: 0 1px 2px color-mix(in srgb, black 30%, transparent), 0 8px 24px -12px color-mix(in srgb, black 50%, transparent);
   --shadow-overlay: 0 16px 48px -16px rgb(0 0 0 / .55);
+}
+
+/* Layers separate by fill, not outlines. Status and category color marks
+   text, icons and dots; container edges stay neutral hairlines in both modes. */
+[data-theme-family='porcelain'][data-resolved-theme] {
+  --color-success-border: var(--color-separator);
+  --color-info-border: var(--color-separator);
+  --color-warning-border: var(--color-separator);
+  --color-danger-border: var(--color-separator);
+  --color-violet-border: var(--color-separator);
+  --color-cyan-border: var(--color-separator);
+  --color-pink-border: var(--color-separator);
+  --color-orange-border: var(--color-separator);
+  --color-indigo-border: var(--color-separator);
+  --color-teal-border: var(--color-separator);
+  --color-lime-border: var(--color-separator);
+  --color-purple-border: var(--color-separator);
+  --color-blue-border: var(--color-separator);
+  --color-fuchsia-border: var(--color-separator);
+  --color-pink-subtle: var(--color-inset);
+  --color-orange-subtle: var(--color-inset);
+  --color-indigo-subtle: var(--color-inset);
+  --color-teal-subtle: var(--color-inset);
+  --color-lime-subtle: var(--color-inset);
+  --color-purple-subtle: var(--color-inset);
+  --color-blue-subtle: var(--color-inset);
+  --color-fuchsia-subtle: var(--color-inset);
+  --tool-group-border: 0px;
+  --tool-group-background: transparent;
 }

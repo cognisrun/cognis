@@ -967,6 +967,9 @@ async def test_builtin_self_mutation_dispatch_escalates() -> None:
 
 def _session_factory() -> object:
     class _Session:
+        async def scalar(self, query: object) -> None:
+            return None
+
         async def commit(self) -> None:
             return None
 
@@ -5323,7 +5326,8 @@ async def test_tool_router_handles_artifact_get_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class _Session:
-        pass
+        async def scalar(self, query: object) -> None:
+            return None
 
     @asynccontextmanager
     async def session_factory() -> object:
@@ -5334,6 +5338,7 @@ async def test_tool_router_handles_artifact_get_url(
         AsyncMock(
             return_value=SimpleNamespace(
                 artifact_id="img_4",
+                lineage_id=None,
                 namespace="images",
                 object_id="img_4",
                 filename="image",
@@ -5388,7 +5393,8 @@ async def test_tool_router_handles_artifact_get_view_url_and_clamps_ttl(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class _Session:
-        pass
+        async def scalar(self, query: object) -> None:
+            return None
 
     @asynccontextmanager
     async def session_factory() -> object:
@@ -5399,6 +5405,7 @@ async def test_tool_router_handles_artifact_get_view_url_and_clamps_ttl(
         AsyncMock(
             return_value=SimpleNamespace(
                 artifact_id="html_4",
+                lineage_id=None,
                 namespace="reports",
                 object_id="html_4",
                 filename="report.html",
@@ -5453,7 +5460,8 @@ async def test_tool_router_supports_artifact_view_url_for_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class _Session:
-        pass
+        async def scalar(self, query: object) -> None:
+            return None
 
     @asynccontextmanager
     async def session_factory() -> object:
@@ -5464,6 +5472,7 @@ async def test_tool_router_supports_artifact_view_url_for_text(
         AsyncMock(
             return_value=SimpleNamespace(
                 artifact_id="txt_4",
+                lineage_id=None,
                 namespace="reports",
                 object_id="txt_4",
                 filename="report.txt",
@@ -5731,6 +5740,7 @@ async def test_tool_router_resolves_generic_artifact_value_refs_for_executor(
         AsyncMock(
             return_value=SimpleNamespace(
                 artifact_id="att_1",
+                lineage_id=None,
                 status="attached",
                 owner_email="user@example.com",
                 namespace="attachments",

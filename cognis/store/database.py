@@ -86,10 +86,12 @@ def _instrument_pool(engine: AsyncEngine) -> None:
         DB_POOL_INVALIDATIONS_TOTAL.inc()
 
 
-def create_engine(database_url: str) -> AsyncEngine:
+def create_engine(database_url: str, *, pool_size: int = 15, max_overflow: int = 0) -> AsyncEngine:
     """Create an async SQLAlchemy engine.
 
-    Configures connection pooling and SQLite-specific settings.
+    Configures connection pooling and SQLite-specific settings. ``pool_size``
+    connections stay open; up to ``max_overflow`` more serve a burst and are closed
+    when returned.
     """
     connect_args: dict[str, object] = {}
     pool_kwargs: dict[str, object] = {}
@@ -98,10 +100,10 @@ def create_engine(database_url: str) -> AsyncEngine:
         connect_args["check_same_thread"] = False
         pool_kwargs["poolclass"] = NullPool
     else:
-        # Retain the existing 15-connection cap instead of discarding burst
+        # By default keep a 15-connection cap instead of discarding burst
         # connections and repeating synchronous driver authentication.
-        pool_kwargs["pool_size"] = 15
-        pool_kwargs["max_overflow"] = 0
+        pool_kwargs["pool_size"] = pool_size
+        pool_kwargs["max_overflow"] = max_overflow
         pool_kwargs["pool_pre_ping"] = True
         if database_url.startswith("postgresql+asyncpg:"):
             connect_args["server_settings"] = {

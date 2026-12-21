@@ -196,6 +196,41 @@ async def test_metadata_http_access_ranking_and_pages(palette_app):
     assert revoked.json()["items"] == []
 
 
+async def test_project_filter_keeps_only_that_projects_readable_content(palette_app):
+    _, client, _ = palette_app
+    scoped = await client.get(
+        "/api/v1/search/palette",
+        headers={"x-user": OWNER},
+        params={"q": "command", "limit": 40, "project_id": "palette-project"},
+    )
+    assert scoped.status_code == 200, scoped.text
+    rows = scoped.json()["items"]
+    # The task and schedule belong to no project; 35 chats, the image and the report do.
+    assert len(rows) == 37
+    assert {row["kind"] for row in rows} == {"conversation", "artifact", "deliverable"}
+    assert {row["project_id"] for row in rows} == {"palette-project"}
+    unknown = await client.get(
+        "/api/v1/search/palette",
+        headers={"x-user": OWNER},
+        params={"q": "command", "project_id": "no-such-project"},
+    )
+    assert unknown.json()["items"] == []
+    # A cursor from the unscoped search is not valid inside a project.
+    first = await client.get(
+        "/api/v1/search/palette", headers={"x-user": OWNER}, params={"q": "command", "limit": 5}
+    )
+    stale = await client.get(
+        "/api/v1/search/palette",
+        headers={"x-user": OWNER},
+        params={
+            "q": "command",
+            "project_id": "palette-project",
+            "cursor": first.json()["next_cursor"],
+        },
+    )
+    assert stale.status_code == 400
+
+
 async def test_deliverable_results_carry_their_identity_icon(palette_app):
     app, client, _ = palette_app
     async with app.state.session_factory() as session:

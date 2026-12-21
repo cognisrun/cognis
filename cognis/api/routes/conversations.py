@@ -34,6 +34,9 @@ from cognis.api.conversation_summaries import conversation_list_summaries
 from cognis.api.datetimes import utc_datetime
 from cognis.api.models import (
     AgentDirectChatResponse,
+    AgentRoutingAlternative,
+    AgentRoutingRequest,
+    AgentRoutingResponse,
     BackgroundCommandDetailResponse,
     BackgroundWorkActionResponse,
     BackgroundWorkItemResponse,
@@ -66,12 +69,14 @@ from cognis.api.serializers import (
 )
 from cognis.channels.app_contact import working_contact_conversation_ids
 from cognis.core.agent_profiles import resolve_agent_profile
+from cognis.core.agent_routing import AgentRoutingError, route_agent
 from cognis.core.app_contact_access import app_contact_binding_id
 from cognis.core.attachment_utils import hydrate_attachment_ref_groups
 from cognis.core.background_work_control import BackgroundWorkActionError, BackgroundWorkControl
 from cognis.core.chat_modes import ChatMode
 from cognis.core.conversation_drivers import list_loop_work_items
 from cognis.core.conversation_goal import list_open_goal_summaries
+from cognis.core.conversation_icons import apply_manual_title_and_icon
 from cognis.core.conversation_state import snapshot_for_conversation, snapshots_for_conversations
 from cognis.core.document_chat_policy import DOCUMENT_CHAT_READ_ONLY, is_document_chat
 from cognis.core.managed_conversations import (
@@ -95,9 +100,11 @@ from cognis.core.project_access import (
 from cognis.core.step_profile_management import require_step_profile
 from cognis.core.title_policy import latest_intaris_title_from_platform_data
 from cognis.core.turn_scheduler import TurnError
+from cognis.core.work_items import WorkItemFilters, list_work_items
 from cognis.logging import get_logger
 from cognis.models.agent import AgentDefinition
 from cognis.models.session import ConversationContext, SessionEvent, SessionModel
+from cognis.models.task import work_external_of
 from cognis.store.conversation_reads import mark_shared_conversation_read
 from cognis.store.database import read_snapshot
 from cognis.store.queries import (
@@ -113,14 +120,12 @@ from cognis.store.queries import (
     get_task_by_control_conversation_id,
     get_user_ui_state_value,
     list_active_delegation_sessions,
-    list_active_tasks_by_source_conversation,
     list_agent_direct_chat_rows,
     list_conversation_context_types,
     list_conversation_sessions,
     list_conversation_todos_by_conversation,
     list_conversations,
     list_managed_conversation_links_for_targets,
-    list_open_managed_conversation_links,
     list_pending_notification_types_by_conversation,
     list_session_todos_by_session,
     list_sessions_by_ids,
@@ -165,32 +170,22 @@ async def _background_work_projection(
     *,
     user_email: str,
     generated_at: datetime,
-    scheduler_running_turn_states: Callable[[list[str]], Awaitable[dict[str, dict[str, Any]]]],
     background_shells: list[dict[str, Any]] | None = None,
 ) -> BackgroundWorkProjectionResponse:
-    managed_links = await list_open_managed_conversation_links(
-        session,
-        user_email=user_email,
-        limit=_BACKGROUND_WORK_LIMIT + 1,
-    )
+    """Chat-local work: loops, goals, commands and delegates.
+
+    Tasks and managed conversations are work items (``cognis/core/work_items.py``), which
+    own their state, so they are not repeated here.
+    """
     delegated_sessions = await list_active_delegation_sessions(
         session,
         user_email=user_email,
         limit=_BACKGROUND_WORK_LIMIT + 1,
     )
-    active_tasks = await list_active_tasks_by_source_conversation(
-        session,
-        created_by=user_email,
-        limit=_BACKGROUND_WORK_LIMIT + 1,
-    )
     candidates: list[tuple[datetime, str, Any]] = [
-        (link.updated_at or link.created_at, "managed_conversation", link) for link in managed_links
-    ]
-    candidates.extend(
         (child.updated_at or child.started_at, "delegated_session", child)
         for child in delegated_sessions
-    )
-    candidates.extend((task.updated_at or task.created_at, "task", task) for task in active_tasks)
+    ]
     open_goals = await list_open_goal_summaries(session, user_email=user_email, now=generated_at)
     candidates.extend((goal.updated_at, "goal", goal) for goal in open_goals)
     candidates.extend(
@@ -217,15 +212,10 @@ async def _background_work_projection(
     candidates.sort(key=lambda item: utc_datetime(item[0]), reverse=True)
     truncated = len(candidates) > _BACKGROUND_WORK_LIMIT
     selected = candidates[:_BACKGROUND_WORK_LIMIT]
-    managed_target_ids = [
-        item.target_conversation_id for _, kind, item in selected if kind == "managed_conversation"
-    ]
     delegated_session_ids = [
         item.session_id for _, kind, item in selected if kind == "delegated_session"
     ]
-    managed_todos = await list_conversation_todos_by_conversation(session, managed_target_ids)
     delegated_todos = await list_session_todos_by_session(session, delegated_session_ids)
-    running_turn_states = await scheduler_running_turn_states(managed_target_ids)
     items: list[BackgroundWorkItemResponse] = []
     for _, kind, item in selected:
         if kind == "loop":
@@ -271,53 +261,6 @@ async def _background_work_projection(
                 )
             )
             continue
-        if kind == "managed_conversation":
-            live_turn_state = running_turn_states.get(item.target_conversation_id)
-            live_turn_id = (
-                str(live_turn_state.get("turn_id") or "") or None
-                if live_turn_state is not None
-                else None
-            )
-            projected = project_managed_conversation_state(
-                item,
-                scheduler_active_turn_id=live_turn_id,
-            )
-            if live_turn_id:
-                background_status = "running"
-            elif projected.turn_state == "queued":
-                background_status = "queued"
-            elif projected.turn_state == "interrupted":
-                background_status = (
-                    "cancelled"
-                    if "cancel" in str(projected.last_error or "").lower()
-                    else "interrupted"
-                )
-            elif projected.turn_state == "failed" or projected.last_error:
-                background_status = "error"
-            else:
-                background_status = "active"
-            items.append(
-                BackgroundWorkItemResponse(
-                    kind="managed_conversation",
-                    work_id=item.link_id,
-                    actions=(
-                        ["stop"]
-                        if background_status == "running" and item.kind != "channel"
-                        else []
-                    ),
-                    controller_conversation_id=item.controller_conversation_id,
-                    controller_session_id=item.controller_session_id,
-                    target_conversation_id=item.target_conversation_id,
-                    title=item.title or f"Managed conversation with {item.target_agent_id}",
-                    agent_id=item.target_agent_id,
-                    agent_profile_id=item.target_agent_profile_id,
-                    status=background_status,
-                    started_at=item.created_at,
-                    updated_at=item.updated_at,
-                    todos=managed_todos.get(item.target_conversation_id, []),
-                )
-            )
-            continue
         if kind == "goal":
             items.append(
                 BackgroundWorkItemResponse(
@@ -333,26 +276,6 @@ async def _background_work_projection(
                     agent_id=item.agent_id,
                     status=item.status,
                     started_at=item.started_at,
-                    updated_at=item.updated_at,
-                )
-            )
-            continue
-        if kind == "task":
-            items.append(
-                BackgroundWorkItemResponse(
-                    kind="task",
-                    work_id=item.task_id,
-                    actions=(
-                        ["stop"] if item.status not in {"completed", "failed", "cancelled"} else []
-                    ),
-                    controller_conversation_id=item.source_ref,
-                    controller_session_id=item.source_session_id,
-                    task_id=item.task_id,
-                    title=item.title,
-                    agent_id=item.agent_id,
-                    agent_profile_id=item.agent_profile_id,
-                    status=item.status,
-                    started_at=item.started_at or item.created_at,
                     updated_at=item.updated_at,
                 )
             )
@@ -377,7 +300,7 @@ async def _background_work_projection(
     return BackgroundWorkProjectionResponse(
         items=items,
         active_count=sum(
-            item.kind in {"task", "delegated_session", "background_command"}
+            item.kind in {"delegated_session", "background_command"}
             or (item.kind == "goal" and item.status == "active")
             or item.status in {"queued", "running", "waiting", "blocked"}
             for item in items
@@ -753,8 +676,6 @@ async def sidebar_active_conversation_ids(
     background_shells: list[dict[str, Any]],
 ) -> set[str]:
     """Resolve activity using the same runtime owners as the sidebar projection."""
-    from cognis.core.managed_conversations import project_managed_conversation_state
-
     scheduler = getattr(request.app.state, "turn_scheduler", None)
     durable_running_many = getattr(scheduler, "durable_running_turn_states", None)
 
@@ -785,27 +706,28 @@ async def sidebar_active_conversation_ids(
         session,
         user_email=user_email,
         generated_at=datetime.now(UTC),
-        scheduler_running_turn_states=running_states,
         background_shells=background_shells,
     )
     for item in background.items:
-        if item.kind == "task":
-            running = item.status in {"queued", "ready", "running"}
-        elif item.kind == "managed_conversation":
-            running = item.status in {"running", "queued"}
-        else:
-            running = item.status not in {
-                "complete",
-                "completed",
-                "error",
-                "failed",
-                "cancelled",
-                "killed",
-                "interrupted",
-                "idle",
-            }
-        if running:
+        if item.status not in {
+            "complete",
+            "completed",
+            "error",
+            "failed",
+            "cancelled",
+            "killed",
+            "interrupted",
+            "idle",
+        }:
             active_ids.add(item.controller_conversation_id)
+    # Tasks and managed conversations are work items: their state has no second source.
+    live_work = await list_work_items(
+        session,
+        user_email=user_email,
+        filters=WorkItemFilters(origin_type="chat", states=("queued", "running")),
+        limit=200,
+    )
+    active_ids.update(item.origin.id for item in live_work.items if item.origin and item.origin.id)
     return active_ids.intersection(conversation_ids)
 
 
@@ -923,6 +845,9 @@ async def _conversation_page_projection(
             active_turn_states=active_turn_states,
             include_attention_actions=include_attention_actions,
         )
+    icon_backfill = getattr(request.app.state, "conversation_icon_backfill", None)
+    if icon_backfill is not None:
+        icon_backfill.request_displayed(user_email, page_rows)
     next_cursor = (
         encode_cursor({"id": items[-1].conversation_id, "scope": cursor_scope})
         if has_more and items
@@ -1431,24 +1356,10 @@ async def _request_background_work(
     generated_at: datetime,
     background_shells: list[dict[str, Any]],
 ) -> BackgroundWorkProjectionResponse:
-    scheduler = request.app.state.turn_scheduler
-    durable_running_many = getattr(scheduler, "durable_running_turn_states", None)
-
-    async def running_states(conversation_ids: list[str]) -> dict[str, dict[str, Any]]:
-        if callable(durable_running_many):
-            result = await durable_running_many(conversation_ids, session=session)
-            return result if isinstance(result, dict) else {}
-        return {
-            conversation_id: state
-            for conversation_id in conversation_ids
-            if (state := scheduler.running_turn_state(conversation_id)) is not None
-        }
-
     return await _background_work_projection(
         session,
         user_email=user_email,
         generated_at=generated_at,
-        scheduler_running_turn_states=running_states,
         background_shells=background_shells,
     )
 
@@ -1842,6 +1753,43 @@ async def open_conversation(
     )
 
 
+@router.post("/route", response_model=AgentRoutingResponse)
+async def route_conversation_agent(
+    request: Request,
+    payload: AgentRoutingRequest,
+) -> AgentRoutingResponse:
+    """Suggest the best-fitting primary agent for a new conversation's first message.
+
+    Read-only: nothing is created and sending never re-routes. Uses the startup
+    profile-selection classifier gate; the default agent wins unless another agent is
+    sufficiently confident.
+    """
+    user = require_current_user(request)
+    if not await request.app.state.agent_routing_rate_limiter.allow(
+        user_key=user.email, path=request.url.path, method=request.method
+    ):
+        raise api_exception(429, "rate_limited", "Too many routing requests; wait a moment")
+    try:
+        decision = await route_agent(
+            request.app.state.providers.llm,
+            request.app.state.session_factory,
+            user_email=user.email,
+            text=payload.text,
+            project_id=payload.project_id,
+        )
+    except AgentRoutingError as exc:
+        raise api_exception(exc.status_code, exc.code, str(exc)) from exc
+    return AgentRoutingResponse(
+        agent_id=decision.agent_id,
+        confidence=decision.confidence,
+        reason=decision.reason,
+        alternatives=[
+            AgentRoutingAlternative(agent_id=agent_id, confidence=score)
+            for agent_id, score in decision.alternatives
+        ],
+    )
+
+
 @router.post("/resolve", response_model=ConversationResponse)
 async def resolve_conversation(
     request: Request,
@@ -2138,9 +2086,12 @@ async def update_conversation(
             await manager.archive_conversation(conversation_id)
         elif payload.archived is False and row.status == "archived":
             row.status = "active"
-        if payload.title is not None:
-            row.title = payload.title
-            row.title_source = "manual" if payload.title.strip() else "unset"
+        apply_manual_title_and_icon(
+            row,
+            title=payload.title,
+            set_icon="icon" in payload.model_fields_set,
+            icon=payload.icon,
+        )
         if "project_id" in payload.model_fields_set and payload.project_id != row.project_id:
             # Project and visibility apply together so documents move only once.
             await _apply_conversation_project_change(
@@ -2983,6 +2934,7 @@ async def managed_conversation_fork(
             target_conversation_id=new_conversation.conversation_id,
             target_session_id=new_session.session_id,
             title=fork_title,
+            external=work_external_of(link),
         )
         await update_conversation_context_data(
             session,

@@ -14,25 +14,28 @@ describe('main composer optimistic visual-mode projection', () => {
     it(`projects ${String(submitted)} with ${inherited} inheritance consistently`, () => {
       // Execute the actual caller's synchronous projection block, with the
       // production mode/patch owners. No duplicate mode-selection algorithm.
-      const scope = source.indexOf('if (!isSlashCommand && canProjectSubmission())');
+      // The shared composer hands each submission to the page here.
+      const scope = source.indexOf('function followComposerSubmission(');
       const start = source.indexOf('awaitingAssistantStart = true;', scope);
-      const end = source.indexOf('\n      }', start);
+      const end = source.indexOf('\n  }', start);
       expect(scope).toBeGreaterThan(-1);
       expect(start).toBeGreaterThan(scope);
       expect(end).toBeGreaterThan(start);
       const patch = vi.fn();
       const run = new Function(
-        'optimisticTurnMode', 'persistentChatMode', 'normalizeChatModeTone',
+        'submitted', 'persistentChatMode', 'normalizeChatModeTone',
         'optimisticConversationTurnPatch', 'patchConversationInList',
         `let awaitingAssistantStart = false, turnInProgress = false, activeTurnChatMode;
-         const sendConversationId = 'synthetic-mode-projection';
+         const conversationId = 'synthetic-mode-projection';
          ${source.slice(start, end)}
-         return { activeTurnChatMode, awaitingAssistantStart, turnInProgress, optimisticTurnMode };`,
+         return { activeTurnChatMode, awaitingAssistantStart, turnInProgress };`,
       );
-      const result = run(submitted, inherited, normalizeChatModeTone, optimisticConversationTurnPatch, patch);
+      const result = run(
+        { kind: 'message', chatMode: submitted }, inherited, normalizeChatModeTone,
+        optimisticConversationTurnPatch, patch,
+      );
       expect(result).toEqual({
-        activeTurnChatMode: expected, awaitingAssistantStart: true,
-        turnInProgress: true, optimisticTurnMode: submitted,
+        activeTurnChatMode: expected, awaitingAssistantStart: true, turnInProgress: true,
       });
       expect(patch).toHaveBeenCalledExactlyOnceWith(
         'synthetic-mode-projection',

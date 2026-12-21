@@ -19,7 +19,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Any, cast
+from typing import Any, Protocol, cast
 from zoneinfo import ZoneInfo
 
 from croniter import croniter
@@ -28,6 +28,7 @@ from sqlalchemy.exc import IntegrityError
 from cognis.core.cluster_signals import ClusterSignalKind
 from cognis.core.content_access import system_reads
 from cognis.core.events import Event, EventBus, EventType
+from cognis.core.packages.ownership import app_owner
 from cognis.core.schedule_precheck import (
     PrecheckError,
     PrecheckIdle,
@@ -41,7 +42,7 @@ from cognis.core.workflow_management import (
 from cognis.core.workflow_registry import WorkflowRegistry
 from cognis.core.workflow_step_scope import GRANTING_ORIGINS
 from cognis.logging import get_logger
-from cognis.models.task import TaskDelivery, TaskModel, TaskStatus
+from cognis.models.task import TaskDelivery, TaskModel, TaskStatus, WorkOrigin
 from cognis.models.workflow import CompletionDeliveryPolicy, WorkflowState
 from cognis.store.coordination import DatabaseLeaseStore, database_now
 from cognis.store.queries import (
@@ -59,6 +60,7 @@ from cognis.store.queries import (
 from cognis.store.schedule_fires import (
     ScheduleFireStore,
     schedule_fire_id,
+    schedule_lease_key,
     schedule_trigger_context,
 )
 
@@ -91,6 +93,26 @@ class _PrecheckDispatch:
     next_wake_at: datetime | None = None
 
 
+class ScheduleFailureFollowUp(Protocol):
+    """Hands a schedule failure without a task outcome to the schedule's agent.
+
+    ``task`` carries the delivery of the task the failed fire would create.
+    Implemented by ``WorkflowEngine.request_schedule_failure_follow_up``.
+    """
+
+    async def __call__(
+        self,
+        task: TaskModel,
+        *,
+        schedule_id: str,
+        schedule_name: str,
+        occurrence: str,
+        error: str,
+        disabled: bool,
+        retry_at: datetime | None,
+    ) -> None: ...
+
+
 def _safe_schedule_error(value: object) -> str:
     """Return a bounded single-line schedule error without traceback content."""
     text = str(value or "Scheduled run failed").splitlines()[0].strip()
@@ -120,6 +142,7 @@ class Scheduler:
         notification_service: Any | None = None,
         precheck_runner: PrecheckRunner | None = None,
         workflow_registry: WorkflowRegistry | None = None,
+        failure_follow_up: ScheduleFailureFollowUp | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._task_queue = task_queue
@@ -142,6 +165,7 @@ class Scheduler:
         self._manual_triggers: dict[str, asyncio.Task[str | None]] = {}
         self._precheck_runner = precheck_runner
         self._workflow_registry = workflow_registry
+        self._failure_follow_up = failure_follow_up
         # Precheck fires run apart from the timer, one per schedule, so a long
         # executor check never delays other schedules.
         self._precheck_fires: dict[str, asyncio.Task[str | None]] = {}
@@ -389,7 +413,7 @@ class Scheduler:
     async def _trigger_now_owned(self, schedule_id: str) -> str | None:
         """Own one coalesced manual trigger for this controller."""
         lease = await self._lease_store.acquire(
-            f"schedule:{schedule_id}",
+            schedule_lease_key(schedule_id),
             self._controller_owner_id,
             ttl_seconds=60,
         )
@@ -499,7 +523,7 @@ class Scheduler:
             return await self._fire_schedule_uncoordinated(schedule_id)
 
         lease = await self._lease_store.acquire(
-            f"schedule:{schedule_id}",
+            schedule_lease_key(schedule_id),
             self._controller_owner_id,
             ttl_seconds=60,
         )
@@ -582,24 +606,22 @@ class Scheduler:
             if claim.replaced_paused_task_ids:
                 disabled_reason = str(sched.disabled_reason or "")
                 auto_disabled = disabled_reason.startswith("auto_consecutive_failures:")
-                await self._event_bus.publish(
-                    Event(
-                        type=(
-                            EventType.SCHEDULE_DISABLED
-                            if auto_disabled
-                            else EventType.SCHEDULE_ERROR
-                        ),
-                        data={
-                            "schedule_id": schedule_id,
-                            "consecutive_errors": int(sched.consecutive_errors or 0),
-                            "created_by": sched.created_by,
-                            "agent_id": sched.agent_id,
-                            "schedule_name": sched.name,
-                            "task_id": claim.replaced_paused_task_ids[-1],
-                            "error": ("Replaced at the next scheduled firing while still paused."),
-                            **({"reason": disabled_reason} if auto_disabled else {}),
-                        },
-                    )
+                # The replaced task never reaches its own result delivery.
+                await self._publish_schedule_failure(
+                    sched,
+                    EventType.SCHEDULE_DISABLED if auto_disabled else EventType.SCHEDULE_ERROR,
+                    {
+                        "schedule_id": schedule_id,
+                        "consecutive_errors": int(sched.consecutive_errors or 0),
+                        "created_by": sched.created_by,
+                        "agent_id": sched.agent_id,
+                        "schedule_name": sched.name,
+                        "task_id": claim.replaced_paused_task_ids[-1],
+                        "error": ("Replaced at the next scheduled firing while still paused."),
+                        **({"reason": disabled_reason} if auto_disabled else {}),
+                    },
+                    claim=claim,
+                    occurrence=claim.replaced_paused_task_ids[-1],
                 )
             if claim.replaced_paused_task_ids:
                 async with self._db_session() as db:
@@ -682,37 +704,31 @@ class Scheduler:
                 disabled = errors >= self._max_consecutive_errors
                 backoff = self._compute_backoff_delay(errors)
                 failure_reason = f"auto_consecutive_failures:{errors}" if disabled else None
+                retry_at = None if disabled else datetime.now(UTC) + timedelta(seconds=backoff)
                 settled = await self._fire_store.mark_failed(
                     claim=claim,
                     lease=lease,
                     error=f"{type(exc).__name__}: {exc}",
-                    next_fire_at=(
-                        None if disabled else datetime.now(UTC) + timedelta(seconds=backoff)
-                    ),
+                    next_fire_at=retry_at,
                     consecutive_errors=errors,
                     disabled_reason=failure_reason,
                 )
                 if settled:
-                    await self._event_bus.publish(
-                        Event(
-                            type=(
-                                EventType.SCHEDULE_DISABLED
-                                if disabled
-                                else EventType.SCHEDULE_ERROR
-                            ),
-                            data={
-                                "schedule_id": schedule_id,
-                                "consecutive_errors": errors,
-                                "next_retry_seconds": backoff,
-                                "created_by": sched.created_by,
-                                "agent_id": sched.agent_id,
-                                "schedule_name": sched.name,
-                                "error": f"{type(exc).__name__}: {exc}",
-                                **(
-                                    {"reason": failure_reason} if failure_reason is not None else {}
-                                ),
-                            },
-                        )
+                    await self._publish_schedule_failure(
+                        sched,
+                        EventType.SCHEDULE_DISABLED if disabled else EventType.SCHEDULE_ERROR,
+                        {
+                            "schedule_id": schedule_id,
+                            "consecutive_errors": errors,
+                            "next_retry_seconds": backoff,
+                            "created_by": sched.created_by,
+                            "agent_id": sched.agent_id,
+                            "schedule_name": sched.name,
+                            "error": f"{type(exc).__name__}: {exc}",
+                            **({"reason": failure_reason} if failure_reason is not None else {}),
+                        },
+                        claim=claim,
+                        retry_at=retry_at,
                     )
             logger.exception("Schedule %s durable fire failed", schedule_id)
             return None
@@ -733,11 +749,26 @@ class Scheduler:
                 lease_lost.set()
                 return
 
+    async def _work_origin(self, schedule_id: str) -> WorkOrigin:
+        """An installed app's schedule runs the app's work; any other schedule its own."""
+        async with self._db_session() as db:
+            owner = await app_owner(db, ("schedule",), schedule_id)
+        if owner is not None:
+            return WorkOrigin(type="app", id=owner.configuration_id)
+        return WorkOrigin(type="schedule", id=schedule_id)
+
     @staticmethod
-    def _task_fields(sched: Any) -> dict[str, Any]:
+    def _task_delivery(sched: Any) -> TaskDelivery:
+        """Where results of the tasks this schedule creates go."""
+        delivery_raw = dict(sched.task_template or {}).get("delivery")
+        if isinstance(delivery_raw, dict):
+            return TaskDelivery(**delivery_raw)
+        return TaskDelivery(mode="preferred_channel")
+
+    @classmethod
+    def _task_fields(cls, sched: Any) -> dict[str, Any]:
         """Fields of the task a fire of this schedule creates."""
         template: dict[str, Any] = dict(sched.task_template)
-        delivery_raw = template.get("delivery")
         session_policy = template.get("session_policy")
         return {
             "created_by": sched.created_by,
@@ -750,11 +781,7 @@ class Scheduler:
             "priority": int(template.get("priority", 0)),
             "source_type": "scheduler",
             "source_ref": sched.schedule_id,
-            "delivery": (
-                TaskDelivery(**delivery_raw)
-                if isinstance(delivery_raw, dict)
-                else TaskDelivery(mode="preferred_channel")
-            ),
+            "delivery": cls._task_delivery(sched),
             "completion_delivery": CompletionDeliveryPolicy(
                 completion_mode_family=getattr(sched, "completion_mode_family", "default"),
                 allow_silent_completion=bool(getattr(sched, "allow_silent_completion", False)),
@@ -814,6 +841,7 @@ class Scheduler:
                 scheduled_for=scheduled_fire_at,
                 status=status,
                 workflow_state=workflow_state,
+                origin=await self._work_origin(sched.schedule_id),
             )
         except BaseException:
             if created_workflow_id is not None:
@@ -998,6 +1026,64 @@ class Scheduler:
             return None
         return _PrecheckDispatch(outcome.workflow_state, outcome.next_wake_at)
 
+    async def _publish_schedule_failure(
+        self,
+        sched: Any,
+        event_type: EventType,
+        data: dict[str, Any],
+        *,
+        claim: Any | None = None,
+        occurrence: str | None = None,
+        retry_at: datetime | None = None,
+    ) -> None:
+        """Report a schedule failure under the schedule's completion policy.
+
+        Like a failed task: only a policy that delivers a failed outcome
+        directly alerts the owner (push and channel message read
+        ``completion_mode``); otherwise the schedule's agent handles it in a
+        turn. A failed task's own delivery already asks for that turn, so only
+        a fire's ``claim`` whose task does not exist hands the failure over,
+        through the delivery that task would have.
+        """
+        mode = CompletionDeliveryPolicy(
+            completion_mode_family=getattr(sched, "completion_mode_family", "default")
+        ).mode_for_outcome(succeeded=False)
+        await self._event_bus.publish(
+            Event(type=event_type, data={**data, "completion_mode": mode})
+        )
+        if mode == "direct" or claim is None or self._failure_follow_up is None:
+            return
+        try:
+            async with self._db_session() as db:
+                if await get_task(db, claim.task_id) is not None:
+                    return
+            # Only what selects the conversation: a template field that broke
+            # the dispatch must not also stop its report.
+            recipient = TaskModel(
+                task_id=claim.task_id,
+                title=sched.name,
+                created_by=sched.created_by,
+                agent_id=sched.agent_id,
+                source_type="scheduler",
+                source_ref=sched.schedule_id,
+                delivery=self._task_delivery(sched),
+            )
+            await self._failure_follow_up(
+                recipient,
+                schedule_id=sched.schedule_id,
+                schedule_name=sched.name,
+                occurrence=occurrence or claim.fire_id,
+                error=str(data.get("error") or ""),
+                disabled=event_type == EventType.SCHEDULE_DISABLED,
+                retry_at=retry_at,
+            )
+        except Exception:
+            # Isolated like the event subscribers: reporting a failure never
+            # changes how the fire settled.
+            logger.exception(
+                "Schedule %s failure could not be handed to its agent", sched.schedule_id
+            )
+
     @staticmethod
     def _precheck_bypass_reason(sched: Any) -> str | None:
         """Why a precheck schedule's fire creates its task without a precheck, if it does."""
@@ -1023,31 +1109,33 @@ class Scheduler:
             claim.fire_id,
             errors,
         )
+        retry_at = None if disabled else datetime.now(UTC) + timedelta(seconds=backoff)
         settled = await self._fire_store.settle_precheck_failed(
             claim=claim,
             lease=lease,
             error=message,
-            next_fire_at=None if disabled else datetime.now(UTC) + timedelta(seconds=backoff),
+            next_fire_at=retry_at,
             check_errors=errors,
             disabled_reason=reason,
         )
         if not settled:
             return
         self._schedule_advanced(sched.schedule_id)
-        await self._event_bus.publish(
-            Event(
-                type=EventType.SCHEDULE_DISABLED if disabled else EventType.SCHEDULE_ERROR,
-                data={
-                    "schedule_id": sched.schedule_id,
-                    "consecutive_errors": errors,
-                    "next_retry_seconds": backoff,
-                    "created_by": sched.created_by,
-                    "agent_id": sched.agent_id,
-                    "schedule_name": sched.name,
-                    "error": message,
-                    **({"reason": reason} if reason is not None else {}),
-                },
-            )
+        await self._publish_schedule_failure(
+            sched,
+            EventType.SCHEDULE_DISABLED if disabled else EventType.SCHEDULE_ERROR,
+            {
+                "schedule_id": sched.schedule_id,
+                "consecutive_errors": errors,
+                "next_retry_seconds": backoff,
+                "created_by": sched.created_by,
+                "agent_id": sched.agent_id,
+                "schedule_name": sched.name,
+                "error": message,
+                **({"reason": reason} if reason is not None else {}),
+            },
+            claim=claim,
+            retry_at=retry_at,
         )
 
     async def _advance_claimed_fire(
@@ -1187,6 +1275,7 @@ class Scheduler:
                 working_directory=working_directory,
                 vars=task_vars,
                 scheduled_for=now,
+                origin=await self._work_origin(schedule_id),
             )
             created_task_id = task.task_id
 
@@ -1263,33 +1352,31 @@ class Scheduler:
                     schedule_id,
                     errors,
                 )
-                await self._event_bus.publish(
-                    Event(
-                        type=EventType.SCHEDULE_DISABLED,
-                        data={
-                            "schedule_id": schedule_id,
-                            "reason": f"auto_consecutive_failures:{errors}",
-                            "created_by": sched.created_by,
-                            "agent_id": sched.agent_id,
-                            "schedule_name": sched.name,
-                            "error": f"{type(exc).__name__}: {exc}",
-                        },
-                    )
+                await self._publish_schedule_failure(
+                    sched,
+                    EventType.SCHEDULE_DISABLED,
+                    {
+                        "schedule_id": schedule_id,
+                        "reason": f"auto_consecutive_failures:{errors}",
+                        "created_by": sched.created_by,
+                        "agent_id": sched.agent_id,
+                        "schedule_name": sched.name,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
                 )
             else:
-                await self._event_bus.publish(
-                    Event(
-                        type=EventType.SCHEDULE_ERROR,
-                        data={
-                            "schedule_id": schedule_id,
-                            "consecutive_errors": errors,
-                            "next_retry_seconds": backoff,
-                            "created_by": sched.created_by,
-                            "agent_id": sched.agent_id,
-                            "schedule_name": sched.name,
-                            "error": f"{type(exc).__name__}: {exc}",
-                        },
-                    )
+                await self._publish_schedule_failure(
+                    sched,
+                    EventType.SCHEDULE_ERROR,
+                    {
+                        "schedule_id": schedule_id,
+                        "consecutive_errors": errors,
+                        "next_retry_seconds": backoff,
+                        "created_by": sched.created_by,
+                        "agent_id": sched.agent_id,
+                        "schedule_name": sched.name,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
                 )
             return None
 
@@ -1362,22 +1449,20 @@ class Scheduler:
                     error=task.result_summary or f"Task {status}",
                 )
                 return
-            await self._event_bus.publish(
-                Event(
-                    type=(
-                        EventType.SCHEDULE_DISABLED if auto_disabled else EventType.SCHEDULE_ERROR
-                    ),
-                    data={
-                        "schedule_id": projection["schedule_id"],
-                        "consecutive_errors": projection["errors"],
-                        "task_id": task_id,
-                        "created_by": projection["created_by"],
-                        "agent_id": projection["agent_id"],
-                        "schedule_name": projection["schedule_name"],
-                        "error": task.result_summary or f"Task {status}",
-                        **({"reason": disabled_reason} if disabled_reason else {}),
-                    },
-                )
+            # The task's own result delivery already reported this failure.
+            await self._publish_schedule_failure(
+                sched,
+                EventType.SCHEDULE_DISABLED if auto_disabled else EventType.SCHEDULE_ERROR,
+                {
+                    "schedule_id": projection["schedule_id"],
+                    "consecutive_errors": projection["errors"],
+                    "task_id": task_id,
+                    "created_by": projection["created_by"],
+                    "agent_id": projection["agent_id"],
+                    "schedule_name": projection["schedule_name"],
+                    "error": task.result_summary or f"Task {status}",
+                    **({"reason": disabled_reason} if disabled_reason else {}),
+                },
             )
             return
         if status not in {"completed", "failed", "cancelled"}:
@@ -1435,19 +1520,19 @@ class Scheduler:
                 schedule_id,
                 task_id,
             )
-            await self._event_bus.publish(
-                Event(
-                    type=EventType.SCHEDULE_DISABLED,
-                    data={
-                        "schedule_id": schedule_id,
-                        "reason": disabled_reason,
-                        "created_by": sched.created_by,
-                        "agent_id": sched.agent_id,
-                        "schedule_name": sched.name,
-                        "task_id": task_id,
-                        "error": task.result_summary,
-                    },
-                )
+            # The task's own result delivery already reported this failure.
+            await self._publish_schedule_failure(
+                sched,
+                EventType.SCHEDULE_DISABLED,
+                {
+                    "schedule_id": schedule_id,
+                    "reason": disabled_reason,
+                    "created_by": sched.created_by,
+                    "agent_id": sched.agent_id,
+                    "schedule_name": sched.name,
+                    "task_id": task_id,
+                    "error": task.result_summary,
+                },
             )
             return
         if projection["auto_disabled_state"]:
@@ -1458,20 +1543,19 @@ class Scheduler:
             )
             return
 
-        await self._event_bus.publish(
-            Event(
-                type=EventType.SCHEDULE_ERROR,
-                data={
-                    "schedule_id": schedule_id,
-                    "consecutive_errors": errors,
-                    "next_retry_seconds": backoff,
-                    "created_by": sched.created_by,
-                    "agent_id": sched.agent_id,
-                    "schedule_name": sched.name,
-                    "task_id": task_id,
-                    "error": task.result_summary,
-                },
-            )
+        await self._publish_schedule_failure(
+            sched,
+            EventType.SCHEDULE_ERROR,
+            {
+                "schedule_id": schedule_id,
+                "consecutive_errors": errors,
+                "next_retry_seconds": backoff,
+                "created_by": sched.created_by,
+                "agent_id": sched.agent_id,
+                "schedule_name": sched.name,
+                "task_id": task_id,
+                "error": task.result_summary,
+            },
         )
 
     async def _update_auto_disabled_schedule_action(
@@ -1716,7 +1800,7 @@ class Scheduler:
     async def _skip_missed_backlog(self, schedule_id: str, now: datetime) -> bool | None:
         """CAS an overdue recurring schedule to its first future occurrence."""
         lease = await self._lease_store.acquire(
-            f"schedule:{schedule_id}",
+            schedule_lease_key(schedule_id),
             self._controller_owner_id,
             ttl_seconds=60,
         )

@@ -33,7 +33,7 @@ def _cold_release_cache() -> None:
     releases._cache.clear()
 
 
-async def upload_as_agent(env: Any, data: bytes) -> str:
+async def upload_as_agent(env: Any, data: bytes, supersedes: str | None = None) -> str:
     record, _ = await write_artifact_document(
         session_factory=env.factory,
         artifact_store=env.store,
@@ -43,6 +43,7 @@ async def upload_as_agent(env: Any, data: bytes) -> str:
         mime_type="application/zip",
         kind="file",
         purpose="user_artifact",
+        supersedes=supersedes,
     )
     return str(record.artifact_id)
 
@@ -97,24 +98,21 @@ async def test_agent_publishes_installs_sets_up_and_updates_in_the_owners_chat(
         )
         assert applied["status"] == "applied"
 
+        # The app's next version comes from its source: an edited copy is imported.
         second = await upload_as_agent(
             env, notes_release(tmp_path, "1.1.0", hosts=["api.example.org"])
         )
         assert (await tools["package_publish"]({"archive_artifact_id": second}, OWNER_CHAT))[
-            "published"
-        ] is True
-        pending = await tools["package_update"](
-            {"package_id": PACKAGE_ID, "version": "1.1.0"}, OWNER_CHAT
+            "error"
+        ] == "source_elsewhere"
+        released = await tools["package_release"](
+            {"package_id": PACKAGE_ID, "source_artifact_id": second}, OWNER_CHAT
         )
-        assert pending["changes"] == [
-            {
-                "audience": "user",
-                "project_id": None,
-                "version": "1.0.0",
-                "pending_version": "1.1.0",
-                "outcome": "pending",
-            }
-        ]
+        assert (released["version"], released["waiting_for_ok"], released["plans"]) == (
+            "1.1.0",
+            True,
+            [],
+        )
         accepted = await tools["package_update"](
             {
                 "package_id": PACKAGE_ID,
@@ -183,10 +181,12 @@ async def test_package_get_of_a_setup_reports_the_release_on_offer(tmp_path: Pat
             "waiting_for_ok": False,
         }
 
-        newer = await upload_as_agent(
-            env, notes_release(tmp_path, "1.1.0", hosts=["api.example.org"])
+        # A release without new capabilities moves the person's copy; the setup is offered it.
+        newer = await upload_as_agent(env, notes_release(tmp_path, "1.1.0", extra_vars={"a": 1}))
+        released = await tools["package_release"](
+            {"package_id": PACKAGE_ID, "source_artifact_id": newer}, OWNER_CHAT
         )
-        await tools["package_publish"]({"archive_artifact_id": newer}, OWNER_CHAT)
+        assert released["waiting_for_ok"] is False
         offered = await tools["package_get"](read, OWNER_CHAT)
         assert offered["update"] == {
             "installed_version": "1.0.0",
@@ -195,13 +195,19 @@ async def test_package_get_of_a_setup_reports_the_release_on_offer(tmp_path: Pat
             "waiting_for_ok": False,
         }
 
-        # New network access needs the person's OK before the audience moves to 1.1.0.
-        await tools["package_update"]({"package_id": PACKAGE_ID, "version": "1.1.0"}, OWNER_CHAT)
+        # New network access needs the person's OK before the audience moves to 1.2.0.
+        network = await upload_as_agent(
+            env, notes_release(tmp_path, "1.2.0", hosts=["api.example.org"])
+        )
+        released = await tools["package_release"](
+            {"package_id": PACKAGE_ID, "source_artifact_id": network}, OWNER_CHAT
+        )
+        assert released["waiting_for_ok"] is True
         waiting = await tools["package_get"](read, OWNER_CHAT)
         assert waiting["update"] == {
             "installed_version": "1.0.0",
             "available": True,
-            "offered_version": "1.1.0",
+            "offered_version": "1.2.0",
             "waiting_for_ok": True,
         }
 
@@ -213,8 +219,10 @@ async def test_package_apply_tells_changed_operations_from_untouched_ones(
         tools = handlers_for(env)
         configuration_id = await set_up_notes_1_0_0(env, tools, tmp_path)
         newer = await upload_as_agent(env, notes_release(tmp_path, "1.1.0", extra_vars={"a": 1}))
-        await tools["package_publish"]({"archive_artifact_id": newer}, OWNER_CHAT)
-        await tools["package_update"]({"package_id": PACKAGE_ID, "version": "1.1.0"}, OWNER_CHAT)
+        released = await tools["package_release"](
+            {"package_id": PACKAGE_ID, "source_artifact_id": newer}, OWNER_CHAT
+        )
+        assert released["waiting_for_ok"] is False and released["plans"]
         planned = await tools["package_plan"](
             {
                 "package_id": PACKAGE_ID,
@@ -240,12 +248,25 @@ async def test_package_apply_tells_changed_operations_from_untouched_ones(
 async def test_an_agent_composed_turn_cannot_get_or_accept(tmp_path: Path) -> None:
     async with package_env(tmp_path) as env:
         tools = handlers_for(env)
+        source = None
         for version, hosts in (("1.0.0", None), ("1.1.0", ["api.example.org"])):
-            artifact = await upload_as_agent(env, notes_release(tmp_path, version, hosts=hosts))
+            # The app's source file itself, edited in place.
+            source = await upload_as_agent(
+                env, notes_release(tmp_path, version, hosts=hosts), supersedes=source
+            )
             # Publishing is not a trust decision; it works from any turn.
-            assert (await tools["package_publish"]({"archive_artifact_id": artifact}, TASK_STEP))[
+            assert (await tools["package_publish"]({"archive_artifact_id": source}, TASK_STEP))[
                 "published"
             ] is True
+        # Importing a file into the app's source is the owner's decision.
+        imported = await upload_as_agent(env, notes_release(tmp_path, "1.2.0"))
+        refused = await tools["package_release"](
+            {"package_id": PACKAGE_ID, "source_artifact_id": imported}, TASK_STEP
+        )
+        assert refused["error"] == "consent_required"
+        assert (await tools["package_publish"]({"archive_artifact_id": imported}, TASK_STEP))[
+            "error"
+        ] == "source_elsewhere"
 
         refused = await tools["package_install"](
             {"package_id": PACKAGE_ID, "version": "1.0.0"}, TASK_STEP

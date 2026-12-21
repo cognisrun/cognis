@@ -220,6 +220,10 @@ class PublicFeedback:
                 raise FeedbackError(
                     422, "unsupported_share", "Public shares expose one document revision"
                 )
+            from cognis.core.packages.privacy import public_ref_allowed
+
+            if not await public_ref_allowed(db, subject.source["content_ref"]):
+                raise FeedbackError(403, "feedback_forbidden", "This document cannot be shared")
             if (
                 subject.source != request.source.model_dump(mode="json")
                 or subject.content_digest != request.expected_content_digest

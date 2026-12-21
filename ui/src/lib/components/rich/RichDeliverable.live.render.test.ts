@@ -184,7 +184,7 @@ describe('Rich live viewer', () => {
       await fireEvent.click(ask);
       const link = await screen.findByRole('link', { name: /Open conversation/ });
       expect(link).toHaveAttribute('href', '/chat/conv_action');
-      expect(screen.getByRole('button', { name: 'In progress · View run' }).closest('[role="status"]')).not.toBeNull();
+      expect(screen.getByRole('button', { name: /^Started · .+ · View run$/ }).closest('[role="status"]')).not.toBeNull();
     } finally {
       vi.mocked(request).mockReset();
       vi.mocked(request).mockImplementation(async () => ({ items: [], can_act: false, can_inspect: false }) as never);
@@ -252,6 +252,24 @@ describe('Rich live viewer', () => {
     expect(screen.queryByText('SELECT query, bind FROM state')).not.toBeInTheDocument();
   });
 
+  it('shows only the blocks whose query condition holds, without a loading placeholder for the others', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      ...result(0), params: {}, options: {},
+      blocks: { '$.blocks[0]': { status: 'fresh', fields: { value: 750 }, error: null, source_time: null } },
+      block_visibility: { '$.blocks[0]': true, '$.blocks[1]': false },
+    })));
+    render(RichDeliverable, { props: {
+      payload: { ...payload, params: {}, blocks: [
+        { type: 'metric', label: 'Stock', when: { query: 'SELECT true AS value' }, value: { query: 'SELECT 750 AS value' } },
+        { type: 'metric', label: 'Reorder', when: { query: 'SELECT false AS value' }, value: { query: 'SELECT 1 AS value' } },
+      ] },
+      instanceId: id, surface: 'standalone', standaloneUrl: '/coffee/view',
+    } });
+    expect(await screen.findByText('750')).toBeVisible();
+    expect(screen.queryByText('Reorder')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Loading data')).not.toBeInTheDocument();
+  });
+
   it.each([
     ['failed', 'Data evaluation failed.'],
     ['unavailable', 'Source unavailable.'],
@@ -264,6 +282,15 @@ describe('Rich live viewer', () => {
     } });
     expect(await screen.findByText(message)).toBeVisible();
     expect(screen.queryByLabelText('Loading value')).not.toBeInTheDocument();
+  });
+
+  it('shows a refused data request as a failed load, not as an unavailable source', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 422 })));
+    render(RichDeliverable, { props: {
+      payload, instanceId: id, surface: 'standalone', standaloneUrl: '/coffee/view',
+    } });
+    expect(await screen.findByText('Data evaluation failed.')).toBeVisible();
+    expect(screen.queryByText('Source unavailable.')).not.toBeInTheDocument();
   });
 
   it('reserves a loading block for a bound status collection until results arrive', async () => {
@@ -536,11 +563,14 @@ describe('Rich live viewer', () => {
     }));
     render(RichDeliverable, { props: { payload, instanceId: id, surface: 'standalone', standaloneUrl: '/coffee/view' } });
     await waitFor(() => expect(Events.current).toBeTruthy());
+    // A load running when new heads are announced decides once it answers (f0cc1ae82):
+    // evaluated before the change, its answer is dropped and the data is loaded again.
     Events.current!.change('second');
-    await screen.findByText('500');
+    expect(fetch).toHaveBeenCalledTimes(1);
     resolveOld(Response.json(result(750)));
-    await waitFor(() => expect(screen.queryByText('750')).not.toBeInTheDocument());
-    expect(screen.getByText('500')).toBeInTheDocument();
+    await screen.findByText('500');
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText('750')).not.toBeInTheDocument();
   });
 
   it('recovers failed filter data on an unchanged re-watch snapshot', async () => {

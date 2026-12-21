@@ -154,15 +154,28 @@ export class ConversationFeedback {
       await this.replace(entries.filter(entry => wanted.has(entry.entry_id)), sources, this.lease);
     });
   }
-  private async include(entries: FeedbackEntryVersion[], sources: FeedbackReviewSource[]): Promise<FeedbackPreflight> {
+  /** Stage a single saved entry without replacing or confirming the composer's selection. */
+  prepareFollowUp(entry: FeedbackEntryVersion): Promise<FeedbackPreflight> {
+    return this.serial(() => this.include([entry], [], true));
+  }
+  private async include(entries: FeedbackEntryVersion[], sources: FeedbackReviewSource[], isolated = false): Promise<FeedbackPreflight> {
     const reviewed = entries.map(({ entry_id, entry_version_id, version, thread_id }) => ({ entry_id, entry_version_id, version, thread_id }));
     const snapshot = await feedbackApi.staging(this.conversationId);
     this.lease.assertCurrent();
     const selection: SelectedFeedbackVersion[] = [];
     for (const entry of reviewed) {
       const previous = snapshot.items.find(item => item.entry_id === entry.entry_id);
+      if (isolated) {
+        if (!previous || previous.entry_version_id !== entry.entry_version_id || previous.inclusion === 'included')
+          throw new Error('Review the changed comment in Comments.');
+        if (previous.inclusion === 'follow_up') {
+          selection.push({ entry_version_id: entry.entry_version_id, expected_entry_version: entry.version, staging_version: previous.staging_version });
+          continue;
+        }
+      }
       const item = await feedbackApi.stage(this.conversationId, entry.entry_id, {
-        expected_version: previous?.staging_version ?? 0, entry_version_id: entry.entry_version_id, inclusion: 'included',
+        expected_version: previous?.staging_version ?? 0, entry_version_id: entry.entry_version_id,
+        inclusion: isolated ? 'follow_up' : 'included',
       });
       this.lease.assertCurrent();
       selection.push({ entry_version_id: entry.entry_version_id, expected_entry_version: entry.version, staging_version: item.staging_version });

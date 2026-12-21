@@ -64,6 +64,7 @@ class EnumParameter(Definition):
     """Choices are literal, bound, or the rows of a query (``value`` and optional ``label``)."""
 
     type: Literal["enum"]
+    history: bool = Field(default=False, strict=True)
     multiple: bool = False
     options: list[str | int | float] | Binding | Query
     default: str | int | float | list[str | int | float] | None = None
@@ -96,6 +97,14 @@ class DateRangeParameter(Definition):
     default: str | list[str]
     max_span_days: int = Field(ge=1, le=3660)
     presets: list[str] | None = Field(default=None, min_length=1, max_length=12)
+    transient: bool = Field(
+        default=False,
+        exclude_if=lambda value: value is False,
+        description=(
+            "Navigation such as the shown day: kept in the URL but not among the reader's "
+            "remembered filters; a change keeps the current data shown while it loads."
+        ),
+    )
 
     @model_validator(mode="after")
     def check_presets(self) -> DateRangeParameter:
@@ -242,6 +251,14 @@ def validate_data_contract(payload: dict[str, Any]) -> None:
                 parsed = adapter(value)
                 if (
                     isinstance(parsed, EnumParameter)
+                    and parsed.history
+                    and (parsed.multiple or not isinstance(parsed.options, list | Query))
+                ):
+                    raise ValueError(
+                        "history requires a single-choice enum with literal or query options"
+                    )
+                if (
+                    isinstance(parsed, EnumParameter)
                     and isinstance(parsed.options, list)
                     and (
                         len(parsed.options) > 2000
@@ -261,10 +278,61 @@ def validate_data_contract(payload: dict[str, Any]) -> None:
     except (ZoneInfoNotFoundError, ValueError):
         fail("$.timezone", "IANA timezone")
 
+    def validate_when(rule: Any, path: str, *, page: bool = False, query: bool = False) -> None:
+        if not isinstance(rule, dict) or not payload.get("data_sources"):
+            fail(path, "condition in a live document")
+        # A query condition (one row, one boolean `value` column) decides pages and the
+        # top-level blocks of a page; nested blocks follow a param only.
+        if (page or query) and "query" in rule:
+            try:
+                Query.model_validate(rule)
+            except ValueError as exc:
+                fail(path, str(exc))
+            return
+        name = rule.get("param")
+        definition = payload.get("params", {}).get(name) if isinstance(name, str) else None
+        if definition and set(rule) == {"param", "equals"}:
+            if page and definition.get("type") == "boolean" and isinstance(rule["equals"], bool):
+                return
+            if (
+                definition.get("type") == "enum"
+                and not definition.get("multiple")
+                and isinstance(definition.get("options"), list)
+                and not isinstance(rule["equals"], bool)
+                and rule["equals"] in definition["options"]
+            ):
+                return
+        fail(path, "single-choice enum param and matching literal equals")
+
+    for index, page in enumerate(payload.get("pages", [])):
+        if "when" in page:
+            if not index:
+                fail("$.pages[0].when", "unconditional first page")
+            validate_when(page["when"], f"$.pages[{index}].when", page=True)
+        if "repeat" in page:
+            path = f"$.pages[{index}].repeat"
+            rule = page["repeat"]
+            if not index or "when" in page:
+                fail(path, "repeat on a later page without when")
+            if not isinstance(rule, dict) or set(rule) != {"query", "param"}:
+                fail(path, "query and param")
+            if not payload.get("data_sources"):
+                fail(path, "repeat in a live document")
+            try:
+                Query.model_validate({"query": rule["query"]})
+            except ValueError as exc:
+                fail(f"{path}.query", str(exc))
+            if not linkable_parameter(payload, rule["param"]):
+                fail(f"{path}.param", LINK_PARAMETER)
+
+    roots = {path for _, path in rich_block_roots(payload)}
+
     def visit(blocks: list[dict[str, Any]], path: str) -> None:
         for index, block in enumerate(blocks):
             block_path = f"{path}[{index}]"
             kind = block.get("type", "")
+            if "when" in block:
+                validate_when(block["when"], f"{block_path}.when", query=path in roots)
             if kind == "data_table" and not (
                 isinstance(block.get("row_key"), str) and 0 < len(block["row_key"]) <= 128
             ):
@@ -342,11 +410,33 @@ def validate_data_contract(payload: dict[str, Any]) -> None:
                     if not parameter or parameter["type"] != "text":
                         fail(f"{block_path}.{field}", "declared text parameter")
                 if (
-                    kind in {"map", "calendar", "gallery"}
+                    kind in {"calendar", "gallery"}
                     and block.get("link")
                     and not linkable_parameter(payload, block["link"]["param"])
                 ):
                     fail(f"{block_path}.link.param", LINK_PARAMETER)
+                if kind == "map":
+                    from cognis.models.rich_map import map_links
+
+                    page_ids = {item.get("id") for item in payload.get("pages", [])}
+                    for suffix, link in map_links(block):
+                        if not linkable_parameter(payload, link.get("param")):
+                            fail(f"{block_path}.{suffix}.param", LINK_PARAMETER)
+                        if link.get("page") is not None and link["page"] not in page_ids:
+                            fail(f"{block_path}.{suffix}.page", "id of a page of this document")
+                    if "select_param" in block:
+                        selection = payload["params"].get(block["select_param"]) or {}
+                        if not linkable_parameter(payload, block["select_param"]):
+                            fail(f"{block_path}.select_param", LINK_PARAMETER)
+                        # Closing the popup clears the selection, so the enum needs an
+                        # empty choice. Bound and query options are checked by the viewer.
+                        if isinstance(selection.get("options"), list) and (
+                            "" not in selection["options"]
+                        ):
+                            fail(
+                                f"{block_path}.select_param",
+                                'a text param or an enum with "" among its options',
+                            )
                 page = block.get("tree_page")
                 if page is not None and page not in {
                     item.get("id") for item in payload.get("pages", [])
@@ -372,6 +462,8 @@ def validate_data_contract(payload: dict[str, Any]) -> None:
                     and key not in BINDABLE_FIELDS.get(kind, {})
                     # Keys of a colour map are series names, which may be "bind" or "query".
                     and key != "series_colors"
+                    # A condition, checked above.
+                    and key != "when"
                 ):
                     fail(f"{block_path}.{key}", "literal field; binding is not supported here")
             for key in ("blocks", "children", "items"):
@@ -431,7 +523,33 @@ class BlockData(Definition):
 OPTIONS_FAILED = "options_failed"
 
 
+class PageTab(Definition):
+    """One tab of a repeated page: the param value it selects and its label."""
+
+    value: str
+    label: str
+
+
+class LiveTheme(Definition):
+    """The accent a ``viewer_identity.theme`` query chose for this evaluation."""
+
+    accent: str | None = None
+    accent_end: str | None = None
+    band_tone: Literal["light", "dark"] | None = None
+    celestial: Literal["sun", "moon"] | None = None
+    arc: float | None = None
+    refresh_at: str | None = None
+    # Why the query's row was refused; the viewer then keeps the authored accent.
+    error: str | None = Field(default=None, exclude=True)
+
+
 class DeliverableDataResponse(Definition):
+    page_visibility: dict[str, bool] = Field(default_factory=dict)
+    # The tabs of each repeated page (`pages[].repeat`), in query order.
+    page_tabs: dict[str, list[PageTab]] = Field(default_factory=dict)
+    # Top-level blocks with a query `when`, by evaluation address; absent means shown.
+    block_visibility: dict[str, bool] = Field(default_factory=dict)
+    theme: LiveTheme | None = None
     deliverable_id: str
     source_vector: dict[str, SourceRevision]
     params: dict[str, Any]
@@ -448,8 +566,6 @@ class DeliverableDataResponse(Definition):
     # The labels of each choice set (null for a set without labels), by the same index.
     action_choice_labels: list[list[str | None] | None] = Field(default_factory=list)
     action_option_errors: dict[str, dict[str, str]] = Field(default_factory=dict)
-    # The same choices as one list per input, for viewers that do not ask for shared lists.
-    action_options: dict[str, dict[str, list[Any]]] = Field(default_factory=dict)
     action_defaults: dict[str, dict[str, Any]] = Field(default_factory=dict)
     inputs: dict[str, Any] | None = None
     invalid_params: list[str] = Field(default_factory=list)

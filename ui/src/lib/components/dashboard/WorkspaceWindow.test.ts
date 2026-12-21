@@ -32,6 +32,10 @@ describe('WorkspaceWindow pointer controls', () => {
       title: 'Conversation',
       canonicalHref: '/chat/conversation-1',
     });
+    // A window opens at the full safe height; leave it room to be dragged up and down.
+    const key = get(manager)[0].key;
+    manager.resize(key, 688, 500);
+    manager.move(key, get(manager)[0].rect.x, safe.y + 70);
     const windowState = get(manager)[0];
     const component = render(WorkspaceWindowFixture, { window: windowState, manager });
     return { manager, windowState, component };

@@ -496,6 +496,36 @@ async def test_remove_after_an_interrupted_apply_deletes_what_it_created(
 UPSTREAM_SECRET = "note:Alice-private-7f3"
 
 
+async def test_apply_reports_rich_binding_without_private_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cognis.core import deliverable_writes
+    from cognis.models.deliverable import RichPayloadValidationError
+
+    async def reject(**kwargs: Any) -> None:
+        raise RichPayloadValidationError(
+            reason="rich_binding_failed",
+            path="$.pages[2].blocks[4]",
+            expected=f"binding that evaluates to the concrete field contract ({UPSTREAM_SECRET})",
+        )
+
+    monkeypatch.setattr(deliverable_writes, "publish_human_rich_document", reject)
+    async with package_env(tmp_path) as env:
+        service = await make_service(env)
+        created = await plan(service, action="configure", config=NEW_CONFIG)
+        result = await service.apply_plan(OWNER, created.plan_id, created.plan_hash)
+        assert result.status == "failed" and result.configuration_id
+        [failed] = [item for item in result.operation_results if item.status == "failed"]
+        assert failed.error_code == "rich_binding_failed"
+        assert (
+            failed.error
+            == "The app's document could not evaluate a data binding at $.pages[2].blocks[4]."
+        )
+        detail = await service.get_configuration(OWNER, result.configuration_id)
+        assert detail.status_detail == failed.error
+        assert UPSTREAM_SECRET not in result.model_dump_json() + detail.model_dump_json()
+
+
 @pytest.mark.parametrize(
     ("upstream", "expected"),
     [
@@ -964,47 +994,48 @@ async def test_a_replacement_made_while_recovery_settles_is_not_taken(
             assert (await reader.access(ledger["journal"], BROOK)).explicit == "write"
 
 
-@pytest.mark.parametrize("ending", ["failed", "interrupted"])
-async def test_a_journal_another_setup_adopted_before_it_was_recorded_stays_with_that_setup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+async def test_a_journal_is_its_setups_as_soon_as_it_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The setup that creates a journal records it in the transaction that publishes it,
+    so no other setup can adopt it while the rest of the plan still applies."""
     from tests.unit.test_journal_package import ledger_of
 
     async with package_env(tmp_path) as env:
         service = await make_service(env)
         created = await plan(service, action="configure", config=NEW_CONFIG)
         original = Applier._apply
-        other: list[Any] = []
-        started: list[bool] = []
+        refused: list[PackageError] = []
 
         async def adopt_it_meanwhile(self: Applier, op: dict[str, Any]) -> Any:
             outcome = await original(self, op)
-            if op["resource_key"] == "journal" and not started:
-                started.append(True)
+            if op["resource_key"] == "journal" and not refused:
                 journal = outcome.result["resource_id"]
-                adopted = await plan(
-                    service, action="adopt", adopt={"journal": journal}, config=NEW_CONFIG
-                )
-                other.append(await service.apply_plan(OWNER, adopted.plan_id, adopted.plan_hash))
-                if ending == "interrupted":
-                    await service.recover(dead_owners={CONTROLLER})
+                with pytest.raises(PackageError) as conflict:
+                    await plan(
+                        service, action="adopt", adopt={"journal": journal}, config=NEW_CONFIG
+                    )
+                refused.append(conflict.value)
             return outcome
 
         monkeypatch.setattr(Applier, "_apply", adopt_it_meanwhile)
         first = await service.apply_plan(OWNER, created.plan_id, created.plan_hash)
         monkeypatch.undo()
 
-        assert other[0].status == "applied" and other[0].configuration_id
-        assert first.status == ending and first.configuration_id
-        assert "journal" not in await ledger_of(env, first.configuration_id)
-        assert "journal" in await ledger_of(env, other[0].configuration_id)
+        (conflict,) = refused
+        assert (conflict.status, conflict.code) == (409, "adopt_conflict")
+        assert first.status == "applied" and first.configuration_id
+        journal = (await ledger_of(env, first.configuration_id))["journal"]
         async with env.factory() as db:
-            row = await db.get(PackageConfigurationRow, first.configuration_id)
-            assert row is not None and row.claim_plan_id is None
-            assert row.status == "needs_attention"
-        # Nothing is left for recovery to retry.
-        assert await service.recover(dead_owners={CONTROLLER}) == 0
-        assert (await service.get_plan(OWNER, created.plan_id)).status == ending
+            holders = list(
+                await db.scalars(
+                    sa.select(PackageLedgerRow.configuration_id).where(
+                        PackageLedgerRow.resource_key == "journal",
+                        PackageLedgerRow.resource_id == journal,
+                    )
+                )
+            )
+        assert holders == [first.configuration_id]
 
 
 async def test_a_workflow_planned_as_gone_that_returns_makes_the_plan_stale(
@@ -1012,22 +1043,24 @@ async def test_a_workflow_planned_as_gone_that_returns_makes_the_plan_stale(
 ) -> None:
     from cognis.core.schedule_management import delete_user_schedule
     from cognis.core.workflow_management import create_user_workflow, delete_user_workflow
+    from tests.unit.package_env import as_before_apps_owned_their_resources
 
     async with package_env(tmp_path) as env:
         service = await make_service(env)
         configuration, ledger = await configured(env, service)
-        await delete_user_schedule(
-            session_factory=env.factory,
-            scheduler=None,
-            notification_service=None,
-            owner_email=OWNER,
-            schedule_id=ledger["schedule.review"],
-        )
-        await delete_user_workflow(
-            session_factory=env.factory,
-            workflow_id=ledger["workflow.review"],
-            owner_email=OWNER,
-        )
+        with as_before_apps_owned_their_resources():
+            await delete_user_schedule(
+                session_factory=env.factory,
+                scheduler=None,
+                notification_service=None,
+                owner_email=OWNER,
+                schedule_id=ledger["schedule.review"],
+            )
+            await delete_user_workflow(
+                session_factory=env.factory,
+                workflow_id=ledger["workflow.review"],
+                owner_email=OWNER,
+            )
         removal = await plan(service, action="remove", configuration_id=configuration)
         review = next(op for op in removal.operations if op.resource_key == "workflow.review")
         assert (review.action, review.detail) == ("delete", "gone")
@@ -1048,19 +1081,20 @@ async def test_a_schedule_the_owner_replaced_is_taken_over_not_duplicated(
     tmp_path: Path, backend: str
 ) -> None:
     from cognis.core.schedule_management import delete_user_schedule
-    from tests.unit.package_env import ATLAS
+    from tests.unit.package_env import ATLAS, as_before_apps_owned_their_resources
     from tests.unit.test_journal_package import ledger_of
 
     async with package_env(tmp_path, backend) as env:
         service = await make_service(env)
         configuration, ledger = await configured(env, service)
-        await delete_user_schedule(
-            session_factory=env.factory,
-            scheduler=None,
-            notification_service=None,
-            owner_email=OWNER,
-            schedule_id=ledger["schedule.collect"],
-        )
+        with as_before_apps_owned_their_resources():
+            await delete_user_schedule(
+                session_factory=env.factory,
+                scheduler=None,
+                notification_service=None,
+                owner_email=OWNER,
+                schedule_id=ledger["schedule.collect"],
+            )
         replacement = await own_schedule(
             env, ledger["workflow.collect"], ATLAS, {"journal": ledger["journal"]}
         )

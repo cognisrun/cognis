@@ -11,6 +11,8 @@
   import { observeViewerTheme } from './viewer-theme';
   import { getLiveContext } from './live-data';
   import { getRichViewerContext } from './viewer-context';
+  import { editionLanguage } from './edition';
+  const cs = editionLanguage();
   import {
     chartCategoryColors, chartLegendMode, chartRangeOptions, chartSeriesColors, chartSeriesHeading, chartSeriesStats,
     chartPointsByLabel, chartValueText, chartXLabel, DEFAULT_CHART_THEME, documentSeriesColors, donutShares, hiddenSeriesFor, LEGEND_COLUMN_LABELS, legendColumns,
@@ -578,17 +580,17 @@
 
 {#snippet provenance()}
   <p class="rich-data-source" data-testid="rich-chart-provenance">
-    {#if sourceLabel || sourceUrl}<span>Source: {#if sourceUrl}<a href={sourceUrl} target="_blank" rel="noreferrer">{sourceLabel || sourceUrl}</a>{:else}{@html renderInlineMarkdown(sourceLabel)}{/if}</span>{/if}
+    {#if sourceLabel || sourceUrl}<span>{cs() ? 'Zdroj' : 'Source'}: {#if sourceUrl}<a href={sourceUrl} target="_blank" rel="noreferrer">{sourceLabel || sourceUrl}</a>{:else}{@html renderInlineMarkdown(sourceLabel)}{/if}</span>{/if}
     {#each libraryLinks as link}<span>Data: <a href={link.href}>{link.name}</a></span>{/each}
-    {#if observedAt}<span>Updated: {observedAt}</span>{/if}
+    {#if observedAt}<span>{cs() ? 'Aktualizováno' : 'Updated'}: {observedAt}</span>{/if}
   </p>
 {/snippet}
 
 {#if fallbackRows.length > 0}
   <details class="rich-chart-fallback" on:toggle={(event) => { provenanceOpen = event.currentTarget.open; }}>
-    <summary>Chart data table</summary>
+    <summary>{cs() ? 'Data grafu' : 'Chart data table'}</summary>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -- a scrollable region must be reachable by keyboard. -->
-    <div tabindex="0" role="region" aria-label="Chart data table">
+    <div tabindex="0" role="region" aria-label={cs() ? 'Data grafu' : 'Chart data table'}>
       {#if filtered}<p class="rich-chart-fallback-note">Showing {visibleSeries.length} of {normalized.series.length} series.</p>{/if}
       <table>
         <thead><tr><th>{normalized.xAxis.label || 'Category'}</th>{#each visibleSeries as series}<th>{chartSeriesHeading(normalized, series, blockTitle(block))}</th>{/each}{#if shares.size}<th>Share</th>{/if}</tr></thead>

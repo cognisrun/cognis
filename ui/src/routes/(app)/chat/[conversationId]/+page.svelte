@@ -3,21 +3,17 @@
   import { provideFeedbackContext } from '$lib/feedback/context';
   import { CommentWorkspace, provideCommentWorkspace } from '$lib/feedback/comment-workspace';
   import ChatHeaderMenu from '$lib/components/chat/ChatHeaderMenu.svelte';
-  import type { IncludedFeedback, FeedbackSourceRef } from '$lib/feedback/types';
   import { provideChatNavigation } from '$lib/chat-v2/navigation';
   import { performManagedAction } from '$lib/chat-v2/managed-actions';
   import ManagedChannelBadge from '$lib/components/ManagedChannelBadge.svelte';
   import GitFork from 'lucide-svelte/icons/git-fork';
-  import PinConversationButton from '$lib/components/chat/PinConversationButton.svelte';
+  import KeepInDockButton from '$lib/components/chat/KeepInDockButton.svelte';
   import { isWorkspaceReplica, openNativeConversationWindow } from '$lib/native/host';
   import { goto } from '$app/navigation';
-  import { isResolvedApprovalRejection } from '$lib/approval-resolution';
   import { page } from '$app/state';
   import WaitingRefreshStatus from '$lib/components/WaitingRefreshStatus.svelte';
   import { WaitingActivity } from '$lib/complete-waiting';
-  import {
-    RefreshCooldown, SidebarRefreshController, overlaySidebarRows, updateSidebarRow, type RefreshAttempt,
-  } from '$lib/sidebar-refresh';
+  import { RefreshCooldown, SidebarRefreshController, overlaySidebarRows, updateSidebarRow, type RefreshAttempt } from '$lib/sidebar-refresh';
   import { SidebarRefreshLifecycle } from '$lib/sidebar-refresh-lifecycle';
   import { onDestroy, onMount, setContext, tick, untrack } from 'svelte';
   import { get } from 'svelte/store';
@@ -44,250 +40,63 @@ import X from 'lucide-svelte/icons/x';
 
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
   import ActivityAvatar from '$lib/components/ActivityAvatar.svelte';
-  import AttentionActionDialog from '$lib/components/attention/AttentionActionDialog.svelte';
-  import UsageScopeControl from '$lib/components/inspector/UsageScopeControl.svelte';
-  import { usageActor, usageTarget, type UsageInclusion } from '$lib/components/inspector/conversation-usage';
+  import { loadAttentionActionDialog, loadPendingInteractions, loadQueuedMessagesPanel, loadInspectorTabs, loadManagedConversationControls, loadRateLimitProviderSwitch, loadSurfaceSession } from '$lib/components/lazy-component';
+  import type SurfaceSession from '$lib/components/chat-surface/SurfaceSession.svelte';
+  import { SessionNavigation } from '$lib/components/chat-surface/session-navigation.svelte';
+  import type { SessionDetailsProps } from '$lib/components/session/session-details-types';
   import DeferredView from '$lib/components/DeferredView.svelte';
-  import AgentQuickProfileSwitcher from '$lib/components/chat/AgentQuickProfileSwitcher.svelte';
-  import RateLimitProviderSwitch from '$lib/components/chat/RateLimitProviderSwitch.svelte';
-  import {
-    agentQuickProfileSelection,
-    QUICK_PROFILE_RUNTIME_MAX_FAILURES,
-    recordRuntimeForSession,
-    shouldLoadRuntimeForSession,
-    type RuntimeBySession
-  } from '$lib/agent-quick-switch';
-  import ChatSearchBar from '$lib/components/ChatSearchBar.svelte';
+  import { agentQuickProfileSelection } from '$lib/agent-quick-switch';
+  import SurfaceTimeline from '$lib/components/chat-surface/SurfaceTimeline.svelte';
+  import SurfaceComposer, { type ComposerSubmitted } from '$lib/components/chat-surface/SurfaceComposer.svelte';
   import { findTarget } from '$lib/find';
   import SidebarConversationRow from '$lib/components/chat/SidebarConversationRow.svelte';
   import ConversationInfoDrawer from '$lib/components/ConversationInfoDrawer.svelte';
-   import InspectorOverview from '$lib/components/inspector/LazyInspectorOverview.svelte';
-  import CredentialRequestForm from '$lib/components/CredentialRequestForm.svelte';
-  import EscalationPrompt from '$lib/components/EscalationPrompt.svelte';
-  import PendingRequestPanel from '$lib/components/PendingRequestPanel.svelte';
-  import LiveDots from '$lib/components/LiveDots.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import { appContactBindingId, shouldReplaceAgentSidebarConversation } from '$lib/app-contacts';
-  import { preferredNewChatAgentId } from '$lib/chat/new-chat-agent';
-  import {
-    DOCUMENT_CHAT_CHANNEL,
-    TASKS_CHANNEL,
-    channelDisplayLabel,
-    initialSelectedChannels,
-    parseStoredMultiFilter,
-  } from '$lib/chat-page';
+  import { openQuickChat } from '$lib/chat/quick-chat';
+  import { handoffChat } from '$lib/chat/quick-chat-entries';
+  import { quickChatShortcutLabel } from '$lib/palette/shortcuts';
+  import { DOCUMENT_CHAT_CHANNEL, TASKS_CHANNEL, channelDisplayLabel, initialSelectedChannels, parseStoredMultiFilter } from '$lib/chat-page';
   import { isDocumentChat } from '$lib/managed-channel';
   import ProviderUnavailableNotices from '$lib/components/ProviderUnavailableNotices.svelte';
   import ChatV2TimelineList from '$lib/components/chat-v2/ChatV2TimelineList.svelte';
   import ChatV2TimelineItemRenderer from '$lib/components/chat-v2/ChatV2TimelineItemRenderer.svelte';
-  import ChatV2Composer from '$lib/components/chat-v2/ChatV2Composer.svelte';
   import ConversationProjectControl from '$lib/components/projects/ConversationProjectControl.svelte';
   import InspectorTabStrip from '$lib/components/inspector/InspectorTabStrip.svelte';
-  import { loadInspectorPanels, peekInspectorPanels, prefetchInspectorPanels } from '$lib/components/inspector/inspector-panels-loader';
-  import ManagedConversationControls from '$lib/components/ManagedConversationControls.svelte';
+  import { prefetchInspectorPanels } from '$lib/components/inspector/inspector-panels-loader';
   import SessionDetailsButton from '$lib/components/session/SessionDetailsButton.svelte';
   import { conversationYoloEnabled, sessionYoloEnabled } from '$lib/yolo-mode';
-  import LazyWorkView from '$lib/components/work/LazyWorkView.svelte';
   import type { WorkInitialFocus } from '$lib/work/workFocus';
   import TimelineOngoingWorkDrawer from '$lib/components/timeline/TimelineOngoingWorkDrawer.svelte';
   import TimelineViewport from '$lib/components/timeline/TimelineViewport.svelte';
   import Badge from '$lib/components/ui/Badge.svelte';
   import Button from '$lib/components/ui/Button.svelte';
+  import { documentReturn, documentReturnLabel, leaveChat } from '$lib/navigation/document-return';
   import Card from '$lib/components/ui/Card.svelte';
   import Input from '$lib/components/ui/Input.svelte';
-  import Popover from '$lib/components/ui/Popover.svelte';
+  import ConversationIconButton from '$lib/components/chat/ConversationIconButton.svelte';
+  import TopicIcon from '$lib/components/TopicIcon.svelte';
   import PullToRefresh from '$lib/components/ui/PullToRefresh.svelte';
   import Tooltip from '$lib/components/ui/Tooltip.svelte';
   import { api, asApiError } from '$lib/api/client';
-  import {
-    dashboardConversationWaitingReason,
-  } from '$lib/dashboard/dashboard';
+  import { dashboardConversationWaitingReason } from '$lib/dashboard/dashboard';
   import { partitionSidebarConversationLanes } from '$lib/conversation-sidebar';
   import { mergeWaitingConversations, reconcileWaitingSnapshot } from '$lib/complete-waiting';
   import { ObservedConversationReadTracker } from '$lib/dashboard/conversation-read';
   import { hostAllowsObservation } from '$lib/native/host';
-  import {
-    activityOverviewIsVisible,
-    getActivityOverview,
-    getActivityOverviewEntry,
-    invalidateActivityOverview,
-    isActivityOverviewAbort,
-    requestActivityOverview,
-    visibleSnapshotOverview,
-  } from '$lib/activityOverviewCache';
-  import {
-    getSessionInfo,
-    mergeRuntimeSelection,
-    newestRuntimeSelection,
-    setSessionInfo,
-    mergeSessionInfo,
-    mergeSessionContextUsage,
-    sessionInfoFromDetail,
-    type SessionInfoData,
-  } from '$lib/sessionInfoCache';
-  import {
-    acceptsSessionDiagnostics,
-    diagnosticsForSession,
-    mergeContextUsage,
-    runtimeModelPresentation,
-  } from '$lib/sessionDiagnostics';
-  import {
-    FocusedSessionDiagnosticsController,
-    type FocusedSessionDiagnosticsState,
-  } from '$lib/focusedSessionDiagnostics';
-  import { FocusedSessionIdentityLoader } from '$lib/focusedSessionIdentity';
-  import {
-    buildConversationUrl,
-    CHAT_LIVE_TAIL_BOTTOM_THRESHOLD_PX,
-    CHAT_USER_SCROLL_DELTA_THRESHOLD_PX,
-    CHAT_TIMELINE_EXPAND_DOWN_THRESHOLD_PX,
-    canonicalStateCanSettleDirectQuestion,
-    conversationPendingSnapshotFlags,
-    directQuestionFromPendingSummary,
-    escalationFromPendingSummary,
-    managedEscalationPending,
-    managedInteractionVisibleInScope,
-    mergeHydratedEscalation,
-    conversationMatchesSidebarProjectionFilter,
-    shouldInsertDirectlyLoadedConversation,
-    conversationAttentionDotClass,
-    conversationAttentionLabel,
-    conversationAttentionTone,
-    conversationActivityValue,
-    conversationReadAcknowledgementAt,
-    conversationShowsAttentionDot,
-    conversationStatusFilterForConversation,
-    conversationTurnModeTone,
-    conversationUpdatedRowPatch,
-    orderedConversationUpdatedRowPatch,
-    chatV2RuntimeConversationPatch,
-    distanceFromScrollBottom,
-    getConversationRetryScope,
-    groupConversationsByActivity,
-     lastOpenedConversationEntry,
-     managedConversationTurnState,
-     mergeAuthoritativeSidebarConversation,
-     mergeConversationPreservingActivity,
-     reconcileConversationWithChatRuntime,
-      mobileConversationStatusLabel,
-      initialConversationFiltersOpen,
-    mergeConversationRowPatch,
-    mergeSidebarConversationRows,
-    removeSidebarConversationRow,
-    getNextHistoryAfterSeq,
-    isNearScrollBottom,
-    isMissingSessionError,
-    isCurrentConversationLoad,
-    startCachedTimelineRefresh,
-    isForeignSessionTimelineEvent,
-    isLastOpenedConversationStorageKey,
-    SidebarRevisionAdmission,
-    SerialInvalidationCoalescer,
-    isAgentDirectConversationSummary,
-    conversationInitialLoadPolicy,
-    lastOpenedConversationStorageKey,
-    nextChatScrollState,
-    normalizeChatModeTone,
-    optimisticConversationTurnPatch,
-    pendingDirectQuestionFromAuthChallengeEvent,
-    parseConversationStatusFilter,
-    parseLastOpenedConversationEntry,
-    pendingInputRequestKind,
-    conversationStatePatchForAuthority,
-    conversationStateTurnActivity,
-    shouldApplyLegacyLifecycleFrame,
-    questionSetReplyText,
-    rememberSidebarProjectionSnapshot,
-    serializeLastOpenedConversationEntry,
-    isPreSessionChatConversation,
-    pendingNotificationTypesFromNotifications,
-    setConversationStatusSearchParam,
-    chatScrollDimensionsChanged,
-    shouldApplyScrollRestore,
-    anchoredScrollTop,
-    timelineWindowEnd,
-    timelineWindowSize,
-    reconcileLiveTailWindow,
-    timelineWindowHasHiddenTail,
-    shouldAutoLoadOlderForViewport,
-    expandWindowUp,
-    expandWindowUpPreservingLiveTail,
-    expandWindowDown,
-     reconcileTimelineMembership,
-    clampWindow,
-    freezeTailWindow,
-    TIMELINE_WINDOW_TARGET_ROWS as TIMELINE_WINDOW_TARGET_ROWS_HELPER,
-    TIMELINE_WINDOW_PAGE_ROWS as TIMELINE_WINDOW_PAGE_ROWS_HELPER,
-    TIMELINE_WINDOW_MAX_ROWS as TIMELINE_WINDOW_MAX_ROWS_HELPER,
-    TIMELINE_VIEWPORT_FILL_MAX_ATTEMPTS,
-    type TimelineWindow,
-    shouldAttemptStaleRuntimeRefresh,
-    shouldApplyPendingNotificationRefresh,
-    shouldApplyPendingNotificationConsumerRefresh,
-    shouldApplySidebarProjectionRefresh,
-    shouldDebounceConversationViewRefresh,
-    shouldDebounceSidebarResync,
-    shouldRecoverMissingConversationRow,
-    shouldResetPendingDirectQuestionForm,
-    isConversationSwitchStale,
-    shouldApplyChatMutationResponse,
-    shouldApplyChatSendFailureSideEffects,
-    shouldApplyChatV2Recovery,
-    shouldClearRecoverableRetry,
-    settleWithTimeout,
-    shouldReconcileAfterReconnect,
-    ChatV2CanonicalRecoveryCoalescer,
-    beginCanonicalTimelineAuthority,
-    acceptCanonicalTimelineBase,
-    canonicalTimelineBaseIsAccepted,
-    transitionCanonicalTimelineAuthority,
-    canonicalTimelineAuthorityIsReady,
-    backfillInitialVisibleHistory,
-    type CanonicalTimelineAuthority,
-    nextControllerRecoveryDelayMs,
-    shouldContinueControllerRecovery,
-    shouldPreserveLiveTailOnResize,
-    shouldRefreshForStaleRuntime,
-    deriveChatV2ViewProjection,
-    resolveOlderMessagesCursorAfterSnapshot,
-    isRuntimeSnapshotOlderThanView,
-    shouldAdoptConversationSessionId,
-    shouldSuppressPreSessionSocketError,
-    nextConversationLoadId,
-    nextPollDelayMs,
-    ChatV2ConversationLifecycle,
-    type ChatModeTone,
-    type ConversationStatusFilter,
-    type PendingDirectQuestion,
-    type DirectQuestionAck,
-    buildDirectQuestionAck,
-    shouldRestoreDirectQuestionOnSubmitFailure,
-    sanitizeManagedQuestionOrigin,
-    CHAT_STORAGE_KEYS,
-    CHAT_PINNED_INSPECTOR_GAP,
-    CHAT_PINNED_INSPECTOR_MIN_CHAT_WIDTH,
-    conversationInspectorFits,
-    canShowConversationLifecycleActions,
-    reconcileRenderedOverviewSources,
-    CONVERSATION_SWITCH_TIMEOUT_MS,
-    SESSION_LOG_POLL_INTERVAL_MS
-  } from '$lib/chat-page';
+  import { getSessionInfo, mergeRuntimeSelection, newestRuntimeSelection, setSessionInfo, mergeSessionInfo, mergeSessionContextUsage, sessionInfoFromDetail, type SessionInfoData } from '$lib/sessionInfoCache';
+  import { acceptsSessionDiagnostics, diagnosticsForSession, mergeContextUsage, runtimeModelPresentation } from '$lib/sessionDiagnostics';
+  import { diagnosticsFreshness, FocusedSessionDiagnosticsController, type FocusedSessionDiagnosticsState } from '$lib/focusedSessionDiagnostics';
+  import { buildConversationUrl, conversationPendingSnapshotFlags, managedInteractionVisibleInScope, conversationMatchesSidebarProjectionFilter, shouldInsertDirectlyLoadedConversation, conversationAttentionDotClass, conversationAttentionLabel, conversationAttentionTone, conversationActivityValue, conversationReadAcknowledgementAt, conversationShowsAttentionDot, conversationStatusFilterForConversation, conversationTurnModeTone, conversationUpdatedRowPatch, orderedConversationUpdatedRowPatch, chatV2RuntimeConversationPatch, getConversationRetryScope, groupConversationsByActivity, lastOpenedConversationEntry, managedConversationTurnState, mergeAuthoritativeSidebarConversation, mergeConversationPreservingActivity, reconcileConversationWithChatRuntime, mobileConversationStatusLabel, initialConversationFiltersOpen, mergeConversationRowPatch, mergeSidebarConversationRows, removeSidebarConversationRow, getNextHistoryAfterSeq, isCurrentConversationLoad, startCachedTimelineRefresh, isForeignSessionTimelineEvent, isLastOpenedConversationStorageKey, SidebarRevisionAdmission, SerialInvalidationCoalescer, isAgentDirectConversationSummary, lastOpenedConversationStorageKey, normalizeChatModeTone, optimisticConversationTurnPatch, parseConversationStatusFilter, parseLastOpenedConversationEntry, conversationStatePatchForAuthority, conversationStateTurnActivity, rememberSidebarProjectionSnapshot, serializeLastOpenedConversationEntry, isPreSessionChatConversation, pendingNotificationTypesFromNotifications, setConversationStatusSearchParam, shouldAttemptStaleRuntimeRefresh, shouldApplyPendingNotificationRefresh, shouldApplySidebarProjectionRefresh, shouldDebounceConversationViewRefresh, shouldDebounceSidebarResync, shouldRecoverMissingConversationRow, isConversationSwitchStale, shouldApplyChatMutationResponse, shouldApplyChatV2Recovery, shouldClearRecoverableRetry, settleWithTimeout, ChatV2CanonicalRecoveryCoalescer, beginCanonicalTimelineAuthority, acceptCanonicalTimelineBase, canonicalTimelineBaseIsAccepted, transitionCanonicalTimelineAuthority, canonicalTimelineAuthorityIsReady, type CanonicalTimelineAuthority, nextControllerRecoveryDelayMs, shouldContinueControllerRecovery, shouldRefreshForStaleRuntime, deriveChatV2ViewProjection, isRuntimeSnapshotOlderThanView, shouldAdoptConversationSessionId, nextConversationLoadId, nextPollDelayMs, type ChatModeTone, type ConversationStatusFilter, CHAT_STORAGE_KEYS, CHAT_PINNED_INSPECTOR_GAP, CHAT_PINNED_INSPECTOR_MIN_CHAT_WIDTH, conversationInspectorFits, canShowConversationLifecycleActions, reconcileRenderedOverviewSources, CONVERSATION_SWITCH_TIMEOUT_MS, SESSION_LOG_POLL_INTERVAL_MS } from '$lib/chat-page';
   import { edgeSwipe } from '$lib/actions/edgeSwipe';
   import { keyboardAvoidance } from '$lib/actions/keyboard-avoidance';
   import { scrollPersist } from '$lib/actions/scrollPersist';
-  import {
-    captureTimelineReadingAnchor, protectTimelineReadingWindow,
-    timelineReadingScrollTop, timelinePagingDirection, type TimelineReadingAnchor,
-  } from '$lib/timeline-reading-anchor';
   import { auth } from '$lib/stores/auth';
   import { backgroundWork as backgroundWorkStore, publishBackgroundWork } from '$lib/stores/backgroundWork';
+  import { chatTaskWork, chatWork } from '$lib/stores/chatWork';
   import { confirmAction } from '$lib/stores/confirm';
   import { mobileNavOpen as mobileNavOpenStore, requestOpenMobileNav } from '$lib/stores/mobileNav';
-  import {
-    INSPECTOR_MIN_WIDTH,
-    conversationInfoDrawer,
-    restoredInspectorPanelTab,
-  } from '$lib/stores/conversationInfo.svelte';
+  import { INSPECTOR_MIN_WIDTH, conversationInfoDrawer, restoredInspectorOpen, type ConversationInfoTab } from '$lib/stores/conversationInfo.svelte';
   import { registerOverlay } from '$lib/stores/overlays';
   import { invalidateWorkScope } from '$lib/work/workViewState';
   import { canAttemptPwaAuxiliaryWindow, displayMode } from '$lib/stores/pwa';
@@ -296,77 +105,25 @@ import X from 'lucide-svelte/icons/x';
    import { loadUserPreferences, userPreferences } from '$lib/stores/userPreferences';
    import { hasConservativeTouchKeyboardFallback, viewportMetrics } from '$lib/stores/viewport';
   import { haptic } from '$lib/haptics';
-  import {
-    clearQuestionDraft,
-    readOptimisticUserMessageDrafts,
-    readQuestionDraft,
-    removeOptimisticUserMessageDraft,
-    saveOptimisticUserMessageDraft,
-    writeQuestionDraft,
-    type QuestionDraftAnswers,
-  } from '$lib/interactive-drafts';
-   import { handleClipboardFilePaste, pastedFileFingerprint } from '$lib/clipboard';
-  import {
-    enableWebPush,
-    hasDismissedWebPushPrompt,
-    hasEnabledWebPush,
-    isWebPushSupported,
-    needsIosHomeScreenInstall,
-    notifyIfHidden,
-    permissionState,
-    reconcileWebPushSubscription,
-    setWebPushPromptDismissed,
-    wantsWebPush
-  } from '$lib/notifications';
+  import { enableWebPush, hasDismissedWebPushPrompt, hasEnabledWebPush, isWebPushSupported, needsIosHomeScreenInstall, notifyIfHidden, permissionState, reconcileWebPushSubscription, setWebPushPromptDismissed, wantsWebPush } from '$lib/notifications';
   import { buildLinkedServiceUrl, openUrlInNewTab } from '$lib/config';
-  import { providerNoticeOwnsSocketError } from '$lib/provider-notices';
-  import { usageAnalyticsEnabled, workspaceHealth } from '$lib/system';
-  import {
-    cleanSearchSnippet,
-    findLocalChatMatches,
-    findVisibleServerSearchTarget,
-    mergeSearchResultsByTarget,
-    serverSearchFallbackTargetId,
-    type ChatSearchResult,
-    type LocalChatMatch
-  } from '$lib/chat-search';
+  import { workspaceHealth } from '$lib/system';
+  import { cleanSearchSnippet } from '$lib/chat-search';
     import { chatV2Api } from '$lib/chat-v2/api';
-     import {
-       dispatchChatComposerMessage,
-       normalizeChatComposerInput,
-     } from '$lib/chat-v2/composer-dispatch';
-    import {
-      isAutomaticContinuation,
-      queuedMessageAccessibleLabel,
-      queuedMessageLabel,
-      visibleQueuedMessages
-   } from '$lib/chat-v2/queue-presentation';
+     import { dispatchChatComposerMessage, normalizeChatComposerInput } from '$lib/chat-v2/composer-dispatch';
+     import { visibleQueuedMessages } from '$lib/chat-v2/queue-presentation';
+    import SelectedSessionLead from '$lib/components/chat-surface/SelectedSessionLead.svelte';
    import { conversationActivityState } from '$lib/conversation-activity';
    import { createClientPerformanceTiming } from '$lib/chat-v2/client-performance';
-    import {
-      shouldAwaitCanonicalUserMessage,
-      shouldRenderOptimisticUserMessage
-    } from '$lib/chat-v2/oversized-message';
   import { failedUserMessageActionsContext, forkAssistantMessageContext, type FailedUserMessageActions, type ForkAssistantMessage } from '$lib/chat-message-actions';
-   import { conversationTimelineScope, sessionTimelineScope, type ActivityOverviewResponse, type TimelineScope, type WorkCategory, type WorkstreamRef } from '$lib/chat-v2/types';
-  import { createMemoryChatV2Outbox, createIndexedDbChatV2Outbox, type OutboxEntry } from '$lib/chat-v2/outbox';
-   import { DocumentDrafts } from '$lib/offline/document-drafts';
+   import { conversationTimelineScope, type WorkCategory, type WorkstreamRef } from '$lib/chat-v2/types';
+  import { createIndexedDbChatV2Outbox } from '$lib/chat-v2/outbox';
+  import type { ConversationController } from '$lib/chat-v2/conversation-controller.svelte';
    import { documentCoordination } from '$lib/document-coordination';
-    import { AttachmentPreparationError, ComposerSubmission, hasSendableInput, partitionExcluded, unsendableAttachments } from '$lib/chat-v2/composer-submission';
     import { conversationComposer } from '$lib/chat-v2/conversation-composer';
-    import { COMPOSER_FEEDBACK_EVENT, type ComposerFeedbackDetail } from '$lib/feedback/staging';
-    import { sameSubmissionInput } from '$lib/chat-v2/submission-input';
-    import { hydrateComposer, emptyComposerInput, selectLegacyInput, canSelectRecovery, type RecoveryScope, type LegacyComposerInput } from '$lib/chat-v2/composer-hydration';
-    import LegacyComposerRecovery from '$lib/components/chat-v2/LegacyComposerRecovery.svelte';
-      import { drainConversationOutbox, projectAdmissionFailure, sendOutboxEntry, updateFailedOutboxEntry, type FailedOutboxAction } from '$lib/chat-v2/outbox-send';
+    import { emptyComposerInput } from '$lib/chat-v2/composer-hydration';
+      import type { FailedOutboxAction } from '$lib/chat-v2/outbox-send';
    const pageDataOwner = typeof window === 'undefined' ? null : documentCoordination().storageName('offline-cache');
-  const liveComposer = typeof window === 'undefined' ? null : conversationComposer();
-  const composerDrafts = liveComposer?.drafts ?? new DocumentDrafts();
-  import {
-    OutboxRetryScheduler,
-    isRetryableSendError,
-    mergeFailedSendIntoDraft,
-  } from '$lib/chat-v2/outbox-retry';
   import { attachmentUploads } from '$lib/chat-v2/attachment-uploads';
   import { allDraftAttachmentLists } from '$lib/chat-v2/unsent-recovery';
   import { isOfflineError, offlineCache } from '$lib/offline/cache';
@@ -376,80 +133,20 @@ import X from 'lucide-svelte/icons/x';
   import { provideSideThreads } from '$lib/side-threads/context';
   import { acquireTimeline, recoverTimeline, TimelineOwnershipError, peekTimeline, type TimelineController } from '$lib/chat-v2/timeline-controller.svelte';
   import { ConversationPreloadScheduler } from '$lib/chat-v2/preload-scheduler';
-  import {
-    isPinnedTransientNotice,
-    isRenderableTimelineItem,
-    selectActivePinnedTransientNotice,
-    selectLatestTodoState,
-    selectPendingInputToolCall,
-  } from '$lib/chat-v2/selectors';
+  import { isActiveDelegationItem, isInlineLiveTimelineItem, isPinnedTransientNotice, isRenderableTimelineItem, selectActivePinnedTransientNotice, selectLatestTodoState } from '$lib/chat-v2/selectors';
   import { selectFailedTurnRecovery } from '$lib/chat-v2/recovery';
   import RecoveryBanner from '$lib/components/RecoveryBanner.svelte';
-  import type { ChatRealtimeFrame, ChatSnapshot, TimelineItem as ChatV2TimelineItem } from '$lib/chat-v2/types';
+  import type { ChatRealtimeFrame, ChatSnapshot, QueueMessage, QueueMutationResponse, RuntimeOverlaySnapshot, TimelineItem as ChatV2TimelineItem } from '$lib/chat-v2/types';
   import { visibleTodos as activeVisibleTodos } from '$lib/todos';
-  import {
-    activeRootSessionLineageIds,
-    backgroundWorkItemIsRunning,
-    currentCycleDelegations,
-    directChildBackgroundWork,
-    mergeCurrentCycleDelegations,
-    overlayManagedConversationStatus,
-    workstreamSessionIds,
-  } from '$lib/ongoing-work';
-  import {
-     localPerformanceMetrics,
-     mergeLatestPerformance,
-     responsivenessBadgeOrNull
-  } from '$lib/generation-performance';
-  import {
-    activityOverviewInvalidationScopeKeys,
-    rootOverviewForConversation,
-    canonicalWorkstreamSessionId,
-    resolvedWorkSubtreeScope,
-    structuralParentSessionId,
-    treeSessionNavigation,
-    traverseInspectorSession,
-    workInvalidationTouchesTree,
-    workstreamForSession,
-  } from '$lib/inspectorTreeNavigation';
-  import {
-    backChildViewToRoot,
-    childViewForWorkstream,
-    childViewScope,
-    childViewWorkstream,
-    resolveChildWorkstreamIdentity,
-    closeChildViewToRoot,
-    controllerRootConversationId,
-    enrichChildWorkstream,
-    eventNeedsTreeRefresh,
-    fallbackWorkstream,
-    parentChildView,
-    type ChildView,
-  } from '$lib/childView';
-  import {
-    promoteRootOverview,
-    RootOverviewRequestEpoch,
-  } from '$lib/rootOverviewRequestEpoch';
-  import {
-    isTerminalSessionStatus,
-    updateRuntimeActiveSessions,
-  } from '$lib/session-status';
-     import type { ActiveThinkingSnapshot, Agent, AgentDirectChat, AttachmentRef, AttentionActionDetail, AttentionActionSummary, BackgroundWorkItem, CognisWebSocketEvent, ContextUsage, Conversation, ConversationSearchMatch, ConversationStateEnvelope, ConversationTodoItem, Escalation, GenerationPerformanceSnapshot, MessageEvent, Notification, Project, QueuedMessage, QuestionSetAnswer, QuestionSetQuestion, QuestionSetReply, ResourceVisibility, Session, SidebarProjection } from '$lib/types/api';
+  import { activeRootSessionLineageIds, backgroundWorkItemIsRunning, currentCycleDelegations, directChildBackgroundWork, mergeCurrentCycleDelegations, overlayManagedConversationStatus } from '$lib/ongoing-work';
+  import { localPerformanceMetrics, mergeLatestPerformance } from '$lib/generation-performance';
+  import { childViewForWorkstream, eventNeedsTreeRefresh } from '$lib/childView';
+  import { isTerminalSessionStatus } from '$lib/session-status';
+  import type { ActiveThinkingSnapshot, Agent, AgentDirectChat, AttentionActionDetail, AttentionActionSummary, BackgroundWorkItem, CognisWebSocketEvent, ContextUsage, Conversation, ConversationSearchMatch, ConversationStateEnvelope, ConversationTodoItem, GenerationPerformanceSnapshot, MessageEvent, Notification, Project, QueuedMessage, ResourceVisibility, Session, SidebarProjection } from '$lib/types/api';
   import { wsClient } from '$lib/ws/client';
   import { connectivity, isConnectivityError, onConnectivityRestored } from '$lib/connectivity';
-  import { isNonFatalWebSocketBackpressureError } from '$lib/ws/errors';
-  import {
-    activityOverviewReadPresentation,
-    beginActivityOverviewRead,
-    cancelActivityOverviewRead,
-    emptyActivityOverviewReadState,
-    settleActivityOverviewRead,
-  } from '$lib/work/activityOverviewState';
-  import {
-    TimelineViewportStateStore,
-    type TimelineViewportAnchor,
-    type TimelineViewportTransition,
-  } from '$lib/timeline-viewport-state';
+  import { TimelineViewportStateStore, type TimelineViewportAnchor, type TimelineViewportState } from '$lib/timeline-viewport-state';
+  import type { Snapshot } from '@sveltejs/kit';
 
   let initializing = $state(true);
   let initialLoadTimedOut = $state(false);
@@ -486,29 +183,21 @@ import X from 'lucide-svelte/icons/x';
   let isStandalonePwa = $derived($displayMode === 'standalone');
   let canOpenAuxiliaryWindow = $derived(canAttemptPwaAuxiliaryWindow());
   let chatSearchOpen = $state(false);
-  let chatSearchInput = $state<HTMLInputElement | null>(null);
-  let chatSearchOpener: HTMLElement | null = null;
-  let findOnlySearchConversationId = $state<string | null>(null);
   let conversationSidebar = $state<HTMLElement | null>(null);
-  let chatSearchQuery = $state('');
-  let chatSearchLoading = $state(false);
-  let chatSearchResults = $state<ChatSearchResult[]>([]);
-  let chatSearchSelectedIndex = $state(0);
-  const selectedRemoteSearchMatch = $derived.by(() => {
-    const result = chatSearchOpen ? chatSearchResults[chatSearchSelectedIndex] : null;
-    return result?.source === 'server' && !renderableVisibleItems.some(item => item.id === result.targetId)
-      ? result.server.match : null;
+  // A search the address asks for (a sidebar search result): its query and the match to select.
+  const chatSearchSeed = $derived.by(() => {
+    const query = page.url.searchParams.get('search')?.trim() ?? '';
+    return query
+      ? { query, session: page.url.searchParams.get('searchSession'), ref: page.url.searchParams.get('searchRef') }
+      : null;
   });
-  let seededChatSearchRan = $state(false);
-  let seededChatSearchSession = $state<string | null>(null);
-  let seededChatSearchRef = $state<string | null>(null);
-  let lastSeededSearchKey = '';
-  let lastChatSearchConversationId = '';
   let agents = $state<Agent[]>([]);
   let agentDirectChats = $state<AgentDirectChat[]>([]);
   // One owner-wide copy shared with every other surface, so it survives route
   // changes the way cached conversation rows do.
   const backgroundWork = $derived($backgroundWorkStore);
+  // Chat-local work plus the tasks and managed conversations the work store reports.
+  const chatWorkItems = $derived($chatWork);
   // Work reads change it without a sidebar read; keep the sidebar copies,
   // including the device copy written when the page is hidden, current.
   $effect(() => {
@@ -518,7 +207,6 @@ import X from 'lucide-svelte/icons/x';
   let sidebarProjectionLoaded = $state(false);
   let sidebarProjectionFailed = $state(false);
   let currentConversation = $state<Conversation | null>(null);
-  let sessions = $state<Session[]>([]);
   type ChatTodo = ConversationTodoItem & { priority: string };
   let conversationTodoSnapshots = $state<Record<string, ChatTodo[]>>({});
   let conversationSubloadsLoading = $state(false);
@@ -557,17 +245,6 @@ import X from 'lucide-svelte/icons/x';
     baseAccepted: false,
   });
   let canonicalTimelineApplyRevision = 0;
-  let composer = $state('');
-  let composerElement = $state<HTMLTextAreaElement | null>(null);
-   let composerAttachments = $state<AttachmentRef[]>([]);
-    let composerRevision = 0;
-    let composerInputRevision = $state<string>(crypto.randomUUID());
-    let composerLegacyRecovery = $state(false);
-    let composerLegacyCandidates = $state<LegacyComposerInput[]>([]);
-    let composerRecoveryScope = $state.raw<RecoveryScope | null>(null);
-    let composerHydratedGeneration = -1;
-    let composerInputMode = $state<'default' | 'plan' | 'build' | null>(null);
-    let includedFeedback = $state<IncludedFeedback | null>(null);
     provideFeedbackContext({ get context(): import('$lib/feedback/types').FeedbackContext {
       const id = conversationIdFromRoute();
       return id ? { kind: 'chat', conversation_id: id } : { kind: 'standalone' };
@@ -586,20 +263,83 @@ import X from 'lucide-svelte/icons/x';
     $effect(() => { commentWorkspace.reset(conversationIdFromRoute() ?? ''); });
     onMount(() => documentCoordination().onInvalidated(() => commentWorkspace.dispose()));
     onDestroy(() => commentWorkspace.dispose());
-    function editComposerInput(): void { composerRevision++; composerInputRevision = crypto.randomUUID(); }
-    function compositeComposerInput() {
-      return { input_revision: composerInputRevision, text: composer,
-        attachments: $state.snapshot(composerAttachments) as AttachmentRef[], chat_mode: composerInputMode, feedback: includedFeedback };
+  // The conversation controller owns the send pipeline (outbox, drain, retries, stop), the session runtime and the
+  // requests waiting for the user, shared with every window and panel showing this conversation; the shared composer
+  // owns the input. Its chunk is not on the chat's first paint: it loads right after the page, and a send waits for it.
+  type ConversationModule = typeof import('$lib/chat-v2/conversation-controller.svelte');
+  let conversationModule = $state.raw<ConversationModule | null>(null);
+  let conversationModuleLoad: Promise<ConversationModule> | null = null;
+  let heldController = $state.raw<ConversationController | null>(null);
+  function loadConversationModule(): Promise<ConversationModule> {
+    // A failed chunk load resolves to undefined once the app's recovery screen takes over; the next send loads again.
+    conversationModuleLoad ??= import('$lib/chat-v2/conversation-controller.svelte').then((module) => {
+      if (!module) throw new Error('The chat could not finish loading. Reload the page and try again.');
+      conversationModule = module;
+      return module;
+    }).catch((caught: unknown) => {
+      conversationModuleLoad = null;
+      throw caught;
+    });
+    return conversationModuleLoad;
+  }
+  // A failed load is reported by the send that needs the controller, which loads it again.
+  onMount(() => { void loadConversationModule().catch(() => undefined); });
+  // Held while the route shows the conversation for a verified account. A lost account or document authority closes
+  // the controller with its timeline; the page's explicit recovery clears `timelineIdentityRequired` and holds anew.
+  $effect(() => {
+    const module = conversationModule;
+    const conversationId = routeConversationId;
+    if (!module || !conversationId || timelineIdentityRequired) return;
+    const lease = untrack(() => module.acquireConversation(conversationId));
+    heldController = lease.controller;
+    // The conversation's timeline applies this chat's live frames, catches up after a reconnect or invalidation and
+    // holds its one wire subscription, shared with every window and panel showing the conversation. The page joins
+    // each load it starts, so its history state (errors, readiness, queued sends) follows.
+    const detachLive = untrack(() => lease.controller.conversationTimeline.attachLive(wsClient, {
+      onSync: () => {
+        if (pageAlive && conversationIdFromRoute() === conversationId) void recoverChatV2Canonical(conversationId);
+      },
+    }));
+    // Messages queued earlier show over a timeline that has history (the snapshot or cached restore that brings
+    // it shows them otherwise) and send once that history is current (below).
+    untrack(() => {
+      if (chatV2Store.snapshot.conversationId === conversationId && chatV2Store.snapshot.cursor) void lease.controller.send.show();
+    });
+    return () => {
+      detachLive();
+      lease.release();
+    };
+  });
+  $effect(() => {
+    const owner = heldController;
+    const authority = canonicalTimelineAuthority;
+    if (owner && !owner.closed && authority.conversationId === owner.conversationId && authority.status === 'ready') {
+      untrack(() => { void owner.send.requestDrain(); });
     }
-   let composerAlive = true;
-   let preparingComposer = false;
-   let latestComposerSubmissionId: string | null = null;
-   onDestroy(() => { composerAlive = false; });
+  });
+  /** The controller of the conversation on screen; null while it loads or the route moves to another conversation. */
+  function conversationController(conversationId: string | null | undefined): ConversationController | null {
+    const owner = heldController;
+    return owner && conversationId && owner.conversationId === conversationId && !owner.closed ? owner : null;
+  }
+  /** The controller of the conversation on screen once its chunk has loaded. */
+  async function loadedConversationController(conversationId: string): Promise<ConversationController | null> {
+    await loadConversationModule();
+    // Let the hold effect bind the loaded module.
+    await tick();
+    return conversationController(conversationId);
+  }
+  /** Coming back to the page sends what is still queued right away instead of waiting for the retry backoff. */
+  function drainShownConversation(): void {
+    const conversationId = currentConversation?.conversation_id;
+    if (pageAlive && chatV2OwnsActiveConversation(conversationId ?? null)) {
+      void conversationController(conversationId)?.send.requestDrain();
+    }
+  }
   let managedInstructionOpen = $state(false);
   let managedInstruction = $state('');
   let managedActionBusy = $state<string | null>(null);
   let managedActionError = $state('');
-  let recentPastedFileFingerprints = new Map<string, number>();
   let conversationModeOpen = $state(false);
   let conversationCues = $state<ListeningCues>();
   function openConversationMode(): void {
@@ -614,50 +354,7 @@ import X from 'lucide-svelte/icons/x';
     conversationCues = undefined;
   }
   $effect(() => () => { conversationCues?.dispose(); });
-  let voiceTranscribing = $state(false);
 
-  // Composer drafts persist across app restarts (per conversation) via
-  // localStorage. This protects PWA users when the browser evicts or
-  // reloads the web chat while a message is still being drafted.
-  const DRAFT_PREFIX = 'cognis-chat-draft:';
-  let currentDraftKey = $state<string | null>(null);
-  let draftSaveTimer: number | null = null;
-
-  function readDraft(key: string): string {
-    if (typeof localStorage === 'undefined') return '';
-    try {
-      if (liveComposer) return liveComposer.hydrate(key.slice(DRAFT_PREFIX.length)).input.text;
-      const saved = composerDrafts.readComposite(key);
-      return saved ? (saved.consumed ? '' : saved.text) : composerDrafts.read(key) ?? '';
-    } catch {
-      return '';
-    }
-  }
-
-  function writeDraft(key: string, value: string): void {
-    if (typeof localStorage === 'undefined') return;
-    try {
-      if (!composerLegacyRecovery) liveComposer?.update(key.slice(DRAFT_PREFIX.length),
-        key === currentDraftKey ? { ...compositeComposerInput(), text: value }
-          : { ...(liveComposer?.hydrate(key.slice(DRAFT_PREFIX.length)).input ?? emptyComposerInput()),
-            input_revision: crypto.randomUUID(), text: value });
-    } catch {
-      // non-fatal
-    }
-  }
-
-  // Mobile browsers can freeze or kill a backgrounded PWA without further
-  // events, so persist the in-flight debounced draft as soon as the page is
-  // hidden instead of waiting for the debounce timer.
-  function flushPendingDraft(): void {
-    if (draftSaveTimer === null || typeof window === 'undefined') return;
-    window.clearTimeout(draftSaveTimer);
-    draftSaveTimer = null;
-    if (currentDraftKey) writeDraft(currentDraftKey, composer);
-  }
-  let showDropZone = $state(false);
-  let dragCounter = 0;
-  const PASTE_DUPLICATE_SUPPRESSION_MS = 2000;
   const CONTEXT_DONUT_RADIUS = 15.5;
   const CONTEXT_DONUT_CIRCUMFERENCE = 2 * Math.PI * CONTEXT_DONUT_RADIUS;
   let selectedAgentIds = $state<string[]>([]);
@@ -683,26 +380,11 @@ import X from 'lucide-svelte/icons/x';
   let selectedSidebarAttentionOrigin = $state<HTMLElement | null>(null);
   let headerInfoOpen = $derived(conversationInfoDrawer.open);
   let headerInfoMode = $derived(conversationInfoDrawer.mode);
-  // The inspector's usage and session panels are not on the chat's first paint; they load when
-  // it opens. Its tab strip renders at once.
-  let inspectorPanels = $state.raw(peekInspectorPanels());
-  let inspectorPanelsError = $state(false);
-  /** The Usage scope; it lives as long as the Usage section, like the panel's own did. */
-  let usageInclusion = $state<UsageInclusion>('direct');
-  function resetUsageScopeOnUnmount(_section: HTMLElement) {
-    return { destroy() { usageInclusion = 'direct'; } };
-  }
-  // The panel area shows its loading text only when the chunk takes longer than a glance.
-  let inspectorPanelsSlow = $state(false);
-  // An inspector restored open on a panel tab needs its chunk for its first frames: start it
-  // now, beside the chat bootstrap. The inspector still restores at once, so the chat layout
-  // never changes when the chunk arrives. A `view=work` deep link opens Work and needs no panel.
-  if (typeof window !== 'undefined'
-    && page.url.searchParams.get('view') !== 'work'
-    && restoredInspectorPanelTab(conversationInspectorFits(window.innerWidth))) {
+  // The inspector is not on the chat's first paint. One restored open needs it for its first
+  // frames, so it loads beside the chat bootstrap; otherwise it loads once the chat is idle.
+  if (typeof window !== 'undefined' && restoredInspectorOpen(conversationInspectorFits(window.innerWidth))) {
     prefetchInspectorPanels();
   }
-  // Otherwise fetch the panels once the chat is idle, so a first open is immediate too.
   onMount(() => {
     const prefetch = () => { prefetchInspectorPanels(); };
     // Safari has no requestIdleCallback; a short delay after first paint serves the same end.
@@ -710,120 +392,24 @@ import X from 'lucide-svelte/icons/x';
     const handle = idle ? requestIdleCallback(prefetch, { timeout: 5000 }) : window.setTimeout(prefetch, 2000);
     return () => { if (idle) cancelIdleCallback(handle); else clearTimeout(handle); };
   });
-  $effect(() => {
-    // Only the Usage and Session tabs show a panel; other tabs leave it to the idle prefetch.
-    // A `view=work` link switches a restored tab to Work once the conversation loads (the deep
-    // link effect below, which then reruns this one), so wait for it.
-    const workLinkPending = page.url.searchParams.get('view') === 'work'
-      && (!currentConversation || deepLinkConsumedFor !== currentConversation.conversation_id);
-    if (!headerInfoOpen || (headerInfoMode !== 'usage' && headerInfoMode !== 'session') || workLinkPending
-      || inspectorPanels) return;
-    inspectorPanelsError = false;
-    inspectorPanelsSlow = false;
-    const slow = window.setTimeout(() => { inspectorPanelsSlow = true; }, 400);
-    // Joins a prefetch in flight; its failure shows here and a later open retries.
-    loadInspectorPanels().then(
-      (panels) => { inspectorPanels = panels; },
-      () => { inspectorPanelsError = true; },
-    ).finally(() => clearTimeout(slow));
-    return () => clearTimeout(slow);
-  });
   let headerInfoTrigger: HTMLElement | null = null;
   let headerInfoConversationId: string | null = null;
-  let focusedSessionId = $state<string | null>(null);
-  let childView = $state<ChildView | null>(null);
-  let childChat = $state<{ diagnosticStore: () => ChatV2Store | null } | null>(null);
-  let parentSurfaceWasHidden = false;
-  let parentSurfaceScrollTop = 0;
-  let parentSurfaceAnchor: ReturnType<typeof captureTimelineAnchor> = null;
-  let parentSurfaceTransitionGeneration = 0;
-  let selectedChildWorkstream = $state<WorkstreamRef | null>(null);
-  let runtimeActiveChildSessionIds = $state<Set<string>>(new Set());
-  let runtimeActiveSessionIds = $derived([...runtimeActiveChildSessionIds]);
-  let focusedWorkCategory = $state<WorkCategory>('files');
-  let focusedWorkInitialFocus = $state<WorkInitialFocus | null>(null);
-  let activityOverview = $state<ActivityOverviewResponse | null>(null);
-  let rootActivityOverview = $state<ActivityOverviewResponse | null>(null);
-  let rootOverviewAbortController: AbortController | null = null;
-  let activityOverviewReadState = $state(emptyActivityOverviewReadState());
-  let activityOverviewAbortController: AbortController | null = null;
-  let activityOverviewGeneration = 0;
-  let treeRootConversationId = $derived(
-    currentConversation ? controllerRootConversationId(currentConversation) : null,
-  );
-  let scopedRootActivityOverview = $derived(rootOverviewForConversation(
-    rootActivityOverview,
-    treeRootConversationId,
-  ) ?? rootOverviewForConversation(
-    rootActivityOverview,
-    currentConversation?.conversation_id,
-  ));
-  let explicitFocusedIdentity = $state<WorkstreamRef | null>(null);
-  let requestedInspectorScope = $derived(
-    currentConversation
-      ? childView
-        ? childViewScope(childView)
-        : resolvedWorkSubtreeScope(
-            currentConversation.conversation_id,
-            focusedSessionId,
-            scopedRootActivityOverview?.workstreams ?? [],
-            explicitFocusedIdentity,
-          )
-      : null,
-  );
-  let scopedActivityOverview = $derived(
-    activityOverview?.scope.key === requestedInspectorScope?.key ? activityOverview : null,
-  );
-  let renderedActivityOverview = $derived(
-    requestedInspectorScope?.key === (
-      treeRootConversationId ? conversationTimelineScope(treeRootConversationId).key : null
-    )
-      ? scopedRootActivityOverview
-      : scopedActivityOverview
-        ? {
-            ...scopedActivityOverview,
-            workstreams: scopedRootActivityOverview?.workstreams
-              ?? scopedActivityOverview.workstreams,
-          }
-        : null,
-  );
-  let overviewReadPresentation = $derived.by(() => {
-    const focusedScopeKey = inspectorScope?.key ?? null;
-    const rootScopeKey = treeRootConversationId
-      ? conversationTimelineScope(treeRootConversationId).key
-      : null;
-    if (!focusedScopeKey || !rootScopeKey) {
-      return { loading: false, refreshing: false, ready: false, error: null };
-    }
-    const focusedHasData = scopedActivityOverview?.scope.key === focusedScopeKey;
-    const rootHasData = Boolean(scopedRootActivityOverview);
-    return activityOverviewReadPresentation(
-      activityOverviewReadState,
-      focusedScopeKey === rootScopeKey
-        ? [{ section: 'focused', scopeKey: focusedScopeKey, hasData: focusedHasData }]
-        : [
-            { section: 'root', scopeKey: rootScopeKey, hasData: rootHasData },
-            { section: 'focused', scopeKey: focusedScopeKey, hasData: focusedHasData },
-          ],
-    );
+  // The inspector loads lazily; a Work request made before it mounted applies once it has,
+  // only for the scope it was made in and while that Work tab is still open.
+  let pageInspector = $state<{ openWork(category: WorkCategory, focus?: WorkInitialFocus | null, sessionId?: string): void } | undefined>();
+  let pendingInspectorWork = $state<{
+    scopeKey: string; category: WorkCategory; focus: WorkInitialFocus | null; sessionId?: string;
+  } | null>(null);
+  $effect(() => {
+    const request = pendingInspectorWork;
+    if (!request) return;
+    const current = request.scopeKey === navigation.scope.key && conversationInfoDrawer.open && headerInfoMode === 'work';
+    if (current && !pageInspector) return;
+    untrack(() => {
+      if (current) pageInspector?.openWork(request.category, request.focus, request.sessionId);
+      pendingInspectorWork = null;
+    });
   });
-  let directManagedWorkstream = $derived(
-    currentConversation?.managed_agent
-      ? renderedActivityOverview?.workstreams.find(
-          (node) => node.conversation_id === currentConversation?.conversation_id,
-        ) ?? null
-      : null,
-  );
-  let focusedWorkstream = $derived(focusedSessionId
-    ? workstreamForSession(renderedActivityOverview?.workstreams ?? [], focusedSessionId)
-      ?? (explicitFocusedIdentity?.session_id === focusedSessionId ? explicitFocusedIdentity : null)
-    : directManagedWorkstream ?? renderedActivityOverview?.workstreams.find((node) => node.current) ?? null);
-  let canonicalFocusedSessionId = $derived(
-    focusedSessionId ? focusedWorkstream?.session_id ?? focusedSessionId : null
-  );
-  let treeFocusedSessionId = $derived(
-    canonicalFocusedSessionId ?? directManagedWorkstream?.session_id ?? null,
-  );
   let deepLinkConsumedFor: string | null = null;
   let chatShellElement = $state<HTMLElement | null>(null);
   let chatShellWidth = $state(0);
@@ -855,7 +441,6 @@ import X from 'lucide-svelte/icons/x';
     const loadedConversationId = currentConversation?.conversation_id;
     if (requestedView !== 'work' || !loadedConversationId || deepLinkConsumedFor === loadedConversationId) return;
     deepLinkConsumedFor = loadedConversationId;
-    cancelActivityOverviewDemand();
     conversationInfoDrawer.mode = 'work';
     conversationInfoDrawer.setOpen(true);
   });
@@ -872,17 +457,10 @@ import X from 'lucide-svelte/icons/x';
   });
    let queuedCount = $state(0);
   let queuedMessages = $state<QueuedMessage[]>([]);
-  let queueBusyId = $state<string | null>(null);
-  let queueExpandedIds = $state<string[]>([]);
-  let queueEditingId = $state<string | null>(null);
-  let queueEditContent = $state('');
-  let queueEditError = $state('');
   let chatV2Store = $state.raw(new ChatV2Store());
   let timelineController: TimelineController | null = null;
   let releaseTimeline: (() => void) | null = null;
   let stopTimelineOwnership: (() => void) | null = null;
-  let stopTimelineMembership: (() => void) | null = null;
-  let timelineMembershipRevision = 0;
   let timelineIdentityRequired = $state(false);
   let timelineIdentityError = $state('');
   let recoveringTimelineOwner = $state(false);
@@ -892,12 +470,10 @@ import X from 'lucide-svelte/icons/x';
   let pageAlive = true;
   onDestroy(() => {
     pageAlive = false;
-    timelineViewportStates.invalidate();
     timelineLoadAbort.abort();
     initialTimelineLoad?.abort();
     timelineOwnerRecovery?.abort();
     stopTimelineOwnership?.();
-    stopTimelineMembership?.();
     releaseTimeline?.();
   });
 
@@ -911,48 +487,16 @@ import X from 'lucide-svelte/icons/x';
     timelineLoadAbort = new AbortController();
     releaseTimeline?.();
     stopTimelineOwnership?.();
-    stopTimelineMembership?.();
     const acquired = acquireTimeline(conversationTimelineScope(conversationId));
     adoptTimeline(acquired);
     return acquired.controller;
   }
 
   function adoptTimeline(acquired: ReturnType<typeof acquireTimeline>): void {
-    tailWindowRows = TIMELINE_WINDOW_TARGET_ROWS;
-    stopTimelineMembership?.();
-    timelineViewportStates.invalidateWindow();
+    timelineSurface?.adoptTimeline();
     timelineController = acquired.controller;
     releaseTimeline = acquired.release;
     chatV2Store = timelineController.store;
-    const current = acquired.controller;
-    const attachedStore = current.store;
-    let attached = true;
-    const stop = attachedStore.observeMembership((before, after) => {
-      if (!attached || !pageAlive || !current.current || current !== timelineController
-        || currentConversation?.conversation_id !== current.scope.conversation_id
-        || !timelineViewportStates.hasRetainedWindow(current.scope.key, conversationLoadRequestId)) return;
-      const revision = ++timelineMembershipRevision;
-      const anchor = userScrolledUp && !childView && timelineInitialPositionSettled ? readingAnchorForMutation() : null;
-      const renderable = (items: readonly ChatV2TimelineItem[]) => items
-        .filter(isRenderableTimelineItem).filter(item => !isPinnedTransientNotice(item));
-      const beforeItems = renderable(before);
-      const afterItems = renderable(after);
-      const window = userScrolledUp
-        ? reconcileTimelineMembership(timelineWindow, beforeItems, afterItems, loadingOlderMessages)
-        : loadingOlderMessages
-          ? { start: Math.max(0, afterItems.length - TIMELINE_WINDOW_MAX_ROWS * 3), end: null }
-          : timelineWindow;
-      return () => {
-        if (!userScrolledUp && loadingOlderMessages) {
-          tailWindowRows = Math.min(TIMELINE_WINDOW_MAX_ROWS * 3, afterItems.length);
-        }
-        lastRenderableVisibleCount = afterItems.length;
-        if (attached && current.current && revision === timelineMembershipRevision) {
-          void applyAnchoredTimelineWindow(window, anchor);
-        }
-      };
-    });
-    stopTimelineMembership = () => { attached = false; stop(); };
     stopTimelineOwnership = timelineController.onInvalidated(caught => {
       if (!pageAlive || timelineController !== acquired.controller) return;
       requireTimelineIdentity(caught);
@@ -965,15 +509,12 @@ import X from 'lucide-svelte/icons/x';
       timelineIdentityError = caught.message;
       ++conversationLoadRequestId;
       timelineLoadAbort.abort(caught);
-      olderMessagesAbortController?.abort(caught);
+      timelineSurface?.cancelBackfill();
       timelineOwnerRecovery?.abort(caught);
-      chatV2Lifecycle.release();
-      if (activeConversationId) wsClient.unsubscribeConversation(activeConversationId);
       unsubscribeWs?.();
       unsubscribeWs = null;
       conversationPreloader.dispose();
       clearControllerRecovery();
-      chatV2OutboxRetry.cancelAll();
       for (const timer of chatV2CanonicalRecoveryTimers.values()) clearTimeout(timer);
       chatV2CanonicalRecoveryTimers.clear();
       chatV2CanonicalRecoveryCoalescer.clear();
@@ -1022,67 +563,58 @@ import X from 'lucide-svelte/icons/x';
       if (pageAlive) recoveringTimelineOwner = false;
     }
   }
-  const chatV2Lifecycle = new ChatV2ConversationLifecycle(wsClient);
-  const focusedSessionIdentityLoader = new FocusedSessionIdentityLoader(
-    (sessionId, signal) => api.sessions.detail(sessionId, { signal }),
-  );
-  onDestroy(() => focusedSessionIdentityLoader.dispose());
+  const navigation = new SessionNavigation({
+    controller: () => shownController,
+    rootConversationId: () => currentConversation?.conversation_id ?? routeConversationId,
+    rootScope: () => conversationTimelineScope(currentConversation?.conversation_id ?? routeConversationId),
+    activeSessionId: () => currentConversation?.active_session_id ?? '',
+  });
+  onDestroy(() => navigation.reset());
+  let openedSession = $state<SurfaceSession | undefined>();
+  // The opened session's live state, ahead of the next overview read; it ends with that session's view.
+  let openedRuntime = $state<{ sessionId: string; active: boolean } | null>(null);
+  let runtimeActiveSessionIds = $derived.by(() => {
+    const node = navigation.selected?.node;
+    const live = openedRuntime?.active && openedRuntime.sessionId === navigation.selected?.sessionId
+      && node?.activity_state !== 'closed' && !isTerminalSessionStatus(node?.status);
+    return live ? [openedRuntime!.sessionId] : [];
+  });
   let browserVisible = $state(false);
-  let focusedDiagnostics = $state<FocusedSessionDiagnosticsState>({
+  const socketState = wsClient.state;
+  // An opened session's context is read for it; the conversation's own comes with its timeline.
+  let openedDiagnostics = $state<FocusedSessionDiagnosticsState>({
     sessionId: null,
     contextUsage: null,
     freshness: 'unavailable',
   });
-  const focusedDiagnosticsController = new FocusedSessionDiagnosticsController(
+  const openedDiagnosticsController = new FocusedSessionDiagnosticsController(
     wsClient,
     (scope, options) => chatV2Api.snapshot(scope, options),
     (state) => {
-      focusedDiagnostics = state;
+      openedDiagnostics = state;
     },
-    () => loadVisibleActivityOverview(true),
+    async () => {
+      // Feed the caught-up node back: diagnostics compare runtime data with the selected node.
+      const applied = await navigation.refreshSelected().catch(() => false);
+      if (applied) invalidateWorkScope(navigation.scope.key);
+      return applied;
+    },
   );
-  onDestroy(() => focusedDiagnosticsController.dispose());
+  onDestroy(() => openedDiagnosticsController.dispose());
   $effect(() => {
-    const sessionId = focusedWorkstream?.session_id ?? null;
-    const scope = sessionId
-      ? sessionTimelineScope(sessionId, focusedWorkstream?.conversation_id ?? null)
-      : null;
+    const selected = navigation.selected;
     const visible = browserVisible
       && conversationInfoDrawer.open
       && (headerInfoMode === 'overview' || headerInfoMode === 'context');
-    focusedDiagnosticsController.select(scope, focusedWorkstream, visible);
-  });
-  const chatV2Outbox = typeof indexedDB === 'undefined'
-    ? createMemoryChatV2Outbox()
-    : createIndexedDbChatV2Outbox();
-  let chatV2OutboxReady = false;
-  let chatV2OutboxDraining = false;
-  let chatV2PendingDrain: (() => Promise<void>) | null = null;
-  const chatV2OutboxRetry = new OutboxRetryScheduler();
-  onDestroy(() => {
-    chatV2PendingDrain = null;
-    chatV2OutboxRetry.cancelAll();
+    openedDiagnosticsController.select(
+      selected ? navigation.scope : null,
+      selected?.node ?? null,
+      visible,
+    );
   });
 
-  const TIMELINE_WINDOW_TARGET_ROWS = TIMELINE_WINDOW_TARGET_ROWS_HELPER;
-  const TIMELINE_WINDOW_PAGE_ROWS = TIMELINE_WINDOW_PAGE_ROWS_HELPER;
-  const TIMELINE_WINDOW_MAX_ROWS = TIMELINE_WINDOW_MAX_ROWS_HELPER;
-  // Single window object over renderable rows. `start` is the first rendered
-  // index; `end` null means "render to the tail" (live). Kept in sync with the
-  // pure helpers in chat-page.ts so the logic is unit-testable.
-  let timelineWindow = $state<TimelineWindow>({ start: 0, end: null });
-  let tailWindowRows = TIMELINE_WINDOW_TARGET_ROWS;
-  let timelineWindowRevision = 0;
-  let timelineWindowPending = false;
-  let timelineScrollWriteRevision = 0;
-  let visibleStartIndex = $derived(timelineWindow.start);
-  let visibleEndIndex = $derived(timelineWindow.end);
-  let timelineViewportFillScheduled = false;
-  let timelineViewportFillInFlight = false;
-  let lastRenderableVisibleCount = 0;
   let activeConversationId = '';
   let routeConversationId = $derived(page.params.conversationId ?? '');
-  let activeSessionLastSeq = 0;
   let conversationViewServerTimeMs = 0;
   let lastConversationViewRefreshAt = 0;
   let lastSidebarSyncAt = 0;
@@ -1134,52 +666,22 @@ import X from 'lucide-svelte/icons/x';
   let staleRuntimeGuardTimer: number | null = null;
   const STALE_RUNTIME_REFRESH_MS = 30000;
   const CONVERSATION_SUBLOAD_TIMEOUT_MS = 35_000;
-  let olderMessagesCursor = $state<string | null>(null);
-  let hasOlderMessages = $state(false);
   const CONVERSATION_VIEW_CACHE_LIMIT = 20;
   const SIDEBAR_PROJECTION_CACHE_LIMIT = 8;
   const sidebarProjectionCache = new Map<string, SidebarProjection>();
-  const escalationTimeoutSeconds = 300;
-  let escalations = $state<Escalation[]>([]);
-  let selectedManagedChildConversationId = $derived(
-    childView?.kind === 'managed' ? childView.conversationId : null,
-  );
-  let lastManagedInteractionScopeKey = $state<string | null>(null);
-  let visibleEscalations = $derived(
-    escalations.filter((item) => managedInteractionVisibleInScope(
-      item.managed_origin_conversation_id,
-      selectedManagedChildConversationId,
-    )),
-  );
-  $effect(() => {
-    const conversationId = currentConversation?.conversation_id ?? null;
-    const scopeKey = conversationId
-      ? `${conversationId}:${selectedManagedChildConversationId ?? 'parent'}`
-      : null;
-    if (
-      !conversationId
-      || !scopeKey
-      || scopeKey === lastManagedInteractionScopeKey
-    ) return;
-    lastManagedInteractionScopeKey = scopeKey;
-    escalationSettledAck = null;
-    directQuestionAck = null;
-    beginPendingNotificationRefresh(conversationId);
-    void refreshPendingDirectQuestion();
+  let selectedManagedChildConversationId = $derived.by(() => {
+    const node = navigation.selected?.node;
+    const view = node ? childViewForWorkstream(node, currentConversation?.conversation_id ?? routeConversationId) : null;
+    return view?.kind === 'managed' ? view.conversationId : null;
   });
-  let escalationBusyCallId = $state<string | null>(null);
-  let escalationResolutionPending = $state<Escalation | null>(null);
-  // Local, decision-correct acknowledgement shown immediately after a
-  // successful REST resolve, before any WebSocket/state confirmation
-  // arrives. Cleared once a newer escalation takes the slot or the
-  // conversation-level escalation state resets.
-  let escalationSettledAck = $state<{ callId: string; toolName: string | null; decision: 'approve' | 'deny' } | null>(null);
-  // Call IDs resolved locally via REST success but not yet confirmed
-  // removed by the backend (WebSocket ack or canonical state refresh).
-  // Used to keep a settled escalation from being resurrected by a
-  // slightly stale push frame, catch-up refresh, or state hydration.
-  let locallySettledEscalationCallIds = $state<Set<string>>(new Set());
-  let escalationError = $state('');
+  // The conversation's requests waiting for the user, the one model every window and panel shows. An opened managed
+  // conversation narrows them to its own.
+  const pendingModel = $derived(conversationController(currentConversation?.conversation_id)?.pending ?? null);
+  function pendingBelongs(item: Notification): boolean {
+    const origin = item.payload.managed_origin_conversation_id;
+    return managedInteractionVisibleInScope(typeof origin === 'string' ? origin : null, selectedManagedChildConversationId);
+  }
+  const hasVisiblePending = $derived((pendingModel?.items ?? []).some(pendingBelongs));
   let criticalEventStoreError = $state('');
   let controllerRecoveryPending = $state(false);
   let controllerRecoveryTimer: number | null = null;
@@ -1201,21 +703,16 @@ import X from 'lucide-svelte/icons/x';
       if (routeConversationId && (initialLoadTimedOut || error)) void openConversation(routeConversationId);
       return;
     }
-    const retrySubloads = Boolean(historyError || sessionsError);
-    const retryEscalations = Boolean(escalationError);
-    if (!retrySubloads && !retryEscalations) return;
+    if (!historyError && !sessionsError) return;
     connectivityRetryPending = true;
     try {
-      if (retrySubloads) await retryConversationSubloads();
-      if (retryEscalations) await refreshEscalations();
+      await retryConversationSubloads();
     } finally {
       connectivityRetryPending = false;
     }
   }
 
   $effect(() => onConnectivityRestored(() => { void retryLoadsAfterConnectivityRestored(); }));
-  let escalationCountdownTimer: number | null = null;
-  let notificationRefreshTimer: number | null = null;
   let pushPromptDismissed = $state(hasDismissedWebPushPrompt());
   let pushSubscriptionKnownEnabled = $state(hasEnabledWebPush());
   let pushPromptBusy = $state(false);
@@ -1223,9 +720,8 @@ import X from 'lucide-svelte/icons/x';
   let pushDeliveryError = $state('');
   let awaitingAssistantStart = $state(false);
   let turnInProgress = $state(false);
-  let cancelTurnPendingConversationId = $state<string | null>(null);
   let cancelTurnPending = $derived(
-    currentConversation?.conversation_id === cancelTurnPendingConversationId
+    conversationController(currentConversation?.conversation_id)?.send.stopping === true
   );
   let retryWaitingTurn = $derived(
     chatV2Store.snapshot.runtime?.active_turn?.status === 'waiting'
@@ -1238,154 +734,42 @@ import X from 'lucide-svelte/icons/x';
   // Track the turn_id of the currently running turn (set on turn_started).
   let currentActiveTurnId = $state<string | null>(null);
   let activeTurnChatMode = $state<ChatModeTone>('default');
-  let lastSubmittedMessage = '';
   let lastRecoverableMessage = $state('');
   let lastRecoverableTurnId = $state<string | null>(null);
   let suppressedRecoverableTurnId = $state<string | null>(null);
-  let showNewChatModal = $state(false);
-  let newChatAgentId = $state('');
-  let newChatAgentProfileId = $state('');
-  let newChatAgentProfileMode = $state<'auto' | 'default' | null>(null);
-  let newChatProjectId = $state('');
   let newChatCreating = $state(false);
-  let newChatError = $state('');
-  let newChatHandoff = $state<import('$lib/chat-v2/types').HandoffTimelineItem | null>(null);
-  let newChatHandoffSource = $state('');
-  let newChatCreated = $state<Conversation | null>(null);
   let editingTitle = $state(false);
   let editTitleValue = $state('');
   let titleSuggestionLoading = $state(false);
   let ignoreNextTitleBlur = $state(false);
+  let titleIconPickerOpen = false;
   let sessionIdCopied = $state(false);
   let showAgentProfile = $state<'header' | 'sidebar' | null>(null);
-  let quickProfileBusy = $state(false);
-  let composerAdmissionBusy = $state(false);
-  // The canonical snapshot omits runtime override sources, and the info-drawer
-  // loader (loadSessionInfo) is invalidated by route lifecycle effects. Keep the
-  // quick switcher's runtime selection per session so it survives navigation
-  // (A -> B -> A) and fetch it independently of the drawer.
-  type RuntimeSelection = import('$lib/types/api').RuntimeSelection;
-  let quickProfileRuntimeBySession = $state<RuntimeBySession>({});
-  const quickProfileRuntimeInFlight = new Set<string>();
-  const quickProfileRuntimeFailures = new Map<string, number>();
-
-  function recordQuickProfileRuntime(sid: string, selection: RuntimeSelection): void {
-    const next = recordRuntimeForSession(quickProfileRuntimeBySession, sid, selection);
-    if (next !== quickProfileRuntimeBySession) quickProfileRuntimeBySession = next;
-  }
-
-  // Every runtime update for the active session (command responses, drawer
-  // loads, this loader) flows through latestRuntimeSelection; mirror it.
+  // The profile switcher shows the active session's runtime, which the conversation controller reads once per
+  // session revision (rotation, pin change, settled turn), shared with every other view of the conversation.
+  const shownController = $derived(conversationController(currentConversation?.conversation_id));
+  const profileRuntime = $derived(shownController?.runtime ?? null);
+  // Root sessions (status, rotation lineage) come from the controller, re-read on rotation and when a session ends.
+  const sessions = $derived(shownController?.rootSessions ?? []);
+  $effect(() => shownController?.watchLineage());
   $effect(() => {
-    const latest = latestRuntimeSelection;
-    if (latest) untrack(() => recordQuickProfileRuntime(latest.sessionId, latest.selection));
+    const conversationId = shownController?.conversationId;
+    const list = sessions;
+    untrack(() => syncActiveSessionAttention(conversationId, list));
   });
-
-  async function loadQuickProfileRuntime(sid: string): Promise<void> {
-    quickProfileRuntimeInFlight.add(sid);
-    try {
-      const detail = await api.sessions.intarisDetail(sid);
-      // Session-keyed storage is valid even if the user navigated away.
-      if (detail.runtime_selection) recordQuickProfileRuntime(sid, detail.runtime_selection);
-      else quickProfileRuntimeFailures.set(sid, QUICK_PROFILE_RUNTIME_MAX_FAILURES);
-    } catch {
-      // Indicator is best-effort; retry a bounded number of times.
-      quickProfileRuntimeFailures.set(sid, (quickProfileRuntimeFailures.get(sid) ?? 0) + 1);
-    } finally {
-      quickProfileRuntimeInFlight.delete(sid);
-    }
-  }
-
   $effect(() => {
     const conversation = currentConversation;
-    const sid = conversation?.active_session_id;
-    if (!conversation || !sid || childView) return;
-    const agent = conversationAgent(conversation);
-    if (!agent || agentQuickProfileSelection(agent).options.length === 0) return;
-    if (!shouldLoadRuntimeForSession(
-      quickProfileRuntimeBySession, sid, quickProfileRuntimeInFlight, quickProfileRuntimeFailures
-    )) return;
-    void untrack(() => loadQuickProfileRuntime(sid));
+    const agent = conversation && !navigation.selected ? conversationAgent(conversation) : null;
+    if (!shownController || !agent || agentQuickProfileSelection(agent).options.length === 0) return;
+    return shownController.watchRuntime();
   });
 
-  async function selectQuickProfile(profileId: string): Promise<void> {
-    if (!currentConversation || quickProfileBusy || composerAdmissionBusy || voiceTranscribing || turnInProgress || awaitingAssistantStart) return;
-    const conversationId = currentConversation.conversation_id;
-    quickProfileBusy = true;
-    try {
-      const response = await executeCommandWithRetry(conversationId, `/profile ${profileId}`);
-      if (currentConversation?.conversation_id === conversationId) await applyCommandResponse(response);
-    } catch (error) {
-      addToast(asApiError(error).message, 'error', 4000, 'Unable to switch profile');
-    } finally {
-      quickProfileBusy = false;
-    }
-  }
-  let childWorkstream = $derived.by(() => {
-    if (!childView || !selectedChildWorkstream) return null;
-    const overviewNode = childViewWorkstream(renderedActivityOverview?.workstreams ?? [], childView);
-    return enrichChildWorkstream(selectedChildWorkstream, overviewNode);
-  });
-  let childManagedConversation = $state<Conversation | null>(null);
-  let childManagedBusy = $state<string | null>(null);
-  let childManagedError = $state('');
-  $effect(() => {
-    const hidden = Boolean(childView);
-    const transitionGeneration = ++parentSurfaceTransitionGeneration;
-    timelineInitialPositionSettled = false;
-    if (hidden) {
-      parentSurfaceWasHidden = true;
-      return;
-    }
-    if (!parentSurfaceWasHidden) return;
-    parentSurfaceWasHidden = false;
-    const restorePausedPosition = userScrolledUp;
-    const loadId = conversationLoadRequestId;
-    const controller = timelineController;
-    untrack(() => {
-      void tick().then(() => {
-        requestAnimationFrame(() => {
-          if (!pageAlive || loadId !== conversationLoadRequestId || !controller?.current
-            || !timelineViewportStates.hasRetainedWindow(controller.scope.key, loadId)
-            || controller !== timelineController || transitionGeneration !== parentSurfaceTransitionGeneration || childView) return;
-          if (restorePausedPosition) {
-            writeProgrammaticScrollTop(parentSurfaceScrollTop);
-            restoreTimelineAnchor(parentSurfaceAnchor);
-          } else {
-            scrollToBottom();
-          }
-          requestAnimationFrame(() => {
-            if (pageAlive && loadId === conversationLoadRequestId && controller.current
-              && controller === timelineController
-              && timelineViewportStates.hasRetainedWindow(controller.scope.key, loadId)
-              && transitionGeneration === parentSurfaceTransitionGeneration && !childView) {
-              timelineInitialPositionSettled = true;
-            }
-          });
-        });
-      });
-    });
-  });
-  let childBackgroundWork = $derived(
-    directChildBackgroundWork(
-      backgroundWork.items,
-      workstreamSessionIds(childWorkstream),
-    ),
-  );
-  $effect(() => {
-    const sessionId = childView?.sessionId;
-    const terminal = childWorkstream?.activity_state === 'closed'
-      || isTerminalSessionStatus(childWorkstream?.status);
-    if (!sessionId || !terminal || !runtimeActiveChildSessionIds.has(sessionId)) return;
-    const next = new Set(runtimeActiveChildSessionIds);
-    next.delete(sessionId);
-    runtimeActiveChildSessionIds = next;
-  });
-  let subSessionUserScrolledUp = $state(false);
+  // The conversation's timeline view: rows, render window, reading position, older history and find in chat.
+  let timelineSurface = $state<SurfaceTimeline | null>(null);
+  // Owned here: a conversation opens before its view mounts when the route switches from an app-contact chat.
+  const timelineViewportStates = new TimelineViewportStateStore(20);
+  onDestroy(() => timelineViewportStates.invalidate());
   let timelineEl = $state<HTMLDivElement | null>(null);
-  let timelineContentEl = $state<HTMLDivElement | null>(null);
-  let userScrolledUp = $state(false);
-  let tailPinned = $state(false);
   const observedConversationReads = new ObservedConversationReadTracker({
     markRead: (conversationId) => api.conversations.markRead(conversationId),
     optimisticRead: (conversationId, readThrough) => {
@@ -1400,31 +784,22 @@ import X from 'lucide-svelte/icons/x';
     ),
     reconcile: () => scheduleSidebarReconciliation('observed-read-failed'),
   });
-  let loadingOlderMessages = $state(false);
-  let programmaticScroll = false;
-  // The scrollTop value written by the most recent programmatic scroll. Used
-  // to suppress the async scroll event that the browser delivers after a
-  // programmatic scrollTop write — that event can arrive after programmaticScroll
-  // has already been cleared (it is dispatched on the next animation frame, not
-  // synchronously), causing handleTimelineScroll to treat the programmatic
-  // position as a user gesture and falsely re-pin the tail.
-  let programmaticScrollTarget: number | null = null;
-  let bottomScrollPending = false;
-  let pendingBottomScrollForce = false;
   let timelineInitialPositionSettled = $state(false);
-  const timelineViewportStates = new TimelineViewportStateStore(CONVERSATION_VIEW_CACHE_LIMIT);
-  let timelineViewportTransition: TimelineViewportTransition | null = null;
-  let userScrollIntentUp = false;
-  let lastTimelineTouchY: number | null = null;
-  let lastTimelineScrollTop = $state(0);
   let footerChromeEl = $state<HTMLDivElement | null>(null);
   let selectedChannels = $state<string[]>(['web']);
-  let chatSidebarCollapsed = $state(false);
   const CHAT_SIDEBAR_DEFAULT_WIDTH = 272;
   const CHAT_SIDEBAR_LEGACY_DEFAULT_WIDTH = 304;
-  let chatSidebarWidth = $state(CHAT_SIDEBAR_DEFAULT_WIDTH);
   const CHAT_SIDEBAR_MIN_WIDTH = 240;
   const CHAT_SIDEBAR_MAX_WIDTH = 480;
+  // The app is client-rendered only, so the saved desktop state is known when the first frame is built.
+  const savedChatSidebar = savedChatSidebarState();
+  let chatSidebarCollapsed = $state(savedChatSidebar.collapsed);
+  let chatSidebarWidth = $state(savedChatSidebar.width);
+  // The conversation list is the page itself on /chat and for a chat that did not open. While the chat named
+  // by the address loads, a phone keeps the chat's page and the list stays a closed drawer.
+  let conversationListIsPage = $derived(
+    !currentConversation && (!routeConversationId || Boolean(error) || initialLoadTimedOut),
+  );
   let compactSidebarForInspector = $derived(false);
   let canPinInspector = $derived(
     conversationInspectorFits(
@@ -1479,33 +854,7 @@ import X from 'lucide-svelte/icons/x';
     lastRuntimeSnapshotAt = Date.now();
     applyContextUsageSnapshot(chatV2Store.snapshot.runtime?.context_usage);
     applyLastGenerationSnapshot(chatV2Store.snapshot.runtime?.last_generation);
-    const snapshotOverview = visibleSnapshotOverview(snapshot, inspectorScope?.key);
-    const snapshotRoot = rootOverviewForConversation(snapshot.activity_overview ?? null, treeRootConversationId);
-    if (snapshotRoot) rootActivityOverview = snapshotRoot;
-    if (snapshotOverview) activityOverview = snapshotOverview;
-    // Refresh the older-history cursor from the snapshot when we do not already
-    // hold one, or when the caller explicitly signals a lineage reset (e.g. a
-    // cursor_mismatch/reset_required fallback, or no sync cursor could be
-    // established at all). Without this, a snapshot recovery (reconnect,
-    // outbox drain, cancel) left olderMessagesCursor stale/empty and
-    // subsequent scroll-up backfills became no-ops. A deeper cursor from prior
-    // backfill is kept in the ordinary (non-reset) case. On a lineage reset a
-    // previously held cursor may reference an event chain that no longer
-    // exists (e.g. it was restored from a cached view of an older lineage), so
-    // it must always be replaced from the fresh snapshot instead of preserved.
-    const cursorResolution = resolveOlderMessagesCursorAfterSnapshot({
-      currentCursor: olderMessagesCursor,
-      beforeCursor: snapshot.timeline.before_cursor ?? null,
-      hasMoreBefore: snapshot.timeline.has_more_before,
-      resetLineage: options.resetLineage === true,
-    });
-    olderMessagesCursor = cursorResolution.olderMessagesCursor;
-    hasOlderMessages = cursorResolution.hasOlderMessages;
     applyChatV2StateToTimeline();
-    chatV2Lifecycle.acceptSnapshot(
-      conversationTimelineScope(snapshot.conversation.conversation_id),
-      snapshot.cursor,
-    );
     return true;
   }
 
@@ -1549,57 +898,6 @@ import X from 'lucide-svelte/icons/x';
   // response for A that resolves after A->B->A switching advanced state past
   // its basis cursor" for the proof this relies on.
 
-
-
-  async function applyChatV2Frame(frame: ChatRealtimeFrame): Promise<void> {
-    if (!timelineController?.current) return;
-    const previousStatus = chatV2Store.snapshot.syncStatus;
-    const previouslyActive = chatV2Store.snapshot.runtime?.has_active_turn === true;
-    const result = chatV2Store.applyRealtime(frame);
-    if (result.outcome === 'cursor_mismatch' || result.outcome === 'reset_required') {
-      await recoverChatV2Canonical(frame.conversation_id);
-      return;
-    }
-    if (chatV2Store.snapshot.syncStatus === 'gapped' && previousStatus !== 'gapped') {
-      await recoverChatV2Canonical(frame.conversation_id);
-      return;
-    }
-    // A frame that actually advanced state is proof the stream is healthy.
-    // Bump the runtime freshness marker so the 30s stale-runtime guard does not
-    // fire a full refreshConversationView mid-stream (which would replace and
-    // re-sort the live timeline) for a turn driven purely by chat_v2 frames.
-    // Only 'applied' frames count: 'duplicate' frames carry no new state, so
-    // counting them could mask a genuinely stalled stream that keeps receiving
-    // duplicate/heartbeat frames while content stops advancing.
-    if (result.outcome === 'applied') {
-      lastRuntimeSnapshotAt = Date.now();
-      // A genuine live frame proves the WebSocket works: re-arm the
-      // stale-runtime refresh budget.
-      staleRuntimeRefreshAttempts = 0;
-      applyContextUsageSnapshot(chatV2Store.snapshot.runtime?.context_usage);
-      applyLastGenerationSnapshot(chatV2Store.snapshot.runtime?.last_generation);
-    }
-    if (frame.ops.length === 0 && frame.runtime?.has_active_turn === true) {
-      applyChatV2RuntimeToTimeline();
-    } else {
-      applyChatV2StateToTimeline();
-    }
-    if (chatV2Store.snapshot.conversationId === frame.conversation_id && chatV2Store.snapshot.cursor) {
-      wsClient.updateChatV2Cursor(frame.conversation_id, chatV2Store.snapshot.cursor);
-    }
-    if (
-      result.outcome === 'applied'
-      && previouslyActive
-      && chatV2Store.snapshot.runtime?.has_active_turn !== true
-    ) {
-      void observedConversationReads.observe({
-        conversationId: frame.conversation_id,
-        version: frame.cursor_after,
-        readThrough: frame.server_time,
-      });
-    }
-  }
-
   async function recoverChatV2Canonical(
     conversationId: string,
     requestId?: number
@@ -1618,7 +916,7 @@ import X from 'lucide-svelte/icons/x';
       () => performChatV2CanonicalRecovery(conversationId, routeGeneration),
     );
     if (!isStaleConversationLoad(routeGeneration) && !historyError) {
-      await settleInitialCanonicalHistory(conversationId, routeGeneration);
+      settleCanonicalTimeline(conversationId, routeGeneration);
       if (
         !isStaleConversationLoad(routeGeneration)
         && chatV2RecoveryMatchesRoute(conversationId)
@@ -1628,21 +926,17 @@ import X from 'lucide-svelte/icons/x';
         && canonicalTimelineAuthority.status === 'ready'
       ) {
         try { ownerLease.assertCurrent(); } catch { return; }
-        // Canonical completion does not wait for admission; the drain retains
-        // this component's generation, outbox and account lease.
-        void drainChatV2Outbox(conversationId).catch((error) => {
-          if (!composerAlive || isStaleConversationLoad(routeGeneration)) return;
-          try { ownerLease.assertCurrent(); } catch { return; }
-          reportError(error);
-        });
+        // Canonical completion does not wait for admission: the conversation sends what is queued.
+        void conversationController(conversationId)?.send.requestDrain();
       }
     }
   }
 
-  async function settleInitialCanonicalHistory(
-    conversationId: string,
-    routeGeneration: number,
-  ): Promise<void> {
+  /**
+   * The loaded base makes the timeline ready; the shared timeline view pages older history in to fill the screen
+   * and as the reader scrolls up.
+   */
+  function settleCanonicalTimeline(conversationId: string, routeGeneration: number): void {
     if (
       isStaleConversationLoad(routeGeneration)
       || activeConversationId !== conversationId
@@ -1655,44 +949,7 @@ import X from 'lucide-svelte/icons/x';
       scheduleChatV2CanonicalRecovery(conversationId, { immediate: true });
       return;
     }
-    try {
-      const status = await backfillInitialVisibleHistory({
-        maxPages: 8,
-        getState: () => ({
-          visibleCount: renderableVisibleItems.length,
-          hasMoreBefore: hasOlderMessages,
-          beforeCursor: olderMessagesCursor,
-        }),
-        loadPage: (before) => bindTimeline(conversationId).older(before, timelineLoadAbort.signal),
-        applyPage: (response) => {
-          if (!response) return false;
-          applyChatV2StateToTimeline();
-          olderMessagesCursor = response.before_cursor ?? null;
-          hasOlderMessages = Boolean(response.has_more_before && olderMessagesCursor);
-          saveCurrentConversationView();
-          return true;
-        },
-        isCurrent: () => (
-          !isStaleConversationLoad(routeGeneration)
-          && activeConversationId === conversationId
-        ),
-      });
-      if (status === 'visible' || status === 'exhausted' || status === 'budget_exhausted') {
-        setCanonicalTimelineAuthority(conversationId, routeGeneration, 'ready');
-      } else if (status === 'rejected') {
-        void recoverChatV2Canonical(conversationId, routeGeneration);
-      }
-    } catch (caughtError) {
-      if (
-        !isStaleConversationLoad(routeGeneration)
-        && activeConversationId === conversationId
-      ) {
-        historyError = asApiError(caughtError).message;
-        markControllerUnavailable(caughtError, conversationId);
-        setCanonicalTimelineAuthority(conversationId, routeGeneration, 'error');
-      }
-      throw caughtError;
-    }
+    setCanonicalTimelineAuthority(conversationId, routeGeneration, 'ready');
   }
 
   async function performChatV2CanonicalRecovery(
@@ -1717,9 +974,6 @@ import X from 'lucide-svelte/icons/x';
         routeGeneration,
       );
       canonicalTimelineApplyRevision += 1;
-      if (chatV2Store.snapshot.cursor) {
-        wsClient.updateChatV2Cursor(conversationId, chatV2Store.snapshot.cursor);
-      }
       historyError = '';
       criticalEventStoreError = '';
       // A successful incremental sync is proof the conversation's runtime
@@ -1793,9 +1047,6 @@ import X from 'lucide-svelte/icons/x';
       if (chatV2Store.snapshot.conversationId === conversationId) {
         if (chatV2Store.visibleItems.length === 0) {
           applyChatV2StateToTimeline();
-          wsClient.clearChatV2Cursor(conversationId);
-          olderMessagesCursor = null;
-          hasOlderMessages = false;
           queuedMessages = [];
           queuedCount = 0;
           awaitingAssistantStart = false;
@@ -1812,26 +1063,18 @@ import X from 'lucide-svelte/icons/x';
   }
 
   function cancelActiveTurnWithChatV2(): Promise<boolean> {
-    if (!currentConversation || !turnInProgress) return Promise.resolve(true);
-    if (cancelTurnPending) return Promise.resolve(false);
-    const cancelConversationId = currentConversation.conversation_id;
-    cancelTurnPendingConversationId = cancelConversationId;
-    return chatV2Api.cancelTurn(cancelConversationId, {
-      client_txn_id: crypto.randomUUID()
-    }).then(async (response) => {
-      if (chatV2OwnsActiveConversation(cancelConversationId)) {
-        chatV2Store.applyCancel(response);
-        applyChatV2StateToTimeline();
-      }
+    const owner = conversationController(currentConversation?.conversation_id);
+    if (!owner || !turnInProgress) return Promise.resolve(true);
+    if (owner.send.stopping) return Promise.resolve(false);
+    const cancelConversationId = owner.conversationId;
+    return owner.send.stop().then(async (response) => {
+      if (!response) return false;
+      if (chatV2OwnsActiveConversation(cancelConversationId)) applyChatV2StateToTimeline();
       await recoverChatV2Snapshot(cancelConversationId);
       return true;
     }).catch((caughtError) => {
       addToast(asApiError(caughtError).message, 'error');
       return false;
-    }).finally(() => {
-      if (cancelTurnPendingConversationId === cancelConversationId) {
-        cancelTurnPendingConversationId = null;
-      }
     });
   }
 
@@ -1869,113 +1112,69 @@ import X from 'lucide-svelte/icons/x';
     chatV2CanonicalRecoveryTimers.set(conversationId, timer);
   }
 
-  async function drainChatV2Outbox(conversationId: string): Promise<void> {
-    if (!composerAlive || !chatV2OwnsActiveConversation(conversationId)) return;
-    const routeGeneration = conversationLoadRequestId;
-    const ownerLease = documentCoordination().capture();
-    const outbox = chatV2Outbox;
-    const isCurrent = () => {
-      if (!composerAlive || isStaleConversationLoad(routeGeneration)
-        || !chatV2OwnsActiveConversation(conversationId)) return false;
-      try { ownerLease.assertCurrent(); return true; } catch { return false; }
-    };
-    if (!isCurrent()) return;
-    const run = async () => {
-      if (!isCurrent()) return;
-      chatV2OutboxDraining = true;
-      chatV2OutboxRetry.cancel(conversationId);
-      let sentAny = false;
-      let retryRemaining = false;
-      try {
-        const result = await drainConversationOutbox({
-          outbox, conversationId, isCurrent,
-          onAdmitted: (_entry, dispatched) => {
-            if (dispatched.kind === 'message' && isCurrent()) {
-              chatV2Store.applySend(dispatched.response);
-            }
-          },
-          // `entry` is the row re-read after the failure was recorded, so it
-          // carries the per-attachment failure state for "Send without failed".
-          onFailed: (entry) => {
-            if (!isCurrent()) return;
-            chatV2Store.markOptimisticUserFailed(entry.client_message_id, entry.attachments);
-            applyChatV2StateToTimeline();
-          },
-        });
-        sentAny = result.sentAny;
-        retryRemaining = result.retryRemaining;
-      } catch (caughtError) {
-        reportError(caughtError);
-      } finally {
-        chatV2OutboxDraining = false;
-        const pending = chatV2PendingDrain;
-        chatV2PendingDrain = null;
-        if (pending) await pending();
-      }
-      if (!isCurrent()) return;
-      if (retryRemaining) {
-        scheduleChatV2OutboxRetry(conversationId);
-      } else {
-        chatV2OutboxRetry.reset(conversationId);
-      }
-      if (sentAny) {
-        await recoverChatV2Snapshot(conversationId);
-      }
-    };
-    if (chatV2OutboxDraining) {
-      // Coalesce to the latest eligible caller, retaining its own lease and
-      // generation rather than recreating a request from the finishing drain.
-      chatV2PendingDrain = run;
-      return;
-    }
-    await run();
+  /** The composer's newest message until its first failure is reported; later automatic retries stay quiet. */
+  let latestComposerSubmissionId: string | null = null;
+  let lastSubmittedMessage = '';
+  // The shared composer handed a submission to the conversation: show the turn starting here at once.
+  function followComposerSubmission(submitted: ComposerSubmitted): void {
+    if (submitted.kind !== 'message') return;
+    const conversationId = currentConversation?.conversation_id;
+    if (!conversationId) return;
+    latestComposerSubmissionId = submitted.settled ? null : submitted.clientMessageId;
+    applyChatV2StateToTimeline();
+    lastSubmittedMessage = submitted.content;
+    lastRecoverableMessage = '';
+    lastRecoverableTurnId = null;
+    suppressedRecoverableTurnId = null;
+    error = '';
+    sideThreads.noteNormalMessageSent();
+    haptic.success();
+    // Behind a running turn the message queues; a settled one already has its turn.
+    if (turnInProgress || submitted.settled) return;
+    awaitingAssistantStart = true;
+    turnInProgress = true;
+    const visualTurnMode = normalizeChatModeTone(submitted.chatMode ?? persistentChatMode);
+    activeTurnChatMode = visualTurnMode;
+    patchConversationInList(conversationId, optimisticConversationTurnPatch(visualTurnMode), { touchLastMessageAt: true });
   }
 
-  /**
-   * Show messages still waiting in the durable outbox (sent offline or
-   * before a reload) as pending/failed bubbles in their conversation.
-   */
-  async function showPendingOutboxMessages(conversationId: string): Promise<void> {
-    let entries: OutboxEntry[];
-    try {
-      // A preparing reservation was never confirmed; its input is still in the composer.
-      entries = (await chatV2Outbox.list(conversationId))
-        .filter((entry) => entry.status !== 'acked' && entry.status !== 'preparing')
-        .sort((a, b) => a.created_at.localeCompare(b.created_at));
-    } catch {
-      return;
-    }
-    if (entries.length === 0 || !chatV2OwnsActiveConversation(conversationId)) return;
-    const visibleClientIds = new Set(
-      chatV2Store.visibleItems
-        .map((item) => (item.kind === 'message' ? item.client_message_id : null))
-        .filter((id): id is string => Boolean(id)),
-    );
-    let changed = false;
-    for (const entry of entries) {
-      if (!visibleClientIds.has(entry.client_message_id)) {
-        chatV2Store.addOptimisticUser({
-          content: entry.content,
-          attachments: entry.attachments,
-          clientMessageId: entry.client_message_id,
-          chatMode: entry.chat_mode ?? undefined,
-        });
-        changed = true;
-      }
-      if (entry.status === 'failed' || entry.retryable === false) {
-        chatV2Store.markOptimisticUserFailed(entry.client_message_id, entry.attachments);
-        changed = true;
-      }
-    }
-    if (changed) applyChatV2StateToTimeline();
-  }
-
-  function scheduleChatV2OutboxRetry(conversationId: string): void {
-    chatV2OutboxRetry.schedule(conversationId, () => {
-      if (currentConversation?.conversation_id !== conversationId) return;
-      void drainChatV2Outbox(conversationId);
+  // A message admitted by the conversation's drain brings the timeline up to date, as a sent one did.
+  $effect(() => {
+    const owner = heldController;
+    if (!owner) return;
+    return owner.send.onAdmitted(async (entry) => {
+      if (entry.client_message_id === latestComposerSubmissionId) latestComposerSubmissionId = null;
+      if (!chatV2OwnsActiveConversation(owner.conversationId)) return;
+      applyChatV2StateToTimeline();
+      // The message is already admitted: a recovery failure here is never a send failure.
+      await recoverChatV2Canonical(owner.conversationId).catch((recoveryError: unknown) => {
+        reportError(recoveryError);
+      });
     });
-  }
+  });
+
+  // The drain marks a failed message in the timeline; the composer reports its own message's first failure.
+  $effect(() => {
+    const owner = heldController;
+    if (!owner) return;
+    return owner.send.onFailed((entry, retryable, caught) => {
+      if (!chatV2OwnsActiveConversation(owner.conversationId)) return;
+      applyChatV2StateToTimeline();
+      // A transient failure stops the drain, so the composer's newest message waits behind it too.
+      const submitted = latestComposerSubmissionId;
+      if (!submitted || (entry.client_message_id !== submitted && !retryable)) return;
+      latestComposerSubmissionId = null;
+      awaitingAssistantStart = false;
+      turnInProgress = chatV2Store.snapshot.runtime?.has_active_turn === true;
+      currentActiveTurnId = chatV2Store.snapshot.runtime?.active_turn?.turn_id ?? null;
+      applyChatV2StateToTimeline();
+      if (retryable) {
+        addToast('Message saved. It will be sent automatically when the connection recovers.', 'info', 4000);
+      } else {
+        addToast(asApiError(caught).message, 'error');
+      }
+    });
+  });
 
   // Synchronize page-level state (queue, turn flags) from the Chat v2 store.
   // The rendered timeline reads `chatV2Store.visibleItems` reactively, so no
@@ -2024,26 +1223,32 @@ import X from 'lucide-svelte/icons/x';
     activeTurnChatMode = runtimePatch?.has_active_turn
       ? normalizeChatModeTone(runtimePatch.active_turn_chat_mode)
       : 'default';
-    shrinkTailWindowIfPinned();
-    lastRenderableVisibleCount = renderableVisibleItems.length;
-  }
-
-  function applyChatV2RuntimeToTimeline(): void {
-    // Runtime overlay items are part of `chatV2Store.visibleItems`; the native
-    // renderer picks them up reactively. Only page-level flags are synced here.
-    applyChatV2StateToTimeline();
   }
 
   const projectedConversationId = $derived(currentConversation?.conversation_id ?? null);
+  let observedRuntime: { conversationId: string; runtime: RuntimeOverlaySnapshot | null } | null = null;
   $effect(() => {
     const state = chatV2Store.snapshot;
     if (!state.cursor || state.conversationId !== projectedConversationId) return;
-    // Another surface may advance the shared owner without this route making
-    // a request. Keep route-local flags and pagination aligned with that owner.
+    // The conversation's timeline applies live frames and loads; this route only follows its state: flags,
+    // pagination and diagnostics, and a read mark when a turn it watched finishes.
     untrack(() => {
-      olderMessagesCursor = state.beforeCursor;
-      hasOlderMessages = state.hasMoreBefore;
+      const previous = observedRuntime?.conversationId === state.conversationId ? observedRuntime.runtime : undefined;
+      observedRuntime = { conversationId: state.conversationId!, runtime: state.runtime };
       applyChatV2StateToTimeline();
+      if (previous === undefined || state.runtime === previous) return;
+      // A runtime that moved proves the stream works: the stale-runtime guard waits again.
+      lastRuntimeSnapshotAt = Date.now();
+      staleRuntimeRefreshAttempts = 0;
+      applyContextUsageSnapshot(state.runtime?.context_usage);
+      applyLastGenerationSnapshot(state.runtime?.last_generation);
+      if (previous?.has_active_turn === true && state.runtime?.has_active_turn !== true && state.cursor) {
+        void observedConversationReads.observe({
+          conversationId: state.conversationId!,
+          version: state.cursor,
+          readThrough: state.runtime?.generated_at ?? new Date().toISOString(),
+        });
+      }
     });
   });
 
@@ -2062,7 +1267,7 @@ import X from 'lucide-svelte/icons/x';
     });
     applyChatV2StateToTimeline();
     saveCurrentConversationView();
-    scrollToBottom(true);
+    timelineSurface?.scrollToBottom(true);
   }
 
   function commandQueuedMessage(event: Extract<CognisWebSocketEvent, { type: 'queued' }>): string {
@@ -2204,7 +1409,7 @@ import X from 'lucide-svelte/icons/x';
   setContext(forkAssistantMessageContext, forkAssistantMessage);
 
   setContext<FailedUserMessageActions>(failedUserMessageActionsContext, {
-    enabled: (id) => composerAlive && chatV2OwnsActiveConversation()
+    enabled: (id) => pageAlive && chatV2OwnsActiveConversation()
       && chatV2Store.snapshot.admissionPlacements[id]?.status === 'failed',
     retry: (id) => changeFailedUserMessage(id, 'retry'),
     discard: (id) => changeFailedUserMessage(id, 'discard'),
@@ -2213,24 +1418,8 @@ import X from 'lucide-svelte/icons/x';
 
   async function changeFailedUserMessage(clientMessageId: string, action: FailedOutboxAction): Promise<void> {
     const conversationId = conversationIdFromRoute();
-    const generation = conversationLoadRequestId;
-    if (!conversationId || !composerAlive || !chatV2OwnsActiveConversation(conversationId)) return;
-    const entries = await chatV2Outbox.list(conversationId);
-    const isCurrent = () => composerAlive && !isStaleConversationLoad(generation)
-      && chatV2OwnsActiveConversation(conversationId);
-    if (!isCurrent()) return;
-    const entry = entries.find((candidate) => candidate.client_message_id === clientMessageId);
-    if (!entry) return;
-    const result = await updateFailedOutboxEntry(chatV2Outbox, entry, action);
-    if (!isCurrent()) return;
-    if (!result) return;
-    if (action === 'discard') {
-      chatV2Store.discardFailedUserMessage(clientMessageId);
-      applyChatV2StateToTimeline();
-      await timelineController?.persist();
-    } else {
-      await drainChatV2Outbox(conversationId);
-    }
+    if (!pageAlive || !chatV2OwnsActiveConversation(conversationId)) return;
+    await conversationController(conversationId)?.send.changeFailed(clientMessageId, action);
   }
 
   let sessionInfo = $state<SessionInfoData | null>(null);
@@ -2244,7 +1433,6 @@ import X from 'lucide-svelte/icons/x';
 
   interface ConversationViewCacheEntry {
     conversation: Conversation;
-    sessions: Session[];
     queuedCount: number;
     queuedMessages: QueuedMessage[];
     contextUsage: ContextUsage | null;
@@ -2255,46 +1443,12 @@ import X from 'lucide-svelte/icons/x';
     viewportAnchor: TimelineViewportAnchor | null;
     turnInProgress: boolean;
     awaitingAssistantStart: boolean;
-    activeSessionLastSeq: number;
-    olderMessagesCursor: string | null;
-    hasOlderMessages: boolean;
     activeTurnChatMode: ChatModeTone;
     fetchedAt: number;
   }
 
   const conversationViewCache = new Map<string, ConversationViewCacheEntry>();
   let conversationViewSaveTimer: number | null = null;
-
-  function isChatV2MessageStreaming(item: ChatV2TimelineItem): boolean {
-    return item.kind === 'message'
-      && item.role === 'assistant'
-      && item.stable === false
-      && (item.status === 'running' || item.partial === true);
-  }
-
-  function isChatV2ThinkingStreaming(item: ChatV2TimelineItem): boolean {
-    return item.kind === 'thinking'
-      && (
-        item.status === 'running'
-        || item.blocks.some((block) => (block.status ?? item.status) === 'running')
-      );
-  }
-
-  function isChatV2ToolActive(item: ChatV2TimelineItem): boolean {
-    return item.kind === 'tool_call' && !['complete', 'failed', 'cancelled', 'compacted', 'skipped'].includes(item.status ?? '');
-  }
-
-  function isChatV2DelegationActive(item: ChatV2TimelineItem): boolean {
-    return item.kind === 'delegation' && ['pending', 'running', 'waiting'].includes(item.status ?? '');
-  }
-
-  function isInlineLiveChatV2Item(item: ChatV2TimelineItem): boolean {
-    return isChatV2MessageStreaming(item) || isChatV2ThinkingStreaming(item) || isChatV2ToolActive(item);
-  }
-
-  function findPendingStepRequestInputCallFromChatV2(): ReturnType<typeof selectPendingInputToolCall> {
-    return selectPendingInputToolCall(renderableVisibleItems);
-  }
 
   function nextSessionInfoRequestId(): number {
     sessionInfoRequestId += 1;
@@ -2315,7 +1469,7 @@ import X from 'lucide-svelte/icons/x';
     return (
       requestId !== sessionInfoRequestId ||
       currentConversation?.conversation_id !== conversationId ||
-      (focusedSessionId ?? currentConversation?.active_session_id) !== sessionId
+      currentConversation?.active_session_id !== sessionId
     );
   }
 
@@ -2393,7 +1547,7 @@ import X from 'lucide-svelte/icons/x';
   }
 
   function activeRuntimeModel(): ReturnType<typeof runtimeModelPresentation> {
-    const sessionId = focusedSessionId ?? currentConversation?.active_session_id ?? null;
+    const sessionId = currentConversation?.active_session_id ?? null;
     return runtimeModelPresentation(
       activeContextUsage(),
       latestRuntimeSelection && latestRuntimeSelection.sessionId === sessionId ? latestRuntimeSelection.selection : null,
@@ -2411,12 +1565,12 @@ import X from 'lucide-svelte/icons/x';
   }
 
   function activeContextUsage(): ContextUsage | null {
-    const sessionId = focusedSessionId ?? currentConversation?.active_session_id ?? null;
+    const sessionId = currentConversation?.active_session_id ?? null;
     return diagnosticsOwnerSessionId === sessionId ? contextUsage : null;
   }
 
   function activeLastGeneration(): GenerationPerformanceSnapshot | null {
-    const sessionId = focusedSessionId ?? currentConversation?.active_session_id ?? null;
+    const sessionId = currentConversation?.active_session_id ?? null;
     return diagnosticsOwnerSessionId === sessionId ? lastGenerationPerformance : null;
   }
 
@@ -2425,7 +1579,7 @@ import X from 'lucide-svelte/icons/x';
     ownerSessionId = currentConversation?.active_session_id ?? null,
   ): void {
     if (!acceptsSessionDiagnostics(
-      focusedSessionId,
+      null,
       currentConversation?.active_session_id ?? null,
       ownerSessionId,
     )) return;
@@ -2448,7 +1602,7 @@ import X from 'lucide-svelte/icons/x';
     ownerSessionId = currentConversation?.active_session_id ?? null,
   ): void {
     if (!acceptsSessionDiagnostics(
-      focusedSessionId,
+      null,
       currentConversation?.active_session_id ?? null,
       ownerSessionId,
     )) return;
@@ -2559,447 +1713,112 @@ import X from 'lucide-svelte/icons/x';
     ];
   }
 
+  function rememberHeaderInfoTrigger(event?: MouseEvent): void {
+    headerInfoTrigger = event?.currentTarget instanceof HTMLElement
+      ? event.currentTarget
+      : document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
+
   function toggleHeaderInfo(event?: MouseEvent): void {
-    if (!conversationInfoDrawer.open) {
-      headerInfoTrigger = event?.currentTarget instanceof HTMLElement
-        ? event.currentTarget
-        : document.activeElement instanceof HTMLElement
-          ? document.activeElement
-          : null;
-      conversationInfoDrawer.mode = 'overview';
-      conversationInfoDrawer.contextOpen = false;
-      conversationInfoDrawer.setOpen(true);
-      void loadVisibleActivityOverview();
-    } else {
-      cancelActivityOverviewDemand();
-      conversationInfoDrawer.contextOpen = false;
-      conversationInfoDrawer.setOpen(false);
+    if (conversationInfoDrawer.open) {
+      closeHeaderInfo(false);
+      return;
     }
-    if (conversationInfoDrawer.open && conversationInfoDrawer.tab === 'session' && !sessionInfo) {
-      void loadSessionInfo();
-    }
+    rememberHeaderInfoTrigger(event);
+    conversationInfoDrawer.mode = 'overview';
+    conversationInfoDrawer.contextOpen = false;
+    conversationInfoDrawer.setOpen(true);
   }
 
-   const inspectorScope = $derived(
-    currentConversation
-      ? childView
-        ? childViewScope(childView)
-        : requestedInspectorScope
-      : null
-   );
-   const canManageInspectorConversationLifecycle = $derived(
-     canShowConversationLifecycleActions(
-       inspectorScope,
-       currentConversation?.conversation_id ?? null,
-       childView !== null,
-       isTaskControlMode,
-       currentConversation ? isAgentDirectConversation(currentConversation) : false,
-     )
-   );
-  const rootOverviewEpoch = new RootOverviewRequestEpoch();
-  let rootRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-  const treeReconciliation = new SerialInvalidationCoalescer(async () => {
-    if (
-      !activityOverviewIsVisible(headerInfoOpen, headerInfoMode)
-      || document.hidden
-    ) return;
-    await loadVisibleActivityOverview(true);
-  });
-
-  function scheduleTreeRefresh(): void {
-    if (!activityOverviewIsVisible(headerInfoOpen, headerInfoMode)) return;
-    if (rootRefreshTimer) return;
-    rootRefreshTimer = setTimeout(() => {
-      rootRefreshTimer = null;
-      if (document.hidden) return;
-      treeReconciliation.invalidate();
-    }, 40);
-  }
-
-  function cancelScheduledTreeRefresh(): void {
-    if (!rootRefreshTimer) return;
-    clearTimeout(rootRefreshTimer);
-    rootRefreshTimer = null;
-  }
-
-  async function loadRootActivityOverview(force = false): Promise<boolean> {
-    if (!treeRootConversationId) return false;
-    cancelRootOverviewLoad();
-    const rootId = treeRootConversationId;
-    const scope = conversationTimelineScope(rootId);
-    if (force) invalidateActivityOverview(scope.key);
-    const cached = getActivityOverviewEntry(scope);
-    if (cached) {
-      const valid = rootOverviewForConversation(cached.value, rootId);
-      if (valid) rootActivityOverview = valid;
-      if (!force && cached.state === 'fresh' && valid) return true;
-    }
-    const rootRead = beginActivityOverviewRead(
-      activityOverviewReadState,
-      'root',
-      scope.key,
-      Boolean(rootOverviewForConversation(rootActivityOverview, rootId)),
-    );
-    activityOverviewReadState = rootRead.state;
-    let rootApplied = false;
-    let rootError: string | null = null;
-    const controller = new AbortController();
-    rootOverviewAbortController = controller;
-    const token = rootOverviewEpoch.begin(rootId);
-    try {
-      rootApplied = await promoteRootOverview(
-        rootOverviewEpoch,
-        token,
-        () => treeRootConversationId,
-        () => requestActivityOverview(
-          scope,
-          (signal) => chatV2Api.activityOverview(scope, { signal }),
-          {
-            signal: controller.signal,
-            ...(force ? {
-              exactLoader: (signal: AbortSignal) => chatV2Api.activityOverview(
-                scope,
-                { detail: 'full', signal },
-              ),
-              onExact: (exact: ActivityOverviewResponse) => {
-                if (!rootOverviewEpoch.isCurrent(token, treeRootConversationId)) return;
-                const valid = rootOverviewForConversation(exact, rootId);
-                if (valid) rootActivityOverview = valid;
-              },
-            } : {}),
-          },
-        ),
-        (next) => {
-          const valid = rootOverviewForConversation(next, rootId);
-          if (valid) rootActivityOverview = valid;
-        },
-      );
-      return rootApplied;
-    } catch (caughtError) {
-      if (!rootOverviewEpoch.isCurrent(token, treeRootConversationId)) return false;
-      if (rootId !== currentConversation?.conversation_id) {
-        const fallbackId = currentConversation?.conversation_id;
-        if (!fallbackId) return false;
-        const fallbackScope = conversationTimelineScope(fallbackId);
-        try {
-          rootApplied = await promoteRootOverview(
-            rootOverviewEpoch,
-            token,
-            () => treeRootConversationId,
-            () => requestActivityOverview(
-              fallbackScope,
-              (signal) => chatV2Api.activityOverview(fallbackScope, { signal }),
-              {
-                signal: controller.signal,
-                ...(force ? {
-                  exactLoader: (signal: AbortSignal) => chatV2Api.activityOverview(
-                    fallbackScope,
-                    { detail: 'full', signal },
-                  ),
-                  onExact: (exact: ActivityOverviewResponse) => {
-                    if (!rootOverviewEpoch.isCurrent(token, treeRootConversationId)) return;
-                    const valid = rootOverviewForConversation(exact, fallbackId);
-                    if (valid) rootActivityOverview = valid;
-                  },
-                } : {}),
-              },
-            ),
-            (fallback) => {
-              const valid = rootOverviewForConversation(fallback, fallbackId);
-              if (valid) rootActivityOverview = valid;
-            },
-          );
-          return rootApplied;
-        } catch (fallbackError) {
-          // Retain the currently rendered root. A failed fallback must not
-          // clear or promote data for a newer tree-root conversation.
-          if (!isActivityOverviewAbort(fallbackError)) {
-            rootError = fallbackError instanceof Error
-              ? fallbackError.message
-              : 'Unable to load activity overview';
-          }
-          return false;
-        }
-      }
-      if (!isActivityOverviewAbort(caughtError)) {
-        rootError = caughtError instanceof Error
-          ? caughtError.message
-          : 'Unable to load activity overview';
-      }
-      return false;
-    } finally {
-      if (rootOverviewAbortController === controller) {
-        rootOverviewAbortController = null;
-      }
-      activityOverviewReadState = settleActivityOverviewRead(
-        activityOverviewReadState,
-        rootRead.token,
-        {
-          applied: rootApplied,
-          hasData: Boolean(rootOverviewForConversation(rootActivityOverview, rootId)),
-          error: rootError,
-        },
-      );
-    }
-  }
-
-  function cancelRootOverviewLoad(): void {
-    rootOverviewAbortController?.abort();
-    rootOverviewAbortController = null;
-    activityOverviewReadState = cancelActivityOverviewRead(activityOverviewReadState, 'root');
-  }
-
-  $effect(() => {
-    if (
-      focusedSessionId
-      && canonicalFocusedSessionId
-      && focusedSessionId !== canonicalFocusedSessionId
-    ) {
-      focusedSessionId = canonicalFocusedSessionId;
-    }
-  });
-
-  async function loadActivityOverview(force = false): Promise<boolean> {
-    if (!inspectorScope) return false;
-    const requestedScope = inspectorScope;
-    cancelActivityOverviewLoad();
-    if (force) invalidateActivityOverview(requestedScope.key);
-    const cached = getActivityOverviewEntry(requestedScope);
-    if (cached) {
-      activityOverview = cached.value;
-      const cachedRoot = rootOverviewForConversation(cached.value, treeRootConversationId);
-      if (cachedRoot) rootActivityOverview = cachedRoot;
-      if (!force && cached.state === 'fresh') return true;
-    }
-    const generation = ++activityOverviewGeneration;
-    const focusedRead = beginActivityOverviewRead(
-      activityOverviewReadState,
-      'focused',
-      requestedScope.key,
-      activityOverview?.scope.key === requestedScope.key,
-    );
-    activityOverviewReadState = focusedRead.state;
-    const controller = new AbortController();
-    activityOverviewAbortController = controller;
-    let focusedApplied = false;
-    let focusedError: string | null = null;
-    try {
-      const next = await requestActivityOverview(
-        requestedScope,
-        (signal) => chatV2Api.activityOverview(requestedScope, { signal }),
-        {
-          signal: controller.signal,
-          ...(force ? {
-            exactLoader: (signal: AbortSignal) => chatV2Api.activityOverview(
-              requestedScope,
-              { detail: 'full', signal },
-            ),
-            onExact: (exact: ActivityOverviewResponse) => {
-              if (
-                inspectorScope?.key !== requestedScope.key
-                || generation !== activityOverviewGeneration
-              ) return;
-              activityOverview = exact;
-              const exactRoot = rootOverviewForConversation(exact, treeRootConversationId);
-              if (exactRoot) rootActivityOverview = exactRoot;
-            },
-          } : {}),
-        },
-      );
-      if (inspectorScope?.key === requestedScope.key && generation === activityOverviewGeneration) {
-        activityOverview = next;
-        const nextRoot = rootOverviewForConversation(next, treeRootConversationId);
-        if (nextRoot) rootActivityOverview = nextRoot;
-        focusedApplied = true;
-        return true;
-      }
-      return false;
-    } catch (caughtError) {
-      if (inspectorScope?.key === requestedScope.key && generation === activityOverviewGeneration) {
-        if (!isActivityOverviewAbort(caughtError)) {
-          focusedError = caughtError instanceof Error
-            ? caughtError.message
-            : 'Unable to load activity overview';
-        }
-      }
-      return false;
-    } finally {
-      if (activityOverviewAbortController === controller) {
-        activityOverviewAbortController = null;
-      }
-      activityOverviewReadState = settleActivityOverviewRead(
-        activityOverviewReadState,
-        focusedRead.token,
-        {
-          applied: focusedApplied,
-          hasData: activityOverview?.scope.key === requestedScope.key,
-          error: focusedError,
-        },
-      );
-    }
-  }
-
-  function cancelActivityOverviewLoad(): void {
-    activityOverviewGeneration += 1;
-    activityOverviewAbortController?.abort();
-    activityOverviewAbortController = null;
-    activityOverviewReadState = cancelActivityOverviewRead(
-      activityOverviewReadState,
-      'focused',
-    );
-  }
-
-  function cancelActivityOverviewDemand(): void {
-    cancelScheduledTreeRefresh();
-    cancelRootOverviewLoad();
-    cancelActivityOverviewLoad();
-  }
-
-  async function loadVisibleActivityOverview(force = false): Promise<boolean> {
-    if (!activityOverviewIsVisible(headerInfoOpen, headerInfoMode) || !inspectorScope) return false;
-    const focusedScopeKey = inspectorScope.key;
-    const rootScopeKey = treeRootConversationId
-      ? conversationTimelineScope(treeRootConversationId).key
-      : null;
-    if (!rootScopeKey) return false;
-    return reconcileRenderedOverviewSources({
-      focusedScopeKey,
-      rootScopeKey,
-      currentFocusedScopeKey: () => inspectorScope?.key ?? null,
-      loadRoot: () => loadRootActivityOverview(force),
-      loadFocused: () => loadActivityOverview(force),
-    });
-  }
-
-  onDestroy(cancelActivityOverviewLoad);
-  onDestroy(cancelRootOverviewLoad);
-  onDestroy(cancelScheduledTreeRefresh);
-  onDestroy(() => treeReconciliation.dispose());
+  const canManageInspectorConversationLifecycle = $derived(
+    canShowConversationLifecycleActions(
+      currentConversation ? navigation.scope : null,
+      currentConversation?.conversation_id ?? null,
+      navigation.selected !== null,
+      isTaskControlMode,
+      currentConversation ? isAgentDirectConversation(currentConversation) : false,
+    )
+  );
   onDestroy(() => sidebarReconciliation.dispose());
   onDestroy(() => waitingReconciliation.dispose());
 
-  function openInspectorWork(category: WorkCategory = 'files', sessionId?: string, focus?: WorkInitialFocus): void {
-    cancelActivityOverviewDemand();
-    if (sessionId) {
-      explicitFocusedIdentity = workstreamForSession(
-        renderedActivityOverview?.workstreams ?? [], sessionId,
-      );
-      focusedSessionId = canonicalWorkstreamSessionId(
-        renderedActivityOverview?.workstreams ?? [],
-        sessionId,
-      );
-    }
-    focusedWorkCategory = category;
-    focusedWorkInitialFocus = focus ?? null;
-    conversationInfoDrawer.mode = 'work';
-    conversationInfoDrawer.setOpen(true);
-    void category;
+  const inspectorTab = $derived<ConversationInfoTab>(headerInfoMode === 'context' ? 'overview' : headerInfoMode);
+
+  function selectInspectorTab(tab: ConversationInfoTab): void {
+    conversationInfoDrawer.mode = tab;
   }
 
-  function focusInspectorSession(sessionId: string, scopeOverride?: TimelineScope): void {
-    const canonicalSessionId = canonicalWorkstreamSessionId(
-      renderedActivityOverview?.workstreams ?? [],
-      sessionId,
-    ) ?? sessionId;
-    explicitFocusedIdentity = workstreamForSession(
-      renderedActivityOverview?.workstreams ?? [], canonicalSessionId,
-    ) ?? (selectedChildWorkstream?.session_id === canonicalSessionId ? selectedChildWorkstream : null);
-    focusedSessionId = canonicalSessionId;
-    if (!explicitFocusedIdentity) {
-      void focusedSessionIdentityLoader.resolve(canonicalSessionId)
-        .then((identity) => {
-          if (!identity || focusedSessionId !== canonicalSessionId) return;
-          explicitFocusedIdentity = identity;
-          if (childView?.sessionId === canonicalSessionId) {
-            selectedChildWorkstream = identity;
-          }
-        })
-        .catch(() => {
-          // Ownership and availability failures remain fail-closed while the
-          // exact transcript and authoritative tree reconcile independently.
-        });
-    }
-    const nextScope = scopeOverride ?? resolvedWorkSubtreeScope(
-      currentConversation?.conversation_id ?? '',
-      canonicalSessionId,
-      scopedRootActivityOverview?.workstreams ?? [],
-      explicitFocusedIdentity,
-    );
-    if (!nextScope) {
-      cancelActivityOverviewLoad();
-      activityOverview = null;
+  // The root Session tab reads its detail whenever it becomes shown: opened, selected, or returned to from a session.
+  let rootSessionInfoShownFor: string | null = null;
+  $effect(() => {
+    const sid = currentConversation?.active_session_id ?? null;
+    const shown = conversationInfoDrawer.open && inspectorTab === 'session' && !navigation.selected && sid;
+    if (!shown) {
+      rootSessionInfoShownFor = null;
       return;
     }
-    if (
-      !activityOverviewReadState.focused.pending
-      || activityOverviewReadState.focused.scopeKey !== nextScope.key
-    ) {
-      cancelActivityOverviewLoad();
-    }
-    activityOverview = getActivityOverview(nextScope);
-    const conversationId = nextScope.conversation_id;
-    sessionInfo = conversationId ? getSessionInfo(conversationId, canonicalSessionId) : null;
-    applyCachedSessionDiagnostics(canonicalSessionId, sessionInfo);
-    void tick().then(() => loadVisibleActivityOverview());
+    if (rootSessionInfoShownFor === sid) return;
+    rootSessionInfoShownFor = sid;
+    untrack(() => {
+      if (!sessionInfo && !sessionInfoLoading) void loadSessionInfo();
+    });
+  });
+
+  type InspectorSessionDetails = Omit<SessionDetailsProps, 'detail' | 'sessionId' | 'runtimeDetailsFooter'>;
+
+  function inspectorSessionDetails(conversation: Conversation): InspectorSessionDetails {
+    // The conversation's own lifecycle and star belong to its root session only.
+    if (navigation.selected) return {};
+    const lifecycle = canManageInspectorConversationLifecycle;
+    return {
+      yoloMode: sessionYoloEnabled(
+        conversation,
+        conversationAgent(conversation) ?? null,
+        null,
+        sessionInfo?.maximum_outcome,
+      ),
+      performance: activeLastGeneration(),
+      onOpenIntaris: openIntarisSession,
+      canStar: !isTaskControlMode && canStarConversation(conversation),
+      starred: Boolean(conversation.starred_at),
+      starBusy: starringConversationId === conversation.conversation_id,
+      onToggleStar: () => { void toggleConversationStar(conversation); },
+      canArchive: lifecycle,
+      canDelete: lifecycle,
+      archived: conversation.status === 'archived',
+      archiveBusy: archivingConversation,
+      deleteBusy: deletingConversation,
+      onArchive: lifecycle ? archiveConversation : undefined,
+      onRestore: lifecycle ? restoreConversation : undefined,
+      onDelete: lifecycle ? deleteConversation : undefined,
+    };
   }
 
-  $effect(() => {
-    const scopeKey = inspectorScope?.key;
-    const conversationScopeKey = treeRootConversationId
-      ? conversationTimelineScope(treeRootConversationId).key
-      : null;
-    const fallbackScopeKey = currentConversation?.conversation_id
-      ? conversationTimelineScope(currentConversation.conversation_id).key
-      : null;
-    if (typeof window === 'undefined' || !scopeKey) return;
-    const invalidateOverview = (event: Event): void => {
-      const detail = (event as CustomEvent<{
-        scopeKey?: string;
-        workRevision?: number;
-        overviewAdvanced?: boolean;
-      }>).detail;
-      const invalidatedKey = detail?.scopeKey;
-      if (!workInvalidationTouchesTree(
-        invalidatedKey,
-        scopeKey,
-        conversationScopeKey,
-        scopedRootActivityOverview?.workstreams ?? [],
-      )) return;
-      let overviewAdvanced = detail?.overviewAdvanced !== false;
-      for (const affectedScopeKey of activityOverviewInvalidationScopeKeys(
-        scopeKey,
-        conversationScopeKey,
-        fallbackScopeKey,
-      )) {
-        if (!affectedScopeKey || affectedScopeKey === invalidatedKey) continue;
-        overviewAdvanced = invalidateActivityOverview(
-          affectedScopeKey,
-          detail?.workRevision,
-        ) || overviewAdvanced;
-      }
-      if (!overviewAdvanced) return;
-      if (document.hidden) return;
-      scheduleTreeRefresh();
-    };
-    window.addEventListener('cognis:work-invalidated', invalidateOverview);
-    return () => window.removeEventListener('cognis:work-invalidated', invalidateOverview);
-  });
+  function openInspectorWork(category: WorkCategory = 'files', focus?: WorkInitialFocus, sessionId?: string): void {
+    pendingInspectorWork = { scopeKey: navigation.scope.key, category, focus: focus ?? null, sessionId };
+    conversationInfoDrawer.mode = 'work';
+    conversationInfoDrawer.setOpen(true);
+  }
+
+  async function viewSession(sessionId: string, node?: WorkstreamRef): Promise<void> {
+    // An overlaid or focused inspector covers the chat; opening a session from it shows that session.
+    if (await navigation.view(sessionId, node) && (inspectorPresentation === 'overlay' || inspectorPresentation === 'focus') && headerInfoOpen) {
+      closeHeaderInfo(false);
+    }
+  }
+  provideChatNavigation(() => navigation.scope, viewSession);
 
   function toggleWorkView(event?: MouseEvent): void {
     if (headerInfoOpen && headerInfoMode === 'work') {
       closeHeaderInfo();
       return;
     }
-    headerInfoTrigger = event?.currentTarget instanceof HTMLElement
-      ? event.currentTarget
-      : document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    cancelActivityOverviewDemand();
+    rememberHeaderInfoTrigger(event);
     conversationInfoDrawer.mode = 'work';
     conversationInfoDrawer.setOpen(true);
   }
 
   function closeHeaderInfo(restoreFocus = true): void {
-    cancelActivityOverviewDemand();
     conversationInfoDrawer.close();
     const trigger = headerInfoTrigger;
     headerInfoTrigger = null;
@@ -3011,48 +1830,33 @@ import X from 'lucide-svelte/icons/x';
 
   $effect(() => {
     const conversationId = currentConversation?.conversation_id ?? null;
-    const sessionId = currentConversation?.active_session_id ?? null;
     if (conversationId === headerInfoConversationId) return;
-    childNavigationGeneration += 1;
-    cancelScheduledTreeRefresh();
-    cancelRootOverviewLoad();
-    cancelActivityOverviewLoad();
     headerInfoConversationId = conversationId;
-    invalidateSessionInfo();
-    focusedSessionId = null;
-    const rootScope = conversationId ? conversationTimelineScope(conversationId) : null;
-    rootActivityOverview = rootScope ? getActivityOverview(rootScope) : null;
-     activityOverview = rootActivityOverview;
-     childView = null;
-     selectedChildWorkstream = null;
-    if (conversationId && sessionId && headerInfoOpen && headerInfoMode === 'session') {
-      void untrack(() => loadSessionInfo());
-    }
-    if (conversationId && activityOverviewIsVisible(headerInfoOpen, headerInfoMode)) {
-      untrack(() => loadVisibleActivityOverview());
-    }
+    untrack(() => {
+      navigation.reset();
+      invalidateSessionInfo();
+      rootSessionInfoShownFor = null;
+    });
   });
 
   function applyQueuedMessageSnapshot(messages: QueuedMessage[], count = messages.length): void {
     chatV2Store.replaceQueue({ messages, queued_count: count });
-    const visibleMessages = chatV2Store.visibleQueue.messages as QueuedMessage[];
-    // Optimistic local user messages are reconciled by the Chat v2 store; only
-    // the persisted optimistic drafts need clearing here.
-    for (const message of visibleMessages) {
-      if (message.client_message_id) {
-        removeOptimisticUserMessageDraft(directQuestionDraftConversationId() ?? routeConversationId, message.client_message_id);
-      }
-    }
-    const liveQueueIds = new Set(visibleMessages.map((message) => message.queue_id));
-    queueExpandedIds = queueExpandedIds.filter((queueId) => liveQueueIds.has(queueId));
-    const editedMessage = queueEditingId
-      ? visibleMessages.find((message) => message.queue_id === queueEditingId)
-      : null;
-    if (queueEditingId && (!editedMessage || editedMessage.status === 'committing')) {
-      queueEditingId = null;
-      queueEditContent = '';
-      queueEditError = '';
-    }
+    applyChatV2StateToTimeline();
+  }
+
+  /** The shared queue panel sent the edit or delete; the page's store takes its response. */
+  function applyQueuedMutation(
+    response: QueueMutationResponse,
+    mutation: { kind: 'update'; message: QueueMessage; content: string } | { kind: 'delete'; message: QueueMessage },
+  ): void {
+    if (!shouldApplyChatMutationResponse(
+      response.conversation_id,
+      currentConversation?.conversation_id ?? null,
+      chatV2Store.snapshot.conversationId,
+    )) return;
+    if (mutation.kind === 'update') chatV2Store.updateQueuedAdmission(mutation.message.queue_id, mutation.content, mutation.message);
+    else chatV2Store.deleteQueuedAdmission(mutation.message.queue_id, mutation.message.client_message_id);
+    chatV2Store.applyQueueMutation(response);
     applyChatV2StateToTimeline();
   }
 
@@ -3084,155 +1888,13 @@ import X from 'lucide-svelte/icons/x';
     }
   }
 
-  async function deleteQueuedMessage(queueId: string): Promise<void> {
-    const conversation = mutableQueuedMessagesConversation();
-    if (!conversation) return;
-    const conversationId = conversation.conversation_id;
-    const conversationGeneration = conversationLoadRequestId;
-    const queuedMessage = queuedMessages.find((message) => message.queue_id === queueId);
-    const confirmed = await confirmAction({
-      title: 'Delete queued message?',
-      message: 'This message will not be sent. Other queued messages will keep their current order.',
-      confirmLabel: 'Delete',
-      variant: 'danger'
-    });
-    if (
-      !confirmed
-      || currentConversation?.conversation_id !== conversationId
-      || conversationLoadRequestId !== conversationGeneration
-    ) return;
-    queueBusyId = queueId;
-    try {
-      const response = await chatV2Api.deleteQueuedMessage(conversationId, queueId, {
-        client_txn_id: crypto.randomUUID()
-      });
-      if (!shouldApplyChatMutationResponse(
-        conversationId,
-        currentConversation?.conversation_id ?? null,
-        chatV2Store.snapshot.conversationId,
-      )) return;
-      chatV2Store.deleteQueuedAdmission(queueId, queuedMessage?.client_message_id);
-      chatV2Store.applyQueueMutation(response);
-      applyChatV2StateToTimeline();
-    } catch (caughtError) {
-      addToast(asApiError(caughtError).message, 'error');
-      await recoverChatV2Snapshot(conversationId);
-    } finally {
-      queueBusyId = null;
-    }
-  }
-
-  function startQueuedMessageEdit(message: QueuedMessage): void {
-    if (!message.can_edit || message.status === 'committing') return;
-    queueEditingId = message.queue_id;
-    queueEditContent = message.content;
-    queueEditError = '';
-    if (!queueIsExpanded(message.queue_id)) {
-      queueExpandedIds = [...queueExpandedIds, message.queue_id];
-    }
-  }
-
-  function cancelQueuedMessageEdit(): void {
-    queueEditingId = null;
-    queueEditContent = '';
-    queueEditError = '';
-  }
-
-  async function saveQueuedMessageEdit(queueId: string): Promise<void> {
-    const conversation = mutableQueuedMessagesConversation();
-    if (!conversation) return;
-    const content = queueEditContent.trim();
-    if (!content) {
-      queueEditError = 'Queued message cannot be empty.';
-      return;
-    }
-
-    const conversationId = conversation.conversation_id;
-    const queuedMessage = queuedMessages.find((message) => message.queue_id === queueId);
-    if (!queuedMessage?.can_edit || queuedMessage.status === 'committing') {
-      cancelQueuedMessageEdit();
-      return;
-    }
-    queueBusyId = queueId;
-    queueEditError = '';
-
-    try {
-      const response = await chatV2Api.updateQueuedMessage(conversationId, queueId, {
-        client_txn_id: crypto.randomUUID(),
-        content,
-      });
-      if (!shouldApplyChatMutationResponse(
-        conversationId,
-        currentConversation?.conversation_id ?? null,
-        chatV2Store.snapshot.conversationId,
-      )) return;
-      chatV2Store.updateQueuedAdmission(queueId, content, queuedMessage);
-      chatV2Store.applyQueueMutation(response);
-      applyChatV2StateToTimeline();
-      if (queueEditingId === queueId) {
-        cancelQueuedMessageEdit();
-      }
-    } catch (caughtError) {
-      queueEditingId = queueId;
-      queueEditContent = content;
-      queueEditError = asApiError(caughtError).message;
-      addToast(queueEditError, 'error');
-      await recoverChatV2Snapshot(conversationId);
-    } finally {
-      queueBusyId = null;
-    }
-  }
-
-  function queueIsExpanded(queueId: string): boolean {
-    return queueExpandedIds.includes(queueId);
-  }
-
-  function toggleQueuedMessage(queueId: string): void {
-    queueExpandedIds = queueIsExpanded(queueId)
-      ? queueExpandedIds.filter((id) => id !== queueId)
-      : [...queueExpandedIds, queueId];
-  }
-
-  function canMutateQueuedMessages(): boolean {
-    return mutableQueuedMessagesConversation() !== null;
-  }
-
-  function mutableQueuedMessagesConversation(): Conversation | null {
-    if (!currentConversation || isReadOnly(currentConversation)) return null;
-    return currentConversation;
-  }
   let contextUsage = $state<ContextUsage | null>(null);
   let lastGenerationPerformance = $state<GenerationPerformanceSnapshot | null>(null);
   let diagnosticsOwnerSessionId = $state<string | null>(null);
-  const NON_TERMINAL_SESSION_STATES = new Set(['active', 'idle', 'running']);
 
-  let pendingDirectQuestion = $state<PendingDirectQuestion | null>(null);
-  let pendingDirectQuestionVisible = $derived(
-    Boolean(pendingDirectQuestion)
-    && managedInteractionVisibleInScope(
-      pendingDirectQuestion?.managedOrigin?.originConversationId,
-      selectedManagedChildConversationId,
-    ),
-  );
-  let directQuestionAnswers = $state<QuestionDraftAnswers>({});
-  let directQuestionPageIndex = $state(0);
-  let directQuestionCollapsed = $state(false);
-  let pendingCredentialRequest = $state<Notification | null>(null);
-  let directQuestionSubmitting = $state(false);
-  let directQuestionSubmittingNotificationId = $state<string | null>(null);
-  let locallySettledDirectQuestionIds = $state<Set<string>>(new Set());
-  let authoritativelySettledDirectQuestionIds = $state<Set<string>>(new Set());
-  // Internal submit/cancel marker hides the pending form while REST resolves.
-  // Completed responses are displayed only in the timeline, not the composer.
-  // Kept notification-scoped so a delayed terminal event for a different
-  // notification cannot clear or be mistaken for this one. Cleared whenever
-  // a genuinely new/different pending question replaces the acked one.
-  let directQuestionAck = $state<DirectQuestionAck | null>(null);
   let ongoingWorkDrawerOpen = $state(false);
   let retainedChatTodos = $state<ChatTodo[]>([]);
   let backendConversationState = $state<ConversationStateEnvelope | null>(null);
-
-  const sessionIds = new Set<string>();
 
   let unsubscribeWs: (() => void) | null = null;
    let visibilityHandler: (() => void) | null = null;
@@ -3243,15 +1905,12 @@ import X from 'lucide-svelte/icons/x';
   let foregroundSyncTimer: number | null = null;
   let historySectionDayTimer: number | null = null;
   let conversationLoadRequestId = 0;
-  let olderMessagesAbortController: AbortController | null = null;
-  onDestroy(() => olderMessagesAbortController?.abort());
   let mobileDrawerPreviouslyFocused: HTMLElement | null = null;
   let initialLoadTimeoutTimer: number | null = null;
   let conversationSwitchTimeoutTimer: number | null = null;
   let conversationSwitchStartedAt = 0;
 
   const CHAT_INITIAL_LOAD_TIMEOUT_MS = 10000;
-  const emptySearchMatchedIds = new Set<string>();
 
   function isLlmUnavailableForSetup(): boolean {
     const llmDetails = JSON.stringify($workspaceHealth.health?.providers?.llm ?? {}).toLowerCase();
@@ -3393,379 +2052,6 @@ import X from 'lucide-svelte/icons/x';
     }
   }
 
-  function directQuestionOptions(options: unknown): string[] {
-    if (!Array.isArray(options)) return [];
-    return options
-      .map((option) => {
-        if (typeof option === 'string') return option;
-        if (option && typeof option === 'object') {
-          const label = (option as Record<string, unknown>).label;
-          return typeof label === 'string' ? label : '';
-        }
-        return '';
-      })
-      .filter((option) => option.length > 0);
-  }
-
-  function directQuestionContext(context: unknown): string {
-    if (typeof context === 'string') return context;
-    if (context && typeof context === 'object') {
-      const text = (context as Record<string, unknown>).context ?? (context as Record<string, unknown>).note;
-      return typeof text === 'string' ? text : '';
-    }
-    return '';
-  }
-
-  function pendingDirectQuestionFromParts(
-    notificationId: string,
-    stepName: string | undefined,
-    question: unknown,
-    options: unknown,
-    context: unknown,
-    questionId?: string,
-    kind: PendingDirectQuestion['kind'] = 'question',
-    managedOriginSource?: Parameters<typeof sanitizeManagedQuestionOrigin>[0],
-  ): PendingDirectQuestion {
-    return {
-      notificationId,
-      stepName,
-      question: typeof question === 'string' && question.trim().length > 0
-        ? question.trim()
-        : kind === 'auth_challenge'
-          ? 'Authentication is required to continue.'
-          : 'The assistant needs more input to continue.',
-      questionId,
-      options: directQuestionOptions(options),
-      context: directQuestionContext(context),
-      kind,
-      managedOrigin: sanitizeManagedQuestionOrigin(managedOriginSource),
-    };
-  }
-
-  function pendingDirectQuestionFromQuestionSet(
-    notificationId: string,
-    stepName: string | undefined,
-    questions: unknown,
-    context: unknown,
-    managedOriginSource?: Parameters<typeof sanitizeManagedQuestionOrigin>[0],
-  ): PendingDirectQuestion {
-    const items = Array.isArray(questions) ? (questions as QuestionSetQuestion[]) : [];
-    const firstQuestion = items[0];
-    const pending = pendingDirectQuestionFromParts(
-      notificationId,
-      stepName,
-      firstQuestion?.question,
-      firstQuestion?.options,
-      context,
-      typeof firstQuestion?.id === 'string' ? firstQuestion.id : undefined,
-      'question',
-      managedOriginSource,
-    );
-    pending.questions = items;
-    pending.structured = items.length > 1 || items.some((item) => Array.isArray(item.options) && item.options.length > 0);
-    return pending;
-  }
-
-  function directQuestionItems(): QuestionSetQuestion[] {
-    if (pendingDirectQuestion?.questions && pendingDirectQuestion.questions.length > 0) {
-      return pendingDirectQuestion.questions;
-    }
-    if (!pendingDirectQuestion) return [];
-    return [{
-      id: pendingDirectQuestion.questionId ?? 'q1',
-      question: pendingDirectQuestion.question,
-      header: null,
-      options: pendingDirectQuestion.options.map((option, index) => ({
-        id: option,
-        label: option,
-        description: null
-      })),
-      multiple: false,
-      allow_custom: true,
-      required: true
-    }];
-  }
-
-  let directQuestionVisibleItems = $derived.by(() => directQuestionItems());
-  let directQuestionCurrentIndex = $derived.by(() => directQuestionClampedPageIndex(directQuestionVisibleItems));
-  let currentDirectQuestion = $derived.by(() => directQuestionVisibleItems[directQuestionCurrentIndex] ?? null);
-
-  function directQuestionClampedPageIndex(questions = directQuestionItems()): number {
-    if (questions.length === 0) return 0;
-    return Math.min(Math.max(directQuestionPageIndex, 0), questions.length - 1);
-  }
-
-  function visibleDirectQuestion(): QuestionSetQuestion | null {
-    return currentDirectQuestion;
-  }
-
-  function directQuestionState(questionId: string): { selected: string[]; custom: string } {
-    return directQuestionAnswers[questionId] ?? { selected: [], custom: '' };
-  }
-
-  function directQuestionDraftConversationId(): string | null {
-    return currentConversation?.conversation_id ?? routeConversationId ?? null;
-  }
-
-  function activeDirectQuestionNotificationId(): string | null {
-    return pendingDirectQuestion?.notificationId ?? null;
-  }
-
-  function persistDirectQuestionDraft(): void {
-    const conversationId = directQuestionDraftConversationId();
-    const notificationId = activeDirectQuestionNotificationId();
-    writeQuestionDraft(conversationId, notificationId, directQuestionAnswers);
-  }
-
-  function restoreDirectQuestionDraft(question: PendingDirectQuestion | null): QuestionDraftAnswers {
-    if (!question) return {};
-    const conversationId = directQuestionDraftConversationId();
-    return readQuestionDraft(conversationId, question.notificationId);
-  }
-
-  function clearActiveDirectQuestionDraft(): void {
-    const conversationId = directQuestionDraftConversationId();
-    const notificationId = activeDirectQuestionNotificationId();
-    clearQuestionDraft(conversationId, notificationId);
-  }
-
-  function markDirectQuestionSettledLocally(notificationId: string): void {
-    const next = new Set(locallySettledDirectQuestionIds);
-    next.add(notificationId);
-    locallySettledDirectQuestionIds = next;
-  }
-
-  function markDirectQuestionSettledAuthoritatively(notificationId: string): void {
-    markDirectQuestionSettledLocally(notificationId);
-    const next = new Set(authoritativelySettledDirectQuestionIds);
-    next.add(notificationId);
-    authoritativelySettledDirectQuestionIds = next;
-  }
-
-  function beginDirectQuestionSubmission(notificationId: string): void {
-    directQuestionSubmitting = true;
-    directQuestionSubmittingNotificationId = notificationId;
-  }
-
-  function clearDirectQuestionSubmission(notificationId?: string): void {
-    if (
-      notificationId
-      && directQuestionSubmittingNotificationId
-      && directQuestionSubmittingNotificationId !== notificationId
-    ) {
-      return;
-    }
-    directQuestionSubmitting = false;
-    directQuestionSubmittingNotificationId = null;
-  }
-
-  function unmarkDirectQuestionSettledLocally(notificationId: string): void {
-    if (!locallySettledDirectQuestionIds.has(notificationId)) return;
-    const next = new Set(locallySettledDirectQuestionIds);
-    next.delete(notificationId);
-    locallySettledDirectQuestionIds = next;
-  }
-
-  function settleDirectQuestionLocally(notificationId: string): void {
-    const wasPendingQuestion = pendingDirectQuestion?.notificationId === notificationId;
-    if (wasPendingQuestion) {
-      clearActiveDirectQuestionDraft();
-      pendingDirectQuestion = null;
-      directQuestionAnswers = {};
-      directQuestionPageIndex = 0;
-      directQuestionCollapsed = false;
-    }
-    clearDirectQuestionSubmission(notificationId);
-  }
-
-  function reconcileOptimisticUserMessageDrafts(): void {
-    const conversationId = directQuestionDraftConversationId();
-    const queuedClientMessageIds = new Set<string>();
-    for (const message of queuedMessages) {
-      if (conversationId && message.client_message_id) {
-        removeOptimisticUserMessageDraft(conversationId, message.client_message_id);
-        queuedClientMessageIds.add(message.client_message_id);
-      }
-    }
-    if (!conversationId) return;
-    // Optimistic user messages are reconciled in the Chat v2 store. A draft is
-    // settled once a canonical user message with the same client_message_id is
-    // present in the visible timeline.
-    const confirmedClientMessageIds = new Set<string>();
-    for (const item of chatV2Store.visibleItems) {
-      if (item.kind === 'message' && item.role === 'user' && item.client_message_id && item.stable !== false) {
-        confirmedClientMessageIds.add(item.client_message_id);
-      }
-    }
-    const drafts = readOptimisticUserMessageDrafts(conversationId).filter(
-      (draft) => !queuedClientMessageIds.has(draft.clientMessageId)
-    );
-    for (const draft of drafts) {
-      if (confirmedClientMessageIds.has(draft.clientMessageId)) {
-        removeOptimisticUserMessageDraft(conversationId, draft.clientMessageId);
-      }
-    }
-  }
-
-  function setDirectQuestionCustom(questionId: string, value: string): void {
-    const current = directQuestionState(questionId);
-    directQuestionAnswers = {
-      ...directQuestionAnswers,
-      [questionId]: { ...current, custom: value }
-    };
-    persistDirectQuestionDraft();
-  }
-
-  function buildDirectQuestionReply(
-    questions: QuestionSetQuestion[],
-    composerCustomAnswer = '',
-    override?: QuestionSetAnswer
-  ): QuestionSetReply {
-    const trimmedComposerAnswer = composerCustomAnswer.trim();
-    const answers = questions.map((question, index) => {
-      if (override && override.question_id === question.id) return override;
-      const current = directQuestionState(question.id);
-      const custom = current.custom.trim() || (questions.length === 1 && index === 0 ? trimmedComposerAnswer : '');
-      return {
-        question_id: question.id,
-        selected_option_ids: current.selected,
-        custom_answer: custom ? custom : null
-      };
-    });
-    return { mode: 'structured', answers };
-  }
-
-  function directQuestionAnswerSummary(reply: QuestionSetReply, questions: QuestionSetQuestion[]): string {
-    const labelsByQuestion = new Map(
-      questions.map((question) => [
-        question.id,
-        new Map(question.options.map((option) => [option.id, option.label]))
-      ])
-    );
-    return reply.answers
-      .map((answer) => {
-        const selected = answer.selected_option_ids
-          .map((optionId) => labelsByQuestion.get(answer.question_id)?.get(optionId) ?? optionId)
-          .filter(Boolean);
-        const parts = [...selected];
-        if (answer.custom_answer) parts.push(answer.custom_answer);
-        return parts.join(', ');
-      })
-      .filter((part) => part.length > 0)
-      .join('\n');
-  }
-
-  function directQuestionReplyHasAnswer(reply: QuestionSetReply): boolean {
-    return reply.answers.some((answer) => answer.selected_option_ids.length > 0 || Boolean(answer.custom_answer?.trim()));
-  }
-
-  function directQuestionReplySatisfiesRequired(questions: QuestionSetQuestion[], reply: QuestionSetReply): boolean {
-    const answersById = new Map(reply.answers.map((answer) => [answer.question_id, answer]));
-    return questions.every((question) => {
-      if (!question.required) return true;
-      const answer = answersById.get(question.id);
-      return Boolean(answer && (answer.selected_option_ids.length > 0 || answer.custom_answer?.trim()));
-    });
-  }
-
-  function directQuestionAnswerSatisfies(question: QuestionSetQuestion): boolean {
-    if (!question.required) return true;
-    const current = directQuestionState(question.id);
-    return current.selected.length > 0 || Boolean(current.custom.trim());
-  }
-
-  function directQuestionOptionSelected(questionId: string, optionId: string): boolean {
-    return directQuestionState(questionId).selected.includes(optionId);
-  }
-
-  function currentDirectQuestionReplyHasAnswer(): boolean {
-    const questions = directQuestionItems();
-    const reply = buildDirectQuestionReply(questions);
-    return directQuestionReplyHasAnswer(reply) && directQuestionReplySatisfiesRequired(questions, reply);
-  }
-
-  function pendingInputToolKind(pendingStepTool: ReturnType<typeof selectPendingInputToolCall>): PendingDirectQuestion['kind'] {
-    return pendingInputRequestKind({
-      pendingStepTool,
-      pendingDirectKind: pendingDirectQuestion?.kind ?? null
-    });
-  }
-
-  function canGoToNextDirectQuestion(): boolean {
-    const question = visibleDirectQuestion();
-    return question !== null && directQuestionAnswerSatisfies(question);
-  }
-
-  function goToPreviousDirectQuestion(): void {
-    directQuestionPageIndex = Math.max(0, directQuestionCurrentIndex - 1);
-  }
-
-  function goToNextDirectQuestion(): void {
-    if (!canGoToNextDirectQuestion()) {
-      addToast('Answer this required question before continuing.', 'error');
-      return;
-    }
-    directQuestionPageIndex = Math.min(directQuestionCurrentIndex + 1, Math.max(0, directQuestionVisibleItems.length - 1));
-  }
-
-  async function submitCurrentDirectQuestionReply(): Promise<void> {
-    const questions = directQuestionItems();
-    const reply = buildDirectQuestionReply(questions);
-    if (!directQuestionReplySatisfiesRequired(questions, reply)) {
-      addToast('Answer all required questions before sending.', 'error');
-      return;
-    }
-    await submitDirectQuestionReply(reply);
-  }
-
-  function notificationManagedOriginSource(notification: Notification): {
-    managed_conversation_title?: string | null;
-    managed_target_agent_id?: string | null;
-    managed_origin_conversation_id?: string | null;
-  } {
-    const payload = notification.payload as Record<string, unknown>;
-    return {
-      managed_conversation_title: payload.managed_conversation_title as string | null | undefined,
-      managed_target_agent_id: payload.managed_target_agent_id as string | null | undefined,
-      managed_origin_conversation_id: payload.managed_origin_conversation_id as string | null | undefined,
-    };
-  }
-
-  function pendingDirectQuestionFromNotification(notification: Notification): PendingDirectQuestion | null {
-    if (!['step_question', 'auth_challenge'].includes(notification.notification_type) || notification.task_id || notification.status !== 'pending') {
-      return null;
-    }
-    if (notification.notification_type === 'auth_challenge') {
-      return pendingDirectQuestionFromParts(
-        notification.notification_id,
-        notification.step_name ?? undefined,
-        notification.payload.message ?? notification.payload.label,
-        [],
-      notification.payload.metadata,
-        undefined,
-      'auth_challenge',
-      notificationManagedOriginSource(notification),
-      );
-    }
-    return pendingDirectQuestionFromQuestionSet(
-      notification.notification_id,
-      notification.step_name ?? undefined,
-      notification.payload.questions,
-      notification.payload.context,
-      notificationManagedOriginSource(notification),
-    );
-  }
-
-  function sortEscalations(items: Escalation[]): Escalation[] {
-    return [...items].sort((left, right) => (left.received_at ?? 0) - (right.received_at ?? 0));
-  }
-
-  function isEscalationExpired(item: Escalation, now = Date.now()): boolean {
-    const timeout = item.timeout_seconds ?? escalationTimeoutSeconds;
-    const receivedAt = item.received_at ?? now;
-    return now - receivedAt >= timeout * 1000;
-  }
-
   function persistLastOpenedConversation(conversation: Conversation): void {
     if (typeof window === 'undefined') return;
     if (conversation.status === 'active' && isWebConversation(conversation) && !isAgentDirectConversation(conversation)) {
@@ -3823,7 +2109,7 @@ import X from 'lucide-svelte/icons/x';
     if (latestTodos.length > 0) {
       return latestTodos;
     }
-    if (pendingDirectQuestion !== null || directQuestionSubmitting) {
+    if (hasVisiblePending) {
       return retainedChatTodos;
     }
     return [];
@@ -3842,9 +2128,14 @@ import X from 'lucide-svelte/icons/x';
         )
       : []
   ));
-  let currentConversationWork = $derived.by(() => (
-    mergeCurrentCycleDelegations(projectedConversationWork, currentCycleWork)
-  ));
+  // Tasks and managed conversations started from this chat are work items, not background work.
+  let chatStartedWork = $derived($chatTaskWork.filter((item) => (
+    item.controller_conversation_id === currentConversation?.conversation_id
+  )));
+  let currentConversationWork = $derived.by(() => [
+    ...mergeCurrentCycleDelegations(projectedConversationWork, currentCycleWork),
+    ...chatStartedWork,
+  ]);
   let shouldShowOngoingWorkDrawer = $derived(
     chatTodos.length > 0 || currentConversationWork.length > 0
   );
@@ -3866,14 +2157,14 @@ import X from 'lucide-svelte/icons/x';
     }
   });
   function conversationHasActiveBackgroundWork(conversationId: string): boolean {
-    return backgroundWork.items.some((item) => (
+    return chatWorkItems.some((item) => (
       item.controller_conversation_id === conversationId
       && backgroundWorkItemIsRunning(item)
     ));
   }
 
   function isBackgroundTargetConversation(conversationId: string): boolean {
-    return backgroundWork.items.some((item) => (
+    return chatWorkItems.some((item) => (
       item.kind === 'managed_conversation'
       && item.target_conversation_id === conversationId
     ));
@@ -3968,98 +2259,15 @@ import X from 'lucide-svelte/icons/x';
     const conversationId = state.conversation_id;
     const chatV2OwnsConversation = chatV2OwnsActiveConversation(conversationId);
     if (conversationId === currentConversation?.conversation_id) {
-      const previousStateVersion = backendConversationState?.state_version ?? 0;
-      if (state.state_version > previousStateVersion) {
-        beginPendingNotificationRefresh(conversationId);
-      }
+      // A changed state can carry a new or settled request the model has not heard about.
+      if (state.state_version > (backendConversationState?.state_version ?? 0)) void pendingModel?.refresh();
       backendConversationState = state;
-      const pendingFlags = conversationPendingSnapshotFlags(state);
       turnInProgress = conversationStateTurnActivity({
         currentActive: turnInProgress,
         snapshotActive: Boolean(state.active_turn?.has_active_turn),
-        hasPendingInput: pendingFlags.hasAnyPendingInput,
+        hasPendingInput: conversationPendingSnapshotFlags(state).hasAnyPendingInput,
         chatV2OwnsConversation,
       });
-      if (!pendingFlags.hasDirectQuestion) {
-        const settledQuestionId = pendingDirectQuestion?.notificationId;
-        if (
-          settledQuestionId
-          && canonicalStateCanSettleDirectQuestion(state.state_version, pendingDirectQuestion)
-        ) {
-          markDirectQuestionSettledAuthoritatively(settledQuestionId);
-          pendingDirectQuestion = null;
-          clearDirectQuestionSubmission(settledQuestionId);
-        }
-      } else {
-        const canonicalSummary = state.pending?.auth_challenge ?? state.pending?.pending_input;
-        const canonicalQuestion = directQuestionFromPendingSummary(canonicalSummary);
-        if (
-          canonicalQuestion
-          && !locallySettledDirectQuestionIds.has(canonicalQuestion.notificationId)
-        ) {
-          canonicalQuestion.observedStateVersion = state.state_version;
-          if (shouldResetPendingDirectQuestionForm(
-            pendingDirectQuestion?.notificationId,
-            canonicalQuestion.notificationId,
-          )) {
-            directQuestionAnswers = restoreDirectQuestionDraft(canonicalQuestion);
-            directQuestionPageIndex = 0;
-            directQuestionCollapsed = false;
-            clearDirectQuestionSubmission();
-            directQuestionAck = null;
-          }
-          pendingDirectQuestion = canonicalQuestion;
-        } else if (
-          canonicalSummary?.notification_type === 'step_question'
-          && canonicalSummary.task_id
-          && canonicalStateCanSettleDirectQuestion(state.state_version, pendingDirectQuestion)
-        ) {
-          if (pendingDirectQuestion?.notificationId) {
-            markDirectQuestionSettledAuthoritatively(pendingDirectQuestion.notificationId);
-          }
-          pendingDirectQuestion = null;
-          directQuestionAnswers = {};
-          directQuestionPageIndex = 0;
-          directQuestionCollapsed = false;
-          clearDirectQuestionSubmission();
-        }
-      }
-      if (!pendingFlags.hasCredentialRequest) {
-        pendingCredentialRequest = null;
-      }
-      if (!pendingFlags.hasEscalation) {
-        escalations = [];
-        escalationBusyCallId = null;
-        escalationError = '';
-        escalationResolutionPending = null;
-        escalationSettledAck = null;
-        locallySettledEscalationCallIds = new Set();
-        stopEscalationCountdown();
-      } else {
-        // Hydrate the active escalation directly from the canonical
-        // conversation-state snapshot/delta. This must not depend on a
-        // legacy `escalation` push frame having arrived: a missed frame
-        // (reconnect, cold load, background tab) must not delay or hide
-        // the approval prompt. Push events and the REST catch-up path
-        // remain compatible latency/recovery paths and are deduplicated
-        // by call_id below.
-        const hydrated = escalationFromPendingSummary(state.pending?.escalation);
-        if (hydrated && !isEscalationExpired(hydrated)) {
-          const excludedCallIds = new Set(locallySettledEscalationCallIds);
-          if (escalationResolutionPending?.call_id) {
-            excludedCallIds.add(escalationResolutionPending.call_id);
-          }
-          const nextEscalations = mergeHydratedEscalation(
-            escalations,
-            hydrated,
-            excludedCallIds,
-          );
-          if (nextEscalations !== escalations) {
-            escalations = nextEscalations;
-            startEscalationCountdown();
-          }
-        }
-      }
     }
     if (patchConversationRows) {
       patchConversationInList(
@@ -4514,6 +2722,24 @@ import X from 'lucide-svelte/icons/x';
     }
   }
 
+  function currentTimelineView(): { state: TimelineViewportState; visibleStartIndex: number } {
+    return timelineSurface?.captureState()
+      ?? { state: { mode: 'following', anchor: null, scrollTop: 0 }, visibleStartIndex: 0 };
+  }
+
+  /**
+   * Returning to this conversation through history (closing a document opened from it, Back) lands where it
+   * was read, not at the newest message. SvelteKit keeps the snapshot on the history entry.
+   */
+  export const snapshot: Snapshot<{ scopeKey: string; state: TimelineViewportState } | null> = {
+    capture: () => currentConversation && !navigation.selected
+      ? { scopeKey: conversationTimelineScope(currentConversation.conversation_id).key, state: currentTimelineView().state }
+      : null,
+    restore: (value) => {
+      if (value) timelineSurface?.restoreSavedState(value.scopeKey, value.state);
+    },
+  };
+
   function saveCurrentConversationView(): void {
     try {
       if (!currentConversation) return;
@@ -4524,22 +2750,11 @@ import X from 'lucide-svelte/icons/x';
         conversationViewSaveTimer = null;
       }
       const scopeKey = conversationTimelineScope(currentConversation.conversation_id).key;
-      const capturedAnchor = userScrolledUp ? captureTimelineAnchor() : null;
-      const viewportAnchor = capturedAnchor
-        ? {
-            rowKey: capturedAnchor.key,
-            offsetTop: capturedAnchor.top,
-            scrollTop: capturedAnchor.scrollTop,
-          }
-        : null;
-      timelineViewportStates.save(scopeKey, {
-        mode: userScrolledUp ? 'paused' : 'following',
-        anchor: viewportAnchor,
-        scrollTop: timelineEl?.scrollTop ?? lastTimelineScrollTop,
-      });
+      const { state: viewport, visibleStartIndex } = currentTimelineView();
+      const viewportAnchor = viewport.anchor;
+      timelineSurface?.rememberState(scopeKey, viewport);
       touchConversationViewCache(currentConversation.conversation_id, {
         conversation: { ...currentConversation },
-        sessions: sessions.map((session) => ({ ...session })),
         // Keep the live Chat v2 overlay when switching within this tab. A
         // snapshot only carries scheduler state, not an idle-checkpoint
         // compaction item, so discarding this overlay made the compaction card
@@ -4550,17 +2765,14 @@ import X from 'lucide-svelte/icons/x';
         contextUsage,
         sessionInfo: sessionInfo ? { ...sessionInfo } : null,
         visibleStartIndex,
-        scrollTop: timelineEl?.scrollTop ?? lastTimelineScrollTop,
-        userScrolledUp,
+        scrollTop: viewport.scrollTop,
+        userScrolledUp: viewport.mode === 'paused',
         viewportAnchor,
         // The cached runtime is reconciled immediately by snapshots and
         // runtime frames, but preserving it avoids a blank active turn while
         // the conversation is briefly viewed elsewhere in the same tab.
         turnInProgress,
         awaitingAssistantStart,
-        activeSessionLastSeq,
-        olderMessagesCursor,
-        hasOlderMessages,
         activeTurnChatMode,
         fetchedAt: Date.now(),
       });
@@ -4647,8 +2859,6 @@ import X from 'lucide-svelte/icons/x';
     const acquired = acquireTimeline(conversationTimelineScope(conversationId));
     const store = acquired.controller.store;
     try { await acquired.controller.load({ signal }); } finally { acquired.release(); }
-    const olderCursor = store.snapshot.beforeCursor;
-    const hasOlder = store.snapshot.hasMoreBefore;
     // The user may have opened it meanwhile; its own load path owns it now.
     if (signal.aborted || conversationId === currentConversation?.conversation_id) return;
     const latest = conversationViewCache.get(conversationId);
@@ -4657,7 +2867,6 @@ import X from 'lucide-svelte/icons/x';
     const projection = deriveChatV2ViewProjection(state);
     touchConversationViewCache(conversationId, {
       conversation: { ...(sidebarConversation(conversationId) ?? listed) },
-      sessions: existing?.sessions ?? [],
       queuedCount: existing?.queuedCount ?? 0,
       queuedMessages: existing?.queuedMessages ?? [],
       contextUsage: existing?.contextUsage ?? null,
@@ -4668,9 +2877,6 @@ import X from 'lucide-svelte/icons/x';
       viewportAnchor: existing?.userScrolledUp ? existing.viewportAnchor : null,
       turnInProgress: projection.turnInProgress,
       awaitingAssistantStart: false,
-      activeSessionLastSeq: existing?.activeSessionLastSeq ?? 0,
-      olderMessagesCursor: olderCursor,
-      hasOlderMessages: hasOlder,
       activeTurnChatMode: existing?.activeTurnChatMode ?? 'default',
       fetchedAt: Date.now(),
     });
@@ -4743,7 +2949,6 @@ import X from 'lucide-svelte/icons/x';
     touchConversationViewCache(conversationId, entry);
     activeConversationId = conversationId;
     currentConversation = { ...entry.conversation };
-    sessions = entry.sessions.map((session) => ({ ...session }));
     bindTimeline(conversationId);
     // Derive queue/turn-flag/active-turn-id projections through the same
     // projection path used for live snapshots and sync frames
@@ -4757,10 +2962,6 @@ import X from 'lucide-svelte/icons/x';
     applyChatV2StateToTimeline();
     contextUsage = entry.contextUsage;
     sessionInfo = entry.sessionInfo ? { ...entry.sessionInfo } : null;
-    activeSessionLastSeq = entry.activeSessionLastSeq;
-    olderMessagesCursor = chatV2Store.snapshot.beforeCursor;
-    hasOlderMessages = chatV2Store.snapshot.hasMoreBefore;
-    chatV2Lifecycle.acceptSnapshot(conversationTimelineScope(conversationId), chatV2Store.snapshot.cursor!);
     activeTurnChatMode = entry.activeTurnChatMode ?? 'default';
     // The cache entry only carries durable per-conversation view state. Any
     // transient open/send/modal state from whatever conversation was
@@ -4769,44 +2970,12 @@ import X from 'lucide-svelte/icons/x';
     // (uncached) reload path. None of these are keyed by conversation, so they
     // are always reset on restore rather than restored from cache.
     lastGenerationPerformance = null;
-    pendingDirectQuestion = null;
-    pendingCredentialRequest = null;
-    directQuestionPageIndex = 0;
-    directQuestionCollapsed = false;
-    directQuestionSubmitting = false;
-    directQuestionSubmittingNotificationId = null;
-    locallySettledDirectQuestionIds = new Set();
-    authoritativelySettledDirectQuestionIds = new Set();
-    directQuestionAck = null;
-    escalations = [];
-    escalationError = '';
-    escalationResolutionPending = null;
-    escalationSettledAck = null;
-    locallySettledEscalationCallIds = new Set();
     lastRecoverableMessage = '';
     lastRecoverableTurnId = null;
     suppressedRecoverableTurnId = null;
      editingTitle = false;
-     childView = null;
-     selectedChildWorkstream = null;
-    const viewportState = timelineViewportTransition?.state ?? {
-      mode: entry.userScrolledUp ? 'paused' as const : 'following' as const,
-      anchor: entry.viewportAnchor ?? null,
-      scrollTop: entry.scrollTop,
-    };
-    timelineWindow = viewportState.mode === 'paused'
-      ? {
-          start: Math.min(entry.visibleStartIndex, Math.max(0, renderableVisibleItems.length - TIMELINE_WINDOW_TARGET_ROWS)),
-          end: null,
-        }
-      : reconcileLiveTailWindow(
-          { start: entry.visibleStartIndex, end: null },
-          renderableVisibleItems.length,
-          TIMELINE_WINDOW_TARGET_ROWS,
-        );
-    userScrolledUp = viewportState.mode === 'paused';
-    establishTimelineWindow();
-    tailPinned = !userScrolledUp;
+     navigation.reset();
+    timelineSurface?.restoreWindow(entry);
     timelineInitialPositionSettled = false;
     initialLoadTimedOut = false;
     mergeConversationList([entry.conversation]);
@@ -4814,22 +2983,11 @@ import X from 'lucide-svelte/icons/x';
   }
 
   function clearConversationViewState(): void {
-    timelineViewportStates.invalidateWindow();
-    sessions = [];
-    sessionIds.clear();
     // Reset the canonical Chat v2 store immediately so the outgoing
     // conversation's content cannot flash into the incoming conversation.
     // Do not reset a timeline retained by another surface.
     chatV2Store = new ChatV2Store();
-    timelineWindow = { start: 0, end: null };
-    tailWindowRows = TIMELINE_WINDOW_TARGET_ROWS;
-    timelineWindowRevision += 1;
-    timelineWindowPending = false;
-    timelineReadingPosition = null;
-    lastRenderableVisibleCount = 0;
-    activeSessionLastSeq = 0;
-    olderMessagesCursor = null;
-    hasOlderMessages = false;
+    timelineSurface?.reset();
     queuedCount = 0;
     queuedMessages = [];
     contextUsage = null;
@@ -4837,93 +2995,32 @@ import X from 'lucide-svelte/icons/x';
     sessionInfo = null;
     turnInProgress = false;
     awaitingAssistantStart = false;
-    pendingDirectQuestion = null;
-    pendingCredentialRequest = null;
-    directQuestionPageIndex = 0;
-    directQuestionCollapsed = false;
-    directQuestionSubmitting = false;
-    directQuestionSubmittingNotificationId = null;
-    locallySettledDirectQuestionIds = new Set();
-    authoritativelySettledDirectQuestionIds = new Set();
-    directQuestionAck = null;
-    escalations = [];
-    escalationError = '';
-    escalationResolutionPending = null;
-    escalationSettledAck = null;
-    locallySettledEscalationCallIds = new Set();
     lastRecoverableMessage = '';
     lastRecoverableTurnId = null;
     suppressedRecoverableTurnId = null;
      editingTitle = false;
-     childView = null;
-     selectedChildWorkstream = null;
-    // Opening/switching a conversation lands at the tail (latest message).
-    // Pinning here makes the post-load refresh auto-scroll to bottom.
-    userScrolledUp = false;
-    tailPinned = true;
-    lastTimelineScrollTop = 0;
+     navigation.reset();
     timelineInitialPositionSettled = false;
   }
 
   function beginTimelineViewportTransition(conversationId: string, generation: number): void {
     const scopeKey = conversationTimelineScope(conversationId).key;
-    // Route ownership supersedes retained parent↔child restoration. A pending
-    // callback for the old conversation must never write into the new scope.
-    parentSurfaceTransitionGeneration += 1;
-    parentSurfaceWasHidden = false;
-    parentSurfaceAnchor = null;
-    timelineViewportTransition = timelineViewportStates.begin(scopeKey, generation);
+    if (timelineSurface) timelineSurface.beginTransition(scopeKey, generation);
+    else timelineViewportStates.begin(scopeKey, generation);
     timelineInitialPositionSettled = false;
-    programmaticScrollTarget = null;
-    userScrollIntentUp = false;
-    lastTimelineTouchY = null;
   }
 
   async function settleTimelineViewportTransition(
     conversationId: string,
     generation: number,
   ): Promise<boolean> {
-    const scopeKey = conversationTimelineScope(conversationId).key;
-    if (!timelineViewportStates.isCurrent(scopeKey, generation)) return false;
+    // The view mounts with the opened conversation's rows when it was not shown before.
     await tick();
-    if (
-      isStaleConversationLoad(generation)
-      || currentConversation?.conversation_id !== conversationId
-      || !timelineViewportStates.isCurrent(scopeKey, generation)
-      || !timelineEl
-    ) return false;
-
-    const state = timelineViewportTransition?.state;
-    if (state?.mode === 'paused') {
-      writeProgrammaticScrollTop(state.scrollTop);
-      if (state.anchor) {
-        const row = timelineEl.querySelector<HTMLElement>(
-          `[data-timeline-row-key="${cssEscape(state.anchor.rowKey)}"]`,
-        );
-        if (row) {
-          const viewportTop = timelineEl.getBoundingClientRect().top;
-          const rowTop = row.getBoundingClientRect().top - viewportTop;
-          writeProgrammaticScrollTop(
-            anchoredScrollTop({
-              currentScrollTop: timelineEl.scrollTop,
-              anchorTopBefore: state.anchor.offsetTop,
-              anchorTopAfter: rowTop,
-            }),
-          );
-        }
-      }
-      userScrolledUp = true;
-      tailPinned = false;
-    } else {
-      userScrolledUp = false;
-      tailPinned = true;
-      writeProgrammaticScrollTop(timelineEl.scrollHeight);
-    }
-    lastTimelineScrollTop = timelineEl.scrollTop;
-    timelineInitialPositionSettled = true;
-    timelineViewportStates.settle(scopeKey, generation);
-    timelineViewportTransition = null;
-    return true;
+    return await timelineSurface?.settleTransition(
+      conversationTimelineScope(conversationId).key,
+      generation,
+      () => !isStaleConversationLoad(generation) && currentConversation?.conversation_id === conversationId,
+    ) ?? false;
   }
 
   function clearConversationTurnState(conversationId: string | null | undefined, lastMessageAt?: string | null): void {
@@ -5535,9 +3632,7 @@ import X from 'lucide-svelte/icons/x';
     function beginConversationLoad(routeConversationId?: string): number {
       if (routeConversationId) {
         initialTimelineLoad?.abort();
-        olderMessagesAbortController?.abort();
-        olderMessagesAbortController = null;
-        loadingOlderMessages = false;
+        timelineSurface?.cancelBackfill();
         conversationLoadRequestId = nextConversationLoadId(conversationLoadRequestId);
        canonicalTimelineAuthority = beginCanonicalTimelineAuthority(
          routeConversationId,
@@ -5819,20 +3914,6 @@ import X from 'lucide-svelte/icons/x';
     return agent?.display_name ?? agent?.name ?? agent?.agent_id ?? 'Agent';
   }
 
-  function subSessionAgent(): Agent | undefined {
-    if (!childWorkstream) return undefined;
-    return agents.find((agent) => agent.agent_id === childWorkstream?.agent_id);
-  }
-
-  function subSessionStatus(): string | null {
-    return childWorkstream?.status ?? null;
-  }
-
-  function shouldPollSubSession(): boolean {
-    const status = subSessionStatus();
-    return Boolean(childView && (!status || NON_TERMINAL_SESSION_STATES.has(status)));
-  }
-
   function searchResultAgent(result: ConversationSearchMatch): Agent | undefined {
     return agents.find((agent) => agent.agent_id === result.agent_id);
   }
@@ -5890,31 +3971,6 @@ import X from 'lucide-svelte/icons/x';
     return expandedSearchSessionIds.includes(sessionId);
   }
 
-  function syncSeededSearchFromUrl(): void {
-    const seed = page.url.searchParams.get('search')?.trim() ?? '';
-    const session = page.url.searchParams.get('searchSession');
-    const ref = page.url.searchParams.get('searchRef');
-    const key = `${conversationIdFromRoute() ?? ''}|${seed}|${session ?? ''}|${ref ?? ''}`;
-    if (!seed) {
-      seededChatSearchSession = null;
-      seededChatSearchRef = null;
-      lastSeededSearchKey = '';
-      return;
-    }
-    if (key === lastSeededSearchKey) return;
-    lastSeededSearchKey = key;
-    findOnlySearchConversationId = null;
-    chatSearchOpen = true;
-    chatSearchQuery = seed;
-    seededChatSearchSession = session;
-    seededChatSearchRef = ref;
-    seededChatSearchRan = false;
-  }
-
-  function localResultId(result: LocalChatMatch): string {
-    return result.id;
-  }
-
   async function refreshSearchHealth(): Promise<void> {
     try {
       const health = await api.search.health();
@@ -5967,169 +4023,13 @@ import X from 'lucide-svelte/icons/x';
     await goto(conversationUrl(result.conversation_id, params));
   }
 
-  function scrollToTimelineItem(id: string): void {
-    const total = renderableVisibleItems.length;
-    const fullIndex = renderableVisibleItems.findIndex((item) => item.id === id);
-    if (fullIndex >= 0 && fullIndex < visibleStartIndex) {
-      const start = Math.max(0, fullIndex - 5);
-      const end = Math.min(total, start + TIMELINE_WINDOW_MAX_ROWS);
-      timelineWindow = { start, end: end >= total ? null : end };
-    } else if (fullIndex >= 0 && fullIndex >= timelineWindowEndIndex()) {
-      const end = Math.min(total, fullIndex + 6);
-      const start = Math.max(0, end - TIMELINE_WINDOW_MAX_ROWS);
-      timelineWindow = { start, end: end >= total ? null : end };
-    }
-    void tick().then(() => {
-      const node = timelineEl?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
-      node?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    });
-  }
-
-  /** Timeline item that renders a commented source, if it is loaded. */
-  function commentSourceItemId(source: FeedbackSourceRef): string | null {
-    if (source.kind === 'document') {
-      return renderableVisibleItems.find(item => item.kind === 'assistant_deliverable' && item.deliverable_id === source.content_ref)?.id ?? null;
-    }
-    if (source.kind === 'transcript' && source.conversation_id !== currentConversation?.conversation_id) return null;
-    return renderableVisibleItems.some(item => item.id === source.source_item_id) ? source.source_item_id : null;
-  }
-  /**
-   * Bring a commented source into the rendered timeline: widen the window when it is loaded,
-   * otherwise page older history in until it appears or history is exhausted.
-   */
-  async function revealCommentSource(source: FeedbackSourceRef): Promise<boolean> {
+  onMount(() => commentWorkspace.setRevealer(source => timelineSurface?.revealCommentSource(source) ?? Promise.resolve(false)));
+  // Find in chat also searches the conversation's whole history when search is available.
+  async function searchConversationHistory(query: string) {
     const conversationId = currentConversation?.conversation_id;
-    if (!conversationId || (source.kind === 'transcript' && source.conversation_id !== conversationId)) return false;
-    for (let page = 0; page < 40; page++) {
-      if (currentConversation?.conversation_id !== conversationId) return false;
-      const id = commentSourceItemId(source);
-      if (id) { scrollToTimelineItem(id); await tick(); return true; }
-      if (!hasOlderMessages || !olderMessagesCursor) return false;
-      while (loadingOlderMessages) await new Promise(resolve => setTimeout(resolve, 50));
-      const before = renderableVisibleItems.length;
-      await loadOlder();
-      await tick();
-      if (renderableVisibleItems.length === before && !hasOlderMessages) return false;
-    }
-    return false;
-  }
-  onMount(() => commentWorkspace.setRevealer(revealCommentSource));
-
-  function nearestMessageIdForTimestamp(timestamp: string | null): string | null {
-    if (!timestamp) return null;
-    const targetTime = Date.parse(timestamp);
-    if (!Number.isFinite(targetTime)) return null;
-    let best: { id: string; delta: number } | null = null;
-    for (const item of renderableVisibleItems) {
-      if (item.kind !== 'message') continue;
-      const timestamp = item.created_at ?? item.updated_at ?? null;
-      if (!timestamp) continue;
-      const value = Date.parse(timestamp);
-      if (!Number.isFinite(value)) continue;
-      const delta = Math.abs(value - targetTime);
-      if (best === null || delta < best.delta) best = { id: item.id, delta };
-    }
-    return best?.id ?? null;
-  }
-
-  function scrollToNearestTimestamp(timestamp: string | null): void {
-    const targetId = nearestMessageIdForTimestamp(timestamp);
-    if (targetId) scrollToTimelineItem(targetId);
-  }
-
-  function selectChatSearchResult(index: number): void {
-    if (chatSearchResults.length === 0) return;
-    chatSearchSelectedIndex = (index + chatSearchResults.length) % chatSearchResults.length;
-    const result = chatSearchResults[chatSearchSelectedIndex];
-    if (result.source === 'server' && !renderableVisibleItems.some(item => item.id === result.targetId)) {
-      void tick().then(() => {
-        if (chatSearchOpen && chatSearchResults[chatSearchSelectedIndex] === result) {
-          jumpToActiveTimelineStart({ scrollTop: 0, rowKey: null });
-        }
-      });
-      return;
-    }
-    scrollToTimelineItem(result.targetId);
-  }
-
-  async function runChatSearch(): Promise<void> {
-    const q = chatSearchQuery.trim();
-    if (!q || !currentConversation) {
-      chatSearchResults = [];
-      return;
-    }
-    const conversationId = currentConversation.conversation_id;
-    const local = findLocalChatMatches(renderableVisibleItems, q).map((match) => ({
-      source: 'local' as const,
-      local: match,
-      targetId: localResultId(match)
-    }));
-    chatSearchLoading = true;
-    try {
-      const response = searchEnabled
-        ? await api.search.conversation(conversationId, {
-            q,
-            kinds: ['reasoning', 'intention', 'summary'],
-            limit: 50
-          })
-        : { matches: [] };
-      const server = response.matches.map((match) => ({
-        source: 'server' as const,
-        server: match,
-        targetId: findVisibleServerSearchTarget(renderableVisibleItems, match) ?? serverSearchFallbackTargetId(match)
-      }));
-      const rawResults = [
-        ...local,
-        ...server
-      ];
-      chatSearchResults = mergeSearchResultsByTarget(rawResults);
-      let seededIndex = -1;
-      if (seededChatSearchSession && seededChatSearchRef) {
-        const seededRaw = rawResults.find((result) => result.source === 'server' && (
-          result.server.intaris_session_id === seededChatSearchSession || result.server.session_id === seededChatSearchSession
-        ) && result.server.match.ref_id === seededChatSearchRef);
-        seededIndex = seededRaw
-          ? chatSearchResults.findIndex((result) => result.targetId === seededRaw.targetId)
-          : -1;
-      }
-      if (seededChatSearchSession && seededIndex < 0) {
-        const seededRaw = rawResults.find((result) => result.source === 'server' && (
-          result.server.intaris_session_id === seededChatSearchSession || result.server.session_id === seededChatSearchSession
-        ));
-        seededIndex = seededRaw
-          ? chatSearchResults.findIndex((result) => result.targetId === seededRaw.targetId)
-          : -1;
-      }
-      chatSearchSelectedIndex = seededIndex >= 0 ? seededIndex : 0;
-      lastChatSearchConversationId = conversationId;
-      if (chatSearchResults.length > 0) selectChatSearchResult(chatSearchSelectedIndex);
-    } catch (err) {
-      addToast(err instanceof Error ? err.message : 'Conversation search failed', 'error');
-      chatSearchResults = local;
-    } finally {
-      chatSearchLoading = false;
-    }
-  }
-
-  function openChatSearch(seed = ''): void {
-    if (!chatSearchOpen) chatSearchOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    findOnlySearchConversationId = null;
-    chatSearchOpen = true;
-    seededChatSearchSession = null;
-    seededChatSearchRef = null;
-    if (seed) chatSearchQuery = seed;
-    seededChatSearchRan = true;
-    void tick().then(() => void runChatSearch());
-  }
-
-  function closeChatSearch(): void {
-    chatSearchOpen = false;
-    chatSearchResults = [];
-    seededChatSearchSession = null;
-    seededChatSearchRef = null;
-    const opener = chatSearchOpener;
-    chatSearchOpener = null;
-    void tick().then(() => { if (opener?.isConnected) opener.focus({ preventScroll: true }); });
+    return searchEnabled && conversationId
+      ? api.search.conversation(conversationId, { q: query, kinds: ['reasoning', 'intention', 'summary'], limit: 50 })
+      : { matches: [] };
   }
 
   function openCurrentConversationInSeparateWindow(): void {
@@ -6302,17 +4202,6 @@ import X from 'lucide-svelte/icons/x';
     return null;
   }
 
-  // Enable the composer's send button only when there is something to send
-  // and the conversation is usable. Computed once so the template doesn't
-  // duplicate the disabled checks that previously sat on the Send button.
-  const canSendNow = $derived(
-    (composer.trim().length > 0 || composerAttachments.length > 0) &&
-      currentConversation !== null &&
-      !isReadOnly(currentConversation) &&
-      !isLlmUnavailableForSetup() &&
-      !directQuestionSubmitting,
-  );
-
   async function refreshSidebarData(): Promise<void> {
     await loadSidebarProjection();
   }
@@ -6423,222 +4312,6 @@ import X from 'lucide-svelte/icons/x';
     }
   }
 
-  function resetSessionFilter(): void {
-    sessionIds.clear();
-    for (const session of sessions) {
-      sessionIds.add(session.session_id);
-      if (session.intaris_session_id) {
-        sessionIds.add(session.intaris_session_id);
-      }
-    }
-  }
-
-  /** Seed escalation list from Intaris on conversation open (catch up). */
-  function applyEscalationNotifications(notifications: Notification[], taskId: string | null): void {
-    const filtered = notifications
-      .filter((item) => item.notification_type === 'escalation')
-      .filter((item) => (taskId ? item.task_id === taskId : true))
-      .map((item) => ({
-        call_id: item.notification_id,
-        session_id: item.session_id,
-        tool_name: typeof item.payload.tool_name === 'string' ? item.payload.tool_name : null,
-        arguments_display:
-          item.payload.arguments_display
-          && typeof item.payload.arguments_display === 'object'
-          && !Array.isArray(item.payload.arguments_display)
-            ? item.payload.arguments_display as Record<string, unknown>
-            : null,
-        decision: 'escalate',
-        resolved: false,
-        reasoning: typeof item.payload.reasoning === 'string' ? item.payload.reasoning : null,
-        risk: typeof item.payload.risk === 'string' ? item.payload.risk : null,
-        timeout_seconds:
-          typeof item.payload.timeout_seconds === 'number'
-            ? item.payload.timeout_seconds
-            : escalationTimeoutSeconds,
-        received_at: item.created_at ? Date.parse(item.created_at) : Date.now(),
-        managed_conversation_title:
-          typeof item.payload.managed_conversation_title === 'string'
-            ? item.payload.managed_conversation_title
-            : null,
-        managed_target_agent_id:
-          typeof item.payload.managed_target_agent_id === 'string'
-            ? item.payload.managed_target_agent_id
-            : null,
-        managed_origin_conversation_id:
-          typeof item.payload.managed_origin_conversation_id === 'string'
-            ? item.payload.managed_origin_conversation_id
-            : null
-      }) satisfies Escalation);
-    const pendingEscalations = filtered.filter(
-      // A locally settled escalation (REST resolve already succeeded) must
-      // not be resurrected by a REST catch-up refresh that has not yet
-      // observed the backend resolution.
-      (item) => !isEscalationExpired(item) && !locallySettledEscalationCallIds.has(item.call_id)
-    );
-    for (const item of pendingEscalations) {
-      if (!escalations.some((e) => e.call_id === item.call_id)) {
-        item.timeout_seconds = item.timeout_seconds ?? escalationTimeoutSeconds;
-      }
-    }
-    const pendingStillExists = escalationResolutionPending
-      ? pendingEscalations.some((item) => item.call_id === escalationResolutionPending?.call_id)
-      : false;
-    if (escalationResolutionPending && !pendingStillExists) {
-      if (escalationBusyCallId === escalationResolutionPending.call_id) {
-        escalationBusyCallId = null;
-      }
-      escalationResolutionPending = null;
-    }
-    escalations = sortEscalations(
-      escalationResolutionPending
-        ? pendingEscalations.filter((item) => item.call_id !== escalationResolutionPending?.call_id)
-        : pendingEscalations
-    );
-    escalationError = '';
-    startEscalationCountdown();
-  }
-
-  function applyPendingDirectQuestionNotifications(notifications: Notification[]): void {
-    const pendingStepNotifications = notifications.filter(
-      (item) => ['step_question', 'auth_challenge'].includes(item.notification_type) && item.status === 'pending',
-    );
-    pendingCredentialRequest = notifications.find(
-      (item) =>
-        item.notification_type === 'credential_request'
-        && item.status === 'pending'
-        && managedInteractionVisibleInScope(
-          typeof item.payload.managed_origin_conversation_id === 'string'
-            ? item.payload.managed_origin_conversation_id
-            : null,
-          selectedManagedChildConversationId,
-        ),
-    ) ?? null;
-    // Send routing resolves the notification id from pendingDirectQuestion
-    // or a fresh notifications fetch (resolveDirectQuestionNotificationId),
-    // so no per-tool annotation on the canonical timeline is required.
-    const directQuestion = pendingStepNotifications
-      .filter((item) => item.task_id === null)
-      .map((item) => pendingDirectQuestionFromNotification(item))
-      .filter(
-        (item): item is PendingDirectQuestion =>
-          item !== null
-          && !locallySettledDirectQuestionIds.has(item.notificationId)
-          && managedInteractionVisibleInScope(
-            item.managedOrigin?.originConversationId,
-            selectedManagedChildConversationId,
-          ),
-      )[0] ?? null;
-    if (directQuestion) {
-      directQuestion.observedStateVersion = backendConversationState?.state_version ?? 0;
-    }
-    if (
-      directQuestionSubmitting
-      && pendingDirectQuestion
-      && locallySettledDirectQuestionIds.has(pendingDirectQuestion.notificationId)
-    ) {
-      return;
-    }
-    if (shouldResetPendingDirectQuestionForm(
-      pendingDirectQuestion?.notificationId,
-      directQuestion?.notificationId,
-    )) {
-      directQuestionAnswers = restoreDirectQuestionDraft(directQuestion);
-      directQuestionPageIndex = 0;
-      directQuestionCollapsed = false;
-      // A genuinely new/different notification must display normally, even
-      // if a settled acknowledgement for a previous one is still showing.
-      // A transition to "no pending question" (settled elsewhere) keeps the
-      // acknowledgement instead of clearing it.
-      if (directQuestion) directQuestionAck = null;
-    }
-    pendingDirectQuestion = directQuestion;
-    if (directQuestion === null) {
-      clearDirectQuestionSubmission();
-      directQuestionAnswers = {};
-      directQuestionPageIndex = 0;
-      directQuestionCollapsed = false;
-    }
-  }
-
-  async function refreshEscalations(): Promise<void> {
-    if (!currentConversation || document.hidden) return;
-    const conversationId = currentConversation.conversation_id;
-    const requestEpoch = beginPendingNotificationRefresh(conversationId);
-    const loadRequestId = conversationLoadRequestId;
-    const applies = () => shouldApplyPendingNotificationConsumerRefresh({
-      activeConversationId: currentConversation?.conversation_id,
-      refreshConversationId: conversationId,
-      requestEpoch,
-      currentEpoch: pendingNotificationEpochByConversation.get(conversationId),
-      loadRequestId,
-      activeLoadRequestId: conversationLoadRequestId,
-    });
-    try {
-      const taskId = conversationTaskId(currentConversation);
-      const notifications = taskId
-        ? await api.notifications.list(null, { taskId })
-        : await api.notifications.list(conversationId);
-      if (!applies()) return;
-      applyEscalationNotifications(notifications, taskId);
-      escalationError = '';
-    } catch (caughtError) {
-      if (!applies()) return;
-      escalationError = asApiError(caughtError).message;
-      markControllerUnavailable(caughtError);
-    }
-  }
-
-  async function refreshPendingDirectQuestion(): Promise<void> {
-    if (!currentConversation || document.hidden) return;
-    const conversationId = currentConversation.conversation_id;
-    const requestEpoch = beginPendingNotificationRefresh(conversationId);
-    const loadRequestId = conversationLoadRequestId;
-    try {
-      const notifications = await api.notifications.list(conversationId);
-      if (!shouldApplyPendingNotificationConsumerRefresh({
-        activeConversationId: currentConversation?.conversation_id,
-        refreshConversationId: conversationId,
-        requestEpoch,
-        currentEpoch: pendingNotificationEpochByConversation.get(conversationId),
-        loadRequestId,
-        activeLoadRequestId: conversationLoadRequestId,
-      })) return;
-      applyPendingDirectQuestionNotifications(notifications);
-    } catch {
-      // Ignore notification refresh failures here — they should not block chat.
-    }
-  }
-
-  async function refreshPendingNotifications(): Promise<void> {
-    if (!currentConversation || document.hidden) return;
-    const conversationId = currentConversation.conversation_id;
-    const requestEpoch = beginPendingNotificationRefresh(conversationId);
-    const loadRequestId = conversationLoadRequestId;
-    const applies = () => shouldApplyPendingNotificationConsumerRefresh({
-      activeConversationId: currentConversation?.conversation_id,
-      refreshConversationId: conversationId,
-      requestEpoch,
-      currentEpoch: pendingNotificationEpochByConversation.get(conversationId),
-      loadRequestId,
-      activeLoadRequestId: conversationLoadRequestId,
-    });
-    try {
-      const taskId = conversationTaskId(currentConversation);
-      const conversationNotifications = await api.notifications.list(conversationId);
-      const escalationNotifications = taskId
-        ? await api.notifications.list(null, { taskId })
-        : conversationNotifications;
-      if (!applies()) return;
-      applyEscalationNotifications(escalationNotifications, taskId);
-      applyPendingDirectQuestionNotifications(conversationNotifications);
-    } catch (caughtError) {
-      if (!applies()) return;
-      escalationError = asApiError(caughtError).message;
-      markControllerUnavailable(caughtError);
-    }
-  }
-
   function clearControllerRecovery(): void {
     if (controllerRecoveryTimer !== null && typeof window !== 'undefined') {
       window.clearTimeout(controllerRecoveryTimer);
@@ -6685,7 +4358,7 @@ import X from 'lucide-svelte/icons/x';
         await retryControllerRecovery(conversationId);
         if (
           controllerRecoveryPending
-          && (sessionsError || historyError || escalationError || criticalEventStoreError)
+          && (sessionsError || historyError || criticalEventStoreError)
         ) {
           scheduleControllerRecovery();
         } else {
@@ -6701,7 +4374,6 @@ import X from 'lucide-svelte/icons/x';
       return;
     }
     await retryConversationSubloads();
-    await refreshEscalations();
   }
 
   async function retryControllerRecoveryNow(): Promise<void> {
@@ -6709,7 +4381,7 @@ import X from 'lucide-svelte/icons/x';
     if (!conversationId) return;
     controllerRecoveryAttempts = 0;
     await retryControllerRecovery(conversationId);
-    if (sessionsError || historyError || escalationError || criticalEventStoreError) {
+    if (sessionsError || historyError || criticalEventStoreError) {
       scheduleControllerRecovery();
     } else {
       clearControllerRecovery();
@@ -6719,402 +4391,6 @@ import X from 'lucide-svelte/icons/x';
   function resumeControllerRecoveryIfPending(): void {
     if (controllerRecoveryPending) {
       scheduleControllerRecovery();
-    }
-  }
-
-  function startEscalationCountdown(): void {
-    stopEscalationCountdown();
-    if (escalations.length === 0) return;
-    escalationCountdownTimer = window.setInterval(() => {
-      // Force reactivity so countdown timers re-render
-      escalations = [...escalations];
-      escalations = escalations.filter((item) => !isEscalationExpired(item));
-      if (escalations.length === 0) stopEscalationCountdown();
-    }, 1000);
-  }
-
-  function stopEscalationCountdown(): void {
-    if (escalationCountdownTimer !== null) {
-      window.clearInterval(escalationCountdownTimer);
-      escalationCountdownTimer = null;
-    }
-  }
-
-  function stopNotificationRefreshPolling(): void {
-    if (notificationRefreshTimer !== null) {
-      window.clearInterval(notificationRefreshTimer);
-      notificationRefreshTimer = null;
-    }
-  }
-
-  function startNotificationRefreshPolling(): void {
-    stopNotificationRefreshPolling();
-    notificationRefreshTimer = window.setInterval(() => {
-      if (document.hidden || !currentConversation) return;
-      void refreshPendingNotifications();
-    }, 30000);
-  }
-
-  function syncVisibleWindow(): void {
-    timelineWindowRevision += 1;
-    timelineWindowPending = false;
-    timelineReadingPosition = null;
-    tailWindowRows = TIMELINE_WINDOW_TARGET_ROWS;
-    // Window over renderable rows only (matches displayedTimeline slicing).
-    // Live tail: no upper bound, start a target-sized page from the end.
-    timelineWindow = {
-      start: Math.max(0, renderableVisibleItems.length - TIMELINE_WINDOW_TARGET_ROWS),
-      end: null,
-    };
-    establishTimelineWindow();
-  }
-
-  function establishTimelineWindow(): void {
-    if (pageAlive && timelineController?.current
-      && chatV2Store.snapshot.cursor !== null
-      && timelineController.scope.conversation_id === currentConversation?.conversation_id) {
-      timelineViewportStates.establishWindow(timelineController.scope.key, conversationLoadRequestId);
-    }
-  }
-
-  function timelineWindowEndIndex(total = renderableVisibleItems.length): number {
-    return timelineWindowEnd(timelineWindow, total);
-  }
-
-  function clampVisibleWindow(total = renderableVisibleItems.length): void {
-    timelineWindow = clampWindow(timelineWindow, total);
-  }
-
-  function visibleWindowSize(total = renderableVisibleItems.length): number {
-    return timelineWindowSize(timelineWindow, total);
-  }
-
-  function shrinkTailWindowIfPinned(): void {
-    const total = renderableVisibleItems.length;
-    if (userScrolledUp) {
-      // Membership transitions already map the reading range by identity.
-      // Retain the count fallback for initial view/cache positioning.
-      timelineWindow = freezeTailWindow(timelineWindow, total, lastRenderableVisibleCount);
-      establishTimelineWindow();
-      return;
-    }
-    timelineWindow = reconcileLiveTailWindow(
-      timelineWindow,
-      total,
-      tailWindowRows,
-    );
-    establishTimelineWindow();
-  }
-
-  function timelineDistanceFromBottom(): number {
-    if (!timelineEl) return 0;
-    return distanceFromScrollBottom({
-      scrollHeight: timelineEl.scrollHeight,
-      scrollTop: timelineEl.scrollTop,
-      clientHeight: timelineEl.clientHeight,
-    });
-  }
-
-  function markUserScrollIntentUp(): void {
-    if (!timelineEl || childView || !timelineInitialPositionSettled) return;
-    userScrolledUp = true;
-    userScrollIntentUp = true;
-    tailPinned = false;
-  }
-
-  function clearUserScrollIntentSoon(): void {
-    // 300ms covers typical trackpad inertia/momentum scroll bursts. The
-    // previous 120ms window was too short: sparse wheel events during a
-    // momentum scroll could let the intent expire between notches, leaving
-    // only userScrolledUp as the "scrolling up" signal — which the near-bottom
-    // branch could then clear on a reflow-induced position change.
-    window.setTimeout(() => {
-      userScrollIntentUp = false;
-    }, 300);
-  }
-
-  function scheduleScrollToBottom(force = false, frames = 2): void {
-    if (frames <= 0) {
-      scrollToBottom(force);
-      return;
-    }
-    requestAnimationFrame(() => scheduleScrollToBottom(force, frames - 1));
-  }
-
-  function scrollToBottom(force = false): void {
-    // Idempotent auto-scroll: if the user is pinned to the tail (or force),
-    // re-pin to scrollHeight. Never infer userScrolledUp from a distance
-    // measurement — only genuine user gestures (handleTimelineScroll,
-    // wheel/touch/key intent) may un-pin. This is the baseline behavior that
-    // correctly handles messages taller than the viewport: as streaming content
-    // grows, each call simply re-pins to the new scrollHeight without any
-    // position-gate that could race the DOM growth and falsely dismount the tail.
-    if (!timelineEl || childView) return;
-    if (!force && userScrolledUp) return;
-    if (force) {
-      userScrolledUp = false;
-      tailPinned = true;
-    }
-    pendingBottomScrollForce = pendingBottomScrollForce || force;
-    if (bottomScrollPending) return;
-    bottomScrollPending = true;
-    requestAnimationFrame(() => {
-      const shouldForce = pendingBottomScrollForce;
-      pendingBottomScrollForce = false;
-      bottomScrollPending = false;
-      if (!shouldForce && userScrolledUp) return;
-      if (shouldForce) {
-        userScrolledUp = false;
-        tailPinned = true;
-      }
-      if (timelineEl) {
-        programmaticScroll = true;
-        timelineEl.scrollTop = timelineEl.scrollHeight;
-        lastTimelineScrollTop = timelineEl.scrollTop;
-        // Record the exact scrollTop we wrote so handleTimelineScroll can
-        // suppress the async scroll event the browser delivers for this write.
-        // The event is dispatched on the next animation frame (not synchronously),
-        // so it can arrive after programmaticScroll has been cleared — without
-        // this guard it would be processed as a user gesture.
-        programmaticScrollTarget = timelineEl.scrollTop;
-        tailPinned = true;
-      }
-      requestAnimationFrame(() => {
-        programmaticScroll = false;
-        if (timelineEl) {
-          lastTimelineScrollTop = timelineEl.scrollTop;
-        }
-        timelineInitialPositionSettled = true;
-        // Keep the target alive for one more frame to catch late-delivered
-        // scroll events, then clear it.
-        requestAnimationFrame(() => {
-          programmaticScrollTarget = null;
-        });
-      });
-    });
-  }
-
-  /**
-   * Write a programmatic scrollTop value with the same guards scrollToBottom
-   * uses: the boolean flag for same-frame scroll events plus the written-value
-   * target for the async scroll event the browser delivers on a later frame.
-   * Every programmatic scrollTop write on the timeline MUST go through this
-   * (or scrollToBottom) — an unguarded write is processed by
-   * handleTimelineScroll as a user gesture and corrupts the scroll state.
-   */
-  type TimelineScrollAnchor = TimelineReadingAnchor;
-  let timelineReadingPosition: TimelineScrollAnchor | null = null;
-
-  function captureTimelineAnchor(): TimelineScrollAnchor | null {
-    return timelineEl ? captureTimelineReadingAnchor(timelineEl) : null;
-  }
-
-  function readingAnchorForMutation(): TimelineScrollAnchor | null {
-    // Reuse the reader's position across overlapping layout and membership
-    // commits, but never reuse it after input has moved the viewport.
-    return timelineEl && timelineReadingPosition
-      && Math.abs(timelineEl.scrollTop - timelineReadingPosition.scrollTop) < 1
-      ? timelineReadingPosition : captureTimelineAnchor();
-  }
-
-  function restoreTimelineAnchor(anchor: TimelineScrollAnchor | null): void {
-    if (!timelineEl || !anchor) return;
-    const target = timelineReadingScrollTop(timelineEl, anchor);
-    if (target === null) {
-      lastTimelineScrollTop = timelineEl.scrollTop;
-      timelineReadingPosition = captureTimelineAnchor();
-      return;
-    }
-    writeProgrammaticScrollTop(target);
-    timelineReadingPosition = captureTimelineAnchor();
-  }
-
-  async function applyAnchoredTimelineWindow(
-    next: TimelineWindow,
-    anchor = readingAnchorForMutation(),
-  ): Promise<void> {
-    const revision = ++timelineWindowRevision;
-    const viewport = timelineEl;
-    const loadId = conversationLoadRequestId;
-    const transition = parentSurfaceTransitionGeneration;
-    const controller = timelineController;
-    timelineWindowPending = true;
-    timelineReadingPosition = anchor;
-    timelineWindow = protectTimelineReadingWindow(next, renderableVisibleItems, anchor);
-    await tick();
-    if (revision === timelineWindowRevision) timelineWindowPending = false;
-    if (revision !== timelineWindowRevision || viewport !== timelineEl
-      || loadId !== conversationLoadRequestId || childView || !pageAlive
-      || controller !== timelineController || !controller?.current
-      || transition !== parentSurfaceTransitionGeneration) return;
-    restoreTimelineAnchor(anchor);
-  }
-
-  function cssEscape(value: string): string {
-    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-      return CSS.escape(value);
-    }
-    return value.replace(/["\\]/g, '\\$&');
-  }
-
-  function writeProgrammaticScrollTop(value: number): void {
-    if (!timelineEl) return;
-    const revision = ++timelineScrollWriteRevision;
-    programmaticScroll = true;
-    timelineEl.scrollTop = value;
-    programmaticScrollTarget = timelineEl.scrollTop;
-    lastTimelineScrollTop = timelineEl.scrollTop;
-    requestAnimationFrame(() => {
-      if (revision !== timelineScrollWriteRevision) return;
-      programmaticScroll = false;
-      requestAnimationFrame(() => {
-        if (revision === timelineScrollWriteRevision) programmaticScrollTarget = null;
-      });
-    });
-  }
-
-  function handleTimelineScroll(): void {
-    if (!timelineEl || childView || programmaticScroll || timelineWindowPending || !timelineInitialPositionSettled) return;
-    const currentScrollTop = timelineEl.scrollTop;
-    const pagingDirection = timelinePagingDirection(currentScrollTop, lastTimelineScrollTop,
-      timelineEl.scrollHeight - timelineEl.clientHeight);
-    // Suppress scroll events whose position matches a recent programmatic write.
-    // The browser delivers the scroll event for a scrollTop assignment
-    // asynchronously (on the next animation frame), so it can arrive after
-    // programmaticScroll has been cleared. Without this guard, the event would
-    // be processed as a user gesture and could falsely clear userScrolledUp.
-    if (programmaticScrollTarget !== null && currentScrollTop === programmaticScrollTarget) {
-      lastTimelineScrollTop = currentScrollTop;
-      return;
-    }
-    const distanceFromBottom = timelineDistanceFromBottom();
-    const hasHiddenNewerRows = timelineWindowEndIndex() < renderableVisibleItems.length;
-    const scrollStateDistanceFromBottom = hasHiddenNewerRows
-      ? CHAT_LIVE_TAIL_BOTTOM_THRESHOLD_PX + 1
-      : distanceFromBottom;
-
-    const nextState = nextChatScrollState({
-      currentScrollTop,
-      lastScrollTop: lastTimelineScrollTop,
-      distanceFromBottom: scrollStateDistanceFromBottom,
-      userScrolledUp,
-      userScrollIntentUp,
-      bottomThresholdPx: CHAT_LIVE_TAIL_BOTTOM_THRESHOLD_PX,
-      scrollDeltaThresholdPx: CHAT_USER_SCROLL_DELTA_THRESHOLD_PX,
-    });
-    userScrolledUp = nextState.userScrolledUp;
-    // Keep tailPinned as a strict mirror of !userScrolledUp so there is a
-    // single source of truth. Previously tailPinned could diverge from
-    // userScrolledUp, causing the ResizeObserver and shouldPreserveLiveTailOnResize
-    // to use stale state.
-    tailPinned = !userScrolledUp;
-    timelineReadingPosition = userScrolledUp ? captureTimelineAnchor() : null;
-    if (!hasHiddenNewerRows && isNearScrollBottom(nextState.distanceFromBottom, CHAT_LIVE_TAIL_BOTTOM_THRESHOLD_PX)) {
-      userScrollIntentUp = false;
-      lastTimelineTouchY = null;
-    }
-
-    lastTimelineScrollTop = currentScrollTop;
-
-    if (
-      timelineInitialPositionSettled
-      && pagingDirection < 0
-      && currentScrollTop <= 24
-      && (visibleStartIndex > 0 || hasOlderMessages)
-    ) {
-      void loadOlder();
-      return;
-    }
-
-    // Downward re-expansion: when the user scrolls back toward the tail and
-    // newer rows are still unmounted, grow the window so they remount in place.
-    // Without this the tail stays hidden until an explicit jump-to-bottom.
-    if (pagingDirection > 0 && hasHiddenNewerRows
-      && distanceFromBottom <= CHAT_TIMELINE_EXPAND_DOWN_THRESHOLD_PX) {
-      void applyAnchoredTimelineWindow(expandWindowDown(timelineWindow, renderableVisibleItems.length));
-    }
-  }
-
-  function jumpToBottom(): void {
-    userScrolledUp = false;
-    userScrollIntentUp = false;
-    lastTimelineTouchY = null;
-    tailPinned = true;
-    syncVisibleWindow();
-    void tick().then(() => scrollToBottom(true));
-  }
-
-  function jumpToActiveTimelineStart(request: { scrollTop: number; rowKey: string | null }): void {
-    if (!timelineEl) return;
-    // Treat contextual navigation as explicit upward intent and update every
-    // live-tail guard before the programmatic write. Resize/stream growth then
-    // preserves this reading position instead of scheduling a bottom re-pin.
-    userScrolledUp = true;
-    userScrollIntentUp = true;
-    tailPinned = false;
-    bottomScrollPending = false;
-    pendingBottomScrollForce = false;
-    writeProgrammaticScrollTop(request.scrollTop);
-  }
-
-  function handleTimelineWheel(event: WheelEvent): void {
-    if (event.deltaY < 0) {
-      markUserScrollIntentUp();
-      clearUserScrollIntentSoon();
-      if (timelineInitialPositionSettled && timelineEl && timelineEl.scrollTop <= 24) void loadOlder();
-    } else if (event.deltaY > 0) {
-      expandTimelineAtBottom();
-    }
-  }
-
-  function expandTimelineAtBottom(): void {
-    if (!timelineInitialPositionSettled || !timelineEl || timelineWindowPending
-      || childView || !timelineWindowHasHiddenTail(timelineWindow, renderableVisibleItems.length)
-      || timelineEl.scrollHeight - timelineEl.clientHeight - timelineEl.scrollTop > 24) return;
-    void applyAnchoredTimelineWindow(expandWindowDown(timelineWindow, renderableVisibleItems.length));
-  }
-
-  function handleTimelinePointerDown(event: PointerEvent): void {
-    if (event.target === event.currentTarget) {
-      userScrollIntentUp = true;
-      clearUserScrollIntentSoon();
-    }
-    if (inspectorPresentation === 'overlay') closeHeaderInfo(false);
-  }
-
-  function handleTimelineTouchStart(event: TouchEvent): void {
-    lastTimelineTouchY = event.touches[0]?.clientY ?? null;
-  }
-
-  function handleTimelineTouchMove(event: TouchEvent): void {
-    const currentY = event.touches[0]?.clientY;
-    if (currentY == null || lastTimelineTouchY == null) return;
-    if (currentY > lastTimelineTouchY + CHAT_USER_SCROLL_DELTA_THRESHOLD_PX) {
-      markUserScrollIntentUp();
-      clearUserScrollIntentSoon();
-      if (timelineInitialPositionSettled && timelineEl && timelineEl.scrollTop <= 24) void loadOlder();
-    } else if (currentY < lastTimelineTouchY - CHAT_USER_SCROLL_DELTA_THRESHOLD_PX) {
-      expandTimelineAtBottom();
-    }
-    lastTimelineTouchY = currentY;
-  }
-
-  function handleTimelineTouchEnd(): void {
-    lastTimelineTouchY = null;
-    clearUserScrollIntentSoon();
-  }
-
-  function handleTimelineKeydown(event: KeyboardEvent): void {
-    if ((event.target as HTMLElement | null)?.closest('input, textarea, button, a, [contenteditable="true"]')) return;
-    if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)) {
-      markUserScrollIntentUp();
-      clearUserScrollIntentSoon();
-      if (timelineInitialPositionSettled && timelineEl && timelineEl.scrollTop <= 24) {
-        event.preventDefault();
-        void loadOlder();
-      }
-    } else if (['ArrowDown', 'PageDown', 'End'].includes(event.key)) {
-      expandTimelineAtBottom();
     }
   }
 
@@ -7178,22 +4454,16 @@ import X from 'lucide-svelte/icons/x';
     await handleAgentFilterChange();
   }
 
-  function restoreChatSidebarState(): void {
-    if (typeof window === 'undefined') return;
-    if (isWindowMode) {
-      chatSidebarCollapsed = true;
-      return;
-    }
-    chatSidebarCollapsed = window.localStorage.getItem(CHAT_STORAGE_KEYS.sidebarCollapsed) === '1';
+  function savedChatSidebarState(): { collapsed: boolean; width: number } {
+    if (typeof window === 'undefined') return { collapsed: false, width: CHAT_SIDEBAR_DEFAULT_WIDTH };
+    const collapsed = window.localStorage.getItem(CHAT_STORAGE_KEYS.sidebarCollapsed) === '1';
     const storedWidth = Number(window.localStorage.getItem(CHAT_STORAGE_KEYS.sidebarWidth));
-    if (Number.isFinite(storedWidth)) {
-      chatSidebarWidth = storedWidth === CHAT_SIDEBAR_LEGACY_DEFAULT_WIDTH
-        ? CHAT_SIDEBAR_DEFAULT_WIDTH
-        : Math.max(CHAT_SIDEBAR_MIN_WIDTH, Math.min(CHAT_SIDEBAR_MAX_WIDTH, storedWidth));
-      if (storedWidth === CHAT_SIDEBAR_LEGACY_DEFAULT_WIDTH) {
-        window.localStorage.setItem(CHAT_STORAGE_KEYS.sidebarWidth, String(chatSidebarWidth));
-      }
+    if (!Number.isFinite(storedWidth)) return { collapsed, width: CHAT_SIDEBAR_DEFAULT_WIDTH };
+    if (storedWidth === CHAT_SIDEBAR_LEGACY_DEFAULT_WIDTH) {
+      window.localStorage.setItem(CHAT_STORAGE_KEYS.sidebarWidth, String(CHAT_SIDEBAR_DEFAULT_WIDTH));
+      return { collapsed, width: CHAT_SIDEBAR_DEFAULT_WIDTH };
     }
+    return { collapsed, width: Math.max(CHAT_SIDEBAR_MIN_WIDTH, Math.min(CHAT_SIDEBAR_MAX_WIDTH, storedWidth)) };
   }
 
   function setChatSidebarWidth(nextWidth: number): void {
@@ -7328,7 +4598,7 @@ import X from 'lucide-svelte/icons/x';
 
   async function loadSessionInfo(): Promise<void> {
     const conversationId = currentConversation?.conversation_id;
-    const sid = focusedSessionId ?? currentConversation?.active_session_id;
+    const sid = currentConversation?.active_session_id;
     if (!conversationId || !sid) {
       invalidateSessionInfo();
       return;
@@ -7408,7 +4678,6 @@ import X from 'lucide-svelte/icons/x';
     options: {
       reloadSessions?: boolean;
       reloadHistory?: boolean;
-      resubscribe?: boolean;
       preserveScroll?: boolean;
       detailAlreadyLoaded?: boolean;
       initialSnapshot?: Promise<PromiseSettledResult<{ snapshot: ChatSnapshot | null }>>;
@@ -7416,35 +4685,16 @@ import X from 'lucide-svelte/icons/x';
   ): Promise<void> {
     const reloadSessions = options.reloadSessions ?? true;
     const reloadHistory = options.reloadHistory ?? true;
-    const shouldResubscribe = options.resubscribe ?? false;
-    // The scoped ChatV2 store reconciles live items with the canonical snapshot.
-    // NOTE: the scroll position itself is captured at APPLY time (right before
-    // the snapshot mutates the DOM), never here before the async fetch — a
-    // pre-fetch capture restored a stale position and yanked actively-scrolling
-    // users back to where they were when the refresh started.
+    // The reader's place survives the reload: captured right before the snapshot applies, never before the fetch.
     const wantsPreserveScroll = options.preserveScroll === true;
-    let preservedScrollTop: number | null = null;
-    const preservedVisibleStartIndex = visibleStartIndex;
-    // Capture tail-pinned state before the async fetch so the post-refresh
-    // scroll decision reflects where the user was, not where they ended up
-    // during the network round-trip. A refresh must never yank a reading user
-    // to the bottom.
-    const preTailPinned = tailPinned;
-    const initialLoadPolicy = conversationInitialLoadPolicy(currentConversation);
-    const [conversationResult, sessionResult, chatV2SnapshotResult] = await Promise.all([
+    const refresh = timelineSurface?.beginRefresh();
+    const [conversationResult, chatV2SnapshotResult] = await Promise.all([
       settleWithTimeout(
         reloadSessions && !options.detailAlreadyLoaded
           ? api.conversations.detail(conversationId, { includeState: false })
           : Promise.resolve(null),
         CONVERSATION_SUBLOAD_TIMEOUT_MS,
         'Conversation detail',
-      ),
-      settleWithTimeout(
-        reloadSessions
-          ? api.conversations.sessions(conversationId, initialLoadPolicy.sessionOptions)
-          : Promise.resolve(sessions),
-        CONVERSATION_SUBLOAD_TIMEOUT_MS,
-        'Conversation sessions',
       ),
       options.initialSnapshot ?? settleWithTimeout(
         reloadHistory
@@ -7464,7 +4714,6 @@ import X from 'lucide-svelte/icons/x';
 
     const previousConversation = currentConversation;
     const previousActiveSessionId = previousConversation?.active_session_id ?? null;
-    let nextSessions = reloadSessions ? [] : sessions;
     let nextActiveSessionId = previousActiveSessionId;
 
     const conversationDetail = conversationResult.status === 'fulfilled' ? conversationResult.value : null;
@@ -7494,14 +4743,11 @@ import X from 'lucide-svelte/icons/x';
       }
       if (!chatV2OwnsActiveConversation(conversationId) || chatV2Store.visibleItems.length === 0) {
         applyChatV2StateToTimeline();
-        olderMessagesCursor = null;
-        hasOlderMessages = false;
         queuedMessages = [];
         queuedCount = 0;
         awaitingAssistantStart = false;
         turnInProgress = false;
         currentActiveTurnId = null;
-        wsClient.clearChatV2Cursor(conversationId);
       }
       reportError(failure);
       if (!isConnectivityError(failure)) addToast(failureMessage, 'error');
@@ -7509,17 +4755,12 @@ import X from 'lucide-svelte/icons/x';
     }
     let chatV2SnapshotApplied = false;
     if (reloadHistory && chatV2Snapshot) {
-      // Capture the scroll position immediately before the snapshot mutates
-      // the timeline — the user's position NOW, not where they were when the
-      // network fetch started.
-      if (wantsPreserveScroll && userScrolledUp && timelineEl) {
-        preservedScrollTop = timelineEl.scrollTop;
-      }
+      refresh?.capture(wantsPreserveScroll);
       chatV2SnapshotApplied = applyChatV2Snapshot(chatV2Snapshot, {
         routeGeneration: requestId,
       });
       if (chatV2SnapshotApplied) {
-        void showPendingOutboxMessages(conversationId).then(() => drainChatV2Outbox(conversationId));
+        void conversationController(conversationId)?.send.resume();
         nextActiveSessionId = chatV2Snapshot.conversation.active_session_id ?? nextActiveSessionId;
         setConversationTurnIndicator(currentConversation?.conversation_id, turnInProgress);
       } else {
@@ -7528,27 +4769,10 @@ import X from 'lucide-svelte/icons/x';
     } else if (reloadHistory && timelineLoaded) {
       chatV2SnapshotApplied = true;
       applyChatV2StateToTimeline();
-      olderMessagesCursor = chatV2Store.snapshot.beforeCursor;
-      hasOlderMessages = chatV2Store.snapshot.hasMoreBefore;
       canonicalTimelineAuthority = acceptCanonicalTimelineBase(canonicalTimelineAuthority, conversationId, requestId);
-      chatV2Lifecycle.acceptSnapshot(conversationTimelineScope(conversationId), chatV2Store.snapshot.cursor!);
     }
 
-    if (reloadSessions && sessionResult.status === 'fulfilled') {
-      nextSessions = sessionResult.value;
-      sessions = nextSessions;
-      resetSessionFilter();
-    } else if (reloadSessions && sessionResult.status === 'rejected') {
-      sessions = [];
-      nextSessions = [];
-      sessionIds.clear();
-      const nextError = asApiError(sessionResult.reason).message;
-      if (!(isPreSessionChatConversation(previousConversation, 0) && isMissingSessionError(nextError))) {
-        sessionsError = nextError;
-        markControllerUnavailable(sessionResult.reason);
-      }
-    }
-    if (conversationFailure && !sessionsError) {
+    if (conversationFailure) {
       const nextError = asApiError(conversationFailure).message;
       sessionsError = nextError;
       if (!markControllerUnavailable(conversationFailure)) {
@@ -7558,17 +4782,7 @@ import X from 'lucide-svelte/icons/x';
 
     if (reloadHistory && chatV2Snapshot && chatV2SnapshotApplied) {
       criticalEventStoreError = '';
-      if (preservedScrollTop !== null) {
-        timelineWindow = {
-          start: Math.min(preservedVisibleStartIndex, Math.max(0, renderableVisibleItems.length - TIMELINE_WINDOW_TARGET_ROWS)),
-          end: null,
-        };
-        establishTimelineWindow();
-      } else {
-        syncVisibleWindow();
-        userScrolledUp = false;
-        tailPinned = true;
-      }
+      refresh?.applied();
       syncConversationActiveSession(nextActiveSessionId);
       if (!headerInfoOpen) {
         void refreshSessionContextUsage();
@@ -7581,94 +4795,7 @@ import X from 'lucide-svelte/icons/x';
       cachedConversationRefreshing = false;
     }
 
-    if (shouldResubscribe) {
-      const subscribeSeq = nextActiveSessionId === previousActiveSessionId ? activeSessionLastSeq : 0;
-      activeSessionLastSeq = subscribeSeq;
-      wsClient.subscribeConversation(
-        conversationId,
-        subscribeSeq,
-        nextActiveSessionId,
-      );
-    }
-
-    const nextConversation = currentConversation ?? previousConversation;
-    const skipNotificationRefresh = isPreSessionChatConversation(
-      nextConversation
-        ? { ...nextConversation, active_session_id: nextActiveSessionId }
-        : null,
-      nextSessions.length,
-    );
-
-    if (!sessionsError && !skipNotificationRefresh) {
-      const notificationResult = await settleWithTimeout(
-        refreshPendingNotifications(),
-        CONVERSATION_SUBLOAD_TIMEOUT_MS,
-        'Pending notifications',
-      );
-      if (isStaleConversationLoad(requestId)) {
-        return;
-      }
-      if (notificationResult.status === 'rejected') {
-        reportError(notificationResult.reason);
-      }
-    } else {
-      escalations = [];
-      escalationError = '';
-      escalationSettledAck = null;
-      locallySettledEscalationCallIds = new Set();
-      pendingDirectQuestion = null;
-      pendingCredentialRequest = null;
-      directQuestionPageIndex = 0;
-      directQuestionCollapsed = false;
-      directQuestionSubmitting = false;
-      directQuestionSubmittingNotificationId = null;
-      locallySettledDirectQuestionIds = new Set();
-      authoritativelySettledDirectQuestionIds = new Set();
-      directQuestionAck = null;
-    }
-
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        if (preservedScrollTop !== null && timelineEl) {
-          // Restore only if the viewport has not moved materially since the
-          // capture (taken right before the snapshot apply). If it has, the
-          // user kept scrolling while the refresh settled — never fight an
-          // active scroll gesture with a stale restore. The write goes through
-          // the programmatic guard so the resulting async scroll event is not
-          // misread as a user gesture (which could falsely re-attach the tail
-          // and trigger a jump to the bottom).
-          if (
-            // Never restore an old scrolled-up position over a user who is now
-            // pinned to the tail: if they jumped to the bottom while the refresh
-            // settled, restoring would yank them back up and re-show the jump
-            // button. Their current pinned state wins.
-            !tailPinned &&
-            userScrolledUp &&
-            shouldApplyScrollRestore({
-              capturedScrollTop: preservedScrollTop,
-              currentScrollTop: timelineEl.scrollTop,
-            })
-          ) {
-            writeProgrammaticScrollTop(preservedScrollTop);
-            userScrolledUp = true;
-            tailPinned = false;
-          }
-          // Restore skipped: the user moved during the refresh (scrolled
-          // further, or jumped back to the bottom). Their gesture state
-          // (userScrolledUp/tailPinned) already reflects where they are now —
-          // forcing userScrolledUp=true here would detach a user who
-          // deliberately returned to the tail from live auto-scroll.
-          return;
-        }
-        // Only auto-scroll if the user was pinned to the tail before the
-        // refresh. A background refresh must never yank a reading user to the
-        // bottom. scrollToBottom() is idempotent: it re-pins iff !userScrolledUp,
-        // so if the user scrolled up during the async fetch this is a no-op.
-        if (preTailPinned) {
-          scrollToBottom(false);
-        }
-      });
-    });
+    refresh?.settle();
   }
 
   async function retryConversationSubloads(): Promise<void> {
@@ -7691,7 +4818,6 @@ import X from 'lucide-svelte/icons/x';
         {
           reloadSessions: retryScope.sessions,
           reloadHistory: retryScope.history,
-          resubscribe: false,
         },
       );
       await (
@@ -7703,7 +4829,7 @@ import X from 'lucide-svelte/icons/x';
         if (historyError) {
           setCanonicalTimelineAuthority(conversationId, requestId, 'error');
         } else {
-          await settleInitialCanonicalHistory(conversationId, requestId);
+          settleCanonicalTimeline(conversationId, requestId);
         }
       }
     } catch (caughtError) {
@@ -7727,12 +4853,12 @@ import X from 'lucide-svelte/icons/x';
 
   function hasActiveTurnTimelineItem(): boolean {
     const lastItem = renderableVisibleItems[renderableVisibleItems.length - 1];
-    return Boolean(lastItem && isInlineLiveChatV2Item(lastItem));
+    return Boolean(lastItem && isInlineLiveTimelineItem(lastItem));
   }
 
   function hasAnyActiveTurnTimelineItem(): boolean {
     return renderableVisibleItems.some((item) => (
-      isInlineLiveChatV2Item(item) || isChatV2DelegationActive(item)
+      isInlineLiveTimelineItem(item) || isActiveDelegationItem(item)
     ));
   }
 
@@ -7753,7 +4879,7 @@ import X from 'lucide-svelte/icons/x';
     return () => window.clearInterval(timer);
   });
 
-  async function refreshConversationView(reason: string): Promise<void> {
+  async function refreshConversationView(reason: string, options: { reloadHistory?: boolean } = {}): Promise<void> {
     if (switchingConversation) {
       expireStaleConversationSwitch();
     }
@@ -7784,12 +4910,11 @@ import X from 'lucide-svelte/icons/x';
       wsClient.connect();
       await chatV2CanonicalRecoveryCoalescer.run(
         currentConversation.conversation_id,
-        () => reloadConversationSubloads(currentConversation!.conversation_id, requestId, {
-          reloadSessions: true,
-          reloadHistory: true,
-          resubscribe: true,
-          preserveScroll: true,
-        }),
+         () => reloadConversationSubloads(currentConversation!.conversation_id, requestId, {
+           reloadSessions: true,
+           reloadHistory: options.reloadHistory ?? true,
+           preserveScroll: true,
+         }),
       );
 
       if (!isStaleConversationLoad(requestId) && (historyError || sessionsError)) {
@@ -7961,18 +5086,9 @@ import X from 'lucide-svelte/icons/x';
     error = '';
     historyError = '';
     sessionsError = '';
-    escalationError = '';
-    escalationResolutionPending = null;
-    escalationSettledAck = null;
-    locallySettledEscalationCallIds = new Set();
     cachedConversationRefreshing = false;
     invalidateSessionInfo();
     mobileListOpen = false;
-
-    chatV2Lifecycle.release();
-    if (previousConversationId) {
-      wsClient.unsubscribeConversation(previousConversationId);
-    }
 
     // A cached view is restored for every conversation kind, including
     // agent-direct: it paints the previously-seen timeline/state immediately
@@ -8030,13 +5146,8 @@ import X from 'lucide-svelte/icons/x';
         finishConversationSwitch(conversationId, switchRequestId);
       }
       clientPerformance.cachedRestore();
-      void showPendingOutboxMessages(conversationId);
-      wsClient.subscribeConversation(
-        conversationId,
-        cachedView.activeSessionLastSeq,
-        cachedView.conversation.active_session_id ?? null,
-        { replaceCursor: true },
-      );
+      // Shown now, sent once canonical history is current again.
+      void conversationController(conversationId)?.send.show();
       markConversationReadLocally(conversationId);
        api.conversations.markRead(conversationId).catch(() => {});
        conversationSubloadsLoading = true;
@@ -8098,7 +5209,6 @@ import X from 'lucide-svelte/icons/x';
           reloadConversationSubloads(conversationId, requestId, {
             reloadSessions: true,
             reloadHistory: false,
-            resubscribe: true,
             preserveScroll: true,
           }),
         ]);
@@ -8217,12 +5327,6 @@ import X from 'lucide-svelte/icons/x';
       }
       patchAgentDirectChat(conversation);
       void refreshQueuedMessages(conversationId);
-      wsClient.subscribeConversation(
-        conversationId,
-        0,
-        conversation.active_session_id ?? null,
-        { replaceCursor: true },
-      );
 
       conversationSubloadsLoading = true;
       try {
@@ -8231,13 +5335,12 @@ import X from 'lucide-svelte/icons/x';
            () => reloadConversationSubloads(conversationId, requestId, {
              reloadSessions: true,
              reloadHistory: true,
-             resubscribe: true,
               detailAlreadyLoaded: true,
              initialSnapshot,
            }),
           );
           if (!isStaleConversationLoad(requestId) && !historyError) {
-            await settleInitialCanonicalHistory(conversationId, requestId);
+            settleCanonicalTimeline(conversationId, requestId);
           }
       } finally {
         if (!isStaleConversationLoad(requestId)) {
@@ -8278,24 +5381,7 @@ import X from 'lucide-svelte/icons/x';
       error = asApiError(caughtError).message;
       clearLastOpenedConversation(conversationId);
       currentConversation = null;
-      sessions = [];
       chatV2Store = new ChatV2Store();
-      olderMessagesCursor = null;
-      hasOlderMessages = false;
-      escalations = [];
-      escalationResolutionPending = null;
-      escalationSettledAck = null;
-      locallySettledEscalationCallIds = new Set();
-      pendingDirectQuestion = null;
-      pendingCredentialRequest = null;
-      directQuestionPageIndex = 0;
-      directQuestionCollapsed = false;
-      directQuestionSubmitting = false;
-      directQuestionSubmittingNotificationId = null;
-      locallySettledDirectQuestionIds = new Set();
-      authoritativelySettledDirectQuestionIds = new Set();
-      directQuestionAck = null;
-      sessionIds.clear();
       conversationSubloadsLoading = false;
     } finally {
       initialTimeline.abort();
@@ -8345,101 +5431,24 @@ import X from 'lucide-svelte/icons/x';
 
   }
 
-  function preferredNewConversationAgentId(): string {
-    return preferredNewChatAgentId(agents.filter(agent => !agent.is_contact_only), [
-      selectedAgentIds.length === 1 ? selectedAgentIds[0] : null,
-      currentConversation?.agent_id,
-    ]);
-  }
-
   function openNewConversationModal(): void {
-    newChatHandoff = null;
-    newChatCreated = null;
-    newChatError = '';
-    newChatAgentId = preferredNewConversationAgentId();
-    newChatAgentProfileId = '';
-    newChatAgentProfileMode = null;
-    // The list's project filter is a view, not a choice; the agent default applies.
-    newChatProjectId = '';
-    // On mobile the conversation list is a sliding overlay. Hide it before
-    // showing the modal or the modal is obscured by the list drawer.
+    // On mobile the conversation list is a sliding overlay; hide it so it does not cover the composer.
     mobileListOpen = false;
-    showNewChatModal = true;
+    openQuickChat();
   }
 
-  async function openNewConversationForSelectedAgent(): Promise<void> {
-    newChatHandoff = null;
-    newChatCreated = null;
-    newChatError = '';
-    newChatAgentId = preferredNewConversationAgentId();
-    newChatAgentProfileId = '';
-    newChatAgentProfileMode = null;
-    // An agent shared only through a project works only there (as in NewChatModal).
-    newChatProjectId = agents.find(agent => agent.agent_id === newChatAgentId)?.shared_via_project_ids?.[0] ?? '';
-    mobileListOpen = false;
-    await tick();
-    await createNewConversation();
-  }
-
-  function closeNewConversationModal(): void {
-    if (newChatCreating) return;
-    showNewChatModal = false;
-    newChatHandoff = null;
-    newChatCreated = null;
-    newChatError = '';
-  }
-
-  async function createNewConversation(): Promise<void> {
-    const agentId = newChatAgentId || preferredNewConversationAgentId();
-
-    if (!agentId) {
-      newChatError = 'Create or activate an agent before starting a conversation.';
+  function startHandoffConversation(item: import('$lib/chat-v2/types').HandoffTimelineItem): void {
+    const source = currentConversation;
+    if (!source) return;
+    const options = handoffChat(item, source, activeAgentProfileLabel(),
+      () => scheduleChatV2CanonicalRecovery(source.conversation_id, { immediate: true }));
+    if (!options) {
+      addToast('Handoff source is unavailable.', 'error');
       return;
     }
-
-    newChatCreating = true;
-    newChatError = '';
-
-    try {
-      const conversation = newChatCreated ?? await api.conversations.create({
-        agent_id: agentId,
-        agent_profile_id: newChatAgentProfileId || null,
-        agent_profile_mode: newChatAgentProfileMode,
-        project_id: newChatProjectId || null,
-        context: {
-          type: 'web',
-          ref: null,
-          platform_data: {},
-          memory_labels: {}
-        }
-      });
-      newChatCreated = conversation;
-      mergeConversationList([conversation]);
-      if (newChatHandoff) {
-        const saved = await composerDrafts.writeComposite(DRAFT_PREFIX + conversation.conversation_id, {
-          input_revision: crypto.randomUUID(), text: newChatHandoff.text,
-          attachments: [], chat_mode: null,
-        });
-        if (!saved) throw new Error('Could not save the handoff draft. Please retry.');
-        const source = newChatHandoff.source_refs
-          .filter(ref => ref.store === 'intaris').sort((a, b) => b.seq - a.seq)[0];
-        if (!source) throw new Error('Handoff source is unavailable.');
-        await api.conversations.linkHandoff(newChatHandoffSource, {
-          source_session_id: source.session_id, source_event_seq: source.seq,
-          recipient_conversation_id: conversation.conversation_id,
-        });
-        scheduleChatV2CanonicalRecovery(newChatHandoffSource, { immediate: true });
-        newChatHandoff = null;
-      }
-      showNewChatModal = false;
-      addToast('Conversation created.', 'success');
-      await goto(conversationUrl(conversation.conversation_id));
-    } catch (caughtError) {
-      newChatError = asApiError(caughtError).message;
-      addToast(newChatError, 'error', 4_000, 'Unable to create conversation');
-    } finally {
-      newChatCreating = false;
-    }
+    // On mobile the conversation list is a sliding overlay; hide it so it does not cover the composer.
+    mobileListOpen = false;
+    openQuickChat(options);
   }
 
   async function archiveConversation(): Promise<void> {
@@ -8529,19 +5538,36 @@ import X from 'lucide-svelte/icons/x';
   }
 
   async function saveTitle(): Promise<void> {
-    if (!currentConversation) return;
+    // Enter, a blur and the editor's own removal can all finish one edit.
+    if (!currentConversation || !editingTitle) return;
     const newTitle = editTitleValue.trim();
     editingTitle = false;
     if (!newTitle || newTitle === (currentConversation.title ?? '').trim()) return;
 
+    const conversationId = currentConversation.conversation_id;
     try {
-      currentConversation = await api.conversations.update(currentConversation.conversation_id, { title: newTitle });
-      if (currentConversation) {
-        mergeConversationList([currentConversation]);
-      }
+      const updated = await api.conversations.update(conversationId, { title: newTitle });
+      mergeConversationList([updated]);
+      // The user may have opened another chat while the save was in flight.
+      if (currentConversation?.conversation_id === conversationId) currentConversation = updated;
     } catch (caughtError) {
       addToast(asApiError(caughtError).message, 'error', 4_000, 'Unable to update title');
     }
+  }
+
+  async function saveIcon(icon: string | null): Promise<void> {
+    if (!currentConversation) return;
+    const conversationId = currentConversation.conversation_id;
+    try {
+      const updated = await api.conversations.update(conversationId, { icon });
+      mergeConversationList([updated]);
+      // The user may have opened another chat while the save was in flight.
+      if (currentConversation?.conversation_id === conversationId) currentConversation = updated;
+    } catch (caughtError) {
+      addToast(asApiError(caughtError).message, 'error', 4_000, 'Unable to update icon');
+    }
+    // The picker took focus from the title editor; finish that edit as a blur would.
+    if (editingTitle && currentConversation?.conversation_id === conversationId) await saveTitle();
   }
 
   async function refreshTitleSuggestion(): Promise<void> {
@@ -8564,12 +5590,23 @@ import X from 'lucide-svelte/icons/x';
   function startEditTitle(): void {
     if (!currentConversation) return;
     editTitleValue = currentConversation.title ?? '';
+    // The picker unmounts with the previous editor without reporting a close.
+    titleIconPickerOpen = false;
     editingTitle = true;
   }
 
   function handleTitleRefreshPointerDown(event: PointerEvent): void {
     event.preventDefault();
     ignoreNextTitleBlur = true;
+  }
+
+  // Focus moving between the title input and its icon button, or into the open
+  // icon picker, keeps the editor open; a dismissed picker hands focus back to
+  // the icon button.
+  function handleTitleFocusOut(event: FocusEvent): void {
+    const next = event.relatedTarget;
+    if (titleIconPickerOpen || (next instanceof Node && (event.currentTarget as HTMLElement).contains(next))) return;
+    handleTitleBlur();
   }
 
   function handleTitleBlur(): void {
@@ -8618,719 +5655,10 @@ import X from 'lucide-svelte/icons/x';
     }
   }
 
-  function handleComposerFileInputChange(event: Event): void {
-    const input = event.currentTarget as HTMLInputElement;
-    const files = input.files;
-    if (!files || files.length === 0) return;
-    void uploadFiles(Array.from(files));
-    input.value = '';
-  }
-
-  async function resolveDirectQuestionNotificationId(pendingStepTool: ReturnType<typeof selectPendingInputToolCall>): Promise<string> {
-    const argumentNotificationId = pendingStepTool?.arguments?.notification_id;
-    const argumentRequestId = pendingStepTool?.arguments?.request_id;
-    let notificationId =
-      (typeof argumentNotificationId === 'string' ? argumentNotificationId : '')
-      || (typeof argumentRequestId === 'string' ? argumentRequestId : '')
-      || pendingDirectQuestion?.notificationId
-      || '';
-    if (!notificationId && currentConversation) {
-      try {
-        const list = await api.notifications.list(currentConversation.conversation_id);
-        const match = list.find(
-          (item) => ['step_question', 'auth_challenge'].includes(item.notification_type) && item.status === 'pending',
-        );
-        if (match) notificationId = match.notification_id;
-      } catch {
-        // The caller fails closed and asks for a notification refresh.
-      }
-    }
-    return notificationId;
-  }
-
-  async function submitDirectQuestionReply(reply: QuestionSetReply): Promise<boolean> {
-    if (!pendingDirectQuestion) return false;
-    const pendingStepTool = findPendingStepRequestInputCallFromChatV2();
-    const notificationId = await resolveDirectQuestionNotificationId(pendingStepTool);
-    if (!notificationId) {
-      addToast('Unable to find the pending input request. Refreshing it now.', 'error');
-      void refreshPendingDirectQuestion();
-      return false;
-    }
-    const inputKind = pendingInputToolKind(pendingStepTool);
-    const responseText = inputKind === 'auth_challenge' ? questionSetReplyText(reply) : '';
-    if (inputKind === 'auth_challenge' && !responseText) {
-      addToast('Enter a response before sending.', 'error');
-      return false;
-    }
-
-    beginDirectQuestionSubmission(notificationId);
-    markDirectQuestionSettledLocally(notificationId);
-    // Hide the form and show a compact acknowledgement immediately, before
-    // the resolve REST call returns — forwarded/managed-child resolution can
-    // include non-blocking post-commit work, so waiting on the response
-    // would otherwise make the UI feel hung. The underlying question,
-    // answers, and page/collapse state are left untouched so a failure
-    // without an authoritative settle can restore them exactly by clearing
-    // this acknowledgement.
-    directQuestionAck = buildDirectQuestionAck(notificationId, 'sent', pendingDirectQuestion.managedOrigin);
-    // The tool card's resolved state is driven by the canonical Chat v2 frame
-    // that follows the respond call; no optimistic timeline mutation here.
-    syncVisibleWindow();
-    userScrolledUp = false;
-    tailPinned = true;
-    scrollToBottom(true);
-    try {
-      if (inputKind === 'auth_challenge') {
-        await api.notifications.resolve(notificationId, {
-          decision: 'continue',
-          response: responseText
-        });
-      } else {
-        await api.notifications.resolve(notificationId, {
-          decision: 'continue',
-          response_payload: reply as unknown as Record<string, unknown>
-        });
-      }
-      haptic.success();
-      settleDirectQuestionLocally(notificationId);
-      return true;
-    } catch (caughtError) {
-      if (shouldRestoreDirectQuestionOnSubmitFailure(notificationId, authoritativelySettledDirectQuestionIds)) {
-        unmarkDirectQuestionSettledLocally(notificationId);
-        directQuestionAck = null;
-      }
-      clearDirectQuestionSubmission(notificationId);
-      addToast(asApiError(caughtError).message, 'error', 4000, 'Unable to submit response');
-      return false;
-    }
-  }
-
-  async function cancelDirectQuestionRequest(): Promise<void> {
-    if (!pendingDirectQuestion || directQuestionSubmitting) return;
-    const pendingStepTool = findPendingStepRequestInputCallFromChatV2();
-    const notificationId = await resolveDirectQuestionNotificationId(pendingStepTool);
-    if (!notificationId) {
-      addToast('Unable to find the pending input request to cancel.', 'error');
-      return;
-    }
-    beginDirectQuestionSubmission(notificationId);
-    markDirectQuestionSettledLocally(notificationId);
-    directQuestionAck = buildDirectQuestionAck(notificationId, 'cancelled', pendingDirectQuestion.managedOrigin);
-    try {
-      await api.notifications.resolve(notificationId, { decision: 'cancel' });
-      if (pendingStepTool) {
-        syncVisibleWindow();
-      }
-      settleDirectQuestionLocally(notificationId);
-      haptic.success();
-    } catch (caughtError) {
-      if (shouldRestoreDirectQuestionOnSubmitFailure(notificationId, authoritativelySettledDirectQuestionIds)) {
-        unmarkDirectQuestionSettledLocally(notificationId);
-        directQuestionAck = null;
-      }
-      addToast(asApiError(caughtError).message, 'error', 4000, 'Unable to cancel input request');
-    } finally {
-      clearDirectQuestionSubmission(notificationId);
-    }
-  }
-
-  function submitDirectQuestionOption(question: QuestionSetQuestion, optionId: string): void {
-    if (!pendingDirectQuestion || directQuestionSubmitting) return;
-    toggleDirectQuestionOption(question, optionId);
-  }
-
-  function toggleDirectQuestionOption(question: QuestionSetQuestion, optionId: string): void {
-    const current = directQuestionState(question.id);
-    const selected = new Set(current.selected);
-    if (question.multiple) {
-      if (selected.has(optionId)) {
-        selected.delete(optionId);
-      } else {
-        selected.add(optionId);
-      }
-    } else {
-      selected.clear();
-      selected.add(optionId);
-    }
-    directQuestionAnswers = {
-      ...directQuestionAnswers,
-      [question.id]: { ...current, selected: Array.from(selected) }
-    };
-    persistDirectQuestionDraft();
-  }
-
+  let pageComposer = $state<SurfaceComposer | undefined>();
+  let dragDepth = $state(0);
   function focusActiveComposer(): void {
-    composerElement?.focus();
-  }
-
-  async function transcribeVoiceRecording(attachment: AttachmentRef): Promise<string> {
-    const result = await api.stt.transcribeArtifact(attachment.artifact_id);
-    return result.text.trim();
-  }
-
-  async function handleSend(): Promise<void> {
-    if (quickProfileBusy || composerAdmissionBusy) return;
-    composerAdmissionBusy = true;
-    const sendConversationId = conversationIdFromRoute();
-    try {
-      // Attachments the user agreed to send without. They stay in the draft
-      // and composer; only the outgoing message leaves them out.
-      let exclude = new Set<string>();
-      // Slash commands take no attachments; they never ask to send without any.
-      const isCommand = normalizeChatComposerInput({ content: composer.trim() }).kind === 'command';
-      let candidates = isCommand ? [] : unsendableAttachments(composerAttachments);
-      while (true) {
-        if (candidates.length > 0) {
-          const next = new Set([...exclude, ...candidates.map((ref) => ref.artifact_id)]);
-          if (!hasSendableInput({ text: composer, attachments: composerAttachments, feedback: includedFeedback }, next)) {
-            addToast('Retry or remove the attachments that cannot be sent.', 'error');
-            return;
-          }
-          const count = candidates.length;
-          const confirmed = await confirmAction({
-            title: `Send without ${count} attachment${count === 1 ? '' : 's'}?`,
-            message: `${candidates.map((ref) => ref.filename).join(', ')} cannot be sent. `
-              + 'They stay in the composer so you can retry or remove them.',
-            confirmLabel: 'Send without them',
-            variant: 'primary',
-          });
-          if (!confirmed || conversationIdFromRoute() !== sendConversationId) return;
-          exclude = next;
-        }
-        const failed = await prepareAndSendMessage(exclude);
-        if (!failed || conversationIdFromRoute() !== sendConversationId) return;
-        candidates = failed.filter((ref) => !exclude.has(ref.artifact_id));
-        if (candidates.length === 0) return;
-      }
-    } finally {
-      composerAdmissionBusy = false;
-    }
-  }
-
-  /**
-   * Send the composer, leaving out `exclude` (artifact ids). Returns the
-   * attachments that could not be prepared, so the caller can offer to send
-   * without them; the input is kept in that case.
-   */
-  async function prepareAndSendMessage(exclude: ReadonlySet<string> = new Set()): Promise<AttachmentRef[] | void> {
-    let content = composer.trim();
-    if ((!content && composerAttachments.length === 0 && !includedFeedback) || !currentConversation || isReadOnly(currentConversation)) return;
-    const sendConversationId = currentConversation.conversation_id;
-    if (voiceTranscribing) return;
-    if (pendingDirectQuestion && directQuestionSubmitting) return;
-    const composerView = () => ({
-      input_revision: composerInputRevision, chat_mode: composerInputMode,
-      conversationId: conversationIdFromRoute(), generation: composerAlive ? conversationLoadRequestId : -1,
-      draftKey: currentDraftKey, revision: composerRevision, text: composer,
-      attachments: $state.snapshot(composerAttachments) as AttachmentRef[],
-      feedback: includedFeedback,
-    });
-    const submittedView = composerView();
-    if (submittedView.conversationId !== sendConversationId
-      || submittedView.draftKey !== DRAFT_PREFIX + sendConversationId) return;
-    const submissionLease = documentCoordination().capture();
-    const submittedChatMode = submittedView.chat_mode;
-    // The reservation keeps every candidate; `exclude` applies only when this
-    // send activates it, so a later send without that consent includes them.
-    const reservedAttachments = submittedView.attachments.filter((item) => !item.voice_recording);
-    const { outgoing: outgoingAttachments, held: heldAttachments } = partitionExcluded(submittedView.attachments, exclude);
-    const composerAttachmentsSnapshot = outgoingAttachments.filter((item) => !item.voice_recording);
-
-    // STT-first: transcribe any voice recordings, replace the composer body
-    // with (or append to) the transcript, and drop the audio from the
-    // outgoing turn payload. Matches the channel inbound behavior.
-    const voiceRecordings = submittedView.attachments.filter((a) => a.voice_recording);
-    if (voiceRecordings.length > 0) {
-      voiceTranscribing = true;
-      haptic.light();
-      try {
-        const transcripts: string[] = [];
-        for (const recording of voiceRecordings) {
-          const text = await transcribeVoiceRecording(recording);
-          if (text) transcripts.push(text);
-        }
-        const transcript = transcripts.join(' ').trim();
-        if (transcript) {
-          content = content ? `${content}\n\n${transcript}` : transcript;
-        }
-        if (!content && composerAttachmentsSnapshot.length === 0 && !submittedView.feedback) {
-          addToast("Couldn't transcribe the recording. Try again or type a message.", 'error');
-          haptic.error();
-          return;
-        }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : 'Transcription failed';
-        addToast(message, 'error', 4_000, 'Voice transcription failed');
-        haptic.error();
-        return;
-      } finally {
-        voiceTranscribing = false;
-      }
-    }
-    await submissionLease.validate();
-    // Pending-question/slash resolution belongs to the view that initiated STT.
-    if (composerView().generation !== submittedView.generation
-      || composerView().conversationId !== submittedView.conversationId) return;
-
-    const normalizedComposerInput = normalizeChatComposerInput({ content });
-    const isSlashCommand = normalizedComposerInput.kind === 'command';
-    if (isSlashCommand && submittedView.feedback) {
-      addToast('Exclude included feedback before running a slash command.', 'error'); return;
-    }
-    const optimisticContent = normalizedComposerInput.content;
-    const optimisticTurnMode = normalizedComposerInput.chatMode ?? submittedChatMode ?? undefined;
-
-    // Detect a pending input tool call sitting in the timeline
-    // waiting for a reply. This is the source-of-truth signal that the
-    // agent loop is paused for user input. `pendingDirectQuestion` is a
-    // mirror of the same state but can drift (stale fetch, missed WS
-    // event, reload race) — the tool-call entry does not.
-    const pendingStepTool = findPendingStepRequestInputCallFromChatV2();
-    const inputKind = pendingInputToolKind(pendingStepTool);
-    const isStepInputReply =
-      !isSlashCommand && !submittedView.feedback && (pendingDirectQuestion !== null || pendingStepTool !== null);
-
-    // Held attachments the user agreed to send without do not count.
-    if (isStepInputReply && outgoingAttachments.length > 0) {
-      addToast('Attachments are not supported for clarification responses.', 'error');
-      return;
-    }
-    if (isStepInputReply && inputKind !== 'auth_challenge') {
-      const questions = directQuestionItems();
-      const reply = buildDirectQuestionReply(questions, content);
-      if (!directQuestionReplySatisfiesRequired(questions, reply)) {
-        addToast('Answer all required questions before sending.', 'error');
-        return;
-      }
-    }
-    const directQuestionNotificationId = isStepInputReply
-      ? await resolveDirectQuestionNotificationId(pendingStepTool)
-      : '';
-    if (isStepInputReply && !directQuestionNotificationId) {
-      addToast('Unable to find the pending input request. Refreshing it now.', 'error');
-      void refreshPendingDirectQuestion();
-      return;
-    }
-    // Optimistic UI. When the message is a step_request_questions reply we do
-    // not append a separate user bubble — the tool call block will show the
-    // user's answer inline as the resolution. Adding a bubble too would
-    // duplicate the content and leave the tool call block stuck as pending.
-    let clientMessageId = (!isSlashCommand && !isStepInputReply)
-      ? `cmsg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`
-      : null;
-    const willQueueBehindActiveTurn = !isSlashCommand && !isStepInputReply && turnInProgress;
-    const awaitCanonicalUserMessage =
-      !isSlashCommand && !isStepInputReply && shouldAwaitCanonicalUserMessage(optimisticContent);
-    let preparedEntry: OutboxEntry | null = null;
-    let submission: ComposerSubmission | null = null;
-    if (clientMessageId) {
-      if (composerLegacyRecovery) { addToast('Confirm sending the recovered draft as a new message.', 'error'); return; }
-      if (preparingComposer) return;
-      preparingComposer = true;
-      const createdAt = new Date().toISOString();
-      preparedEntry = {
-        client_txn_id: clientMessageId, client_message_id: clientMessageId,
-        conversation_id: sendConversationId, content: normalizedComposerInput.content,
-        attachments: reservedAttachments, chat_mode: optimisticTurnMode,
-        feedback: submittedView.feedback,
-        status: 'pending', created_at: createdAt, updated_at: createdAt,
-      };
-      try {
-        // Preserve input before IndexedDB; recovery cannot require the failed
-        // database to become readable. No admission or UI clearing on failure.
-        submission = new ComposerSubmission(submittedView, preparedEntry, submissionLease);
-        preparedEntry = await submission.prepare(composerDrafts, chatV2Outbox, () => {
-          if (submission?.matchesInput(composerView())) flushPendingDraft();
-        }, exclude);
-        clientMessageId = preparedEntry.client_message_id;
-      } catch (persistenceError) {
-        preparingComposer = false;
-        const current = !submission || submission.isCurrentView(composerView());
-        if (current && persistenceError instanceof AttachmentPreparationError) {
-          return persistenceError.failed.map((item) => item.ref);
-        }
-        if (current) addToast(asApiError(persistenceError).message, 'error');
-        return;
-      }
-    }
-    const canProjectSubmission = () => {
-      if (submission) return submission.isCurrentView(composerView());
-      try { submissionLease.assertCurrent(); } catch { return false; }
-      return composerAlive && composerView().generation === submittedView.generation
-        && composerView().conversationId === submittedView.conversationId;
-    };
-    let consumedNormal = false;
-    if (submission) {
-      try {
-        consumedNormal = await submission.consume(composerDrafts, composerView, () => {
-          liveComposer?.consumed(sendConversationId, submittedView.input_revision);
-          if (draftSaveTimer !== null) window.clearTimeout(draftSaveTimer);
-          draftSaveTimer = null;
-           composer = '';
-           composerAttachments = heldAttachments;
-            composerInputMode = null;
-            includedFeedback = null;
-          composerRevision++;
-          // Held chips are new input: the consumed revision cannot carry them.
-          if (heldAttachments.length > 0) composerInputRevision = crypto.randomUUID();
-          for (const recording of voiceRecordings) {
-            if (recording.blob_url) URL.revokeObjectURL(recording.blob_url);
-          }
-          if (composerElement) composerElement.value = '';
-        });
-      } catch (cleanupError) {
-        // Persistence already owns the submitted transaction. Failed draft
-        // cleanup must not prevent its admission or restore a second copy.
-        reportError(cleanupError);
-      } finally { preparingComposer = false; }
-      if (consumedNormal && heldAttachments.length > 0 && currentDraftKey) writeDraft(currentDraftKey, composer);
-    }
-
-    if (
-      canProjectSubmission() &&
-      clientMessageId &&
-      shouldRenderOptimisticUserMessage({
-        isSlashCommand,
-        isStepInputReply,
-        awaitCanonicalUserMessage
-      })
-    ) {
-      saveOptimisticUserMessageDraft({
-        conversationId: sendConversationId,
-        clientMessageId,
-        content: optimisticContent,
-        attachments: composerAttachmentsSnapshot,
-        createdAt: Date.now(),
-      });
-      // Pass the current chat mode so the plan-mode marker is visible
-      // immediately on the optimistic bubble (Issue D — no blink).
-      chatV2Store.addOptimisticUser({
-        content: optimisticContent,
-        attachments: composerAttachmentsSnapshot,
-        clientMessageId,
-      });
-      applyChatV2StateToTimeline();
-    }
-
-    if (!isSlashCommand && canProjectSubmission()) {
-      latestComposerSubmissionId = clientMessageId;
-      lastSubmittedMessage = optimisticContent;
-      lastRecoverableMessage = '';
-      lastRecoverableTurnId = null;
-      suppressedRecoverableTurnId = null;
-      if (!willQueueBehindActiveTurn) {
-        awaitingAssistantStart = true;
-        turnInProgress = true;
-        const visualTurnMode = normalizeChatModeTone(optimisticTurnMode ?? persistentChatMode);
-        activeTurnChatMode = visualTurnMode;
-        patchConversationInList(
-          sendConversationId,
-          optimisticConversationTurnPatch(visualTurnMode),
-          { touchLastMessageAt: true }
-        );
-      }
-    }
-    if (canProjectSubmission()) error = '';
-    let consumedDirect = false;
-    let clearedDirectRevision: string | null = null;
-    if (!submission && canProjectSubmission() && composerInputRevision === submittedView.input_revision) {
-      try {
-        const pinned = await composerDrafts.persistComposite(submittedView.draftKey!, submittedView);
-        consumedDirect = pinned !== null && await composerDrafts.consumeComposite(pinned,
-          () => canProjectSubmission() && composerInputRevision === submittedView.input_revision);
-      } catch (persistenceError) {
-        if (canProjectSubmission()) addToast(asApiError(persistenceError).message, 'error');
-        return;
-      }
-      if (consumedDirect && canProjectSubmission() && composerInputRevision === submittedView.input_revision) {
-        liveComposer?.consumed(sendConversationId, submittedView.input_revision);
-        if (draftSaveTimer !== null) window.clearTimeout(draftSaveTimer);
-        draftSaveTimer = null;
-        // A slash command takes no attachments: every chip stays for the next message.
-        const keptAttachments = isSlashCommand ? submittedView.attachments : heldAttachments;
-        composer = '';
-        composerAttachments = keptAttachments;
-        composerRevision++;
-        // Kept chips are new input: the consumed revision cannot carry them.
-        if (keptAttachments.length > 0) composerInputRevision = crypto.randomUUID();
-        clearedDirectRevision = composerInputRevision;
-        if (keptAttachments.length > 0 && currentDraftKey) writeDraft(currentDraftKey, composer);
-      } else consumedDirect = false;
-    }
-    // Clear the native value synchronously and let Svelte flush the
-    // reactive binding before measuring scrollHeight. Without the tick,
-    // `syncComposerHeight` runs while the textarea still holds the
-    // multi-line content, so it "resizes" back to the same height and
-    // the composer stays expanded until the user types again.
-    if (consumedDirect && composerElement) composerElement.value = '';
-    const clearedElement = composerElement;
-    await tick();
-    if ((consumedDirect && canProjectSubmission() && composerInputRevision === clearedDirectRevision)
-      || (submission && consumedNormal && submission.canResize(composerView())
-      && composerElement === clearedElement)) syncComposerHeight();
-    if (!submission && !canProjectSubmission()) return;
-    const attachments = composerAttachmentsSnapshot;
-
-    if (isStepInputReply) {
-      beginDirectQuestionSubmission(directQuestionNotificationId);
-      markDirectQuestionSettledLocally(directQuestionNotificationId);
-      // Same immediate hide+acknowledge contract as the panel submit path.
-      directQuestionAck = buildDirectQuestionAck(
-        directQuestionNotificationId,
-        'sent',
-        pendingDirectQuestion?.managedOrigin,
-      );
-      syncVisibleWindow();
-      userScrolledUp = false;
-      tailPinned = true;
-      scrollToBottom(true);
-      try {
-        if (inputKind === 'auth_challenge') {
-          await api.notifications.resolve(directQuestionNotificationId, {
-            decision: 'continue',
-            response: content
-          });
-        } else {
-          const questions = directQuestionItems();
-          const reply = buildDirectQuestionReply(questions, content);
-          if (!directQuestionReplySatisfiesRequired(questions, reply)) {
-            unmarkDirectQuestionSettledLocally(directQuestionNotificationId);
-            clearDirectQuestionSubmission(directQuestionNotificationId);
-            directQuestionAck = null;
-            addToast('Answer all required questions before sending.', 'error');
-            return;
-          }
-          await api.notifications.resolve(directQuestionNotificationId, {
-            decision: 'continue',
-            response_payload: reply as unknown as Record<string, unknown>
-          });
-        }
-        if (canProjectSubmission()) {
-          settleDirectQuestionLocally(directQuestionNotificationId);
-          haptic.success();
-        }
-        return;
-      } catch (caughtError) {
-        if (shouldRestoreDirectQuestionOnSubmitFailure(directQuestionNotificationId, authoritativelySettledDirectQuestionIds)) {
-          unmarkDirectQuestionSettledLocally(directQuestionNotificationId);
-          directQuestionAck = null;
-          if (consumedDirect && canProjectSubmission() && composerInputRevision === clearedDirectRevision) {
-            restoreComposerAfterFailedSend(sendConversationId, content);
-          }
-        }
-        clearDirectQuestionSubmission(directQuestionNotificationId);
-        addToast(asApiError(caughtError).message, 'error', 4000, 'Unable to submit response');
-        return;
-      }
-    }
-
-    if (canProjectSubmission()) {
-      syncVisibleWindow();
-      userScrolledUp = false;
-      tailPinned = true;
-      scrollToBottom(true);
-      haptic.success();
-    }
-    if (isSlashCommand) {
-      try {
-         const dispatched = await dispatchChatComposerMessage({
-           conversationId: sendConversationId,
-           content
-        });
-        if (dispatched.kind === 'command' && canProjectSubmission()) await applyCommandResponse(dispatched.response);
-      } catch (caughtError) {
-        // Commands are not queued in the outbox; give the text back so a
-        // command lost to a flaky connection can be resent.
-        if (isRetryableSendError(caughtError) && consumedDirect && canProjectSubmission()
-          && composerInputRevision === clearedDirectRevision) {
-          restoreComposerAfterFailedSend(sendConversationId, content);
-        }
-        addToast(asApiError(caughtError).message, 'error', 4000, 'Command failed');
-      }
-      return;
-    }
-    sideThreads.noteNormalMessageSent();
-    const clientTxnId = preparedEntry!.client_txn_id;
-    const effectiveClientMessageId = clientMessageId ?? clientTxnId;
-    const outboxStored = true;
-    const effectiveContent = normalizedComposerInput.content;
-    const effectiveChatMode = preparedEntry?.chat_mode ?? undefined;
-    const outboxEntry = preparedEntry!;
-    try {
-       const dispatched = await sendOutboxEntry(chatV2Outbox, outboxEntry);
-      if (dispatched.kind !== 'message') throw new Error('Expected message admission');
-      const response = dispatched.response;
-      if (canProjectSubmission() && chatV2OwnsActiveConversation(sendConversationId)) {
-        chatV2Store.applySend(response);
-        applyChatV2StateToTimeline();
-      }
-      // Cursor-correct incremental sync instead of a full snapshot fetch: a
-      // snapshot resolved while live WS frames are streaming replaces the
-      // cursor with a value BEHIND the frames already applied, making every
-      // subsequent frame mismatch -> gapped -> another recovery (visible
-      // re-sort/flicker at the start of each turn). /sync advances from the
-      // current cursor and falls back to a snapshot only when actually needed.
-      // The message is already admitted: a recovery failure here must never
-      // be treated as a send failure (reconnect/foreground resync catches up).
-      if (canProjectSubmission()) await recoverChatV2Canonical(sendConversationId).catch((recoveryError: unknown) => {
-        reportError(recoveryError);
-      });
-    } catch (caughtError) {
-      await projectAdmissionFailure(chatV2Outbox, outboxEntry, async (queued, assertCurrent) => {
-      const retryable = isRetryableSendError(caughtError);
-      const durablyQueued = queued !== null || outboxStored;
-      if (queued && retryable && queued.retryable !== false) {
-        scheduleChatV2OutboxRetry(sendConversationId);
-      } else if (!durablyQueued) {
-        // Persistence failed before admission. Only this case may restore
-        // input; queued/unknown outcomes retain their original transaction.
-        restoreComposerAfterFailedSend(sendConversationId, content);
-        if (sendConversationId === conversationIdFromRoute() && attachments.length > 0) {
-          const present = new Set(composerAttachments.map((item) => item.artifact_id));
-          composerAttachments = [
-            ...attachments.filter((item) => !present.has(item.artifact_id)),
-            ...composerAttachments,
-          ];
-        }
-      }
-      if (!canProjectSubmission() || !shouldApplyChatSendFailureSideEffects(sendConversationId, conversationIdFromRoute())) return;
-      if (awaitCanonicalUserMessage) {
-        chatV2Store.addOptimisticUser({
-          content: optimisticContent,
-          attachments,
-          clientMessageId: effectiveClientMessageId,
-        });
-      }
-      if (latestComposerSubmissionId === clientMessageId) {
-        awaitingAssistantStart = false;
-        turnInProgress = chatV2Store.snapshot.runtime?.has_active_turn === true;
-        currentActiveTurnId = chatV2Store.snapshot.runtime?.active_turn?.turn_id ?? null;
-      }
-      applyChatV2StateToTimeline();
-      // Do not yield between reconciliation and failure UI projection.
-      assertCurrent();
-      // Keep the durable optimistic row visible, but make admission failure
-      // explicit instead of leaving it indefinitely in the sending state.
-      chatV2Store.markOptimisticUserFailed(effectiveClientMessageId, queued?.attachments);
-      if (durablyQueued && retryable) {
-        addToast('Message saved. It will be sent automatically when the connection recovers.', 'info', 4000);
-      } else {
-        addToast(asApiError(caughtError).message, 'error');
-      }
-      }, (admitted) => {
-        if (admitted.kind === 'message' && canProjectSubmission() && chatV2OwnsActiveConversation(sendConversationId)) {
-          chatV2Store.applySend(admitted.response);
-          applyChatV2StateToTimeline();
-        }
-      });
-    }
-  }
-
-  // Give unsent text back to its conversation's composer/draft. Text typed
-  // since the send is kept; the failed message is placed before it.
-  function restoreComposerAfterFailedSend(conversationId: string, content: string): void {
-    const draftKey = DRAFT_PREFIX + conversationId;
-    if (draftKey !== currentDraftKey) {
-      writeDraft(draftKey, mergeFailedSendIntoDraft(content, readDraft(draftKey)));
-      return;
-    }
-    const merged = mergeFailedSendIntoDraft(content, composer);
-    editComposerInput();
-    composer = merged;
-    if (composerElement) composerElement.value = merged;
-    writeDraft(draftKey, merged);
-    void tick().then(syncComposerHeight);
-  }
-
-  // Show picked files immediately and upload them in the background. Sending
-  // does not wait for uploads; the outbox resolves them before admission.
-  function uploadFiles(files: File[]): void {
-    if (files.length === 0) return;
-    const { staged, overCap, maxAttachments } = attachmentUploads.stageFiles(files, composerAttachments.length);
-    if (overCap > 0) {
-      addToast(`A message can carry up to ${maxAttachments} attachments; ${overCap} not added.`, 'error');
-    }
-    if (staged.length === 0) return;
-    composerAttachments = [...composerAttachments, ...staged];
-    editComposerInput();
-  }
-
-  function applyAttachmentUploadPatch(localId: string, patch: Partial<AttachmentRef>): void {
-    if (!composerAttachments.some((item) => item.local_id === localId)) return;
-    composerAttachments = composerAttachments.map((item) => (
-      item.local_id === localId ? { ...item, ...patch } : item
-    ));
-  }
-  onDestroy(attachmentUploads.onChange(applyAttachmentUploadPatch));
-
-  function cancelComposerAttachment(attachment: AttachmentRef): void {
-    if (attachment.local_id) attachmentUploads.cancel(attachment.local_id);
-  }
-
-  function retryComposerAttachment(attachment: AttachmentRef): void {
-    if (attachment.local_id) attachmentUploads.retry(attachment.local_id);
-  }
-
-  function uniqueNewPastedFiles(files: File[]): File[] {
-    const now = Date.now();
-    for (const [key, seenAt] of recentPastedFileFingerprints) {
-      if (now - seenAt > PASTE_DUPLICATE_SUPPRESSION_MS) {
-        recentPastedFileFingerprints.delete(key);
-      }
-    }
-
-    const unique: File[] = [];
-    for (const file of files) {
-      const key = pastedFileFingerprint(file);
-      const seenAt = recentPastedFileFingerprints.get(key);
-      if (typeof seenAt === 'number' && now - seenAt <= PASTE_DUPLICATE_SUPPRESSION_MS) {
-        continue;
-      }
-      recentPastedFileFingerprints.set(key, now);
-      unique.push(file);
-    }
-    return unique;
-  }
-
-  function removeAttachment(artifactId: string): void {
-    const removed = composerAttachments.find((item) => item.artifact_id === artifactId);
-    composerAttachments = composerAttachments.filter((item) => item.artifact_id !== artifactId);
-    editComposerInput();
-    if (removed) cancelComposerAttachment(removed);
-  }
-
-  function handleDragEnter(event: DragEvent): void {
-    event.preventDefault();
-    dragCounter++;
-    if (dragCounter === 1) showDropZone = true;
-  }
-
-  function handleDragLeave(event: DragEvent): void {
-    event.preventDefault();
-    dragCounter--;
-    if (dragCounter <= 0) {
-      dragCounter = 0;
-      showDropZone = false;
-    }
-  }
-
-  function handleDragOver(event: DragEvent): void {
-    event.preventDefault();
-  }
-
-  async function handleDrop(event: DragEvent): Promise<void> {
-    event.preventDefault();
-    dragCounter = 0;
-    showDropZone = false;
-    const files = event.dataTransfer?.files;
-    if (files && files.length > 0) {
-      await uploadFiles(Array.from(files));
-    }
-  }
-
-  async function handlePaste(event: ClipboardEvent): Promise<void> {
-    await handleClipboardFilePaste(event, uploadFiles, { filterFiles: uniqueNewPastedFiles });
+    pageComposer?.focus();
   }
 
   async function retryFailedTurn(turnId: string | null): Promise<void> {
@@ -9369,65 +5697,18 @@ import X from 'lucide-svelte/icons/x';
     await retryFailedTurn(retryableFailedTurnId);
   }
 
-  function syncComposerHeight(): void {
-    if (!composerElement) return;
-    composerElement.style.height = '0px';
-    composerElement.style.height = `${Math.min(composerElement.scrollHeight, 220)}px`;
-  }
-
-  async function handleEscalationDecision(
-    callId: string,
-    decision: 'approve' | 'deny',
-    note?: string,
-  ): Promise<boolean> {
-    const current = escalations.find((item) => item.call_id === callId) ?? null;
-    if (current === null) return false;
-    escalationResolutionPending = current;
-    escalationBusyCallId = callId;
-    try {
-      await api.notifications.resolve(callId, { decision, note });
-      // The REST response is authoritative: settle the prompt immediately
-      // rather than waiting indefinitely for a WebSocket acknowledgement or
-      // a canonical state refresh. Later confirmations are reconciled
-      // idempotently (dedup by call_id) once they arrive.
-      escalations = escalations.filter((item) => item.call_id !== callId);
-      locallySettledEscalationCallIds = new Set(locallySettledEscalationCallIds).add(callId);
-      escalationSettledAck = { callId, toolName: current.tool_name, decision };
-      escalationResolutionPending = null;
-      escalationBusyCallId = null;
-      if (escalations.length === 0) stopEscalationCountdown();
-      return true;
-    } catch (caughtError) {
-      const error = asApiError(caughtError);
-      if (isResolvedApprovalRejection(error.details)) {
-        escalations = escalations.filter((item) => item.call_id !== callId);
-        locallySettledEscalationCallIds = new Set(locallySettledEscalationCallIds).add(callId);
-        escalationSettledAck = error.details?.decision === 'deny'
-          ? { callId, toolName: current.tool_name, decision: 'deny' }
-          : null;
-        if (escalations.length === 0) stopEscalationCountdown();
-      }
-      escalationResolutionPending = null;
-      escalationBusyCallId = null;
-      addToast(error.message, 'error', 4000, 'Unable to resolve approval');
-      return false;
-    }
-  }
-
   async function sendConversationModeText(text: string): Promise<string | null> {
-    if (!currentConversation || !text.trim()) throw new Error('No active voice conversation.');
-    const conversationId = currentConversation.conversation_id;
-    const clientTxnId = crypto.randomUUID();
+    const conversationId = currentConversation?.conversation_id;
+    const owner = conversationId ? await loadedConversationController(conversationId) : null;
+    if (!owner || !text.trim()) throw new Error('No active voice conversation.');
+    const normalized = normalizeChatComposerInput({ content: text });
     try {
-      const result = await dispatchChatComposerMessage({
-        conversationId,
-        clientTxnId,
-        clientMessageId: clientTxnId,
-        content: text.trim(),
-        attachments: [],
-      }, { outbox: chatV2Outbox });
-      if (result.kind === 'command') return null;
-      return result.response.client_message_id;
+      if (normalized.kind === 'command') {
+        await dispatchChatComposerMessage({ conversationId: owner.conversationId, content: text.trim() });
+        return null;
+      }
+      // Behind anything queued earlier from this page, a window or a panel.
+      return await owner.send.submit(normalized.content, normalized.chatMode);
     } catch (caughtError) {
       addToast(asApiError(caughtError).message, 'error', 4000, 'Unable to send message');
       throw caughtError;
@@ -9444,234 +5725,6 @@ import X from 'lucide-svelte/icons/x';
       throw new Error('Voice response recovery is not complete.');
     }
     return { turn_id: admission.turn_id, items: chatV2Store.visibleItems };
-  }
-
-  function escalationSecondsRemaining(esc: Escalation): number {
-    const timeout = esc.timeout_seconds ?? escalationTimeoutSeconds;
-    const elapsed = (Date.now() - (esc.received_at ?? Date.now())) / 1000;
-    return Math.max(0, Math.ceil(timeout - elapsed));
-  }
-
-  function nextAnimationFrame(): Promise<void> {
-    if (typeof requestAnimationFrame === 'undefined') return Promise.resolve();
-    return new Promise((resolve) => requestAnimationFrame(() => resolve()));
-  }
-
-  function shouldFillTimelineViewport(): boolean {
-    if (userScrolledUp || visibleWindowSize() >= TIMELINE_WINDOW_MAX_ROWS * 3) return false;
-    return shouldAutoLoadOlderForViewport({
-      visibleStartIndex,
-      hasOlderMessages,
-      loadingOlderMessages,
-      scrollHeight: timelineEl?.scrollHeight ?? 0,
-      clientHeight: timelineEl?.clientHeight ?? 0,
-    });
-  }
-
-  function scheduleTimelineViewportFill(): void {
-    if (timelineViewportFillScheduled || timelineViewportFillInFlight) return;
-    if (typeof requestAnimationFrame === 'undefined') return;
-    timelineViewportFillScheduled = true;
-    requestAnimationFrame(() => {
-      timelineViewportFillScheduled = false;
-      void ensureTimelineViewportFilled();
-    });
-  }
-
-  async function backfillOlderForViewportFillPreservingTail(): Promise<boolean> {
-    if (!olderMessagesCursor || !currentConversation) return false;
-
-    const conversationId = currentConversation.conversation_id;
-    const loadRequestId = conversationLoadRequestId;
-    const controller = new AbortController();
-    olderMessagesAbortController?.abort();
-    olderMessagesAbortController = controller;
-    loadingOlderMessages = true;
-    try {
-      const beforeIds = new Set(renderableVisibleItems.map(item => item.id));
-      const beforeCursor = olderMessagesCursor;
-      const response = await bindTimeline(conversationId).olderVisible(olderMessagesCursor, controller.signal);
-      if (
-        controller.signal.aborted
-        || currentConversation?.conversation_id !== conversationId
-        || conversationLoadRequestId !== loadRequestId
-      ) return false;
-      if (!response) {
-        void recoverChatV2Canonical(
-          conversationId,
-          loadRequestId,
-        );
-        return false;
-      }
-      applyChatV2StateToTimeline();
-      olderMessagesCursor = response.before_cursor ?? null;
-      hasOlderMessages = Boolean(response.has_more_before && olderMessagesCursor);
-
-      saveCurrentConversationView();
-      await tick();
-      await nextAnimationFrame();
-      scheduleScrollToBottom(false, 1);
-
-      return response.items.some(item => !beforeIds.has(item.id)) || beforeCursor !== olderMessagesCursor;
-    } catch (caughtError) {
-      if (caughtError instanceof DOMException && caughtError.name === 'AbortError') return false;
-      if (
-        olderMessagesAbortController !== controller
-        || currentConversation?.conversation_id !== conversationId
-        || conversationLoadRequestId !== loadRequestId
-      ) return false;
-      const message = asApiError(caughtError).message;
-      if (isRecoverableBackfillCursorError(caughtError)) {
-        olderMessagesCursor = null;
-        hasOlderMessages = false;
-      } else if (!isConnectivityError(caughtError)) {
-        // Offline/timeouts: the global banner covers it; scrolling retries.
-        addToast(`Unable to load older messages: ${message}`, 'error');
-      }
-      return false;
-    } finally {
-      if (olderMessagesAbortController === controller) {
-        olderMessagesAbortController = null;
-        loadingOlderMessages = false;
-      }
-    }
-  }
-
-  async function ensureTimelineViewportFilled(): Promise<void> {
-    if (timelineViewportFillInFlight) return;
-    timelineViewportFillInFlight = true;
-    try {
-      for (let attempt = 0; attempt < TIMELINE_VIEWPORT_FILL_MAX_ATTEMPTS; attempt += 1) {
-        await tick();
-        if (!shouldFillTimelineViewport()) break;
-        if (visibleStartIndex <= 0) {
-          if (!hasOlderMessages) break;
-          if (!userScrolledUp && timelineWindow.end === null) {
-            const changed = await backfillOlderForViewportFillPreservingTail();
-            if (!changed) break;
-            continue;
-          }
-          await loadOlder();
-          await tick();
-          await nextAnimationFrame();
-          continue;
-        }
-
-        const beforeStart = visibleStartIndex;
-        const beforeEnd = visibleEndIndex;
-        const beforeCount = renderableVisibleItems.length;
-        const wasTailPinned = !userScrolledUp && timelineWindow.end === null;
-        const next = expandWindowUpPreservingLiveTail(timelineWindow, renderableVisibleItems.length);
-        if (wasTailPinned) {
-          next.start = Math.max(next.start, renderableVisibleItems.length - TIMELINE_WINDOW_MAX_ROWS * 3);
-          tailWindowRows = timelineWindowSize(next, renderableVisibleItems.length);
-        }
-        await applyAnchoredTimelineWindow(next, wasTailPinned ? null : captureTimelineAnchor());
-        await nextAnimationFrame();
-        if (wasTailPinned) {
-          scheduleScrollToBottom(false, 1);
-        }
-
-        const changed = beforeStart !== visibleStartIndex
-          || beforeEnd !== visibleEndIndex
-          || beforeCount !== renderableVisibleItems.length;
-        if (!changed) break;
-      }
-    } finally {
-      timelineViewportFillInFlight = false;
-    }
-  }
-
-  async function loadOlder(): Promise<void> {
-    if (!timelineEl || loadingOlderMessages) return;
-
-    if (visibleStartIndex === 0 && (!hasOlderMessages || !olderMessagesCursor || !currentConversation)) {
-      return;
-    }
-
-    loadingOlderMessages = true;
-    let requestController: AbortController | null = null;
-    let requestConversationId: string | null = null;
-    let requestLoadId: number | null = null;
-
-    try {
-      // Element-anchored restore: the reference row stays visually fixed across
-      // the prepend, immune to a simultaneous tail-window change. The anchor is
-      // captured immediately before each DOM-mutating apply — never before the
-      // network fetch (capturing before async work snapped actively-scrolling
-      // users back to the pre-fetch position).
-      if (visibleStartIndex > 0) {
-        await applyAnchoredTimelineWindow(expandWindowUp(timelineWindow, renderableVisibleItems.length));
-        loadingOlderMessages = false;
-      } else if (olderMessagesCursor && currentConversation) {
-        const conversationId = currentConversation.conversation_id;
-        const loadRequestId = conversationLoadRequestId;
-        const controller = new AbortController();
-        requestController = controller;
-        requestConversationId = conversationId;
-        requestLoadId = loadRequestId;
-        olderMessagesAbortController?.abort();
-        olderMessagesAbortController = controller;
-        const response = await bindTimeline(conversationId).olderVisible(olderMessagesCursor, controller.signal);
-        if (
-          controller.signal.aborted
-          || currentConversation?.conversation_id !== conversationId
-          || conversationLoadRequestId !== loadRequestId
-        ) return;
-        if (!response) {
-          loadingOlderMessages = false;
-          void recoverChatV2Canonical(
-            conversationId,
-            loadRequestId,
-          );
-          return;
-        }
-        applyChatV2StateToTimeline();
-        olderMessagesCursor = response.before_cursor ?? null;
-        hasOlderMessages = Boolean(response.has_more_before && olderMessagesCursor);
-        saveCurrentConversationView();
-        await tick();
-        loadingOlderMessages = false;
-      } else {
-        loadingOlderMessages = false;
-      }
-    } catch (caughtError) {
-      if (
-        requestController !== null
-        && (
-          olderMessagesAbortController !== requestController
-          || currentConversation?.conversation_id !== requestConversationId
-          || conversationLoadRequestId !== requestLoadId
-        )
-      ) return;
-      if (caughtError instanceof DOMException && caughtError.name === 'AbortError') {
-        loadingOlderMessages = false;
-        return;
-      }
-      const message = asApiError(caughtError).message;
-      // A stale before-cursor after compaction/lineage change is recoverable:
-      // clear it so the next scroll re-fetches from the fresh window instead of
-      // failing forever. Only surface a toast for genuinely unexpected errors.
-      if (isRecoverableBackfillCursorError(caughtError)) {
-        olderMessagesCursor = null;
-        hasOlderMessages = false;
-      } else if (!isConnectivityError(caughtError)) {
-        // Offline/timeouts: the global banner covers it; scrolling retries.
-        addToast(`Unable to load older messages: ${message}`, 'error');
-      }
-      loadingOlderMessages = false;
-      // No scroll restore on failure: nothing mutated the timeline DOM, so the
-      // user's current position is already correct.
-    }
-  }
-
-  function isRecoverableBackfillCursorError(caughtError: unknown): boolean {
-    const apiError = asApiError(caughtError);
-    const message = (apiError.message ?? '').toLowerCase();
-    return (
-      apiError.status === 400
-      && (message.includes('lineage') || message.includes('cursor'))
-    );
   }
 
   async function openCreatedConversation(conversationId: string): Promise<void> {
@@ -9724,8 +5777,8 @@ import X from 'lucide-svelte/icons/x';
   function handleSocketEvent(event: import('$lib/types/api').CognisWebSocketEvent | ChatRealtimeFrame): void {
     if (!pageAlive || timelineController?.current === false) return;
     const currentId = conversationIdFromRoute();
-    if (eventNeedsTreeRefresh(event as { type: string } & Record<string, unknown>)) {
-      scheduleTreeRefresh();
+    if (currentId && event.type !== 'work_invalidated' && eventNeedsTreeRefresh(event as { type: string } & Record<string, unknown>)) {
+      invalidateWorkScope(conversationTimelineScope(currentId).key);
     }
     if (event.type === 'work_invalidated') {
       // Conversation-scoped invalidations announce projected Work content for
@@ -9746,13 +5799,9 @@ import X from 'lucide-svelte/icons/x';
       invalidateWorkScope(conversationTimelineScope(currentId).key);
     }
     const chatV2OwnsCurrent = chatV2OwnsActiveConversation(currentId);
-    const legacyLifecycleEnabled = shouldApplyLegacyLifecycleFrame(chatV2OwnsCurrent);
-    if (event.type === 'chat_v2_frame') {
-      if (event.conversation_id === currentId) {
-        void applyChatV2Frame(event);
-      }
-      return;
-    }
+    // The conversation's timeline applies its frames and reloads after invalidations, turn and session
+    // lifecycle events and reconnects (`attachLive` above); this listener keeps the page chrome current.
+    if (event.type === 'chat_v2_frame') return;
     if (event.type === 'scope_invalidated') {
       if (event.reason === 'sidebar_changed' && !event.conversation_id) {
         scheduleSidebarReconciliation('owner-sidebar-invalidation');
@@ -9760,19 +5809,10 @@ import X from 'lucide-svelte/icons/x';
       if (event.reason === 'executor_state_changed') {
         scheduleSidebarReconciliation('cluster-invalidation');
       }
-      if (event.reason === 'notification_state_changed') {
-        void refreshPendingNotifications();
-      }
-      if (timelineController?.admitInvalidation(event)) {
-        scheduleChatV2CanonicalRecovery(currentId, { immediate: true });
-      }
       return;
     }
     const eventSessionId = 'session_id' in event && typeof event.session_id === 'string' ? event.session_id : null;
-    if (event.type === 'recap_available' || event.type === 'handoff_available') {
-      scheduleChatV2CanonicalRecovery(event.conversation_id, { immediate: true });
-      return;
-    }
+    if (event.type === 'recap_available' || event.type === 'handoff_available') return;
     const eventPreviousSessionId = event.type === 'session_compacted' ? event.previous_session_id : null;
     // A new conversation was created on another device/tab. Newer servers send
     // the hydrated sidebar row so this can stay local; fall back to a full
@@ -9944,32 +5984,20 @@ import X from 'lucide-svelte/icons/x';
       }
     }
 
+    // The conversation's timeline and controller own turn lifecycle, queue, failures and the requests waiting for
+    // the user; the page keeps only its own chrome (sidebar rows, plan/build mode, active session, recovery).
     if (
-      chatV2OwnsCurrent
-      && (
-        event.type === 'delegation_completed'
-        || event.type === 'delegation_failed'
-        || event.type === 'workflow_step_completed'
-        || event.type === 'workflow_completed'
-        || event.type === 'workflow_failed'
-        || event.type === 'workflow_cancelled'
-        || event.type === 'message_complete'
-        || event.type === 'turn_settled'
-        || event.type === 'queued_messages_updated'
-      )
-    ) {
-      // Terminal turn boundaries pull canonical state immediately so streamed
-      // content does not blink out when the runtime overlay is cleared at
-      // settle. Progress-only events stay debounced to avoid refetch storms.
-      const immediate =
-        event.type === 'message_complete'
-        || event.type === 'turn_settled'
-        || event.type === 'workflow_completed'
-        || event.type === 'workflow_failed'
-        || event.type === 'workflow_cancelled';
-      scheduleChatV2CanonicalRecovery(currentId, { immediate });
-      return;
-    }
+      event.type === 'delegation_completed'
+      || event.type === 'delegation_failed'
+      || event.type === 'workflow_step_completed'
+      || event.type === 'workflow_completed'
+      || event.type === 'workflow_failed'
+      || event.type === 'workflow_cancelled'
+      || event.type === 'message_complete'
+      || event.type === 'turn_settled'
+      || event.type === 'queued_messages_updated'
+      || event.type === 'conversation_runtime_snapshot'
+    ) return;
 
     if (event.type === 'system_message' && event.command_result === true) {
       if (
@@ -9998,10 +6026,8 @@ import X from 'lucide-svelte/icons/x';
           active_executor_source: 'user'
         });
       }
-      if (event.command === '/profile' && event.resolved_agent_profile_id && event.conversation_id) {
-        scheduleChatV2CanonicalRecovery(event.conversation_id, { immediate: true });
-        return;
-      }
+      // A profile switch is a runtime change the controller follows; it shows no notice.
+      if (event.command === '/profile' && event.resolved_agent_profile_id && event.conversation_id) return;
       appendChatV2LocalSystemMessage(
         event.text,
         `system:${event.command ?? event.code ?? 'message'}`,
@@ -10015,127 +6041,9 @@ import X from 'lucide-svelte/icons/x';
       return;
     }
 
-    if (legacyLifecycleEnabled && (event.type === 'queued_messages_updated' || event.type === 'queued' || event.type === 'message_complete' || event.type === 'turn_settled')) {
-      if ('messages' in event && Array.isArray(event.messages)) {
-        applyQueuedMessageSnapshot(event.messages, event.queued_count ?? event.messages.length);
-      } else if ((event.queued_count ?? 0) === 0) {
-        applyQueuedMessageSnapshot([], 0);
-      }
-    }
-
-    if (legacyLifecycleEnabled && (event.type === 'turn_started' || event.type === 'queued')) {
-      turnInProgress = true;
-      if (event.type === 'turn_started') {
-        // Track the current turn_id so we can guard against late patches
-        // re-arming turnInProgress after cancel (Issue B client guard).
-        if (event.turn_id) {
-          currentActiveTurnId = event.turn_id;
-          lastSettledTurnId = null;
-        }
-        activeTurnChatMode = normalizeChatModeTone(event.chat_mode);
-        if (currentConversation) {
-          patchConversationInList(currentConversation.conversation_id, {
-            active_turn_chat_mode: activeTurnChatMode,
-            active_turn_chat_mode_source: event.chat_mode_source ?? null,
-          });
-        }
-      }
-      setConversationTurnIndicator(currentConversation?.conversation_id, true);
-    }
-
     if (event.type === 'error') {
-      const nextError = socketErrorMessage(event);
-      if (isNonFatalWebSocketBackpressureError({ code: event.code, message: nextError })) {
-        return;
-      }
-      if (chatV2OwnsCurrent) {
-        if (event.code === 'session_ended' && currentConversation) {
-          void api.conversations.sessions(currentConversation.conversation_id).then((s) => {
-            sessions = s;
-            syncActiveSessionAttention(currentConversation?.conversation_id, s);
-          }).catch(() => {});
-        }
-        return;
-      }
-      if (shouldSuppressPreSessionSocketError({
-        code: event.code,
-        message: nextError,
-        conversation: currentConversation,
-        sessionCount: sessions.length,
-      })) {
-        error = '';
-        awaitingAssistantStart = false;
-        turnInProgress = false;
-        clearConversationTurnState(currentConversation?.conversation_id);
-        directQuestionSubmitting = false;
-        return;
-      }
-      // User-initiated cancellation is not really an error condition —
-      // show a transient toast and skip the persistent red banner so it
-      // can't get stuck on screen without any dismiss affordance.
-      if (event.code === 'turn_cancelled') {
-        addToast(nextError, 'info', 3_000);
-        error = '';
-        awaitingAssistantStart = false;
-        turnInProgress = false;
-        // Record the settled turn_id for diagnostics and retry state.
-        if (currentActiveTurnId) lastSettledTurnId = currentActiveTurnId;
-        currentActiveTurnId = null;
-        clearConversationTurnState(currentConversation?.conversation_id);
-        directQuestionSubmitting = false;
-        pendingDirectQuestion = null;
-        directQuestionPageIndex = 0;
-        directQuestionCollapsed = false;
-        if (escalationBusyCallId) {
-          escalationBusyCallId = null;
-          escalationResolutionPending = null;
-          void refreshEscalations();
-        }
-        return;
-      }
-      if (providerNoticeOwnsSocketError(event.code, $workspaceHealth.health)) {
-        error = '';
-        awaitingAssistantStart = false;
-        turnInProgress = false;
-        clearConversationTurnState(currentConversation?.conversation_id);
-        directQuestionSubmitting = false;
-        void workspaceHealth.refresh();
-        return;
-      }
-      if (event.code === 'session_ended') {
-        if (currentConversation) {
-          void api.conversations
-            .sessions(currentConversation.conversation_id)
-            .then((s) => {
-              sessions = s;
-              syncActiveSessionAttention(currentConversation?.conversation_id, s);
-            })
-            .catch(() => {});
-        }
-      }
-      error = nextError;
-      if (event.code === 'pending_input_request') {
-        void refreshPendingDirectQuestion();
-      }
-      awaitingAssistantStart = false;
-      turnInProgress = false;
-      clearConversationTurnState(currentConversation?.conversation_id);
-      directQuestionSubmitting = false;
-      if (escalationBusyCallId) {
-        escalationBusyCallId = null;
-        escalationResolutionPending = null;
-        void refreshEscalations();
-      }
-      if (event.recoverable) {
-        lastRecoverableMessage = lastSubmittedMessage;
-        const retryEvent = event as { turn_id?: string };
-        const recoverableTurnId = typeof retryEvent.turn_id === 'string'
-          ? retryEvent.turn_id
-          : currentActiveTurnId;
-        lastRecoverableTurnId = recoverableTurnId === suppressedRecoverableTurnId
-          ? null
-          : recoverableTurnId;
-      }
+      // Turn failures reach the timeline as canonical rows with their own recovery.
+      if (event.code === 'session_ended') shownController?.refreshLineage();
       return;
     }
 
@@ -10147,19 +6055,6 @@ import X from 'lucide-svelte/icons/x';
     if (event.type === 'conversation_state_delta') {
       applyConversationStateDelta(event);
       return;
-    }
-
-    if (event.type === 'conversation_runtime_snapshot') {
-      if (!chatV2OwnsCurrent) {
-        applyConversationRuntimeSnapshot(event);
-      }
-      return;
-    }
-
-    if (!chatV2OwnsCurrent && event.type === 'delegation_started') {
-      awaitingAssistantStart = false;
-      turnInProgress = true;
-      setConversationTurnIndicator(currentConversation?.conversation_id, true);
     }
 
     const pendingNotificationType = notificationTypeForEvent(event.type);
@@ -10182,129 +6077,10 @@ import X from 'lucide-svelte/icons/x';
       syncConversationActiveSession(event.session_id);
     }
 
-    if (legacyLifecycleEnabled && (event.type === 'turn_settled' || event.type === 'task_paused')) {
-      awaitingAssistantStart = false;
-      turnInProgress = false;
-      if (currentConversation) {
-        clearConversationTurnState(
-          currentConversation.conversation_id,
-          event.type === 'turn_settled' ? event.completed_at : undefined,
-        );
-      }
-      directQuestionSubmitting = false;
-    }
-
-    if (event.type === 'message_complete' || event.type === 'workflow_completed' || event.type === 'workflow_failed' || event.type === 'workflow_cancelled') {
-      if (!chatV2OwnsCurrent) {
-        awaitingAssistantStart = false;
-        turnInProgress = false;
-      // Record the settled turn_id (same guard as cancel path — Issue B).
-      if (currentActiveTurnId) lastSettledTurnId = currentActiveTurnId;
-      if (event.type === 'message_complete' && event.turn_id) lastSettledTurnId = event.turn_id;
-      currentActiveTurnId = null;
-      clearConversationTurnState(
-        currentConversation?.conversation_id,
-        event.type === 'message_complete' ? event.completed_at : undefined,
-      );
-      if (directQuestionSubmitting) {
-        pendingDirectQuestion = null;
-        directQuestionPageIndex = 0;
-        directQuestionCollapsed = false;
-      }
-        directQuestionSubmitting = false;
-      }
-      // Update context usage from message_complete
-      if (event.type === 'message_complete' && event.context_usage) {
-        applyContextUsageSnapshot(event.context_usage);
-      }
-      if (event.type === 'message_complete') {
-        applyLastGenerationSnapshot(event.last_generation);
-      }
-      if (currentConversation && event.type === 'message_complete') {
-        const agentObj = agents.find((a) => a.agent_id === currentConversation?.agent_id);
-        const agentLabel = agentObj?.display_name ?? agentObj?.name ?? 'Cognis';
-        const convTitle = currentConversation.title ?? 'Conversation';
-        notifyIfHidden(agentLabel, `New message in "${convTitle}"`, currentConversation.conversation_id, currentConversation.conversation_id);
-      }
-      // Mark as read since the user is viewing this conversation
-      if (currentConversation && !document.hidden && hostAllowsObservation()) {
-        markConversationObservedByServiceWorker(
-          currentConversation.conversation_id,
-          event.type === 'message_complete' ? event.completed_at : null,
-        );
-        markConversationReadLocally(currentConversation.conversation_id);
-        api.conversations.markRead(currentConversation.conversation_id).catch(() => {});
-      }
-    }
-
-    if (
-      currentConversation &&
-      (event.type === 'delegation_started' ||
-        event.type === 'delegation_completed' ||
-        event.type === 'delegation_failed')
-    ) {
-      api.conversations
-        .sessions(currentConversation.conversation_id)
-        .then((s) => {
-          sessions = s;
-          syncActiveSessionAttention(currentConversation?.conversation_id, s);
-        })
-        .catch(() => {});
-    }
-    // Escalation push events. Latency/recovery path: canonical
-    // conversation-state hydration (applyConversationStateSnapshot) is the
-    // primary source, so a missed frame here must not delay the prompt.
-    // Dedup by call_id against both the current queue and any locally
-    // settled (REST-resolved) call so a stale/reordered frame cannot
-    // resurrect an already-settled escalation.
-    if (event.type === 'escalation') {
-      const existing = escalations.find((e) => e.call_id === event.call_id);
-      if (!existing
-        && escalationResolutionPending?.call_id !== event.call_id
-        && !locallySettledEscalationCallIds.has(event.call_id)
-      ) {
-        escalations = sortEscalations([...escalations, {
-          call_id: event.call_id,
-          session_id: event.session_id ?? null,
-          tool_name: event.tool_name,
-          decision: 'escalate',
-          resolved: false,
-          reasoning: event.reasoning,
-          risk: event.risk,
-          timeout_seconds: event.timeout_seconds,
-          received_at: Date.now(),
-          managed_conversation_title: event.managed_conversation_title ?? null,
-          managed_target_agent_id: event.managed_target_agent_id ?? null,
-          managed_origin_conversation_id: event.managed_origin_conversation_id ?? null,
-        }]);
-        startEscalationCountdown();
-        if (!chatV2OwnsCurrent) {
-          scrollToBottom(false);
-        }
-      }
-      return;
-    }
-
-    if (event.type === 'escalation_resolved') {
-      escalations = escalations.filter((e) => e.call_id !== event.call_id);
-      escalationBusyCallId = null;
-      escalationResolutionPending = null;
-      if (escalationSettledAck?.callId === event.call_id) {
-        escalationSettledAck = null;
-      }
-      if (locallySettledEscalationCallIds.has(event.call_id)) {
-        const next = new Set(locallySettledEscalationCallIds);
-        next.delete(event.call_id);
-        locallySettledEscalationCallIds = next;
-      }
-      if (escalations.length === 0) stopEscalationCountdown();
-      return;
-    }
-
     // Handle conversation_updated for title and activity changes.
     if (event.type === 'conversation_updated') {
       if (currentConversation && event.conversation_id === currentConversation.conversation_id) {
-        const { patch, runtimeApplied } = orderedConversationRuntimePatch(
+        const { patch } = orderedConversationRuntimePatch(
           currentConversation.conversation_id,
           event,
         );
@@ -10312,8 +6088,6 @@ import X from 'lucide-svelte/icons/x';
           delete patch.has_active_turn;
           delete patch.active_turn_chat_mode;
           delete patch.active_turn_chat_mode_source;
-        } else if (runtimeApplied && typeof event.has_active_turn === 'boolean') {
-          turnInProgress = event.has_active_turn;
         }
         if (Object.keys(patch).length > 0) {
           patchConversationInList(currentConversation.conversation_id, patch, {
@@ -10326,79 +6100,14 @@ import X from 'lucide-svelte/icons/x';
       return;
     }
 
-    // Handle session_compacted: Chat v2 frames carry the compaction summary;
-    // here we only refresh the session list and active session.
-    if (event.type === 'session_compacted') {
+    // Chat v2 frames carry the compaction summary and the reset; the page follows the active session.
+    if (event.type === 'session_compacted' || event.type === 'session_reset') {
       syncConversationActiveSession(event.session_id);
-      if (!chatV2OwnsCurrent) {
-        awaitingAssistantStart = false;
-        turnInProgress = false;
-        setConversationTurnIndicator(currentConversation?.conversation_id, false);
-      }
-      if (chatV2OwnsCurrent) {
-        scheduleChatV2CanonicalRecovery(currentId, { immediate: true });
-      }
-      // Refresh session list to show the new session
-      if (currentConversation) {
-        api.conversations.sessions(currentConversation.conversation_id)
-          .then((s) => {
-            sessions = s;
-            syncActiveSessionAttention(currentConversation?.conversation_id, s);
-          })
-          .catch(() => {});
-      }
-      return;
-    }
-
-    // Handle session_reset: clear timeline for new session
-    if (event.type === 'session_reset') {
-      syncConversationActiveSession(event.session_id);
-      if (!chatV2OwnsCurrent) {
-        awaitingAssistantStart = false;
-        turnInProgress = false;
-        setConversationTurnIndicator(currentConversation?.conversation_id, false);
-        activeSessionLastSeq = 0;
-        olderMessagesCursor = null;
-        hasOlderMessages = false;
-        chatV2Store.reset();
-        syncVisibleWindow();
-        scrollToBottom(true);
-      } else {
-        scheduleChatV2CanonicalRecovery(currentId, { immediate: true });
-      }
-      // Refresh session list
-      if (currentConversation) {
-        api.conversations.sessions(currentConversation.conversation_id)
-          .then((s) => {
-            sessions = s;
-            syncActiveSessionAttention(currentConversation?.conversation_id, s);
-          })
-          .catch(() => {});
-      }
       return;
     }
 
     // Handle history_rebased: reload the same conversation in place.
     if (event.type === 'history_rebased') {
-      if (!chatV2OwnsCurrent) {
-        awaitingAssistantStart = false;
-        turnInProgress = false;
-        activeSessionLastSeq = 0;
-        olderMessagesCursor = null;
-        hasOlderMessages = false;
-        queuedCount = 0;
-        queuedMessages = [];
-        directQuestionSubmitting = false;
-        pendingDirectQuestion = null;
-        pendingCredentialRequest = null;
-        directQuestionPageIndex = 0;
-        directQuestionCollapsed = false;
-        escalationBusyCallId = null;
-        escalationResolutionPending = null;
-        setConversationTurnIndicator(currentConversation?.conversation_id, false);
-      } else {
-        scheduleChatV2CanonicalRecovery(currentId, { immediate: true });
-      }
       if (event.session_id) {
         syncConversationActiveSession(event.session_id);
       }
@@ -10410,7 +6119,6 @@ import X from 'lucide-svelte/icons/x';
         void reloadConversationSubloads(currentConversation.conversation_id, requestId, {
           reloadSessions: true,
           reloadHistory: true,
-          resubscribe: true,
         });
       }
       return;
@@ -10420,98 +6128,10 @@ import X from 'lucide-svelte/icons/x';
       if (currentId) {
         invalidateWorkScope(conversationTimelineScope(currentId).key, { reconnect: true });
       }
-      scheduleTreeRefresh();
       void resyncSidebarData('websocket-reconnect', { force: true });
-      if (chatV2OwnsCurrent) {
-        scheduleChatV2CanonicalRecovery(currentId, { immediate: true });
-      }
-      if (currentId) void drainChatV2Outbox(currentId);
-      const previousTurnInProgress = turnInProgress;
-      if (!chatV2OwnsCurrent) {
-        awaitingAssistantStart = false;
-        turnInProgress = event.has_active_turn ?? hasAnyActiveTurnTimelineItem();
-        setConversationTurnIndicator(currentConversation?.conversation_id, turnInProgress);
-      }
-      if (currentConversation) {
-        const shouldRefresh = shouldReconcileAfterReconnect({
-          remoteLastSeq: event.last_seq,
-          activeSessionLastSeq,
-          remoteHasActiveTurn: event.has_active_turn,
-          localTurnInProgress: previousTurnInProgress,
-        });
-        void refreshConversationView(shouldRefresh ? 'websocket-reconnect-gap' : 'websocket-reconnect');
-      }
+      // The conversation's timeline catches its history up after a reconnect; the page refreshes the rest.
+      if (currentConversation) void refreshConversationView('websocket-reconnect', { reloadHistory: false });
       return;
-    }
-
-    if (event.type === 'workflow_step_question' && event.notification_id) {
-      if (!event.task_id) {
-        if (locallySettledDirectQuestionIds.has(event.notification_id)) return;
-        if (currentId) beginPendingNotificationRefresh(currentId);
-        const nextQuestion = pendingDirectQuestionFromQuestionSet(
-          event.notification_id,
-          event.step_name,
-          event.questions,
-          event.context,
-          event,
-        );
-        nextQuestion.observedStateVersion = backendConversationState?.state_version ?? 0;
-        if (shouldResetPendingDirectQuestionForm(
-          pendingDirectQuestion?.notificationId,
-          nextQuestion.notificationId,
-        )) {
-          directQuestionAnswers = restoreDirectQuestionDraft(nextQuestion);
-          directQuestionPageIndex = 0;
-          directQuestionCollapsed = false;
-          clearDirectQuestionSubmission();
-          directQuestionAck = null;
-        }
-        pendingDirectQuestion = nextQuestion;
-        if (!chatV2OwnsCurrent) {
-          awaitingAssistantStart = false;
-          turnInProgress = false;
-          setConversationTurnIndicator(currentConversation?.conversation_id, false);
-        }
-      }
-    }
-
-    if (event.type === 'auth_challenge' && event.notification_id) {
-      if (!event.task_id) {
-        if (locallySettledDirectQuestionIds.has(event.notification_id)) return;
-        if (currentId) beginPendingNotificationRefresh(currentId);
-        const nextQuestion = pendingDirectQuestionFromAuthChallengeEvent(event);
-        if (!nextQuestion) return;
-        nextQuestion.observedStateVersion = backendConversationState?.state_version ?? 0;
-        if (shouldResetPendingDirectQuestionForm(
-          pendingDirectQuestion?.notificationId,
-          nextQuestion.notificationId,
-        )) {
-          directQuestionAnswers = restoreDirectQuestionDraft(nextQuestion);
-          directQuestionPageIndex = 0;
-          directQuestionCollapsed = false;
-          clearDirectQuestionSubmission();
-          directQuestionAck = null;
-        }
-        pendingDirectQuestion = nextQuestion;
-        if (!chatV2OwnsCurrent) {
-          awaitingAssistantStart = false;
-          turnInProgress = false;
-          setConversationTurnIndicator(currentConversation?.conversation_id, false);
-        }
-      }
-    }
-
-    if (event.type === 'credential_request' && event.notification_id) {
-      void refreshPendingDirectQuestion();
-    }
-
-    if (
-      (event.type === 'workflow_step_question_resolved' || event.type === 'auth_challenge_resolved')
-      && event.notification_id
-    ) {
-      if (currentId) beginPendingNotificationRefresh(currentId);
-      markDirectQuestionSettledAuthoritatively(event.notification_id);
-      settleDirectQuestionLocally(event.notification_id);
     }
 
     if (
@@ -10531,18 +6151,7 @@ import X from 'lucide-svelte/icons/x';
       patchConversationInList(currentConversation.conversation_id, { context });
     }
 
-    if (event.type === 'credential_request_resolved') {
-      if (pendingCredentialRequest && event.notification_id === pendingCredentialRequest.notification_id) {
-        pendingCredentialRequest = null;
-      }
-      void refreshPendingDirectQuestion();
-    }
-
-    // Chat v2 owns the canonical timeline for every conversation. The legacy
-    // per-event applyEvent path has been removed; canonical content arrives via
-    // chat_v2_frame (handled by applyChatV2Frame) and snapshots.
     scheduleCurrentConversationViewSave();
-    // No longer polling for escalations — they arrive via push events
   }
 
   async function loadProjects(): Promise<void> {
@@ -10672,7 +6281,11 @@ import X from 'lucide-svelte/icons/x';
         }
       });
       mergeConversationList([conversation]);
-      composer = `Continuing from the shared conversation "${conversationTitle(source)}" by ${source.user_email} (/chat/${source.conversation_id}). `;
+      // The new chat's composer opens with this text as its draft.
+      conversationComposer().update(conversation.conversation_id, {
+        ...emptyComposerInput(),
+        text: `Continuing from the shared conversation "${conversationTitle(source)}" by ${source.user_email} (/chat/${source.conversation_id}). `,
+      });
       await goto(conversationUrl(conversation.conversation_id));
     } catch (caughtError) {
       addToast(asApiError(caughtError).message, 'error', 4_000, 'Unable to continue');
@@ -10685,186 +6298,6 @@ import X from 'lucide-svelte/icons/x';
     persistSelectedAgent();
     resetConversationSearchResults();
     await loadConversationPage(true);
-  }
-
-  provideChatNavigation(
-    () => childView ? childViewScope(childView) : conversationTimelineScope(currentConversation?.conversation_id ?? routeConversationId),
-    handleViewSession,
-  );
-
-  let childNavigationGeneration = 0;
-  async function handleViewSession(sessionId: string, selectedNode?: WorkstreamRef): Promise<void> {
-    if (!currentConversation) return;
-    const generation = ++childNavigationGeneration;
-    const sourceConversationId = currentConversation.conversation_id;
-    const sourceView = childView;
-    const nodes = scopedRootActivityOverview?.workstreams ?? [];
-    let node = selectedNode
-      ?? workstreamForSession(nodes, sessionId)
-      ?? fallbackWorkstream(
-        sessionId,
-        treeRootConversationId ?? currentConversation.conversation_id,
-        currentConversationWork,
-      );
-    if (!node.conversation_id) {
-      try {
-        const resolved = await resolveChildWorkstreamIdentity(
-          node, (id) => focusedSessionIdentityLoader.resolve(id),
-        );
-        if (
-          generation !== childNavigationGeneration
-          || currentConversation?.conversation_id !== sourceConversationId
-          || childView !== sourceView
-        ) return;
-        if (!resolved) return;
-        node = resolved;
-      } catch (caughtError) {
-        if (generation === childNavigationGeneration && currentConversation?.conversation_id === sourceConversationId) {
-          addToast(asApiError(caughtError).message, 'error', 4000, 'Unable to open session');
-        }
-        return;
-      }
-    }
-    const navigation = treeSessionNavigation(inspectorPresentation);
-    if (navigation.closeInspectorOverlay && headerInfoOpen) {
-      closeHeaderInfo(false);
-    }
-    if (node.key === node.root_key) {
-      closeSubSessionPanel();
-      return;
-    }
-    // Drop only the session being left, not the whole set: other children
-    // may still be genuinely active. The departed session stops receiving
-    // live onRuntimeActiveChange updates once its ChildChatView unmounts, so
-    // its stale entry (if any) must not linger and keep forcing it "Running"
-    // forever; its coarse `activity_state`/`status` from the periodically
-    // refreshed activity overview remains authoritative afterward.
-    const leavingSessionId = childView?.sessionId;
-    if (leavingSessionId && leavingSessionId !== sessionId) {
-      const next = new Set(runtimeActiveChildSessionIds);
-      next.delete(leavingSessionId);
-      runtimeActiveChildSessionIds = next;
-    }
-    const nextChildView = childViewForWorkstream(node, treeRootConversationId ?? currentConversation.conversation_id);
-    const canonicalSessionId = nextChildView.sessionId;
-    const traversal = traverseInspectorSession({
-      drawerOpen: conversationInfoDrawer.open,
-      activeTab: conversationInfoDrawer.tab,
-      presentation: inspectorPresentation,
-      focusedSessionId,
-      middleSessionId: childView?.sessionId ?? null,
-      workSessionId: focusedSessionId,
-    }, canonicalSessionId);
-    if (!childView) {
-      parentSurfaceScrollTop = timelineEl?.scrollTop ?? 0;
-      parentSurfaceAnchor = captureTimelineAnchor();
-    }
-    childView = nextChildView;
-    selectedChildWorkstream = node;
-    childManagedConversation = null;
-    childManagedError = '';
-    if (nextChildView.kind === 'managed') {
-      const requestedConversationId = nextChildView.conversationId;
-      void api.conversations.detail(requestedConversationId, { includeState: false })
-        .then((conversation) => {
-          if (childView?.kind === 'managed' && childView.conversationId === requestedConversationId) {
-            childManagedConversation = conversation;
-          }
-        })
-        .catch((caughtError) => {
-          if (childView?.kind === 'managed' && childView.conversationId === requestedConversationId) {
-            childManagedError = asApiError(caughtError).message;
-          }
-        });
-    }
-    focusInspectorSession(traversal.focusedSessionId!, childViewScope(nextChildView));
-    if (headerInfoMode === 'session') void tick().then(loadSessionInfo);
-  }
-
-  function navigateToStructuralParent(): void {
-    childNavigationGeneration += 1;
-    if (childView) {
-      const parentView = parentChildView(scopedRootActivityOverview?.workstreams ?? [], childView);
-      if (parentView) {
-        const parentNode = childViewWorkstream(scopedRootActivityOverview?.workstreams ?? [], parentView);
-        if (parentNode) {
-          handleViewSession(parentView.sessionId, parentNode);
-          return;
-        }
-      }
-    }
-    const currentSessionId = focusedSessionId ?? childView?.sessionId ?? null;
-    const parentSessionId = structuralParentSessionId(
-      scopedRootActivityOverview?.workstreams ?? [],
-      currentSessionId,
-    );
-    if (parentSessionId) {
-      handleViewSession(parentSessionId);
-      return;
-    }
-    backChildViewToRoot(cancelActivityOverviewLoad, () => {
-      focusedSessionId = null;
-      childView = null;
-      selectedChildWorkstream = null;
-      activityOverview = rootActivityOverview;
-      const conversationId = currentConversation?.conversation_id;
-      const activeSessionId = currentConversation?.active_session_id;
-      sessionInfo = conversationId && activeSessionId ? getSessionInfo(conversationId, activeSessionId) : null;
-      applyCachedSessionDiagnostics(activeSessionId ?? null, sessionInfo);
-    });
-  }
-
-  function closeSubSessionPanel(): void {
-    childNavigationGeneration += 1;
-    closeChildViewToRoot(cancelActivityOverviewLoad, () => {
-      // Closing the sub-session panel returns to the root tree, where other
-      // children may still be genuinely running; drop only the departed
-      // child's entry (its ChildChatView unmounts and stops reporting live
-      // updates), never the whole runtime-active set.
-      if (childView?.sessionId) {
-        const next = new Set(runtimeActiveChildSessionIds);
-        next.delete(childView.sessionId);
-        runtimeActiveChildSessionIds = next;
-      }
-      childView = null;
-      selectedChildWorkstream = null;
-      childManagedConversation = null;
-      childManagedError = '';
-      focusedSessionId = null;
-      focusedSessionIdentityLoader.cancel();
-      explicitFocusedIdentity = null;
-      activityOverview = rootActivityOverview;
-    });
-  }
-
-  let childManagedSelectionGeneration = 0;
-  $effect(() => {
-    childView?.sessionId;
-    childView?.conversationId;
-    childManagedSelectionGeneration += 1;
-    childManagedBusy = null;
-  });
-
-  async function runChildManagedAction(
-    action: 'stop' | 'send' | 'take-control' | 'close',
-    payload?: Record<string, unknown>,
-  ): Promise<void> {
-    if (!childManagedConversation || childManagedBusy) return;
-    childManagedBusy = action;
-    childManagedError = '';
-    const conversationId = childManagedConversation.conversation_id;
-    const generation = childManagedSelectionGeneration;
-    try {
-      const result = await performManagedAction(childManagedConversation, action, payload);
-      if (generation !== childManagedSelectionGeneration || childManagedConversation?.conversation_id !== conversationId) return;
-      if (result) childManagedConversation = result.conversation;
-      scheduleTreeRefresh();
-      if (result?.followUpConversationId) await goto(conversationUrl(result.followUpConversationId));
-    } catch (caughtError) {
-      if (generation === childManagedSelectionGeneration && childManagedConversation?.conversation_id === conversationId) childManagedError = asApiError(caughtError).message;
-    } finally {
-      if (generation === childManagedSelectionGeneration && childManagedConversation?.conversation_id === conversationId) childManagedBusy = null;
-    }
   }
 
   $effect(() => {
@@ -10887,81 +6320,12 @@ import X from 'lucide-svelte/icons/x';
   });
 
   $effect(() => {
-    if ((!timelineEl && !timelineContentEl && !footerChromeEl) || typeof ResizeObserver === 'undefined') {
-      return;
-    }
-    // Track scroll dimensions so no-op refreshes do not produce spurious
-    // bottom re-pins. Include clientHeight: composer/footer growth can shrink
-    // the timeline viewport without changing scrollHeight, and a pinned tail
-    // should stay pinned through that layout change.
-    let lastDimensions = {
-      scrollHeight: timelineEl?.scrollHeight ?? 0,
-      clientHeight: timelineEl?.clientHeight ?? 0,
-    };
-    const observer = new ResizeObserver(() => {
-      const currentDimensions = {
-        scrollHeight: timelineEl?.scrollHeight ?? 0,
-        clientHeight: timelineEl?.clientHeight ?? 0,
-      };
-      if (!chatScrollDimensionsChanged(lastDimensions, currentDimensions)) {
-        return;
-      }
-      lastDimensions = currentDimensions;
-      if (timelineEl && timelineInitialPositionSettled && userScrolledUp && !timelineWindowPending
-        && !childView && timelineReadingPosition) {
-        // Markdown, disclosure and media layout can settle after the window's
-        // DOM commit. The same canonical anchor owns that later resize too.
-        if (Math.abs(timelineEl.scrollTop - timelineReadingPosition.scrollTop) < 1) {
-          restoreTimelineAnchor(timelineReadingPosition);
-        } else {
-          // Input during the programmatic-scroll guard supersedes our saved
-          // position; do not rewind that gesture when late content resizes.
-          timelineReadingPosition = captureTimelineAnchor();
-        }
-      }
-      // Re-pin iff the user is pinned to the tail. tailPinned is always kept
-      // in sync with !userScrolledUp (single source of truth), so this is
-      // equivalent to: if (!userScrolledUp || bottomScrollPending) re-pin.
-      if (
-        timelineInitialPositionSettled
-        && shouldPreserveLiveTailOnResize({ tailPinned, autoScrollPending: bottomScrollPending })
-      ) {
-        scheduleScrollToBottom(false, 2);
-      }
-      if (timelineInitialPositionSettled) scheduleTimelineViewportFill();
-    });
-    if (timelineEl) {
-      observer.observe(timelineEl);
-    }
-    if (timelineContentEl) {
-      observer.observe(timelineContentEl);
-    }
-    if (footerChromeEl) {
-      observer.observe(footerChromeEl);
-    }
-    return () => observer.disconnect();
-  });
-
-  $effect(() => {
-    currentConversation?.conversation_id;
-    conversationSubloadsLoading;
-    displayedTimeline.length;
-    visibleStartIndex;
-    visibleEndIndex;
-    hasOlderMessages;
-    loadingOlderMessages;
-
-    if (!currentConversation || conversationSubloadsLoading || !timelineInitialPositionSettled) return;
-    scheduleTimelineViewportFill();
-  });
-
-  $effect(() => {
     const latestTodos = selectLatestTodoState(chatV2Store.visibleItems, currentConversation?.context?.type === 'web');
     if (latestTodos.length > 0) {
       retainedChatTodos = latestTodos;
       return;
     }
-    if (!turnInProgress && pendingDirectQuestion === null && !directQuestionSubmitting) {
+    if (!turnInProgress && !hasVisiblePending) {
       retainedChatTodos = [];
     }
   });
@@ -10999,43 +6363,8 @@ import X from 'lucide-svelte/icons/x';
   });
 
   $effect(() => {
-    const handleKeydown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && chatSearchOpen) {
-        event.preventDefault();
-        closeChatSearch();
-      }
-    };
-    window.addEventListener('keydown', handleKeydown);
-    return () => window.removeEventListener('keydown', handleKeydown);
-  });
-
-  $effect(() => {
     if (conversationSearchSubmitted && conversationSearch.trim() !== conversationSearchSubmitted) {
       resetConversationSearchResults();
-    }
-  });
-
-  $effect(() => {
-    syncSeededSearchFromUrl();
-  });
-
-  $effect(() => {
-    if (findOnlySearchConversationId === currentConversation?.conversation_id || !chatSearchOpen || seededChatSearchRan || !chatSearchQuery.trim() || !currentConversation) {
-      return;
-    }
-    if (conversationSubloadsLoading) return;
-    seededChatSearchRan = true;
-    void runChatSearch();
-  });
-
-  $effect(() => {
-    const conversationId = currentConversation?.conversation_id ?? '';
-    if (findOnlySearchConversationId === conversationId || !chatSearchOpen || !chatSearchQuery.trim() || !conversationId) return;
-    if (conversationSubloadsLoading) return;
-    if (lastChatSearchConversationId && conversationId !== lastChatSearchConversationId) {
-      chatSearchResults = [];
-      chatSearchSelectedIndex = 0;
-      void runChatSearch();
     }
   });
 
@@ -11051,7 +6380,7 @@ import X from 'lucide-svelte/icons/x';
   });
   let visibleConversationSections = $derived.by(() => groupConversationsByActivity(visibleConversationList, historySectionNow));
   let visibleConversationLanes = $derived.by(() =>
-    partitionSidebarConversationLanes(visibleConversationList, backgroundWork.items)
+    partitionSidebarConversationLanes(visibleConversationList, chatWorkItems)
   );
   let visibleHistorySections = $derived.by(() => groupConversationsByActivity(
     visibleConversationLanes.recent,
@@ -11204,18 +6533,11 @@ import X from 'lucide-svelte/icons/x';
   let renderableVisibleItems = $derived(
     allRenderableVisibleItems.filter((item) => !isPinnedTransientNotice(item))
   );
-  let displayedTimeline = $derived.by<ChatV2TimelineItem[]>(() => {
-    const end = timelineWindowEndIndex(renderableVisibleItems.length);
-    const start = Math.min(Math.max(0, visibleStartIndex), end);
-    return renderableVisibleItems.slice(start, end);
-  });
-  let displayedTimelineHasStreaming = $derived(displayedTimeline.some((item) => isInlineLiveChatV2Item(item)));
   const failedTurnRecovery = $derived.by(() =>
     currentConversation
       && !turnInProgress
       && !awaitingAssistantStart
-      && !pendingDirectQuestion
-      && !directQuestionSubmitting
+      && !hasVisiblePending
       && !isReadOnly(currentConversation)
       ? selectFailedTurnRecovery(chatV2Store.visibleItems, chatV2Store.snapshot.runtime, {
           suppressedTurnId: suppressedRecoverableTurnId,
@@ -11235,114 +6557,8 @@ import X from 'lucide-svelte/icons/x';
       lastRecoverableMessage = '';
     }
   });
-  let chatSearchMatchedMessageIds = $derived.by(() => new Set(chatSearchResults.map((result) => result.targetId)));
-  let selectedChatSearchTargetId = $derived(chatSearchResults[chatSearchSelectedIndex]?.targetId ?? null);
-
-  // Sync composer draft with the active conversation. On conversation
-  // switch, save the current draft under the previous key and hydrate
-  // the new one. Runs before the composer-watching effect thanks to
-  // declaration order.
-  $effect(() => {
-    const id = currentConversation?.conversation_id;
-    const nextKey = id ? DRAFT_PREFIX + id : null;
-    const generation = conversationLoadRequestId;
-    if (nextKey === currentDraftKey && generation === composerHydratedGeneration) return;
-    if (currentDraftKey) writeDraft(currentDraftKey, composer);
-    if (draftSaveTimer !== null) window.clearTimeout(draftSaveTimer);
-    draftSaveTimer = null;
-    composerHydratedGeneration = generation;
-    composerLegacyRecovery = true;
-    composerRecoveryScope = null;
-    composerLegacyCandidates = [];
-    composer = '';
-    composerAttachments = [];
-    composerInputMode = null;
-    includedFeedback = null;
-    composerInputRevision = crypto.randomUUID();
-    composerRevision++;
-    if (composerElement) composerElement.value = '';
-    let hydrated;
-    try { hydrated = id ? liveComposer?.hydrate(id) ?? hydrateComposer(composerDrafts, id) : { input: emptyComposerInput(), legacy: [] }; }
-    catch (caught) {
-      error = caught instanceof Error ? caught.message : 'Draft recovery failed';
-      currentDraftKey = nextKey;
-      return;
-    }
-    const loaded = hydrated.input.text;
-    composerAttachments = hydrated.input.attachments;
-    // Restored chips may belong to an upload this page no longer holds.
-    void attachmentUploads.recover(hydrated.input.attachments).catch(() => undefined);
-    composerInputRevision = hydrated.input.input_revision;
-    composerInputMode = hydrated.input.chat_mode;
-    includedFeedback = hydrated.input.feedback ?? null;
-    composerLegacyCandidates = hydrated.legacy;
-    composerRecoveryScope = id ? { conversationId: id, generation,
-      lease: documentCoordination().capture(), candidates: composerLegacyCandidates } : null;
-    composerLegacyRecovery = hydrated.legacy.length > 0;
-    if (composer !== loaded) {
-      composer = loaded;
-      // The textarea height is set imperatively from its content. Swap the
-      // native value too (as send does) and re-measure after the flush, so a
-      // tall unsent draft from the previous conversation does not leave the
-      // composer expanded.
-      if (composerElement) composerElement.value = loaded;
-      void tick().then(syncComposerHeight);
-    }
-    currentDraftKey = nextKey;
-  });
-
-  $effect(() => {
-    const key = currentDraftKey;
-    // Failed or unresolved recovery must not subscribe through an obsolete owner.
-    if (!key || !liveComposer || composerLegacyRecovery) return;
-    return untrack(() => liveComposer.subscribe(key.slice(DRAFT_PREFIX.length), (input) => {
-      if (composerInputRevision === input.input_revision && sameSubmissionInput(compositeComposerInput(), input)) return;
-      composer = input.text; composerAttachments = input.attachments; composerInputMode = input.chat_mode;
-      includedFeedback = input.feedback ?? null;
-      composerInputRevision = input.input_revision; composerRevision++;
-      composerLegacyRecovery = false; composerLegacyCandidates = [];
-      void tick().then(syncComposerHeight);
-    }));
-  });
-
-  // Comment inclusion changes only the feedback field; typed text stays as it is.
-  $effect(() => {
-    const key = currentDraftKey;
-    if (!key) return;
-    const id = key.slice(DRAFT_PREFIX.length);
-    const apply = (event: Event) => {
-      const detail = (event as CustomEvent<ComposerFeedbackDetail>).detail;
-      if (detail.conversationId !== id || composerLegacyRecovery) return;
-      event.preventDefault();
-      if (detail.expected !== undefined && includedFeedback?.creation_key !== detail.expected) return;
-      includedFeedback = detail.feedback;
-      editComposerInput();
-    };
-    window.addEventListener(COMPOSER_FEEDBACK_EVENT, apply);
-    return () => window.removeEventListener(COMPOSER_FEEDBACK_EVENT, apply);
-  });
-
-  // Publish complete input immediately so other views cannot autosave a stale
-  // snapshot during a debounce window. The conversation owner serializes writes.
-  $effect(() => {
-    const key = currentDraftKey;
-    const captured = compositeComposerInput();
-    if (!key) return;
-    if (typeof window === 'undefined') return;
-    if (!composerLegacyRecovery) untrack(() => liveComposer?.update(key.slice(DRAFT_PREFIX.length), captured));
-  });
-
-  $effect(() => {
-    if (!composerLegacyRecovery) return;
-    // Recovery edits are deliberately kept out of the normal autosave path.
-    const blockReload = (event: Event) => event.preventDefault();
-    window.addEventListener('cognis:before-chunk-reload', blockReload);
-    return () => window.removeEventListener('cognis:before-chunk-reload', blockReload);
-  });
 
   onMount(() => {
-    // Load the advertised upload limits before the first pick needs them.
-    void attachmentUploads.limits();
     browserVisible = document.visibilityState === 'visible' && hostAllowsObservation();
     const handleTaskControlEscape = (event: KeyboardEvent): void => {
       if (!isTaskControlMode || event.key !== 'Escape') return;
@@ -11355,7 +6571,6 @@ import X from 'lucide-svelte/icons/x';
     selectedProjectId = window.localStorage.getItem(CHAT_STORAGE_KEYS.selectedProject) ?? '';
     void loadProjects();
     restoreSelectedChannel();
-    restoreChatSidebarState();
     conversationFiltersOpen = initialConversationFiltersOpen(window.innerWidth);
     mobileListOpen = !conversationIdFromRoute();
     unsubscribeWs = wsClient.subscribe(handleSocketEvent);
@@ -11365,35 +6580,34 @@ import X from 'lucide-svelte/icons/x';
       if (!document.hidden) {
         resumeControllerRecoveryIfPending();
         void refreshConversationView('visibility');
-        scheduleTreeRefresh();
-        if (currentConversation) void drainChatV2Outbox(currentConversation.conversation_id);
-        void refreshPendingNotifications();
+        drainShownConversation();
+        void pendingModel?.refresh();
         // Give the sidebar refresh a moment, then catch up running turns.
         window.setTimeout(preloadActiveConversations, 1_500);
       } else {
-        flushPendingDraft();
+        void conversationComposer().flush();
         saveCurrentConversationView();
         flushSidebarDeviceCopies();
       }
     };
     pageHideHandler = () => {
-      flushPendingDraft();
+      void conversationComposer().flush();
       flushSidebarDeviceCopies();
     };
     focusHandler = () => {
       syncServiceWorkerActiveConversation();
       void refreshConversationView('focus');
-      if (currentConversation) void drainChatV2Outbox(currentConversation.conversation_id);
+      drainShownConversation();
     };
     pageShowHandler = (event: PageTransitionEvent) => {
       if (event.persisted) void resyncSidebarData('pageshow-bfcache', { force: true });
       void refreshConversationView('pageshow');
-      if (currentConversation) void drainChatV2Outbox(currentConversation.conversation_id);
+      drainShownConversation();
     };
     onlineHandler = () => {
       void resyncSidebarData('online');
       void refreshConversationView('online');
-      if (currentConversation) void drainChatV2Outbox(currentConversation.conversation_id);
+      drainShownConversation();
     };
     document.addEventListener('visibilitychange', visibilityHandler);
     window.addEventListener('focus', focusHandler);
@@ -11402,13 +6616,12 @@ import X from 'lucide-svelte/icons/x';
     window.addEventListener('pagehide', pageHideHandler);
     // Keep files still referenced by queued messages or by compact-chat
     // composer drafts (see chat-v2/unsent-recovery.ts).
-    void chatV2Outbox.list()
+    void createIndexedDbChatV2Outbox().list()
       .then((entries) => attachmentUploads.prune([
         ...entries.map((entry) => entry.attachments ?? []),
-         ...allDraftAttachmentLists(composerDrafts),
+        ...allDraftAttachmentLists(conversationComposer().drafts),
       ]))
       .catch(() => undefined);
-    startNotificationRefreshPolling();
     staleRuntimeGuardTimer = window.setInterval(() => {
       if (!currentConversation || document.hidden) return;
       const hasActiveWork = turnInProgress || hasAnyActiveTurnTimelineItem();
@@ -11461,7 +6674,7 @@ import X from 'lucide-svelte/icons/x';
         conversationFiltersOpen = false;
         mobileListOpen = true;
       } else {
-        scrollToBottom(true);
+        timelineSurface?.scrollToBottom(true);
       }
     });
 
@@ -11474,20 +6687,11 @@ import X from 'lucide-svelte/icons/x';
       stopInitialLoadTimeout();
       unsubscribeWs?.();
       unsubTabReset();
-      if (draftSaveTimer !== null) {
-        window.clearTimeout(draftSaveTimer);
-        draftSaveTimer = null;
-      }
       if (conversationViewSaveTimer !== null) {
         window.clearTimeout(conversationViewSaveTimer);
         conversationViewSaveTimer = null;
       }
-      // Flush a final draft write on unmount so the sessionStorage
-      // value reflects the last in-memory state.
-      if (currentDraftKey) writeDraft(currentDraftKey, composer);
       flushSidebarDeviceCopies();
-      stopEscalationCountdown();
-      stopNotificationRefreshPolling();
       stopHistorySectionDayTimer();
       if (visibilityHandler) {
         document.removeEventListener('visibilitychange', visibilityHandler);
@@ -11519,10 +6723,6 @@ import X from 'lucide-svelte/icons/x';
       }
       chatV2CanonicalRecoveryTimers.clear();
       chatV2CanonicalRecoveryCoalescer.clear();
-      chatV2Lifecycle.release();
-      if (activeConversationId) {
-        wsClient.unsubscribeConversation(activeConversationId);
-      }
       syncServiceWorkerActiveConversation(false);
     };
   });
@@ -11670,9 +6870,9 @@ import X from 'lucide-svelte/icons/x';
       data-find-scope
       aria-label="Conversation list"
       aria-modal={mobileListOpen ? 'true' : undefined}
-      class={`chat-history-sidebar fixed left-3 right-3 top-[calc(1rem+var(--app-safe-area-top))] bottom-3 z-40 flex max-w-[22rem] min-h-0 flex-col rounded-[1.75rem] border border-separator bg-chrome/95 shadow-card backdrop-blur transition-transform duration-200 ease-out lg:static lg:right-auto lg:max-w-none lg:translate-x-0 lg:rounded-none lg:border-0 lg:border-r lg:border-separator lg:bg-transparent lg:shadow-none lg:backdrop-blur-0 ${chatSidebarCollapsed ? 'lg:hidden' : 'lg:flex'} ${mobileListOpen || !currentConversation ? 'translate-x-0' : '-translate-x-[120%] pointer-events-none lg:pointer-events-auto'}`}
+      class={`chat-history-sidebar fixed left-3 right-3 top-[calc(1rem+var(--app-safe-area-top))] bottom-3 z-40 flex max-w-[22rem] min-h-0 flex-col rounded-[1.75rem] border border-separator bg-chrome/95 shadow-card backdrop-blur transition-transform duration-200 ease-out lg:static lg:right-auto lg:max-w-none lg:translate-x-0 lg:rounded-none lg:border-0 lg:border-r lg:border-separator lg:bg-transparent lg:shadow-none lg:backdrop-blur-0 ${chatSidebarCollapsed ? 'lg:hidden' : 'lg:flex'} ${mobileListOpen || conversationListIsPage ? 'translate-x-0' : '-translate-x-[120%] pointer-events-none lg:pointer-events-auto'}`}
       style:--chat-sidebar-width={`${chatSidebarWidth}px`}
-      inert={(!mobileListOpen && Boolean(currentConversation) && isMobileViewport()) || undefined}
+      inert={(!mobileListOpen && !conversationListIsPage && isMobileViewport()) || undefined}
       role={mobileListOpen ? 'dialog' : undefined}
     >
       <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
@@ -11729,7 +6929,7 @@ import X from 'lucide-svelte/icons/x';
                 aria-label="Refresh conversation history"
               ><RefreshCw class={`h-4 w-4 ${conversationListRefreshing ? 'animate-spin' : ''}`} /></button>
             </Tooltip>
-            <Tooltip placement="bottom" text="New conversation" showOnTouch={false}>
+            <Tooltip placement="bottom" text={`New conversation (${quickChatShortcutLabel()})`} showOnTouch={false}>
               <button
                  class="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-accent bg-accent-subtle text-accent transition hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas disabled:cursor-not-allowed disabled:bg-raised disabled:text-quiet"
                 disabled={newChatCreating}
@@ -11924,7 +7124,7 @@ import X from 'lucide-svelte/icons/x';
                    {@const avatarState = conversationActivityState(conversation, {
                      open: isActive,
                      runtimeActive: inProgress,
-                     backgroundWork: backgroundWork.items,
+                     backgroundWork: chatWorkItems,
                    })}
                 {@const showAttentionDot = conversationShowsAttentionDot(conversation, isActive, inProgress)}
                 {@const attentionDescription = conversationAttentionDescription(conversation)}
@@ -12077,7 +7277,7 @@ import X from 'lucide-svelte/icons/x';
                       href={conversationUrl(conversation.conversation_id)}
                       agentName={agent?.display_name ?? agent?.name ?? conversation.agent_id}
                       agentAvatarUrl={agent?.avatar_url ?? null}
-                      avatarState={conversationActivityState(conversation, { open: isActive, runtimeActive: inProgress, backgroundWork: backgroundWork.items })}
+                      avatarState={conversationActivityState(conversation, { open: isActive, runtimeActive: inProgress, backgroundWork: chatWorkItems })}
                       active={isActive}
                       unread={conversation.has_unread && !isActive}
                       dense={$userPreferences.display.conversation_sidebar_dense}
@@ -12113,7 +7313,7 @@ import X from 'lucide-svelte/icons/x';
                       href={conversationUrl(conversation.conversation_id)}
                       agentName={agent?.display_name ?? agent?.name ?? conversation.agent_id}
                       agentAvatarUrl={agent?.avatar_url ?? null}
-                      avatarState={conversationActivityState(conversation, { open: isActive, runtimeActive: inProgress, backgroundWork: backgroundWork.items })}
+                      avatarState={conversationActivityState(conversation, { open: isActive, runtimeActive: inProgress, backgroundWork: chatWorkItems })}
                       active={isActive}
                       unread={conversation.has_unread && !isActive}
                       dense={$userPreferences.display.conversation_sidebar_dense}
@@ -12150,7 +7350,7 @@ import X from 'lucide-svelte/icons/x';
                     href={conversationUrl(conversation.conversation_id)}
                     agentName={agent?.display_name ?? agent?.name ?? conversation.agent_id}
                     agentAvatarUrl={agent?.avatar_url ?? null}
-                    avatarState={conversationActivityState(conversation, { open: isActive, runtimeActive: inProgress, backgroundWork: backgroundWork.items })}
+                    avatarState={conversationActivityState(conversation, { open: isActive, runtimeActive: inProgress, backgroundWork: chatWorkItems })}
                     active={isActive}
                     unread={conversation.has_unread && !isActive}
                     dense={$userPreferences.display.conversation_sidebar_dense}
@@ -12193,13 +7393,18 @@ import X from 'lucide-svelte/icons/x';
 
     </aside>
     {#if selectedSidebarAttentionId}
-      <AttentionActionDialog
-        actionId={selectedSidebarAttentionId}
-        title={selectedSidebarAttentionTitle}
-        onClose={closeSidebarAttention}
-        onSettled={sidebarAttentionSettled}
-        onUnavailable={sidebarAttentionUnavailable}
-      />
+      {@const attentionId = selectedSidebarAttentionId}
+      <DeferredView load={loadAttentionActionDialog} label="Loading action…" overlay onCancel={closeSidebarAttention}>
+        {#snippet children(AttentionActionDialog)}
+          <AttentionActionDialog
+            actionId={attentionId}
+            title={selectedSidebarAttentionTitle}
+            onClose={closeSidebarAttention}
+            onSettled={sidebarAttentionSettled}
+            onUnavailable={sidebarAttentionUnavailable}
+          />
+        {/snippet}
+      </DeferredView>
     {/if}
     {/if}
 
@@ -12216,10 +7421,16 @@ import X from 'lucide-svelte/icons/x';
       data-testid="chat-main" data-find-container
       inert={(mobileListOpen && !isWindowMode && isMobileViewport()) || undefined}
       use:keyboardAvoidance
-      ondragenter={handleDragEnter}
-      ondragleave={handleDragLeave}
-      ondragover={handleDragOver}
-      ondrop={(event) => void handleDrop(event)}
+      ondragenter={(event) => { event.preventDefault(); dragDepth += 1; }}
+      ondragleave={(event) => { event.preventDefault(); dragDepth = Math.max(0, dragDepth - 1); }}
+      ondragover={(event) => event.preventDefault()}
+      ondrop={(event) => {
+        event.preventDefault();
+        dragDepth = 0;
+        // Dropped files join the shared composer's attachments.
+        const files = event.dataTransfer?.files;
+        if (files?.length) pageComposer?.addFiles(Array.from(files));
+      }}
     >
       {#if appContactBindingId(currentConversation)}
         {#key currentConversation?.conversation_id}
@@ -12237,7 +7448,7 @@ import X from 'lucide-svelte/icons/x';
       {#if switchingConversation}
         <div class="pointer-events-none absolute inset-0 z-20 bg-canvas/35 backdrop-blur-[1px]"></div>
       {/if}
-      {#if showDropZone}
+      {#if dragDepth > 0 && pageComposer}
         <div class="pointer-events-none absolute inset-0 z-50 flex items-center justify-center rounded-3xl border-2 border-dashed border-accent bg-accent-subtle backdrop-blur-sm">
           <div class="rounded-2xl bg-elevated/90 px-6 py-4 text-center">
             <p class="text-lg font-medium text-accent">Drop files here to attach</p>
@@ -12245,7 +7456,7 @@ import X from 'lucide-svelte/icons/x';
           </div>
         </div>
       {/if}
-      {#if !childView}
+      {#if !navigation.selected}
       <!-- Shared CSS assigns status clearance to this header in mobile standalone
            mode and to the route frame otherwise. -->
       <div
@@ -12285,19 +7496,34 @@ import X from 'lucide-svelte/icons/x';
                     aria-label="Navigation" title="Navigation" onclick={requestOpenMobileNav}>
                     <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
                   </button>
+                  {#if $documentReturn}
+                  <!-- Opened from another page (the dashboard on a phone): back returns there. -->
+                  <Button variant="ghost" size="icon" class="h-11 w-10 shrink-0 text-muted" data-testid="chat-return"
+                    aria-label={`Back to ${documentReturnLabel($documentReturn.href)}`} title={`Back to ${documentReturnLabel($documentReturn.href)}`} onclick={leaveChat}>
+                    <ArrowLeft class="h-4 w-4" />
+                  </Button>
+                  {:else}
                   <button type="button" aria-label="Open conversations" class="flex h-11 w-10 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-surface-hover hover:text-foreground" onclick={openMobileList}>
                     <ArrowLeft class="h-4 w-4" />
                   </button>
+                  {/if}
                 {/if}
               </div>
               <!-- Editable title -->
               {#if editingTitle}
                 <!-- svelte-ignore a11y_autofocus -->
-                <div class="flex min-w-0 flex-1 items-center gap-1.5">
+                <div class="flex min-w-0 flex-1 items-center gap-1.5" onfocusout={handleTitleFocusOut}>
+                  {#if currentConversation && !isAgentDirectConversation(currentConversation)}
+                    <ConversationIconButton
+                      icon={currentConversation.icon ?? null}
+                      title={editTitleValue || currentConversation.title}
+                      onOpenChange={(open) => { titleIconPickerOpen = open; }}
+                      onChange={saveIcon}
+                    />
+                  {/if}
                   <input
                     class="min-w-0 flex-1 rounded-lg border border-accent bg-surface px-2 py-1 text-lg font-semibold text-strong focus:outline-none focus:ring-1 focus:ring-accent sm:text-xl"
                     bind:value={editTitleValue}
-                    onblur={handleTitleBlur}
                     onkeydown={handleTitleKeydown}
                     autofocus
                   />
@@ -12316,7 +7542,10 @@ import X from 'lucide-svelte/icons/x';
               {:else}
                 <div class="flex min-w-0 flex-1 flex-col justify-center">
                   <!-- The conversation title is the page heading. -->
-                  <h1 class="flex min-w-0">
+                  <h1 class="flex min-w-0 items-center gap-1.5">
+                  {#if currentConversation && !isAgentDirectConversation(currentConversation)}
+                    <TopicIcon icon={currentConversation.icon} title={currentConversation.title} />
+                  {/if}
                   <button
                     class="min-w-0 truncate text-left text-[15px] font-semibold leading-5 text-strong transition hover:text-accent sm:text-lg sm:leading-6"
                     onclick={startEditTitle}
@@ -12336,9 +7565,7 @@ import X from 'lucide-svelte/icons/x';
                       {mobileConversationStatusLabel(
                         currentConversation.status,
                         turnInProgress,
-                        pendingDirectQuestionVisible
-                          || Boolean(pendingCredentialRequest)
-                          || managedEscalationPending(escalations, selectedManagedChildConversationId),
+                        hasVisiblePending,
                       )}
                     </span>
                   {/if}
@@ -12368,15 +7595,9 @@ import X from 'lucide-svelte/icons/x';
           <div data-find-actions class="flex shrink-0 items-center gap-0 sm:items-start sm:gap-2" data-testid="chat-header-controls"
             use:findTarget={{
               primary: true, enabled: !!currentConversation, identity: () => currentConversation?.conversation_id,
-              open: async () => {
-                if (!chatSearchOpen) {
-                  chatSearchOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-                  findOnlySearchConversationId = currentConversation?.conversation_id ?? null;
-                }
-                chatSearchOpen = true; await tick(); return chatSearchInput;
-              },
+              open: async () => await timelineSurface?.openFind() ?? null,
             }}>
-            {#if !isTaskControlMode}<div class="hidden sm:block"><PinConversationButton conversation={currentConversation} /></div>{/if}
+            {#if !isTaskControlMode}<div class="hidden sm:block"><KeepInDockButton conversation={currentConversation} /></div>{/if}
             {#if isTaskControlMode && !isStandalonePwa}
               <button
                 class="touch-target-compact inline-flex items-center justify-center rounded-lg border border-control-border text-muted transition hover:bg-surface-hover hover:text-foreground"
@@ -12403,7 +7624,7 @@ import X from 'lucide-svelte/icons/x';
             <button
               class="touch-target-compact hidden items-center justify-center rounded-lg border border-control-border transition hover:bg-surface-hover sm:inline-flex"
               class:text-accent={chatSearchOpen} class:text-muted={!chatSearchOpen} class:hover:text-foreground={!chatSearchOpen}
-              onclick={() => { if (chatSearchOpen) closeChatSearch(); else openChatSearch(); }}
+              onclick={() => { if (chatSearchOpen) timelineSurface?.closeSearch(); else timelineSurface?.openSearch(); }}
               type="button"
               title="Search conversation"
               aria-label="Search conversation"
@@ -12426,29 +7647,13 @@ import X from 'lucide-svelte/icons/x';
             </button>
             <ChatHeaderMenu conversation={isTaskControlMode ? undefined : currentConversation} items={[
               { label: 'Show comments', icon: 'comments', run: () => commentWorkspace.showComments(), disabled: !currentConversation },
-              { label: 'Search conversation', icon: 'search', run: () => openChatSearch(), disabled: !currentConversation },
+              { label: 'Search conversation', icon: 'search', run: () => timelineSurface?.openSearch(), disabled: !currentConversation },
             ]} />
             <SessionDetailsButton compact open={headerInfoOpen} loading={sessionInfoLoading} ariaControls="conversation-info-drawer" testId="chat-header-info" onclick={toggleHeaderInfo} />
           </div>
         </div>
       </div>
 
-      {#if chatSearchOpen}
-        <div class="relative z-20 col-start-1 row-start-2 h-0 min-w-0 shrink-0">
-          <ChatSearchBar
-            bind:inputElement={chatSearchInput}
-            bind:query={chatSearchQuery}
-            results={chatSearchResults}
-            selectedIndex={chatSearchSelectedIndex}
-            loading={chatSearchLoading}
-            disabled={!currentConversation}
-            onSubmit={runChatSearch}
-            onClose={closeChatSearch}
-            onNext={() => selectChatSearchResult(chatSearchSelectedIndex + 1)}
-            onPrevious={() => selectChatSearchResult(chatSearchSelectedIndex - 1)}
-          />
-        </div>
-      {/if}
       {/if}
 
       {#if currentConversation && ($commentState.active || $commentState.list)}
@@ -12458,9 +7663,7 @@ import X from 'lucide-svelte/icons/x';
       {/if}
 
       {#if currentConversation}
-        {@const panelAgent = conversationAgentForDisplay(currentConversation)}
-        {@const panelPerformance = activeLastGeneration()}
-        {@const panelResponsiveness = responsivenessBadgeOrNull(panelPerformance)}
+        {@const shownConversation = currentConversation}
         <ConversationInfoDrawer
           open={headerInfoOpen}
           presentation={inspectorPresentation}
@@ -12473,357 +7676,83 @@ import X from 'lucide-svelte/icons/x';
            {#snippet header()}
                <div class="min-w-0 flex-1">
                  <h2 id="conversation-info-heading" class="sr-only">Conversation inspector</h2>
-                   <div class="bg-transparent" data-testid="shared-inspector-tabs"><InspectorTabStrip
-                    activeTab={headerInfoMode === 'context' ? 'overview' : headerInfoMode}
-                    idPrefix="conversation-info"
-                    testIdPrefix="conversation-info"
-                    onChange={(id) => {
-                      if (id !== 'overview') cancelActivityOverviewDemand();
-                      conversationInfoDrawer.mode = id;
-                      if (id === 'session' && !sessionInfo) void loadSessionInfo();
-                       if (id === 'overview') loadVisibleActivityOverview();
-                     }}
-                   /></div>
+                 <InspectorTabStrip
+                   activeTab={inspectorTab}
+                   idPrefix="conversation-info"
+                   testIdPrefix="conversation-info"
+                   onChange={selectInspectorTab}
+                 />
                </div>
            {/snippet}
-           <div
-            id={`conversation-info-panel-${headerInfoMode}`}
-            role={headerInfoMode === 'context' ? undefined : 'tabpanel'}
-            aria-labelledby={headerInfoMode === 'context' ? undefined : `conversation-info-tab-${headerInfoMode}`}
-          >
-             {#if childView && childWorkstream}
-             <section class="mb-4 min-w-0 border-b border-separator pb-4" aria-label="Selected session details" data-testid="child-sidebar-metadata">
-               <h3 class="mb-2 text-xs font-semibold uppercase tracking-widest text-quiet">Selected session</h3>
-               <p class="truncate text-sm text-foreground">{childWorkstream.title}</p>
-               <p class="text-xs text-secondary">{childWorkstream.agent_display_name ?? subSessionAgent()?.display_name ?? subSessionAgent()?.name ?? childWorkstream.agent_id}</p>
-             </section>
-             {:else}
-             <section class="mb-4 min-w-0 border-b border-separator pb-4" aria-label="Conversation details" data-testid="conversation-sidebar-metadata">
-             <h3 class="mb-2 text-xs font-semibold uppercase tracking-widest text-quiet">Conversation</h3>
-             {@render conversationSidebarMetadata()}
-             </section>
-             {/if}
-           {#if focusedSessionId}
-              <button type="button" class="mb-3 inline-flex items-center gap-1 text-xs text-accent hover:text-accent-hover" onclick={navigateToStructuralParent}>
-               <ArrowLeft class="h-3.5 w-3.5" /> Back
-             </button>
-            {/if}
-            {#if headerInfoMode === 'overview' || headerInfoMode === 'context'}
-               {#if overviewReadPresentation.loading}
-                <p class="text-xs text-quiet">
-                  {activityOverviewReadState.root.pending
-                    ? 'Loading execution tree…'
-                    : 'Loading focused activity…'}
-                </p>
-               {:else if renderedActivityOverview && overviewReadPresentation.ready}
-                  <InspectorOverview
-                  overview={renderedActivityOverview}
-                  {agents}
-                  focusedSession={focusedWorkstream}
-                  focusedSessionId={treeFocusedSessionId}
-                  focusedSessionRuntimeActive={Boolean(
-                    canonicalFocusedSessionId
-                    && runtimeActiveChildSessionIds.has(canonicalFocusedSessionId)
-                  )}
-                   {runtimeActiveSessionIds}
-                   narrow={inspectorPresentation === 'overlay'}
-                   contextUsage={focusedDiagnostics.contextUsage}
-                   diagnosticsFreshness={focusedDiagnostics.freshness}
-                  onOpenWork={(category, sessionId, focus) => openInspectorWork(category, sessionId, focus)}
-                  onRefresh={() => loadVisibleActivityOverview(true)}
-                 onViewSession={handleViewSession}
-                 />
-              {:else if overviewReadPresentation.error}
-                <div class="space-y-2">
-                  <p class="text-xs text-danger">{overviewReadPresentation.error}</p>
-                  <button
-                    type="button"
-                    class="text-xs text-accent hover:text-accent-hover"
-                    onclick={() => void loadVisibleActivityOverview(true)}
-                  >Retry</button>
-                </div>
-              {:else}
-                <p class="text-xs text-quiet">Loading activity overview…</p>
-              {/if}
-            {:else if headerInfoMode === 'usage'}
-              <!-- The page owns the panel frame and scope switch, so neither moves or resets
-                   while the panel body loads. -->
-              {@const usageScope = inspectorScope ?? conversationTimelineScope(currentConversation.conversation_id)}
-              <section class="usage-panel min-w-0 space-y-4 text-sm" aria-label="Usage accounting" use:resetUsageScopeOnUnmount>
-                {#if !$usageAnalyticsEnabled}
-                <p class="text-secondary">Usage analytics is disabled in Cognis Settings.</p>
-                {:else}
-                <UsageScopeControl target={usageTarget(usageScope)} bind:inclusion={usageInclusion} />
-                {#if inspectorPanels}
-                {@const ConversationUsagePanel = inspectorPanels.ConversationUsagePanel}
-                <ConversationUsagePanel scope={usageScope} visible={headerInfoOpen} frame={false} inclusion={usageInclusion} />
-                {:else if !usageActor($auth)}<p class="text-secondary">Usage requires a verified online sign-in.</p>
-                {:else if inspectorPanelsError}<p role="alert" class="text-danger">Could not load usage. Close and reopen the inspector to try again.</p>
-                {:else if inspectorPanelsSlow}<p role="status" class="text-quiet" data-testid="usage-panel-pending">Loading usage…</p>{/if}
-                {/if}
-              </section>
-            {:else if headerInfoMode === 'work'}
-                  <LazyWorkView
-                  scope={inspectorScope ?? conversationTimelineScope(currentConversation.conversation_id)}
-                   initialTab={focusedWorkCategory === 'deliverables' ? 'results' : focusedWorkCategory}
-                    forceInitialTab
-                    initialFocus={focusedWorkInitialFocus}
-                    onSourceFocus={requestWorkSourceFocus}
-                   onViewSession={handleViewSession}
-                />
-           {:else}
-          {#if !sessionInfo && latestRuntimeSelection && latestRuntimeSelection.sessionId === currentConversation.active_session_id}
-            <section class="text-xs text-secondary" data-testid="pending-session-selected-runtime">
-              <p>Selected for next message</p>
-              <p>Profile: {latestRuntimeSelection.selection.profile_id}</p>
-               <p>Model: {latestRuntimeSelection.selection.provider_id ? `${latestRuntimeSelection.selection.provider_id}/` : ''}{latestRuntimeSelection.selection.model ?? 'Provider default'}</p>
-              <p>Thinking: {latestRuntimeSelection.selection.reasoning_effort ?? 'Default'}</p>
-            </section>
-          {/if}
-          {#if sessionInfoLoading && !sessionInfo}
-            <p class="text-xs text-quiet">Loading session details…</p>
-          {:else if sessionInfo}
-            {@const loadedSessionInfo = sessionInfo!}
-            {@const panelContextUsage = mergeContextUsage(activeContextUsage(), loadedSessionInfo.context_usage ?? null)!}
-            {@const narrativeText = sessionNarrativeText(sessionInfo)}
-            {#if !inspectorPanels}
-              {#if inspectorPanelsError}<p role="alert" class="text-xs text-danger">Could not load session details. Close and reopen the inspector to try again.</p>
-              {:else if inspectorPanelsSlow}<p role="status" class="text-xs text-quiet" data-testid="session-panel-pending">Loading session details…</p>{/if}
-            {:else if true}
-              {@const TimelineDiagnosticExport = inspectorPanels.TimelineDiagnosticExport}
-              {@const SessionDetailsContent = inspectorPanels.SessionDetailsContent}
-              {#snippet timelineDiagnosticsFooter()}
-                {@const target = childView ? childChat?.diagnosticStore() : chatV2Store}
-                {#if target && (!childView || target.snapshot.scopeKey === childViewScope(childView).key)}
-                  <TimelineDiagnosticExport clientState={target.snapshot} visibleItems={target.visibleItems} />
-                {/if}
-              {/snippet}
-              <SessionDetailsContent
-                detail={sessionInfo}
-                sessionId={focusedSessionId ?? currentConversation.active_session_id ?? sessionInfo.intaris_session_id}
-                yoloMode={sessionYoloEnabled(
-                  currentConversation,
-                  conversationAgent(currentConversation) ?? null,
-                  focusedSessionId,
-                  sessionInfo.maximum_outcome
-                )}
-                contextUsage={panelContextUsage}
-                performance={activeLastGeneration()}
-                onOpenIntaris={openIntarisSession}
-                canStar={!isTaskControlMode && canStarConversation(currentConversation)}
-                starred={Boolean(currentConversation.starred_at)}
-                starBusy={starringConversationId === currentConversation.conversation_id}
-                onToggleStar={() => { if (currentConversation) void toggleConversationStar(currentConversation); }}
-                canArchive={canManageInspectorConversationLifecycle}
-                canDelete={canManageInspectorConversationLifecycle}
-                archived={currentConversation.status === 'archived'}
-                archiveBusy={archivingConversation}
-                deleteBusy={deletingConversation}
-                onArchive={canManageInspectorConversationLifecycle ? archiveConversation : undefined}
-                onRestore={canManageInspectorConversationLifecycle ? restoreConversation : undefined}
-                onDelete={canManageInspectorConversationLifecycle ? deleteConversation : undefined}
-                runtimeDetailsFooter={timelineDiagnosticsFooter}
-             />
-            {:else}
-            {#if narrativeText}
-              <div class="mb-3">
-                <p class="text-[10px] font-semibold uppercase tracking-widest text-quiet">{sessionNarrativeLabel(sessionInfo)}</p>
-                <p class={`mt-1 whitespace-pre-wrap text-sm leading-6 text-foreground ${sessionNarrativeExpanded ? '' : 'line-clamp-3 sm:line-clamp-none'}`}>{narrativeText}</p>
-                <button
-                  class="mt-1 inline text-xs font-medium text-accent underline-offset-4 hover:text-accent-hover hover:underline sm:hidden"
-                  type="button"
-                  onclick={() => { sessionNarrativeExpanded = !sessionNarrativeExpanded; }}
-                >
-                  {sessionNarrativeExpanded ? 'Show less' : 'Show more'}
-                </button>
-              </div>
-            {/if}
-            {#if headerInfoMode !== 'context'}
-            <div class="flex flex-wrap items-center justify-between gap-3">
-              <div class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted">
-                <span>Status: <span class="text-foreground">{loadedSessionInfo.status}</span></span>
-                <span>Calls: <span class="text-foreground">{loadedSessionInfo.total_calls}</span></span>
-                <span class="text-success">{loadedSessionInfo.approved_count} approved</span>
-                <span class="text-danger">{loadedSessionInfo.denied_count} denied</span>
-                <span class="text-info">{loadedSessionInfo.escalated_count} escalated</span>
-              </div>
-              <Button size="sm" variant="secondary" onclick={() => void openIntarisSession(sessionInfo?.intaris_session_id ?? '')}>Open in Intaris</Button>
-            </div>
-            {/if}
-            {#if headerInfoMode !== 'context'}
-              <div class="mt-4 grid gap-3 lg:grid-cols-2">
-                <section class="rounded-2xl border border-separator bg-inset/50 p-3">
-                  <p class="text-[10px] font-semibold uppercase tracking-widest text-quiet">Runtime</p>
-                  <dl class="mt-2 grid gap-2 text-xs sm:grid-cols-2">
-                    <div>
-                      <dt class="text-quiet">Model</dt>
-                      <dd class="mt-0.5 break-all text-foreground">{panelPerformance?.model ?? panelContextUsage?.model ?? 'Unknown'}</dd>
-                    </div>
-                    <div>
-                      <dt class="text-quiet">Provider</dt>
-                      <dd class="mt-0.5 text-foreground">{panelPerformance?.provider_name ?? panelPerformance?.provider_id ?? panelContextUsage?.provider_id ?? 'Cloud or default'}</dd>
-                    </div>
-                    {#if panelPerformance?.runtime}
-                      <div>
-                        <dt class="text-quiet">Runtime</dt>
-                        <dd class="mt-0.5 text-foreground">{panelPerformance?.runtime}</dd>
-                      </div>
-                    {/if}
-                    {#if panelPerformance?.executor_name || panelPerformance?.executor_id}
-                      <div>
-                        <dt class="text-quiet">Executor</dt>
-                        <dd class="mt-0.5 text-foreground">{panelPerformance?.executor_name ?? panelPerformance?.executor_id}</dd>
-                      </div>
-                    {/if}
-                    {#if panelPerformance?.configured_context_tokens}
-                      <div>
-                        <dt class="text-quiet">Configured context</dt>
-                        <dd class="mt-0.5 text-foreground">{formatTokenCount(panelPerformance?.configured_context_tokens)} tokens</dd>
-                      </div>
-                    {/if}
-                    {#if panelPerformance?.quantization}
-                      <div>
-                        <dt class="text-quiet">Quantization</dt>
-                        <dd class="mt-0.5 text-foreground">{panelPerformance?.quantization}</dd>
-                      </div>
-                    {/if}
-                  </dl>
-                </section>
-                <section class="rounded-2xl border border-separator bg-inset/50 p-3">
-                  <div class="flex flex-wrap items-start justify-between gap-2">
-                    <div>
-                      <p class="text-[10px] font-semibold uppercase tracking-widest text-quiet">Last generation</p>
-                      <p class="mt-1 text-xs text-quiet">
-                        {performanceMeasurementLabel(panelPerformance)}
-                      </p>
-                    </div>
-                    {#if panelResponsiveness}
-                      <span
-                        class={`rounded-full border px-2 py-1 text-[10px] font-semibold ${panelResponsiveness?.tone === 'good' ? 'border-success-border bg-success-subtle text-success' : panelResponsiveness?.tone === 'slow' ? 'border-warning-border bg-warning-subtle text-warning' : 'border-info-border bg-info-subtle text-info'}`}
-                        title={panelResponsiveness?.detail}
-                      >
-                        {panelResponsiveness?.label}
-                      </span>
-                    {/if}
-                  </div>
-                  {#if panelPerformance}
-                    <div class="mt-3 grid gap-2 sm:grid-cols-2">
-                      {#each optionalPerformanceMetrics(panelPerformance) as metric}
-                        <div class="rounded-xl border border-separator bg-inset/40 px-2.5 py-2">
-                          <p class="text-[10px] uppercase tracking-wide text-quiet">{metric.label} · {metric.raw}</p>
-                          <p class="mt-1 text-xs font-medium text-foreground">{metric.value}</p>
-                        </div>
-                      {/each}
-                    </div>
-                    {#if panelResponsiveness}
-                      <p class="mt-2 text-[11px] text-quiet">{panelResponsiveness?.label} for {panelResponsiveness?.detail}.</p>
-                    {/if}
-                    {#if panelPerformance?.processor || panelPerformance?.gpu_residency || panelPerformance?.digest}
-                      <p class="mt-2 break-all text-[11px] text-quiet">
-                        {performanceHardwareLabel(panelPerformance)}
-                      </p>
-                    {/if}
-                  {/if}
-                </section>
-              </div>
-            {/if}
-            {#if panelContextUsage}
-              <div class="mt-4 rounded-2xl border border-separator bg-inset/50 p-3">
-                <div class="mb-3 flex items-center gap-3">
-                  <svg class="h-12 w-12 shrink-0 -rotate-90" viewBox="0 0 36 36" aria-hidden="true">
-                    <circle cx="18" cy="18" r={CONTEXT_DONUT_RADIUS} fill="none" stroke="rgb(var(--color-muted) / 0.35)" stroke-width="3" />
-                    <circle
-                      cx="18"
-                      cy="18"
-                      r={CONTEXT_DONUT_RADIUS}
-                      fill="none"
-                      stroke={contextUsageStroke(panelContextUsage)}
-                      stroke-linecap="round"
-                      stroke-width="3"
-                      stroke-dasharray={CONTEXT_DONUT_CIRCUMFERENCE}
-                      stroke-dashoffset={contextDonutDashOffset(contextWindowUsagePercentage(panelContextUsage))}
-                    />
-                  </svg>
-                  <div>
-                    <p class="text-[10px] font-semibold uppercase tracking-widest text-quiet">Context window</p>
-                    <p class="mt-1 text-sm font-medium text-strong">
-                      {formatTokenCount(panelContextUsage.prompt_tokens)} / {formatTokenCount(panelContextUsage.max_context_tokens)}
-                      <span class={contextUsageColor(panelContextUsage)}>({formatPercent(contextWindowUsagePercentage(panelContextUsage))})</span>
-                    </p>
-                    <p class="mt-0.5 text-xs text-quiet">
-                      {panelContextUsage.model}
-                      {panelContextUsage.reasoning_effort ? ` · thinking ${panelContextUsage.reasoning_effort}` : ''}
-                      {contextUsageProfileLabel(panelContextUsage) ? ` · profile ${contextUsageProfileLabel(panelContextUsage)}` : ''}
-                    </p>
-                  </div>
-                </div>
-                <div class="grid gap-2 text-xs text-muted xl:grid-cols-[minmax(0,1fr)_minmax(16rem,0.45fr)]">
-                  <div class="space-y-2">
-                    {#each contextBudgetBars(panelContextUsage) as metric}
-                      <div class="rounded-xl border border-separator bg-inset/40 px-2.5 py-2">
-                        <div class="mb-1.5 flex items-center justify-between gap-3">
-                          <span class="inline-flex items-center gap-1.5">
-                            {metric.label}
-                            <Popover text={metric.description} placement="top">
-                              <button
-                                class="inline-flex h-4 w-4 items-center justify-center rounded-full border border-control-border text-[10px] font-semibold text-quiet transition hover:border-accent hover:text-accent"
-                                type="button"
-                                aria-label={`${metric.label} help`}
-                              >
-                                ?
-                              </button>
-                            </Popover>
-                          </span>
-                          <span class="text-foreground">{metric.value}</span>
-                        </div>
-                        <div class="h-1.5 overflow-hidden rounded-full bg-raised">
-                          <div class={`h-full rounded-full ${metric.color}`} style={`width: ${metric.percent}%`}></div>
-                        </div>
-                      </div>
-                    {/each}
-                  </div>
-                  <div class="grid gap-2 sm:grid-cols-2 xl:grid-cols-1">
-                    {#each contextBudgetChips(panelContextUsage) as metric}
-                      <div class="rounded-xl border border-separator bg-inset/40 px-2.5 py-2">
-                        <div class="flex items-baseline justify-between gap-2">
-                          <span class="inline-flex items-center gap-1.5">
-                            {metric.label}
-                            <Popover text={metric.description} placement="top">
-                              <button
-                                class="inline-flex h-4 w-4 items-center justify-center rounded-full border border-control-border text-[10px] font-semibold text-quiet transition hover:border-accent hover:text-accent"
-                                type="button"
-                                aria-label={`${metric.label} help`}
-                              >
-                                ?
-                              </button>
-                            </Popover>
-                          </span>
-                          <span class="text-foreground">{metric.value}</span>
-                        </div>
-                      </div>
-                    {/each}
-                  </div>
-                </div>
-              </div>
-            {/if}
-            {/if}
-          {:else}
-            <p class="text-xs text-quiet">Unable to load session details.</p>
-          {/if}
-          {/if}
-          </div>
+           {@const rootUsage = activeContextUsage()}
+           <DeferredView load={loadInspectorTabs} label="Loading inspector…">
+             {#snippet children(Inspector)}
+               <Inspector
+                 bind:this={pageInspector}
+                 bind:activeTab={() => inspectorTab, selectInspectorTab}
+                 tabStrip={false}
+                 idPrefix="conversation-info"
+                 testIdPrefix="conversation-info"
+                 scope={navigation.scope}
+                 treeScope={conversationTimelineScope(shownConversation.conversation_id)}
+                 sessionId={navigation.selected?.sessionId ?? shownConversation.active_session_id ?? ''}
+                 {agents}
+                 initialTab={inspectorTab}
+                 narrow={inspectorPresentation === 'overlay'}
+                 {runtimeActiveSessionIds}
+                 contextUsage={navigation.selected ? openedDiagnostics.contextUsage : rootUsage}
+                 diagnosticsFreshness={navigation.selected
+                   ? openedDiagnostics.freshness
+                   : diagnosticsFreshness(rootUsage, null, $socketState.status === 'connected')}
+                 sessionDetail={navigation.selected ? undefined : sessionInfo}
+                 sessionDetails={inspectorSessionDetails(shownConversation)}
+                 diagnosticStore={() => navigation.selected ? openedSession?.diagnosticStore() ?? null : chatV2Store}
+                 onSourceFocus={requestWorkSourceFocus}
+                 onViewSession={viewSession}
+               >
+                 {#snippet lead()}
+                   {#if navigation.selected}
+                      {@const opened = navigation.selected}
+                      <SelectedSessionLead title={opened.title} node={opened.node} {agents} onBack={() => { void navigation.back(); }} />
+                   {:else}
+                     <section class="mb-4 min-w-0 border-b border-separator pb-4" aria-label="Conversation details" data-testid="conversation-sidebar-metadata">
+                       <h3 class="mb-2 text-xs font-semibold uppercase tracking-widest text-quiet">Conversation</h3>
+                       {@render conversationSidebarMetadata()}
+                     </section>
+                     {#if inspectorTab === 'session'}
+                       {#if !sessionInfo && latestRuntimeSelection && latestRuntimeSelection.sessionId === currentConversation?.active_session_id}
+                         {@const selection = latestRuntimeSelection.selection}
+                         <section class="text-xs text-secondary" data-testid="pending-session-selected-runtime">
+                           <p>Selected for next message</p>
+                           <p>Profile: {selection.profile_id}</p>
+                           <p>Model: {selection.provider_id ? `${selection.provider_id}/` : ''}{selection.model ?? 'Provider default'}</p>
+                           <p>Thinking: {selection.reasoning_effort ?? 'Default'}</p>
+                         </section>
+                       {/if}
+                       {#if sessionInfoLoading && !sessionInfo}
+                         <p class="text-xs text-quiet">Loading session details…</p>
+                       {:else if !sessionInfo}
+                         <p class="text-xs text-quiet">Unable to load session details.</p>
+                       {/if}
+                     {/if}
+                   {/if}
+                 {/snippet}
+               </Inspector>
+             {/snippet}
+           </DeferredView>
         </ConversationInfoDrawer>
       {/if}
 
       <div
-        class:contents={!childView}
-        class:hidden={Boolean(childView)}
-        inert={childView ? true : undefined}
-        aria-hidden={childView ? 'true' : undefined}
+        class:contents={!navigation.selected}
+        class:hidden={Boolean(navigation.selected)}
+        inert={navigation.selected ? true : undefined}
+        aria-hidden={navigation.selected ? 'true' : undefined}
         data-testid="parent-chat-surface"
       >
       <!-- Message area + composer -->
-      <div class="col-start-1 row-start-3 flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-x-hidden px-0 pt-2 pb-0 sm:gap-4 sm:px-4 sm:py-4">
+      <div class="col-start-1 row-start-3 flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden">
+        <div class="shrink-0 space-y-2 px-3 empty:hidden">
         <ProviderUnavailableNotices />
 
         {#if showPushPrompt}
@@ -12875,83 +7804,20 @@ import X from 'lucide-svelte/icons/x';
             </p>
             {#if retryWaitingTurn.retry_reason === 'rate_limit' && currentConversation && !isReadOnly(currentConversation)}
               {@const retryConversationId = currentConversation.conversation_id}
-              <RateLimitProviderSwitch
-                conversationId={retryConversationId}
-                turnId={retryWaitingTurn.turn_id}
-                providerId={retryWaitingTurn.provider_id ?? null}
-                model={retryWaitingTurn.model ?? null}
-                retryAt={retryWaitingTurn.retry_at ?? null}
-                onResponse={async (response) => {
-                  if (currentConversation?.conversation_id === retryConversationId) await applyCommandResponse(response);
-                }}
-              />
-            {/if}
-          </div>
-        {/if}
-
-        {#if queuedCount > 0}
-          <div class="rounded-2xl border border-info-border bg-info-subtle px-3 py-2 text-sm text-foreground">
-            {#if queuedMessages.length > 0}
-              <div class="space-y-1.5">
-                {#each queuedMessages as queued (queued.queue_id)}
-                  {@const automaticContinuation = isAutomaticContinuation(queued)}
-                  {@const committing = queued.status === 'committing'}
-                  {@const canMutateQueue = !automaticContinuation && !committing && canMutateQueuedMessages()}
-                  {@const isExpanded = queueIsExpanded(queued.queue_id)}
-                  {@const accessibleLabel = queuedMessageAccessibleLabel(queued)}
-                  <div class="chat-queue-item-enter rounded-xl border border-info-border bg-surface px-2.5 py-2">
-                    <div class="flex min-w-0 flex-wrap items-center gap-2 sm:flex-nowrap">
-                      {#if automaticContinuation || committing}
-                        <span class="shrink-0 text-[11px] uppercase tracking-wide text-info">{automaticContinuation ? 'automatic' : 'committing'}</span>
-                      {/if}
-                      <p class="min-w-0 flex-1 truncate text-foreground">{queuedMessageLabel(queued)}</p>
-                      {#if queued.attachments?.length}
-                        <span class="shrink-0 rounded-full border border-control-border px-2 py-0.5 text-[11px] text-secondary">{queued.attachments.length} attachment{queued.attachments.length === 1 ? '' : 's'}</span>
-                      {/if}
-                      <div class="ml-auto flex shrink-0 items-center gap-1.5">
-                        <Button size="sm" variant="ghost" disabled={queueBusyId === queued.queue_id} aria-expanded={isExpanded} aria-label={`${isExpanded ? 'Collapse' : 'Expand'} queued message: ${accessibleLabel}`} onclick={() => toggleQueuedMessage(queued.queue_id)}>{isExpanded ? 'Collapse' : 'Details'}</Button>
-                        {#if canMutateQueue}
-                          {#if queued.can_edit}
-                          <Button size="sm" variant="secondary" disabled={queueBusyId === queued.queue_id} aria-label={`Edit queued message: ${accessibleLabel}`} onclick={() => startQueuedMessageEdit(queued)}>Edit</Button>
-                          {/if}
-                          <Button size="sm" variant="danger" disabled={queueBusyId === queued.queue_id} aria-label={`Delete queued message: ${accessibleLabel}`} onclick={() => void deleteQueuedMessage(queued.queue_id)}>Delete</Button>
-                        {/if}
-                      </div>
-                    </div>
-                      {#if queueEditingId === queued.queue_id && !committing && queued.can_edit}
-                      <div class="mt-2 rounded-lg border border-separator bg-inset p-2.5">
-                        <textarea
-                          class="min-h-24 w-full resize-y rounded-lg border border-control-border bg-surface px-3 py-2 text-sm text-foreground outline-none transition placeholder:text-quiet focus:border-accent"
-                          bind:value={queueEditContent}
-                          disabled={queueBusyId === queued.queue_id}
-                          aria-label={`Edit queued message: ${accessibleLabel}`}
-                        ></textarea>
-                        {#if queueEditError}
-                          <p class="mt-2 text-xs text-danger">{queueEditError}</p>
-                        {/if}
-                        {#if queued.attachments?.length}
-                          <p class="mt-2 text-xs text-secondary">{queued.attachments.length} attachment{queued.attachments.length === 1 ? '' : 's'} attached. To change attachments, delete this queued message and recreate it.</p>
-                        {/if}
-                        <div class="mt-2 flex justify-end gap-2">
-                          <Button size="sm" variant="ghost" disabled={queueBusyId === queued.queue_id} onclick={cancelQueuedMessageEdit}>Cancel</Button>
-                          <Button size="sm" variant="primary" disabled={queueBusyId === queued.queue_id || !queueEditContent.trim()} onclick={() => void saveQueuedMessageEdit(queued.queue_id)}>
-                            {queueBusyId === queued.queue_id ? 'Saving…' : 'Save'}
-                          </Button>
-                        </div>
-                      </div>
-                    {:else if isExpanded}
-                      <div class="mt-2 rounded-lg border border-separator bg-inset p-2.5">
-                        <p class="max-h-[32vh] overflow-auto whitespace-pre-wrap break-words text-foreground">{queued.content || queuedMessageLabel(queued)}</p>
-                        {#if queued.attachments?.length}
-                          <p class="mt-2 text-xs text-secondary">{queued.attachments.length} attachment{queued.attachments.length === 1 ? '' : 's'} attached. To change attachments, delete this queued message and recreate it.</p>
-                        {/if}
-                      </div>
-                    {/if}
-                  </div>
-                {/each}
-              </div>
-            {:else}
-              <p class="mt-1 text-secondary">{queuedCount} queued message{queuedCount === 1 ? '' : 's'} waiting. Details are syncing…</p>
+              <DeferredView load={loadRateLimitProviderSwitch} label="Loading providers…">
+                {#snippet children(RateLimitProviderSwitch)}
+                  <RateLimitProviderSwitch
+                    conversationId={retryConversationId}
+                    turnId={retryWaitingTurn.turn_id}
+                    providerId={retryWaitingTurn.provider_id ?? null}
+                    model={retryWaitingTurn.model ?? null}
+                    retryAt={retryWaitingTurn.retry_at ?? null}
+                    onResponse={async (response) => {
+                      if (currentConversation?.conversation_id === retryConversationId) await applyCommandResponse(response);
+                    }}
+                  />
+                {/snippet}
+              </DeferredView>
             {/if}
           </div>
         {/if}
@@ -12981,15 +7847,19 @@ import X from 'lucide-svelte/icons/x';
           <RecoveryBanner message={failedTurnRecovery.message} actionLabel="Retry failed turn" onRetry={continueFailedTurn}>
             {#if failedTurnRecovery.providerId && failedTurnRecovery.model && currentConversation}
               {@const retryConversationId = currentConversation.conversation_id}
-              <RateLimitProviderSwitch
-                conversationId={retryConversationId}
-                turnId={failedTurnRecovery.turnId}
-                providerId={failedTurnRecovery.providerId ?? null}
-                model={failedTurnRecovery.model ?? null}
-                onResponse={async (response) => {
-                  if (currentConversation?.conversation_id === retryConversationId) await applyCommandResponse(response);
-                }}
-              />
+              <DeferredView load={loadRateLimitProviderSwitch} label="Loading providers…">
+                {#snippet children(RateLimitProviderSwitch)}
+                  <RateLimitProviderSwitch
+                    conversationId={retryConversationId}
+                    turnId={failedTurnRecovery.turnId}
+                    providerId={failedTurnRecovery.providerId ?? null}
+                    model={failedTurnRecovery.model ?? null}
+                    onResponse={async (response) => {
+                      if (currentConversation?.conversation_id === retryConversationId) await applyCommandResponse(response);
+                    }}
+                  />
+                {/snippet}
+              </DeferredView>
             {/if}
           </RecoveryBanner>
         {:else if error && lastRecoverableTurnId && !turnInProgress && !awaitingAssistantStart}
@@ -13046,15 +7916,6 @@ import X from 'lucide-svelte/icons/x';
           </div>
         {/if}
 
-        {#if escalationError && !controllerRecoveryPending && !connectivityOwnsNotices}
-          <div class="rounded-2xl border border-info-border bg-info-subtle px-4 py-3 text-sm text-foreground">
-            <div class="flex flex-wrap items-center justify-between gap-3">
-              <p>Escalation updates are temporarily unavailable: {escalationError}</p>
-              <Button size="sm" variant="secondary" onclick={() => refreshEscalations()}>Refresh escalations</Button>
-            </div>
-          </div>
-        {/if}
-
         {#if cachedRefreshBannerVisible && cachedConversationRefreshing && currentConversation && !historyError && !sessionsError && !connectivityOwnsNotices}
           <div class="rounded-2xl border border-info-border bg-info-subtle px-3 py-2 text-sm text-foreground">
             <div class="flex items-center gap-2">
@@ -13063,102 +7924,85 @@ import X from 'lucide-svelte/icons/x';
             </div>
           </div>
         {/if}
+        </div>
 
-        <!-- Timeline -->
-        {#if loadingOlderMessages}
-          <!-- Keep announcements outside space-y content: even an absolutely
-               positioned sr-only sibling changes its spacing selectors. -->
-          <p class="sr-only" role="status" aria-live="polite">Loading earlier conversation history.</p>
-        {/if}
-        <TimelineViewport
-          items={[]}
-          hasStreamingItems={displayedTimelineHasStreaming}
-          agent={currentConversation ? conversationAgentForDisplay(currentConversation) : null}
+        <!-- The transcript; requests waiting for the user float over its bottom edge, as in every window and panel. -->
+        <div class="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <SurfaceTimeline
+          bind:this={timelineSurface}
           bind:viewportElement={timelineEl}
-          bind:contentElement={timelineContentEl}
-          bind:userScrolledUp
-          class="relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain [overflow-anchor:auto] px-2.5 pb-1.5 pt-0 sm:px-4 sm:pb-4"
-          contentClass="space-y-3 [overflow-anchor:auto]"
-           onScroll={handleTimelineScroll}
-           onPointerDown={handleTimelinePointerDown}
-          onWheel={handleTimelineWheel}
-          onTouchStart={handleTimelineTouchStart}
-          onTouchMove={handleTimelineTouchMove}
-          onTouchEnd={handleTimelineTouchEnd}
-          onKeydown={handleTimelineKeydown}
-           onViewSession={handleViewSession}
-           onJumpToBottom={jumpToBottom}
-          onJumpToActiveStart={jumpToActiveTimelineStart}
-          autoScrollOnResize={false}
-          interactionEnabled={timelineInitialPositionSettled}
-          followPausedLabel="Scroll to bottom"
-          testId="timeline-viewport"
+          bind:positionSettled={timelineInitialPositionSettled}
+          bind:searchOpen={chatSearchOpen}
+          store={chatV2Store}
+          timeline={() => timelineController}
+          items={renderableVisibleItems}
+          shows={item => isRenderableTimelineItem(item) && !isPinnedTransientNotice(item)}
+          scope={currentConversation ? conversationTimelineScope(currentConversation.conversation_id) : null}
+          generation={() => conversationLoadRequestId}
+          viewportStates={timelineViewportStates}
+          hidden={Boolean(navigation.selected)}
+          ready={Boolean(currentConversation) && !conversationSubloadsLoading}
+          holdRows={!currentConversation && !error}
+          agent={currentConversation ? conversationAgentForDisplay(currentConversation) : null}
+          preferences={$userPreferences}
+          observe={footerChromeEl}
+          serverSearch={searchConversationHistory}
+          searchSeed={chatSearchSeed}
+          onViewSession={viewSession}
+          onOpenWork={(category, sessionId, path, sourceItemId) => openInspectorWork(category, path && sourceItemId ? { workItemId: sourceItemId, files: [{ path }] } : undefined, sessionId)}
+          onHandoffConversation={startHandoffConversation}
+          onProviderSwitchResponse={currentConversation && !isReadOnly(currentConversation)
+            ? async (response) => {
+              if (response.conversation_id === currentConversation?.conversation_id) await applyCommandResponse(response);
+            } : undefined}
+          onPointerDown={() => { if (inspectorPresentation === 'overlay') closeHeaderInfo(false); }}
+          onBackfill={() => { applyChatV2StateToTimeline(); saveCurrentConversationView(); }}
+          onBackfillRejected={() => {
+            const conversationId = currentConversation?.conversation_id;
+            if (conversationId) void recoverChatV2Canonical(conversationId, conversationLoadRequestId);
+          }}
         >
-            {#if selectedRemoteSearchMatch}
-              <section aria-label="Search match" data-chat-search-context class="border-l-2 border-accent bg-accent/10 px-4 py-3">
-                <p class="text-xs font-medium capitalize text-secondary">{selectedRemoteSearchMatch.kind} · Search match</p>
-                <p class="mt-1 whitespace-pre-wrap break-words text-sm text-foreground">{cleanSearchSnippet(selectedRemoteSearchMatch.snippet)}</p>
-              </section>
-            {/if}
-            {#if !currentConversation && !error}
-              <div class="rounded-2xl border border-dashed border-control-border px-4 py-10 text-center text-sm text-muted">
-                {#if connectivityOwnsNotices}
-                  Waiting for the connection to load this conversation.
-                {:else if initialLoadTimedOut}
-                  Conversation data is still loading. Use Retry above if it stays stuck.
-                {:else}
-                  Loading conversation history and preparing the live stream.
-                {/if}
-              </div>
-            {:else if renderableVisibleItems.length === 0}
-              {#if connectivityOwnsNotices && (historyError || sessionsError)}
-                <p class="px-4 py-16 text-center text-sm text-quiet" role="status">Waiting for the connection to load this conversation.</p>
-              {:else if (conversationSubloadsLoading || cachedConversationRefreshing || !canonicalTimelineIsReady(currentConversation?.conversation_id ?? '')) && !historyError && !sessionsError}
+          {#snippet empty()}
+              {#if !currentConversation && !error}
                 <div class="rounded-2xl border border-dashed border-control-border px-4 py-10 text-center text-sm text-muted">
-                  {#if initialLoadTimedOut}
+                  {#if connectivityOwnsNotices}
+                    Waiting for the connection to load this conversation.
+                  {:else if initialLoadTimedOut}
                     Conversation data is still loading. Use Retry above if it stays stuck.
                   {:else}
                     Loading conversation history and preparing the live stream.
                   {/if}
                 </div>
-              {:else if !historyError && !sessionsError && !hasOlderMessages && !olderMessagesCursor && !hasAnyActiveTurnTimelineItem() && !turnInProgress && !pendingDirectQuestion && !pendingCredentialRequest && queuedMessages.length === 0}
-                <p class="px-4 py-16 text-center text-sm text-quiet">
-                  Send the first message to start this conversation.
-                </p>
-              {:else if !historyError && !sessionsError}
-                <p class="px-4 py-16 text-center text-sm text-quiet" role="status">Loading conversation history.</p>
+              {:else}
+                {#if connectivityOwnsNotices && (historyError || sessionsError)}
+                  <p class="px-4 py-16 text-center text-sm text-quiet" role="status">Waiting for the connection to load this conversation.</p>
+                {:else if (conversationSubloadsLoading || cachedConversationRefreshing || !canonicalTimelineIsReady(currentConversation?.conversation_id ?? '')) && !historyError && !sessionsError}
+                  <div class="rounded-2xl border border-dashed border-control-border px-4 py-10 text-center text-sm text-muted">
+                    {#if initialLoadTimedOut}
+                      Conversation data is still loading. Use Retry above if it stays stuck.
+                    {:else}
+                      Loading conversation history and preparing the live stream.
+                    {/if}
+                  </div>
+                {:else if !historyError && !sessionsError && !chatV2Store.snapshot.hasMoreBefore && !hasAnyActiveTurnTimelineItem() && !turnInProgress && !hasVisiblePending && queuedMessages.length === 0}
+                  <p class="px-4 py-16 text-center text-sm text-quiet">
+                    Send the first message to start this conversation.
+                  </p>
+                {:else if !historyError && !sessionsError}
+                  <p class="px-4 py-16 text-center text-sm text-quiet" role="status">Loading conversation history.</p>
+                {/if}
               {/if}
-            {:else}
-              <ChatV2TimelineList
-                onHandoffConversation={(item) => {
-                  openNewConversationModal();
-                  if (!currentConversation) return;
-                  newChatHandoff = item;
-                  newChatHandoffSource = currentConversation.conversation_id;
-                  newChatAgentId = currentConversation.agent_id;
-                  newChatAgentProfileId = currentConversation.agent_profile_id || activeAgentProfileLabel() || '';
-                  newChatProjectId = currentConversation.project_id || '';
-                }}
-                items={displayedTimeline}
-                loadedItems={renderableVisibleItems}
-                scope={currentConversation ? { key: `conversation:${currentConversation.conversation_id}`, kind: 'conversation', conversation_id: currentConversation.conversation_id } : undefined}
-                cycleStates={chatV2Store.cycleStates}
-                 runtime={chatV2Store.snapshot.runtime}
-                 onProviderSwitchResponse={currentConversation && !isReadOnly(currentConversation)
-                   ? async (response) => {
-                     if (response.conversation_id === currentConversation?.conversation_id) await applyCommandResponse(response);
-                   } : undefined}
-                agent={currentConversation ? conversationAgentForDisplay(currentConversation) : null}
-                searchQuery={chatSearchQuery}
-                searchMatchedIds={chatSearchOpen ? chatSearchMatchedMessageIds : emptySearchMatchedIds}
-                 searchSelectedId={selectedChatSearchTargetId}
-                 preferences={$userPreferences}
-                 onViewSession={handleViewSession}
-                  onOpenWork={(category, sessionId, path, sourceItemId) => openInspectorWork(category, sessionId, path && sourceItemId ? { workItemId: sourceItemId, files: [{ path }] } : undefined)}
-              />
-            {/if}
-
-        </TimelineViewport>
+          {/snippet}
+        </SurfaceTimeline>
+        {#if pendingModel}
+          {@const shownPending = pendingModel}
+          <div class="pointer-events-none absolute inset-x-3 bottom-3 top-3 z-30" data-testid="page-pending-interactions">
+            <DeferredView load={loadPendingInteractions} label="">
+              {#snippet children(PendingRequests)}<PendingRequests pending={shownPending} belongs={pendingBelongs} presentation="floating" />{/snippet}
+            </DeferredView>
+          </div>
+        {/if}
+        </div>
         {#if sideThreads.store?.openPanelId}
           <DeferredView load={() => import('$lib/components/side-threads/SideThreadPanelHost.svelte')} label="">
             {#snippet children(loaded)}<loaded.default />{/snippet}
@@ -13166,42 +8010,7 @@ import X from 'lucide-svelte/icons/x';
         {/if}
 
         <div bind:this={footerChromeEl} class="shrink-0 space-y-3">
-          <!--
-            Escalation approval prompt: pinned footer chrome directly above
-            the composer, not inside the scrolling timeline, so it stays
-            visible without forced scrolling. Sequential: shows one
-            escalation at a time and surfaces the queued count. A settled
-            acknowledgement (decision-correct, rendered immediately after a
-            successful REST resolve) only occupies this slot once the queue
-            is empty, so a queued escalation always takes priority.
-          -->
-          {#if visibleEscalations.length > 0}
-            {@const current = visibleEscalations[0]}
-            <div class="px-3" data-testid="escalation-prompt-pinned">
-              <EscalationPrompt
-                item={current}
-                secondsRemaining={escalationSecondsRemaining(current)}
-                pending={escalationBusyCallId === current.call_id}
-                queuedCount={visibleEscalations.length - 1}
-                onApprove={(note) => handleEscalationDecision(current.call_id, 'approve', note)}
-                onDeny={(note) => handleEscalationDecision(current.call_id, 'deny', note)}
-              />
-            </div>
-          {:else if escalationSettledAck}
-            <div class="px-3" data-testid="escalation-settled-ack">
-              <div class={`w-full rounded-[1.4rem] border px-4 py-3 shadow-card sm:rounded-3xl ${escalationSettledAck.decision === 'approve' ? 'border-success-border bg-success-subtle text-success' : 'border-warning-border bg-warning-subtle text-warning'}`}>
-                <div class="flex items-center gap-2.5">
-                  <span class="h-2 w-2 shrink-0 rounded-full bg-current opacity-80" aria-hidden="true"></span>
-                  <div class="min-w-0 flex-1">
-                    <p class="text-sm font-semibold">
-                      {escalationSettledAck.decision === 'approve' ? 'Approved' : 'Denied'} · {escalationSettledAck.toolName ?? 'Escalated action'}
-                    </p>
-                  </div>
-                </div>
-              </div>
-            </div>
-          {/if}
-          {#if !childView}
+          {#if !navigation.selected}
           {#if pinnedTransientNotice}
             <div class="px-3" data-testid="pinned-transient-notice">
               <ChatV2TimelineItemRenderer
@@ -13213,121 +8022,53 @@ import X from 'lucide-svelte/icons/x';
             </div>
           {/if}
           {#if shouldShowOngoingWorkDrawer}
-            <TimelineOngoingWorkDrawer
-              todos={chatTodos}
-              work={currentConversationWork}
-              truncated={backgroundWork.truncated}
-              bind:open={ongoingWorkDrawerOpen}
-              onViewSession={handleViewSession}
-            />
+            <div class="border-t border-separator px-4 py-3">
+              <TimelineOngoingWorkDrawer
+                todos={chatTodos}
+                work={currentConversationWork}
+                truncated={backgroundWork.truncated}
+                bind:open={ongoingWorkDrawerOpen}
+                onViewSession={viewSession}
+              />
+            </div>
           {/if}
+          {/if}
+
+          {#if currentConversation && !isReadOnly(currentConversation) && queuedMessages.length > 0}
+            {@const queueConversationId = currentConversation.conversation_id}
+            <!-- The queue panel windows and panels use: edit and delete go through the chat's own store. -->
+            <DeferredView load={loadQueuedMessagesPanel} label="">
+              {#snippet children(QueuedMessagesPanel)}
+                <QueuedMessagesPanel
+                  conversationId={queueConversationId}
+                  messages={queuedMessages}
+                  loadGeneration={() => conversationLoadRequestId}
+                  onMutation={applyQueuedMutation}
+                  onFailed={(failedConversationId: string) => recoverChatV2Snapshot(failedConversationId)}
+                />
+              {/snippet}
+            </DeferredView>
           {/if}
 
           <!-- Composer or read-only banner -->
           {#if currentConversation && isManagedConversation(currentConversation)}
-            <ManagedConversationControls
-              conversation={currentConversation}
-              busy={managedActionBusy}
-              error={managedActionError}
-              onStop={() => void stopManagedConversation()}
-              onTerminate={() => void terminateManagedConversation()}
-              onSend={(message) => {
-                managedInstruction = message;
-                void sendManagedInstruction();
-              }}
-              onTakeControl={() => void takeControlOfManagedConversation()}
-            />
-            <!-- Legacy inline controls retained only in git history.
-            <div class="rounded-2xl border border-sky-500/30 bg-sky-500/10 px-4 py-3 text-sm text-sky-100">
-              <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                <div class="min-w-0 sm:flex-1">
-                  <p class="font-medium">Agent work</p>
-                  <p class="mt-1 text-sky-100/80">
-                    Read-only target conversation · state {managedConversationState(currentConversation)} · turn {managedTurnState(currentConversation)}
-                  </p>
-                  <div class="mt-2 flex flex-wrap items-center gap-3">
-                    {#if currentConversation.managed_agent?.controller_conversation_id}
-                      <a
-                        class="inline-flex items-center gap-1 text-xs font-medium text-sky-100 underline-offset-4 hover:underline"
-                        href={conversationUrl(currentConversation.managed_agent.controller_conversation_id)}
-                      >
-                        Open controlling conversation
-                        <ExternalLink class="h-3 w-3" />
-                      </a>
-                    {/if}
-                    {#if currentConversation.managed_agent?.follow_up_conversation_id}
-                      <a
-                        class="inline-flex items-center gap-1 text-xs font-medium text-sky-100 underline-offset-4 hover:underline"
-                        href={conversationUrl(currentConversation.managed_agent.follow_up_conversation_id)}
-                      >
-                        Open follow-up conversation
-                        <ExternalLink class="h-3 w-3" />
-                      </a>
-                    {/if}
-                  </div>
-                  {#if currentConversation.managed_agent?.last_error && managedTurnState(currentConversation) !== 'running' && managedTurnState(currentConversation) !== 'queued'}
-                    <p class="mt-2 break-words text-xs text-rose-100">Last error: {currentConversation.managed_agent.last_error}</p>
-                  {/if}
-                </div>
-                <div class="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:shrink-0 sm:flex-wrap sm:justify-end">
-                  {#if managedConversationActive(currentConversation)}
-                    <Button class="w-full sm:w-auto" size="sm" variant="danger" disabled={managedActionBusy !== null} onclick={stopManagedConversation}>
-                      {managedActionBusy === 'stop' ? 'Stopping…' : 'Stop'}
-                    </Button>
-                  {/if}
-                  <Button
-                    class="w-full sm:w-auto"
-                    size="sm"
-                    variant="secondary"
-                    disabled={managedActionBusy !== null || managedConversationState(currentConversation) === 'closed' || managedConversationActive(currentConversation)}
-                    onclick={() => {
-                      managedActionError = '';
-                      managedInstructionOpen = !managedInstructionOpen;
-                    }}
-                  >
-                    Send instruction
-                  </Button>
-                  <Button
-                    class={managedConversationActive(currentConversation) ? 'col-span-2 w-full sm:col-span-1 sm:w-auto' : 'w-full sm:w-auto'}
-                    size="sm"
-                    variant="secondary"
-                    disabled={managedActionBusy !== null || managedConversationState(currentConversation) === 'closed' || managedConversationActive(currentConversation)}
-                    onclick={takeControlOfManagedConversation}
-                  >
-                    {managedActionBusy === 'take-control' ? 'Forking…' : 'Take control'}
-                  </Button>
-                </div>
-              </div>
-              {#if managedConversationActive(currentConversation)}
-                <p class="mt-2 text-xs text-sky-100/70">Stop the current turn before sending a manual instruction or taking control.</p>
-              {/if}
-              {#if managedInstructionOpen && managedConversationState(currentConversation) !== 'closed'}
-                <form class="mt-3 space-y-2" onsubmit={(event) => { event.preventDefault(); void sendManagedInstruction(); }}>
-                  <textarea
-                    class="min-h-24 w-full rounded-2xl border border-sky-300/25 bg-slate-950/40 px-3 py-2 text-sm text-sky-50 outline-none placeholder:text-sky-100/45 focus:border-sky-200/60"
-                    placeholder="Send a message into this managed conversation while keeping the parent notification link intact…"
-                    value={managedInstruction}
-                    disabled={managedActionBusy !== null || managedConversationActive(currentConversation)}
-                    oninput={(event) => { managedInstruction = event.currentTarget.value; managedActionError = ''; }}
-                  ></textarea>
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <p class="text-xs text-sky-100/65">This uses the managed send path; the conversation remains managed.</p>
-                    <div class="flex items-center gap-2">
-                      <Button size="sm" variant="ghost" type="button" disabled={managedActionBusy !== null} onclick={() => { managedInstructionOpen = false; managedActionError = ''; }}>
-                        Cancel
-                      </Button>
-                      <Button size="sm" type="submit" disabled={managedActionBusy !== null || managedConversationActive(currentConversation) || !managedInstruction.trim()}>
-                        {managedActionBusy === 'send' ? 'Sending…' : 'Send'}
-                      </Button>
-                    </div>
-                  </div>
-                </form>
-              {/if}
-              {#if managedActionError}
-                <p class="mt-2 break-words text-xs text-rose-100">{managedActionError}</p>
-              {/if}
-            </div>
-            -->
+            {@const managedConversation = currentConversation}
+            <DeferredView load={loadManagedConversationControls} label="Loading agent work controls…">
+              {#snippet children(ManagedConversationControls)}
+                <ManagedConversationControls
+                  conversation={managedConversation}
+                  busy={managedActionBusy}
+                  error={managedActionError}
+                  onStop={() => void stopManagedConversation()}
+                  onTerminate={() => void terminateManagedConversation()}
+                  onSend={(message: string) => {
+                    managedInstruction = message;
+                    void sendManagedInstruction();
+                  }}
+                  onTakeControl={() => void takeControlOfManagedConversation()}
+                />
+              {/snippet}
+            </DeferredView>
           {:else if currentConversation && currentConversation.is_readonly_for_caller}
             <div class="mx-3 mb-2 flex h-9 items-center justify-between gap-2 rounded-xl border border-control-border bg-surface/60 px-3 text-xs text-muted sm:mx-5" data-testid="shared-conversation-banner">
               <span class="truncate" title={`Shared by ${sharedConversationAuthor(currentConversation)}${canContinueSharedConversation(currentConversation) ? '' : '. Agent access is required to continue in your own chat.'}`}>
@@ -13369,187 +8110,9 @@ import X from 'lucide-svelte/icons/x';
                 Start new conversation
               </Button>
             </div>
-          {:else}
-          <!--
-            Composer: sits flush at the bottom of the viewport and spans
-            the full width of the chat area. No outer card, no recessed
-            background — the textarea below carries its own border. The
-            visualViewport-sized app shell moves the footer above the
-            keyboard. The bottom control inset is a fixed small clearance
-            when the keyboard is closed and zero while it is open, so iOS
-            home-indicator clearance belongs to the same transparent footer
-            surface rather than appearing as a detached background slab.
-          -->
-          <form class="shrink-0 space-y-2 px-3 pt-3 sm:space-y-3 sm:px-5 sm:pt-4" style="padding-bottom: var(--app-bottom-control-inset);" onsubmit={(event) => { event.preventDefault(); void handleSend(); }}>
-            <!--
-              Slash command suggestions dropdown. Caps its height and scrolls
-              internally so a long match list cannot push the composer up
-              and force the timeline to reflow (the regression that read as
-              "the whole page including the header scrolls when typing /").
-              `overscroll-contain` keeps the gesture trapped inside the box
-              instead of bubbling to the timeline.
-            -->
-            {#if pendingDirectQuestionVisible && pendingDirectQuestion && !directQuestionAck}
-              <PendingRequestPanel id="pending-direct-question-panel" title="Assistant requested more input" bind:collapsed={directQuestionCollapsed}>
-                  {#snippet status()}
-                      {#if directQuestionSubmitting}
-                        <LiveDots inline={true} size="sm" label="Answering" />
-                      {:else if directQuestionVisibleItems.length > 1}
-                        <span class="rounded-full border border-info-border bg-inset/40 px-2 py-0.5 font-mono text-[11px] text-info">
-                          {directQuestionCurrentIndex + 1}/{directQuestionVisibleItems.length}
-                        </span>
-                      {/if}
-                  {/snippet}
-                  {#if pendingDirectQuestion.context}
-                    <p class="mt-2 max-h-16 overflow-y-auto overscroll-contain text-xs leading-5 text-secondary">{pendingDirectQuestion.context}</p>
-                  {/if}
-                  {#if currentDirectQuestion}
-                    {#key `${currentDirectQuestion.id}:${directQuestionCurrentIndex}`}
-                    <div class="rounded-2xl border border-info-border bg-surface p-3">
-                      {#if currentDirectQuestion.header}
-                        <p class="text-xs uppercase tracking-[0.2em] text-secondary">{currentDirectQuestion.header}</p>
-                      {/if}
-                      <p class="text-sm font-medium text-foreground">{currentDirectQuestion.question}</p>
-                      {#if currentDirectQuestion.required}
-                        <p class="mt-1 text-[11px] uppercase tracking-[0.18em] text-secondary">Required</p>
-                      {:else}
-                        <p class="mt-1 text-[11px] uppercase tracking-[0.18em] text-muted">Optional</p>
-                      {/if}
-                      {#if currentDirectQuestion.options.length > 0}
-                        <div class="mt-3 space-y-2">
-                          {#each currentDirectQuestion.options as option (option.id)}
-                            <button
-                              class={`flex w-full items-start gap-3 rounded-2xl border px-3 py-2 text-left text-xs transition ${directQuestionOptionSelected(currentDirectQuestion.id, option.id) ? 'border-accent bg-accent-subtle text-strong' : 'border-control-border bg-surface text-foreground hover:bg-surface-hover'}`}
-                              type="button"
-                              disabled={directQuestionSubmitting}
-                              onclick={() => { submitDirectQuestionOption(currentDirectQuestion, option.id); }}
-                            >
-                              <span class={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center border ${currentDirectQuestion.multiple ? 'rounded' : 'rounded-full'} ${directQuestionOptionSelected(currentDirectQuestion.id, option.id) ? 'border-accent bg-accent text-on-accent' : 'border-control-border bg-surface'}`}>
-                                {#if directQuestionOptionSelected(currentDirectQuestion.id, option.id)}
-                                  {#if currentDirectQuestion.multiple}
-                                    ✓
-                                  {:else}
-                                    <span class="h-1.5 w-1.5 rounded-full bg-on-accent"></span>
-                                  {/if}
-                                {/if}
-                              </span>
-                              <span class="min-w-0">
-                                <span class="block font-medium">{option.label}</span>
-                                {#if option.description}
-                                  <span class="mt-0.5 block text-secondary">{option.description}</span>
-                                {/if}
-                              </span>
-                            </button>
-                          {/each}
-                        </div>
-                      {/if}
-                      {#if currentDirectQuestion.allow_custom}
-                        <textarea
-                          value={directQuestionState(currentDirectQuestion.id).custom}
-                          oninput={(event) => setDirectQuestionCustom(currentDirectQuestion.id, event.currentTarget.value)}
-                          class="mt-3 min-h-[72px] w-full rounded-2xl border border-control-border bg-inset px-3 py-2 text-sm text-foreground placeholder:text-muted focus:border-accent"
-                          placeholder={currentDirectQuestion.options.length > 0 ? 'Optional custom answer' : 'Type your answer'}
-                          disabled={directQuestionSubmitting}
-                        ></textarea>
-                      {/if}
-                    </div>
-                    {/key}
-                  {:else}
-                    <p class="rounded-2xl border border-info-border bg-surface p-3 text-secondary">Waiting for question details…</p>
-                  {/if}
-                  {#if currentDirectQuestion?.options.length}
-                    <p class="mt-2 text-xs text-secondary">Selecting an option only updates this answer. Use Next or Submit to continue.</p>
-                  {/if}
-                  {#if directQuestionVisibleItems.length > 1}
-                    <div class="mt-3 grid gap-1" style={`grid-template-columns: repeat(${Math.min(directQuestionVisibleItems.length, 7)}, minmax(0, 1fr));`} aria-hidden="true">
-                      {#each directQuestionVisibleItems as item, index (item.id)}
-                        <span class={`h-1.5 rounded-full ${index === directQuestionCurrentIndex ? 'bg-accent' : directQuestionAnswerSatisfies(item) && (directQuestionState(item.id).selected.length > 0 || directQuestionState(item.id).custom.trim()) ? 'bg-accent/60' : 'bg-control-border'}`}></span>
-                      {/each}
-                    </div>
-                  {/if}
-                {#snippet footer()}
-                {#if currentDirectQuestion}
-                  <div class="flex flex-wrap items-center gap-2">
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      class="border-danger-border bg-danger-subtle text-danger hover:bg-surface-hover"
-                      disabled={directQuestionSubmitting}
-                      onclick={() => { void cancelDirectQuestionRequest(); }}
-                    >
-                      Stop request
-                    </Button>
-                    {#if directQuestionVisibleItems.length > 1 && directQuestionCurrentIndex > 0}
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        class="min-w-10 px-2"
-                        aria-label="Previous question"
-                        disabled={directQuestionSubmitting}
-                        onclick={goToPreviousDirectQuestion}
-                      >
-                        ←
-                      </Button>
-                    {/if}
-                    {#if directQuestionCurrentIndex < directQuestionVisibleItems.length - 1}
-                      <Button
-                        size="sm"
-                        class="ml-auto"
-                        disabled={directQuestionSubmitting || !canGoToNextDirectQuestion()}
-                        onclick={goToNextDirectQuestion}
-                      >
-                        Next →
-                      </Button>
-                    {:else}
-                      <Button
-                        size="sm"
-                        class="ml-auto"
-                        disabled={directQuestionSubmitting || !currentDirectQuestionReplyHasAnswer()}
-                        onclick={() => { void submitCurrentDirectQuestionReply(); }}
-                      >
-                        Submit
-                      </Button>
-                    {/if}
-                  </div>
-                {/if}
-                {/snippet}
-              </PendingRequestPanel>
-            {:else if pendingCredentialRequest}
-              <CredentialRequestForm
-                compact={true}
-                notification={pendingCredentialRequest}
-                onResolved={async () => {
-                  pendingCredentialRequest = null;
-                  await refreshPendingDirectQuestion();
-                }}
-              />
-            {:else}
-            {#if !childView}
-            {@const quickProfileAgent = currentConversation ? conversationAgent(currentConversation) : null}
-            {#snippet composerSettings()}
-             {#if quickProfileAgent && !turnInProgress && !awaitingAssistantStart}
-              <AgentQuickProfileSwitcher
-                 agent={quickProfileAgent}
-                  runtimeSelection={currentConversation?.active_session_id
-                    ? quickProfileRuntimeBySession[currentConversation.active_session_id] ?? null
-                    : null}
-                profileId={latestRuntimeSelection && latestRuntimeSelection.sessionId === currentConversation?.active_session_id
-                  ? latestRuntimeSelection.selection.profile_id
-                  : activeAgentProfileLabel()}
-                disabled={turnInProgress || awaitingAssistantStart || composerAdmissionBusy || voiceTranscribing}
-                busy={quickProfileBusy}
-                hasDraft={Boolean(composer.trim() || composerAttachments.length)}
-                conversationId={currentConversation?.conversation_id}
-                onSelect={(profileId) => { void selectQuickProfile(profileId); }}
-              />
-            {/if}
-            {/snippet}
-            {#if voiceTranscribing}
-              <div class="flex items-center gap-2 rounded-2xl border border-info-border bg-info-subtle px-3 py-2 text-xs text-info" aria-live="polite">
-                <span class="inline-block h-2 w-2 animate-pulse rounded-full bg-info"></span>
-                Transcribing voice message…
-              </div>
-            {/if}
+          {:else if currentConversation && !navigation.selected}
+          <!-- The composer windows and panels use; the conversation controller sends what it submits. -->
+          <div class="shrink-0 space-y-2 border-t border-separator bg-chrome/95 px-3 pt-3" style="padding-bottom: var(--app-bottom-control-inset);">
             {#if persistentChatMode === 'plan'}
               <div class="flex items-center justify-between gap-3 rounded-2xl border border-blue-border bg-blue-subtle px-3 py-2 text-xs text-blue-tone" aria-live="polite">
                 <span><strong class="font-semibold">Plan mode active.</strong> This chat is read-only until you send <span class="font-mono">/build</span> or <span class="font-mono">/default</span>.</span>
@@ -13561,128 +8124,65 @@ import X from 'lucide-svelte/icons/x';
                 <span class="rounded-full border border-orange-border bg-orange-subtle px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.2em] text-orange-tone">Build</span>
               </div>
             {/if}
-            <!--
-              iMessage-style single-line composer:
-              * Paperclip on the leading edge is a <label> wrapping an
-                sr-only file input. Native label→input activation opens
-                the iOS file picker reliably without the previous
-                opacity-0 overlay, which on iOS used to show its tap
-                highlight across the textarea width when the invisible
-                <input>'s intrinsic box spilled past the 36px icon.
-              * The textarea grows vertically up to a cap. Using
-                `items-center` on the pill keeps the paperclip, the
-                text baseline, and the trailing button visually on one
-                line when the composer is a single row.
-              * The trailing icon is context-sensitive: a send arrow when
-                there is content to submit, a queued-send variant when a
-                turn is already running, a stop square only when running
-                with no draft, and nothing when idle + empty.
-               * Software-keyboard Enter inserts a newline. Physical-keyboard
-               * Enter follows the persisted Enter-to-send preference.
-            -->
-              {@const capturedComposerRecovery = composerRecoveryScope}
-              <LegacyComposerRecovery candidates={composerLegacyCandidates} onSelect={(candidate, mode) => {
-                if (!canSelectRecovery(capturedComposerRecovery, composerRecoveryScope, conversationIdFromRoute(),
-                  conversationLoadRequestId, composerAlive, candidate)) return;
-                const chosen = selectLegacyInput(candidate, mode);
-                composer = chosen.text; composerAttachments = chosen.attachments;
-                composerInputRevision = chosen.input_revision; composerInputMode = chosen.chat_mode; composerRevision++;
-                composerLegacyCandidates = []; composerLegacyRecovery = false;
-                if (currentDraftKey) writeDraft(currentDraftKey, composer);
-              }} />
-             <ChatV2Composer
-                feedback={includedFeedback}
-                bind:value={() => composer, (value) => { editComposerInput(); composer = value; }}
-                bind:attachments={() => composerAttachments, (value) => { editComposerInput(); composerAttachments = value; }}
-              bind:textarea={composerElement}
-              conversationId={currentConversation?.conversation_id}
-              placeholder={isLlmUnavailableForSetup() ? 'Configure an LLM provider to start chatting.' : pendingDirectQuestion ? 'Answer the pending clarification request...' : `Message ${currentAgentDisplayName}`}
-              ariaLabel="Chat message"
-              settings={composerSettings}
-              disabled={!currentConversation || isReadOnly(currentConversation) || isLlmUnavailableForSetup() || directQuestionSubmitting || voiceTranscribing}
-               busy={directQuestionSubmitting || voiceTranscribing || quickProfileBusy}
-              active={turnInProgress}
-              stopping={cancelTurnPending}
-              allowQueue
-              onSend={handleSend}
-              onStop={() => { haptic.warning(); cancelActiveTurnWithChatV2(); }}
-              onFiles={uploadFiles}
-              onRemoveAttachment={cancelComposerAttachment}
-              onRetryAttachment={retryComposerAttachment}
-              onInput={syncComposerHeight}
-              onPaste={handlePaste}
+            <SurfaceComposer
+              bind:this={pageComposer}
+              conversationId={currentConversation.conversation_id}
+              controller={shownController}
+              loadController={() => loadedConversationController(currentConversation?.conversation_id ?? '')}
+              agent={conversationAgent(currentConversation)}
+              compact={false}
+              placeholder={isLlmUnavailableForSetup() ? 'Configure an LLM provider to start chatting.' : `Message ${currentAgentDisplayName}`}
+              disabled={isLlmUnavailableForSetup()}
+              runtimeActive={turnInProgress}
+              composerAriaLabel="Chat message"
+              composerTestId="chat-composer"
+              sendAriaLabel={null}
+              drainOnOpen={false}
               onOpenMode={openConversationMode}
-              onSendRecorded={async () => {
-                await tick();
-                await handleSend();
+              onStopped={async () => {
+                haptic.warning();
+                const conversationId = currentConversation?.conversation_id;
+                if (!conversationId) return;
+                if (chatV2OwnsActiveConversation(conversationId)) applyChatV2StateToTimeline();
+                await recoverChatV2Snapshot(conversationId);
               }}
+              onSubmitted={followComposerSubmission}
+              onCommandResponse={applyCommandResponse}
+              onFollowTail={() => timelineSurface?.followTail()}
             />
-            {/if}
-            {/if}
-          </form>
+          </div>
           {/if}
         </div>
       </div>
 
       </div>
 
-      {#if childView && childWorkstream}
-        {@const deferredChildView = childView}
-        {@const deferredChildNode = childWorkstream}
+      {#if navigation.selected}
+        {@const opened = navigation.selected}
+        {@const openedAgent = agents.find((agent) => agent.agent_id === opened.node?.agent_id) ?? null}
         <aside class={`${inspectorPinned ? 'relative col-start-1 row-start-1 row-end-4' : 'absolute inset-0'} min-h-0 min-w-0 overflow-hidden`} data-testid="child-middle-column">
-          <DeferredView load={() => import('$lib/components/chat-v2/ChildChatView.svelte')}
-            label="Loading child conversation…" onCancel={closeSubSessionPanel}>
-          {#snippet children(loaded)}
-          <loaded.default
-            bind:this={childChat}
-            view={deferredChildView}
-            node={deferredChildNode}
-            agent={subSessionAgent() ?? null}
-            preferences={$userPreferences}
-            work={childBackgroundWork}
-            workTruncated={backgroundWork.truncated}
-            inspectorOpen={headerInfoOpen}
-            bind:userScrolledUp={subSessionUserScrolledUp}
-            onBack={navigateToStructuralParent}
-            onClose={closeSubSessionPanel}
-            onToggleInspector={(trigger) => {
-              headerInfoTrigger = trigger;
-              conversationInfoDrawer.setOpen(!headerInfoOpen);
-              if (conversationInfoDrawer.open) {
-                if (headerInfoMode === 'session') void loadSessionInfo();
-                else if (headerInfoMode === 'overview') loadVisibleActivityOverview();
-              } else {
-                cancelActivityOverviewDemand();
-              }
-            }}
-            onViewSession={handleViewSession}
-            onRuntimeActiveChange={((boundSessionId: string) => (active: boolean) => {
-              // Bind the session ID at the moment this ChildChatView instance
-              // is rendered, not when the (possibly delayed/async) event
-              // fires: by then `childView` may already refer to a different,
-              // newly-selected child, which would otherwise misattribute the
-              // update to the wrong session.
-              const currentNode = (scopedRootActivityOverview?.workstreams ?? [])
-                .find((item) => item.session_id === boundSessionId)
-                ?? (childView?.sessionId === boundSessionId ? childWorkstream : undefined);
-              const terminal = currentNode?.activity_state === 'closed'
-                || isTerminalSessionStatus(currentNode?.status);
-              runtimeActiveChildSessionIds = updateRuntimeActiveSessions(
-                runtimeActiveChildSessionIds,
-                boundSessionId,
-                active && !terminal,
-                currentNode?.status,
-                currentNode?.activity_state,
-              );
-            })(deferredChildView.sessionId)}
-            managedConversation={childManagedConversation}
-            managedBusy={childManagedBusy}
-            managedError={childManagedError}
-            onManagedStop={() => void runChildManagedAction('stop', { reason: 'Stopped by user from managed conversation UI' })}
-            onManagedSend={(message) => void runChildManagedAction('send', { message, wait: false })}
-             onManagedTakeControl={() => void runChildManagedAction('take-control')}
-             onManagedTerminate={() => void runChildManagedAction('close')}
-          />
+          <DeferredView load={loadSurfaceSession} label="Loading child conversation…" onCancel={() => navigation.reset()}>
+          {#snippet children(OpenedSession)}
+          <OpenedSession
+            bind:this={openedSession}
+            session={opened}
+            scope={navigation.scope}
+            parentConversationId={navigation.parentConversationId}
+            agent={openedAgent}
+            controllerSessionIds={[opened.sessionId, ...(opened.node?.backing_session_ids ?? [])]}
+            managedControls
+            search
+            onBack={() => { void navigation.back(); }}
+            onNavigateParent={(id) => navigation.toParentConversation(id)}
+            onOpenConversation={(id) => goto(conversationUrl(id))}
+            onViewSession={viewSession}
+            onOpenWork={(category, sessionId, path, sourceItemId) => openInspectorWork(category, path && sourceItemId ? { workItemId: sourceItemId, files: [{ path }] } : undefined, sessionId)}
+            onRuntimeActiveChange={(active) => { openedRuntime = { sessionId: opened.sessionId, active }; }}
+          >
+            {#snippet actions()}
+              <SessionDetailsButton compact open={headerInfoOpen} ariaControls="conversation-info-drawer" testId="child-header-info" onclick={toggleHeaderInfo} />
+            {/snippet}
+          </OpenedSession>
           {/snippet}
           </DeferredView>
         </aside>
@@ -13690,36 +8190,6 @@ import X from 'lucide-svelte/icons/x';
       {/if}
     </section>
   </div>
-{/if}
-
-{#if showNewChatModal}
-  {#await import('$lib/components/NewChatModal.svelte')}
-    <div class="fixed inset-0 z-50 grid place-content-center gap-3 bg-base/90" role="status">
-      <span>Loading new chat…</span>
-      <Button variant="secondary" onclick={closeNewConversationModal}>Cancel</Button>
-    </div>
-  {:then module}
-    <module.default
-      profileOnly={newChatHandoff !== null}
-      title={newChatHandoff ? 'Continue from handoff' : 'New chat'}
-      description={newChatHandoff ? 'Choose a profile. The handoff opens as an unsent draft.' : 'Choose the primary agent for the new conversation.'}
-      agents={agents.filter(agent => !agent.is_contact_only)}
-      bind:selectedAgentId={newChatAgentId}
-      bind:selectedAgentProfileId={newChatAgentProfileId}
-      bind:selectedAgentProfileMode={newChatAgentProfileMode}
-      {projects}
-      bind:selectedProjectId={newChatProjectId}
-      busy={newChatCreating}
-      error={newChatError}
-      oncancel={closeNewConversationModal}
-      onconfirm={() => void createNewConversation()}
-    />
-  {:catch}
-    <div class="fixed inset-0 z-50 grid place-content-center gap-3 bg-base/90" role="alert">
-      <span>Could not load new chat. Close and try again.</span>
-      <Button variant="secondary" onclick={closeNewConversationModal}>Close</Button>
-    </div>
-  {/await}
 {/if}
 
 {#if conversationModeOpen}
@@ -13745,21 +8215,6 @@ import X from 'lucide-svelte/icons/x';
 {/if}
 
 <style>
-  @keyframes slide-in-right {
-    from { transform: translateX(100%); }
-    to { transform: translateX(0); }
-  }
-  @keyframes slide-out-right {
-    from { transform: translateX(0); }
-    to { transform: translateX(100%); }
-  }
-  .animate-slide-in-right {
-    animation: slide-in-right 0.25s ease-out forwards;
-  }
-  .animate-slide-out-right {
-    animation: slide-out-right 0.25s ease-in forwards;
-  }
-
   @media (min-width: 1024px) {
     .chat-history-sidebar {
       width: var(--chat-sidebar-width);

@@ -4,6 +4,7 @@
   import { addToast } from '$lib/stores/toasts';
   import { get } from 'svelte/store';
   import { overlayStack } from '$lib/stores/overlays';
+  import { registerPaletteOpener } from '$lib/palette/open';
 
   // Keep the palette off chat's critical bundle path, but warm it during idle
   // time so the normal shortcut path never waits for a module download.
@@ -19,10 +20,10 @@
     }).catch((error) => { loading = null; throw error; });
     await loading;
   }
-  export async function show() {
+  export async function show(query = '') {
     try {
       await load();
-      if (alive) await instance?.show();
+      if (alive) await instance?.show(query);
     } catch {
       if (alive) addToast('Search could not load. Please try again.', 'error');
     }
@@ -39,8 +40,10 @@
       void show();
     }
     window.addEventListener('keydown', coldShortcut, true);
+    const unregister = registerPaletteOpener(show);
     return () => {
       alive = false;
+      unregister();
       if (supportsIdle) window.cancelIdleCallback(idle); else clearTimeout(idle);
       window.removeEventListener('keydown', coldShortcut, true);
     };

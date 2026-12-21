@@ -9,16 +9,16 @@ export const INSPECTOR_DEFAULT_WIDTH = 352;
 export const INSPECTOR_MAX_WIDTH = 960;
 
 /**
- * The Usage or Session tab when the saved inspector will be restored open on it (`restoreOpen`
- * as for `hydrate`), read before the drawer hydrates; otherwise null.
+ * Whether the saved inspector will be restored open (`restoreOpen` as for `hydrate`), read
+ * before the drawer hydrates.
  */
-export function restoredInspectorPanelTab(restoreOpen: boolean): 'usage' | 'session' | null {
-  if (!restoreOpen) return null;
+export function restoredInspectorOpen(restoreOpen: boolean): boolean {
+  if (!restoreOpen) return false;
   try {
-    const value = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? '{}') as { open?: boolean; tab?: string };
-    return value.open === true && (value.tab === 'usage' || value.tab === 'session') ? value.tab : null;
+    const value = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? '{}') as { open?: boolean };
+    return value.open === true;
   } catch {
-    return null;
+    return false;
   }
 }
 

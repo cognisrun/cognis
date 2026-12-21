@@ -17,7 +17,8 @@ logger = logging.getLogger(__name__)
 
 MAX_JOB_BYTES = 32_000_000
 # One evaluated page may return this much; a whole-document job returns at most
-# this per page of the document (eight pages at most).
+# this per page of the document (eight pages at most). The parameters a job
+# resolves get the same budget again (``over_result_limit``).
 MAX_RESULT_BYTES = 2_000_000
 MAX_DOCUMENT_RESULT_BYTES = 8 * MAX_RESULT_BYTES
 # Error categories a worker passes through by name; every other failure is
@@ -30,6 +31,9 @@ LIVE_EXPORT_BOUND_PARAMETERS = "live_export_bound_parameters"
 PASSED_ERRORS = frozenset(
     {INVALID_PARAMETERS, SOURCE_REWRITE_UNSUPPORTED, LIVE_EXPORT_BOUND_PARAMETERS}
 )
+# The file of an evaluation catalog kept for reuse. DuckDB names a database after its
+# file, so SQL sees the same catalog name ("memory") as in a catalog built in memory.
+CATALOG_FILE = "memory.duckdb"
 
 
 class EvaluationError(ValueError):
@@ -46,6 +50,16 @@ class EvaluationError(ValueError):
         super().__init__(code)
         self.message = message
         self.details = details
+
+
+def _start_failed(task: asyncio.Future[None]) -> None:
+    if not task.cancelled() and (error := task.exception()) is not None:
+        # The next job starts its worker itself and reports the failure to its caller.
+        logger.warning("Rich evaluation worker start failed: %s", type(error).__name__)
+
+
+def _encode_job(job: dict[str, Any]) -> bytes:
+    return json.dumps(job, allow_nan=False, separators=(",", ":")).encode() + b"\n"
 
 
 @dataclass
@@ -65,8 +79,58 @@ class EvaluationRuntime:
         self._capacity = workers + queue_size
         self._timeout = timeout
         self._closed = False
+        self._starting: asyncio.Future[None] | None = None
         self._extension_directory = os.environ.get(
             "COGNIS_DUCKDB_EXTENSION_DIRECTORY", str(Path.home() / ".duckdb" / "extensions")
+        )
+
+    @property
+    def timeout(self) -> float:
+        """The deadline of a job that does not name its own."""
+        return self._timeout
+
+    def start(self) -> None:
+        """Start idle workers in the background, so a job does not wait for one to start.
+
+        A worker imports its analytics engine when it starts, about 1.5 s; without this
+        the first jobs after a controller start and after a replaced worker pay for it.
+        """
+        if self._closed or (self._starting is not None and not self._starting.done()):
+            return
+        self._starting = asyncio.ensure_future(self._start_idle())
+        self._starting.add_done_callback(_start_failed)
+
+    async def _start_idle(self) -> None:
+        for _ in self._workers:
+            try:
+                worker = self._available.get_nowait()
+            except asyncio.QueueEmpty:
+                # The other workers run jobs, which start them if they must.
+                return
+            try:
+                if worker.process is None and not self._closed:
+                    worker.process = await self._spawn()
+            finally:
+                self._available.put_nowait(worker)
+
+    async def _spawn(self) -> asyncio.subprocess.Process:
+        return await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "cognis.core.evaluation_worker",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            limit=MAX_DOCUMENT_RESULT_BYTES + MAX_RESULT_BYTES + 4096,
+            env={
+                "PATH": os.defpath,
+                "LANG": "C.UTF-8",
+                "OPENBLAS_NUM_THREADS": "1",
+                "OMP_NUM_THREADS": "1",
+                # SQLite's native loader otherwise exhausts the address-space cap with glibc arenas.
+                "MALLOC_ARENA_MAX": "2",
+                "COGNIS_DUCKDB_EXTENSION_DIRECTORY": self._extension_directory,
+            },
         )
 
     async def _stop(self, worker: _Worker) -> None:
@@ -89,6 +153,12 @@ class EvaluationRuntime:
         replaces the runtime default for that job.
         """
         if self._closed or self._admitted >= self._capacity:
+            logger.warning(
+                "Rich evaluation refused: closed=%s admitted=%s capacity=%s",
+                self._closed,
+                self._admitted,
+                self._capacity,
+            )
             raise EvaluationError("evaluation_busy")
         self._admitted += 1
         try:
@@ -97,7 +167,9 @@ class EvaluationRuntime:
             self._admitted -= 1
 
     async def _execute(self, job: dict[str, Any], *, timeout: float | None = None) -> Any:
-        encoded = json.dumps(job, allow_nan=False, separators=(",", ":")).encode() + b"\n"
+        # A job and its result can each be tens of megabytes of JSON; coding them on
+        # the event loop would stall every other request for that long.
+        encoded = await asyncio.to_thread(_encode_job, job)
         if len(encoded) > MAX_JOB_BYTES:
             raise EvaluationError("evaluation_input_limit")
         worker = None
@@ -107,24 +179,7 @@ class EvaluationRuntime:
                 if self._closed:
                     raise EvaluationError("evaluation_unavailable")
                 if worker.process is None:
-                    worker.process = await asyncio.create_subprocess_exec(
-                        sys.executable,
-                        "-m",
-                        "cognis.core.evaluation_worker",
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.DEVNULL,
-                        limit=MAX_DOCUMENT_RESULT_BYTES + 4096,
-                        env={
-                            "PATH": os.defpath,
-                            "LANG": "C.UTF-8",
-                            "OPENBLAS_NUM_THREADS": "1",
-                            "OMP_NUM_THREADS": "1",
-                            # SQLite's native loader otherwise exhausts the address-space cap with glibc arenas.
-                            "MALLOC_ARENA_MAX": "2",
-                            "COGNIS_DUCKDB_EXTENSION_DIRECTORY": self._extension_directory,
-                        },
-                    )
+                    worker.process = await self._spawn()
                 process = worker.process
                 assert process.stdin is not None and process.stdout is not None
                 process.stdin.write(encoded)
@@ -136,12 +191,11 @@ class EvaluationRuntime:
                         "Rich evaluation worker exited: pid=%s exit_code=%s", process.pid, code
                     )
                     raise EvaluationError("evaluation_worker_lost")
-                result = json.loads(output)
-                if "error" in result:
-                    raise EvaluationError(
-                        result["error"], result.get("message"), result.get("details")
-                    )
-                return result["value"]
+            # Decoded after the deadline: the worker already answered in time.
+            result = await asyncio.to_thread(json.loads, output)
+            if "error" in result:
+                raise EvaluationError(result["error"], result.get("message"), result.get("details"))
+            return result["value"]
         except TimeoutError as exc:
             if worker:
                 await self._stop(worker)
@@ -159,8 +213,14 @@ class EvaluationRuntime:
         finally:
             if worker:
                 self._available.put_nowait(worker)
+                if worker.process is None:
+                    # A stopped worker's replacement starts now, not in the next job.
+                    self.start()
 
     async def close(self) -> None:
         """Kill and reap only the workers belonging to this controller runtime."""
         self._closed = True
+        if self._starting is not None:
+            # A start finishes once its process exists, so close reaps every worker.
+            await asyncio.gather(self._starting, return_exceptions=True)
         await asyncio.gather(*(self._stop(worker) for worker in self._workers))

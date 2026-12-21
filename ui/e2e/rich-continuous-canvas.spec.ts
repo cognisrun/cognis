@@ -1,15 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { resolve, basename } from 'node:path';
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { selectViewerTheme } from './viewer-theme';
 
 const build = resolve('standalone-build');
 const manifest = JSON.parse(readFileSync(resolve(build, '.vite/manifest.json'), 'utf8'));
 const entry = manifest['src/standalone.ts'];
-for (const scenario of ['design-document-composed', 'design-document-legacy', 'compact-alert-dashboard', 'daily-pulse-v2']) {
-const fixture = JSON.parse(readFileSync(resolve(`src/lib/rich-scenarios/scenarios/${scenario}.json`), 'utf8'));
-for (const width of [390, 1440]) {
-  test(`real standalone ${scenario} continuous canvas and styling at ${width}`, async ({ page }) => {
+async function openCanvas(page: Page, width: number, fixture: { id: string; [key: string]: unknown }) {
     await page.setViewportSize({ width, height: 900 });
     await page.route('**/api/v1/deliverables/standalone-assets/assets/*', async route => {
       const file = basename(new URL(route.request().url()).pathname);
@@ -26,7 +23,52 @@ for (const width of [390, 1440]) {
         <template id="cognis-deliverable-payload">${JSON.stringify({ ...fixture, instanceId: fixture.id }).replaceAll('<', '\\u003c')}</template>
         <script type="module" src="/api/v1/deliverables/standalone-assets/${entry.file}"></script></body></html>`,
     }));
-    await page.goto('/rich-canvas-smoke');
+    await page.goto('http://localhost/rich-canvas-smoke');
+}
+
+for (const width of [390, 1024, 1440]) {
+  test(`standalone app band fits a scrolling page at ${width}`, async ({ page }, info) => {
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await openCanvas(page, width, {
+      id: 'field-notes', title: 'Field notes', content: '',
+      payload: { type: 'dashboard', pages: [
+        { id: 'today', title: 'Today', blocks: Array.from({ length: 20 }, (_, i) => ({
+          type: 'markdown', content: `## Station ${i + 1}\n\nObservations from the ridge. Light winds, clear skies and good visibility across the valley.`,
+        })) },
+        { id: 'map', title: 'Map', blocks: [{ type: 'markdown', content: 'Locations' }] },
+      ] },
+    });
+    await page.addStyleTag({ content: `html { overflow-y: scroll; scrollbar-gutter: stable }
+      html::-webkit-scrollbar { display: block; width: 16px; height: 16px }
+      html::-webkit-scrollbar-thumb { background: gray }` });
+    const band = page.locator('.rich-app-band');
+    await expect(band).toHaveCSS('isolation', 'isolate');
+    await page.evaluate(() => document.fonts.ready);
+    for (const top of [0, 900]) {
+      await page.evaluate(y => window.scrollTo(0, y), top);
+      await expect.poll(() => page.evaluate(() => scrollY)).toBe(top);
+      const sizes = await band.evaluate(node => {
+        const ancestors = [];
+        for (let el: Element | null = node; el; el = el.parentElement) {
+          ancestors.push([el.classList[0] || el.tagName, el.scrollWidth, el.clientWidth, getComputedStyle(el).overflowX]);
+        }
+        const root = document.scrollingElement!;
+        return { ancestors, before: getComputedStyle(node, '::before').width, height: root.scrollHeight,
+          scroll: root.scrollWidth, client: root.clientWidth };
+      });
+      console.log(JSON.stringify(sizes));
+      expect(sizes.height).toBeGreaterThan(1800);
+      expect(sizes.scroll).toBeLessThanOrEqual(sizes.client);
+      if (!top) await page.screenshot({ path: info.outputPath(`band-${width}.png`) });
+    }
+  });
+}
+
+for (const scenario of ['design-document-composed', 'design-document-legacy', 'compact-alert-dashboard', 'daily-pulse-v2']) {
+const fixture = JSON.parse(readFileSync(resolve(`src/lib/rich-scenarios/scenarios/${scenario}.json`), 'utf8'));
+for (const width of [390, 1440]) {
+  test(`real standalone ${scenario} continuous canvas and styling at ${width}`, async ({ page }) => {
+    await openCanvas(page, width, fixture);
     const viewer = page.getByTestId('rich-deliverable');
     const chrome = page.getByTestId('document-toolbar');
     for (const theme of ['light', 'dark'] as const) {

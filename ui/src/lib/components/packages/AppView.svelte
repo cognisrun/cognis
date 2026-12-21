@@ -8,11 +8,13 @@
   import { libraryHref } from '$lib/library';
   import { kindLabel, managedByText, planFailure, resourceHref, resourceTitle, safeText } from '$lib/packages';
   import { packageStatusPresentation } from '$lib/status';
+  import { appUpdateVersion } from '$lib/store-lifecycle';
   import { auth } from '$lib/stores/auth';
-  import type { PackageConfigurationDetail, PackageDetail, PackageLedgerResource, StoreListing } from '$lib/types/api';
+  import type { PackageConfigurationDetail, PackageDetail, PackageLedgerResource, PackagePlan, StoreListing } from '$lib/types/api';
   import AppIcon from './AppIcon.svelte';
   import HealthCard from './HealthCard.svelte';
   import PlanFlow from './PlanFlow.svelte';
+  import PlanReview from './PlanReview.svelte';
   import '$lib/components/store/store.css';
 
   let { configurationId }: { configurationId: string } = $props();
@@ -20,11 +22,12 @@
   let configuration = $state<PackageConfigurationDetail | null>(null);
   let detail = $state<PackageDetail | null>(null);
   let error = $state('');
-  let flow = $state<'settings' | 'remove' | null>(null);
+  let flow = $state<'settings' | 'remove' | 'approve' | null>(null);
   let checking = $state(false);
   let checkError = $state('');
   // Store data is decoration here: without it the header has no icon image and no update chip.
   let listing = $state<StoreListing | null>(null);
+  const updateVersion = $derived(configuration && appUpdateVersion(listing, configuration));
   // Agent display names for the resources that belong to one; an agent in no list is "an agent", never its ID.
   let ownAgentNames = $state<ReadonlyMap<string, string>>(new Map());
   // A project app shows its project, and the project's agents are named for people who do not own them.
@@ -43,6 +46,49 @@
   const hrefOf = (resource: PackageLedgerResource): string | null => (resource.kind === 'schedule' && !canOpenSchedules ? null : resourceHref(resource));
   const entryTitle = $derived(configuration?.entry?.title
     ?? detail?.resources.find((item) => item.key === configuration?.app?.entry)?.title ?? 'document');
+  // The person's own apps (local.*) have a source to export and import.
+  const ownApp = $derived(configuration?.package_id.startsWith('local.') ?? false);
+  // A plan made here for the person to review: an imported source's next version.
+  let review = $state<{ title: string; plan: PackagePlan } | null>(null);
+  let working = $state(false);
+  let actionError = $state('');
+  let dropping = $state(false);
+
+  async function exportSource(): Promise<void> {
+    if (working || !configuration) return;
+    working = true; actionError = '';
+    try {
+      const exported = await api.packages.exportSource(configuration.package_id, configuration.package_version);
+      const link = await api.artifacts.signedUrl(exported.artifact_id);
+      location.assign(link.url);
+    } catch (caught) {
+      actionError = `Export failed: ${planFailure(caught).message}`;
+    } finally {
+      working = false;
+    }
+  }
+
+  /** A dropped source file (.cognispkg) becomes the app's next version; its plan waits for review. */
+  async function importSource(event: DragEvent): Promise<void> {
+    event.preventDefault();
+    dropping = false;
+    const file = event.dataTransfer?.files?.[0];
+    if (!file || working || !configuration || !ownApp || !canChange) return;
+    working = true; actionError = '';
+    try {
+      const uploaded = await api.artifactDocuments.upload(file, file.name, []);
+      const released = await api.packages.release({ package_id: configuration.package_id, source_artifact_id: uploaded.id });
+      const mine = released.plans.find((item) => item.configuration_id === configuration?.id);
+      if (mine?.plan) review = { title: `Version ${released.version}`, plan: mine.plan };
+      else actionError = released.waiting_for_ok
+        ? `Version ${released.version} needs your OK in the Store first.`
+        : `Version ${released.version} is released. ${mine?.message ?? ''}`.trim();
+    } catch (caught) {
+      actionError = `Import failed: ${planFailure(caught).message}`;
+    } finally {
+      working = false;
+    }
+  }
 
   async function load(): Promise<void> {
     const mine = ++generation;
@@ -91,11 +137,23 @@
       if (mine === generation) checking = false;
     }
   }
-  onMount(() => void load());
+  onMount(() => {
+    const approve = new URLSearchParams(location.search).get('approve') === '1';
+    void load().then(() => {
+      if (approve && canChange && configuration?.needs_owner_approval) flow = 'approve';
+    });
+  });
 </script>
 
 <svelte:head><title>{configuration?.title ?? 'App'} · Cognis</title></svelte:head>
-<section class="mx-auto w-full max-w-4xl space-y-6 px-4 py-6 sm:px-7 sm:py-8">
+<section
+  class="mx-auto w-full max-w-4xl space-y-6 px-4 py-6 sm:px-7 sm:py-8"
+  class:ring-2={dropping}
+  aria-label="App"
+  ondragover={(event) => { if (ownApp && canChange) { event.preventDefault(); dropping = true; } }}
+  ondragleave={() => { dropping = false; }}
+  ondrop={(event) => void importSource(event)}
+>
   {#if error}
     <p class="text-sm text-danger" role="alert">{error}</p>
     <Button variant="secondary" size="sm" onclick={() => void load()}>Retry</Button>
@@ -111,8 +169,8 @@
           <span>·&nbsp;{configuration.package_version}</span>
           {#if listing?.update_available && $auth.user?.role === 'viewer'}
             <span class="ml-1 text-xs text-info" data-testid="app-update">Version {listing.latest_version} is available</span>
-          {:else if listing?.update_available}
-            <a href={`/store/${configuration.package_id}`} class="store-pill strong ml-1 !min-h-7 px-3 text-xs" data-testid="app-update">Update to {listing.latest_version}</a>
+          {:else if updateVersion && $auth.user?.role !== 'viewer'}
+            <a href={`/store/${configuration.package_id}`} class="store-pill strong ml-1 !min-h-7 px-3 text-xs" data-testid="app-update">Update to {updateVersion}</a>
           {/if}
         </p>
         <div class="mt-2 flex flex-wrap items-center gap-2">
@@ -129,7 +187,7 @@
       {/if}
     </header>
 
-    <HealthCard health={configuration.health} {canChange} {canOpenSchedules} {checking} error={checkError} onCheck={() => void check()} onPlanAgain={() => { flow = 'settings'; }} />
+    <HealthCard health={configuration.health} canChange={canChange && !flow} {canOpenSchedules} {checking} error={checkError} onCheck={() => void check()} onPlanAgain={() => { flow = 'settings'; }} onApprove={() => { flow = 'approve'; }} />
 
     {#if configuration.status === 'needs_attention' && !configuration.health.issues.some((issue) => issue.code === 'apply_failed')}
       <div class="rounded-xl border border-warning-border bg-warning-subtle p-4" role="alert" data-testid="needs-attention">
@@ -144,7 +202,7 @@
     {/if}
 
     {#if flow && detail}
-      <Panel title={flow === 'settings' ? 'Settings' : 'Remove app'}>
+      <Panel title={flow === 'settings' ? 'Settings' : flow === 'approve' ? 'Approve schedules' : 'Remove app'}>
         {#key flow}
           <PlanFlow kind={flow} {detail} {configuration} onClose={() => { flow = null; void load(); }} onApplied={() => void load()} />
         {/key}
@@ -170,9 +228,22 @@
       {/if}
     </Panel>
 
-    {#if canChange && !flow}
+    {#if review}
+      <Panel title={review.title}>
+        {#key review.plan.plan_id}
+          <PlanReview plan={review.plan} onApplied={() => { review = null; void load(); }} onDiscarded={() => { review = null; }} />
+        {/key}
+      </Panel>
+    {/if}
+
+    {#if actionError}<p class="text-sm text-danger" role="alert">{actionError}</p>{/if}
+
+    {#if canChange && !flow && !review}
       <div class="flex flex-wrap gap-2">
         <Button variant="secondary" onclick={() => { flow = 'settings'; }}>Settings</Button>
+        {#if ownApp}
+          <Button variant="secondary" disabled={working} onclick={() => void exportSource()}>Export source</Button>
+        {/if}
         <Button variant="danger" onclick={() => { flow = 'remove'; }}>Remove</Button>
       </div>
     {/if}

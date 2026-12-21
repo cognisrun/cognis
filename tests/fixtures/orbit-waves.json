@@ -1,0 +1,4 @@
+[
+  {"type":"model","version":1,"title":"Jak dlouho trvá rok?","parameters":{"name":"orbit","mass":1,"radius":3}},
+  {"type":"model","version":1,"title":"Vlna na provaze","parameters":{"name":"waves","frequency":2,"amplitude":40}}
+]

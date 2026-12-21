@@ -11,7 +11,7 @@
   import type { PackageConfigurationDetail, PackageResourceOverview } from '$lib/types/api';
 
   /** Package configurations with the documents their ledger holds. */
-  const documentKinds = ['rich_document', 'duckdb_artifact'];
+  const documentKinds = ['rich_document', 'duckdb_artifact', 'data_artifact'];
 
   let configurations = $state<PackageConfigurationDetail[] | null>(null);
   // Resource titles by package; a missing entry only costs the friendly names.

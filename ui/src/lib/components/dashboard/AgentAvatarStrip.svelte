@@ -1,6 +1,7 @@
 <script lang="ts">
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
   import MessageCircle from 'lucide-svelte/icons/message-circle';
+  import { hscroll } from '$lib/dashboard/hscroll';
   import type { Agent } from '$lib/types/api';
 
   let {
@@ -25,7 +26,7 @@
 </script>
 
 {#if strip.length > 0}
-<div class="flex min-w-0 max-w-full items-center gap-3 overflow-x-auto pb-1" data-testid="dashboard-agent-strip" aria-label="Agents">
+<div class="flex min-w-0 max-w-full items-center gap-3 pb-1" data-testid="dashboard-agent-strip" aria-label="Agents" use:hscroll>
   {#each strip as agent (agent.agent_id)}
     <button
       type="button"

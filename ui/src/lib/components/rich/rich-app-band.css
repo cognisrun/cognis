@@ -1,0 +1,187 @@
+/* Only the interactive reader owns a band. The document underneath retains its publication tokens. */
+:is(.rich-full,.rich-deliverable)[data-app-band] {
+  --app-band-start: color-mix(in srgb, var(--rich-surface) 92%, var(--rich-text));
+  --app-band-end: var(--app-band-start);
+  --app-ink: var(--rich-text);
+  /* The one colour at the top edge, whatever the band's gradient does below it. The phone's status bar and the
+     desktop app's title bar take exactly this colour (reader-chrome.ts reads this token), so nothing meets them
+     with a seam. The band's first colour is the darker one in a dark band and the paler one in a light band, so
+     the system never has to pick its text colour from a mid tone. */
+  --app-band-top: var(--app-band-start);
+  --app-paint: linear-gradient(115deg,var(--app-band-start),var(--app-band-end));
+  /* The compact row starts with that colour too and fades into the diagonal over its top part. */
+  --app-compact-paint: linear-gradient(to bottom,var(--app-band-top) .5rem,transparent 60%),var(--app-paint);
+  --app-tools: 0px;
+  & .rich-app-band.board {
+    padding-block: .25rem;
+    margin-bottom: 0;
+    & .rich-paged-header { display: none; }
+    & .rich-page-navigation { margin: 0; max-width: max(0px, 100% - var(--app-tools)); }
+  }
+  &:has(.rich-app-band.board) [data-app-toolbar] .document-toolbar.compact:not([data-find-open]) {
+    top: calc(var(--doc-toolbar-inset, 0px) + .25rem);
+  }
+  & .rich-board {
+    position: relative; isolation: isolate;
+    display: grid; grid-template: minmax(0,1fr) auto / minmax(0,1fr);
+    & .board-canvas { position: relative; min-height: 0; }
+    & :is(.rich-block-list,.rich-block-anchor):has(:is(.family-tree,.rich-map)) { height: 100%; }
+    & :is(.family-tree,.rich-map,.tree-viewport,.map-frame) {
+      position: absolute !important; inset: 0; margin: 0 !important; padding: 0 !important;
+      border: none !important; border-radius: 0 !important; box-shadow: none !important;
+      width: 100% !important; height: 100% !important; min-height: 0 !important;
+    }
+    & .map-toolbar { position: absolute; inset: .5rem .5rem auto; z-index: 3; }
+    & .board-overlays {
+      justify-self: start; max-width: 100%; max-height: calc(60px + var(--app-safe-area-bottom, 0px));
+      overflow: auto; padding: 6px 10px calc(6px + var(--app-safe-area-bottom, 0px));
+      background: color-mix(in srgb,var(--rich-surface) 86%,transparent);
+      @media (width < 768px) { width: 100%; }
+      & :is(.rich-block-list,.launchers,.rich-actions-block,.rich-metric) {
+        display: flex; flex-flow: row nowrap; align-items: center; gap: .5rem;
+        margin: 0; min-height: 0; white-space: nowrap;
+      }
+      & .rich-block-list > * { flex: none; width: auto; margin: 0; }
+      & .rich-custom { width: 32rem; }
+      & .rich-block-list > :has(.rich-actions-block) {
+        position: sticky; right: 0; background: var(--rich-surface);
+      }
+      & .rich-custom .frame { max-height: 48px; }
+      & .rich-metric {
+        container-type: normal;
+        padding: .375rem .625rem; background: var(--rich-surface-wash);
+        border: none; border-radius: 2rem; box-shadow: none;
+      }
+      & :is(.metric-reading,.rich-metric-value,.rich-metric-heading) { margin: 0; font-size: 14px; }
+    }
+  }
+  background-image: none !important;
+  /* The publication's more specific overflow: visible must not expose the
+     full-bleed paint. Clip only this axis so sticky controls keep their scroller. */
+  overflow-x: clip !important;
+  & .rich-document { padding-top: 0 !important; }
+  & .rich-full-body { padding-top: env(safe-area-inset-top,0px); }
+  /* A contents sidebar beside the page starts under the band, level with the page's first block. */
+  & aside.rich-toc { margin-top: var(--app-band-clear, 0px); }
+  & .rich-app-band .rich-hero-content { gap: 3px; }
+  & .rich-app-band .rich-hero-content > .rich-lede {
+    font: 500 14px/1.35 var(--font-sans,sans-serif) !important; margin: 3px 0 0; color: inherit;
+  }
+  & .rich-app-band .rich-hero-content > :is(h1,h2) { margin: 0 !important; }
+  & .rich-app-band .has-title-icon { align-items: center; gap: 12px; }
+  & .rich-app-band .rich-paged-header { min-height: 52px; display: grid; grid-template-columns: minmax(0,1fr); align-content: center; }
+  & .rich-app-band :is(.rich-hero,.rich-hero-content,.rich-title-text) { min-width: 0; }
+  & .rich-app-band :is(h1,h2,.rich-title-text,.rich-lede,.document-lede,.rich-dashboard-title) {
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; text-align: start;
+  }
+  & .rich-app-band .rich-paged-header:has(.document-lede) .rich-title-lead { position:absolute; inset-inline-start:0; top:1.25rem; }
+  & .rich-paged-header:has(.document-lede):has(.rich-title-lead) { padding-inline-start:60px; }
+  & .rich-title-lead { width: 48px; height: 48px; border-radius: 13px; box-shadow: var(--shadow-card); }
+  & .rich-paged-header:has(.app-entry-icon) { padding-inline-start: 60px; }
+  & .rich-paged-header .app-entry-icon { position: absolute; inset-inline-start: 0; top: 1.25rem; width: 48px; height: 48px; }
+  & .document-toolbar-identity:has(.app-entry-icon) { display:inline-flex; }
+  & .document-toolbar-identity .app-entry-icon { width: 30px; height: 30px; }
+  &[data-doc-accent] {
+    --app-band-start: oklch(from var(--doc-accent) 88% .11 h);
+    --app-band-end: oklch(from var(--doc-accent) 79% .16 calc(h - 18));
+    --app-ink: black;
+  }
+  &[data-doc-accent][data-viewer-theme="dark"],&[data-doc-accent][data-band-tone="dark"] {
+    --app-band-start: oklch(from var(--doc-accent) 32% .12 calc(h - 33));
+    --app-band-end: oklch(from var(--doc-accent) 52% .19 calc(h - 12));
+    --app-ink: white;
+  }
+  /* A live theme's second colour keeps its own hue at the band's lightness. */
+  &[data-doc-accent][style*="--doc-accent-end: #"] { --app-band-end: oklch(from var(--doc-accent-end) 80% .14 h); }
+  &[data-doc-accent][style*="--doc-accent-end: #"]:is([data-viewer-theme="dark"],[data-band-tone="dark"]) {
+    --app-band-start: oklch(from var(--doc-accent) 30% .11 h);
+    --app-band-end: oklch(from var(--doc-accent-end) 44% .15 h);
+  }
+  & .rich-app-band .app-sky {
+    position: absolute; z-index: -1; inset-block-end: 0; inset-inline-end: 0;
+    /* A warm pale light derived from the phase accent, like the sun of the app icon. */
+    --sky-light: oklch(from var(--doc-accent) 97% .06 85);
+    width: min(42%, 260px); height: 100%; pointer-events: none; color: var(--app-ink);
+    & .arc { fill: none; stroke: currentColor; stroke-opacity: .28; stroke-width: 1.5; stroke-dasharray: 2 5; stroke-linecap: round; }
+    & .glow { fill: var(--sky-light); opacity: .35; }
+    & .body { fill: var(--sky-light); }
+    & .rays { stroke: var(--sky-light); stroke-width: 3; stroke-linecap: round; }
+    & .moon-shade { fill: var(--app-band-end); }
+    & g { transition: transform 1.2s ease; }
+    @media (prefers-reduced-motion: reduce) { & g { transition: none; } }
+    /* Phones stack the page tabs under the title: keep the sky beside the title, clear of them. */
+    @media (width < 768px) { inset-block: .5rem auto; width: 44%; height: 4.75rem; }
+  }
+  & .rich-app-band {
+    position: relative; isolation: isolate; min-width: 0; color: var(--app-ink);
+    padding: 1.25rem 0; margin-bottom: 1.5rem;
+    /* One gradient from the reader's left edge to its right edge (RichDeliverable's bandSpan measures them). */
+    &::before {
+      content: ''; position: absolute; z-index: -1; top: -8rem; bottom: 0;
+      left: calc(-1 * var(--app-band-offset, 50vw - 50%)); width: var(--app-band-span, 100vw);
+      /* The solid layer holds the screen's top edge: it follows the scroll (--app-shift is minus the scroll
+         offset, see document-toolbar-scroll.ts), so the band slides away under a colour that stays put until
+         the compact row, which starts with the same colour, takes over. It is solid through the 8rem above the
+         band and a little way into it, then fades out over the top half of the band. */
+      background:
+        linear-gradient(to bottom,var(--app-band-top) calc(8rem + 1rem),
+          transparent calc(8rem + (100% - 8rem) * .55)) 0 calc(-1 * var(--app-shift,0px)) / 100% 100% no-repeat,
+        var(--app-paint);
+      border-bottom: 1px solid color-mix(in srgb,currentColor 14%,transparent);
+    }
+    & > :not(.rich-page-navigation) { margin-inline-end: var(--app-tools); }
+    & :is(h1,.document-title,.rich-header-title,.rich-dashboard-title) {
+      font: 720 clamp(21px, 3vw, 30px)/1.2 var(--font-sans, sans-serif) !important;
+      letter-spacing: -.035em; color: inherit; margin: 0;
+    }
+    & .document-lede { font: 500 .9375rem/1.35 var(--font-sans, sans-serif); color: inherit; margin: .25rem 0 0; }
+    & .rich-paged-header { margin-block: 0; }
+    & .rich-page-navigation {
+      width: fit-content; max-width: 100%; margin: 1rem 0 0;
+      background: color-mix(in srgb,black 16%,transparent); border-radius: 1.125rem;
+      padding: .25rem;
+      & .tabs-track { padding: 0; }
+      & [role=tab] {
+        border: 0; padding: 0 .875rem; min-height: 44px;
+        color: var(--app-ink); border-radius: .875rem; font-weight: 600;
+        & svg { color: inherit; }
+        &[aria-selected=true] { background: white; color: black; font-weight: 720; box-shadow: var(--shadow-card); }
+        &:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
+      }
+    }
+  }
+  & [data-app-toolbar] {
+    height: 0 !important; min-height: 0 !important; padding-bottom: 0;
+    & .document-toolbar { transition: none; }
+    & .document-toolbar:not([data-find-open]) {
+      background: color-mix(in srgb, var(--rich-surface) 86%,transparent);
+      border-radius: 2rem; box-shadow: var(--shadow-card);
+    }
+    & .document-toolbar.compact:not([data-find-open]) {
+      width: fit-content; left: auto; right: 0;
+      top: calc(var(--doc-toolbar-inset, 0px) + 1.25rem);
+      translate: 0 var(--app-shift,0px);
+    }
+    &:has(.floating)::before {
+      content: ''; position: absolute; inset: 0 0 auto; height: var(--app-height);
+      background: var(--app-compact-paint); inset-inline: -16px;
+    }
+    & .document-toolbar.floating {
+      top: var(--doc-toolbar-inset,0px); width: min(100%,77.5rem);
+      border: none; border-radius: 0; box-shadow: none; background: transparent;
+    }
+    & .document-toolbar.floating::before { display: none; }
+    & .floating:not([data-find-open]) .document-toolbar-title { display:flex; gap:0; justify-content:start; min-width:0; font-size: 15px; text-align: left; font-weight: 650; color: var(--app-ink); }
+    & .floating .document-toolbar-title > span:first-child { overflow:hidden; text-overflow:ellipsis; }
+    & .floating .page-name { color: inherit; white-space:pre; }
+    & .floating :is(.page-name,.chevron) { flex:none; }
+    @media (max-width: 767.98px) {
+      & .floating:not([data-find-open]) .document-toolbar-title { font-size: 14px; padding-inline: 3px; }
+      & .document-toolbar .chat-document-menu button.document-icon-action {
+        display:flex; justify-content:flex-start; width:100%; padding:.4rem .6rem; border-radius:.4rem;
+        &::after { content:attr(aria-label); }
+        & .count { display:none; }
+      }
+    }
+  }
+}

@@ -29,15 +29,37 @@ export interface WorkspaceWindowInput {
   agentId?: string | null;
   /** A deliverable window's identity icon; the dock shows it instead of an agent avatar. */
   icon?: DeliverableIcon | null;
+  /** The app whose entry document a document window shows; reported by the document on load, whichever way it was opened. */
+  appConfigurationId?: string | null;
   /** A document window's sidebar, shown or hidden by the window's panel toggle; it follows the window through revisions. */
   sidebarOpen?: boolean;
+  /** A document window's Contents, opened or closed by the reader in that window; kept with the window like its sidebar. */
+  contentsOpen?: boolean;
+  /** A document that asks for the full width (`canvas: wide` or a dashboard); reported by the document on load. */
+  wideContent?: boolean;
   ephemeral?: boolean;
+}
+
+/** `default`: the window keeps the width of its text column; `user`: the user resized it and it keeps its size. */
+export type WorkspaceSizing = 'default' | 'user';
+
+/** A window's inner side panels: whether one is shown and how much wider the window grew for it. */
+export interface WorkspaceSidebarState {
+  open: boolean;
+  extraWidth: number;
 }
 
 export interface WorkspaceWindowState extends WorkspaceWindowInput {
   key: string;
   rect: WorkspaceRect;
   restoreRect: WorkspaceRect | null;
+  sizing: WorkspaceSizing;
+  maximized: boolean;
+  /** Snapped to one half of the safe area. */
+  snap: 'left' | 'right' | null;
+  sidebar: WorkspaceSidebarState;
+  /** Where the manager placed the window; it follows the safe area while the window is still there. */
+  defaultRect: WorkspaceRect | null;
   minimized: boolean;
   zOrder: number;
   switcherOrder: number;
@@ -62,6 +84,8 @@ interface GeometryInteraction {
   expected: WorkspaceWindowState;
   startX: number;
   startY: number;
+  /** Where the pointer went down; only a move up from there can end in maximize. */
+  initialY: number;
   origin: WorkspaceRect;
   pointerRatioX: number;
   titleOffsetY: number;
@@ -160,13 +184,18 @@ export function workspaceCapacity(device: WorkspaceDeviceClass): number {
   return device === 'desktop' ? 5 : device === 'tablet' ? 2 : 1;
 }
 
+/**
+ * The snap a move ends in. Maximize needs a deliberate move up into the top zone (`movedUp`), so a sideways drag
+ * of a window that sits at the top never maximizes it.
+ */
 export function workspaceSnapTarget(
   clientX: number,
   clientY: number,
   safe: WorkspaceSafeRect,
   threshold = WORKSPACE_SNAP_THRESHOLD,
+  movedUp = true,
 ): WorkspaceSnapTarget | null {
-  if (clientY <= safe.y + threshold) return 'maximize';
+  if (movedUp && clientY <= safe.y + threshold) return 'maximize';
   if (clientX <= safe.x + threshold) return 'left';
   if (clientX >= safe.x + safe.width - threshold) return 'right';
   return null;
@@ -229,21 +258,115 @@ export function clampWorkspaceRect(
   };
 }
 
-export function defaultWorkspaceRect(
+/**
+ * The width a window needs for its text column at its default size: the measured `70ch` reading measure plus
+ * the window chrome around it. The layer measures them at the live font sizes; these are the values at the
+ * default text size, used until it has.
+ */
+export interface WorkspaceContentWidths {
+  /** Chats and tasks: the chat message measure. */
+  conversation: number;
+  /** A standard document: the Rich markdown measure. */
+  document: number;
+  /** Schedules and attention items: short forms. */
+  compact: number;
+}
+
+export const DEFAULT_WORKSPACE_CONTENT_WIDTHS: WorkspaceContentWidths = {
+  conversation: 688,
+  document: 720,
+  compact: 560,
+};
+export const WORKSPACE_PLACEMENT_GAP = 12;
+export const WORKSPACE_CASCADE_OFFSET = 24;
+/** New windows open this far below the safe top, clear of the maximize snap zone. */
+export const WORKSPACE_TOP_INSET = WORKSPACE_SNAP_THRESHOLD;
+
+function sameWidths(left: WorkspaceContentWidths, right: WorkspaceContentWidths): boolean {
+  return left.conversation === right.conversation && left.document === right.document && left.compact === right.compact;
+}
+
+/** The default width of a window; a wide document takes the full safe width. */
+export function workspaceContentWidth(
+  window: Pick<WorkspaceWindowInput, 'kind' | 'wideContent'>,
+  widths: WorkspaceContentWidths,
   safe: WorkspaceSafeRect,
-  device: WorkspaceDeviceClass,
-  index = 0,
+): number {
+  const width = window.kind === 'artifact' || window.kind === 'deliverable'
+    ? (window.wideContent ? safe.width : widths.document)
+    : window.kind === 'schedule' || window.kind === 'attention'
+      ? widths.compact
+      : widths.conversation;
+  return Math.min(safe.width, width);
+}
+
+/** A window of this width centred in the safe area, from below the maximize snap zone to the bottom. */
+export function workspaceCenteredRect(safe: WorkspaceSafeRect, width: number): WorkspaceRect {
+  const fitted = Math.min(safe.width, width);
+  const inset = safe.height - WORKSPACE_TOP_INSET >= MIN_HEIGHT ? WORKSPACE_TOP_INSET : 0;
+  return {
+    x: Math.round(safe.x + (safe.width - fitted) / 2), y: safe.y + inset, width: fitted, height: safe.height - inset,
+  };
+}
+
+export interface WorkspacePlacement {
+  rect: WorkspaceRect;
+  /** A new rect for the one window already open, when the pair or edge stack moves it. */
+  existing: WorkspaceRect | null;
+}
+
+/**
+ * Where a new window of `width` opens beside the visible windows (bottom to top). The first is centred. A
+ * second goes beside the first, centred as a pair, when both fit; otherwise the first moves to the left edge
+ * and the second opens at the right edge. The first moves only while it is still where the manager placed it
+ * (`firstPlaced`); a window the user moved or resized keeps its rect, and the second opens at the edge away
+ * from it. Later windows open centred and cascade.
+ */
+export function workspacePlacement(
+  safe: WorkspaceSafeRect,
+  visible: readonly WorkspaceRect[],
+  width: number,
+  firstPlaced = true,
+): WorkspacePlacement {
+  const centered = workspaceCenteredRect(safe, width);
+  if (visible.length === 0) return { rect: centered, existing: null };
+  if (visible.length === 1) {
+    const first = visible[0];
+    const right = { ...centered, x: safe.x + safe.width - centered.width };
+    if (!firstPlaced) {
+      const firstCentre = first.x + first.width / 2;
+      return { rect: firstCentre < safe.x + safe.width / 2 ? right : { ...centered, x: safe.x }, existing: null };
+    }
+    const pairWidth = first.width + WORKSPACE_PLACEMENT_GAP + centered.width;
+    if (pairWidth <= safe.width) {
+      const left = Math.round(safe.x + (safe.width - pairWidth) / 2);
+      return {
+        rect: { ...centered, x: left + first.width + WORKSPACE_PLACEMENT_GAP },
+        existing: { ...first, x: left },
+      };
+    }
+    return { rect: right, existing: { ...first, x: safe.x } };
+  }
+  const offset = (visible.length - 2) * WORKSPACE_CASCADE_OFFSET;
+  return {
+    rect: clampWorkspaceRect({
+      x: centered.x + offset,
+      y: centered.y + offset,
+      width: centered.width,
+      height: centered.height - offset,
+    }, safe),
+    existing: null,
+  };
+}
+
+/** The rect `delta` wider (or narrower), moved left as far as needed to stay in the safe area. */
+export function workspaceGrownRect(
+  rect: WorkspaceRect,
+  delta: number,
+  safe: WorkspaceSafeRect,
 ): WorkspaceRect {
-  if (device === 'tablet') return { ...safe };
-  const width = Math.min(1280, safe.width * 0.8);
-  const height = safe.height * 0.8;
-  const offset = index * 24;
-  return clampWorkspaceRect({
-    x: safe.x + (safe.width - width) / 2 + offset,
-    y: safe.y + (safe.height - height) / 2 + offset,
-    width,
-    height,
-  }, safe);
+  const width = Math.max(Math.min(MIN_WIDTH, safe.width), Math.min(safe.width, rect.width + delta));
+  return { ...rect, width, x: Math.max(safe.x, Math.min(rect.x, safe.x + safe.width - width)) };
 }
 
 export function workspacePresetRect(
@@ -262,15 +385,59 @@ export function workspacePresetRect(
       width: safe.width / 2,
     }, safe);
   }
-  return defaultWorkspaceRect(safe, device);
+  return device === 'tablet' ? { ...safe } : workspaceCenteredRect(safe, DEFAULT_WORKSPACE_CONTENT_WIDTHS.conversation);
 }
+
+const CLOSED_SIDEBAR: WorkspaceSidebarState = { open: false, extraWidth: 0 };
 
 function cloneWindows(windows: WorkspaceWindowState[]): WorkspaceWindowState[] {
   return windows.map((window) => ({
     ...window,
     rect: { ...window.rect },
     restoreRect: window.restoreRect ? { ...window.restoreRect } : null,
+    // Layouts saved before windows recorded their side panels have none open.
+    sidebar: { ...CLOSED_SIDEBAR, ...window.sidebar },
+    defaultRect: window.defaultRect ? { ...window.defaultRect } : null,
   }));
+}
+
+/**
+ * A window as it is saved: as wide as without its side panel, and with whether that panel is open. After a reload
+ * the panel reports its width again and grows the window by the same rule as when it opened. Every store of window
+ * layouts saves this.
+ */
+export function workspaceWindowAtRest<T extends WorkspaceWindowState>(window: T): T {
+  return {
+    ...window,
+    rect: { ...window.rect, width: window.rect.width - (window.sidebar?.extraWidth ?? 0) },
+    sidebar: { open: window.sidebar?.open ?? false, extraWidth: 0 },
+  };
+}
+
+/** The state of a window the manager has just placed at `rect`. */
+export function newWorkspaceWindow(
+  input: WorkspaceWindowInput,
+  rect: WorkspaceRect,
+  zOrder: number,
+  switcherOrder: number,
+): WorkspaceWindowState {
+  return {
+    ...input,
+    key: workspaceKey(input.kind, input.entityId),
+    status: input.status ?? null,
+    rect: { ...rect },
+    restoreRect: null,
+    sizing: 'default',
+    maximized: false,
+    snap: null,
+    sidebar: { ...CLOSED_SIDEBAR },
+    defaultRect: { ...rect },
+    minimized: false,
+    zOrder,
+    switcherOrder,
+    refreshToken: 0,
+    focusRevision: 1,
+  };
 }
 
 function raiseWorkspaceWindows(
@@ -353,6 +520,8 @@ function persistedWindow(
     : isFiniteRect(item.restoreRect)
       ? clampWorkspaceRect(item.restoreRect, safeRect)
       : null;
+  // Layouts saved before windows recorded their sizing keep their rect as the user's and are never refit.
+  const sizing: WorkspaceSizing = item.sizing === 'default' ? 'default' : 'user';
   return {
     kind,
     entityId,
@@ -363,6 +532,15 @@ function persistedWindow(
     agentId: optionalString(item.agentId),
     rect: clampWorkspaceRect(item.rect, safeRect),
     restoreRect,
+    sizing,
+    maximized: item.maximized === true,
+    snap: item.snap === 'left' || item.snap === 'right' ? item.snap : null,
+    // Saved without the panel's growth (see `workspaceWindowAtRest`); the panel grows the window once it reports.
+    sidebar: { open: (item.sidebar as { open?: unknown } | null | undefined)?.open === true, extraWidth: 0 },
+    defaultRect: sizing === 'default' && isFiniteRect(item.defaultRect) ? { ...item.defaultRect } : null,
+    // A document window's own panels: Details and Contents reopen as the reader left them.
+    ...(item.sidebarOpen === true ? { sidebarOpen: true } : {}),
+    ...(item.contentsOpen === true ? { contentsOpen: true } : {}),
     minimized: item.minimized === true,
     zOrder: typeof item.zOrder === 'number' && Number.isFinite(item.zOrder)
       ? Math.max(1, Math.round(item.zOrder))
@@ -382,10 +560,11 @@ export function serializeWorkspaceWindows(
   const state: PersistedWorkspaceState = {
     version: 1,
     windows: cloneWindows(windows.filter((window) => !window.ephemeral)).map((window) => ({
-      ...window,
+      ...workspaceWindowAtRest(window),
       // Fetched with the document on mount; not a persisted preference.
       icon: undefined,
-      sidebarOpen: undefined,
+      appConfigurationId: undefined,
+      wideContent: undefined,
       refreshToken: 0,
       focusRevision: 1,
     })),
@@ -452,6 +631,9 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
   // This is intentionally session-only. Any explicit window action clears it so the
   // dashboard control never revives a window after the workspace has changed.
   private dashboardSnapshot: { visibleKeys: string[]; focusedKey: string | null } | null = null;
+  private contentWidths: WorkspaceContentWidths = DEFAULT_WORKSPACE_CONTENT_WIDTHS;
+  // The width each window's shown side panels take, as last reported by its content; session-only.
+  private readonly panelWidths = new Map<string, number>();
 
   constructor(
     private device: WorkspaceDeviceClass,
@@ -474,6 +656,20 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
             )) {
           this.interactions.delete(token);
         } else {
+          // A safe-area reflow can resize the window mid-gesture (a side panel turning into an overlay): the
+          // gesture's origin size changes by as much, so its commit does not bring back the old size. Other
+          // updates (a title, a status) change no size. A drag out of a preset carries the window's restored
+          // size, panel growth included, so it follows that instead of the preset's.
+          if (session.detached && current.restoreRect) {
+            const restored = this.restoredFromPreset(current).rect;
+            session.origin = { ...session.origin, width: restored.width, height: restored.height };
+          } else {
+            session.origin = {
+              ...session.origin,
+              width: session.origin.width + current.rect.width - session.expected.rect.width,
+              height: session.origin.height + current.rect.height - session.expected.rect.height,
+            };
+          }
           session.expected = current;
         }
       }
@@ -508,7 +704,7 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
     }
     const token = { key, id: Symbol(key) };
     this.interactions.set(token, {
-      kind, expected: window, startX: pointerX, startY: pointerY,
+      kind, expected: window, startX: pointerX, startY: pointerY, initialY: pointerY,
       origin: { ...window.rect },
       pointerRatioX: Math.max(0, Math.min(1, (pointerX - window.rect.x) / window.rect.width)),
       titleOffsetY: Math.max(0, pointerY - window.rect.y),
@@ -532,7 +728,7 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
     let dy = pointerY - session.startY;
     if (session.kind === 'move' && !session.detached) {
       if (Math.hypot(dx, dy) < 16) return null;
-      const source = clampWorkspaceRect(session.expected.restoreRect!, this.safeRect);
+      const source = this.restoredFromPreset(session.expected).rect;
       session.origin = clampWorkspaceRect({
         ...source,
         x: pointerX - source.width * session.pointerRatioX,
@@ -552,7 +748,10 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
     session.preview = {
       rect,
       snapTarget: session.kind === 'move'
-        ? workspaceSnapTarget(pointerX, pointerY, this.safeRect) : null,
+        ? workspaceSnapTarget(
+          pointerX, pointerY, this.safeRect, WORKSPACE_SNAP_THRESHOLD, pointerY < session.initialY,
+        )
+        : null,
     };
     return session.preview;
   }
@@ -569,10 +768,32 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
     const previewRect = clampWorkspaceRect(session.preview.rect, this.safeRect);
     const snap = cancelled ? null : session.preview.snapTarget;
     this.clearDashboardSnapshot();
-    this.store.update((windows) => windows.map((window) => window.key !== token.key ? window : {
-      ...window,
-      rect: snap ? workspacePresetRect(snap, this.safeRect, this.device) : previewRect,
-      restoreRect: snap ? previewRect : null,
+    this.store.update((windows) => windows.map((window) => {
+      if (window.key !== token.key) return window;
+      const sizing = session.kind === 'resize' ? 'user' : window.sizing;
+      if (!snap) {
+        // Dragged out of a preset, it has its restored width, grown by an open panel as the preview showed.
+        const extraWidth = window.restoreRect && session.kind === 'move'
+          ? this.restoredFromPreset(window).sidebar.extraWidth : window.sidebar.extraWidth;
+        return {
+          ...window, rect: previewRect, restoreRect: null, maximized: false, snap: null, sizing, defaultRect: null,
+          sidebar: { ...window.sidebar, extraWidth },
+        };
+      }
+      return {
+        ...window,
+        rect: workspacePresetRect(snap, this.safeRect, this.device),
+        // Restored, it gets its own width back, and an open side panel grows it again. From one preset to another
+        // it keeps the geometry it had before the first.
+        restoreRect: window.restoreRect
+          ? { ...window.restoreRect }
+          : { ...previewRect, width: previewRect.width - window.sidebar.extraWidth },
+        maximized: snap === 'maximize',
+        snap: snap === 'left' || snap === 'right' ? snap : null,
+        sizing,
+        sidebar: { ...window.sidebar, extraWidth: 0 },
+        defaultRect: null,
+      };
     }));
   }
 
@@ -606,11 +827,21 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
     }
   }
 
-  replaceProjection(windows: WorkspaceWindowState[]): void {
+  /**
+   * Replaces the windows with a projection of them. Windows named in `place` are new to this workspace: they
+   * are placed like any opening window, in order, beside the others.
+   */
+  replaceProjection(windows: WorkspaceWindowState[], place: ReadonlySet<string> = new Set()): void {
     const previous = get(this.store);
-    const next = cloneWindows(windows).map((window) => ({
+    const clamped = cloneWindows(windows).map((window) => ({
       ...window, rect: clampWorkspaceRect(window.rect, this.safeRect),
     }));
+    let placed = clamped.filter((window) => !place.has(window.key));
+    for (const window of clamped.filter((item) => place.has(item.key))) {
+      placed = this.withPlaced(placed, window, window.zOrder, window.switcherOrder);
+    }
+    const byKey = new Map(placed.map((window) => [window.key, window]));
+    const next = clamped.map((window) => byKey.get(window.key)!);
     const visible = new Set(next.filter((window) => !window.minimized)
       .sort((a, b) => b.zOrder - a.zOrder).slice(0, workspaceCapacity(this.device))
       .map((window) => window.key));
@@ -640,29 +871,191 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
     this.enforceVisibleCapacity();
   }
 
+  /**
+   * The measured widths windows open at. When the text size changes, a window at its default size takes the new
+   * width around the same centre, keeping any width a side panel added; a resized or maximized one keeps its rect.
+   */
+  setContentWidths(widths: WorkspaceContentWidths): void {
+    const previous = this.contentWidths;
+    this.contentWidths = { ...widths };
+    if (sameWidths(previous, widths)) return;
+    this.store.update((windows) => windows.map((window) => (
+      window.sizing === 'default' ? this.reflow(window, this.safeRect) : window
+    )));
+  }
+
+  /** Whether the window has its own free geometry, rather than a maximized, snapped or tablet preset. */
+  private isFree(window: WorkspaceWindowState): boolean {
+    return !(window.maximized || window.snap || window.restoreRect || this.device === 'tablet');
+  }
+
+  /**
+   * The window laid out again in the current safe area (which was `previousSafe`). A preset keeps its preset. A
+   * window at its default size takes its current content width: centred stays centred, and one still where the
+   * manager placed it keeps the full height. A resized window keeps its size, clamped. Any open side panel then
+   * grows it again by the same rule as when it opened.
+   */
+  private reflow(window: WorkspaceWindowState, previousSafe: WorkspaceSafeRect): WorkspaceWindowState {
+    const preset = window.maximized ? 'maximize' : window.snap;
+    if (preset) {
+      return { ...window, rect: workspacePresetRect(preset, this.safeRect, this.device), sidebar: { ...window.sidebar, extraWidth: 0 } };
+    }
+    if (window.restoreRect) return { ...window, rect: clampWorkspaceRect(window.rect, this.safeRect) };
+    let base: WorkspaceRect = { ...window.rect, width: window.rect.width - window.sidebar.extraWidth };
+    let defaultRect = window.defaultRect;
+    if (window.sizing === 'default') {
+      const width = workspaceContentWidth(window, this.contentWidths, this.safeRect);
+      if (defaultRect) {
+        const centered = sameRect(defaultRect, workspaceCenteredRect(previousSafe, defaultRect.width));
+        const fitted = workspaceCenteredRect(this.safeRect, width);
+        defaultRect = centered ? fitted : clampWorkspaceRect({
+          ...fitted, x: Math.round(defaultRect.x + (defaultRect.width - width) / 2),
+        }, this.safeRect);
+        base = { ...defaultRect };
+      } else {
+        base = clampWorkspaceRect({ ...base, x: Math.round(base.x + (base.width - width) / 2), width }, this.safeRect);
+      }
+    } else {
+      base = clampWorkspaceRect(base, this.safeRect);
+    }
+    return this.withSidebar({ ...window, rect: base, defaultRect, sidebar: { ...window.sidebar, extraWidth: 0 } });
+  }
+
+  /**
+   * A maximized or snapped window back at its own geometry: the rect it had, or at its default size its current
+   * content width around the same centre, grown by an open side panel.
+   */
+  private restoredFromPreset(window: WorkspaceWindowState): WorkspaceWindowState {
+    let rect = clampWorkspaceRect(window.restoreRect ?? window.rect, this.safeRect);
+    // A tablet restores to its tile.
+    if (window.sizing === 'default' && this.device === 'desktop') {
+      const width = workspaceContentWidth(window, this.contentWidths, this.safeRect);
+      rect = clampWorkspaceRect({ ...rect, x: Math.round(rect.x + (rect.width - width) / 2), width }, this.safeRect);
+    }
+    return this.withSidebar({
+      ...window, rect, restoreRect: null, maximized: false, snap: null, sidebar: { ...window.sidebar, extraWidth: 0 },
+    });
+  }
+
+  /**
+   * The width side panels can take beside the window's text: a free window grows by its panels, so it has the
+   * width it can still grow by within the safe area; a preset keeps its width and has what is left beside its full
+   * text column. A panel wider than this is shown over the text instead, and the window keeps its width.
+   */
+  sidePanelRoom(key: string): number {
+    const window = get(this.store).find((item) => item.key === key);
+    if (!window) return 0;
+    const base = window.rect.width - window.sidebar.extraWidth;
+    if (this.isFree(window)) return Math.max(0, this.safeRect.width - base);
+    const column = Math.min(base, workspaceContentWidth(window, this.contentWidths, this.safeRect));
+    return Math.max(0, window.rect.width - column);
+  }
+
+  /** Whether the window's open side panel is docked beside its text rather than shown over it. */
+  sidebarDocked(key: string): boolean {
+    const window = get(this.store).find((item) => item.key === key);
+    const panel = this.panelWidths.get(key) ?? 0;
+    return !!window?.sidebar.open && panel > 0 && panel <= this.sidePanelRoom(key);
+  }
+
+  /**
+   * The window with its side panel applied to its geometry, `rect` being its width without any panel. A free
+   * window that can grow by its whole panel within the safe area does, moving left when needed, and records the
+   * growth in `sidebar.extraWidth`; when it cannot grow by all of it, the panel overlays the text and the window
+   * keeps its width. A window still where the manager placed it grows from, and shrinks back to, that place.
+   */
+  private withSidebar(window: WorkspaceWindowState): WorkspaceWindowState {
+    if (!this.isFree(window)) return window.sidebar.extraWidth ? { ...window, sidebar: { ...window.sidebar, extraWidth: 0 } } : window;
+    const base = window.rect.width - window.sidebar.extraWidth;
+    const panel = window.sidebar.open ? this.panelWidths.get(window.key) ?? 0 : 0;
+    const growth = panel > 0 && base + panel <= this.safeRect.width ? panel : 0;
+    const from = { ...window.rect, width: base, x: window.defaultRect ? window.defaultRect.x : window.rect.x };
+    const rect = workspaceGrownRect(from, growth, this.safeRect);
+    const sidebar = { open: window.sidebar.open, extraWidth: Math.max(0, rect.width - base) };
+    if (sameRect(rect, window.rect) && sidebar.extraWidth === window.sidebar.extraWidth) return window;
+    return { ...window, rect, sidebar };
+  }
+
+  /** The windows with `input` opened among them at its placement. */
+  private withPlaced(
+    windows: readonly WorkspaceWindowState[],
+    input: WorkspaceWindowInput,
+    zOrder: number,
+    switcherOrder: number,
+  ): WorkspaceWindowState[] {
+    const { rect, windows: next } = this.placeOpening(windows, input);
+    const opened = newWorkspaceWindow(input, rect, zOrder, switcherOrder);
+    if (this.device === 'tablet') {
+      // A second window takes the right half beside the first; any other fills the safe area.
+      opened.defaultRect = null;
+      if (next.filter((window) => !window.minimized).length === 1) opened.snap = 'right';
+      else opened.maximized = true;
+    }
+    return [...next, opened];
+  }
+
+  /** The rect a window opening now gets, and the open windows with the first moved when the placement moves it. */
+  private placeOpening(
+    windows: readonly WorkspaceWindowState[],
+    opening: Pick<WorkspaceWindowInput, 'kind' | 'wideContent'>,
+  ): { rect: WorkspaceRect; windows: WorkspaceWindowState[] } {
+    const next = cloneWindows([...windows]);
+    const visible = next.filter((window) => !window.minimized).sort((left, right) => left.zOrder - right.zOrder);
+    if (this.device === 'tablet') {
+      if (visible.length !== 1) return { rect: { ...this.safeRect }, windows: next };
+      Object.assign(visible[0], {
+        rect: workspacePresetRect('left', this.safeRect, this.device), restoreRect: null, snap: 'left',
+        maximized: false, defaultRect: null,
+      });
+      return { rect: workspacePresetRect('right', this.safeRect, this.device), windows: next };
+    }
+    // A window the manager placed counts at the width it was placed with, without any side panel it shows.
+    const placement = workspacePlacement(
+      this.safeRect,
+      visible.map((window) => window.defaultRect ?? window.rect),
+      workspaceContentWidth(opening, this.contentWidths, this.safeRect),
+      visible.length === 1 && visible[0].defaultRect !== null,
+    );
+    if (placement.existing) {
+      // Its open side panel keeps growing it at its new place.
+      Object.assign(visible[0], this.withSidebar({
+        ...visible[0], rect: { ...placement.existing }, defaultRect: { ...placement.existing },
+        sidebar: { ...visible[0].sidebar, extraWidth: 0 },
+      }));
+    }
+    return { rect: placement.rect, windows: next };
+  }
+
+  /**
+   * A document reports whether it wants the full width. A window still at the width it opened with takes its
+   * new default width around the same centre; one the user resized keeps its rect.
+   */
+  setWideContent(key: string, wide: boolean): void {
+    this.store.update((windows) => windows.map((window) => {
+      if (window.key !== key || (window.wideContent ?? false) === wide) return window;
+      return window.sizing === 'default' ? this.reflow({ ...window, wideContent: wide }, this.safeRect) : { ...window, wideContent: wide };
+    }));
+  }
+
+  /**
+   * A window's side panels are shown (`open`) and take `panelWidth` beside its text. Docked when that fits in the
+   * window's room (see `sidePanelRoom`), the window grows by it; otherwise they overlay the text. Hiding them gives
+   * back exactly the width the window grew by, whatever moves or safe-area changes happened since. A maximized or
+   * snapped window keeps its geometry, and its panels grow it again once it is restored.
+   */
+  setSidebar(key: string, panelWidth: number, open = panelWidth > 0): void {
+    this.panelWidths.set(key, Math.max(0, Math.round(panelWidth)));
+    this.store.update((windows) => windows.map((window) => (
+      window.key === key ? this.withSidebar({ ...window, sidebar: { ...window.sidebar, open } }) : window
+    )));
+  }
+
   setSafeRect(safeRect: WorkspaceSafeRect): void {
     const previousSafeRect = this.safeRect;
     this.safeRect = safeRect;
     this.reconcilingSafeRect = true;
     try {
-      this.store.update((windows) => windows.map((window) => {
-        const preset = (['maximize', 'left', 'right'] as const).find((candidate) => {
-          const rect = workspacePresetRect(candidate, previousSafeRect, this.device);
-          return (
-            window.rect.x === rect.x
-            && window.rect.y === rect.y
-            && window.rect.width === rect.width
-            && window.rect.height === rect.height
-          );
-        });
-        return {
-          ...window,
-          rect: preset
-            ? workspacePresetRect(preset, safeRect, this.device)
-            : clampWorkspaceRect(window.rect, safeRect),
-          restoreRect: window.restoreRect ? { ...window.restoreRect } : null,
-        };
-      }));
+      this.store.update((windows) => windows.map((window) => this.reflow(window, previousSafeRect)));
     } finally {
       this.reconcilingSafeRect = false;
     }
@@ -692,29 +1085,9 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
       return { status: 'capped', limit: MAX_RETAINED_WORKSPACE_WINDOWS };
     }
 
-    let next = cloneWindows(current);
-    let rect = defaultWorkspaceRect(this.safeRect, this.device, next.length);
-    if (this.device === 'tablet' && next.length === 1) {
-      next = next.map((window) => ({
-        ...window,
-        rect: workspacePresetRect('left', this.safeRect, this.device),
-        restoreRect: null,
-      }));
-      rect = workspacePresetRect('right', this.safeRect, this.device);
-    }
-    next.push({
-      ...input,
-      key,
-      status: input.status ?? null,
-      rect,
-      restoreRect: null,
-      minimized: false,
-      zOrder: next.length + 1,
-      switcherOrder: Math.max(0, ...next.map((window) => window.switcherOrder)) + 1,
-      refreshToken: 0,
-      focusRevision: 1,
-    });
-    this.store.set(next);
+    this.store.set(this.withPlaced(
+      current, input, current.length + 1, Math.max(0, ...current.map((window) => window.switcherOrder)) + 1,
+    ));
     return { status: 'opened', key };
   }
 
@@ -819,28 +1192,33 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
 
   move(key: string, x: number, y: number): void {
     this.clearDashboardSnapshot();
-    this.patchRect(key, (rect) => ({ ...rect, x, y }));
+    this.patchRect(key, (rect) => ({ ...rect, x, y }), false);
   }
 
+  /** A manual resize: the window keeps this size from now on. */
   resize(key: string, width: number, height: number): void {
     this.clearDashboardSnapshot();
-    this.patchRect(key, (rect) => ({ ...rect, width, height }));
+    this.patchRect(key, (rect) => ({ ...rect, width, height }), true);
   }
 
   applyPreset(key: string, preset: WorkspacePreset): void {
     this.clearDashboardSnapshot();
     this.store.update((windows) => windows.map((window) => {
       if (window.key !== key) return window;
-      if (preset === 'restore') {
-        return window.restoreRect
-          ? { ...window, rect: clampWorkspaceRect(window.restoreRect, this.safeRect), restoreRect: null }
-          : window;
-      }
-      const rect = workspacePresetRect(preset, this.safeRect, this.device);
+      if (preset === 'restore') return window.restoreRect ? this.restoredFromPreset(window) : window;
+      const center = preset === 'center' && this.device !== 'tablet';
+      const rect = center
+        ? workspaceCenteredRect(this.safeRect, workspaceContentWidth(window, this.contentWidths, this.safeRect))
+        : workspacePresetRect(preset, this.safeRect, this.device);
       return {
         ...window,
         rect,
-        restoreRect: window.restoreRect ?? { ...window.rect },
+        // Restored, it gets its own width back, and an open side panel grows it again.
+        restoreRect: window.restoreRect ?? { ...window.rect, width: window.rect.width - window.sidebar.extraWidth },
+        maximized: preset === 'maximize' || (preset === 'center' && !center),
+        snap: preset === 'left' || preset === 'right' ? preset : null,
+        sidebar: { ...window.sidebar, extraWidth: 0 },
+        defaultRect: null,
       };
     }));
     this.focus(key);
@@ -857,20 +1235,23 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
     let restoredRect: WorkspaceRect | null = null;
     this.store.update((windows) => windows.map((window) => {
       if (window.key !== key || !window.restoreRect) return window;
-      const source = clampWorkspaceRect(window.restoreRect, this.safeRect);
+      const restored = this.restoredFromPreset(window);
       restoredRect = clampWorkspaceRect({
-        ...source,
-        x: pointerX - source.width * pointerRatioX,
+        ...restored.rect,
+        x: pointerX - restored.rect.width * pointerRatioX,
         y: pointerY - titleOffsetY,
       }, this.safeRect);
-      return { ...window, rect: restoredRect, restoreRect: null };
+      return { ...restored, rect: restoredRect, defaultRect: null };
     }));
     return restoredRect;
   }
 
   updateMetadata(
     key: string,
-    metadata: { title?: string; status?: string | null; agentId?: string | null; icon?: DeliverableIcon | null; sidebarOpen?: boolean },
+    metadata: {
+      title?: string; status?: string | null; agentId?: string | null; icon?: DeliverableIcon | null;
+      appConfigurationId?: string | null; sidebarOpen?: boolean; contentsOpen?: boolean;
+    },
   ): void {
     this.store.update((windows) => windows.map((window) => (
       window.key === key ? { ...window, ...metadata } : window
@@ -901,10 +1282,18 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
     )));
   }
 
-  private patchRect(key: string, update: (rect: WorkspaceRect) => WorkspaceRect): void {
+  private patchRect(key: string, update: (rect: WorkspaceRect) => WorkspaceRect, resized: boolean): void {
     this.store.update((windows) => windows.map((window) => (
       window.key === key
-        ? { ...window, rect: clampWorkspaceRect(update(window.rect), this.safeRect), restoreRect: null }
+        ? {
+          ...window,
+          rect: clampWorkspaceRect(update(window.rect), this.safeRect),
+          restoreRect: null,
+          maximized: false,
+          snap: null,
+          sizing: resized ? 'user' : window.sizing,
+          defaultRect: null,
+        }
         : window
     )));
   }

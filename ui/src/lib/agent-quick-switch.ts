@@ -10,7 +10,6 @@ export function quickProfileOverrides(selection?: RuntimeSelection | null): stri
 }
 
 export type RuntimeBySession = Readonly<Record<string, RuntimeSelection>>;
-export const QUICK_PROFILE_RUNTIME_MAX_FAILURES = 2;
 
 /** Record a session's runtime selection, keeping the newest revision. Returns
  * the same map when nothing changes so reactive callers can skip updates. */
@@ -23,20 +22,6 @@ export function recordRuntimeForSession(
   if (current && current.revision > selection.revision) return map;
   if (current === selection) return map;
   return { ...map, [sessionId]: selection };
-}
-
-/** Load a session's runtime once it is unknown, not already loading, and
- * under the bounded failure budget. Known selections never reload, so
- * returning to a visited session reuses its stored state. */
-export function shouldLoadRuntimeForSession(
-  map: RuntimeBySession,
-  sessionId: string,
-  inFlight: ReadonlySet<string>,
-  failures: ReadonlyMap<string, number>
-): boolean {
-  return !map[sessionId]
-    && !inFlight.has(sessionId)
-    && (failures.get(sessionId) ?? 0) < QUICK_PROFILE_RUNTIME_MAX_FAILURES;
 }
 
 export const quickProfileColors = {

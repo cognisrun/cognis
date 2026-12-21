@@ -22,6 +22,8 @@ export interface OutboxEntry {
   attachments: AttachmentRef[];
   chat_mode?: ChatMode | null;
   feedback?: IncludedFeedback | null;
+  followUpExpiresAt?: string;
+  followUpResolved?: boolean;
   status: OutboxStatus;
   created_at: string;
   updated_at: string;

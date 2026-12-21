@@ -18,10 +18,18 @@ from cognis.core.runtime import ResolvedStepRuntime
 from cognis.core.session import SessionManager
 from cognis.core.task_queue import _row_to_task_model
 from cognis.core.tool_router import ToolRouter
+from cognis.core.work_items import WorkItemFilters, list_work_items
 from cognis.models.session import ConversationContext, ConversationModel, SessionModel
 from cognis.models.task import TaskStatus
 from cognis.models.tool import EvaluationResult
-from cognis.store.models import Agent, ArtifactRecordRow, DeliverableActionRun, StepRun, Task
+from cognis.store.models import (
+    Agent,
+    ArtifactRecordRow,
+    DeliverableActionRun,
+    InboxNotificationRow,
+    StepRun,
+    Task,
+)
 from cognis.store.queries import create_conversation, create_session, update_task_status
 from cognis.tools.builtin.artifact_tools import ARTIFACT_WRITE_TOOL
 from cognis.tools.registry import RegisteredTool, ToolRegistry
@@ -579,7 +587,7 @@ async def test_two_step_builtin_action_runs_without_an_executor_within_budget(
         ),
         (
             "SELECT json_extract(note, '$.pin') FROM db.parent",
-            "Action execution failed. The owner can inspect the run for details.",
+            None,
             None,
         ),
     ],
@@ -649,6 +657,33 @@ async def test_a_refused_sql_action_shows_only_the_documents_own_error_text(
     run = next(item for item in runs.json()["items"] if item["task_id"] == task.task_id)
     assert (run["status"], run["error"], run["error_source"]) == ("failed", error, error_source)
     assert "4711" not in runs.text and "4711" not in str(result.workflow_state.step_outputs)
+    # A refusal is the document's answer at the button: no notification, no failed work.
+    # Any other failure raises one notification in document terms and lists as work.
+    async with h.factory() as db:
+        notices = (
+            await db.scalars(
+                select(InboxNotificationRow).where(InboxNotificationRow.user_email == OWNER)
+            )
+        ).all()
+        failed_work = await list_work_items(
+            db, user_email=OWNER, filters=WorkItemFilters(states=("failed",))
+        )
+    if error_source:
+        assert notices == []
+        assert failed_work.items == []
+    else:
+        assert [(n.title, n.href.split("?")[0].split("/")[1]) for n in notices] == [
+            (f"{task.title} didn't go through", "d")
+        ]
+        assert "task" not in notices[0].title.lower() + notices[0].body.lower()
+        assert [item.id for item in failed_work.items] == [f"task:{task.task_id}"]
+        # The document moved on to a newer revision: the failure is history, not work.
+        await publish(h, supersedes=deliverable_id)
+        async with h.factory() as db:
+            later = await list_work_items(
+                db, user_email=OWNER, filters=WorkItemFilters(states=("failed",))
+            )
+        assert later.items == []
     async with h.factory() as db:
         revisions = await db.scalar(
             select(func.count())

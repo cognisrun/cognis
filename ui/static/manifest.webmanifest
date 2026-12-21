@@ -8,8 +8,8 @@
   "display": "standalone",
   "display_override": ["standalone", "minimal-ui"],
   "orientation": "any",
-  "background_color": "#E9EEF4",
-  "theme_color": "#E9EEF4",
+  "background_color": "#ECECED",
+  "theme_color": "#ECECED",
   "categories": ["productivity", "developer"],
   "icons": [
     { "src": "/pwa/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },

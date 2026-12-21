@@ -845,6 +845,10 @@ class WebPushService:
             }
 
         if event.type in {EventType.SCHEDULE_ERROR, EventType.SCHEDULE_DISABLED}:
+            # The schedule's completion policy decides: unless it delivers a
+            # failure directly, the schedule's agent handles it in a turn.
+            if event.data.get("completion_mode") != "direct":
+                return None
             schedule_owner_email = event.data.get("created_by")
             if not isinstance(schedule_owner_email, str) or not schedule_owner_email:
                 return None

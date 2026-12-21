@@ -1,7 +1,7 @@
 import { ApiError } from '$lib/api/client';
 import type {
   StoreAudience, StoreAudienceChange, StoreAudienceRef, StoreAudienceRequest, StoreCapability, StoreExpectedAudience, StoreGrowthItem,
-  StoreProduct, StoreUpdatePreview, StoreVersion, StoreVisibility,
+  PackageConfigurationSummary, StoreListing, StoreProduct, StoreUpdatePreview, StoreVersion, StoreVisibility,
 } from '$lib/types/api';
 
 /** `1.10.0` is newer than `1.9.0`: versions are compared number by number, as the server does. */
@@ -13,6 +13,14 @@ export function compareVersions(a: string, b: string): number {
     if (difference) return difference;
   }
   return 0;
+}
+
+/** A release may already be installed while the saved app still needs its plan. */
+export function appUpdateVersion(listing: StoreListing | undefined | null, app: PackageConfigurationSummary): string | null {
+  if (!listing || !app.can_manage || app.status === 'removed') return null;
+  if (listing.update_available) return listing.latest_version;
+  const version = listing.installed_version;
+  return version && compareVersions(version, app.package_version) > 0 ? version : null;
 }
 
 export const audienceKey = (audience: StoreAudienceRef): string => `${audience.type}:${audience.id ?? ''}`;

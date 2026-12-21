@@ -57,6 +57,13 @@
   const draftAccess = $derived(draft?.targets.map(target =>
     target.provider_id ? routeTargetAccess(target.provider_id, providers) : null
   ) ?? []);
+  // A route may name each provider/model once, so a target cannot pick one another target holds.
+  function targetOptions(index: number) {
+    const taken = new Set(draft?.targets
+      .filter((target, other) => other !== index && target.provider_id && target.model)
+      .map(target => `${target.provider_id}/${target.model}`));
+    return options.filter(option => !taken.has(option.value));
+  }
   function draftState() { return JSON.stringify({ draft, draftScope }); }
 
   // Only the latest list request may replace the routes.
@@ -205,7 +212,7 @@
       {#each draft.targets as target, index}
         {@const access = draftAccess[index]}
         <div class="grid grid-cols-[1fr_6rem_auto] items-end gap-2">
-          <RouteTargetPicker {options} value={`${target.provider_id}/${target.model}`} label={`Target ${index + 1}`} disabled={busy}
+          <RouteTargetPicker options={targetOptions(index)} value={`${target.provider_id}/${target.model}`} label={`Target ${index + 1}`} disabled={busy}
               onchange={(value) => {
                 const selected = options.find(o => o.value === value);
                 if (selected) {

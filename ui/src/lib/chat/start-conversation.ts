@@ -2,6 +2,7 @@
 import { api } from '$lib/api/client';
 import { createIndexedDbChatV2Outbox } from '$lib/chat-v2/outbox';
 import { DocumentDrafts } from '$lib/offline/document-drafts';
+import type { ChatMode } from '$lib/chat-v2/types';
 import type { AttachmentRef, Conversation } from '$lib/types/api';
 
 export interface ConversationStart {
@@ -28,6 +29,12 @@ export function createWebConversation(start: ConversationStart): Promise<Convers
 export interface ConversationSeed {
   message: string;
   attachments: AttachmentRef[];
+  /** One-shot mode of the first message (`/plan`, `/build`). */
+  chatMode?: ChatMode | null;
+  /** Send the attachments even without text, instead of saving them as a draft. */
+  sendAttachments?: boolean;
+  /** Open with the message as an unsent draft in the composer instead of sending it. */
+  draft?: boolean;
 }
 
 /**
@@ -50,7 +57,7 @@ export function newStartAttempt(): StartAttempt {
 /**
  * Create the conversation, then either queue the message in the outbox (the
  * chat view sends it when it opens) or save an unsent draft with the
- * attachments. Returns the conversation id.
+ * attachments (and the message, when it is a `draft`). Returns the conversation id.
  */
 export async function startSeededConversation(
   start: ConversationStart, seed: ConversationSeed, attempt: StartAttempt,
@@ -58,13 +65,13 @@ export async function startSeededConversation(
   attempt.conversationId ??= (await createWebConversation(start)).conversation_id;
   const conversationId = attempt.conversationId;
   const content = seed.message.trim();
-  if (content) {
+  if (!seed.draft && (content || (seed.sendAttachments && seed.attachments.length > 0))) {
     const outbox = createIndexedDbChatV2Outbox();
     if (!(await outbox.get(attempt.clientTxnId))) {
       const now = new Date().toISOString();
       await outbox.put({
         client_txn_id: attempt.clientTxnId, client_message_id: attempt.clientMessageId,
-        conversation_id: conversationId, content, attachments: seed.attachments, chat_mode: null,
+        conversation_id: conversationId, content, attachments: seed.attachments, chat_mode: seed.chatMode ?? null,
         status: 'pending', created_at: now, updated_at: now,
       });
     }
@@ -72,7 +79,7 @@ export async function startSeededConversation(
     if (!outbox.isDurable()) throw new Error('This browser cannot keep the message until the chat opens.');
   } else {
     const saved = await new DocumentDrafts().writeComposite(`cognis-chat-draft:${conversationId}`, {
-      input_revision: attempt.clientTxnId, text: '', attachments: seed.attachments, chat_mode: null,
+      input_revision: attempt.clientTxnId, text: seed.draft ? seed.message : '', attachments: seed.attachments, chat_mode: null,
     });
     if (!saved) throw new Error('The draft could not be saved. Try again.');
   }

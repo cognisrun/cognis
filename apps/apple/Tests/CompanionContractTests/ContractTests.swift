@@ -54,26 +54,36 @@ final class ContractTests: XCTestCase {
         XCTAssertThrowsError(try BridgeMessage.decode(message(["on": true]), generation: generation, trustedMainFrame: false))
     }
 
-    func testSnapshotLimitsAndAccountReset() throws {
-        let pin: [String: Any] = [
-            "conversationId": "conv_m1", "agentId": "agent_m1", "title": "Chat", "agentName": "Agent", "attention": "idle"
-        ]
-        func message(authenticated: Bool, pins: [[String: Any]]) -> [String: Any] {
-            ["version": 1, "generation": generation, "type": "snapshot",
-             "payload": ["epoch": 1, "authenticated": authenticated, "connection": "connected", "pins": pins, "agents": []]]
+    func testTopChromeAcceptsOnlyAHexColour() throws {
+        func message(_ payload: [String: Any]) -> [String: Any] {
+            ["version": 1, "generation": generation, "type": "top-chrome", "payload": payload]
         }
-        XCTAssertNoThrow(try BridgeMessage.decode(message(authenticated: true, pins: [pin]),
-                                                   generation: generation, trustedMainFrame: true))
-        XCTAssertThrowsError(try BridgeMessage.decode(message(authenticated: false, pins: [pin]),
-                                                       generation: generation, trustedMainFrame: true))
-        XCTAssertThrowsError(try BridgeMessage.decode(message(authenticated: true, pins: [pin, pin]),
-                                                       generation: generation, trustedMainFrame: true))
-        XCTAssertNoThrow(try BridgeMessage.decode(message(authenticated: false, pins: []),
-                                                   generation: generation, trustedMainFrame: true))
-        var oversized = pin
-        oversized["title"] = String(repeating: "x", count: 33_000)
-        XCTAssertThrowsError(try BridgeMessage.decode(message(authenticated: true, pins: [oversized]),
-                                                       generation: generation, trustedMainFrame: true))
+        guard case .topChrome(let colour) = try BridgeMessage.decode(message(["background": "#C2410C"]), generation: generation, trustedMainFrame: true)
+        else { return XCTFail("Expected typed top-chrome") }
+        XCTAssertEqual(colour, "#C2410C")
+        for payload: [String: Any] in [[:], ["background": "rgb(1, 2, 3)"], ["background": "#fff"], ["background": "#c2410c\n"], ["background": 0xC2410C],
+                                       ["background": "#c2410c", "theme": "dark"]] {
+            XCTAssertThrowsError(try BridgeMessage.decode(message(payload), generation: generation, trustedMainFrame: true), "\(payload)")
+        }
+    }
+
+    func testSnapshotShapeAndAccountReset() throws {
+        func message(_ payload: [String: Any]) -> [String: Any] {
+            ["version": 1, "generation": generation, "type": "snapshot", "payload": payload]
+        }
+        let base: [String: Any] = ["epoch": 1, "authenticated": true, "connection": "connected",
+                                   "agents": [], "agentsReady": true]
+        XCTAssertNoThrow(try BridgeMessage.decode(message(base), generation: generation, trustedMainFrame: true))
+        var signedOut = base; signedOut["authenticated"] = false; signedOut["agentsReady"] = false
+        XCTAssertNoThrow(try BridgeMessage.decode(message(signedOut), generation: generation, trustedMainFrame: true))
+        // A signed-out projection never claims discovered agents.
+        signedOut["agentsReady"] = true
+        XCTAssertThrowsError(try BridgeMessage.decode(message(signedOut), generation: generation, trustedMainFrame: true))
+        // The retired per-device pins are not part of the contract any more.
+        var withPins = base; withPins["pins"] = []
+        XCTAssertThrowsError(try BridgeMessage.decode(message(withPins), generation: generation, trustedMainFrame: true))
+        var missing = base; missing.removeValue(forKey: "agentsReady")
+        XCTAssertThrowsError(try BridgeMessage.decode(message(missing), generation: generation, trustedMainFrame: true))
     }
 
     func testAssetConfinementAndRoutes() throws {
@@ -89,11 +99,12 @@ final class ContractTests: XCTestCase {
             XCTAssertFalse(validRoute(route), route)
         }
     }
-    func testTrayCatalogueIsNotLimitedByPinOrWindowCapacity() throws {
+    func testTrayCatalogueIsNotLimitedByWindowCapacity() throws {
         let agents = (0..<75).map { ["agentId": "agent_\($0)", "name": "Synthetic agent \($0)"] }
         func body(_ agents: [[String: String]], authenticated: Bool = true) -> [String: Any] {
             ["version": 1, "generation": generation, "type": "snapshot", "payload": [
-                "epoch": 1, "authenticated": authenticated, "connection": "connected", "pins": [], "agents": agents
+                "epoch": 1, "authenticated": authenticated, "connection": "connected", "agents": agents,
+                "agentsReady": authenticated
             ]]
         }
         XCTAssertNoThrow(try BridgeMessage.decode(body(agents), generation: generation, trustedMainFrame: true))

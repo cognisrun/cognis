@@ -12,6 +12,19 @@ const deferred = () => {
 };
 afterEach(() => vi.useRealTimers());
 describe('bounded palette transport/cache', () => {
+  it('asks within the chosen project and keeps projects apart in the cache', async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn<FetchPage>(async (_query, _cursor, _signal, _types, projectId) => page([projectId ?? 'everywhere']));
+    const search = new PaletteSearch(fetch);
+    search.setQuery('plan', undefined, 'proj-a'); await vi.advanceTimersByTimeAsync(250);
+    expect(get(search).items.map(item => item.id)).toEqual(['proj-a']);
+    search.setQuery('plan', undefined, null); await vi.advanceTimersByTimeAsync(250);
+    expect(get(search).items.map(item => item.id)).toEqual(['everywhere']);
+    search.setQuery('plan', undefined, 'proj-a');
+    expect(get(search).items.map(item => item.id)).toEqual(['proj-a']);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    search.clear();
+  });
   it('keeps loading through busy admission and recovers without manual retry', async () => {
     vi.useFakeTimers();
     const busy = Object.assign(new Error('Search is busy'), { code: 'search_busy' });

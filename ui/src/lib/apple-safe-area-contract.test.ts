@@ -76,8 +76,7 @@ describe('Apple safe-area contract', () => {
       + readFileSync('src/lib/theme/primitives.css', 'utf8');
     const tabBar = readFileSync('src/lib/components/BottomTabBar.svelte', 'utf8');
     const chat = readFileSync('src/routes/(app)/chat/[conversationId]/+page.svelte', 'utf8');
-    const compactChat = readFileSync('src/lib/components/chat-v2/CompactConversationChat.svelte', 'utf8');
-    const taskChat = readFileSync('src/lib/components/task-cockpit/TaskControlChat.svelte', 'utf8');
+    const compactChat = readFileSync('src/lib/components/chat-surface/SurfaceConversation.svelte', 'utf8');
     const viewport = readFileSync('src/lib/stores/viewport.ts', 'utf8');
 
     expect(styles).toContain('--app-bottom-comfort-inset: 0.5rem');
@@ -91,7 +90,6 @@ describe('Apple safe-area contract', () => {
     expect(tabBar).toContain('padding-bottom: var(--app-bottom-control-inset)');
     expect(chat).toContain('padding-bottom: var(--app-bottom-control-inset)');
     expect(compactChat).toContain('padding-bottom: var(--app-bottom-control-inset)');
-    expect(taskChat).toContain('<CompactConversationChat');
   });
 
   it('keeps managed mobile headers compact and color-matched', () => {
@@ -109,21 +107,20 @@ describe('Apple safe-area contract', () => {
     const manifest = JSON.parse(readFileSync('static/manifest.webmanifest', 'utf8'));
     const color = manifest.theme_color.toLowerCase();
     expect(manifest.background_color.toLowerCase()).toBe(color);
-    const classic = postcss.parse(readFileSync('src/lib/theme/classic.css', 'utf8'));
+    // Without a startup hint the page paints the default family (Porcelain) in the OS mode.
+    const html = readFileSync('src/app.html', 'utf8').toLowerCase();
+    expect(html).toContain(`root.dataset.themefamily = palette ? palette.family : 'porcelain';`);
+    const porcelain = postcss.parse(readFileSync('src/lib/theme/porcelain.css', 'utf8'));
     const chromeColors = ['light', 'dark'].map((mode) => {
       const values: Record<string, string> = {};
-      for (const darkMedia of mode === 'dark' ? [false, true] : [false]) {
+      for (const selector of [':root', `[data-theme-family='porcelain'][data-resolved-theme='${mode}']`]) {
         let matched = false;
-        classic.walkRules((rule) => {
-          if (!rule.selectors.includes(':root:not([data-theme-family])')) return;
-          if (darkMedia) {
-            if (rule.parent?.type !== 'atrule' || rule.parent.name !== 'media' ||
-                rule.parent.params !== '(prefers-color-scheme: dark)') return;
-          } else if (rule.parent?.type !== 'root') return;
+        porcelain.walkRules((rule) => {
+          if (rule.parent?.type !== 'root' || !rule.selectors.includes(selector)) return;
           matched = true;
           rule.walkDecls((decl) => { values[decl.prop] = decl.value; });
         });
-        expect(matched, `Canonical Classic OS fallback (dark media=${darkMedia})`).toBe(true);
+        expect(matched, `Porcelain ${mode} rule ${selector}`).toBe(true);
       }
       const resolve = (value: string): string => value.replace(/var\((--[\w-]+)\)/g, (_, role) => resolve(values[role]));
       const chrome = resolve(values['--app-chrome-bg']).toLowerCase();
@@ -131,7 +128,6 @@ describe('Apple safe-area contract', () => {
       return chrome;
     });
     expect(color).toBe(chromeColors[0]);
-    const html = readFileSync('src/app.html', 'utf8').toLowerCase();
     expect(html).toContain(`name="theme-color" content="${chromeColors[0]}"`);
     expect(html).toContain(`dark ? '${chromeColors[1]}' : '${chromeColors[0]}'`);
     expect(styles).toContain('background-color: var(--app-chrome-bg)');
@@ -142,8 +138,7 @@ describe('Apple safe-area contract', () => {
   it('keeps the app shell stable and reserves keyboard overlap only in chat bodies', () => {
     const styles = readFileSync('src/app.css', 'utf8');
     const chat = readFileSync('src/routes/(app)/chat/[conversationId]/+page.svelte', 'utf8');
-    const compactChat = readFileSync('src/lib/components/chat-v2/CompactConversationChat.svelte', 'utf8');
-    const taskChat = readFileSync('src/lib/components/task-cockpit/TaskControlChat.svelte', 'utf8');
+    const compactChat = readFileSync('src/lib/components/chat-surface/SurfaceConversation.svelte', 'utf8');
     const avoidance = readFileSync('src/lib/actions/keyboard-avoidance.ts', 'utf8');
     const viewport = readFileSync('src/lib/stores/viewport.ts', 'utf8');
     const layout = readFileSync('src/routes/(app)/+layout.svelte', 'utf8');
@@ -156,7 +151,6 @@ describe('Apple safe-area contract', () => {
     expect(chat).toContain('use:keyboardAvoidance');
     expect(compactChat).toContain('app-keyboard-avoiding-chat relative');
     expect(compactChat).toContain('use:keyboardAvoidance');
-    expect(taskChat).toContain('<CompactConversationChat');
     expect(viewport).toContain('const offsetTop = keyboardOpen ? visualOffsetTop : 0');
     expect(viewport).toContain("root.style.setProperty('--app-viewport-offset-top', '0px')");
     expect(viewport).toContain("'--app-visual-viewport-offset-top'");

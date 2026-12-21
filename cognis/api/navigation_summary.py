@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.api.dashboard_issues import collect_dashboard_issues
-from cognis.api.models import NavigationChatGroup, NavigationSummaryResponse
+from cognis.api.models import DismissedNotice, NavigationChatGroup, NavigationSummaryResponse
 from cognis.store.models import Conversation, NotificationRow, Session, Task
 from cognis.store.notification_expiry import notification_is_expired
 from cognis.store.queries import conversation_list_filters, topic_conversation_clause
@@ -21,6 +21,7 @@ async def collect_navigation_summary(
     *,
     user_email: str,
     resolve_active_ids: Callable[[list[str]], Awaitable[set[str]]] | None = None,
+    dismissed: Mapping[str, DismissedNotice] | None = None,
 ) -> NavigationSummaryResponse:
     """Aggregate metadata only; conversation color policy remains in the UI."""
     # Workflow step histories belong to Tasks, not the Chat attention badge.
@@ -91,8 +92,13 @@ async def collect_navigation_summary(
             )
         ] += 1
 
+    # The badge counts what the dashboard lists: notices the person dismissed stay out of it.
     issues = await collect_dashboard_issues(
-        session, user_email=user_email, candidate_limit=None, issue_limit=None
+        session,
+        user_email=user_email,
+        candidate_limit=None,
+        issue_limit=None,
+        dismissed=dismissed,
     )
     paused_tasks = await session.scalar(
         sa.select(sa.func.count())

@@ -34,6 +34,7 @@ _KEYWORDS = frozenset(
         "x-cognis-filter",
         "x-cognis-agent",
         "x-cognis-create-only",
+        "x-cognis-readers",
     }
 )
 _TYPES = frozenset({"object", "array", "string", "integer", "number", "boolean", "null"})

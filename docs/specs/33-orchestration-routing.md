@@ -134,8 +134,9 @@ and route recovery. Error text does not determine delivery certainty.
     and tool dispatches check ownership without modifying the parent's recovery
     journal. Checks release database sessions before external I/O; explicit
     cancellation remains owned by the parent's tracked child task. This does
-    not add durable child replay or restart recovery. Workflow-task fences and
-    joined delegates retain their existing ownership.
+    not add durable child replay or restart recovery. Workflow-task fences
+    retain their existing ownership; a joined delegate takes these rules when
+    its parent yields the join (see the boundary-event rule below).
 5. Managed conversation `wait=false` is available from main/channel and
    direct/topic chat surfaces. Main/channel chats default omitted
    managed-conversation `wait` to `false` to remain responsive; direct/topic
@@ -278,6 +279,19 @@ when their shared task conversation cannot admit a controller turn.
   not the child; an observer delivers completion through the existing follow-up
   path. Parent cancellation cancels the tracked child. Managed joins retain their
   existing boundary-input protocol. No second parent turn runs concurrently.
+  While the parent waits, the child shares its direct-turn fence and recovery
+  journal. The yield detaches the child to the `delegate(wait=false)` ownership
+  rules, so the parent's successful completion no longer ends it and it stops
+  writing the parent's recovery phase. A fenced write already in flight when the
+  parent yields and settles is judged by those rules too. A batch journaled
+  before the yield stays on the parent's record until that turn settles, and its
+  dispatch bindings keep updating that record while the parent holds its fence.
+  Accepted limit: a child session rotation that commits with the parent's lease
+  while the parent settles fails as lost ownership. Task fences are unchanged.
+- A child whose step fails (provider error, exhausted automatic continuations,
+  lost fence) settles as `failed` with the reason in the tool result, the
+  follow-up and the parent's delegation event. Saved tool outputs travel with the
+  failure as a partial result; they never turn it into `completed`.
 - Answer validation and routing revision fences reject stale or unauthorized
   mutations, including stale task attempts. Answered task questions preserve
   their structured reply and recover task admission if the local waiter was lost.

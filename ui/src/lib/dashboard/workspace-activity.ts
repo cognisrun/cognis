@@ -1,5 +1,6 @@
 import { conversationActivityState, type ActivityAvatarState } from '$lib/conversation-activity';
-import type { Conversation } from '$lib/types/api';
+import { backgroundWorkItemIsRunning } from '$lib/ongoing-work';
+import type { BackgroundWorkItem, Conversation } from '$lib/types/api';
 import type { WorkspaceWindowState } from './workspace';
 
 const ACTIVE_STATUSES = new Set(['active', 'queued', 'ready', 'running', 'starting']);
@@ -39,12 +40,21 @@ export function workspaceWindowStatusLabel(window: Pick<WorkspaceWindowState, 'k
   return text ? text.charAt(0).toUpperCase() + text.slice(1) : null;
 }
 
+/**
+ * What a window's avatar shows. A chat window reports its conversation the way the chat list does, including
+ * the background work (workers, managed conversations) running for it; any other window reports its status.
+ */
 export function workspaceWindowActivityState(
   window: WorkspaceWindowState,
   conversation: Conversation | null,
+  backgroundWork: BackgroundWorkItem[] = [],
 ): ActivityAvatarState {
   if (window.kind === 'conversation' || window.resolvedConversationId) {
-    return conversationActivityState(conversation, { open: !window.minimized });
+    if (conversation) return conversationActivityState(conversation, { open: !window.minimized, backgroundWork });
+    // The chat's summary is not loaded (yet): its running workers are still known by the chat's id.
+    const id = window.kind === 'conversation' ? window.entityId : window.resolvedConversationId;
+    const working = backgroundWork.some((item) => item.controller_conversation_id === id && backgroundWorkItemIsRunning(item));
+    return working ? { ...neutralState('Background work active'), background: true } : neutralState();
   }
   return entityActivityState(window.status);
 }

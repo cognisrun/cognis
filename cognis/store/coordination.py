@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -38,6 +39,42 @@ async def database_now(session: AsyncSession) -> datetime:
     if now.tzinfo is None:
         return now.replace(tzinfo=UTC)
     return now.astimezone(UTC)
+
+
+async def live_lease_keys_holding_expired(
+    session: AsyncSession, resource_keys: Collection[str]
+) -> set[str]:
+    """Return keys a live owner holds; lock their expired leases until the caller commits.
+
+    Acquiring an expired lease updates its row, so no owner can take one of
+    these resources over while the caller acts on it being abandoned. Live
+    leases stay unlocked so their owners keep renewing them. A key without a
+    lease row has never been owned and is not live.
+    """
+    keys = sorted(set(resource_keys))
+    if not keys:
+        return set()
+    # Lock before reading presence: a lease that expires or appears between the
+    # two statements then counts as live, never as abandoned.
+    expired = set(
+        await session.scalars(
+            select(CoordinationLeaseRow.resource_key)
+            .where(
+                CoordinationLeaseRow.resource_key.in_(keys),
+                CoordinationLeaseRow.lease_expires_at <= database_now_expression(session),
+            )
+            .order_by(CoordinationLeaseRow.resource_key)
+            .with_for_update()
+        )
+    )
+    present = set(
+        await session.scalars(
+            select(CoordinationLeaseRow.resource_key).where(
+                CoordinationLeaseRow.resource_key.in_(keys)
+            )
+        )
+    )
+    return present - expired
 
 
 LEASE_RENEWAL_DELAY_SECONDS = Histogram(

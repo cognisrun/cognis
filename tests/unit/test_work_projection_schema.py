@@ -120,10 +120,10 @@ async def test_work_projection_bootstrap_is_idempotent_and_creates_indexes(
         await connection.execute(
             text(
                 "INSERT INTO conversations "
-                "(conversation_id, user_email, agent_id, title_source, context_type, status, "
-                "active_executor_generation, created_at, updated_at) "
+                "(conversation_id, user_email, agent_id, title_source, icon_source, "
+                "context_type, status, active_executor_generation, created_at, updated_at) "
                 "VALUES ('schema-conversation', 'schema@example.com', 'schema-agent', "
-                "'unset', 'web', 'active', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                "'unset', 'unset', 'web', 'active', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
             )
         )
         await connection.execute(

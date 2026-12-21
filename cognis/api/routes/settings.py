@@ -18,6 +18,8 @@ from cognis.api.common import (
 from cognis.api.models import (
     CodexUsageResponse,
     CursorPage,
+    DismissedNoticeChangeRequest,
+    DockPinChangeRequest,
     EnrichModelsPreviewRequest,
     EnrichModelsRequest,
     LLMProviderOAuthCompleteRequest,
@@ -47,6 +49,7 @@ from cognis.api.models import (
 from cognis.api.serializers import llm_provider_to_response, setting_to_response
 from cognis.api.user_preferences import (
     USER_PREFERENCES_STATE_KEY,
+    stored_preferences,
 )
 from cognis.api.user_preferences import (
     preferences_from_state as _preferences_from_state,
@@ -132,17 +135,25 @@ async def user_preferences_update(
     forbid_mutation_for_viewer(request)
     preferences = UserPreferencesResponse.model_validate(payload.model_dump(mode="json"))
     async with request.app.state.session_factory() as session:
-        previous = await get_user_ui_state_value(session, user.email, USER_PREFERENCES_STATE_KEY)
+        # Locked like the dock pin operations, so neither write loses the other's change.
+        previous = await get_user_ui_state_value(
+            session, user.email, USER_PREFERENCES_STATE_KEY, for_update=True
+        )
         previous_preferences = _preferences_from_state(previous)
         # Deployed clients send a full display object without this newer key.
         # Preserve their account's family, but retain top-level {} /
         # omitted-display reset semantics. New clients reset explicitly by
-        # sending Classic. Remove when clients without theme_family retire.
+        # sending the default family. Remove when clients without theme_family retire.
         if (
             "display" in payload.model_fields_set
             and "theme_family" not in payload.display.model_fields_set
         ):
             preferences.display.theme_family = previous_preferences.display.theme_family
+        # Dock pins change only through the pin operations (pages and agents
+        # pin concurrently); a whole-preferences save keeps the stored ones.
+        preferences.display.dock_pins = previous_preferences.display.dock_pins
+        # Dismissed notices change only through their operations, like the pins.
+        preferences.display.dismissed_notices = previous_preferences.display.dismissed_notices
         was_enabled = previous_preferences.chat.auto_recap
         if was_enabled != preferences.chat.auto_recap:
             await upsert_user_ui_state(
@@ -155,11 +166,62 @@ async def user_preferences_update(
             session,
             user.email,
             USER_PREFERENCES_STATE_KEY,
-            preferences.model_dump(mode="json"),
+            stored_preferences(preferences),
         )
         await session.commit()
         await session.refresh(row)
+    await request.app.state.user_preferences.publish_change(user.email)
     return preferences
+
+
+@router.post("/api/v1/user-preferences/dock-pins", response_model=UserPreferencesResponse)
+async def user_preferences_dock_pin(
+    request: Request,
+    payload: DockPinChangeRequest,
+) -> UserPreferencesResponse:
+    """Keep an agent or app in the dashboard dock, or stop keeping it."""
+    from cognis.core.user_preferences import (
+        DockPinError,
+        DockPinForbiddenError,
+        UserPreferencesService,
+    )
+
+    user = require_current_user(request)
+    forbid_mutation_for_viewer(request)
+    service: UserPreferencesService = request.app.state.user_preferences
+    try:
+        if payload.action == "pin":
+            return await service.pin(user.email, payload.item, payload.position)
+        return await service.unpin(user.email, payload.item)
+    except DockPinError as exc:
+        raise api_exception(422, "validation_error", str(exc)) from exc
+    except DockPinForbiddenError as exc:
+        raise api_exception(403, "forbidden", str(exc)) from exc
+
+
+@router.post("/api/v1/user-preferences/dismissed-notices", response_model=UserPreferencesResponse)
+async def user_preferences_dismissed_notice(
+    request: Request,
+    payload: DismissedNoticeChangeRequest,
+) -> UserPreferencesResponse:
+    """Dismiss or snooze a dashboard notice for the caller, or bring it back."""
+    from cognis.core.user_preferences import (
+        DockPinForbiddenError,
+        NoticeError,
+        UserPreferencesService,
+    )
+
+    user = require_current_user(request)
+    forbid_mutation_for_viewer(request)
+    service: UserPreferencesService = request.app.state.user_preferences
+    try:
+        if payload.action == "restore":
+            return await service.restore_notices(user.email, [payload.key])
+        return await service.dismiss_notice(user.email, payload.key, payload.level, payload.until)
+    except NoticeError as exc:
+        raise api_exception(422, "validation_error", str(exc)) from exc
+    except DockPinForbiddenError as exc:
+        raise api_exception(403, "forbidden", str(exc)) from exc
 
 
 @router.get("/api/v1/settings", response_model=list[SettingsCategoryResponse])

@@ -433,7 +433,7 @@ def test_standalone_view_serves_step_timer_with_bound_scale(
     assert "0:00 · 3 g" in fallback.get_text()
 
 
-def test_standalone_shell_wraps_markdown_deliverables_with_toc_when_substantial(
+async def test_standalone_shell_wraps_markdown_deliverables_with_toc_when_substantial(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -453,7 +453,7 @@ def test_standalone_shell_wraps_markdown_deliverables_with_toc_when_substantial(
         content="# Report\n\n## One\n\nA.\n\n## Two\n\nB.\n\n## Three\n\nC.",
     )
 
-    response = deliverable_routes._try_render_standalone_response(
+    response = await deliverable_routes._try_render_standalone_response(
         row,
         media_base="/api/v1/deliverables/dlv_standalone/media",
         standalone_url="/api/v1/deliverables/dlv_standalone/view",
@@ -469,14 +469,14 @@ def test_standalone_shell_wraps_markdown_deliverables_with_toc_when_substantial(
     assert parsed["payload"]["metadata"]["toc"] == {"enabled": True, "depth": 4}
 
 
-def test_standalone_shell_wraps_short_markdown_without_toc(
+async def test_standalone_shell_wraps_short_markdown_without_toc(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     monkeypatch.setattr(rendering, "resolve_standalone_manifest", lambda: _manifest(tmp_path))
     row = _row(format="markdown", rich_payload=None, content="# Just one heading\n\nShort body.")
 
-    response = deliverable_routes._try_render_standalone_response(
+    response = await deliverable_routes._try_render_standalone_response(
         row,
         media_base="/api/v1/deliverables/dlv_standalone/media",
         standalone_url="/api/v1/deliverables/dlv_standalone/view",
@@ -492,14 +492,14 @@ def test_standalone_shell_wraps_short_markdown_without_toc(
     assert parsed["payload"]["metadata"]["toc"] == {"enabled": False, "depth": 4}
 
 
-def test_standalone_shell_wraps_plain_as_code_block_and_html_as_raw_html_block(
+async def test_standalone_shell_wraps_plain_as_code_block_and_html_as_raw_html_block(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     monkeypatch.setattr(rendering, "resolve_standalone_manifest", lambda: _manifest(tmp_path))
 
     plain_row = _row(format="plain", rich_payload=None, content="literal [not a link](x)")
-    plain_response = deliverable_routes._try_render_standalone_response(
+    plain_response = await deliverable_routes._try_render_standalone_response(
         plain_row,
         media_base="/media",
         standalone_url="/view",
@@ -515,7 +515,7 @@ def test_standalone_shell_wraps_plain_as_code_block_and_html_as_raw_html_block(
     assert plain_parsed["payload"]["metadata"] == {}
 
     html_row = _row(format="html", rich_payload=None, content="<p>Already HTML</p>")
-    html_response = deliverable_routes._try_render_standalone_response(
+    html_response = await deliverable_routes._try_render_standalone_response(
         html_row,
         media_base="/media",
         standalone_url="/view",
@@ -530,7 +530,7 @@ def test_standalone_shell_wraps_plain_as_code_block_and_html_as_raw_html_block(
     assert html_parsed["payload"]["blocks"] == [{"type": "raw_html", "content": html_row.content}]
 
 
-def test_standalone_shell_uses_rich_payload_as_is_for_rich_format(
+async def test_standalone_shell_uses_rich_payload_as_is_for_rich_format(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured: dict[str, object] = {}
@@ -543,7 +543,7 @@ def test_standalone_shell_uses_rich_payload_as_is_for_rich_format(
         deliverable_routes, "render_standalone_shell", _fake_render_standalone_shell
     )
 
-    deliverable_routes._try_render_standalone_response(
+    await deliverable_routes._try_render_standalone_response(
         _row(format="rich"),
         media_base="/media",
         standalone_url="/view",

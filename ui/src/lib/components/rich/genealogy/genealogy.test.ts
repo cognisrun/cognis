@@ -116,6 +116,56 @@ describe('a family without relation columns', () => {
   });
 });
 
+describe('lines expanded in place', () => {
+  const ids = ['me', 'dad', 'gf', 'ggf', 'gggf', 'ggggf', 'mum', 'mgf', 'mggf', 'sister', 'wife', 'son', 'gson', 'ggson', 'gggson'];
+  const graph = buildGraph(ids.map((id) => ({ id, name: id, gender: /mum|wife|sister/.test(id) ? 'F' : 'M' })), rows([
+    ['me', 'dad'], ['me', 'mum'], ['sister', 'dad'], ['sister', 'mum'], ['dad', 'gf'], ['gf', 'ggf'], ['ggf', 'gggf'], ['gggf', 'ggggf'],
+    ['mum', 'mgf'], ['mgf', 'mggf'], ['son', 'me'], ['son', 'wife'], ['gson', 'son'], ['ggson', 'gson'], ['gggson', 'ggson'],
+  ]), [{ a: 'me', b: 'wife' }], COPY.en);
+  const shown = (layout: TreeLayout) => new Set(layout.nodes.map((node) => node.id));
+  const base = layoutTree(graph, 'me', { ancestors: 2, descendants: 1 });
+
+  it('marks the cards whose line can continue in place, and only those', () => {
+    expect(at(base, 'gf')).toMatchObject({ moreUp: true, grows: true });
+    expect(at(base, 'mgf')).toMatchObject({ moreUp: true, grows: true });
+    expect(at(base, 'son')).toMatchObject({ moreDown: true, grows: true });
+    // A sibling's children show only when the tree is focused on the sibling.
+    expect(at(base, 'sister').grows).toBe(false);
+    expect(shown(base).has('ggf') || shown(base).has('gson')).toBe(false);
+  });
+
+  it('continues one ancestor line two generations further and leaves the other lines alone', () => {
+    const layout = layoutTree(graph, 'me', { ancestors: 2, descendants: 1, expandUp: new Set(['gf']) });
+    expect(at(layout, 'ggf').y).toBe(row(-3));
+    expect(at(layout, 'gggf').y).toBe(row(-4));
+    expect(at(layout, 'gggf')).toMatchObject({ moreUp: true, grows: true });
+    expect(shown(layout).has('ggggf')).toBe(false);
+    // The mother's line keeps the tree's depth.
+    expect(shown(layout).has('mggf')).toBe(false);
+    expect(at(layout, 'mgf')).toMatchObject({ moreUp: true, grows: true });
+    expect(at(layout, 'gf')).toMatchObject({ moreUp: false, grows: false });
+    // The focus stays centred and every card has its own place.
+    expect(at(layout, 'me')).toMatchObject({ x: 0, y: 0 });
+    expectNoOverlap(layout);
+    expectDropsReachCards(layout);
+  });
+
+  it('continues one descendant line two generations further', () => {
+    const layout = layoutTree(graph, 'me', { ancestors: 2, descendants: 1, expandDown: new Set(['son']) });
+    expect(at(layout, 'gson').y).toBe(row(2));
+    expect(at(layout, 'ggson').y).toBe(row(3));
+    expect(at(layout, 'ggson')).toMatchObject({ moreDown: true, grows: true });
+    expect(shown(layout).has('gggson')).toBe(false);
+    expectNoOverlap(layout);
+  });
+
+  it('expands an already expanded line again from its new top card', () => {
+    const layout = layoutTree(graph, 'me', { ancestors: 2, descendants: 1, expandUp: new Set(['gf', 'gggf']) });
+    expect(at(layout, 'ggggf').y).toBe(row(-5));
+    expect(at(layout, 'ggggf').moreUp).toBe(false);
+  });
+});
+
 describe('a family with adoption, two partners and a half sibling', () => {
   // My father has birth parents and was adopted by his mother's later husband; he also has a
   // son with another woman. I have a child with each of two wives and my first wife's son.

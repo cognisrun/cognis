@@ -95,6 +95,18 @@ def _row(**overrides: object) -> SimpleNamespace:
 
 
 def _block_for(block_type: str) -> dict[str, object]:
+    if block_type == "quiz":
+        import json
+        from pathlib import Path
+
+        return json.loads((Path(__file__).parents[1] / "fixtures/rich_quiz.json").read_text())
+    if block_type == "model":
+        import json
+        from pathlib import Path
+
+        # Admission validates a native model against its closed registry.
+        models = json.loads((Path(__file__).parents[1] / "fixtures/rich_models.json").read_text())
+        return dict(models[0])
     base: dict[str, object] = {
         "type": block_type,
         "title": f"{block_type} title",

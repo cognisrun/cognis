@@ -313,6 +313,8 @@ async function projectFixture(page: Page, windows = false, reader = false, descr
     visibility: 'project', is_readonly_for_caller: reader, can_continue: reader, active_session_id: null,
   };
   await page.route('**/api/v1/skills', (route) => route.fulfill({ json: [] }));
+  // The project's apps for its dock.
+  await page.route('**/api/v1/package-configurations**', (route) => route.fulfill({ json: [] }));
   await page.route('**/api/v1/projects', (route) => route.fulfill({ json: [project] }));
   let created: Record<string, unknown> | null = null;
   await page.route('**/api/v1/agents?**', (route) => route.fulfill({ json: {
@@ -750,6 +752,116 @@ test('project-only agent strip cannot open global direct chat', async ({ page })
   await expect.poll(() => fixture.created()?.project_id).toBe('proj_home');
   expect(resolved).toBe(false);
   expect(new URL(page.url()).pathname).toBe('/projects/proj_home');
+});
+
+for (const theme of ['dark', 'light'] as const) {
+  test(`project dashboard has its own dock with the project's agents, apps and windows (${theme})`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const fixture = await projectFixture(page, true);
+    await page.route('**/api/v1/user-preferences', route => route.fulfill({ json: {
+      display: { theme, theme_family: 'classic', language: 'en', dashboard_workspace_windows: true, dock_pins: [] },
+      chat: { show_thinking_blocks: true, group_tool_calls: true, keep_assistant_messages_separate: false, show_internal_tool_calls: false },
+    } }));
+    const configurations: string[] = [];
+    await page.route('**/api/v1/package-configurations**', route => {
+      configurations.push(new URL(route.request().url()).searchParams.get('project_id') ?? '');
+      return route.fulfill({ json: [{
+        id: 'pc_budget', package_id: 'example.budget', package_version: '1.0.0', title: 'Renovation budget',
+        status: 'active', project_id: 'proj_home', app: { accent: 'green', icon: 'lucide:wallet' }, icon_url: null,
+        entry: null, badge: null, health_status: 'ok',
+      }] });
+    });
+    await page.goto('/projects/proj_home');
+
+    const dock = page.getByTestId('workspace-dock');
+    await expect(dock).toBeVisible();
+    const keys = () => dock.locator('[data-dock-key]').evaluateAll((items) => items.map((item) => item.getAttribute('data-dock-key')));
+    await expect.poll(keys).toEqual(['project', 'agent:agent-stage39', 'app:pc_budget', 'all', 'dashboard']);
+    expect(configurations).toEqual(['proj_home']);
+    await expect(page.getByTestId('workspace-dock-project')).toHaveAccessibleName('Home · back to main dashboard');
+    // The dock offers the agents, so the page does not repeat the strip.
+    await expect(page.getByTestId('dashboard-conversations-agents')).toHaveCount(0);
+
+    await page.getByRole('button', { name: /Release safety review/ }).first().click();
+    await expect(page.getByTestId(`workspace-window-task:${TASK_ID}`)).toBeVisible();
+    await expect.poll(keys).toEqual(['project', 'agent:agent-stage39', 'app:pc_budget', 'all', `win:task:${TASK_ID}`, 'dashboard']);
+    await page.screenshot({ path: test.info().outputPath(`project-dock-1440-${theme}.png`) });
+    if (process.env.PROJECT_DOCK_SHOTS) await page.screenshot({ path: `${process.env.PROJECT_DOCK_SHOTS}/project-dock-1440-${theme}.png` });
+
+    // The project's windows are its own: the main dashboard does not show them, and the chip goes there.
+    await page.getByTestId('workspace-dock-project').click();
+    await expect(page).toHaveURL((url) => url.pathname === '/');
+    await expect(page.getByTestId(`workspace-window-task:${TASK_ID}`)).toHaveCount(0);
+    expect(fixture.unmockedRequests().filter((request) => request.includes('package-configurations'))).toEqual([]);
+    expect(browserErrors.get(page)).toEqual([]);
+  });
+}
+
+test('project dock agent opens its project chat, and a viewer gets no agents even when pinned', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const fixture = await projectFixture(page, true);
+  let role = 'owner';
+  // The dock's newest project chats belong to someone else; the agent's own chat is only found by asking for it,
+  // on its second page after a chat the person can only read.
+  const chat = (id: string, readonly: boolean) => ({
+    conversation_id: id, agent_id: 'agent-stage39', title: 'Kitchen renovation', project_id: 'proj_home',
+    status: 'active', context: { type: 'web' }, user_email: readonly ? 'partner@cognis.test' : 'owner@cognis.test',
+    visibility: 'project', is_readonly_for_caller: readonly, active_session_id: null,
+  });
+  let agentPages = [[chat('conv-partner-chat', true)], [chat('conv-task-chat', false)]];
+  await page.route('**/api/v1/projects/proj_home/conversations/page**', (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get('agent_id') !== 'agent-stage39') return route.fulfill({ json: { items: [], cursor: null, has_more: false } });
+    const index = params.get('cursor') === 'p2' ? 1 : 0;
+    const more = index === 0 && agentPages.length > 1;
+    return route.fulfill({ json: { items: agentPages[index] ?? [], cursor: more ? 'p2' : null, has_more: more } });
+  });
+  await page.route('**/api/v1/user-preferences', route => route.fulfill({ json: {
+    display: { theme: 'dark', theme_family: 'classic', language: 'en', dashboard_workspace_windows: true, dock_pins: ['agent:agent-stage39', 'app:pc_budget'] },
+    chat: { show_thinking_blocks: true, group_tool_calls: true, keep_assistant_messages_separate: false, show_internal_tool_calls: false },
+  } }));
+  await page.route('**/api/v1/package-configurations**', route => route.fulfill({ json: [{
+    id: 'pc_budget', package_id: 'example.budget', package_version: '1.0.0', title: 'Renovation budget',
+    status: 'active', project_id: 'proj_home', app: { accent: 'green', icon: 'lucide:wallet' }, icon_url: null,
+    entry: null, badge: null, health_status: 'ok',
+  }] }));
+  await page.route('**/api/v1/projects/proj_home', route => route.fulfill({ json: {
+    project_id: 'proj_home', name: 'Home', description: null, status: 'active', instructions: '', sources: [], workflow_ids: [],
+    agents: [{ agent_id: 'agent-stage39', project_id: 'proj_home', agent_name: 'Butler', enabled: true }],
+    grants: [], caller_role: role, active_schedule_count: 0, is_readonly_for_caller: role === 'viewer', is_shared_with_me: role === 'viewer',
+  } }));
+  let resolved = false;
+  await page.route('**/api/v1/conversations/resolve', (route) => { resolved = true; return route.abort(); });
+
+  await page.goto('/projects/proj_home');
+  const dock = page.getByTestId('workspace-dock');
+  await dock.getByTestId('workspace-dock-agent-agent-stage39').click();
+  // The agent's latest chat in this project, never its global main chat.
+  await expect(page.getByTestId('workspace-window-conversation:conv-task-chat')).toBeVisible();
+  expect(resolved).toBe(false);
+
+  // Without a chat of its own in the project, the agent starts one there.
+  agentPages = [[chat('conv-partner-chat', true)]];
+  await dock.getByTestId('workspace-dock-agent-agent-stage39').click();
+  await page.getByRole('button', { name: 'Create conversation', exact: true }).click();
+  await expect.poll(() => fixture.created()?.project_id).toBe('proj_home');
+  expect(resolved).toBe(false);
+
+  role = 'viewer';
+  await page.reload();
+  const keys = () => dock.locator('[data-dock-key]').evaluateAll((items) => items.map((item) => item.getAttribute('data-dock-key')));
+  // Windows restored from before are the viewer's own business; the launcher part has no agent.
+  await expect.poll(async () => (await keys()).filter((key) => !key?.startsWith('win:') && key !== 'stack'))
+    .toEqual(['project', 'app:pc_budget', 'dashboard']);
+  await expect(dock.getByTestId('workspace-dock-agent-agent-stage39')).toHaveCount(0);
+});
+
+test('the project dock starts a new chat in its project from the plus', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await projectFixture(page, true);
+  await page.goto('/projects/proj_home');
+  await page.getByTestId('workspace-dock').getByTestId('workspace-dock-new-chat').click();
+  await expect(page.getByTestId('quick-chat-project')).toContainText('Home');
 });
 
 test('dashboard window preference is reused without dashboard storage', async ({ page }) => {

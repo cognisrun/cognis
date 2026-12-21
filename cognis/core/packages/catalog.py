@@ -365,8 +365,12 @@ def derive_capabilities(
     program_tools: Mapping[str, Sequence[SkillToolSpec]],
     workflow_definitions: Iterable[dict[str, Any]],
 ) -> list[StoreCapability]:
-    """Describe the capabilities declared by a package's static inputs."""
-    kinds = {resource.kind for resource in manifest.resources}
+    """Describe the capabilities declared by a package's static inputs.
+
+    Objects a personal package adopts are not counted: it creates, changes and runs
+    nothing of them; they keep working as they did.
+    """
+    kinds = {resource.kind for resource in manifest.managed}
     details: dict[StoreCapabilityCode, set[str]] = {}
     technical: dict[StoreCapabilityCode, set[str]] = {}
     if "schedule" in kinds:
@@ -495,7 +499,9 @@ def _languages(package: LoadedPackage) -> list[str]:
 def _resources(manifest: PackageManifest) -> list[StoreResource]:
     return [
         StoreResource(
-            key=resource.key, kind=resource.kind, title=getattr(resource, "title", resource.key)
+            key=resource.key,
+            kind=resource.kind,
+            title=getattr(resource, "title", None) or resource.key,
         )
         for resource in manifest.resources
     ]

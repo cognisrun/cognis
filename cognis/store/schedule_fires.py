@@ -41,6 +41,11 @@ def schedule_fire_id(schedule_id: str, scheduled_fire_at: datetime) -> str:
     return f"sfire_{digest}"
 
 
+def schedule_lease_key(schedule_id: str) -> str:
+    """Coordination lease a controller holds while it fires a schedule or runs its precheck."""
+    return f"schedule:{schedule_id}"
+
+
 async def get_task_schedule_trigger_context(
     session: AsyncSession,
     task_id: str,

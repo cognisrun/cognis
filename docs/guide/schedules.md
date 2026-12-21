@@ -90,9 +90,13 @@ check and how many idle checks ran since the last task, and no task, step run,
 or notification is created.
 
 - A failed precheck step creates no task, whatever its `on_error`. The schedule
-  retries with the usual backoff, sends the usual "failed to start" alert, and
-  disables itself after the configured number of consecutive check failures
-  (`auto_precheck_failures:N`). Task failures are counted separately.
+  retries with the usual backoff and disables itself after the configured
+  number of consecutive check failures (`auto_precheck_failures:N`). Task
+  failures are counted separately. The failure is reported like a failed task:
+  with Direct completion delivery as a "failed to start" alert, otherwise to
+  the schedule's agent, which gets a turn in the chat that receives the
+  schedule's results and decides what you need to hear. A run that cannot
+  start at all is reported the same way.
 - Every call is still evaluated by Intaris as a declared workflow step. Checks
   of one schedule share one hidden session per day.
 - A check that stops before a write can run again after a restart; a check

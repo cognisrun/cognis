@@ -54,8 +54,9 @@ runtime context cannot create a controller binding.
 
 Nullable `tasks.creation_origin` and `schedules.creation_origin` are controller
 metadata. API/UI creation records `owner_configured`. Agent creation records
-`owner_delegated` when the owner's own primary agent acts in the owner's root
-chat in a turn the owner's authenticated input started
+`owner_delegated` when the owner's own primary agent acts in the owner's
+chat on authenticated owner input, a managed agent turn durably linked to
+such work, or an owner-authorized task step
 (`agent_creation_origin`), otherwise `agent_composed`. Both `owner_configured`
 and `owner_delegated` declare `authorized_by: "owner_configured"`; the wire
 contract is unchanged. Scheduler admission copies the persisted schedule

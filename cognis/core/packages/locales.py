@@ -231,7 +231,15 @@ def _templated_paths(manifest: PackageManifest) -> list[str]:
         for spec in manifest.resources
         if isinstance(spec, RichDocumentSpec) and spec.labels is None
     ]
-    return list(dict.fromkeys([*paths, *_asset_paths(manifest.model_dump(by_alias=True))]))
+    return list(
+        dict.fromkeys(
+            [
+                *paths,
+                *manifest.action_exports.values(),
+                *_asset_paths(manifest.model_dump(by_alias=True)),
+            ]
+        )
+    )
 
 
 def check_catalogs(manifest: PackageManifest, files: PackageFiles) -> None:

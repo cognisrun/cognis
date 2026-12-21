@@ -59,6 +59,13 @@ function renderGallery(
   });
 }
 
+it('shows multiple independently toned statuses on a picture card', async () => {
+  const items = [{ ...rows[1], badges: [{ label: 'Due', tone: 'critical' }, { label: 'Booked', tone: 'info' }] }];
+  renderGallery({}, undefined, items);
+  expect((await screen.findByText('Due')).getAttribute('data-tone')).toBe('critical');
+  expect(screen.getByText('Booked').getAttribute('data-tone')).toBe('info');
+});
+
 it('renders picture cards, a placeholder for a missing picture and a tone pill', async () => {
   const { container } = renderGallery();
   const section = await screen.findByRole('region', { name: 'Cars' });

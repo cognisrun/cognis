@@ -59,6 +59,21 @@ export function selectRenderableTimeline(items: TimelineItem[]): TimelineItem[] 
       && modelErrorTurns.has(item.turn_id)));
 }
 
+/** A row of the running turn that still changes in place: an assistant message being written, thinking or a tool call. */
+export function isInlineLiveTimelineItem(item: TimelineItem): boolean {
+  if (item.kind === 'message') {
+    return item.role === 'assistant' && item.stable === false && (item.status === 'running' || item.partial === true);
+  }
+  if (item.kind === 'thinking') {
+    return item.status === 'running' || item.blocks.some((block) => (block.status ?? item.status) === 'running');
+  }
+  return item.kind === 'tool_call' && !['complete', 'failed', 'cancelled', 'compacted', 'skipped'].includes(item.status ?? '');
+}
+
+export function isActiveDelegationItem(item: TimelineItem): boolean {
+  return item.kind === 'delegation' && ['pending', 'running', 'waiting'].includes(item.status ?? '');
+}
+
 export function isPinnedTransientNotice(item: TimelineItem): boolean {
   if (item.stable !== false) return false;
   if (item.kind === 'message' && item.notice_resolved) return false;

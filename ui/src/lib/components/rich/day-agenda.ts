@@ -113,7 +113,10 @@ export function normalizeDayAgenda(block: RichBlock): NormalizedDayAgenda {
     || (a.end?.getTime() ?? Number.MAX_SAFE_INTEGER) - (b.end?.getTime() ?? Number.MAX_SAFE_INTEGER)
     || a.title.localeCompare(b.title));
   allDay.sort((a, b) => a.title.localeCompare(b.title));
-  const next = now
+  // "Next" and the current-time line belong to today's agenda only; another day's (tomorrow's) has neither.
+  const day = (date: Date) => new Intl.DateTimeFormat('en-CA', { timeZone: timezone }).format(date);
+  const today = now !== null && timed.some((item) => item.start && day(item.start) === day(now));
+  const next = today
     ? timed.find((item) => item.kind === 'event' && (item.state === 'current' || item.state === 'future'))
     : undefined;
   if (next) next.isNext = true;
@@ -135,7 +138,7 @@ export function normalizeDayAgenda(block: RichBlock): NormalizedDayAgenda {
   // against -- a redundant second "now" line directly under the header's
   // own current-time display. Only compute a marker when there is at least
   // one real timed item.
-  const markerIndex = now && timed.length > 0
+  const markerIndex = now && today
     ? timed.filter((item) => item.start && item.start <= now).length
     : null;
   const canonicalSource = record(block.source);

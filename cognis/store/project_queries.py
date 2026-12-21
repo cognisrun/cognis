@@ -15,6 +15,7 @@ from cognis.core.long_lived_chat import (
     WEB_MAIN_CONTEXT_REF_PREFIX,
     WEB_MAIN_CONTEXT_REF_SUFFIX,
 )
+from cognis.core.packages.privacy import within_personal_scope
 from cognis.store.content_liveness import (
     artifact_has_newer_live_revision,
     artifact_live_clause,
@@ -640,6 +641,7 @@ async def list_project_deliverables(
         select(DeliverableRow, StepRun.task_id)
         .outerjoin(StepRun, StepRun.step_run_id == DeliverableRow.step_run_id)
         .where(
+            within_personal_scope(DeliverableRow, viewer_email),
             sa.or_(
                 sa.and_(
                     sa.or_(
@@ -690,6 +692,7 @@ async def list_project_artifacts(
                 ),
             ),
             artifact_live_clause(),
+            within_personal_scope(ArtifactRecordRow, viewer_email),
             ~artifact_has_newer_live_revision(),
             sa.or_(ArtifactRecordRow.expires_at.is_(None), ArtifactRecordRow.expires_at > now),
         )

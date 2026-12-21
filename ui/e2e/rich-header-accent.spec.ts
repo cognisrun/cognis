@@ -151,6 +151,22 @@ async function pixel(page: Page, x: number, y: number): Promise<[number, number,
 }
 const distance = (a: number[], b: number[]) => Math.max(...a.map((value, index) => Math.abs(value - b[index])));
 
+/** CIE76 colour difference between two sRGB colours. */
+function deltaE(a: number[], b: number[]): number {
+  const lab = ([r, g, bl]: number[]) => {
+    const linear = (value: number) => { const v = value / 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+    const [R, G, B] = [linear(r), linear(g), linear(bl)];
+    const f = (t: number) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+    const x = f((R * 0.4124 + G * 0.3576 + B * 0.1805) / 0.95047);
+    const y = f(R * 0.2126 + G * 0.7152 + B * 0.0722);
+    const z = f((R * 0.0193 + G * 0.1192 + B * 0.9505) / 1.08883);
+    return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
+  };
+  const [l1, a1, b1] = lab(a);
+  const [l2, a2, b2] = lab(b);
+  return Math.hypot(l1 - l2, a1 - a2, b1 - b2);
+}
+
 test.describe('the header tint on a phone', () => {
   for (const theme of ['dark', 'light']) {
     for (const [fixture, hue] of [['kava', 'explicit amber'], ['kavaImage', 'derived teal']] as const) {
@@ -275,6 +291,96 @@ test.describe('full-screen reader on a phone', () => {
     expect(measured.barTop, 'the controls start below the status bar, once').toBeGreaterThanOrEqual(47);
     expect(measured.barTop, 'the status bar inset is not applied twice').toBeLessThan(47 + 60);
   });
+
+  // The status bar (and the desktop app's title bar) sits right above the top edge: it takes the band's solid top
+  // colour, which the band and its compact row both start with, and the app's colour back on close.
+  for (const theme of ['dark', 'light']) {
+    test(`an app band gives the status bar the colour at its top edge (${theme})`, async ({ page }) => {
+      test.skip(!isPhone(page), 'a phone reader fills the screen');
+      await page.goto(`/rich-deliverable-fixture?fixture=kava&surface=embedded&capture=viewer&theme=${theme}`);
+      await expect(page.getByTestId('rich-deliverable-fixture-page')).toBeVisible({ timeout: 45_000 });
+      const themeColor = () => page.evaluate(() => document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.content ?? '');
+      const before = await themeColor();
+      await openKava(page, '', theme, 'kava', 'library');
+      const full = page.getByTestId('rich-deliverable-full-view');
+      await expect(full).toHaveAttribute('data-app-band');
+      await accentStylesLoaded(page);
+      const rgb = (hex: string) => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16));
+      const centre = Math.round(page.viewportSize()!.width / 2);
+      const meetsTopEdge = async (label: string) => {
+        await expect.poll(async () => {
+          const top = await themeColor();
+          return /^#[0-9a-f]{6}$/.test(top) ? distance(rgb(top), await pixel(page, centre, 1)) : 255;
+        }, { message: `${label}: the status bar colour is the colour under it` }).toBeLessThanOrEqual(4);
+        return themeColor();
+      };
+
+      const rest = await meetsTopEdge('at rest');
+      expect(rest, 'the band colour, not the app one').not.toBe(before);
+
+      await scrollDocument(page, 60);
+      await expect(toolbar(page)).not.toHaveAttribute('data-floating', 'true');
+      await meetsTopEdge('scrolled, still expanded');
+
+      await scrollDocument(page, 900);
+      await expect(toolbar(page)).toHaveAttribute('data-floating', 'true');
+      await meetsTopEdge('collapsed');
+
+      await scrollDocument(page, 0);
+      await expect(toolbar(page)).not.toHaveAttribute('data-floating', 'true');
+      await expect.poll(themeColor, { message: 'back to the band colour' }).toBe(rest);
+
+      await full.getByRole('button', { name: 'Close', exact: true }).click();
+      await expect(full).toHaveCount(0);
+      expect(await themeColor(), 'the app colour is back').toBe(before);
+    });
+  }
+
+  // iOS paints the status bar as one flat colour (the fixed strip's background-colour) directly above the page, so
+  // the page's first rows have to be that colour across the whole width, at rest, partly scrolled and collapsed.
+  // The check reads the rows the page paints at the top (what meets the status bar), not the strip.
+  const flatEdge = async (page: Page, label: string) => {
+    const width = page.viewportSize()!.width;
+    const bar = await page.evaluate(() => {
+      const strip = document.querySelector<HTMLElement>('[data-status-bar-colour]')!;
+      const hex = (rgb: string) => [0, 1, 2].map(at => Number(rgb.match(/[\d.]+/g)![at]));
+      return { strip: hex(getComputedStyle(strip).backgroundColor), meta: document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')!.content };
+    });
+    expect('#' + bar.strip.map(value => Math.round(value).toString(16).padStart(2, '0')).join(''), `${label}: theme-color is the strip colour`).toBe(bar.meta.toLowerCase());
+    // Scrolled content can have a line of text under the status bar: what is measured is the background, so the
+    // text, the icons and the control capsule (which scrolls under the top edge) are hidden while the rows are
+    // read; the band's own paint stays.
+    const hide = await page.addStyleTag({ content: '*{color:transparent !important;text-shadow:none !important}.document-toolbar{visibility:hidden !important}' });
+    // Inside the harness page's own scrollbar track (a phone's scrollbars overlay).
+    // (Not through the title's icon tile, which scrolls under the edge with its own background.)
+    const columns = [1, 10, 90, 150, 220, 300, width - 24];
+    const worst: number[] = [];
+    try {
+      for (const x of columns) worst.push(Math.max(...await Promise.all([0, 1, 2].map(async y => deltaE(bar.strip, await pixel(page, x, y))))));
+    } finally { await hide.evaluate(node => (node as Element).remove()); }
+    expect(Math.max(...worst), `${label}: the status bar colour meets the page's top rows across the width`).toBeLessThan(3);
+  };
+  for (const theme of ['dark', 'light']) {
+    for (const [fixture, surface, tone] of [
+      ['kava', 'library', false], ['bandBlue', 'library', false], ['bandBrown', 'standalone', false], ['bandGreen', 'library', true],
+      ['reportAccent', 'standalone', false], ['reportAccentToc', 'library', false], ['reportPlain', 'standalone', false],
+    ] as const) {
+      test(`the status bar is one flat colour that meets the page's top edge (${fixture}, ${surface}, ${theme}${tone ? ', dark tone' : ''})`, async ({ page }) => {
+        test.skip(!isPhone(page), 'a phone reader fills the screen');
+        await openKava(page, '', theme, fixture, surface);
+        await accentStylesLoaded(page).catch(() => undefined);
+        if (tone) await page.evaluate(() => document.querySelectorAll('[data-doc-accent]').forEach(node => node.setAttribute('data-band-tone', 'dark')));
+        await page.waitForTimeout(600);
+        await flatEdge(page, 'at rest');
+        await scrollDocument(page, 60);
+        await flatEdge(page, 'partly scrolled');
+        await scrollDocument(page, 900);
+        await flatEdge(page, 'scrolled far');
+        await scrollDocument(page, 0);
+        await flatEdge(page, 'back at the top');
+      });
+    }
+  }
 });
 
 test.describe('Details toggle', () => {

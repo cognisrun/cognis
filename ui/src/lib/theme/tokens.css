@@ -339,10 +339,25 @@
   --message-user-bg: rgb(var(--color-inset));
 }
 
+/* Porcelain prose is borderless in both modes; only the user turn has a fill. */
+[data-theme-family='porcelain'][data-resolved-theme] {
+  --message-assistant-bg: transparent;
+  --message-assistant-border: transparent;
+  --message-user-border: transparent;
+  --tool-group-label-fg: rgb(var(--color-secondary));
+  /* No bubble: prose keeps the measure, tables and code use the full column. */
+  --chat-assistant-bubble-max-width: none;
+  --chat-assistant-radius: 0;
+  --chat-composer-bg: rgb(var(--color-surface));
+  --chat-composer-radius: 1.5rem;
+  --chat-composer-shadow: 0 2px 8px rgb(var(--color-scrim) / .06);
+}
+
 /* Letter-spaced uppercase labels are a dark-console idiom; light themes use
    sentence-case labels in the secondary ink (Apple/Claude style). The brand
-   wordmark opts out with data-wordmark. */
-[data-resolved-theme='light'] .uppercase[class*='tracking-[']:not([data-wordmark]) {
+   wordmark opts out with data-wordmark. Porcelain keeps one label voice in
+   both modes. */
+:is([data-resolved-theme='light'], [data-theme-family='porcelain']) .uppercase:is([class*='tracking-['], [class*='tracking-widest']):not([data-wordmark]) {
   text-transform: none;
   letter-spacing: normal;
   font-weight: 600;

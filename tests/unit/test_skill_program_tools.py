@@ -294,6 +294,7 @@ def _context(harness: _Harness, registry: ToolRegistry, *, task_step: bool = Fal
         session=session,
         conversation=SimpleNamespace(
             conversation_id=session.conversation_id,
+            user_email=_OWNER,
             context=ConversationContext(type="task" if task_step else "web"),
         ),
         agent=_agent(),

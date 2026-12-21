@@ -1,4 +1,5 @@
-"""Agent tools for packages: list, read, plan, apply, discard, publish, install and update.
+"""Agent tools for packages: list, read, plan, apply, discard, publish, release, install
+and update.
 
 They act for the chat's user (the trusted runtime identity, never one taken
 from tool arguments), with the same owner scoping as the REST API, like other
@@ -14,13 +15,22 @@ from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
-from cognis.api.package_models import PackagePlan, PackagePlanRequest, PackagePlanResult
+from cognis.api.package_models import (
+    PackageMakeAppRequest,
+    PackagePlan,
+    PackagePlanRequest,
+    PackagePlanResult,
+    PackageReleaseRequest,
+    PackageReleaseResult,
+)
 from cognis.core.packages.audiences import ExpectedAudience
 from cognis.core.packages.catalog import StoreCatalogService
+from cognis.core.packages.make_app import make_app, preview_app
 from cognis.core.packages.planner import PackageError
 from cognis.core.packages.service import PackageService
+from cognis.core.packages.sources import release_package
 from cognis.core.tool_arguments import validate_tool_arguments
 from cognis.store.models import User
 from cognis.tools.builtin.workflow import (
@@ -30,8 +40,11 @@ from cognis.tools.builtin.workflow import (
     PACKAGE_GET_TOOL,
     PACKAGE_INSTALL_TOOL,
     PACKAGE_LIST_TOOL,
+    PACKAGE_MAKE_APP_TOOL,
     PACKAGE_PLAN_TOOL,
     PACKAGE_PUBLISH_TOOL,
+    PACKAGE_RELEASE_TOOL,
+    PACKAGE_STATUS_TOOL,
     PACKAGE_UNINSTALL_TOOL,
     PACKAGE_UPDATE_TOOL,
 )
@@ -65,9 +78,36 @@ def plan_summary(plan: PackagePlan) -> dict[str, Any]:
         # Existing objects that are already as wanted; applying only starts to manage
         # them. They stay in operations.
         "adopted": sum(1 for op in plan.operations if op.action == "adopt"),
+        "review": plan_review_path(plan.plan_id),
         "next": (
             "Apply it with package_apply (plan_id, plan_hash) when the user asked for the "
             "change; otherwise show it. The user can also review and apply it in the app."
+        ),
+    }
+
+
+def plan_review_path(plan_id: str) -> str:
+    """Where the person reviews and applies a plan in Cognis."""
+    return f"/apps/review/{plan_id}"
+
+
+def release_summary(result: PackageReleaseResult) -> dict[str, Any]:
+    """A release as an agent reads it: each setup's plan without operation payloads."""
+    return {
+        **result.model_dump(mode="json", exclude={"plans"}),
+        "plans": [
+            {
+                "configuration_id": item.configuration_id,
+                **({"plan": plan_summary(item.plan)} if item.plan is not None else {}),
+                **({"error": item.error, "message": item.message} if item.error else {}),
+            }
+            for item in result.plans
+        ],
+        "next": (
+            "Ask the user to accept the new version first (package_update accept)."
+            if result.waiting_for_ok
+            else "Nothing is applied. Show the user each plan and its review link; apply "
+            "with package_apply only when they ask."
         ),
     }
 
@@ -289,7 +329,19 @@ def build_package_tool_handlers(
             plan = await service.get_plan(owner, arguments["plan_id"])
         except PackageError as exc:
             return failed(exc)
-        return apply_result(plan, result)
+        response = apply_result(plan, result)
+        if result.configuration_id and plan.action != "remove":
+            detail = await service.get_configuration(owner, result.configuration_id)
+            if detail.needs_owner_approval:
+                response["needs_owner_approval"] = {
+                    "schedule_ids": sorted(
+                        issue.schedule_id
+                        for issue in detail.health.issues
+                        if issue.code == "needs_owner_approval" and issue.schedule_id
+                    ),
+                    "instruction": "Ask the person to approve the app in Cognis",
+                }
+        return response
 
     async def package_discard(arguments: dict[str, Any], context: Any) -> Any:
         problem = invalid("package_discard", arguments, PACKAGE_DISCARD_TOOL.parameters)
@@ -303,6 +355,24 @@ def build_package_tool_handlers(
         except PackageError as exc:
             return failed(exc)
         return {"plan_id": plan.plan_id, "status": plan.status}
+
+    async def package_status(arguments: dict[str, Any], context: Any) -> Any:
+        problem = invalid("package_status", arguments, PACKAGE_STATUS_TOOL.parameters)
+        if problem:
+            return problem
+        service, problem = await changing()
+        if service is None:
+            return problem
+        try:
+            line = await service.set_status_line(
+                runtime_access.user_email,
+                arguments["configuration_id"],
+                arguments["text"],
+                arguments.get("tone", "neutral"),
+            )
+        except PackageError as exc:
+            return failed(exc)
+        return {"configuration_id": arguments["configuration_id"], **line.model_dump(mode="json")}
 
     async def package_publish(arguments: dict[str, Any], context: Any) -> Any:
         problem = invalid("package_publish", arguments, PACKAGE_PUBLISH_TOOL.parameters)
@@ -345,15 +415,110 @@ def build_package_tool_handlers(
         if service is None:
             return problem
         try:
-            artifact_id = await service.store.export(
+            artifact_id, version = await service.store.export(
                 runtime_access.user_email,
                 arguments["package_id"],
-                arguments["version"],
+                arguments.get("version"),
                 agent_id=runtime_access.agent_id,
             )
         except PackageError as exc:
             return failed(exc)
-        return {"artifact_id": artifact_id}
+        return {
+            "artifact_id": artifact_id,
+            "version": version,
+            "next": (
+                "Edit the archive anywhere and import it again with package_release "
+                "(source_artifact_id). artifact_get_url gives a download link."
+            ),
+        }
+
+    def request_of[M: BaseModel](model: type[M], arguments: dict[str, Any]) -> M | dict[str, Any]:
+        try:
+            return model.model_validate(arguments)
+        except ValidationError as exc:
+            return {
+                "error": "invalid_request",
+                "message": "; ".join(
+                    f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+                    for error in exc.errors()
+                ),
+            }
+
+    async def package_release(arguments: dict[str, Any], context: Any) -> Any:
+        problem = invalid("package_release", arguments, PACKAGE_RELEASE_TOOL.parameters)
+        if problem:
+            return problem
+        service, problem = await changing()
+        if service is None:
+            return problem
+        request = request_of(PackageReleaseRequest, arguments)
+        if isinstance(request, dict):
+            return request
+        try:
+            result = await release_package(
+                service,
+                runtime_access.user_email,
+                request,
+                agent_id=runtime_access.agent_id,
+                creation_origin=turn_origin(context),
+            )
+        except PackageError as exc:
+            return failed(exc)
+        return release_summary(result)
+
+    async def package_make_app(arguments: dict[str, Any], context: Any) -> Any:
+        problem = invalid("package_make_app", arguments, PACKAGE_MAKE_APP_TOOL.parameters)
+        if problem:
+            return problem
+        service, problem = await changing()
+        if service is None:
+            return problem
+        owner = runtime_access.user_email
+        try:
+            request = PackageMakeAppRequest.model_validate(
+                {key: value for key, value in arguments.items() if key != "preview"}
+            )
+        except ValidationError as exc:
+            return {
+                "error": "invalid_request",
+                "message": "; ".join(
+                    f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+                    for error in exc.errors()
+                ),
+            }
+        try:
+            if arguments.get("preview"):
+                preview = await preview_app(
+                    service, owner, request.document_id, agent_id=runtime_access.agent_id
+                )
+                return {
+                    **preview.model_dump(mode="json"),
+                    "next": (
+                        "Show the user summary. Name optional workflows and schedules in "
+                        "include only when their reason shows they keep the app's data "
+                        "current; then call again without preview to make the app."
+                    ),
+                }
+            made = await make_app(
+                service,
+                owner,
+                request,
+                agent_id=runtime_access.agent_id,
+                creation_origin=turn_origin(context),
+            )
+        except PackageError as exc:
+            return failed(exc)
+        return {
+            **made.model_dump(mode="json", exclude={"plan"}),
+            "plan_id": made.plan.plan_id,
+            "plan_hash": made.plan.plan_hash,
+            "review": plan_review_path(made.plan.plan_id),
+            "plan": plan_summary(made.plan),
+            "next": (
+                "Tell the user the summary and give them the review link. Apply it with "
+                "package_apply (plan_id, plan_hash) when the user asked for it."
+            ),
+        }
 
     def audience_of(arguments: dict[str, Any]) -> tuple[str, str | None]:
         audience = arguments.get("audience", "user")
@@ -451,9 +616,12 @@ def build_package_tool_handlers(
         "package_plan": package_plan,
         "package_apply": package_apply,
         "package_discard": package_discard,
+        "package_status": package_status,
         "package_publish": package_publish,
         "package_export": package_export,
         "package_install": package_install,
         "package_update": package_update,
         "package_uninstall": package_uninstall,
+        "package_make_app": package_make_app,
+        "package_release": package_release,
     }

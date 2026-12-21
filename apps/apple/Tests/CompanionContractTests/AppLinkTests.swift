@@ -29,10 +29,8 @@ final class AppLinkTests: XCTestCase {
             ("/chat/conv_a?window=1", .window(StandaloneTarget(kind: .conversation, id: "conv_a"))),
             ("/projects/project_a?window=1", .window(StandaloneTarget(kind: .project, id: "project_a"))),
             ("/library/deliverable/dlv_a?window=1", .window(StandaloneTarget(kind: .deliverable, id: "dlv_a"))),
-            ("/native-pinned", .panel(agent: nil, conversation: nil, direct: false)),
-            ("/native-pinned?agent=agent_a", .panel(agent: "agent_a", conversation: nil, direct: false)),
-            ("/native-pinned?agent=agent_a&conversation=conv_a", .panel(agent: "agent_a", conversation: "conv_a", direct: false)),
-            ("/native-pinned?agent=agent_a&direct=1", .panel(agent: "agent_a", conversation: nil, direct: true)),
+            ("/native-pinned", .panel(agent: nil)),
+            ("/native-pinned?agent=agent_a", .panel(agent: "agent_a")),
         ]
         for (route, expected) in cases {
             for prefix in ["cognis://", "cognis://COGNIS.test:443", "https://cognis.test"] {
@@ -51,8 +49,7 @@ final class AppLinkTests: XCTestCase {
             "cognis:///chat/new?window=1", "cognis:///tasks/task_a?window=1",
             "cognis:///library/artifact/art_a?window=1", "cognis:///chat/conv_a?send=hello",
             "cognis:///tasks/task_a?approve=1", "cognis:///native-pinned?conversation=conv_a",
-            "cognis:///native-pinned?direct=1", "cognis:///native-pinned?agent=agent_a&direct=0",
-            "cognis:///native-pinned?agent=agent_a&direct=1&conversation=conv_a",
+            "cognis:///native-pinned?agent=agent_a&conversation=conv_a", "cognis:///native-pinned?agent=agent_a&direct=1",
             "cognis:///native-pinned?agent=a&agent=b", "cognis:///chat/conv_a#fragment",
             "cognis://user:password@cognis.test/chat/conv_a", "cognis:///chat/%2fconv_a",
             "cognis:///chat/%252fconv_a", "cognis:///chat/../tasks", "cognis:////chat/conv_a",
@@ -69,7 +66,7 @@ final class AppLinkTests: XCTestCase {
     func testServerMismatchPortsAndPreviewAreExplicit() throws {
         let profile = try ServerProfile("http://127.0.0.1:18763")
         XCTAssertEqual(try AppLink(url: URL(string: "cognis://127.0.0.1:18763/native-pinned")!,
-            profile: profile, flavor: .standard).destination, .panel(agent: nil, conversation: nil, direct: false))
+            profile: profile, flavor: .standard).destination, .panel(agent: nil))
         for text in ["cognis://127.0.0.1:18764/tasks", "cognis://other.test/tasks", "https://127.0.0.1:18763/tasks"] {
             XCTAssertThrowsError(try AppLink(url: URL(string: text)!, profile: profile, flavor: .standard)) {
                 guard case AppLink.LinkError.serverMismatch = $0 else { return XCTFail("Expected server mismatch") }

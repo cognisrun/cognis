@@ -1,5 +1,6 @@
 import type { ActivityOverviewResponse, ChatSnapshot, TimelineScope, WorkMutationEvent } from '$lib/chat-v2/types';
 import { chatV2Api, type ClientPerformanceMetric } from '$lib/chat-v2/api';
+import { offlineCache } from '$lib/offline/cache';
 import { recordWorkMembership } from '$lib/work/workMembership';
 
 const MAX_ENTRIES = 16;
@@ -758,6 +759,9 @@ export function requestActivityOverview(
   const controller = new AbortController();
   const requestEpoch = cacheEpoch;
   const metricStartedAt = metricNow();
+  // Only a first load is a wait someone sees. Revalidating a shown overview follows every Work
+  // invalidation of a running agent; reporting each one cost a request per invalidation per view.
+  const reportsTiming = !cached;
   let scopedRequest: ScopedRequest;
   const request = runBounded(
     () => cached
@@ -780,16 +784,18 @@ export function requestActivityOverview(
     })
     .then(
       (value) => {
-        recordClientMetric('activity_overview_request_success_ms', metricStartedAt);
+        if (reportsTiming) recordClientMetric('activity_overview_request_success_ms', metricStartedAt);
         return value;
       },
       (error: unknown) => {
-        recordClientMetric(
-          isActivityOverviewAbort(error)
-            ? 'activity_overview_request_aborted_ms'
-            : 'activity_overview_request_error_ms',
-          metricStartedAt,
-        );
+        if (reportsTiming) {
+          recordClientMetric(
+            isActivityOverviewAbort(error)
+              ? 'activity_overview_request_aborted_ms'
+              : 'activity_overview_request_error_ms',
+            metricStartedAt,
+          );
+        }
         throw error;
       },
     )
@@ -1015,3 +1021,7 @@ export function clearActivityOverview(scopeKey?: string): void {
   entries.delete(scopeKey);
   signaledRevisions.delete(scopeKey);
 }
+
+// Overviews are account data keyed by scope only: another account never reads
+// them, and a request started for the previous account never lands.
+offlineCache.onOwnerChange(() => clearActivityOverview());

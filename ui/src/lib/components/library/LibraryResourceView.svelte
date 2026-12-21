@@ -5,6 +5,8 @@
   import { apiUrl } from '$lib/config';
   import ResourceReader from '$lib/components/library/ResourceReader.svelte';
   import { readerPresentation, type LibraryItem } from '$lib/library';
+  import { preloadRichViewer } from '$lib/components/rich/preload';
+  import { documentFallback, documentReturn, documentReturnHref, documentReturnLabel, leaveDocument } from '$lib/navigation/document-return';
 
   // `resolveRef` picks the revision to open; it runs again on retry.
   let { kind, resolveRef, windowMode = false }: {
@@ -25,6 +27,8 @@
     let cancelled = false;
     item = null; error = ''; trashed = null;
     if (currentKind !== 'artifact' && currentKind !== 'deliverable') { error = 'Unknown resource type.'; return; }
+    // The viewer loads while the revision and its metadata are read, not after them.
+    if (currentKind === 'deliverable') preloadRichViewer();
     void resolve().then((ref) => api.library.item(currentKind, ref)).then((result) => {
       if (!cancelled) item = result;
     }).catch((caught) => {
@@ -41,7 +45,15 @@
   {#if faviconUrl}<link rel="icon" href={faviconUrl} sizes="any" data-testid="document-favicon" />{/if}
 </svelte:head>
 <section class="mx-auto flex h-full min-h-0 w-full max-w-[1500px] flex-col">
-  {#if !windowMode}<a href="/library" class="inline-flex min-h-10 items-center text-sm text-accent hover:underline">← Library</a>{/if}
+  {#if !windowMode}
+    {@const back = documentReturnHref($documentReturn, documentFallback(item ?? {}))}
+    <a href={back} data-testid="document-return" class="inline-flex min-h-10 items-center text-sm text-accent hover:underline"
+      onclick={(event) => {
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        leaveDocument(item ?? {});
+      }}>← {documentReturnLabel(back)}</a>
+  {/if}
   {#if item}
     <div class="min-h-0 flex-1"><ResourceReader {item} fullscreen={!windowMode && readerPresentation(item) === 'fullscreen'} onRevision={(shown) => { item = shown; }} /></div>
   {:else if trashed}

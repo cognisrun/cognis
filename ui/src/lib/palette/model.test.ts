@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { highlighted, localItems, matches, shouldOpenWindow, type PaletteItem } from './model';
+import { highlighted, localItems, looksLikeSentence, matches, offersQuickChat, quickChatItem, shouldOpenWindow, type PaletteItem } from './model';
 import { ALL_SETTINGS_TABS, USER_SETTINGS_TABS } from '$lib/settings-navigation';
 import { navigationItems } from '$lib/navigation';
 
@@ -20,6 +20,32 @@ describe('palette navigation policy', () => {
   it('never opens settings/actions in workspace windows', () => {
     for (const kind of ['setting', 'action', 'page', 'agent', 'project'] as const)
       expect(shouldOpenWindow({ ...item, kind }, { projectId: null }, false)).toBe(false);
+  });
+});
+describe('new conversation from a typed sentence', () => {
+  it.each([
+    ['release notes', false],
+    ['Command palette design', false],
+    ['please summarise the release notes', true],
+    ['what changed?', true],
+    ['ok?', false],
+  ])('treats %j as a sentence: %s', (query, expected) => {
+    expect(looksLikeSentence(query)).toBe(expected);
+  });
+  it.each([
+    ['jlkfjalksjfalksjh', [], true],
+    ['backup', [{ title: 'Backup report' }], true],
+    ['ok', [], true],
+    ['  Backup Report ', [{ title: 'Backup report' }], false],
+    ['   ', [], false],
+    ['', [], false],
+  ])('offers a new conversation for %j among %j: %s', (query, found, expected) => {
+    expect(offersQuickChat(query, found)).toBe(expected);
+  });
+  it('names the action after the text', () => {
+    expect(quickChatItem('  what changed in the release? ')).toMatchObject({
+      kind: 'action', id: 'quick-chat', title: 'New conversation: what changed in the release?',
+    });
   });
 });
 describe('local discovery and safe highlighting', () => {

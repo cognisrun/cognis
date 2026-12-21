@@ -5,12 +5,16 @@ import { storeFixtures } from '$lib/store.fixtures';
 import AppView from './AppView.svelte';
 
 vi.mock('$lib/projects/icon-catalog', () => ({ projectIconCatalog: [] }));
-const { configuration, detail, catalog, listAll, projectDetail, session } = vi.hoisted(() => ({
-  configuration: vi.fn(), detail: vi.fn(), catalog: vi.fn(), listAll: vi.fn(), projectDetail: vi.fn(), session: { role: 'user' },
+const { configuration, detail, catalog, listAll, projectDetail, exportSource, release, upload, signedUrl, session } = vi.hoisted(() => ({
+  configuration: vi.fn(), detail: vi.fn(), catalog: vi.fn(), listAll: vi.fn(), projectDetail: vi.fn(),
+  exportSource: vi.fn(), release: vi.fn(), upload: vi.fn(), signedUrl: vi.fn(), session: { role: 'user' },
 }));
 vi.mock('$lib/stores/auth', () => ({ auth: { subscribe: (run: (value: unknown) => void) => { run({ user: { email: 'owner@example.com', role: session.role } }); return () => {}; } } }));
 vi.mock('$lib/api/client', () => ({
-  api: { packages: { configuration, detail }, store: { catalog }, agents: { listAll }, projects: { detail: projectDetail } },
+  api: {
+    packages: { configuration, detail, exportSource, release }, store: { catalog }, agents: { listAll },
+    projects: { detail: projectDetail }, artifacts: { signedUrl }, artifactDocuments: { upload },
+  },
 }));
 
 const { teamDetail, followupDetail } = storeFixtures(packagesSource());
@@ -19,6 +23,7 @@ describe('app detail', () => {
   beforeEach(() => {
     session.role = 'user';
     configuration.mockReset(); detail.mockReset(); catalog.mockReset(); listAll.mockReset(); projectDetail.mockReset();
+    exportSource.mockReset(); release.mockReset(); upload.mockReset(); signedUrl.mockReset();
     detail.mockResolvedValue(fixture((all) => all.package));
     catalog.mockResolvedValue({ listings: [], categories: [], featured: null });
     listAll.mockResolvedValue([]);
@@ -76,6 +81,46 @@ describe('app detail', () => {
       expect(screen.getByRole('list', { name: 'What it set up' }).querySelectorAll('a[href^="/schedules/"]').length).toBeGreaterThan(0);
     });
 
+    it('offers no source to export for an app from the Store', async () => {
+      configuration.mockResolvedValue(followupDetail);
+      render(AppView, { configurationId: followupDetail.id });
+      await screen.findByRole('heading', { level: 1, name: 'Follow-up Journal' });
+      expect(screen.getByRole('button', { name: 'Settings' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Export source' })).not.toBeInTheDocument();
+    });
+
+    it('offers Export source for the person’s own app and downloads its source file', async () => {
+      configuration.mockResolvedValue({ ...followupDetail, package_id: 'local.owner.journal' });
+      exportSource.mockResolvedValue({ artifact_id: 'art_source' });
+      signedUrl.mockResolvedValue({ artifact_id: 'art_source', url: '#source', expires_at: null });
+      render(AppView, { configurationId: followupDetail.id });
+      await screen.findByRole('heading', { level: 1, name: 'Follow-up Journal' });
+      await fireEvent.click(screen.getByRole('button', { name: 'Export source' }));
+      await waitFor(() => expect(signedUrl).toHaveBeenCalledWith('art_source'));
+      expect(exportSource).toHaveBeenCalledWith('local.owner.journal', followupDetail.package_version);
+    });
+
+    it('imports a dropped source as the next version and shows this setup’s plan for review', async () => {
+      configuration.mockResolvedValue({ ...followupDetail, package_id: 'local.owner.journal' });
+      upload.mockResolvedValue({ id: 'art_dropped' });
+      const plan = { ...fixture((all) => all.plans.update), configuration_id: followupDetail.id };
+      release.mockResolvedValue({
+        package_id: 'local.owner.journal', version: '1.0.1', release_digest: 'd', source_artifact_id: 'art_next',
+        waiting_for_ok: false,
+        plans: [
+          { configuration_id: 'pcfg_other', plan: null, error: 'plan_failed', message: 'Another setup' },
+          { configuration_id: followupDetail.id, plan, error: null, message: null },
+        ],
+      });
+      render(AppView, { configurationId: followupDetail.id });
+      const page = (await screen.findByRole('heading', { level: 1, name: 'Follow-up Journal' })).closest('section');
+      const file = new File(['zip'], 'journal.cognispkg', { type: 'application/zip' });
+      await fireEvent.drop(page as HTMLElement, { dataTransfer: { files: [file] } });
+      expect(await screen.findByRole('heading', { name: 'Version 1.0.1' })).toBeInTheDocument();
+      expect(release).toHaveBeenCalledWith({ package_id: 'local.owner.journal', source_artifact_id: 'art_dropped' });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
     it('still offers nothing to a viewer account', async () => {
       session.role = 'viewer';
       configuration.mockResolvedValue(followupDetail);
@@ -83,6 +128,7 @@ describe('app detail', () => {
       await screen.findByRole('heading', { level: 1, name: 'Follow-up Journal' });
       expect(screen.queryByRole('button', { name: 'Settings' })).not.toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'Plan again' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Export source' })).not.toBeInTheDocument();
     });
   });
 

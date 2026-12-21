@@ -118,7 +118,15 @@ export function attachToolbarScroll(options: ToolbarScrollOptions) {
       enabled: true, atTop: top <= 0, atEnd: top + client >= height - 2, pinned,
     });
     // Sticky page bars start right under the capsule, or at the top edge while it is hidden.
-    const clearance = state.hidden ? inset : capsule.offsetTop + capsule.offsetHeight;
+    const band = host.hasAttribute('data-app-toolbar') ? scope!.querySelector<HTMLElement>('.rich-app-band') : null;
+    if (band) {
+      scope!.style.setProperty('--app-shift', `${-top}px`);
+      scope!.style.setProperty('--app-height', `${inset + capsule.offsetHeight}px`);
+      if (capsule.classList.contains('compact')) scope!.style.setProperty('--app-tools', `${capsule.offsetWidth + 12}px`);
+    }
+    // Measure the in-flow header, not the floating title. Its size must not change
+    // when the controls move into the compact row, otherwise the threshold oscillates.
+    const clearance = band ? inset + capsule.offsetHeight : state.hidden ? inset : capsule.offsetTop + capsule.offsetHeight;
     // Written only when changed: these properties move layout, and this runs from a resize observer.
     publish('--doc-toolbar-offset', `${offset}px`);
     publish('--doc-toolbar-clearance', `${clearance}px`);
@@ -140,7 +148,8 @@ export function attachToolbarScroll(options: ToolbarScrollOptions) {
       const icon = scope!.querySelector<HTMLElement>('[data-testid="rich-header-icon"]');
       seen = { title: textBox(node), icon: icon?.getBoundingClientRect() };
     }
-    const titleShown = titleVisible(options.titleAlways(), box, hostTop + capsule.offsetTop + capsule.offsetHeight);
+    const titleShown = band ? top > 0 && band.getBoundingClientRect().bottom <= scrollerTop + clearance
+      : titleVisible(options.titleAlways(), box, hostTop + capsule.offsetTop + capsule.offsetHeight);
 
     if (progress) {
       const percent = readingProgress(top, height, client);
@@ -154,13 +163,14 @@ export function attachToolbarScroll(options: ToolbarScrollOptions) {
         progress.setAttribute('aria-valuenow', String(percent));
       } else progress.removeAttribute('role');
     }
-    const stuck = !options.flat() || top > STUCK_AT;
-    if (!hasPublished || published.hidden !== state.hidden || published.titleShown !== titleShown
+    const stuck = band ? titleShown : !options.flat() || top > STUCK_AT;
+    const hidden = !band && state.hidden;
+    if (!hasPublished || published.hidden !== hidden || published.titleShown !== titleShown
       || published.stuck !== stuck) {
       // The title moves into the capsule: hand over where it was, for the shared-element animation.
-      if (titleShown && !published.titleShown && hasPublished && !reduced.matches) morphFrom = seen;
+      if (!band && titleShown && !published.titleShown && hasPublished && !reduced.matches) morphFrom = seen;
       hasPublished = true;
-      published = { hidden: state.hidden, titleShown, stuck };
+      published = { hidden, titleShown, stuck };
       options.onChange(published);
     }
   }

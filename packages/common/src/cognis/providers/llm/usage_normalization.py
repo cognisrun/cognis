@@ -37,9 +37,78 @@ _EXTRA_UNITS = {
 }
 
 
+# Documented provider error codes. Only members of this set leave the process;
+# any other provider string may carry prompt content or secrets.
+PROVIDER_ERROR_CODES = frozenset(
+    {
+        "json_validate_failed",
+        "json_schema_invalid",
+        "invalid_json_schema",
+        "invalid_request_error",
+        "context_length_exceeded",
+        "max_tokens_exceeded",
+        "tool_use_failed",
+        "rate_limit_exceeded",
+        "insufficient_quota",
+        "invalid_api_key",
+        "authentication_error",
+        "permission_denied",
+        "model_not_found",
+        "unsupported_parameter",
+        "invalid_parameter",
+        "server_error",
+        "timeout",
+        "systemone_response_schema",
+        "systemone_answer_set",
+        "systemone_answer_type",
+        "systemone_probability_sum",
+        "systemone_choice_criteria",
+        "systemone_score_criteria",
+    }
+)
+
+
 def field(value: Any, name: str, default: Any = None) -> Any:
     """Read one known field without serializing an SDK response."""
     return value.get(name, default) if isinstance(value, Mapping) else getattr(value, name, default)
+
+
+def _envelope_code(value: Any) -> str | None:
+    # Follow only documented error envelopes, never arbitrary payload trees.
+    for _ in range(4):
+        if type(value) is not dict:
+            return None
+        for key in ("code", "type"):
+            candidate = value.get(key)
+            if type(candidate) is str and candidate in PROVIDER_ERROR_CODES:
+                return candidate
+        value = value.get("error")
+    return None
+
+
+def provider_error_code(exc: BaseException) -> str | None:
+    """Return the first allowlisted provider error code in a bounded exception chain.
+
+    SDK wrappers (LiteLLM) keep the provider's typed error, which carries the
+    code and parsed body, in ``__cause__``/``__context__``.
+    """
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    for _ in range(4):
+        if current is None or id(current) in seen:
+            return None
+        seen.add(id(current))
+        attributes = vars(current)
+        direct = attributes.get("code")
+        if type(direct) is str and direct in PROVIDER_ERROR_CODES:
+            return direct
+        code = _envelope_code(attributes.get("body"))
+        if code is not None:
+            return code
+        current = current.__cause__ or (
+            None if current.__suppress_context__ else current.__context__
+        )
+    return None
 
 
 def safe_error(exc: BaseException) -> UsageSafeError:
@@ -78,11 +147,12 @@ def safe_error(exc: BaseException) -> UsageSafeError:
         category, code = "transport", "transport_failed"
     else:
         category, code = "unknown", "provider_error"
-    # Even syntactically safe provider error strings can contain secrets.
+    # Free-form provider strings can contain secrets; only allowlisted codes pass.
     return UsageSafeError.model_validate(
         {
             "category": category,
             "summary_code": code,
+            "provider_error_code": provider_error_code(exc),
             "http_status": status,
         }
     )

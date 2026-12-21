@@ -53,7 +53,7 @@ export interface CustomFrameHost {
   /** The block tried to navigate; the shell refused it and removed the block. */
   navigated(): void;
 }
-export interface CustomFrameConnection { update(): void; theme(): void; dispose(): void }
+export interface CustomFrameConnection { active(value: boolean): void; update(): void; theme(): void; dispose(): void }
 
 const MESSAGES_PER_SECOND = 60;
 
@@ -81,9 +81,14 @@ function archivoBytes(): Promise<ArrayBuffer | null> {
 export function connectCustomFrame(frame: HTMLIFrameElement, host: CustomFrameHost): CustomFrameConnection {
   const instance = crypto.randomUUID();
   let started = false, disposed = false, windowStart = 0, received = 0;
+  let active = true;
   // Whether the view's last keep-awake request turned it on.
   let awake = false;
   let sentState = '', sentTheme = '';
+  // What the host hands over (state, params, actions, run results) can hold reactive proxies,
+  // which postMessage cannot structured-clone: post a plain JSON copy. Asset and font bytes
+  // are Blobs and never reactive, so they go through as they are.
+  const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value));
   const post = (message: Record<string, unknown>) => {
     if (!disposed && started) frame.contentWindow?.postMessage({ channel: CUSTOM_CHANNEL, instance, ...message }, '*');
   };
@@ -102,16 +107,17 @@ export function connectCustomFrame(frame: HTMLIFrameElement, host: CustomFrameHo
     if (!release && ++received > MESSAGES_PER_SECOND) return;
     const message = parseFrameMessage(event.data, started ? instance : null);
     if (!message) return;
+    if (!active && message.type !== 'navigated' && message.type !== 'ready') return;
     if (message.type === 'keep_awake') awake = message.on;
     switch (message.type) {
       case 'ready': {
         started = true;
-        const state = host.state(), theme = host.theme();
-        sentState = JSON.stringify(state); sentTheme = JSON.stringify(theme);
+        sentState = JSON.stringify(host.state()); sentTheme = JSON.stringify(host.theme());
         post({
-          type: 'init', source: host.source, libraries: host.libraries, assets: host.assets, actions: host.actions,
-          state, theme, keep_awake: host.canKeepAwake,
+          type: 'init', source: host.source, libraries: host.libraries, assets: host.assets, actions: plain(host.actions),
+          state: JSON.parse(sentState), theme: JSON.parse(sentTheme), keep_awake: host.canKeepAwake,
         });
+        if (!active) post({ type: 'suspend' });
         // The view renders at once; Archivo follows when its bytes are in, and the view repaints with it.
         void archivoBytes().then(bytes => { if (bytes) post({ type: 'fonts', fonts: [{ family: 'Archivo', bytes }] }); });
         return;
@@ -156,8 +162,8 @@ export function connectCustomFrame(frame: HTMLIFrameElement, host: CustomFrameHo
         // key press in the viewer that tabbed into the frame.
         const activated = message.activated === true && (navigator.userActivation?.isActive ?? false)
           && document.activeElement === frame;
-        host.runAction(message.name, message.inputs, activated, run => post({ type: 'action', run: { request: message.request, ...run } }))
-          .then(run => reply(message.request, true, run), error => reply(message.request, false, reason(error)));
+        host.runAction(message.name, message.inputs, activated, run => post({ type: 'action', run: plain({ request: message.request, ...run }) }))
+          .then(run => reply(message.request, true, plain(run)), error => reply(message.request, false, reason(error)));
       }
     }
   };
@@ -167,7 +173,17 @@ export function connectCustomFrame(frame: HTMLIFrameElement, host: CustomFrameHo
   try { if (window.top?.opener) window.top.opener = null; } catch { /* cross-origin top */ }
   window.addEventListener('message', receive);
   return {
+    active(value) {
+      if (value === active) return;
+      active = value;
+      if (!active && awake) {
+        awake = false;
+        void host.keepAwake(false, false);
+      }
+      post({ type: active ? 'resume' : 'suspend' });
+    },
     update() {
+      if (!active) return;
       const state = JSON.stringify(host.state());
       if (state === sentState) return;
       sentState = state;

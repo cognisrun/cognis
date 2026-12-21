@@ -1,6 +1,9 @@
 # Packages and apps
 
 **My Day** and **Journal** come with Cognis.
+When Cognis includes a newer version than your saved setup, choose **Update**
+in Apps or the Store. Your settings carry over. If the plan has warnings,
+review them before confirming.
 
 **My Day:** A morning edition and an evening recap your agent writes for you,
 with your agenda, news picked for your interests and live Journal tasks.
@@ -38,10 +41,81 @@ Apps lists your setups as tiles; one that needs attention comes first and shows
 a health dot. To change a setup, open its app, change the settings and apply
 the new plan.
 **Remove** deletes the schedules and workflows the setup owns and the access it
-added. Data and documents are never deleted: they stay in your Library.
+added. Data and documents stay in your Library, unless you tick **Also delete
+app data (moved to Trash)**: then the app's documents, data files and pictures,
+made or adopted, move to Trash, where you can restore them until the Trash
+period ends. Anything something else still uses (another app, a document or a
+workflow outside the app) or that you share with other people stays, and the
+plan's details say why.
 
-A document you changed yourself after the package created it is kept as it is;
-the plan says so.
+While an app is installed, its documents, data, workflows and schedules belong
+to it. You cannot move them to Trash, revise its documents, change the tables
+or views of its data, or edit or delete its workflows and schedules outside the
+app: change the app's settings or its next version instead, or remove it.
+Adding, changing and removing rows, document actions and turning a schedule
+off or on stay as before; the app keeps a schedule you turned off turned off.
+An app's own tools still keep values it derives from its data current, such as
+the tools Journal's collection may use after you add a check.
+
+Each item an app's removal moved to Trash is restored on its own: restoring a
+document brings back the document, and its data only when you restore that too.
+
+A document changed outside the app before this protection existed is kept as
+it is; the plan says so.
+
+## Personal setup and data labels
+
+Use `"personal_only": true` inside `app` to refuse project setup. For example,
+a private weekly review can use a personal dashboard rather than exposing
+notes to project members. The app manages access to its dashboard and
+ledger. Do not rely on Library sharing, public links or live export.
+
+### Optional sources and actions
+
+A personal bundled app can request an owner's active personal setup by
+package and resource. Example on a `rich_document`:
+
+```json
+{"optional_sources":{"journal":{"package":"cognis.journal","resource":"journal",
+ "enabled_by":"show_tasks","blocks":"tasks.json","actions_by":"allow_changes",
+ "actions":["done"]}}}
+```
+
+Declare both switches as boolean settings. `tasks.json` is a Rich block
+array using the `journal` query alias. Missing setup omits these blocks;
+multiple matches require resolution. Reapply after installing the provider.
+No grant is added. Published apps cannot import another setup this way.
+A source block may carry `"$at": N`: it and the blocks after it then go before
+block `N` of the page as the template wrote it, so a source can place blocks in
+several spots of one page.
+
+The provider opts in with `"action_exports":{"journal":"actions.json"}`.
+The file maps names to ordinary Rich action definitions. Use `${source}`
+for the provider ledger ID. A list can use `"row_actions":[{"run":"done",
+"inputs":{"id":"id"}}]`. Only enabled actions are embedded at setup.
+Reapply to refresh the embedded definitions or disconnect them.
+
+On a `duckdb_artifact`, `"use_package_label": true` labels the new file with
+the app's own namespace. For example, `local.example.weekly-review` creates
+`local__example__weekly_review`. The label grants no access. It does not
+relabel existing files. Both options default to false.
+
+## Publishing editions as data
+
+Keep the dashboard bound to the ledger lineage. In a scheduled program use
+the trigger time in its configured zone, not the retry time. For example, a
+newsletter could use `(configuration, local_week, issue)` as its unique key.
+Insert the issue and all its stories in one `data_sql` commit, with
+`expected` taken from the read's `source_vector` artifact ID. Enforce required
+fields with table constraints and cross-row rules in `cognis_guard`. A failed
+check rejects the entire write.
+
+See `cognis/system_skills/my-day/` for the v14 example: a morning edition
+requires a decision, an evening summary requires a recap, and a story must
+belong to an edition. The row is its own receipt. On a confirmed conflict
+re-read and check for duplicate or superseded work. After a lost response,
+reconcile the receipt before any new attempt. This is an app pattern, not a
+new document format or a controller version requirement.
 
 ## Apps in a project
 
@@ -64,7 +138,10 @@ those people find it. An app you got goes straight on to **Set up**.
 
 When the publisher releases a newer version that can do more than before, the
 app page shows **Update needs your OK** with what it could do and what it can do
-now; the old version keeps running until you **Accept**. Under **Information**,
+now. Choose **Update** to approve the changes for a configured app, or
+**Accept** for a release without a setup. Updating an app keeps its settings,
+shows the plan and opens the updated app. If the plan has warnings, review
+them before confirming. Under **Information**,
 **Who has it** lists you, your projects and everyone with the version, and
 **Remove** takes the app away from the ones you manage; it refuses while setups
 still use it. **Make available to…** offers a project you manage, or everyone
@@ -150,6 +227,22 @@ not, and a plan computed there cannot restore approvals. The review of an
 applied plan shows which agent applied it. The API accepts API keys for
 packages as for other management.
 
+An agent that tries to change what an installed app owns gets
+`resource_owned_by_app` with the app's name (`app`) and its setup
+(`configuration_id`), from Trash, `write_deliverable`, `data_sql` and the
+workflow and schedule tools alike. To remove an app with its data, it plans
+the removal with `package_plan` action `remove` and `trash_data: true`.
+
+To change a document of an app you made from a document, the agent changes the
+app: `package_export`, edit the document's template in the app's source
+(`documents/<slug>.rich.json`), `package_release`. The plan updates the same
+document as its next revision, so its links, history and live data stay, and
+its diff shows exactly what changes. If the document was changed outside the
+app since the app last wrote it, the plan says so before you apply. Apps made
+before documents had templates get one first: a release whose template is the
+document as it is now plans no change to it. An app can't yet change a document
+that has a chat.
+
 ## When an apply fails
 
 Apply runs the operations in order and stops at the first failure. The setup
@@ -157,6 +250,12 @@ is then marked **needs attention** with the reason. Review a new plan: it
 starts from what actually exists and finishes the setup.
 
 ## Health
+
+If an agent set up or changed schedules without your approval, choose **Approve**
+in **Your apps** or the app's Health card. Review **Restore your approval** for
+each schedule and any other changes, then choose **Apply**. This uses your saved
+settings. Only the owner can do this in the app. It does not rerun missed work.
+Agents see the affected schedule IDs in `package_apply` under `needs_owner_approval`.
 
 Cognis tells whether each setup works: **ok**, **warning** or **error**, with
 the issues behind it. An app's page shows them in its health card, with what to

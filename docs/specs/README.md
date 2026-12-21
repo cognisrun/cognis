@@ -54,4 +54,5 @@ and immutable API-provider ownership for shared browser timelines.
 | `officecli-tools.md` | Executor-native OfficeCLI runtime certification, Office tool surface, artifact behavior, and version bump checklist |
 | `native-binary-transfers.md` | Native raw-binary HTTP data plane: bounded-memory uploads/downloads, scoped grants and receipts, atomic artifact adoption, multi-controller consistency, and local 1 GiB qualification |
 | `recordings.md` | Recordings: artifact family and parent-only access, reserved resumable part uploads with completion reconciliation, tombstone retention after delete, bounded media decoding, per-chunk dispatch ledger and evidence-based retry, uploader device keys |
+| `work-items.md` | Work items: task origin/external links stamped by the server, the read-model over tasks and managed conversations (state and action tables), REST list/actions, the `list_work_items` tool, the `work_invalidated` live event, and access rules |
 | `work-feedback.md` | Unified anchored feedback, reviewed submissions, context-bound chat composer staging, task/follow-up routing, sharing, and revision/work history |

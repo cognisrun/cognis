@@ -32,7 +32,7 @@ from cognis.api.chat_v2.event_store import IntarisSessionEventStore
 from cognis.api.chat_v2.routes import router as chat_v2_router
 from cognis.api.chat_v2.shared_snapshot_cache import SharedChatSnapshotCache
 from cognis.api.chat_v2.work_graph import AuthorizedWorkGraphResolver
-from cognis.api.common import error_response
+from cognis.api.common import error_response, validation_error_message
 from cognis.api.effective_tools_preview_gate import EffectiveToolsPreviewGate
 from cognis.api.executor_runtime import schedule_executor_reconfigure
 from cognis.api.mcp_reconfigure import (
@@ -94,6 +94,7 @@ from cognis.api.routes.tools import router as tools_router
 from cognis.api.routes.tts import router as tts_router
 from cognis.api.routes.users import router as users_router
 from cognis.api.routes.work import router as work_router
+from cognis.api.routes.work_items import router as work_items_router
 from cognis.api.routes.workflows import router as workflows_router
 from cognis.api.runtime_support import build_shared_runtime, build_step_runtime_factory
 from cognis.api.websocket import WebSocketConnectionManager, handle_websocket
@@ -164,6 +165,10 @@ def _configure_read_rate_limiters(app: FastAPI) -> None:
                 max_state_entries=10_000,
             ),
         )
+    # Debounced composer calls each cost a classifier request; budget them per user.
+    app.state.agent_routing_rate_limiter = RequestRateLimiter(
+        read_requests_per_minute=0, write_requests_per_minute=30, max_state_entries=10_000
+    )
 
 
 def _as_int(value: object, default: int) -> int:
@@ -499,10 +504,15 @@ def create_app(
         config_runtime, engine, session_factory, setup_token_manager = await bootstrap_runtime(
             config, password_hasher
         )
+        # HA process roles: an api process leaves the lease-owned background loops
+        # to worker processes; a worker has no clients, so it warms no chat snapshots.
+        runs_background_loops = config_runtime.process_role != "api"
+        serves_clients = config_runtime.process_role != "worker"
         controller_directory = ControllerInstanceDirectory(
             session_factory,
             controller_runtime,
             internal_url=config_runtime.controller_internal_url or None,
+            process_role=config_runtime.process_role,
         )
         app.state.controller_directory = controller_directory
         executor_connection_ownership = ExecutorConnectionOwnership(
@@ -593,6 +603,11 @@ def create_app(
         from cognis.core.inbox import InboxService
 
         inbox_service = InboxService(session_factory, event_bus)
+        from cognis.core.user_preferences import UserPreferencesService
+
+        user_preferences_service = UserPreferencesService(session_factory, event_bus)
+        providers.user_preferences = user_preferences_service
+        app.state.user_preferences = user_preferences_service
         from cognis.core.executor_pin_notice_dispatch import ExecutorPinNoticeDispatcher
 
         executor_pin_notice_dispatcher = ExecutorPinNoticeDispatcher(
@@ -790,7 +805,19 @@ def create_app(
         from cognis.core.rich_data import RichDataService
 
         evaluation_runtime = EvaluationRuntime()
-        rich_data_service = RichDataService(session_factory, artifact_store, evaluation_runtime)
+        worker_offload = None
+        if config_runtime.process_role == "api":
+            from cognis.core.worker_offload import WorkerOffload
+            from cognis.rendering.render_worker import set_render_offload
+
+            # An api process evaluates and renders nothing itself; workers do.
+            worker_offload = WorkerOffload(
+                controller_directory, auth_provider, controller_runtime.owner_id
+            )
+            set_render_offload(worker_offload)
+        rich_data_service = RichDataService(
+            session_factory, artifact_store, evaluation_runtime, offload=worker_offload
+        )
         lineage_events = LineageEvents(event_bus, controller_runtime.owner_id)
         session_factory.configure(
             info={
@@ -835,7 +862,8 @@ def create_app(
             lease_store=maintenance_leases,
             recordings=recordings,
         )
-        await artifact_maintenance.start()
+        if runs_background_loops:
+            await artifact_maintenance.start()
         from cognis.core.storage_inventory import StorageInventoryService
 
         storage_inventory = StorageInventoryService(
@@ -843,7 +871,8 @@ def create_app(
             artifact_store=artifact_store,
             lease_store=maintenance_leases,
         )
-        await storage_inventory.start()
+        if runs_background_loops:
+            await storage_inventory.start()
         from cognis.core.content_dependencies import RichPurposeChecker
         from cognis.core.content_lifecycle import ContentLifecycleService
 
@@ -854,7 +883,8 @@ def create_app(
             lease_store=maintenance_leases,
         )
         app.state.content_lifecycle = content_lifecycle
-        await content_lifecycle.start()
+        if runs_background_loops:
+            await content_lifecycle.start()
         from cognis.core.content_lifecycle_rule_service import ContentLifecycleRuleService
 
         content_lifecycle_rules = ContentLifecycleRuleService(
@@ -863,7 +893,8 @@ def create_app(
             lease_store=maintenance_leases,
         )
         app.state.content_lifecycle_rules = content_lifecycle_rules
-        await content_lifecycle_rules.start()
+        if runs_background_loops:
+            await content_lifecycle_rules.start()
 
         from cognis.knowledgebase.indexer import KnowledgebaseIndexer
         from cognis.knowledgebase.service import KnowledgebaseService
@@ -937,10 +968,34 @@ def create_app(
             embedding_batch_size=config_runtime.knowledgebase_embedding_batch_size,
             controller_owner_id=controller_runtime.owner_id,
         )
-        await knowledgebase_indexer.start()
+        if runs_background_loops:
+            await knowledgebase_indexer.start()
 
         from cognis.core.maintenance_lease import run_periodic_maintenance
         from cognis.core.video import VideoService
+
+        # Periodic loops of this process, stopped together at shutdown.
+        periodic_loops: list[tuple[asyncio.Event, asyncio.Task[None]]] = []
+
+        def start_periodic_loop(
+            operation: Callable[[], Awaitable[object]],
+            *,
+            interval_seconds: float,
+            resource_key: str,
+            lease_store: DatabaseLeaseStore | None = maintenance_leases,
+        ) -> None:
+            stop = asyncio.Event()
+            task = asyncio.create_task(
+                run_periodic_maintenance(
+                    operation,
+                    stop=stop,
+                    interval_seconds=interval_seconds,
+                    resource_key=resource_key,
+                    lease_store=lease_store,
+                ),
+                name=resource_key,
+            )
+            periodic_loops.append((stop, task))
 
         video_service = VideoService(
             session_factory=session_factory,
@@ -958,17 +1013,10 @@ def create_app(
             )
         )
         app.state.audio_jobs = audio_jobs
-        audio_stop = asyncio.Event()
-        audio_worker = asyncio.create_task(
-            run_periodic_maintenance(
-                audio_jobs.tick,
-                stop=audio_stop,
-                interval_seconds=3,
-                resource_key="deliverable-audio-jobs",
-                lease_store=maintenance_leases,
-            ),
-            name="deliverable-audio-jobs",
-        )
+        if runs_background_loops:
+            start_periodic_loop(
+                audio_jobs.tick, interval_seconds=3, resource_key="deliverable-audio-jobs"
+            )
         from cognis.core.recordings.titles import RecordingTitleService
         from cognis.core.recordings.transcription import RecordingTranscriptionService
 
@@ -982,61 +1030,52 @@ def create_app(
             on_transcribed=recording_titles.generate,
         )
         app.state.recording_transcriptions = recording_transcriptions
-        recording_transcription_stop = asyncio.Event()
-        recording_transcription_worker = asyncio.create_task(
-            run_periodic_maintenance(
+        if runs_background_loops:
+            start_periodic_loop(
                 recording_transcriptions.tick,
-                stop=recording_transcription_stop,
                 interval_seconds=3,
                 resource_key="recording-transcriptions",
-                lease_store=maintenance_leases,
-            ),
-            name="recording-transcriptions",
-        )
-        video_stop = asyncio.Event()
-        video_worker = asyncio.create_task(
-            run_periodic_maintenance(
-                video_service.tick,
-                stop=video_stop,
-                interval_seconds=3,
-                resource_key="video-provider-jobs",
-                lease_store=maintenance_leases,
-            ),
-            name="video-provider-jobs",
-        )
+            )
+            start_periodic_loop(
+                video_service.tick, interval_seconds=3, resource_key="video-provider-jobs"
+            )
 
         from cognis.core.binary_transfers import BinaryTransferService
 
         binary_transfers = BinaryTransferService(session_factory, artifact_store)
         app.state.binary_transfers = binary_transfers
-        binary_transfer_stop = asyncio.Event()
-        binary_transfer_worker = asyncio.create_task(
-            run_periodic_maintenance(
+        if runs_background_loops:
+            start_periodic_loop(
                 binary_transfers.cleanup,
-                stop=binary_transfer_stop,
                 interval_seconds=60,
                 resource_key="binary-transfer-cleanup",
-                lease_store=maintenance_leases,
-            ),
-            name="binary-transfer-cleanup",
-        )
+            )
 
+        from cognis.core.conversation_icons import ConversationIconBackfill
         from cognis.core.invariants import UntitledConversationReconciler
 
         untitled_conversations = UntitledConversationReconciler(
             session_factory, providers.guardrails, event_bus, providers.llm
         )
-        untitled_title_stop = asyncio.Event()
-        untitled_title_worker = asyncio.create_task(
-            run_periodic_maintenance(
+        conversation_icon_backfill = ConversationIconBackfill(untitled_conversations.titles)
+        app.state.conversation_icon_backfill = conversation_icon_backfill
+
+        if runs_background_loops:
+            start_periodic_loop(
                 untitled_conversations.reconcile,
-                stop=untitled_title_stop,
                 interval_seconds=30,
                 resource_key="untitled-conversation-titles",
-                lease_store=maintenance_leases,
-            ),
-            name="untitled-conversation-titles",
-        )
+            )
+        if serves_clients:
+            # The icon queue is filled by this process's list responses, so this
+            # process drains it. The row claim and the per-user hourly cap are
+            # enforced in the database, so no lease is needed.
+            start_periodic_loop(
+                conversation_icon_backfill.drain,
+                interval_seconds=30,
+                resource_key="conversation-icon-backfill",
+                lease_store=None,
+            )
 
         tool_router = await ToolRouter.from_session_factory(
             providers.guardrails,
@@ -1093,6 +1132,7 @@ def create_app(
             artifact_store=artifact_store,
             knowledgebase_service=knowledgebase_service if knowledgebase_backend_enabled else None,
             package_service_ref=_package_service,
+            event_bus=event_bus,
         )
         async with session_factory() as session:
             step_timeout_seconds = await get_setting_value(
@@ -1609,6 +1649,7 @@ def create_app(
             notification_service=notification_service,
             precheck_runner=workflow_engine.run_schedule_precheck,
             workflow_registry=workflow_registry,
+            failure_follow_up=workflow_engine.request_schedule_failure_follow_up,
         )
         await scheduler.start()
         tool_router._scheduler = scheduler
@@ -1629,6 +1670,7 @@ def create_app(
                 scheduler=scheduler,
                 notification_service=notification_service,
                 controller_owner_id=controller_runtime.owner_id,
+                content_lifecycle=content_lifecycle,
             )
         )
         # Plans claimed by a controller that is gone can never finish.
@@ -1902,6 +1944,7 @@ def create_app(
         app.state.document_chat = document_chat
         notification_service.cluster_signals = cluster_signals
         inbox_service.cluster_signals = cluster_signals
+        user_preferences_service.cluster_signals = cluster_signals
         side_thread_service.cluster_signals = cluster_signals
         task_queue.cluster_signals = cluster_signals
         workflow_engine.cluster_signals = cluster_signals  # type: ignore[attr-defined]
@@ -1983,7 +2026,8 @@ def create_app(
             _warm_chat_snapshot,
             max_pending=event_cache_bounds.generation_max_sessions,
         )
-        await snapshot_warmer.start()
+        if serves_clients:
+            await snapshot_warmer.start()
         app.state.chat_snapshot_warmer = snapshot_warmer
         app.state.enqueue_chat_snapshot_warm = snapshot_warmer.enqueue
 
@@ -2160,6 +2204,7 @@ def create_app(
             turn_scheduler=turn_scheduler,
             public_base_url=config_runtime.public_base_url,
             cluster_signals=cluster_signals,
+            package_service=getattr(app.state, "package_service", None),
         )
         providers.channel_binding_lookup = DatabaseManagedChannelBindingLookup(session_factory)
         channel_delivery.set_recipient_resolution_service(providers.recipient_resolution_service)
@@ -2209,8 +2254,9 @@ def create_app(
         loop_watchdog.start()
         app.state.loop_watchdog = loop_watchdog
         mcp_oauth_service.start_refresh_maintenance()
-        await tool_output_maintenance.start()
-        await provider_monitor.start()
+        if runs_background_loops:
+            await tool_output_maintenance.start()
+            await provider_monitor.start()
 
         await redis_service.start()
         if side_thread_delta_relay is not None:
@@ -2228,11 +2274,12 @@ def create_app(
             await turn_scheduler.start_direct_turn_runtime()
             controller_runtime.mark_ready()
             await controller_directory.mark_ready()
-            optional_snapshot_warming_task = _schedule_optional_snapshot_warming(
-                session_factory,
-                snapshot_warmer,
-                active_snapshot_reconciler,
-            )
+            if serves_clients:
+                optional_snapshot_warming_task = _schedule_optional_snapshot_warming(
+                    session_factory,
+                    snapshot_warmer,
+                    active_snapshot_reconciler,
+                )
         except BaseException:
             await _cancel_optional_snapshot_warming(optional_snapshot_warming_task)
             event_bus.unsubscribe(
@@ -2313,9 +2360,10 @@ def create_app(
             cancel_timeout_seconds=config_runtime.shutdown_cancel_timeout_seconds,
         )
         app.state.shutdown_coordinator = shutdown_coordinator
-        await observability_service.start()
+        await observability_service.start(refresh_inventory=runs_background_loops)
         app.state.observability_service = observability_service
-        recap_service.start()
+        if runs_background_loops:
+            recap_service.start()
         hook_runtime.start(scheduler=turn_scheduler, task_queue=task_queue, agent_loop=agent_loop)
         side_thread_service.start()
         feedback_reconciler.start()
@@ -2324,6 +2372,9 @@ def create_app(
 
         map_tiles = MapTileService(config_runtime.map_tile_url)
         app.state.map_tiles = map_tiles
+        if worker_offload is None:
+            # Started last: only a started controller's shutdown below reaps the workers.
+            evaluation_runtime.start()
         try:
             yield
         finally:
@@ -2377,26 +2428,12 @@ def create_app(
         await managed_conversation_maintenance.stop()
         await content_access.stop()
         await official_store.aclose()
-        video_stop.set()
-        untitled_title_stop.set()
-        untitled_title_worker.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await untitled_title_worker
-        binary_transfer_stop.set()
-        binary_transfer_worker.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await binary_transfer_worker
-        audio_stop.set()
-        audio_worker.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await audio_worker
-        recording_transcription_stop.set()
-        recording_transcription_worker.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await recording_transcription_worker
-        video_worker.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await video_worker
+        for loop_stop, _ in periodic_loops:
+            loop_stop.set()
+        for _, loop_task in periodic_loops:
+            loop_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await loop_task
         await knowledgebase_indexer.stop()
         await kb_vector_backend.close()
         await deliverable_chart_migration.stop()
@@ -2421,6 +2458,11 @@ def create_app(
         await providers.executor.cleanup()
         await evaluation_runtime.close()
         await rich_data_service.close()
+        if worker_offload is not None:
+            from cognis.rendering.render_worker import set_render_offload
+
+            set_render_offload(None)
+            await worker_offload.aclose()
         await lineage_events.close()
         await providers.llm.aclose()
         if usage_runtime is not None:
@@ -2497,7 +2539,24 @@ def create_app(
     app.add_middleware(ConditionalJsonGetMiddleware)
     app.add_middleware(BufferedGZipMiddleware)
     if config.serve_ui and ui_build_dir is not None:
-        app.add_middleware(SPAMiddleware, directory=ui_build_dir)
+        from cognis.core.link_previews import document_page_head
+
+        public_url = _build_user_facing_url(config)
+
+        async def page_head(path: str) -> str | None:
+            # The preview is decoration: a failure must never keep the page from opening.
+            try:
+                return await document_page_head(
+                    app.state.session_factory,
+                    getattr(app.state, "package_service", None),
+                    path,
+                    public_url,
+                )
+            except Exception:
+                logger.warning("link preview: page head failed", exc_info=True)
+                return None
+
+        app.add_middleware(SPAMiddleware, directory=ui_build_dir, page_head=page_head)
     from cognis.core.artifact_authoring import UPLOAD_MAX_BYTES as LIBRARY_UPLOAD_MAX_BYTES
 
     # Inside CORS so cross-origin clients can read the 413. One extra MiB
@@ -2536,6 +2595,10 @@ def create_app(
         UsageDeliveryLifecycleMiddleware, capture=lambda: getattr(app.state, "usage_capture", None)
     )
     app.add_middleware(AuthenticationMiddleware)
+    if config.process_role == "worker":
+        from cognis.api.routes.internal_offload import router as internal_offload_router
+
+        app.include_router(internal_offload_router)
     app.include_router(auth_router)
     app.include_router(profiling_router)
     from cognis.api.routes.hooks import router as hooks_router
@@ -2568,6 +2631,9 @@ def create_app(
     from cognis.api.routes.short_links import router as short_links_router
 
     app.include_router(short_links_router)
+    from cognis.api.routes.link_previews import router as link_previews_router
+
+    app.include_router(link_previews_router)
     from cognis.api.routes.transfers import router as transfers_router
 
     app.include_router(transfers_router)
@@ -2608,6 +2674,7 @@ def create_app(
     app.include_router(executors_router)
     app.include_router(escalations_router)
     app.include_router(notifications_router)
+    app.include_router(work_items_router)
     app.include_router(inbox_router)
     app.include_router(app_contacts_router)
     app.include_router(attention_router)
@@ -2649,11 +2716,12 @@ def create_app(
                     }
                 },
             )
+        errors = exc.errors()
         return error_response(
             422,
             "validation_error",
-            "Request validation failed",
-            details={"errors": exc.errors()},
+            validation_error_message(errors),
+            details={"errors": errors},
         )
 
     from cognis.store.direct_turns import DirectTurnConflictError
@@ -2678,6 +2746,12 @@ def create_app(
 
     @app.exception_handler(ValueError)
     async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:
+        from cognis.core.packages.ownership import RESOURCE_OWNED_BY_APP
+        from cognis.models.deliverable import DeliverableRevisionError
+
+        if isinstance(exc, DeliverableRevisionError) and exc.code == RESOURCE_OWNED_BY_APP:
+            # A revision of an installed app's document or data file: name the app.
+            return error_response(409, exc.code, exc.message, details=exc.details)
         return error_response(400, "validation_error", str(exc))
 
     @app.exception_handler(Exception)

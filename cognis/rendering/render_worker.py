@@ -42,12 +42,32 @@ _ENVIRONMENT = (
 )
 
 
+# RenderWorkerError categories meaning no worker process ran the job (api process role).
+WORKER_OUTAGES = frozenset({"worker_unavailable", "worker_timeout", "worker_failed"})
+
+
 class RenderWorkerError(RuntimeError):
     """A child failed with a safe category; never carries document content."""
 
     def __init__(self, category: str) -> None:
         super().__init__(category)
         self.category = category
+
+
+# The worker process that runs this process's render jobs (the ``api`` process role,
+# see ``cognis.core.worker_offload``); None runs them in local children.
+_offload: Any = None
+
+
+def set_render_offload(offload: Any) -> None:
+    """Send every later render job of this process to ``offload``, or run them locally."""
+    global _offload
+    _offload = offload
+
+
+def render_offload() -> Any:
+    """The worker offload render jobs go to, or None."""
+    return _offload
 
 
 async def run_render_worker(
@@ -63,6 +83,14 @@ async def run_render_worker(
     Raises ``TimeoutError`` when the deadline passes (the child is killed first)
     and ``RenderWorkerError`` for a failed job.
     """
+    if _offload is not None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        async with asyncio.timeout_at(deadline), slot:
+            offloaded: tuple[dict[str, Any], list[bytes]] = await _offload.render_job(
+                operation, data, options or {}, timeout=deadline - loop.time()
+            )
+            return offloaded
     header = json.dumps({"operation": operation, **(options or {})}).encode() + b"\n"
     async with asyncio.timeout(timeout), slot:
         process = await asyncio.create_subprocess_exec(
@@ -167,6 +195,7 @@ _OPERATIONS = {
     "raster": (_raster_pages, RASTER_WORKER_MAX_ADDRESS_BYTES),
     "heif_jpeg": (_heif_jpeg, RASTER_WORKER_MAX_ADDRESS_BYTES),
 }
+RENDER_OPERATIONS = frozenset(_OPERATIONS)
 
 
 def main() -> None:

@@ -31,6 +31,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis import json_codec as json
 from cognis.core import action_sessions
+from cognis.core.action_outcomes import (
+    ACTION_REFUSAL_KEY,
+    DOCUMENT_ACTION_SOURCE,
+    refusal_from_step_runs,
+)
 from cognis.core.agent_loop import (
     CHAT_POLICY,
     SECONDARY_POLICY,
@@ -723,8 +728,10 @@ class WorkflowEngine:
         from cognis.core.workflow_step_scope import continues_owner_chain
 
         owner_chain = bool(
-            system_initiated
-            and follow_up is not None
+            (
+                (system_initiated and follow_up is not None)
+                or conversation.context.type in {"agent_work", "managed_agent_conversation"}
+            )
             and turn_id
             and access_context.is_root_owner_primary_chat
             and await continues_owner_chain(
@@ -2704,6 +2711,11 @@ class WorkflowEngine:
                 else False
             )
             if is_program and workflow_step_scope.authorized_by != "owner_configured":
+                if task.source_type == "scheduler" and state.package_release:
+                    raise PermissionError(
+                        "This scheduled run needs the owner's approval. Open "
+                        f"/apps/{state.package_release.configuration_id} and choose Approve."
+                    )
                 raise PermissionError(
                     "program execution requires a pinned workflow configured by the owner "
                     "or the owner's own primary agent"
@@ -2719,6 +2731,10 @@ class WorkflowEngine:
                 agent=agent,
                 executor_agent=executor_agent,
                 task_step_profile_id=task.step_profile_id,
+                task_creation_origin=scope_task.creation_origin
+                if task.created_by == session.user_email
+                else None,
+                authority_task=scope_task,
                 task_id=runtime_task_id,
                 task_title=task.title,
                 task_description=task.description,
@@ -3091,7 +3107,11 @@ class WorkflowEngine:
                     failure = result_context["value"]
                     failure = failure.get("error") if isinstance(failure, dict) else None
                     cause = failure.get("bounded_message") if isinstance(failure, dict) else None
-                    if isinstance(cause, str) and cause.strip():
+                    if not (isinstance(cause, str) and cause.strip()):
+                        # No program result: the call itself failed (an unknown
+                        # outcome after an executor restart, a denial, a timeout).
+                        cause = str(result.output or "")
+                    if cause.strip():
                         summary = (
                             f"Program failed: {' '.join(cause.split())[:300]} "
                             f"(program: {program_config.description})"
@@ -3127,17 +3147,26 @@ class WorkflowEngine:
                             result_context["value"], step_def.name, original_bytes
                         ),
                     }
-                outputs = (
-                    renderer.render_native(tool_config.outputs, rendered_result_context)
-                    if tool_config.outputs
-                    else self._default_deterministic_tool_outputs(result_context, result)
-                )
                 summary_template = tool_config.summary or (
                     f"Tool '{tool_name}' failed."
                     if result.is_error
                     else f"Tool '{tool_name}' completed."
                 )
-                summary = renderer.render_text(summary_template, rendered_result_context)
+                try:
+                    outputs = (
+                        renderer.render_native(tool_config.outputs, rendered_result_context)
+                        if tool_config.outputs
+                        else self._default_deterministic_tool_outputs(result_context, result)
+                    )
+                    summary = renderer.render_text(summary_template, rendered_result_context)
+                except WorkflowRenderError:
+                    if not (result.is_error and tool_config.fail_on_error):
+                        raise
+                    # The step fails on the tool's own error below. Templates written for a
+                    # successful result have nothing to map and must not replace that cause
+                    # with a missing value.
+                    outputs = {}
+                    summary = f"Tool '{tool_name}' failed."
 
             output_metadata = {
                 "deterministic_step": True,
@@ -4658,6 +4687,9 @@ class WorkflowEngine:
                 ),
             )
             await db_session.commit()
+        from cognis.core.workflow_step_scope import refresh_scope_origin
+
+        scope_origin = await refresh_scope_origin(task, self._session_factory)
         ctx = StepContext(
             step_definition=step_def,
             rendered_step_prompt=rendered_step_prompt,
@@ -4666,6 +4698,10 @@ class WorkflowEngine:
             agent=agent,
             executor_agent=executor_agent,
             task_step_profile_id=task.step_profile_id,
+            task_creation_origin=scope_origin.task.creation_origin
+            if task.created_by == session.user_email
+            else None,
+            authority_task=scope_origin.task,
             task_id=task.task_id,
             task_title=task.title,
             task_description=task.description,
@@ -6587,6 +6623,63 @@ class WorkflowEngine:
             )
         )
 
+    async def request_schedule_failure_follow_up(
+        self,
+        task: TaskModel,
+        *,
+        schedule_id: str,
+        schedule_name: str,
+        occurrence: str,
+        error: str,
+        disabled: bool,
+        retry_at: datetime | None,
+    ) -> None:
+        """Let the schedule's agent handle a schedule failure that no task outcome reports.
+
+        Under a completion policy that is not direct, a failed task is handled
+        by an agent turn in the conversation that receives its results. A failed
+        precheck or dispatch has no task outcome, so it goes to the conversation
+        a failed ``task`` (the task the fire creates) would report to.
+        """
+        if task.delivery.mode == "silent":
+            return
+        target_conversation_id = await self._resolve_task_delivery_conversation(task)
+        if target_conversation_id is None:
+            logger.warning(
+                "task_delivery: no conversation for a schedule failure",
+                extra={
+                    "extra_data": {
+                        "schedule_id": schedule_id,
+                        "delivery_mode": task.delivery.mode,
+                    }
+                },
+            )
+            return
+        async with self._session_factory() as db_session:
+            target = await get_conversation(db_session, target_conversation_id)
+            if target is None or target.user_email != task.created_by:
+                return
+            await mark_conversation_unread(db_session, target_conversation_id)
+            await db_session.commit()
+        follow_up = self._follow_up_policy.build_schedule_failure_follow_up(
+            conversation_id=target_conversation_id,
+            schedule_id=schedule_id,
+            schedule_name=schedule_name,
+            occurrence=occurrence,
+            error=error,
+            disabled=disabled,
+            retry_at=retry_at.isoformat() if retry_at is not None else None,
+        )
+        await self._event_bus.publish(
+            Event(
+                type=EventType.FOLLOW_UP_TURN_REQUESTED,
+                data={
+                    "conversation_id": target_conversation_id,
+                    "follow_up": follow_up.model_dump(mode="json"),
+                },
+            )
+        )
+
     async def _deliver_project_task_result(self, task: TaskModel, user_email: str) -> None:
         """Deliver one successful shared result under the recipient's own identity."""
         from cognis.core.artifact_inputs import authorize_outbound_artifact_refs_in_session
@@ -6931,12 +7024,18 @@ class WorkflowEngine:
         self, task: TaskModel, *, recipient_email: str | None = None
     ) -> None:
         """Persist an authorized recipient notification; never admit an agent turn."""
+        from cognis.core.action_outcomes import (
+            DOCUMENT_ACTION_SOURCE,
+            action_failure_title,
+            action_open_href,
+        )
         from cognis.core.inbox import publish_notification, stage_notification
         from cognis.core.task_outcomes import (
             format_task_outcome,
             task_outcome_key,
             task_outcome_title,
         )
+        from cognis.core.work_items import origin_labels
         from cognis.store.models import InboxNotificationRow
 
         notification_id = f"inbox_task_{task_outcome_key(task)}"
@@ -6951,13 +7050,30 @@ class WorkflowEngine:
                     return
             row = await db.get(InboxNotificationRow, notification_id)
             if row is None:
+                title, body, href = (
+                    task_outcome_title(task),
+                    format_task_outcome(task),
+                    f"/tasks/{task.task_id}",
+                )
+                if task.source_type == DOCUMENT_ACTION_SOURCE and task.status == TaskStatus.FAILED:
+                    # The person pressed a button in a document: say so in document terms
+                    # and open the document at that button, never the task.
+                    title = action_failure_title(task.title)
+                    origin = task.origin
+                    body = ""
+                    if origin is not None and origin.id:
+                        labels = await origin_labels(
+                            db, task.created_by, [(origin.type, origin.id)]
+                        )
+                        body = labels.get((origin.type, origin.id), "")
+                    href = action_open_href(origin) or href
                 row = stage_notification(
                     db,
                     user_email=recipient_email or task.created_by,
                     kind=f"task.{task.status}",
-                    title=task_outcome_title(task),
-                    body=format_task_outcome(task),
-                    href=f"/tasks/{task.task_id}",
+                    title=title,
+                    body=body,
+                    href=href,
                 )
                 row.notification_id = notification_id
                 await db.commit()
@@ -8797,6 +8913,15 @@ class WorkflowEngine:
         workflow: Workflow,
     ) -> dict[str, Any] | None:
         result: dict[str, Any] = task_input_result_data(task.result_data)
+        if task.status == TaskStatus.FAILED and task.source_type == DOCUMENT_ACTION_SOURCE:
+            # The document's own check refused the action: derived once, at the terminal outcome,
+            # from the failed step's recorded cause (the same one the action run reports).
+            from cognis.store.queries import list_step_runs_for_task
+
+            async with self._session_factory() as db_session:
+                step_runs = await list_step_runs_for_task(db_session, task.task_id)
+            if refusal := refusal_from_step_runs(state, step_runs, task.attempt_number):
+                result[ACTION_REFUSAL_KEY] = refusal
         if task.status == TaskStatus.COMPLETED:
             final_deliverable = await self._resolve_final_deliverable(task, state, workflow)
             if final_deliverable is not None and final_deliverable.content.strip():
@@ -8825,6 +8950,16 @@ class WorkflowEngine:
                         last_output.content,
                         "markdown",
                     )
+            # A final step that asks for a direct notification wrote the message itself.
+            last_output = self._last_step_output(state)
+            if (
+                last_output is not None
+                and last_output.notification is not None
+                and last_output.notification.mode == "direct"
+            ):
+                text = (last_output.content or last_output.summary).strip()
+                if text:
+                    result["direct_notification_text"] = text[:4000]
 
         attachment_source: StepOutput | None = None
         if task.status == TaskStatus.COMPLETED and "final_deliverable_id" in result:
@@ -8996,6 +9131,10 @@ class WorkflowEngine:
         self, task: TaskModel, state: WorkflowState
     ) -> tuple[str, str | None]:
         policy = task.completion_delivery or CompletionDeliveryPolicy()
+        if task.status == TaskStatus.FAILED and (task.result_data or {}).get(ACTION_REFUSAL_KEY):
+            # A refused document action is the document's answer to the person at the
+            # button, not an outcome that needs a notification.
+            return "silent", "The document's own check refused the action."
         if (
             policy.on_finish_instructions
             and policy.mode_for_outcome(succeeded=task.status == TaskStatus.COMPLETED) == "default"

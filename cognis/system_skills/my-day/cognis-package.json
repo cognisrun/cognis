@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "id": "cognis.my-day",
+  "publisher": "cognis",
+  "name": "My Day",
+  "version": "0.4.3",
+  "default_language": "en",
+  "license": "BSL-1.1",
+  "summary": "Start with an agenda and a decision. Close the day with a short recap and a first step for tomorrow.",
+  "store": {
+    "tagline": "One place for what matters now",
+    "category": "productivity",
+    "keywords": ["agenda","journal","news","daily brief"],
+    "icon": "media/icon.svg",
+    "screenshots": [
+      {"src":"media/morning-phone.png","caption":"Morning edition on mobile"},
+      {"src":"media/evening-phone.png","caption":"Evening recap on mobile"},
+      {"src":"media/morning-desktop.png","caption":"Agenda and priorities on desktop"},
+      {"src":"media/evening-desktop.png","caption":"Reflection and tomorrow on desktop"}
+    ]
+  },
+  "description_asset": "README.md",
+  "changelog_asset": "CHANGELOG.md",
+  "agent_brief_asset": "setup.md",
+  "images":[{"name":"dawn","path":"images/dawn.svg","alt":"Sunrise"}],
+  "app": {"entry": "today", "personal_only": true, "icon": {"image": "dawn"}, "accent": "amber", "category": "work"},
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["agent", "timezone", "morning", "evening"],
+    "properties": {
+      "agent": {"type": "string", "title": "Writer / Autor přehledu", "x-cognis": "agent", "x-cognis-create-only": true},
+      "timezone": {"type": "string", "title": "Time zone / Časové pásmo", "x-cognis": "timezone", "x-cognis-create-only": true},
+      "journal": {"type":"boolean","title":"Show personal Journal / Zobrazit osobní deník","default":false},
+      "journal_actions": {"type":"boolean","title":"Allow Journal edits / Povolit zápis do deníku","default":false},
+      "morning": {"type": "boolean", "title": "Morning edition / Ranní přehled", "default": false},
+      "clock": {"type":"string","title":"Morning time / Čas ráno","pattern":"^([01][0-9]|2[0-3]):[0-5][0-9]$","default":"07:30"},
+      "sources":{"type":"object","title":"Sources / Zdroje","additionalProperties":false,"default":{},
+        "x-cognis-readers":{
+          "Calendar":{"mcp_tool":"get_events","server":"*googleworkspace*"},
+          "Email highlights":{"mcp_tool":"search_gmail_messages","server":"*googleworkspace*"},
+          "Tasks":{"package":"cognis.journal","mcp_tool":"list_tasks","server":"*googleworkspace*"},
+          "Weather":{"builtin":"web_fetch"},
+          "Markets / FX":{"builtin":"web_fetch"},
+          "News":{"builtin":"web_search","requires":"web_fetch"},
+          "RSS":{"builtin":"web_fetch","urls":"rss"},
+          "Journal":{"package":"cognis.journal"}
+        },
+        "properties":{
+        "rss":{"type":"array","title":"RSS URLs","items":{"type":"string","pattern":"^https://[^\\s]+$"},"default":[]},
+        "location":{"type":"string","title":"Open-Meteo coordinates / Souřadnice (50.08,14.42)","maxLength":40,"default":""},
+        "markets":{"type":"string","title":"Currencies and indices / Měny a indexy (EUR/CZK, ^GSPC)","maxLength":100,"default":""},
+        "interests":{"type":"string","title":"Public news topics / Témata pro veřejné vyhledávání","maxLength":160,"default":""},
+        "feeds":{"type":"array","title":"Feeds (morning, evening) / Zdroje dat (ráno, večer)","items":{"type":"string","x-cognis":"artifact","pattern":"^art_[a-f0-9]{32}$"},"default":[]},
+        "news":{"type":"boolean","title":"News / Zprávy","default":false},
+        "calendar":{"type":"boolean","title":"Calendar / Kalendář","default":false},
+        "mail":{"type":"boolean","title":"Email actions / Úkoly z e-mailů","default":false},
+        "limit":{"type":"integer","title":"Story limit / Počet zpráv","enum":[1,2,3,4,5,6,7,8,9,10],"default":5},
+        "exclude":{"type":"string","title":"Exclude terms or outlets / Vynechat témata nebo zdroje","maxLength":300,"default":""}
+      }},
+      "evening": {"type": "boolean", "title": "Evening summary / Večerní shrnutí", "default": false},
+      "evening_clock": {"type":"string","title":"Evening time / Čas večer","pattern":"^([01][0-9]|2[0-3]):[0-5][0-9]$","default":"19:00"},
+      "reflection": {"type":"boolean","title":"Include a reflection question / Přidat otázku k zamyšlení","default":false},
+      "notify": {"type":"string","title":"Message after each edition / Zpráva po každém vydání","enum":["off","short"],"default":"short"}
+    }
+  },
+  "resources": [
+    {
+      "key": "ledger", "kind": "duckdb_artifact", "alias": "b", "title": "My Day editions",
+      "use_package_label": true,
+      "meta": {"table": "meta", "key_column": "key", "value_column": "value"},
+      "version": {"key": "schema_version", "value": "1", "message": "The My Day editions file is not in the version this app reads."},
+      "create_params": {"setup": {"$eval": "configuration_id"}, "zone": {"$eval": "config.timezone"}},
+      "maintain": [{"name": "guard", "sql": {"$asset": "guard.sql"}, "digest_row": "guard_digest"}],
+      "create_sql": [
+        {"$asset": "schema.sql"},
+        "INSERT INTO meta VALUES ('schema_version', '1'), ('setup', $setup), ('zone', $zone)"
+      ]
+    },
+    {
+      "key": "writer", "kind": "artifact_grant", "artifact": {"$eval": "res.ledger.id"},
+      "agent_id": {"$eval": "config.agent"}, "permission": "write"
+    },
+    {
+      "key": "today", "kind": "rich_document", "template": "today.rich.json",
+      "optional_sources": {
+        "journal": {
+          "package":"cognis.journal","resource":"journal","enabled_by":"journal",
+          "blocks":"journal.json","actions_by":"journal_actions","before_index":3,
+          "actions":["done","reopen","snooze_until","unsnooze","drop","undrop","edit","decide","delegate","capture"]
+        }
+      },
+      "bindings": {
+        "sky":{"$text":"WITH s0 AS (SELECT CAST(timezone('{{ config.timezone }}', now()) AS DATE) AS today, CAST(left(CAST($day[1] AS VARCHAR),10) AS DATE) AS viewed, CAST(timezone('{{ config.timezone }}', now()) AS TIME) AS local_t, TRY_CAST(trim(split_part(trim('{{ config.sources.location | default('') | tojson }}', '\"'), ',', 1)) AS DOUBLE) AS lat, TRY_CAST(trim(split_part(trim('{{ config.sources.location | default('') | tojson }}', '\"'), ',', 2)) AS DOUBLE) AS lon), s1 AS (SELECT *, 2*pi()*(dayofyear(today)-1)/365 AS g FROM s0), s2 AS (SELECT *, 229.18*(0.000075+0.001868*cos(g)-0.032077*sin(g)-0.014615*cos(2*g)-0.040849*sin(2*g)) AS eqt, 0.006918-0.399912*cos(g)+0.070257*sin(g)-0.006758*cos(2*g)+0.000907*sin(2*g)-0.002697*cos(3*g)+0.00148*sin(3*g) AS decl FROM s1), s3 AS (SELECT *, CASE WHEN lat BETWEEN -65 AND 65 AND lon BETWEEN -180 AND 180 THEN degrees(acos(least(1, greatest(-1, cos(radians(90.833))/(cos(radians(lat))*cos(decl))-tan(radians(lat))*tan(decl))))) END AS ha FROM s2), s4 AS (SELECT today, viewed, local_t, coalesce(timezone('UTC', CAST(today AS TIMESTAMP) + INTERVAL 1 SECOND * CAST(60*(720-4*(lon+ha)-eqt) AS BIGINT)), timezone('{{ config.timezone }}', today + TIME '07:00')) AS sunrise, coalesce(timezone('UTC', CAST(today AS TIMESTAMP) + INTERVAL 1 SECOND * CAST(60*(720-4*(lon-ha)-eqt) AS BIGINT)), timezone('{{ config.timezone }}', today + TIME '19:00')) AS sunset, EXISTS (SELECT 1 FROM ledger.editions WHERE phase='morning' AND local_date=today) AS has_morning, (SELECT max(edition_at) FROM ledger.editions WHERE phase='evening' AND local_date=today) AS evening_at FROM s3), s5 AS (SELECT *, CASE WHEN viewed<today THEN 'past' WHEN viewed>today THEN 'future' WHEN local_t>=TIME '23:00' OR (now()<sunrise AND NOT has_morning) THEN 'night' WHEN evening_at IS NOT NULL OR now()>=sunset THEN 'evening' WHEN local_t<TIME '11:00' THEN 'morning' WHEN now()<sunset-INTERVAL 2 HOUR THEN 'day' ELSE 'golden' END AS phase FROM s4) SELECT *, CASE WHEN phase='future' THEN viewed WHEN phase='night' AND local_t<TIME '12:00' THEN today ELSE today+1 END AS coming, CASE WHEN viewed<>today THEN NULL WHEN now()>=sunrise AND now()<sunset THEN 'sun' ELSE 'moon' END AS celestial, CASE WHEN viewed<>today THEN NULL WHEN now()>=sunrise AND now()<sunset THEN epoch(now()-sunrise)/epoch(sunset-sunrise) WHEN now()>=sunset THEN epoch(now()-sunset)/(86400-epoch(sunset-sunrise)) ELSE 1-epoch(sunrise-now())/(86400-epoch(sunset-sunrise)) END AS arc FROM s5"},
+        "stories":"SELECT s.rank,s.lead,s.title,s.consequence,s.outlet,s.url,CAST(s.published_at AS VARCHAR) AS published_at,CAST(now() AS VARCHAR) AS edition_at,s.topic,s.image_ref,s.alt FROM ledger.stories s JOIN ledger.editions e USING(edition_id) WHERE e.phase='morning' AND e.local_date=CAST(left(CAST($day[1] AS VARCHAR),10) AS DATE) ORDER BY s.rank",
+        "events":"SELECT a.key AS idx,e.zone AS zone,a.value->>'title' AS title,a.value->>'start' AS start,a.value->>'description' AS description,coalesce(strftime(timezone(e.zone,try_cast(a.value->>'start' AS TIMESTAMPTZ)),'%H:%M')='00:00',false) AS all_day FROM ledger.editions e JOIN ledger.meta m ON m.key='agenda:'||e.edition_id JOIN LATERAL json_each(m.value) a ON true WHERE local_date=CAST(left(CAST($day[1] AS VARCHAR),10) AS DATE) AND phase='morning'",
+        "clock":{"$eval":"config.clock"},
+        "scheduled":{"$eval":"config.morning"},
+        "night":{"$eval":"config.evening"},
+        "night_clock":{"$eval":"config.evening_clock"},
+        "date":"CAST(left(CAST($day[1] AS VARCHAR),10) AS DATE)",
+        "published":"EXISTS (SELECT 1 FROM ledger.editions WHERE local_date=CAST(left(CAST($day[1] AS VARCHAR),10) AS DATE))",
+        "ledger": {"$eval": "res.ledger.id"}, "timezone": {"$eval": "config.timezone"},
+        "has_evening":"EXISTS (SELECT 1 FROM ledger.editions WHERE phase='evening' AND status='published' AND local_date=CAST(left(CAST($day[1] AS VARCHAR),10) AS DATE))",
+        "kinds":"CASE kind WHEN 'decision' THEN 'scale' WHEN 'deadline' THEN 'alert' WHEN 'commitment' THEN 'handshake' WHEN 'reminder' THEN 'bell' WHEN 'waiting_for' THEN 'hourglass' WHEN 'event' THEN 'calendar' WHEN 'prep' THEN 'flag' WHEN 'watch_hit' THEN 'eye' WHEN 'crew_health' THEN 'activity' WHEN 'work' THEN 'handshake' WHEN 'handoff' THEN 'handshake' ELSE 'info' END AS glyph, CASE kind WHEN 'decision' THEN 'violet' WHEN 'deadline' THEN 'rose' WHEN 'commitment' THEN 'teal' WHEN 'reminder' THEN 'amber' WHEN 'waiting_for' THEN 'blue' WHEN 'event' THEN 'sky' WHEN 'prep' THEN 'cyan' WHEN 'watch_hit' THEN 'indigo' WHEN 'crew_health' THEN 'slate' WHEN 'work' THEN 'teal' WHEN 'handoff' THEN 'teal' ELSE 'gray' END AS hue",
+        "tasks":"WITH bounds AS (SELECT CAST($day[1] AS TIMESTAMPTZ) AS first_at, CAST($day[2] AS TIMESTAMPTZ) AS end_at), active AS (SELECT id,title AS item,kind,created_at,who,due,snoozed,overdue,due_today,on_you,waiting,first_at,end_at FROM journal.v_attention CROSS JOIN bounds WHERE now()>=first_at AND now()<end_at)",
+        "local_tasks":"SELECT *,date_diff('day',timezone(zone,first_at),timezone(zone,due)) AS delta,date_diff('day',timezone(zone,created_at),timezone(zone,first_at)) AS age FROM active CROSS JOIN settings",
+        "grouped":"SELECT *,CASE WHEN waiting THEN 4 WHEN overdue THEN 1 WHEN due_today THEN 2 WHEN delta BETWEEN 0 AND 7 AND NOT snoozed THEN 3 ELSE 6 END AS grp FROM dated"
+      },
+      "execution_agent": {"$eval": "config.agent"}
+    },
+    {
+      "key": "publish", "kind": "workflow",
+      "workflow_id": {"$text": "my-day-{{ res.ledger.id[4:16] }}"},
+      "definition": {"$asset": "publish.json", "as": "json"},
+      "overrides": {
+        "/steps/5/step_profile/tool_overrides/include":{"$eval":"(['mcp-server:*googleworkspace*:get_events'] if config.sources.calendar | default(false) else []) + (['mcp-server:*googleworkspace*:search_gmail_messages'] if config.sources.mail | default(false) else []) + (['builtin:web_search'] if config.sources.news | default(false) and config.sources.interests | default('') else [])"},
+        "/steps/7/step_profile/tool_overrides/include":{"$eval":"(['mcp-server:*googleworkspace*:get_events'] if config.sources.calendar | default(false) else []) + (['mcp-server:*googleworkspace*:search_gmail_messages'] if config.sources.mail | default(false) else [])"},
+        "/steps/0/program/code": {"$asset": "publish.py"},
+        "/steps/8/program/code":{"$asset":"stage.py"},
+        "/steps/9/program/code":{"$asset":"publish.py"}
+      }
+    },
+    {
+      "key": "morning", "kind": "schedule", "name": "${t:morning}",
+      "workflow_id": {"$eval": "res.publish.id"}, "agent_id": {"$eval": "config.agent"},
+      "match": ["workflow_id", "vars.phase", "vars.ledger"],
+      "timezone": {"$eval": "config.timezone"}, "cron_expr": {"$text":"{{ config.clock[3:5] }} {{ config.clock[0:2] }} * * *"},
+      "enabled": {"$eval": "config.morning"}, "allow_silent_completion": true,
+      "vars": {"phase": "morning", "ledger": {"$eval": "res.ledger.id"}, "setup": {"$eval": "configuration_id"}, "language": {"$eval": "config.language"},"sources":{"$eval":"config.sources"},"journal":{"$eval":"connections.today.journal"},"entry":{"$eval":"res.today.id"},"notify":{"$eval":"config.notify | default('short')"}},
+      "task_title": "${t:morning}", "task_description": "Publish the morning edition to My Day."
+    },
+    {
+      "key": "evening", "kind": "schedule", "name": "${t:evening}",
+      "workflow_id": {"$eval": "res.publish.id"}, "agent_id": {"$eval": "config.agent"},
+      "match": ["workflow_id", "vars.phase", "vars.ledger"],
+      "timezone": {"$eval": "config.timezone"}, "cron_expr": {"$text":"{{ config.evening_clock[3:5] }} {{ config.evening_clock[0:2] }} * * *"},
+      "enabled": {"$eval": "config.evening"}, "allow_silent_completion": true,
+      "vars": {"phase": "evening", "ledger": {"$eval": "res.ledger.id"}, "setup": {"$eval": "configuration_id"}, "language": {"$eval": "config.language"},"sources":{"journal":{"$eval":"connections.today.journal"},"reflection":{"$eval":"config.reflection"},"feeds":{"$eval":"config.sources.feeds | default([])"},"calendar":{"$eval":"config.sources.calendar | default(false)"},"mail":{"$eval":"config.sources.mail | default(false)"}},"journal":{"$eval":"connections.today.journal"},"entry":{"$eval":"res.today.id"},"notify":{"$eval":"config.notify | default('short')"}},
+      "task_title": "${t:evening}", "task_description": "Publish the evening summary to My Day."
+    }
+  ]
+}

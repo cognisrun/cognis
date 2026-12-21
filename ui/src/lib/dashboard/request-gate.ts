@@ -37,12 +37,3 @@ export class LatestRequestGate {
     return true;
   }
 }
-
-export function searchResetAction(
-  currentQuery: string,
-  pendingReset: boolean,
-  nextInput: string,
-): 'none' | 'invalidate' | 'reschedule' | 'restore' {
-  if (nextInput.trim() !== currentQuery) return pendingReset ? 'reschedule' : 'invalidate';
-  return pendingReset ? 'restore' : 'none';
-}

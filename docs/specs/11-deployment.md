@@ -520,10 +520,21 @@ after the dedicated migration Job. Redis remains optional. Durable ownership
 covers turns, tasks, schedules, pauses, channels, workers, and executor
 connections. Sticky ingress sessions are not required for correctness.
 
-The same controller image runs scheduler and worker loops; do not split them
-into microservices. See
+All replicas run the same controller image. `COGNIS_PROCESS_ROLE` (`all`,
+`api`, `worker`; the last two only with `COGNIS_RUNTIME_MODE=ha`) splits one
+cluster into API replicas behind the public Service and worker replicas outside
+it. API replicas skip the lease-owned background loops (maintenance, media
+jobs, knowledge base indexing, provider monitor, observability inventory,
+recap scan) and send every Rich data evaluation and PDF or image render to a
+ready worker over an internal controller-authenticated endpoint, failing
+visibly when none is ready; workers run both and serve no UI or chat snapshot
+warming. Turns, tasks, schedules and channels stay in every role. The roles are
+processes of one controller, not separate services: they share the database,
+leases, controller directory (which records each incarnation's role) and
+controller bridge. See
 [`../guide/high-availability.md`](../guide/high-availability.md) for the current
-topology, rolling upgrades, executor failover, and operational limits.
+topology, process roles, rolling upgrades, executor failover, and operational
+limits.
 
 Network policies: executor pods can reach cognis-controller only. They
 cannot reach Mnemory or Intaris directly.

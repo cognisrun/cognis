@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import os
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import httpx
 import pytest
@@ -33,6 +34,28 @@ from cognis.core.rich_data import RichDataService
 from cognis.settings_schema import OFFICIAL_STORE_ENABLED_KEY
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.queries import create_agent, create_conversation, create_user, upsert_setting
+
+
+@contextmanager
+def as_before_apps_owned_their_resources() -> Iterator[None]:
+    """Edit an app's schedules, workflows and documents, and move its documents to Trash,
+    as owners could before installed apps owned them: drift that plans of existing setups
+    must still handle."""
+
+    async def nobody(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    async def unused(*args: Any, **kwargs: Any) -> list[Any]:
+        return []
+
+    with (
+        mock.patch("cognis.core.workflow_management.structure_owner", nobody),
+        mock.patch("cognis.core.schedule_management.structure_owner", nobody),
+        mock.patch("cognis.core.deliverable_writes.structure_owner", nobody),
+        mock.patch("cognis.core.content_dependencies._app_uses", unused),
+    ):
+        yield
+
 
 OWNER = "alice@example.org"
 OTHER = "bob@example.org"

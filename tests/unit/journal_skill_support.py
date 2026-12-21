@@ -164,6 +164,7 @@ def create_journal(
         skill_text("schema/guard.sql"),
         skill_text("schema/export.sql"),
         skill_text("schema/notice.sql"),
+        skill_text("schema/attention.sql"),
         "INSERT INTO j.meta VALUES " + ", ".join(rows),
     ]
     run_batch(path, batch, params, f"agent:{collector}")

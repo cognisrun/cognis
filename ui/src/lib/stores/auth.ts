@@ -16,6 +16,7 @@ import type {
 import { toErrorMessage } from '$lib/utils';
 import { CoordinationUnavailableError, documentCoordination, StaleDocumentError, type DocumentLease } from '$lib/document-coordination';
 import { forgetStartupAppearance } from '$lib/theme/startup-appearance';
+import { forgetDashboardSnapshots } from '$lib/dashboard/snapshot';
 
 export interface AuthState {
   status: AuthStatus;
@@ -28,6 +29,8 @@ export interface AuthState {
    * the server was unreachable. Re-verified as soon as the network returns.
    */
   offline?: boolean;
+  /** Why a signed-out session ended, when it ended through `setAnonymous`. */
+  ended?: AnonymousReason;
 }
 
 const initialState: AuthState = {
@@ -53,8 +56,11 @@ export const OFFLINE_SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const OFFLINE_REVALIDATE_INTERVAL_MS = 30_000;
 let offlineRevalidateTimer: ReturnType<typeof setInterval> | null = null;
 let offlineListenersInstalled = false;
-/** Why the session ended: explicit logout vs. expiry/rejection. */
-export type AnonymousReason = 'logout' | 'expired';
+/**
+ * Why the session ended: explicit logout, expiry/rejection, or another window that changed the
+ * account, server or login (its work here is cancelled, not resumed).
+ */
+export type AnonymousReason = 'logout' | 'expired' | 'changed';
 const anonymousListeners = new Set<(reason: AnonymousReason) => void>();
 let coordinated = false;
 let localRevocation = false;
@@ -68,7 +74,7 @@ function coordination() {
     coordinated = true;
     owner.onInvalidated((reason) => {
       if (reason === 'unavailable') markCoordinationUnavailable(!localRevocation);
-      else if (!localRevocation) void setAnonymous(null, 'expired', false);
+      else if (!localRevocation) void setAnonymous(null, 'changed', false);
     });
   }
   return owner;
@@ -231,14 +237,18 @@ async function setAnonymous(error: string | null = null, reason: AnonymousReason
   stopOfflineRevalidation();
   forgetVerifiedUser();
   // Expiry keeps the cosmetic startup appearance for the same device user.
-  if (browser && reason === 'logout') forgetStartupAppearance();
+  if (browser && reason === 'logout') {
+    forgetStartupAppearance();
+    forgetDashboardSnapshots();
+  }
   store.set({
     status: 'anonymous',
     initialized: true,
     expiresAt: null,
     user: null,
     error,
-    offline: false
+    offline: false,
+    ended: reason
   });
   for (const listener of anonymousListeners) {
     try {

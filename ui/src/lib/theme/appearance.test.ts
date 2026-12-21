@@ -41,6 +41,8 @@ const tokens = `
   :root[data-theme-family="paper"][data-resolved-theme="dark"] { --app-chrome-bg: #272620; }
 `;
 const html = readFileSync('src/app.html', 'utf8');
+const startupScript = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]
+  .map((match) => match[1]).find((script) => script.includes('cognis-startup-appearance'))!;
 let system: EventTarget & { matches: boolean };
 let stops: Array<() => void>;
 function prefs(theme: UserPreferences['display']['theme'], family: ThemeFamily = 'classic'): UserPreferences {
@@ -208,20 +210,19 @@ describe('application appearance through the preference owner', () => {
     }
     environment.owner = null; environment.epoch = 'revoked';
     environment.listeners.forEach((listener) => listener());
-    expect(document.documentElement.dataset.themeFamily).toBe('classic');
+    expect(document.documentElement.dataset.themeFamily).toBe('porcelain');
   });
 
   it.each([false, true])('resolves startup from the OS (dark=%s), ignoring any global preference cache', (dark) => {
     system.matches = dark;
     document.documentElement.dataset.themeFamily = 'paper';
     localStorage.setItem('cognis_theme', dark ? 'light' : 'dark');
-    const script = html.match(/<script>([\s\S]*?)<\/script>/)![1];
     document.head.insertAdjacentHTML('beforeend', '<meta name="theme-color" content="#EDF2F5"><meta name="color-scheme" content="light dark">');
-    new Function(script)();
+    new Function(startupScript)();
     expect(resolved()).toBe(dark ? 'dark' : 'light');
-    expect(document.documentElement.dataset.themeFamily).toBe('classic');
+    expect(document.documentElement.dataset.themeFamily).toBe('porcelain');
     expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content'))
-      .toBe(dark ? '#07111A' : '#E9EEF4');
+      .toBe(dark ? '#18191A' : '#ECECED');
   });
 });
 
@@ -231,9 +232,8 @@ describe('device startup appearance hint', () => {
   const hint = (theme: string, light = palette('paper', '#d8d6d0', '216 214 208'), dark = palette('paper', '#1f1e1d', '31 30 29')) =>
     ({ v: 1, theme, light, dark });
   function boot() {
-    const script = html.match(/<script>([\s\S]*?)<\/script>/)![1];
     document.head.insertAdjacentHTML('beforeend', '<meta name="theme-color" content="#EDF2F5"><meta name="color-scheme" content="light dark">');
-    new Function(script)();
+    new Function(startupScript)();
   }
 
   it.each([
@@ -258,13 +258,13 @@ describe('device startup appearance hint', () => {
     ['bad chrome', hint('dark', palette('paper', '#d8d6d0', '1 2 3'), palette('paper', 'red', '1 2 3'))],
     ['wrong version', { ...hint('dark'), v: 2 }],
     ['malformed JSON', '{']
-  ])('boot ignores an invalid hint (%s) and keeps Classic with the OS', (_name, value) => {
+  ])('boot ignores an invalid hint (%s) and keeps Porcelain with the OS', (_name, value) => {
     system.matches = true;
     localStorage.setItem('cognis-startup-appearance', typeof value === 'string' ? value : JSON.stringify(value));
     boot();
     expect(resolved()).toBe('dark');
-    expect(document.documentElement.dataset.themeFamily).toBe('classic');
-    expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe('#07111A');
+    expect(document.documentElement.dataset.themeFamily).toBe('porcelain');
+    expect(document.querySelector('meta[name="theme-color"]')?.getAttribute('content')).toBe('#18191A');
     expect(document.getElementById('cognis-startup-palette')).toBeNull();
   });
 
@@ -283,7 +283,7 @@ describe('device startup appearance hint', () => {
     vi.mocked(api.userPreferences.get).mockResolvedValue(prefs('light', 'gruvbox'));
     stops.push(startAppearance());
     stops.push(preferences.startUserPreferences());
-    // No account yet: the hint stays painted instead of the Classic default.
+    // No account yet: the hint stays painted instead of the Porcelain default.
     expect(document.documentElement.dataset.themeFamily).toBe('paper');
     expect(resolved()).toBe('dark');
     (auth as unknown as { set(value: unknown): void }).set({ status: 'authenticated', user: { email: 'first@cognis.test' } });
@@ -301,7 +301,7 @@ describe('device startup appearance hint', () => {
     const { forgetStartupAppearance } = await import('./startup-appearance');
     forgetStartupAppearance();
     window.dispatchEvent(new StorageEvent('storage', { key: 'cognis-startup-appearance', storageArea: localStorage }));
-    expect(document.documentElement.dataset.themeFamily).toBe('classic');
+    expect(document.documentElement.dataset.themeFamily).toBe('porcelain');
   });
 
   it('does not replace a saved hint with defaults while verified account preferences are loading', async () => {

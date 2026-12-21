@@ -40,7 +40,13 @@ from cognis.store.models import (
 )
 from cognis.store.queries import upsert_user_ui_state
 from tests.unit.instance_package_fixtures import PACKAGE_ID, notes_release, own_notes
-from tests.unit.package_env import ATLAS, OWNER, PackageEnv, package_env
+from tests.unit.package_env import (
+    ATLAS,
+    OWNER,
+    PackageEnv,
+    as_before_apps_owned_their_resources,
+    package_env,
+)
 from tests.unit.test_package_instances import (
     TWO_LANGUAGES,
     apply,
@@ -1658,7 +1664,9 @@ async def test_a_workflow_is_not_removed_once_a_dropped_document_is_restored(
             session_factory=env.factory, artifact_store=env.store
         )
         person = LifecycleActor(kind="person", email=OWNER)
-        trashed = await lifecycle_service.trash(person, "deliverable", head.deliverable_id)
+        # Trashed before installed apps owned their documents.
+        with as_before_apps_owned_their_resources():
+            trashed = await lifecycle_service.trash(person, "deliverable", head.deliverable_id)
         # 1.1.0 has neither the dashboard nor the workflow; the dashboard is in Trash, so
         # nothing runs the workflow and the plan removes it.
         await publish(env, tmp_path, "1.1.0", ledger=True)
@@ -1743,21 +1751,23 @@ async def test_a_workflow_is_not_removed_once_a_kept_document_runs_it(
         extra = (await setup_ledger(env, configuration_id))["workflow.extra"]
 
         async def edited(document: dict[str, Any], name: str) -> None:
-            """A revision of the dashboard the person writes outside the app."""
+            """A revision of the dashboard the person writes outside the app, as before
+            installed apps owned their documents."""
             reader = LiveReader(env.factory, env.store, OWNER)
             head = await reader.deliverable_head(
                 (await setup_ledger(env, configuration_id))["document.notes"]
             )
             assert head is not None
-            await publish_human_rich_document(
-                session_factory=env.factory,
-                artifact_store=env.store,
-                owner_email=OWNER,
-                execution_agent_id=ATLAS,
-                payload=document,
-                deliverable_id=f"dlv_{name * 32}",
-                supersedes=head.deliverable_id,
-            )
+            with as_before_apps_owned_their_resources():
+                await publish_human_rich_document(
+                    session_factory=env.factory,
+                    artifact_store=env.store,
+                    owner_email=OWNER,
+                    execution_agent_id=ATLAS,
+                    payload=document,
+                    deliverable_id=f"dlv_{name * 32}",
+                    supersedes=head.deliverable_id,
+                )
 
         live = copy.deepcopy(await notes_document(env, configuration_id))
         # 1.1.0 has neither the dashboard nor the workflow; the dashboard stays in the

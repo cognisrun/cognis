@@ -38,6 +38,67 @@ Declare `person` as a text param and declare each named action in the document.
 | `point_actions` | One to eight row actions, optionally conditional with `when`. |
 | `cluster` | Cluster nearby points; default true. |
 | `height`, `fill` | Height 240–2000 pixels or `fill: true`, not both. |
+| `select_param` | Declared text or single-select enum param holding the selected point `id` (see Map apps). |
+| `popup` | Structured popup: `subtitle`, `fields`, `list`, `actions` (see Map apps). |
+| `point_rows` | Binding or query of the popup list rows; required with `popup.list` and only with it. |
+
+`link` may also carry `page`: the id of a page of the document to open with the
+param set, in one history entry (as gallery links do).
+
+## Map apps
+
+Use these when the map is the centre of an app (a page or a board block):
+
+```json
+{
+  "type": "map",
+  "title": "Family places",
+  "points": {"query": "SELECT p.id, p.lat, p.lon, p.name AS label, 'town' AS kind, p.region, count(*) AS events, count(*) AS weight, 'https://www.openstreetmap.org/?mlat=' || p.lat || '&mlon=' || p.lon AS maps_url FROM ledger.place p JOIN ledger.event e ON e.place = p.id GROUP BY ALL"},
+  "kinds": {"town": {"label": "Obec", "color": "teal", "icon": "house"}},
+  "select_param": "place",
+  "image_purpose": "family_photo",
+  "point_rows": {"query": "SELECT DISTINCT e.place AS point, x.id, x.name AS title, x.years AS subtitle, x.photo, x.photo_crop, x.gender FROM ledger.event e JOIN ledger.person x ON x.id = e.person ORDER BY title"},
+  "popup": {
+    "subtitle": "region",
+    "fields": [{"label": "Události", "value": "events"}],
+    "list": {"title": "Lidé", "empty": "Zatím nikdo", "link": {"page": "person", "param": "person", "value": "id"}},
+    "actions": [{"label": "Otevřít v mapách", "url": "maps_url"}]
+  }
+}
+```
+
+Declare `place`, `person` and a page `person`. For Back to return to the
+previous place, `place` must be a single-choice enum with `"history": true` and
+`""` among its options, e.g.
+`{"type": "enum", "history": true, "default": "", "options": {"query": "SELECT '' AS value, 'Všechna místa' AS label UNION ALL SELECT id, name FROM ledger.place"}}`.
+A text param also works, without history.
+
+- `select_param`: a marker tap sets the param to the point `id`; a value set
+  elsewhere (a list, a `select` filter, a deep link, Back) highlights and
+  centres that marker and opens its popup. Closing the popup clears the
+  param, so an enum must offer `""` (query options: add a `SELECT '' AS value`
+  row, or closing keeps the place selected). Other blocks react through `when`
+  and the param.
+- `popup.subtitle`: a point column. `popup.fields`: up to 12 `{label, value}`
+  with `value` a point column; empty values are hidden. A short value sits
+  beside its label; a long one (over 32 characters or with a line break) takes
+  the full width below it, with line breaks kept and the text cut at 400
+  characters with an ellipsis.
+- `popup.list`: the point's `point_rows`, with optional `title`, `empty` text
+  and a row `link` (`value` is a `point_rows` column). `point_rows` rows have
+  `point` (the point `id`), `title`, optional `subtitle`, `photo` (artifact ID,
+  granted by `image_purpose`), `photo_crop`, `gender` (avatar placeholder), and
+  any column the link uses. At most 10,000 rows.
+- `popup.actions`: up to four buttons, each with `label` and exactly one of
+  `url` (a point column with an `http(s)` address, opened in a new tab; other
+  schemes are not shown) or `link` (`{param, value, page?}`, `value` a point
+  column).
+- Data never supplies markup: every value is shown as text.
+- On a phone the popup is a bottom sheet. A link inside it closes the sheet
+  before it navigates or sets the param.
+- `weight` (point column, finite number at least 0) sizes markers by area from
+  20 px (no or zero weight) to 44 px (the heaviest point); clusters show the
+  summed weight instead of the count. Kind colours and icons stay.
 
 Kind icons are `map-pin`, `house`, `baby`, `heart`, `cross`, `church`, `star`,
 `flag`, `camera`, `building`, `tent`, `plane`, `car`, `briefcase`, and
@@ -109,5 +170,6 @@ Base tiles come only through Cognis, which fetches OpenStreetMap tiles
 server-side with caching. Readers' browsers never contact third parties, and
 attribution is shown. Operators may change the source with
 `COGNIS_MAP_TILE_URL` or disable tiles by setting it to an empty value. Exports
-never include map rows or map-only photos: they show `fallback` or a static note,
-not a static map image.
+show `fallback` or a static note, then a plain list of point labels with their
+kind label (heaviest first, at most 100). They never include other row columns,
+popup rows, map-only photos or a map image.

@@ -149,6 +149,7 @@ def test_describe_tool_without_operation_fits_an_intaris_event_for_huge_descript
         "rich",
         "rich:dashboard",
         "rich:pulse",
+        "rich:explainer",
     }
     assert "rich:pulse" in result["descriptor"]["extensions"]["presentation_contracts"]
     pulse = describe_available_tool([WRITE_DELIVERABLE_TOOL], "write_deliverable", "rich:pulse")

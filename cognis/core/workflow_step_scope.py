@@ -21,7 +21,7 @@ Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 # Persisted task/schedule provenance. ``owner_configured`` comes from the owner
 # through the UI or API; ``owner_delegated`` from the owner's own primary agent
-# acting in the owner's root chat. Both authorize the stored workflow like the
+# acting on an owner-rooted chain. Both authorize the stored workflow like the
 # owner did. ``agent_composed`` (and a historical NULL) never does.
 OWNER_CONFIGURED: Final = "owner_configured"
 OWNER_DELEGATED: Final = "owner_delegated"
@@ -34,18 +34,13 @@ def agent_creation_origin(
     conversation_context: ConversationContext | None,
     *,
     owner_admitted: bool,
+    owner_chain: bool = False,
+    task_creation_origin: str | None = None,
 ) -> Literal["owner_delegated", "agent_composed"]:
     """Return the provenance of a task or schedule an agent configures.
 
-    The owner's own primary agent acts for the owner in the owner's root chat,
-    the surface that already manages agents, MCP servers and settings, in a
-    turn the owner started (``owner_admitted``): the owner's authenticated
-    input (web/API chat, or a verified owner on a messaging channel), or a
-    follow-up continuing a chain the owner started (``continues_owner_chain``).
-    Shared agents used by another user, other users' agents, unverified
-    channel senders, follow-ups of anyone else's input, delegated children,
-    hooks, managed agent or channel conversations, task steps and task-control
-    chats do not.
+    A managed turn needs its controller's durable qualification, never
+    apparent user input. A workflow step inherits only its own task's origin.
     """
     from cognis.core.orchestration_policy import (
         OrchestrationSurface,
@@ -53,18 +48,29 @@ def agent_creation_origin(
     )
 
     if (
-        owner_admitted
-        and access is not None
-        and access.is_root_owner_primary_chat
-        and access.task_id is None
-        and access.control_surface is None
-        and conversation_context is not None
-        and (conversation_context.platform_data or {}).get("kind") != "task_control"
-        and classify_orchestration_surface(conversation_context)
-        not in {OrchestrationSurface.MANAGED_AGENT_CONVERSATION, OrchestrationSurface.TASK}
+        access is None
+        or not access.user_email
+        or not access.agent_id
+        or access.user_email != access.agent_owner_email
+        or access.agent_type != "primary"
+        or access.parent_session_id is not None
+        or access.delegation_mode
+        or access.control_surface is not None
+        or conversation_context is None
+        or conversation_context.platform_data.get("kind") == "task_control"
+        or conversation_context.platform_data.get("managed_conversation_kind") == "channel"
     ):
-        return OWNER_DELEGATED
-    return AGENT_COMPOSED
+        return AGENT_COMPOSED
+    surface = classify_orchestration_surface(conversation_context)
+    if access.workflow_step or access.task_id or access.step_run_id:
+        if access.task_id and access.step_run_id and task_creation_origin in GRANTING_ORIGINS:
+            return OWNER_DELEGATED
+        return AGENT_COMPOSED
+    if surface == OrchestrationSurface.TASK:
+        return AGENT_COMPOSED
+    if surface == OrchestrationSurface.MANAGED_AGENT_CONVERSATION:
+        return OWNER_DELEGATED if owner_chain else AGENT_COMPOSED
+    return OWNER_DELEGATED if owner_admitted or owner_chain else AGENT_COMPOSED
 
 
 # The longest chain of automatic continuations followed back to its start,
@@ -108,6 +114,10 @@ async def continues_owner_chain(
     from cognis.store.models import Task
 
     for _ in range(_CONTINUATION_DEPTH):
+        if follow_up is None:
+            if conversation_type not in {"agent_work", "managed_agent_conversation"}:
+                return False
+            return await _managed_owner_turn(session_factory, owner_email, conversation_id, turn_id)
         if is_hook_follow_up(follow_up) or (
             isinstance(follow_up, TaskResultFollowUp) and follow_up.project_result
         ):
@@ -126,10 +136,59 @@ async def continues_owner_chain(
         if predecessor is None:
             return False
         turn_id, follow_up, origin = predecessor
-        if follow_up is None:
+        if follow_up is None and conversation_type not in {
+            "agent_work",
+            "managed_agent_conversation",
+        }:
             # The chain started with a person's message.
             return bool(origin and origin.authenticated and not origin.system_initiated)
     return False
+
+
+async def _managed_owner_turn(
+    session_factory: Any, owner: str, conversation_id: str, turn_id: str
+) -> bool:
+    """Only controller admission writes this stamp, outside message metadata."""
+    from sqlalchemy import select
+
+    from cognis.store.models import DirectTurnRequestRow, ManagedConversationLink
+
+    async with session_factory() as db:
+        row = await db.scalar(
+            select(DirectTurnRequestRow).where(
+                DirectTurnRequestRow.conversation_id == conversation_id,
+                DirectTurnRequestRow.user_id == owner,
+                DirectTurnRequestRow.turn_id == turn_id,
+            )
+        )
+        if row is None:
+            return False
+        metadata = (row.payload or {}).get("metadata")
+        stamp = metadata.get("managed_owner_link") if isinstance(metadata, dict) else None
+        if not isinstance(stamp, dict):
+            return False
+        controller_turn_id = stamp.get("controller_turn_id")
+        if not isinstance(controller_turn_id, str) or not controller_turn_id:
+            return False
+        link = await db.scalar(
+            select(ManagedConversationLink).where(
+                ManagedConversationLink.target_conversation_id == conversation_id,
+                ManagedConversationLink.user_email == owner,
+                ManagedConversationLink.target_agent_id == row.agent_id,
+                ManagedConversationLink.kind == "agent",
+            )
+        )
+        if link is None or link.link_id != stamp.get("link_id"):
+            return False
+        source = await db.scalar(
+            select(DirectTurnRequestRow.request_id).where(
+                DirectTurnRequestRow.conversation_id == link.controller_conversation_id,
+                DirectTurnRequestRow.agent_id == link.controller_agent_id,
+                DirectTurnRequestRow.user_id == owner,
+                DirectTurnRequestRow.turn_id == controller_turn_id,
+            )
+        )
+        return source is not None
 
 
 async def _continued_turn(

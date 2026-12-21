@@ -2842,6 +2842,7 @@ async def test_read_only_tool_output_drives_condition_and_target_executor(
         parent_session_id=None,
         delegation_mode=None,
         status="active",
+        user_email="user@example.com",
     )
     monkeypatch.setattr(engine, "_resolve_step_agents", AsyncMock(return_value=(agent, agent)))
     monkeypatch.setattr(
@@ -3381,13 +3382,14 @@ async def test_write_capable_tool_is_default_denied_before_dispatch(
         "_reuse_or_create_step_session",
         AsyncMock(
             return_value=(
-                SimpleNamespace(conversation_id="conversation-1"),
+                SimpleNamespace(conversation_id="conversation-1", user_email="user@example.com"),
                 SimpleNamespace(
                     session_id="session-1",
                     intaris_session_id=None,
                     parent_session_id=None,
                     delegation_mode=None,
                     status="active",
+                    user_email="user@example.com",
                 ),
                 False,
             )
@@ -3476,6 +3478,63 @@ async def test_tool_error_on_error_continue_persists_failure_then_completes(
             ("fetch", "failed"),
             ("done", "approved"),
         ]
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_failed_tool_keeps_its_error_when_outputs_expect_a_successful_result(
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    refusal = '{"code": "not_tabular", "message": "The source is not a table."}'
+    agent_loop = _DeterministicAgentLoop(ToolResult(output=refusal, is_error=True))
+    db_engine, session_factory, engine, task, _event_bus = await _engine_runtime(
+        tmp_path,
+        agent_loop=agent_loop,
+    )
+    registry = ToolRegistry()
+    registry.register(
+        RegisteredTool(
+            definition=NativeToolDefinition(
+                name="query",
+                description="Query a file.",
+                parameters={"type": "object", "properties": {}},
+                source=ToolSource(type="executor"),
+                read_only=True,
+            )
+        )
+    )
+    _mock_tool_runtime(engine, monkeypatch, registry)
+    workflow = Workflow(
+        workflow_id="wf-mapped-failure",
+        name="Mapped failure",
+        steps=[
+            StepDefinition(
+                name="plan",
+                type="tool_call",
+                tool_call={
+                    "tool": "query",
+                    "outputs": {"day": "{{ result.value.rows[0].day }}"},
+                    "summary": "Window starts {{ result.value.rows[0].day }}.",
+                },
+            ),
+        ],
+    )
+
+    try:
+        result = await engine.execute_workflow(task, workflow)
+
+        assert result.status == TaskStatus.FAILED
+        async with session_factory() as session:
+            rows = await list_step_runs_for_task(session, task.task_id)
+        assert [(row.step_name, row.status) for row in rows] == [("plan", "failed")]
+        output = rows[0].output
+        assert output["summary"] == "Tool 'query' failed."
+        assert output["error"] == refusal
+        assert output["outputs"] == {}
+        assert output["metadata"]["tool_error"] is True
+        assert rows[0].runtime_info["error"] == refusal
     finally:
         await db_engine.dispose()
 
@@ -4436,6 +4495,9 @@ async def _fire_schedule_for_task(monkeypatch: pytest.MonkeyPatch, **schedule: o
     async def _ignore(*_args: object, **_kwargs: object) -> int:
         return 0
 
+    async def _no_app_owner(*_args: object) -> None:
+        return None
+
     scheduler = Scheduler.__new__(Scheduler)
     scheduler._task_queue = _TaskQueue()  # type: ignore[attr-defined]
     scheduler._db_session = lambda: _Session()  # type: ignore[attr-defined]
@@ -4446,6 +4508,7 @@ async def _fire_schedule_for_task(monkeypatch: pytest.MonkeyPatch, **schedule: o
     monkeypatch.setattr("cognis.core.scheduler.get_schedule", _get_schedule)
     monkeypatch.setattr("cognis.core.scheduler.get_task", _get_task)
     monkeypatch.setattr("cognis.core.scheduler.count_active_tasks_for_schedule", _ignore)
+    monkeypatch.setattr("cognis.core.scheduler.app_owner", _no_app_owner)
     await scheduler._fire_schedule("sched_1")  # type: ignore[attr-defined]
     return submitted
 

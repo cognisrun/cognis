@@ -661,7 +661,7 @@ ARTIFACT_COPY_TOOL = ToolDefinition(
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 128,
-                "description": "ID of the file to copy, for example an action upload's art_ ID.",
+                "description": "Saved file ID or authorized tool_artifact media reference.",
             },
             "purpose": {
                 "type": "string",
@@ -2510,6 +2510,8 @@ async def _handle_artifact_get_url(
     if not isinstance(allow_comments, bool):
         return ToolResult(output="allow_comments must be a boolean.", is_error=True)
     mode = str(arguments.get("mode") or ("view" if allow_comments else "download")).strip().lower()
+    from cognis.core.packages.privacy import PERSONAL_LINK_ERROR, personal_setup, public_ref_allowed
+
     if allow_comments and mode != "view":
         return ToolResult(output="Comment-enabled links require mode='view'.", is_error=True)
     if mode not in {"download", "view"}:
@@ -2537,6 +2539,9 @@ async def _handle_artifact_get_url(
                 accessor_session_id=accessor_session_id,
                 scope_task_id=scope_task_id,
             )
+        async with session_factory() as session:
+            if not await public_ref_allowed(session, ref.artifact_id):
+                return ToolResult(output=PERSONAL_LINK_ERROR, is_error=True)
         await record_deliverable_access(session_factory, ref)
         note_content_access("deliverable", ref.artifact_id, "agent")
         if mode == "view" and not supports_artifact_view(ref.filename, ref.mime_type):
@@ -2586,6 +2591,8 @@ async def _handle_artifact_get_url(
 
     async with session_factory() as session:
         row = await get_artifact_record(session, artifact_id)
+        if row and await personal_setup(session, row):
+            return ToolResult(output=PERSONAL_LINK_ERROR, is_error=True)
     if row is None or not artifact_row_is_live(row) or _is_expired_artifact_row(row):
         return ToolResult(output=f"Artifact not found: {artifact_id}", is_error=True)
     # Access was authorized at dispatch (owner rules or a project document).
@@ -4555,8 +4562,23 @@ async def _handle_artifact_copy(
         return ToolResult(output="Artifact access context is unavailable.", is_error=True)
     session_id = (runtime_metadata or {}).get("session_id")
     actor = ContentActor(owner_email, accessor_agent_id, accessor_conversation_id, session_id)
-    async with session_factory() as db_session:
-        source_id = await current_revision_ref(db_session, str(arguments["source_artifact_id"]))
+    source_id = str(arguments["source_artifact_id"])
+    if _is_tool_artifact_ref(source_id):
+        resolved = await materialize_tool_artifact_ref(
+            source_id,
+            artifact_store=artifact_store,
+            session_factory=session_factory,
+            user_email=owner_email,
+            runtime_metadata=runtime_metadata,
+        )
+        if resolved.is_error:
+            return resolved
+        source_id = str((resolved.metadata or {}).get("artifact_id") or "")
+        if not source_id:
+            return ToolResult(output="Could not materialize the source file.", is_error=True)
+    else:
+        async with session_factory() as db_session:
+            source_id = await current_revision_ref(db_session, source_id)
     try:
         row, view = await copy_artifact_document(
             session_factory=session_factory,

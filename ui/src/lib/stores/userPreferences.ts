@@ -4,7 +4,8 @@ import { api } from '$lib/api/client';
 import { documentCoordination, type DocumentLease } from '$lib/document-coordination';
 import { reportError } from '$lib/errors';
 import { auth } from '$lib/stores/auth';
-import type { UserPreferences } from '$lib/types/api';
+import type { DismissedNotice, UserPreferences } from '$lib/types/api';
+import { wsClient } from '$lib/ws/client';
 import { DEFAULT_USER_PREFERENCES, normalizeUserPreferences } from '$lib/user-preferences';
 
 const STORAGE_KEY_PREFIX = 'cognis_user_preferences';
@@ -131,20 +132,70 @@ export async function loadUserPreferences(userEmail?: string | null): Promise<Us
   return pending;
 }
 
-export async function saveUserPreferences(next: UserPreferences): Promise<UserPreferences> {
+export function saveUserPreferences(next: UserPreferences): Promise<UserPreferences> {
+  const normalized = normalizeUserPreferences(next);
+  return write(normalized, () => api.userPreferences.update(normalized));
+}
+
+/** Keeps an agent or app in the dashboard dock, or stops keeping it. Sent as an operation, so pins an
+ *  agent or another page made meanwhile stay. */
+export function setDockPinned(item: string, pinned: boolean): Promise<UserPreferences> {
+  const value = get(store);
+  const rest = value.display.dock_pins.filter((pin) => pin !== item);
+  return write(
+    { ...value, display: { ...value.display, dock_pins: pinned ? [...rest, item] : rest } },
+    () => api.userPreferences.dockPin({ action: pinned ? 'pin' : 'unpin', item }),
+  );
+}
+
+/** Keeps an item at a zero-based place among the kept items, moving it when it is already kept. */
+export function moveDockPin(item: string, position: number): Promise<UserPreferences> {
+  const value = get(store);
+  const rest = value.display.dock_pins.filter((pin) => pin !== item);
+  const at = Math.max(0, Math.min(position, rest.length));
+  return write(
+    { ...value, display: { ...value.display, dock_pins: [...rest.slice(0, at), item, ...rest.slice(at)] } },
+    () => api.userPreferences.dockPin({ action: 'pin', item, position: at }),
+  );
+}
+
+/**
+ * Dismisses (or, with `until`, snoozes) a dashboard notice for the person. Sent as an operation, so
+ * notices an agent or another device dismissed meanwhile stay.
+ */
+export function dismissNotice(
+  key: string, level: DismissedNotice['level'], until: string | null = null,
+): Promise<UserPreferences> {
+  const value = get(store);
+  return write(
+    { ...value, display: { ...value.display, dismissed_notices: { ...value.display.dismissed_notices, [key]: { level, until } } } },
+    () => api.userPreferences.dismissedNotice({ action: 'dismiss', key, level, until }),
+  );
+}
+
+/** Brings a dismissed notice back (Undo). */
+export function restoreNotice(key: string): Promise<UserPreferences> {
+  const value = get(store);
+  const { [key]: _removed, ...rest } = value.display.dismissed_notices;
+  return write(
+    { ...value, display: { ...value.display, dismissed_notices: rest } },
+    () => api.userPreferences.dismissedNotice({ action: 'restore', key }),
+  );
+}
+
+async function write(optimistic: UserPreferences, send: () => Promise<UserPreferences>): Promise<UserPreferences> {
   const scope = bind();
   if (!scope) throw new Error('Preferences require a verified account');
   const mutation = ++scope.mutation;
-  const normalized = normalizeUserPreferences(next);
   scope.saves++;
-  store.set(normalized);
+  store.set(optimistic);
   // Serialize writes so an older request cannot win at the server. Only the
   // newest optimistic value (or its confirmed rollback) is rendered locally.
   const pending = scope.saveTail.catch(() => undefined).then(async () => {
     try {
       await scope.lease.validate();
       if (!current(scope)) throw new Error('Preference ownership changed');
-      const saved = normalizeUserPreferences(await api.userPreferences.update(normalized));
+      const saved = normalizeUserPreferences(await send());
       await scope.lease.validate();
       if (current(scope)) {
         scope.confirmed = saved;
@@ -188,11 +239,16 @@ export function startUserPreferences(): () => void {
   const foreground = () => {
     if (document.visibilityState === 'visible' && bind()) requestRefresh();
   };
+  // Agents change preferences too (dock pins); the server announces each change.
+  // A change announced while the socket was down is caught up on reconnect.
+  const stopEvents = wsClient.subscribe((event) => {
+    if ((event.type === 'preferences_changed' || event.type === 'reconnected') && bind()) requestRefresh();
+  });
   window.addEventListener('storage', storage);
   window.addEventListener('focus', foreground);
   document.addEventListener('visibilitychange', foreground);
   return () => {
-    stopAuth(); stopInvalidation();
+    stopAuth(); stopInvalidation(); stopEvents();
     window.removeEventListener('storage', storage);
     window.removeEventListener('focus', foreground);
     document.removeEventListener('visibilitychange', foreground);

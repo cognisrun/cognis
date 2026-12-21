@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from PIL import Image
+from PIL import Image, ImageFile
 
 from cognis.api.package_models import PackagePlanRequest
 from cognis.core.content_lifecycle import ContentInUseError
@@ -129,7 +129,12 @@ def test_the_app_icon_needs_a_usable_accessible_name(tmp_path: Path) -> None:
         assert any("1 to 64 characters" in item for item in found), (alt, found)
 
 
-def test_every_frame_of_an_animated_image_must_decode(tmp_path: Path) -> None:
+@pytest.mark.parametrize("load_truncated", [False, True])
+def test_every_frame_of_an_animated_image_must_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, load_truncated: bool
+) -> None:
+    # WeasyPrint sets this process-global flag; validation must not depend on it.
+    monkeypatch.setattr(ImageFile, "LOAD_TRUNCATED_IMAGES", load_truncated)
     out = io.BytesIO()
     first, second = Image.new("RGB", (6, 4), "red"), Image.new("RGB", (6, 4), "blue")
     first.save(out, format="PNG", save_all=True, append_images=[second])
@@ -393,6 +398,42 @@ async def test_a_template_icon_wins_over_the_app_icon(tmp_path: Path, backend: s
         )
         document = await entry_document(env, configuration_id)
         assert document.rich_payload["metadata"]["viewer_identity"]["icon"]["name"] == "check"
+
+
+@BACKENDS
+async def test_custom_source_asset_update(tmp_path: Path, backend: str) -> None:
+    options = {
+        "blocks": [{"type": " custom ", "title": "Notes"}],
+        "patches": [
+            {
+                "op": "add",
+                "path": "/blocks/1/source",
+                "value": {"$asset": "documents/view.html", "as": "text"},
+            }
+        ],
+    }
+
+    def view(root: Path, version: str, text: str) -> None:
+        directory = root / f"{PACKAGE_ID}-{version}" / "documents"
+        directory.mkdir(parents=True)
+        (directory / "view.html").write_text(text)
+
+    async with package_env(tmp_path, backend) as env:
+        view(tmp_path, "1.0.0", "<p>Original</p>")
+        cid = await configured(env, tmp_path, **options)
+        view(tmp_path / "v2", "1.1.0", "<p>Revised</p>")
+        await publish(env, tmp_path / "v2", "1.1.0", **{**_release_kwargs(png()), **options})
+        await lifecycle(env).update(OWNER, PACKAGE_ID, "1.1.0")
+        config = {"agent_id": ATLAS, "actions": {}}
+        plan = await configure(env, config=config, configuration_id=cid)
+        assert [(o.resource_key, o.action) for o in plan.operations if o.action != "noop"] == [
+            ("document.notes", "update")
+        ]
+        assert (await apply(env, plan)).status == "applied"
+        document = await entry_document(env, cid)
+        assert document.rich_payload["blocks"][1]["source"] == "<p>Revised</p>"
+        again = await configure(env, config=config, configuration_id=cid)
+        assert all(o.action == "noop" for o in again.operations)
 
 
 @BACKENDS

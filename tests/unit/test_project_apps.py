@@ -582,8 +582,10 @@ async def test_the_store_counts_the_configurations_a_user_can_read(
         catalog = StoreCatalogService(service)
 
         for email, count, status in ((OWNER, 1, "ok"), (VIEWER, 1, "ok"), (OUTSIDER, 0, None)):
-            (listing,) = (await catalog.catalog(email)).listings
-            assert (listing.configuration_count, listing.health_status) == (count, status)
+            listings = (await catalog.catalog(email)).listings
+            assert {
+                item.package_id: (item.configuration_count, item.health_status) for item in listings
+            } == {JOURNAL: (count, status), "cognis.my-day": (0, None)}
             product = await catalog.product(email, JOURNAL)
             assert product is not None
             assert [item.id for item in product.configurations] == (

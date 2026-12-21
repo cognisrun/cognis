@@ -131,13 +131,12 @@ for (const width of [390, 1280]) {
     });
 
     await page.goto('/');
-    const recent = page.getByTestId('dashboard-conversations-recent');
-    const dashboardSource = recent.getByText(shared.title, { exact: true });
-    await expect(dashboardSource).toBeVisible();
-    await expect(page.getByTestId('dashboard-conversations-waiting')).not.toContainText(shared.title);
-    await expect(page.getByTestId('dashboard-conversations-waiting')).toContainText(waiting.title);
-    await expect(page.getByTestId('dashboard-conversations-active')).toContainText(active.title);
-    await expect(recent.getByTestId('dashboard-conversation-row-conv-task-chat').getByTestId('activity-avatar-unread')).toBeVisible();
+    const continueList = page.getByRole('region', { name: 'Recent conversations' });
+    await expect(continueList.getByText(shared.title, { exact: true })).toBeVisible();
+    await expect(continueList.getByTestId(`dashboard-conversation-row-${shared.conversation_id}`)).not.toContainText('Waiting for you');
+    await expect(continueList.getByTestId(`dashboard-conversation-row-${waiting.conversation_id}`)).toContainText('Waiting for you');
+    await expect(continueList).toContainText(active.title);
+    await expect(continueList.getByTestId('dashboard-conversation-row-conv-task-chat').getByTestId('activity-avatar-unread')).toBeVisible();
     await settlePaint();
     await page.getByTestId('dashboard-conversations-section').screenshot({
       path: test.info().outputPath(`shared-attention-dashboard-${width}.png`),
@@ -165,10 +164,10 @@ for (const width of [390, 1280]) {
     await page.screenshot({ path: test.info().outputPath(`shared-attention-chat-${width}.png`) });
 
     await page.goto('/');
-    await expect(page.getByTestId('dashboard-conversations-recent')).toContainText(shared.title);
+    await expect(page.getByRole('region', { name: 'Recent conversations' })).toContainText(shared.title);
     await expect(page.getByTestId('dashboard-conversation-row-conv-task-chat').getByTestId('activity-avatar-unread')).toHaveCount(0);
     await expect(page.getByTestId('dashboard-conversation-row-conv-shared-unseen').getByTestId('activity-avatar-unread')).toHaveCount(1);
-    await expect(page.getByTestId('dashboard-conversations-active').getByTestId('activity-avatar-orbit')).toHaveCount(1);
+    await expect(page.getByRole('region', { name: 'Recent conversations' }).getByTestId('activity-avatar-orbit')).toHaveCount(1);
     expect(fixture.unmockedRequests()).toEqual([]);
   });
 }

@@ -18,8 +18,6 @@ import {
 import { invalidateWorkScope } from '$lib/work/workViewState';
 import { chatV2Api } from '$lib/chat-v2/api';
 import {
-  backChildViewToRoot,
-  closeChildViewToRoot,
 } from '$lib/childView';
 
 function overview(scope: TimelineScope): ActivityOverviewResponse {
@@ -54,6 +52,24 @@ describe('activityOverviewCache', () => {
     vi.useRealTimers();
     vi.spyOn(chatV2Api, 'clientPerformance').mockResolvedValue();
     clearActivityOverview();
+  });
+
+  it('drops cached and in-flight overviews when the account changes', async () => {
+    const { offlineCache } = await import('$lib/offline/cache');
+    const cached = conversationTimelineScope('owner-cached');
+    const loading = conversationTimelineScope('owner-loading');
+    await offlineCache.setOwner('first@example.com');
+    setActivityOverview(cached, overview(cached));
+    const late = deferred<ActivityOverviewResponse>();
+    const pending = requestActivityOverview(loading, () => late.promise);
+
+    await offlineCache.setOwner('second@example.com');
+    late.resolve(overview(loading));
+
+    await expect(pending).rejects.toThrow();
+    expect(getActivityOverview(cached)).toBeNull();
+    expect(getActivityOverview(loading)).toBeNull();
+    await offlineCache.setOwner(null);
   });
 
   it('retains an exact summary and rejects a stale delayed exact completion', async () => {
@@ -746,12 +762,9 @@ describe('activityOverviewCache', () => {
     await Promise.allSettled(active.slice(1).map((item) => item.request));
   });
 
-  it.each([
-    ['close', closeChildViewToRoot],
-    ['back', backChildViewToRoot],
-  ] as const)(
-    '%s navigation releases a focused child slot and rejects its late response',
-    async (_label, leaveChild) => {
+  it(
+    'leaving a focused child releases its slot and rejects its late response',
+    async () => {
       const blockerReleases: Array<() => void> = [];
       const blockers = Array.from({ length: 3 }, (_, index) => {
         const blockerScope = conversationTimelineScope(`child-exit-blocker-${index}`);
@@ -774,14 +787,7 @@ describe('activityOverviewCache', () => {
       await vi.waitFor(() => expect(blockerReleases).toHaveLength(3));
       expect(rootLoader).not.toHaveBeenCalled();
 
-      let rootStateApplied = false;
-      leaveChild(
-        () => childConsumer.abort(),
-        () => {
-          rootStateApplied = true;
-        },
-      );
-      expect(rootStateApplied).toBe(true);
+      childConsumer.abort();
       await expect(childRequest).rejects.toMatchObject({ name: 'AbortError' });
       await vi.waitFor(() => expect(rootLoader).toHaveBeenCalledOnce());
       await expect(rootRequest).resolves.toMatchObject({ scope: rootScope });
@@ -859,6 +865,20 @@ describe('activityOverviewCache', () => {
     invalidateActivityOverview(scope.key);
     expect(getActivityOverviewEntry(scope)?.state).toBe('stale');
 
+    expect(metric.mock.calls.map(([name]) => name)).toEqual(['activity_overview_request_success_ms']);
+  });
+
+  it('reports no timing for revalidating an overview that is already shown', async () => {
+    const scope = conversationTimelineScope('conversation-revalidation-metrics');
+    const metric = vi.mocked(chatV2Api.clientPerformance);
+    metric.mockClear();
+    await requestActivityOverview(scope, async () => overview(scope));
+    for (let revision = 1; revision <= 3; revision++) {
+      invalidateActivityOverview(scope.key);
+      await requestActivityOverview(scope, async () => ({ ...overview(scope), work_revision: revision }), { immediate: true });
+    }
+
+    expect(getActivityOverviewEntry(scope)?.value.work_revision).toBe(3);
     expect(metric.mock.calls.map(([name]) => name)).toEqual(['activity_overview_request_success_ms']);
   });
 

@@ -8,7 +8,7 @@
   import { RefreshCooldown, SidebarRefreshController } from '$lib/sidebar-refresh';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
-  import { api } from '$lib/api/client';
+  import { api, asApiError } from '$lib/api/client';
   import { useSectionConnectivity } from '$lib/connectivity-section.svelte';
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
   import UserIdentity from '$lib/components/UserIdentity.svelte';
@@ -34,15 +34,15 @@
   import ProjectResources from '$lib/components/projects/ProjectResources.svelte';
   import ResourceBrowser from '$lib/components/library/ResourceBrowser.svelte';
   import SchedulesWorkspace from '$lib/components/schedules/SchedulesWorkspace.svelte';
-  import NewChatModal from '$lib/components/NewChatModal.svelte';
   import { createWebConversation } from '$lib/chat/start-conversation';
-  import { preferredNewChatAgentId } from '$lib/chat/new-chat-agent';
+  import { openQuickChat } from '$lib/chat/quick-chat';
   import { formatRelativeTime } from '$lib/time';
   import { auth } from '$lib/stores/auth';
   import { userAvatarUrl } from '$lib/user-avatar';
   import { rememberProject } from '$lib/projects/navigation';
   import type {
     Agent,
+    CursorPage,
     AttentionActionSummary,
     Conversation,
     ExecutorScope,
@@ -53,9 +53,11 @@
     ProjectGrantRole,
     ProjectSource,
     ProjectTaskSummary,
+    PackageConfigurationSummary,
     Schedule,
     Workflow
   } from '$lib/types/api';
+  import type { ProjectDockInput } from '$lib/dashboard/dock-entries';
 
   import ProjectKnowledge from '$lib/components/projects/ProjectKnowledge.svelte';
   import ProjectApps from '$lib/components/projects/ProjectApps.svelte';
@@ -115,6 +117,8 @@
   const conversationFeed = new CursorFeed<Conversation>((item) => item.conversation_id);
   const taskFeed = new CursorFeed<ProjectTaskSummary>((item) => item.task_id);
   const conversations = $derived(conversationFeed.items);
+  // The dock reports every project agent, so its chats are not narrowed by the Conversations filter.
+  const dockConversationFeed = new CursorFeed<Conversation>((item) => item.conversation_id);
   const tasks = $derived(taskFeed.items);
   const taskMetadata = $derived(new Map(tasks.map((task) => [
     task.task_id,
@@ -122,14 +126,14 @@
   ])));
   let schedules = $state<Schedule[]>([]);
   let scheduleError = $state('');
-  let showNewChat = $state(false);
-  let chatAgentId = $state('');
-  let chatProfileId = $state('');
-  let chatProfileMode = $state<'auto' | 'default' | null>(null);
   let creatingChat = $state(false);
   let ownAgents = $state<Agent[]>([]);
   let entityWorkspace: ProjectEntityWorkspace | undefined = $state();
-  let waitingConversations = $state<Conversation[]>([]);
+  let conversationAgentFilter = $state('');
+  // Waiting is loaded for the whole project (the dock needs every agent); the list shows the filtered agent's.
+  let projectWaiting = $state<Conversation[]>([]);
+  const waitingConversations = $derived(conversationAgentFilter
+    ? projectWaiting.filter((item) => item.agent_id === conversationAgentFilter) : projectWaiting);
   let waitingError = $state<string | null>(null);
   let selectedAttention = $state<AttentionActionSummary | null>(null);
   let refreshWaiting = () => {};
@@ -150,6 +154,49 @@
   const stripAgents = $derived(chatAgents.filter((agent) =>
     projectAgents.some((assignment) => assignment.agent_id === agent.agent_id)
   ));
+  // The project's apps for its dock, as setups the dock can launch.
+  let dockApps = $state<PackageConfigurationSummary[]>([]);
+  let projectDocked = $state(false);
+  $effect(() => {
+    const id = projectId;
+    dockApps = [];
+    if (!id || !userEmail) return;
+    let current = true;
+    void api.packages.configurations(id).then((items) => { if (current) dockApps = items; }).catch(() => {});
+    return () => { current = false; };
+  });
+  function selectStripAgent(agent: Agent): void {
+    if (agent.shared_via_project_ids?.length) startChat(agent.agent_id);
+    else void openItem('agent', agent.agent_id);
+  }
+  // The dock stays in the project: an agent opens its latest chat here, or a new project chat with it.
+  // The latest chat is looked up for that agent alone, so other agents' chats never hide it.
+  // Only the latest dock click acts: a newer one cancels the lookup of the previous one.
+  let dockAgentLookup: AbortController | null = null;
+  async function openDockAgent(agent: Agent): Promise<void> {
+    const id = projectId;
+    if (!id) return;
+    const writable = (item: Conversation) => item.agent_id === agent.agent_id && !item.is_readonly_for_caller
+      && (item.context?.type ?? 'web') === 'web';
+    dockAgentLookup?.abort();
+    const controller = new AbortController();
+    dockAgentLookup = controller;
+    const current = () => dockAgentLookup === controller && !controller.signal.aborted && projectId === id;
+    let cursor: string | null = null;
+    try {
+      do {
+        const page: CursorPage<Conversation> = await api.projects.conversationsPage(id, cursor, agent.agent_id, controller.signal);
+        if (!current()) return;
+        const latest = page.items.find(writable);
+        if (latest) { void openItem('conversation', latest.conversation_id); return; }
+        cursor = page.has_more ? page.cursor : null;
+      } while (cursor);
+    } catch (caught) {
+      if (current()) addToast(asApiError(caught).message || `Could not open ${agent.display_name ?? agent.name}.`, 'error');
+      return;
+    }
+    startChat(agent.agent_id);
+  }
   const quickChatAgent = $derived(openKind === 'agent'
     ? stripAgents.find((agent) => agent.agent_id === openId) : undefined);
 
@@ -171,30 +218,7 @@
   }
 
   function startChat(agentId?: string): void {
-    const currentAgentId = openKind === 'agent' ? openId
-      : openKind === 'conversation' ? conversations.find((item) => item.conversation_id === openId)?.agent_id : null;
-    chatAgentId = preferredNewChatAgentId(chatAgents, [agentId, currentAgentId, chatAgentId], projectAgents[0]?.agent_id);
-    chatProfileId = '';
-    chatProfileMode = null;
-    showNewChat = true;
-  }
-
-  async function createChat(): Promise<void> {
-    if (!project || creatingChat || !chatAgentId || role === 'viewer') return;
-    creatingChat = true;
-    const targetProject = project.project_id;
-    try {
-      const conversation = await createWebConversation({
-        agentId: chatAgentId, agentProfileId: chatProfileId, agentProfileMode: chatProfileMode, projectId: targetProject,
-      });
-      if (projectId !== targetProject) return;
-      showNewChat = false;
-      await loadActivity();
-      if (projectId !== targetProject) return;
-      openItem('conversation', conversation.conversation_id);
-    } catch (caught) {
-      addToast(caught instanceof Error ? caught.message : 'Could not create conversation', 'error');
-    } finally { creatingChat = false; }
+    if (project && role !== 'viewer') openQuickChat({ projectId: project.project_id, agentId });
   }
 
   async function continueChat(source: Conversation): Promise<void> {
@@ -217,7 +241,6 @@
     } finally { creatingChat = false; }
   }
   let activity = $state<ProjectActivity>({ deliverables: [], artifacts: [] });
-  let conversationAgentFilter = $state('');
   type AgentForm = { agent_id: string; executor_scope: ExecutorScope; is_default: boolean; shared_with_members: boolean };
   const emptyAgentForm = (): AgentForm => ({
     agent_id: '',
@@ -234,6 +257,17 @@
   const isOwner = $derived(role === 'owner');
   const activeGrants = $derived((project?.grants ?? []).filter((grant: ProjectGrant) => !grant.revoked_at));
   const projectAgents = $derived<ProjectAgent[]>(project?.agents ?? []);
+  // The project dashboard's dock: this project's agents (none for a viewer, as in the strip) and apps.
+  const projectDock = $derived<ProjectDockInput | null>(project ? {
+    project: { projectId: project.project_id, name: project.name, avatarUrl: project.avatar_url, icon: project.metadata?.icon, color: project.color ?? null },
+    agents: role !== 'viewer' ? stripAgents : [],
+    conversations: dockConversationFeed.items,
+    waiting: projectWaiting,
+    apps: dockApps,
+    openAgent: (agent) => void openDockAgent(agent),
+    newTopicChat: (agent) => startChat(agent.agent_id),
+    newChat: role !== 'viewer' ? () => startChat() : undefined,
+  } : null);
   const assignableAgents = $derived(
     ownAgents.filter(
       (agent) =>
@@ -259,25 +293,30 @@
   $effect(() => {
     const id = projectId;
     if (!id || !userEmail) return;
+    untrack(() => dockConversationFeed.configure((cursor, signal) => api.projects.conversationsPage(id, cursor, '', signal)));
+    return () => dockConversationFeed.dispose();
+  });
+  $effect(() => {
+    const id = projectId;
+    if (!id || !userEmail) return;
     untrack(() => taskFeed.configure((cursor, signal) => api.projects.tasksPage(id, cursor, signal)));
     return () => taskFeed.dispose();
   });
   $effect(() => {
     const id = projectId;
     const owner = userEmail;
-    const agentId = conversationAgentFilter;
-    waitingConversations = [];
+    projectWaiting = [];
     waitingError = null;
     selectedAttention = null;
     if (!id || !owner) return;
-    const scope = JSON.stringify([owner, id, agentId]);
+    const scope = JSON.stringify([owner, id]);
     const activity = new WaitingActivity();
     const controller = new SidebarRefreshController(async ({ signal }) => {
       try {
         const items = await api.conversations.waiting(
-          { contextType: 'web', projectId: id, agentId: agentId || null }, { signal, scope, activity },
+          { contextType: 'web', projectId: id }, { signal, scope, activity },
         );
-        if (!signal.aborted) { waitingConversations = items; waitingError = null; }
+        if (!signal.aborted) { projectWaiting = items; waitingError = null; }
       } catch (caught) {
         if (!signal.aborted) waitingError = caught instanceof Error ? caught.message : 'Could not load waiting conversations';
         throw caught;
@@ -391,6 +430,7 @@
     if (nextSchedules) schedules = nextSchedules;
     await Promise.all([
       loads.has('conversations') ? conversationFeed.refresh() : null,
+      loads.has('conversations') ? dockConversationFeed.refresh() : null,
       loads.has('tasks') ? taskFeed.refresh() : null,
     ]);
   }
@@ -697,7 +737,6 @@
       project = null;
       schedules = [];
       activity = { deliverables: [], artifacts: [] };
-      showNewChat = false;
       showSourceForm = false;
       resetSourceForm();
       // The feed effects above load their first pages when configured.
@@ -710,13 +749,10 @@
   <div class="min-w-0 md:h-[40rem]">
     <ConversationsSection
       projects={project ? [project] : []}
-      {conversations} agents={ownAgents} {stripAgents} showAgents={role !== 'viewer'} onSeeAll={null}
+      {conversations} agents={ownAgents} stripAgents={projectDocked ? [] : stripAgents} showAgents={role !== 'viewer' && !projectDocked} onSeeAll={null}
       {waitingConversations} {waitingError} waitingScope={JSON.stringify([projectId, conversationAgentFilter])}
       onOpenAttention={(action) => { selectedAttention = action; }}
-      onSelectAgent={(agent) => {
-        if (agent.shared_via_project_ids?.length) startChat(agent.agent_id);
-        else openItem('agent', agent.agent_id);
-      }}
+      onSelectAgent={selectStripAgent}
       metadataForItem={(item) => item.is_readonly_for_caller ? `${authorLabel(item.user_email)} · Read-only` : ''}
       loading={conversationFeed.loading} error={conversationFeed.items.length ? null : conversationFeed.error}
       onRetry={() => { void conversationFeed.refresh(); refreshWaiting(); }}
@@ -747,7 +783,8 @@
 
 <svelte:head><title>{project?.name ?? 'Project'} · Cognis</title></svelte:head>
 
-<section class="mx-auto flex w-full max-w-7xl flex-col gap-5 p-4 sm:p-6">
+<!-- The project's dock is fixed at the bottom: the page ends clear of it, as the main dashboard does. -->
+<section class="mx-auto flex w-full max-w-7xl flex-col gap-5 p-4 pb-[calc(1rem+var(--workspace-dock-clearance,0px))] sm:p-6 sm:pb-[calc(1.5rem+var(--workspace-dock-clearance,0px))]">
   {#if error && !net.hideErrors}<p class="rounded-xl border border-danger-border bg-danger-subtle p-3 text-sm text-danger">{error}</p>{/if}
 
   {#if !project}
@@ -1095,18 +1132,6 @@
       <AgentQuickChatModal agent={quickChatAgent} onClose={closeItem} />
     {/key}
   {/if}
-  {#if showNewChat}
-  <NewChatModal
-    agents={chatAgents}
-    bind:selectedAgentId={chatAgentId}
-    bind:selectedAgentProfileId={chatProfileId}
-    bind:selectedAgentProfileMode={chatProfileMode}
-    title={`New chat · ${project.name}`}
-    busy={creatingChat}
-    oncancel={() => { showNewChat = false; }}
-    onconfirm={() => void createChat()}
-  />
-  {/if}
   {#key `${project.project_id}:${$auth.user?.email}`}
       <ProjectEntityWorkspace
         bind:this={entityWorkspace}
@@ -1119,6 +1144,8 @@
         onClose={closeItem}
         onRefresh={loadActivity}
         onNavigate={openItem}
+        dock={projectDock}
+        bind:docked={projectDocked}
         onContinueConversation={role !== 'viewer' ? (conversation) => {
           if (chatAgents.some((agent) => agent.agent_id === conversation.agent_id)) void continueChat(conversation);
           else addToast('This agent is not available to you in this project.', 'error');

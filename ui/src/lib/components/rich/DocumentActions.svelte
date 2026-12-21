@@ -44,6 +44,7 @@
   export let extraActions: Snippet<[boolean?]> | undefined = undefined;
   export let revisionControls: Snippet<[boolean?]> | undefined = undefined;
   export let audioControls: Snippet | undefined = undefined;
+  export let phoneControls: Snippet | undefined = undefined;
   export let menuActions: Snippet | undefined = undefined;
   /** The document chat as a ⋯ row; a phone's capsule shows it instead of the Chat button (see DocumentToolbar). */
   export let chatItem: Snippet | undefined = undefined;
@@ -150,6 +151,9 @@
       <Ellipsis aria-hidden="true" />
     </summary>
     <div class="chat-document-menu" use:anchoredMenu={{ preferredSide: toolbar ? 'below' : 'above' }}>
+      {#if phoneControls}
+        <div hidden={downloadLevel} data-menu-close>{@render phoneControls()}</div>
+      {/if}
       {#if downloadLevel}
           <svelte:component this={DownloadButton} variant="ghost" size="sm" type="button" data-download-level
             aria-label="Download, back to document actions" onclick={() => showDownloads(false)}><ChevronLeft aria-hidden="true" />Download</svelte:component>

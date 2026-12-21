@@ -20,6 +20,7 @@ from cognis.core.packages.files import MAX_ENTRY_BYTES, PackageFileError, ZipPac
 from cognis.core.packages.locales import catalog_findings, document_catalogs
 from cognis.core.packages.manifest import (
     MANIFEST_FILENAME,
+    AdoptedSpec,
     ManifestError,
     PackageManifest,
     RichDocumentSpec,
@@ -30,7 +31,12 @@ from cognis.core.packages.manifest import (
     read_package_image,
     read_store_media,
 )
-from cognis.core.packages.planner import fill_template, refuse_package_image_refs, set_pointer
+from cognis.core.packages.planner import (
+    adopted_document,
+    fill_template,
+    refuse_package_image_refs,
+    set_pointer,
+)
 from cognis.core.packages.references import (
     literal_foreign_purposes,
     literal_id_paths,
@@ -125,6 +131,19 @@ def _check_manifest(
             MANIFEST_FILENAME,
             "apps from Cognis Store or a project can't take over existing documents or "
             "setups: remove the adopt section (only apps that come with Cognis can adopt)",
+        )
+    if manifest.adopted and not manifest.publisher.startswith("local."):
+        report._error(
+            MANIFEST_FILENAME,
+            "only your own personal apps (publisher local.<you>) can adopt existing "
+            "documents, data, workflows and schedules: remove adopt from the resources",
+        )
+    if manifest.adopted and manifest.app and manifest.app.personal_only:
+        # personal_only hides an app's documents from everyone they are shared with;
+        # adopting must leave the person's documents exactly as they are.
+        report._error(
+            MANIFEST_FILENAME,
+            "an app that adopts existing documents can't be personal_only: remove one of them",
         )
 
     paths = _asset_paths(raw)
@@ -364,6 +383,29 @@ def _check_rich(
         report._error(resource.template, f"invalid Rich template: {_message(exc)}")
 
 
+def _check_adopted_template(
+    resource: AdoptedSpec,
+    manifest: PackageManifest,
+    files: ZipPackageFiles,
+    report: ValidationReport,
+) -> None:
+    """An adopted document's template must be a Rich payload the app can write
+    (``planner.adopted_document``). It counts toward no capability and does not make
+    the release executable: like the app's other adopted objects, its actions are the
+    owner's own."""
+    assert resource.template is not None
+    try:
+        # Setup resolves ``pkg:<name>`` to the file it saves; any file ID will do here.
+        images = {image.name: "art_" + "0" * 32 for image in manifest.images}
+        svg_icon = None
+        if (icon := manifest.icon_image) is not None:
+            _, mime_type = read_package_image(files, manifest.image(icon), icon=True)
+            svg_icon = icon if mime_type == "image/svg+xml" else None
+        adopted_document(files.read_text(resource.template), images, svg_icon)
+    except (ValueError, OSError, LookupError, TypeError, RecursionError) as exc:
+        report._error(resource.template, f"invalid Rich template: {_message(exc)}")
+
+
 _LITERAL_ID = (
     "names a document by its ID or holds a link Cognis can't check. Links in published "
     "apps must point to a document by its ID; name the app's own documents through "
@@ -413,11 +455,16 @@ def _check_literal_ids(
         if not isinstance(resource, dict):
             continue
         name = f"resource {resource.get('key')!r}"
-        for pointer in literal_id_paths(resource):
+        # An adopted object is named by its ID: that is what a personal app adopts (and only
+        # a personal app may adopt, _check_manifest). An adopted document's template is
+        # the owner's own document, which names what its owner put in it.
+        adopted = "adopt" in resource
+        named = {key: value for key, value in resource.items() if key != "adopt"}
+        for pointer in literal_id_paths(named):
             report._error(MANIFEST_FILENAME, f"{name} at /resources/{index}{pointer} {_LITERAL_ID}")
         assets = _asset_paths(resource) + [
             path
-            for path in (resource.get("template"), resource.get("labels"))
+            for path in (None if adopted else resource.get("template"), resource.get("labels"))
             if isinstance(path, str)
         ]
         labels = literal_foreign_purposes(purpose_values(resource), package_id)
@@ -503,6 +550,8 @@ def validate_archive(
                 definitions.append(definition)
         elif isinstance(resource, RichDocumentSpec):
             _check_rich(resource, manifest, files, report)
+        elif isinstance(resource, AdoptedSpec) and resource.template is not None:
+            _check_adopted_template(resource, manifest, files, report)
         elif isinstance(resource, ScheduleSpec):
             target = resource.workflow_id
             if not any(

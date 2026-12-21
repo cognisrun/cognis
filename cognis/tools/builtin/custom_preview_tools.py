@@ -398,7 +398,6 @@ async def handle_custom_preview_tool(
         document_custom_asset,
         document_custom_source,
     )
-    from cognis.core.rich_data import for_viewer
     from cognis.models.deliverable import ArtifactRevisionError
     from cognis.store.models import ArtifactRecordRow, DeliverableRow
 
@@ -501,7 +500,12 @@ async def handle_custom_preview_tool(
             state.update(status="failed", error=f"Evaluation failed: {exc}")
         else:
             # Dynamic enum choices as one list per input, as the frame receives them.
-            options = for_viewer(evaluated, shared_choices=False).action_options
+            options = {
+                action: {
+                    name: evaluated.action_choice_sets[index] for name, index in inputs.items()
+                }
+                for action, inputs in evaluated.action_choices.items()
+            }
             state["params"] = {name: evaluated.params.get(name) for name in declared["params"]}
             result = evaluated.blocks.get(path)
             if result is not None:

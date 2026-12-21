@@ -45,7 +45,7 @@ async def stage_entry(
     subject_id: str,
     anchor_id: str,
     expected_version: int | None,
-    inclusion: Literal["prepared", "included"] = "prepared",
+    inclusion: Literal["prepared", "included", "follow_up"] = "prepared",
 ) -> rows.FeedbackStagingItemRow:
     """Prepare authored versions (None), or apply an explicit item-version CAS.
 

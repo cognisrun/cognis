@@ -44,6 +44,7 @@ from cognis.core.task_queue import TaskQueue
 from cognis.core.workflow_registry import WorkflowRegistry
 from cognis.models import feedback as dto
 from cognis.models.feedback_tools import FeedbackReadArguments
+from cognis.models.task import WorkOrigin
 from cognis.models.workflow import StepDefinition, Workflow, WorkflowState, pin_effective_workflow
 from cognis.store import feedback_models as rows
 from cognis.store.database import create_engine, create_session_factory
@@ -171,12 +172,16 @@ class Harness:
         )
 
     async def thread(
-        self, source: dto.ResolvedFeedbackSource, body: str = "Please revise"
+        self,
+        source: dto.ResolvedFeedbackSource,
+        body: str = "Please revise",
+        *,
+        key: str | None = None,
     ) -> dto.FeedbackThread:
         return await self.service.threads.create(
             self.actor,
             dto.ThreadCreateRequest(
-                creation_key=uuid4().hex,
+                creation_key=key or uuid4().hex,
                 context=source.context,
                 anchor=dto.AnchorInput(
                     source_token=source.source_token,
@@ -1717,6 +1722,210 @@ async def test_library_send_of_guest_comment_leaves_nothing_ready_in_chat(
     assert [item.entry_version_id for item in ready] == [entry.entry_version_id]
 
 
+def test_rich_follow_up_contract() -> None:
+    from cognis.models.deliverable import (
+        RichPayloadValidationError,
+        normalize_required_rich_payload,
+    )
+
+    doc = {"type": "report", "blocks": [{"type": "markdown", "content": "Options"}]}
+    item = {"label": "Find more", "comment": "Find five more options."}
+    assert "follow_ups" not in normalize_required_rich_payload(doc)[0]
+    assert normalize_required_rich_payload(dict(doc, follow_ups=[item]))[0]["follow_ups"] == [item]
+    labels = Path(__file__).parents[2] / "ui/src/lib/feedback/follow-up-labels.json"
+    for pair in json.loads(labels.read_text()):
+        with pytest.raises(RichPayloadValidationError, match="follow_ups"):
+            normalize_required_rich_payload(
+                dict(doc, follow_ups=[dict(item, label=x) for x in pair])
+            )
+    for invalid in (
+        None,
+        [item, dict(item, label=" FIND MORE ")],
+        [dict(item, label=str(i)) for i in range(5)],
+        [dict(item, label="x" * 49)],
+        [dict(item, comment="x" * 501)],
+        [dict(item, comment=" ")],
+        [dict(item, block_id="product")],
+    ):
+        with pytest.raises(RichPayloadValidationError, match="follow_ups"):
+            normalize_required_rich_payload(dict(doc, follow_ups=invalid))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["viewer", "prepare", "dispatch", "revision", "race"])
+async def test_follow_up_rechecks_authority_and_head(
+    harness: Harness, change: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cognis.store.models import Conversation
+
+    h = harness
+    source = await h.source()
+    assert source.source.kind == "document"
+    thread = await h.thread(source, "Quiz me", key=f"rich-follow-up:{uuid4()}")
+    request = dto.FeedbackPreflightRequest(
+        context=source.context,
+        destination=dto.ConversationDestination(
+            kind="producer_conversation", conversation_id=h.conversation_id
+        ),
+        selection=[
+            dto.SelectedVersion(
+                entry_version_id=thread.entries[0].entry_version_id, expected_entry_version=1
+            )
+        ],
+    )
+    service = h.service.submissions
+    review = await service.preflight(h.actor, request)
+    packet = dto.SubmissionCreateRequest(
+        creation_key=uuid4().hex,
+        preflight_id=review.preflight_id,
+        manifest_hash=review.manifest_hash,
+    )
+    if change == "viewer":
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=h.app()), base_url="http://feedback.test"
+        ) as client:
+            headers = {"x-test-user": OWNER, "x-test-role": "viewer"}
+            resolved = await client.post(
+                "/api/v1/feedback/sources/resolve",
+                headers=headers,
+                json={"source": source.source.model_dump(), "context": source.context.model_dump()},
+            )
+            assert resolved.json()["capabilities"]["dispatch"] is False
+            discovery = await client.post(
+                "/api/v1/feedback/destinations",
+                headers=headers,
+                json={"subject_ids": [source.subject_id], "context": source.context.model_dump()},
+            )
+            assert discovery.json()["options"] == []
+            for path, body in (("preflights", request), ("submissions", packet)):
+                response = await client.post(
+                    f"/api/v1/feedback/{path}", headers=headers, json=body.model_dump(mode="json")
+                )
+                assert response.status_code == 403
+    elif change in ("revision", "race"):
+        newer = await h.source(data=b"New revision")
+        assert newer.source.kind == "document"
+        original, replacement = source.source.content_ref, newer.source.content_ref
+
+        async def publish() -> None:
+            async with h.factory() as db:
+                row = await db.get(ArtifactRecordRow, replacement)
+                assert row is not None
+                row.lineage_id = original
+                row.revision = 2
+                await db.commit()
+
+        if change == "race":
+            read_thread = service.threads.thread
+
+            async def concurrent(*args: Any, **kwargs: Any) -> dto.FeedbackThread:
+                result = await read_thread(*args, **kwargs)
+                await publish()
+                return result
+
+            monkeypatch.setattr(service.threads, "thread", concurrent)
+        else:
+            await publish()
+        with pytest.raises(FeedbackError, match="a newer version exists") as stale:
+            await service.preflight(h.actor, request)
+        assert stale.value.code == "source_head_changed"
+        with pytest.raises(FeedbackError) as changed:
+            await service.prepare(h.actor, packet, DispatchCommand(), standalone=True)
+        assert changed.value.code == "source_head_changed"
+    else:
+        if change == "dispatch":
+            saved = await service.prepare(h.actor, packet, DispatchCommand(), standalone=True)
+        async with h.factory() as db:
+            conversation = await db.get(Conversation, h.conversation_id)
+            assert conversation is not None
+            conversation.context_type = "agent_work"
+            await db.commit()
+        with pytest.raises(FeedbackError) as denied:
+            if change == "dispatch":
+                await service.dispatch(h.actor, saved.submission_id)
+            else:
+                await service.prepare(h.actor, packet, DispatchCommand(), standalone=True)
+        assert denied.value.code == "not_found"
+    assert not h.scheduler.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [True, False])
+async def test_follow_up_only_admits_selected_comment(harness: Harness, manual: bool) -> None:
+    h = harness
+    context = dto.ChatFeedbackContext(kind="chat", conversation_id=h.conversation_id)
+    source = await h.source(context=context)
+    options = await h.service.submissions.destinations(
+        h.actor,
+        dto.DestinationRequest(
+            context=dto.StandaloneFeedbackContext(kind="standalone"),
+            subject_ids=[source.subject_id],
+        ),
+    )
+    assert any(
+        option.available
+        and option.destination
+        and option.destination.kind == "producer_conversation"
+        and option.destination.conversation_id == h.conversation_id
+        for option in options.options
+    )
+    other = (await h.thread(source, "Unrelated note")).entries[0]
+    entry = (
+        await h.thread(source, "Find five more options.", key=f"rich-follow-up:{uuid4()}")
+    ).entries[0]
+    for selected in (other, entry):
+        staged = await h.service.threads.stage(
+            h.actor,
+            h.conversation_id,
+            selected.entry_id,
+            dto.StagingUpdateRequest(
+                expected_version=1,
+                entry_version_id=selected.entry_version_id,
+                inclusion="included" if manual or selected == other else "follow_up",
+            ),
+        )
+    tray = await h.service.threads.staging(h.actor, h.conversation_id)
+    included = {row.entry_id for row in tray.items if row.inclusion == "included"}
+    assert included == ({other.entry_id, entry.entry_id} if manual else {other.entry_id})
+    review = await h.service.submissions.preflight(
+        h.actor,
+        dto.FeedbackPreflightRequest(
+            context=context,
+            destination=dto.OriginChatDestination(
+                kind="origin_chat", conversation_id=h.conversation_id
+            ),
+            selection=[
+                dto.SelectedVersion(
+                    entry_version_id=entry.entry_version_id,
+                    expected_entry_version=1,
+                    staging_version=staged.staging_version,
+                )
+            ],
+            update_mode="follow_request",
+        ),
+    )
+    packet = await h.service.submissions.prepare(
+        h.actor,
+        dto.IncludedFeedback(
+            creation_key=uuid4().hex,
+            preflight_id=review.preflight_id,
+            manifest_hash=review.manifest_hash,
+        ),
+        DispatchCommand(client_txn_id=uuid4().hex, origin_conversation_id=h.conversation_id),
+        standalone=False,
+    )
+    receipt = await h.service.submissions.dispatch(h.actor, packet.submission_id)
+    assert receipt.delivery == "accepted"
+    assert await h.service.submissions.dispatch(h.actor, packet.submission_id) == receipt
+    (turn,) = h.scheduler.calls
+    notice = str(turn["contextual_messages"])
+    assert "Find five more options." in notice and "Unrelated note" not in notice
+    (remaining,) = (await h.service.threads.staging(h.actor, h.conversation_id)).items
+    assert (
+        remaining.entry_version_id == other.entry_version_id and remaining.inclusion == "included"
+    )
+
+
 @pytest.mark.asyncio
 async def test_chat_snapshot_is_atomic_immutable_and_replayable(harness: Harness) -> None:
     h = harness
@@ -1854,7 +2063,17 @@ async def test_chat_snapshot_is_atomic_immutable_and_replayable(harness: Harness
         request.status = "running"
         request.session_id = scope.session_id
         await db.commit()
-    await _assert_explicit_child_admission(h, scope, receipt)
+    # Work the feedback starts belongs to its document, under the commented thread.
+    expected_origin = WorkOrigin(
+        type="document", id=stored.sources[0].lineage_id, anchor=thread.thread_id
+    )
+    assert expected_origin.id is not None
+    # Work the follow-up's own turn starts sits under it too; another turn's work does not.
+    from cognis.core.feedback.child_admission import turn_feedback_origin
+
+    assert await turn_feedback_origin(h.service.agents, scope) == expected_origin
+    assert await turn_feedback_origin(h.service.agents, wrong_turn) is None
+    await _assert_explicit_child_admission(h, scope, receipt, expected_origin)
     await _assert_atomic_document_causality(h, scope, receipt, stored)
 
 
@@ -1958,7 +2177,10 @@ async def _assert_atomic_document_causality(
 
 
 async def _assert_explicit_child_admission(
-    h: Harness, scope: ExecutionScope, receipt: dto.SubmissionReceipt
+    h: Harness,
+    scope: ExecutionScope,
+    receipt: dto.SubmissionReceipt,
+    expected_origin: WorkOrigin,
 ) -> None:
     from cognis.core.feedback.child_admission import ChildTarget, prepare_child_admission
 
@@ -2058,7 +2280,9 @@ async def _assert_explicit_child_admission(
         source_session_id=scope.session_id,
         workflow_id=workflow.workflow_id,
         creation_participant=admission.task,
+        origin=admission.origin,
     )
+    assert task.origin == expected_origin
     queued = await h.service.agents.child(
         h.actor,
         receipt.submission_id,
@@ -2259,6 +2483,64 @@ async def test_shared_action_session_binds_writes_to_its_running_task(harness: H
     assert refused.value.code == "execution_changed"
     async with h.factory() as db:
         assert await db.scalar(select(func.count()).select_from(ArtifactRecordRow)) == 1
+
+
+@pytest.mark.asyncio
+async def test_running_task_step_writes_in_a_session_recovery_marked_idle(harness: Harness) -> None:
+    """Startup recovery idles an old session another replica still runs; its step may write."""
+    from cognis.core.artifact_revisions import ContentActor, write_artifact_document
+    from cognis.core.feedback.authoring import prepare_result_write
+
+    h = harness
+    session_id = uuid4().hex
+    async with h.factory() as db:
+        task = await create_task(
+            db, created_by=OWNER, agent_id=h.agent_id, title="Evidence", status="running"
+        )
+        db.add(
+            Session(
+                session_id=session_id,
+                agent_id=h.agent_id,
+                user_email=OWNER,
+                conversation_id=h.conversation_id,
+                status="idle",
+            )
+        )
+        await db.flush()
+        db.add(
+            StepRun(
+                step_run_id=uuid4().hex,
+                task_id=task.task_id,
+                step_name="evidence",
+                step_type="run",
+                agent_id=h.agent_id,
+                session_id=session_id,
+                attempt_number=task.attempt_number,
+                status="running",
+                started_at=datetime.now(UTC),
+            )
+        )
+        await db.commit()
+    actor = ContentActor(
+        user_email=OWNER,
+        agent_id=h.agent_id,
+        conversation_id=h.conversation_id,
+        session_id=session_id,
+    )
+    scope = await h.service.agents.scope(session_id, uuid4().hex)
+    saved, _ = await write_artifact_document(
+        session_factory=h.factory,
+        artifact_store=h.store,
+        actor=actor,
+        content=b"evidence",
+        filename="evidence.txt",
+        mime_type="text/plain",
+        kind="file",
+        purpose="artifact_write",
+        transaction_participant=await prepare_result_write(h.service.agents, scope),
+        source_tool_call_id=uuid4().hex,
+    )
+    assert saved.artifact_id.startswith("art_")
 
 
 @pytest.mark.asyncio

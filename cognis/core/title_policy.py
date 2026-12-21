@@ -75,15 +75,21 @@ async def publish_conversation_title_updated(
     event_bus: EventBus | None,
     *,
     conversation_id: str,
-    title: str,
+    title: str | None,
+    with_icon: bool = False,
+    icon: str | None = None,
 ) -> None:
-    """Notify live clients that a conversation title is now visible."""
+    """Notify live clients that a conversation title or icon is now visible.
+
+    With ``with_icon`` the event carries ``icon`` even when it is None, so
+    clients drop a cleared icon instead of keeping the old one.
+    """
 
     if event_bus is None:
         return
-    await event_bus.publish(
-        Event(
-            type=EventType.CONVERSATION_UPDATED,
-            data={"conversation_id": conversation_id, "title": title},
-        )
-    )
+    data: dict[str, Any] = {"conversation_id": conversation_id}
+    if title is not None:
+        data["title"] = title
+    if with_icon:
+        data["icon"] = icon
+    await event_bus.publish(Event(type=EventType.CONVERSATION_UPDATED, data=data))

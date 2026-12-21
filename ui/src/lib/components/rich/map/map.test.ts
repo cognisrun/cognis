@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { rowActionValues, type ActionDefinition } from '../actions';
 import {
-  COPY, mapKinds, pointBounds, positionedRow, searchPoints, tileUrlTemplate, toPoints, visiblePoints,
+  COPY, externalUrl, formatWeight, mapKinds, markerSize, maxWeight, pointBounds, pointByValue, popupField, positionedRow,
+  rowsForPoint, searchPoints, tileUrlTemplate, toPoints, visiblePoints,
 } from './map';
 
 const copy = COPY.en;
@@ -107,5 +108,63 @@ describe('map tiles', () => {
     expect(tileUrlTemplate(() => '')).toBe('');
     expect(tileUrlTemplate(() => 'data:image/png;base64,AAAA')).toBe('');
     expect(tileUrlTemplate(key => `https://tile.example.org/media/${key}`)).toBe('');
+  });
+});
+
+describe('map apps', () => {
+  const weighted = toPoints([
+    { id: 'a', lat: 0, lon: 0, weight: 12 }, { id: 'b', lat: 0, lon: 0, weight: 3 },
+    { id: 7, lat: 0, lon: 0 }, { id: 'c', lat: 0, lon: 0, weight: -1 }, { id: 'd', lat: 0, lon: 0, weight: '5' },
+  ], copy);
+
+  it('sizes markers by area between the bounds and keeps unweighted maps at the default', () => {
+    const max = maxWeight(weighted);
+    expect(max).toBe(12);
+    expect(weighted.map(point => point.weight)).toEqual([12, 3, null, null, null]);
+    expect(markerSize(12, max)).toBe(44);
+    // A quarter of the weight adds a quarter of the area: sqrt(20² + (44² − 20²) / 4) = 28.
+    expect(markerSize(3, max)).toBe(28);
+    expect(markerSize(null, max)).toBe(20);
+    expect(maxWeight(toPoints([{ id: 'x', lat: 0, lon: 0 }], copy))).toBeNull();
+    expect(markerSize(null, null)).toBe(22);
+  });
+
+  it('shows summed weights compactly', () => {
+    expect(formatWeight(7, 'en')).toBe('7');
+    expect(formatWeight(1250, 'en')).toBe('1.3K');
+  });
+
+  it('finds the point a param value names, also a number id given as text', () => {
+    expect(pointByValue(weighted, '7')?.row.id).toBe(7);
+    expect(pointByValue(weighted, 'b')?.row.id).toBe('b');
+    expect(pointByValue(weighted, '')).toBeNull();
+    expect(pointByValue(weighted, 'zzz')).toBeNull();
+  });
+
+  it('lists the rows of one point in query order and skips untitled rows', () => {
+    const rows = [
+      { point: 'a', title: 'Ada', subtitle: '1900' }, { point: 'b', title: 'Bo' },
+      { point: 7, title: 'Cy' }, { point: 'a', title: ' ' }, { point: 'a', title: 'Di' },
+    ];
+    expect(rowsForPoint(rows, weighted[0]).map(row => row.title)).toEqual(['Ada', 'Di']);
+    expect(rowsForPoint(rows, weighted[2]).map(row => row.title)).toEqual(['Cy']);
+  });
+
+  it('puts a long popup value below its label and cuts it at 400 characters', () => {
+    expect(popupField('Years', '1747–1947')).toEqual({ label: 'Years', value: '1747–1947', long: false });
+    expect(popupField('Notes', 'x'.repeat(32)).long).toBe(false);
+    expect(popupField('Notes', 'x'.repeat(33)).long).toBe(true);
+    expect(popupField('Notes', 'one\ntwo').long).toBe(true);
+    expect(popupField('Notes', 'y'.repeat(500)).value).toBe(`${'y'.repeat(399)}…`);
+    expect(popupField('Notes', 'z'.repeat(400)).value).toBe('z'.repeat(400));
+    // Whole characters: a character outside the BMP is never split.
+    expect(Array.from(popupField('Notes', '🌳'.repeat(401)).value)).toHaveLength(400);
+  });
+
+  it('opens only http and https addresses', () => {
+    expect(externalUrl('https://www.openstreetmap.org/?mlat=1&mlon=2')).toBe('https://www.openstreetmap.org/?mlat=1&mlon=2');
+    for (const value of ['javascript:alert(1)', 'data:text/html,x', '/relative', 'mailto:a@example.org', 'https://exa\nmple.org', 3]) {
+      expect(externalUrl(value)).toBe('');
+    }
   });
 });

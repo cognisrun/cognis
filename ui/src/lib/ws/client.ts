@@ -54,10 +54,6 @@ interface ChatV2Subscription {
   wireRegistered: boolean;
 }
 
-interface SubscribeConversationOptions {
-  replaceCursor?: boolean;
-}
-
 const initialState: WebSocketState = {
   status: 'idle',
   attempts: 0,
@@ -365,45 +361,6 @@ export class CognisWebSocketClient {
   reAuthenticate(): void {
     this.disconnect();
     this.connect();
-  }
-
-  subscribeConversation(
-    conversationId: string,
-    lastSeq = 0,
-    sessionId: string | null = null,
-    options: SubscribeConversationOptions = {}
-  ): void {
-    const previous = this.subscriptions.get(conversationId);
-    const normalizedSessionId = typeof sessionId === 'string' && sessionId.trim() ? sessionId : null;
-    const shouldReplaceCursor = options.replaceCursor === true;
-    const next: ConversationSubscription = previous && previous.sessionId === normalizedSessionId && !shouldReplaceCursor
-      ? { ...previous, lastSeq: Math.max(previous.lastSeq, lastSeq), sessionId: normalizedSessionId }
-      : { lastSeq, sessionId: normalizedSessionId };
-    this.rememberSubscription(conversationId, next);
-    if (this.authenticated) {
-      const scopeKey = `conversation:${conversationId}`;
-      const chatV2 = this.chatV2Subscriptions.get(scopeKey);
-      if (chatV2?.cursor && !chatV2.wireRegistered) {
-        this.sendRaw({ type: 'chat_v2_subscribe', scope: chatV2.scope, cursor: chatV2.cursor });
-        this.chatV2Subscriptions.set(scopeKey, {
-          ...chatV2,
-          wireRegistered: true
-        });
-      }
-      return;
-    }
-
-    this.connect();
-  }
-
-  unsubscribeConversation(conversationId: string): void {
-    const scopeKey = `conversation:${conversationId}`;
-    if (this.authenticated && this.chatV2Subscriptions.get(scopeKey)?.wireRegistered) {
-      this.sendRaw({ type: 'chat_v2_unsubscribe', scope_key: scopeKey });
-    }
-    this.chatV2Subscriptions.delete(scopeKey);
-    this.subscriptions.delete(conversationId);
-    this.discardPendingChatV2FramesForConversation(conversationId);
   }
 
   acquireChatV2(scopeOrConversation: TimelineScope | string, cursor: string): void {

@@ -4,7 +4,7 @@ export interface NativeConfiguration {
   version: 1;
   generation: string;
   server: string;
-  surface?: 'main' | 'pinned' | 'rail' | 'conversation' | 'resource';
+  surface?: 'main' | 'pinned' | 'conversation' | 'resource';
 }
 
 declare global {
@@ -36,7 +36,7 @@ export function isWorkspaceReplica(): boolean {
   return !!config?.surface && config.surface !== 'main';
 }
 
-export function postNative(type: 'snapshot' | 'route' | 'dismiss' | 'avatar' | 'appearance' | 'open-main' | 'open-window' | 'open-resource-window' | 'notification-scope' | 'notification' | 'notification-review' | 'notification-settings' | 'workspace' | 'rail' | 'panel-state' | 'save-diagnostic' | 'open-reference' | 'keep-awake', payload: unknown): boolean {
+export function postNative(type: 'snapshot' | 'route' | 'dismiss' | 'appearance' | 'top-chrome' | 'open-main' | 'open-window' | 'open-resource-window' | 'notification-scope' | 'notification' | 'notification-review' | 'notification-settings' | 'panel-state' | 'save-diagnostic' | 'open-reference' | 'keep-awake', payload: unknown): boolean {
   const config = nativeConfiguration();
   if (!config) return false;
   const handler = window.webkit?.messageHandlers?.cognis;

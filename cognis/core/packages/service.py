@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import secrets
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -23,6 +25,7 @@ import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 
 from cognis.api.package_models import (
+    AppLinkTarget,
     PackageAdoptInput,
     PackageAppInfo,
     PackageConfigurationDetail,
@@ -35,10 +38,19 @@ from cognis.api.package_models import (
     PackagePlanRequest,
     PackagePlanResult,
     PackageResourceOverview,
+    PackageStatusLine,
+    PackageStatusTone,
     PackageSummary,
     ProjectApp,
 )
 from cognis.core.packages.access import readable_configurations
+from cognis.core.packages.adoption import (
+    KIND_NAMES,
+    REFUSALS,
+    adoption_refusal,
+    adopts_in_place,
+    in_place,
+)
 from cognis.core.packages.applier import Applier, ApplyFenced, OutOfScope
 from cognis.core.packages.audiences import covering_audiences, plan_audience
 from cognis.core.packages.config_schema import (
@@ -81,6 +93,11 @@ from cognis.core.packages.planner import (
     read_failure,
 )
 from cognis.core.packages.releases import RELEASE_SOURCES, load_release, release_visible_to
+from cognis.core.packages.status_line import (
+    STATUS_LINE_MAX_CHARS,
+    fresh_status_line,
+    stored_status_line,
+)
 from cognis.core.packages.store_client import OfficialStoreClient
 from cognis.core.packages.store_ops import StoreOperations
 from cognis.core.project_access import (
@@ -97,6 +114,7 @@ from cognis.core.workflow_step_scope import (
 )
 from cognis.store.models import (
     Agent,
+    DeliverableRow,
     PackageAudienceRow,
     PackageClaimRow,
     PackageConfigurationRow,
@@ -181,6 +199,8 @@ class PackageRuntime:
     scheduler: Any = None
     notification_service: Any = None
     controller_owner_id: str | None = None
+    # Trash: an uninstall that deletes the app's data moves it there.
+    content_lifecycle: Any = None
 
 
 def _version_key(version: str) -> tuple[int, ...]:
@@ -401,7 +421,7 @@ class PackageService:
                 )
                 for resource in manifest.resources
             ],
-            permissions=_permissions({resource.kind for resource in manifest.resources}),
+            permissions=_permissions(manifest),
             configurations=configurations,
         )
 
@@ -463,9 +483,7 @@ class PackageService:
         owner_name: str | None,
     ) -> PackageConfigurationSummary:
         manifest = package.manifest if package else None
-        entry = None
-        if manifest is not None and manifest.app is not None and manifest.app.entry in ledger:
-            entry = PackageEntryRef(id=ledger[manifest.app.entry].resource_id)
+        target = self._app_link_target(row, package, ledger)
         return PackageConfigurationSummary(
             project_id=row.project_id,
             owner_email=row.owner_email,
@@ -478,15 +496,15 @@ class PackageService:
             title=row.title,
             status=row.status,
             status_detail=row.status_detail,
-            app=self._app(package),
-            icon_url=package.media_url(manifest.store.icon)
-            if package is not None and manifest is not None and manifest.store is not None
-            else None,
-            entry=entry,
+            app=target.app,
+            icon_url=target.icon_url,
+            entry=target.entry,
             badge=None,
+            status_line=fresh_status_line(row.status_line),
             updated_at=row.updated_at,
             health_status=health_status(findings),
             health_issue_count=len(findings),
+            needs_owner_approval=any(item.code == "needs_owner_approval" for item in findings),
         )
 
     async def list_configurations(
@@ -505,6 +523,7 @@ class PackageService:
         packages = await self._pinned_packages(rows)
         ledgers = await self._ledgers([row.configuration_id for row in rows])
         findings = await self._health(packages, ledgers)
+        ledgers, findings, _ = await self._as_read_by(user, rows, ledgers, findings)
         names = await self._owner_names({row.owner_email for row in rows})
         return [
             self._configuration_summary(
@@ -535,13 +554,179 @@ class PackageService:
                     )
                 )
             )
-        ledgers = await self._ledgers([row.configuration_id for row in rows])
+        ledgers, _, _ = await self._as_read_by(
+            user, rows, await self._ledgers([row.configuration_id for row in rows])
+        )
         for row, package in await self._pinned_packages(rows):
             app = package.manifest.app if package is not None else None
             entry = ledgers[row.configuration_id].get(app.entry) if app is not None else None
             if entry is not None and entry.resource_id == lineage_id:
                 return row.configuration_id
         return None
+
+    async def app_links(
+        self, user: str, *, document_ids: Collection[str], configuration_ids: Collection[str]
+    ) -> tuple[dict[str, AppLinkTarget], dict[str, AppLinkTarget]]:
+        """The apps ``user`` can read that links name, without health checks.
+
+        Returns the app of each document (a lineage ID of a document a readable
+        configuration owns) and each readable configuration among ``configuration_ids``.
+        A document owned by several readable configurations names the newest one.
+        """
+        holding = sa.select(PackageLedgerRow.configuration_id).where(
+            PackageLedgerRow.kind == "rich_document",
+            PackageLedgerRow.resource_id.in_(list(document_ids)),
+        )
+        async with self.factory() as db:
+            rows = list(
+                await db.scalars(
+                    readable_configurations(user).where(
+                        sa.or_(
+                            PackageConfigurationRow.configuration_id.in_(holding),
+                            PackageConfigurationRow.configuration_id.in_(list(configuration_ids)),
+                        )
+                    )
+                )
+            )
+        ledgers, _, _ = await self._as_read_by(
+            user, rows, await self._ledgers([row.configuration_id for row in rows])
+        )
+        by_document: dict[str, AppLinkTarget] = {}
+        by_configuration: dict[str, AppLinkTarget] = {}
+        for row, package in await self._pinned_packages(rows):
+            ledger = ledgers[row.configuration_id]
+            target = self._app_link_target(row, package, ledger)
+            by_configuration[row.configuration_id] = target
+            for item in ledger.values():
+                if item.kind == "rich_document" and item.resource_id in document_ids:
+                    by_document.setdefault(item.resource_id, target)
+        return by_document, {
+            key: value for key, value in by_configuration.items() if key in configuration_ids
+        }
+
+    def _app_link_target(
+        self,
+        row: PackageConfigurationRow,
+        package: LoadedPackage | None,
+        ledger: dict[str, PackageLedgerRow],
+    ) -> AppLinkTarget:
+        manifest = package.manifest if package else None
+        entry = None
+        if manifest is not None and manifest.app is not None and manifest.app.entry in ledger:
+            entry = PackageEntryRef(id=ledger[manifest.app.entry].resource_id)
+        return AppLinkTarget(
+            configuration_id=row.configuration_id,
+            package_id=row.package_id,
+            title=row.title,
+            app=self._app(package),
+            icon_url=package.media_url(manifest.store.icon)
+            if package is not None and manifest is not None and manifest.store is not None
+            else None,
+            entry=entry,
+        )
+
+    async def public_app_of_document(
+        self, lineage_id: str
+    ) -> tuple[PackageConfigurationRow, LoadedPackage] | None:
+        """The live app configuration that owns a document, for an unauthenticated link preview.
+
+        There is no reader: callers may disclose only public package facts (its
+        name and store icon), never the configuration's own title or values.
+        """
+        holding = sa.select(PackageLedgerRow.configuration_id).where(
+            PackageLedgerRow.kind == "rich_document", PackageLedgerRow.resource_id == lineage_id
+        )
+        async with self.factory() as db:
+            row = await db.scalar(
+                sa.select(PackageConfigurationRow)
+                .where(
+                    PackageConfigurationRow.configuration_id.in_(holding),
+                    PackageConfigurationRow.status != "removed",
+                )
+                .order_by(PackageConfigurationRow.updated_at.desc())
+                .limit(1)
+            )
+            release = (
+                await db.get(PackageVersionRow, (row.package_id, row.package_version))
+                if row is not None
+                else None
+            )
+        if row is None:
+            return None
+        # An instance release only everyone may see has public facts: the name of a
+        # private or shared one is its publisher's (a personal app's, its document's title).
+        if (
+            release is not None
+            and release.source == "instance"
+            and release.visibility != "everyone"
+        ):
+            return None
+        package = (await self._pinned_packages([row]))[0][1]
+        return (row, package) if package is not None and package.manifest.app else None
+
+    async def _as_read_by(
+        self,
+        user: str,
+        rows: list[PackageConfigurationRow],
+        ledgers: dict[str, dict[str, PackageLedgerRow]],
+        findings: dict[str, list[Finding]] | None = None,
+    ) -> tuple[
+        dict[str, dict[str, PackageLedgerRow]],
+        dict[str, list[Finding]],
+        dict[tuple[str, str], Any],
+    ]:
+        """The ledgers (and health findings) of setups as ``user`` may see them, and the
+        exact revision of each adopted document or file they were found to read, by
+        configuration and resource key (name it from that revision, not a newer one).
+
+        Reading a project app does not make its owner's objects readable: another member
+        sees an adopted document or data file only while they may read it themselves (the
+        Library's own rule), and no adopted workflow or schedule (those stay the owner's,
+        ID and name).
+        """
+        from cognis.store.document_people import person_may_read_document
+        from cognis.store.queries import get_artifact_lineage_head, get_deliverable_lineage_head
+
+        hidden: dict[str, set[str]] = {}
+        seen: dict[tuple[str, str], Any] = {}
+        adopted = [
+            (row, item)
+            for row in rows
+            if row.owner_email != user
+            for item in ledgers.get(row.configuration_id, {}).values()
+            if in_place(item.detail)
+        ]
+        if adopted:
+            async with self.factory() as db:
+                for row, item in adopted:
+                    head: Any = None
+                    if item.kind == "rich_document":
+                        head = await get_deliverable_lineage_head(db, item.resource_id)
+                    elif item.kind == "data_artifact":
+                        head = await get_artifact_lineage_head(db, item.resource_id)
+                    if head is None or not await person_may_read_document(db, head, user):
+                        hidden.setdefault(row.configuration_id, set()).add(item.resource_key)
+                    else:
+                        seen[(row.configuration_id, item.resource_key)] = head
+        return (
+            {
+                key: {
+                    name: item
+                    for name, item in ledger.items()
+                    if name not in hidden.get(key, set())
+                }
+                for key, ledger in ledgers.items()
+            },
+            {
+                key: [
+                    item
+                    for item in items
+                    if item.resource_key is None or item.resource_key not in hidden.get(key, set())
+                ]
+                for key, items in (findings or {}).items()
+            },
+            seen,
+        )
 
     async def _owner_names(self, emails: set[str]) -> dict[str, str]:
         """The names of the accounts that own configurations; an account without one is left out."""
@@ -584,15 +769,25 @@ class PackageService:
         if row is None:
             raise PackageError(404, "configuration_not_found", "This setup could not be found.")
         package = (await self._pinned_packages([row]))[0][1]
-        ledger = await self._ledger(configuration_id)
-        findings = (await self._health([(row, package)], {configuration_id: ledger}))[
-            configuration_id
-        ]
+        full = {configuration_id: await self._ledger(configuration_id)}
+        ledgers, every, seen = await self._as_read_by(
+            user, [row], full, await self._health([(row, package)], full)
+        )
+        ledger, findings = ledgers[configuration_id], every[configuration_id]
         if row.owner_email != user:
             findings = await self._readable_tasks_only(user, findings)
         owner_name = (await self._owner_names({row.owner_email})).get(row.owner_email)
         summary = self._configuration_summary(user, row, package, ledger, findings, owner_name)
         titles, live = await self._resource_titles(row.owner_email, package, ledger)
+        for (_, key), head in seen.items():
+            # Named only from the revision the reader was found to read, never the
+            # owner's current one (not even when that revision's content can't be read).
+            if isinstance(head, DeliverableRow):
+                name = await document_title(head, self.runtime.artifact_store) or head.title
+            else:
+                name = head.filename
+            titles[key] = name or KIND_NAMES[ledger[key].kind]
+            live.add(key)
         fields = summary.model_dump()
         if summary.entry is not None and package is not None and package.manifest.app is not None:
             # A document that is gone has no title; health reports it as missing.
@@ -762,6 +957,9 @@ class PackageService:
             head = await reader.deliverable_head(lineage)
             if head is not None and (title := await document_title(head, reader.store)):
                 names[("rich_document", lineage)] = title
+        for row in ledger.values():
+            if row.kind == "data_artifact" and (data := await reader.artifact(row.resource_id)):
+                names[("data_artifact", row.resource_id)] = data.filename
         declared = {
             resource.key: getattr(resource, "title", None)
             for resource in (package.manifest.resources if package else [])
@@ -944,6 +1142,10 @@ class PackageService:
             )
         if request.action == "remove" and configuration is None:
             raise PackageError(422, "invalid_request", "Choose the setup you want to remove.")
+        if request.trash_data and request.action != "remove":
+            raise PackageError(
+                422, "invalid_request", "Only removing an app can move its data to Trash."
+            )
         if request.action != "adopt" and request.adopt is not None and request.adopt.inputs():
             raise PackageError(
                 422,
@@ -967,6 +1169,26 @@ class PackageService:
             catalogs = await asyncio.to_thread(package_catalogs, package.manifest, package.files)
             if catalogs is not None and catalogs.offered:
                 setup_language = await self._setup_language(configuration, ledger, catalogs)
+        adopt_in_place = False
+        if package.manifest.adopted and request.action != "remove":
+            async with self.factory() as db:
+                refusal = (
+                    await adoption_refusal(
+                        db,
+                        owner=owner,
+                        package_id=request.package_id,
+                        version=package_version,
+                        audience_id=audience.audience_id if audience else None,
+                        agent_id=created_by_agent_id,
+                    )
+                    if release is not None
+                    else "not_personal"
+                )
+            if refusal == "agent_not_owners":
+                raise PackageError(403, "forbidden", REFUSALS[refusal])
+            if refusal is not None:
+                raise PackageError(422, "adopt_unsupported", REFUSALS[refusal])
+            adopt_in_place = True
         planner = Planner(
             session_factory=self.factory,
             artifact_store=self.runtime.artifact_store,
@@ -983,7 +1205,10 @@ class PackageService:
                 project_id=project_id,
                 release_executable=release.executable if release is not None else None,
                 setup_language=setup_language,
+                adopt_in_place=adopt_in_place,
+                trash_data=request.trash_data,
             ),
+            lifecycle=self.runtime.content_lifecycle,
         )
         try:
             config, operations = await self._planned(
@@ -1145,7 +1370,7 @@ class PackageService:
         agents = {
             agent
             for op in plan.operations
-            if op["action"] not in {"delete", "noop", "kept"}
+            if op["action"] not in {"delete", "noop", "kept", "trash"}
             for agent in (
                 op["payload"].get("agent_id"),
                 op["payload"].get("execution_agent"),
@@ -1252,6 +1477,36 @@ class PackageService:
             raise PackageError(409, "plan_not_pending", "These changes can no longer be discarded.")
         return self._plan_model(await self._owned_plan(owner, plan_id))
 
+    async def set_status_line(
+        self, owner: str, configuration_id: str, text: str, tone: PackageStatusTone = "neutral"
+    ) -> PackageStatusLine:
+        """Publish the setup's one status line for the dashboard.
+
+        It is state like data, not a change of the app: the setup's ``updated_at`` and
+        ledger stay as they are. Only the owner may set it.
+        """
+        line = " ".join(text.split())
+        if not 1 <= len(line) <= STATUS_LINE_MAX_CHARS or "<" in line or ">" in line:
+            raise PackageError(
+                422,
+                "invalid_status_line",
+                f"A status line is plain text of 1 to {STATUS_LINE_MAX_CHARS} characters.",
+            )
+        row = await self._configuration(owner, configuration_id)
+        if row.status == "removed":
+            raise PackageError(404, "configuration_not_found", "This setup could not be found.")
+        stored = stored_status_line(line, tone, _now())
+        async with self.factory() as db:
+            await db.execute(
+                sa.update(PackageConfigurationRow)
+                .where(PackageConfigurationRow.configuration_id == configuration_id)
+                .values(status_line=stored)
+            )
+            await db.commit()
+        saved = fresh_status_line(stored)
+        assert saved is not None
+        return saved
+
     # -- apply --------------------------------------------------------------------------
 
     async def apply_plan(
@@ -1283,6 +1538,13 @@ class PackageService:
             raise PackageError(
                 409, "plan_stale", "These are not the changes you reviewed. Review them again."
             )
+        if agent_id is not None and adopts_in_place(plan.operations):
+            # Only the owner, or one of the owner's own agents, adopts their objects; the
+            # claim checks this again with the release rules under the package fence.
+            async with self.factory() as db:
+                agent = await db.get(Agent, agent_id)
+            if agent is None or agent.owner_email != owner:
+                raise PackageError(403, "forbidden", REFUSALS["agent_not_owners"])
         if plan.project_id is not None:
             # The owner's role can change between review and apply.
             await self._require_project_member(owner, plan.project_id)
@@ -1308,6 +1570,9 @@ class PackageService:
                 & set(widget_values(package.manifest.config_schema, plan.config, "artifact"))
             ),
             package_files=package.files,
+            # The claim rechecked that the release may adopt in place (``_check_adoption``).
+            in_place=adopts_in_place(plan.operations),
+            adopted={spec.key: (spec.kind, spec.adopt) for spec in package.manifest.adopted},
         )
         try:
             stale = await applier.stale_operations(ledger_version)
@@ -1400,6 +1665,7 @@ class PackageService:
                         "Something changed since your review. Review the changes again before continuing.",
                     )
             await self._check_release_binding(db, current)
+            await self._check_adoption(db, current, applied_by_agent_id)
             await self._check_tasks_running(db, current)
             claimed = await db.execute(
                 sa.update(PackagePlanRow)
@@ -1538,6 +1804,33 @@ class PackageService:
             raise stale
 
     @staticmethod
+    async def _check_adoption(db: Any, plan: PackagePlanRow, agent_id: str | None) -> None:
+        """Recheck under the package fence that a plan adopting objects in place still may.
+
+        The release must still be owner-only and the owner's own, and the caller the
+        owner or the owner's own agent (``adoption.adoption_refusal``); each object is
+        checked again when it is recorded. Removal never adopts and is never refused.
+        """
+        if plan.action == "remove" or not adopts_in_place(plan.operations):
+            return
+        refusal = (
+            await adoption_refusal(
+                db,
+                owner=plan.owner_email,
+                package_id=plan.package_id,
+                version=plan.package_version,
+                audience_id=plan.audience_id,
+                agent_id=agent_id,
+            )
+            if plan.release_digest is not None
+            else "not_personal"
+        )
+        if refusal == "agent_not_owners":
+            raise PackageError(403, "forbidden", REFUSALS[refusal])
+        if refusal is not None:
+            raise PackageError(409, "plan_stale", REFUSALS[refusal])
+
+    @staticmethod
     async def _check_tasks_running(db: Any, plan: PackagePlanRow) -> None:
         """Refuse an upgrade or remove while work started from the setup's schedules runs.
 
@@ -1552,14 +1845,18 @@ class PackageService:
             return
         if plan.action != "remove" and plan.package_version == configuration.package_version:
             return
-        schedule_ids = list(
-            await db.scalars(
-                sa.select(PackageLedgerRow.resource_id).where(
+        # A schedule the setup adopted in place runs on as before: the plan never changes
+        # it, so its work does not hold the plan back.
+        schedule_ids = [
+            resource_id
+            for resource_id, detail in await db.execute(
+                sa.select(PackageLedgerRow.resource_id, PackageLedgerRow.detail).where(
                     PackageLedgerRow.configuration_id == plan.configuration_id,
                     PackageLedgerRow.kind == "schedule",
                 )
             )
-        )
+            if not in_place(detail)
+        ]
         if not schedule_ids:
             return
         # One statement, so one snapshot: a claimed fire that turns into its task
@@ -1854,14 +2151,43 @@ _PERMISSION_LINES = {
 def _failure_text(exc: Exception) -> tuple[str, str]:
     """The code and message of a failed apply that people read.
 
-    Only text the package wrote; an unexpected error is named by its class, never by
-    its text, which can carry data (SQL engine, storage and library messages).
+    Rich diagnostics and user-defined path segments can quote private data.
     """
+    from cognis.models.deliverable import RichPayloadValidationError
+
     if isinstance(exc, PackageFailure | PackageError):
         return exc.code, exc.message[:500]
+    if isinstance(exc, RichPayloadValidationError):
+        messages = {
+            "rich_binding_failed": "could not evaluate a data binding",
+            "rich_options_failed": "could not load the choices for a parameter",
+            "rich_source_unavailable": "cannot access a data source",
+            "rich_media_not_accessible": "cannot access a media file",
+            "invalid_rich_action_target": "refers to an unavailable action workflow",
+        }
+        code = exc.reason if exc.reason in messages else "invalid_rich_document"
+        message = messages.get(code, "failed validation")
+        # Keep only structural locations, never arbitrary keys or evaluator text.
+        match = re.match(
+            r"\$(?:\.(?:pages|blocks|items|children|columns|params|data_sources|actions|"
+            r"metadata|viewer_identity|icon|media|ref|layout|title|type|query|rows)\b"
+            r"|\[[0-9]{1,5}\])*",
+            exc.path[:160],
+        )
+        where = f" at {match[0]}" if match and match[0] != "$" else ""
+        return code, f"The app's document {message}{where}."
     return "unexpected_error", "Something went wrong while saving the changes."
 
 
-def _permissions(kinds: set[str]) -> list[str]:
+def _permissions(manifest: Any) -> list[str]:
     """What applying a package can do, one plain line per kind of resource it manages."""
-    return [line for kind, line in _PERMISSION_LINES.items() if kind in kinds]
+    kinds = {resource.kind for resource in manifest.managed}
+    return [line for kind, line in _PERMISSION_LINES.items() if kind in kinds] + (
+        [
+            "Adopts documents, data, workflows and schedules you already have. It never "
+            "copies or deletes them, and changes only a document it keeps a template of, "
+            "through a plan you approve."
+        ]
+        if manifest.adopted
+        else []
+    )

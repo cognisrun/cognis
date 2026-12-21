@@ -63,6 +63,7 @@ class CustomBlock(Definition):
     """One sandboxed custom view and everything it may read or invoke."""
 
     type: Literal["custom"]
+    retain: bool = Field(default=False, strict=True)
     title: str = Field(
         min_length=1,
         max_length=120,

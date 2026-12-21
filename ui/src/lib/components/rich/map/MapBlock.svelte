@@ -21,10 +21,12 @@
   import ProfileAction from '../genealogy/ProfileAction.svelte';
   import ActionControl from '../ActionControl.svelte';
   import {
-    located, mapCopy, mapKinds, photoUrl, pointBounds, positionedRow, rowsOf, searchPoints, tileUrlTemplate, toPoints,
-    visiblePoints, type MapKind, type MapPoint, type Row,
+    clusterSize, formatWeight, located, mapCopy, mapLanguage, mapKinds, markerSize, maxWeight, photoUrl, pointBounds, pointByValue,
+    positionedRow, rowsForPoint, rowsOf, searchPoints, tileUrlTemplate, toPoints, visiblePoints,
+    type MapKind, type MapPoint, type PopupLink, type PopupSpec, type Row,
   } from './map';
   import { loadMapIcons } from './map-icons';
+  import MapPopup from './MapPopup.svelte';
 
   let { block, mediaUrlFor }: { block: RichBlock; mediaUrlFor: RichMediaUrlFor } = $props();
   const live = getLiveContext();
@@ -40,7 +42,12 @@
   const shown = $derived(visiblePoints(points, hidden));
   const missing = $derived(points.filter(point => !located(point)).length);
   const title = $derived(blockTitle(block) || copy.map);
-  const link = $derived(block.link && typeof block.link === 'object' ? block.link as { param?: string; value?: string; label?: string } : null);
+  const link = $derived(block.link && typeof block.link === 'object' ? block.link as PopupLink : null);
+  const popup = $derived(block.popup && typeof block.popup === 'object' ? block.popup as PopupSpec : null);
+  const pointRows = $derived(rowsOf(block.point_rows));
+  const selectParam = $derived(typeof block.select_param === 'string' ? block.select_param : '');
+  const heaviest = $derived(maxWeight(points));
+  const language = $derived(mapLanguage(viewer?.language()));
   const pointActions = $derived(Array.isArray(block.point_actions) ? block.point_actions as TableRowAction[] : []);
   const addAction = $derived(block.add_action && typeof block.add_action === 'object' ? block.add_action as TableRowAction : null);
   const moveAction = $derived(block.move_action && typeof block.move_action === 'object' ? block.move_action as TableRowAction : null);
@@ -51,8 +58,16 @@
   const tiles = $derived(viewer?.mapTileUrl
     || tileUrlTemplate(key => viewer?.mediaRoute(key, viewer.revision() || undefined) ?? ''));
 
-  let selectedId = $state('');
+  // With `select_param` the param owns the selection, so a list, a deep link or Back can set it;
+  // without one the map keeps it. `popupOpen` is only whether its popup shows.
+  let localId = $state('');
+  const paramValue = $derived(selectParam ? $liveState?.params[selectParam] : undefined);
+  const paramPoint = $derived(selectParam ? pointByValue(points, paramValue) : null);
+  const selectedId = $derived(paramPoint?.id ?? localId);
+  let popupOpen = $state(false);
   const selected = $derived(points.find(point => point.id === selectedId) ?? null);
+  const shownPopup = $derived(popupOpen ? selected : null);
+  const selectedRows = $derived(selected && popup?.list ? rowsForPoint(pointRows, selected) : []);
   let query = $state('');
   let searchOpen = $state(false);
   const matches = $derived(searchPoints(points, kinds, query));
@@ -101,19 +116,32 @@
     if (ready && tileLayer && url) tileLayer.setUrl(url);
   });
 
-  function markerHtml(kind: MapKind | undefined, active: boolean): string {
+  function markerHtml(kind: MapKind | undefined, active: boolean, size: number | null = null): string {
     const hue = kind ? `rgb(var(--chart-hue-${kind.color}))` : 'var(--rich-muted)';
     const glyph = kind?.icon ? iconHtml[kind.icon] ?? '' : '';
-    return `<span class="rich-map-marker${active ? ' active' : ''}${glyph ? ' has-icon' : ''}" style="--marker:${hue}">${glyph}</span>`;
+    const sized = size === null ? '' : `;--marker-size:${size}px`;
+    return `<span class="rich-map-marker${active ? ' active' : ''}${glyph ? ' has-icon' : ''}${size === null ? '' : ' weighted'}" style="--marker:${hue}${sized}">${glyph}</span>`;
   }
   function pointIcon(point: MapPoint, active: boolean): Leaflet.DivIcon {
-    return L!.divIcon({ html: markerHtml(kindOf.get(point.kind), active), className: 'rich-map-pin', iconSize: [28, 28], iconAnchor: [14, 14] });
+    if (heaviest === null) {
+      return L!.divIcon({ html: markerHtml(kindOf.get(point.kind), active), className: 'rich-map-pin', iconSize: [28, 28], iconAnchor: [14, 14] });
+    }
+    const size = markerSize(point.weight, heaviest);
+    const box = size + 6;
+    return L!.divIcon({
+      html: markerHtml(kindOf.get(point.kind), active, size), className: 'rich-map-pin', iconSize: [box, box], iconAnchor: [box / 2, box / 2],
+    });
   }
+  // Weights of the drawn markers, which a cluster sums.
+  let weights = new WeakMap<Leaflet.Marker, number>();
   function clusterIcon(cluster: Leaflet.MarkerCluster): Leaflet.DivIcon {
     const count = cluster.getChildCount();
-    const size = count < 10 ? 34 : count < 100 ? 40 : 48;
+    const weight = heaviest === null ? null
+      : cluster.getAllChildMarkers().reduce((sum, marker) => sum + (weights.get(marker) ?? 0), 0);
+    const size = clusterSize(count, weight);
+    const label = weight === null ? String(count) : formatWeight(weight, language);
     return L!.divIcon({
-      html: `<span class="rich-map-cluster" aria-hidden="true">${count}</span>`, className: 'rich-map-pin',
+      html: `<span class="rich-map-cluster" aria-hidden="true">${label}</span>`, className: 'rich-map-pin',
       iconSize: [size, size],
     });
   }
@@ -128,6 +156,7 @@
     if (!L || !map || !layer) return;
     layer.clearLayers();
     markers = new Map();
+    weights = new WeakMap();
     const active = untrack(() => selectedId);
     for (const point of shown) {
       // A moved point stays where its row says until the run's data refresh arrives.
@@ -136,12 +165,13 @@
       marker.on('click', () => select(point.id));
       marker.on('add', () => labelMarker(marker, point.label));
       markers.set(point.id, marker);
+      weights.set(marker, point.weight ?? 0);
       layer.addLayer(marker);
     }
   }
   $effect(() => {
     // Rebuild whenever what is drawn changes.
-    void [shown, iconHtml, movingId, kindOf, ready];
+    void [shown, iconHtml, movingId, kindOf, ready, heaviest];
     rebuild();
   });
   let highlighted = '';
@@ -181,32 +211,111 @@
 
   // Escape ends a mode or closes the detail card only while no dialog opened from it is on top.
   let overlaysBelow = 0;
+  /** The param value of the point the map last showed, so a value set elsewhere is shown once. */
+  let shownValue: unknown = undefined;
+  /** A selection a phone sheet set from inside itself: shown on the map without reopening the sheet. */
+  let quietValue: unknown = undefined;
+  function setSelection(point: MapPoint) {
+    overlaysBelow = get(overlayStack).length;
+    localId = point.id;
+    popupOpen = true;
+    if (!selectParam) return;
+    const target = linkTarget($liveState, selectParam, point.row.id, textLink);
+    if (target === null) return;
+    shownValue = target;
+    if ($liveState?.params[selectParam] !== target) live?.change(selectParam, target);
+  }
   function select(id: string) {
     if (addMode || movingId) return;
-    overlaysBelow = get(overlayStack).length;
-    selectedId = id;
+    const point = points.find(item => item.id === id);
+    if (point) setSelection(point);
   }
   function close() {
-    selectedId = '';
+    popupOpen = false;
+    localId = '';
+    // Clearing the param ends the selection; an enum without an empty option keeps its value
+    // and its highlight, and only the card closes.
+    if (!selectParam || !paramPoint) return;
+    const empty = $liveState?.definitions[selectParam]?.type === 'enum' ? linkTarget($liveState, selectParam, '') : '';
+    if (empty !== null) { shownValue = empty; live?.change(selectParam, empty); }
   }
-  function choose(point: MapPoint) {
-    query = ''; searchOpen = false;
-    overlaysBelow = get(overlayStack).length;
-    if (hidden.has(point.kind)) { const next = new Set(hidden); next.delete(point.kind); hidden = next; }
-    selectedId = point.id;
+  function reveal(point: MapPoint, centre: boolean) {
     void tick().then(() => {
       const marker = markers.get(point.id);
       if (!marker || !layer || !map) return;
       const cluster = layer as Leaflet.MarkerClusterGroup;
-      if (typeof cluster.zoomToShowLayer === 'function') cluster.zoomToShowLayer(marker, () => marker.getElement()?.focus());
-      else map.setView(marker.getLatLng(), Math.max(map.getZoom(), 14));
+      const done = () => {
+        if (centre) map?.panTo(marker.getLatLng(), { animate: false });
+        marker.getElement()?.focus({ preventScroll: true });
+      };
+      if (centre) map.setView(marker.getLatLng(), Math.max(map.getZoom(), 10), { animate: false });
+      if (typeof cluster.zoomToShowLayer === 'function') cluster.zoomToShowLayer(marker, done);
+      else { map.setView(marker.getLatLng(), Math.max(map.getZoom(), 14)); done(); }
     });
+  }
+  function choose(point: MapPoint) {
+    query = ''; searchOpen = false;
+    if (hidden.has(point.kind)) { const next = new Set(hidden); next.delete(point.kind); hidden = next; }
+    setSelection(point);
+    reveal(point, false);
+  }
+  // A selection set elsewhere (a list, a deep link, Back) highlights, centres and opens its point.
+  $effect(() => {
+    const value = paramValue;
+    const point = paramPoint;
+    // A suppression belongs to one param transition: any other value ends it.
+    if (untrack(() => quietValue) !== value) quietValue = undefined;
+    if (!ready || !selectParam || value === shownValue) return;
+    if (!point) {
+      // A cleared or unknown value ends the selection. Rows still loading may name an unknown
+      // value later, so only a cleared one counts as shown.
+      popupOpen = false;
+      localId = '';
+      if (value === '' || value === undefined || value === null) shownValue = value;
+      return;
+    }
+    shownValue = value;
+    untrack(() => {
+      if (hidden.has(point.kind)) { const next = new Set(hidden); next.delete(point.kind); hidden = next; }
+      overlaysBelow = get(overlayStack).length;
+      // A hidden copy of the map (an inactive retained page) never opens a sheet over the page shown.
+      const quiet = quietValue === value;
+      quietValue = undefined;
+      popupOpen = !quiet && !!wrapper?.getClientRects().length;
+      // The view fits the data first, so the centring is not undone by the initial fit.
+      fitted = true;
+      if (located(point)) reveal(point, true);
+    });
+  });
+  /** Whether a popup link can set its param from this row. */
+  function usable(target: PopupLink, row: Row): boolean {
+    return linkTarget($liveState, target.param, row[target.value], textLink) !== null;
+  }
+  /**
+   * Follow a link from the popup: open its page with the param in one history entry, or set the
+   * param. A phone sheet closes first, so it never stays modal over what the link shows.
+   */
+  function follow(target: PopupLink, row: Row) {
+    const value = linkTarget($liveState, target.param, row[target.value], textLink);
+    if (value === null) return;
+    if (target.param === selectParam && $isCompactViewport) quietValue = value;
+    leave();
+    if (target.page && viewer?.openPage) viewer.openPage(target.page, { [target.param]: value });
+    else live?.change(target.param, value);
+    // Param changes apply synchronously. A refused change leaves the param as it was, so the
+    // suppression ends; an accepted one keeps it until its point arrives with the reloaded rows.
+    const param = selectParam;
+    void tick().then(() => { if ($liveState?.params[param] !== value) quietValue = undefined; });
+  }
+  /** A phone sheet closes before anything inside it leaves the map, also an external link. */
+  function leave() {
+    if ($isCompactViewport) popupOpen = false;
   }
   function toggleKind(value: string) {
     const next = new Set(hidden);
     if (next.has(value)) next.delete(value); else next.add(value);
     hidden = next;
-    if (selected && next.has(selected.kind)) close();
+    if (shownPopup && next.has(shownPopup.kind)) close();
   }
   // A text param link takes any string or number, including '' to clear the param.
   const textLink = (value: unknown) => typeof value === 'string' || typeof value === 'number';
@@ -258,7 +367,7 @@
   function keydown(event: KeyboardEvent) {
     if (event.key !== 'Escape' || get(overlayStack).length > overlaysBelow) return;
     if (addMode || (movingId && !pending)) { event.preventDefault(); cancelModes(); }
-    else if (selectedId && !$isCompactViewport) { event.preventDefault(); close(); }
+    else if (shownPopup && !$isCompactViewport) { event.preventDefault(); close(); }
   }
 
   function measure() {
@@ -377,9 +486,9 @@
         <Button variant="secondary" size="sm" onclick={cancelModes}>{copy.cancel}</Button>
       </div>
     {/if}
-    {#if selected && !$isCompactViewport}
-      <div class="map-details-card" role="dialog" aria-label={selected.label}>
-        {@render details(selected)}
+    {#if shownPopup && !$isCompactViewport}
+      <div class="map-details-card" role="dialog" aria-label={shownPopup.label}>
+        {@render details(shownPopup)}
       </div>
     {/if}
   </div>
@@ -394,9 +503,9 @@
   </div>
 </section>
 
-{#if selected && $isCompactViewport}
-  <Sheet open label={selected.label} onClose={close} side="bottom" maxHeight="70dvh">
-    {#snippet children()}{@render details(selected)}{/snippet}
+{#if shownPopup && $isCompactViewport}
+  <Sheet open label={shownPopup.label} onClose={close} side="bottom" maxHeight="70dvh">
+    {#snippet children()}{@render details(shownPopup)}{/snippet}
   </Sheet>
 {/if}
 
@@ -419,14 +528,16 @@
       </div>
       {#if !$isCompactViewport}<Button variant="ghost" size="icon" aria-label={copy.close} title={copy.close} onclick={close}><X size={16} aria-hidden="true" /></Button>{/if}
     </div>
+    {#if popup}
+      <MapPopup {point} spec={popup} rows={point.id === selected?.id ? selectedRows : []} loading={status === 'loading'}
+        {copy} {mediaUrlFor} {usable} {follow} {leave} />
+    {/if}
     {#if photo}<img class="map-details-photo" src={photo} alt={point.label} loading="lazy" />{/if}
     {#if point.detail}<p class="map-details-text">{point.detail}</p>{/if}
     <div class="map-details-actions">
-      {#if link?.param && link.value}
-        {@const target = linkTarget($liveState, link.param, point.row[link.value], textLink)}
-        {#if target !== null}
-          <Button variant="primary" size="sm" onclick={() => live?.change(link.param ?? '', target)}>{link.label || copy.open}</Button>
-        {/if}
+      {#if link?.param && link.value && usable(link, point.row)}
+        {@const target = link}
+        <Button variant="primary" size="sm" onclick={() => follow(target, point.row)}>{link.label || copy.open}</Button>
       {/if}
       {#if canRun(moveAction) && located(point) && rowActionVisible(moveAction, point.row)}
         <Button class="gap-1.5" variant="secondary" size="sm" onclick={() => startMove(point)}><Move size={16} aria-hidden="true" /><span>{moveAction.label ?? copy.move}</span></Button>
@@ -472,7 +583,8 @@
     display: inline-grid; flex: none; place-items: center; width: .95rem; height: .95rem; border: 2px solid var(--marker); border-radius: 50%;
     background: var(--marker); color: white;
   }
-  .map-frame { position: relative; overflow: hidden; border: 1px solid var(--rich-line); border-radius: var(--rich-radius-lg, .75rem); background: var(--rich-surface-wash); }
+  /* isolation keeps the controls' z-index inside the frame, so the phone sheet (z-index 80) covers them. */
+  .map-frame { position: relative; isolation: isolate; overflow: hidden; border: 1px solid var(--rich-line); border-radius: var(--rich-radius-lg, .75rem); background: var(--rich-surface-wash); }
   .map-canvas { position: absolute; inset: 0; z-index: 0; background: var(--rich-surface-wash); font: inherit; }
   .map-canvas.adding, .map-canvas.adding :global(.leaflet-interactive) { cursor: crosshair; }
   .map-message {
@@ -504,6 +616,7 @@
     border-radius: 50%; background: var(--marker); color: white; box-shadow: 0 0 0 1px color-mix(in srgb, var(--rich-text) 30%, transparent);
   }
   .map-canvas :global(.rich-map-marker.has-icon) { width: 26px; height: 26px; margin: 1px; }
+  .map-canvas :global(.rich-map-marker.weighted) { width: var(--marker-size); height: var(--marker-size); margin: 3px; }
   .map-canvas :global(.rich-map-marker.active) { outline: 3px solid var(--rich-accent); outline-offset: 1px; }
   .map-canvas :global(.rich-map-pin:focus-visible) { outline: 2px solid var(--rich-accent); outline-offset: 2px; border-radius: 50%; }
   .map-canvas :global(.rich-map-cluster) {

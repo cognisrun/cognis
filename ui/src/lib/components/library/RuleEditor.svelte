@@ -219,7 +219,7 @@
             onchange={(unit) => setRevisions({ keep_all_younger_than: duration(durationPart(action.type === 'trash_revisions' ? action.keep_all_younger_than : null, 'amount'), unit) })} />
         </div>
         <p class="text-xs text-secondary">
-          The current revision always stays.
+          The current and the first revision always stay.
           {#if action.timezone}Days, weeks and months count in {action.timezone}.{:else if instance}Days, weeks and months count in UTC.{/if}
         </p>
       {:else if action.type === 'expire_temporary'}

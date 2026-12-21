@@ -1,0 +1,583 @@
+{
+  "note": {
+    "label": "${t:export_note}",
+    "inputs": {
+      "title": {
+        "type": "text",
+        "label": "${t:input_note}",
+        "required": true,
+        "max_length": 200
+      }
+    },
+    "workflow": {
+      "steps": [
+        {
+          "name": "save",
+          "type": "tool_call",
+          "tool_call": {
+            "tool": "data_sql",
+            "allow_side_effects": true,
+            "args": {
+              "sources": {
+                "j": "${source}"
+              },
+              "params": {
+                "title": "{{ inputs.title }}"
+              },
+              "sql": [
+                "INSERT INTO j.items SELECT 'note:' || uuid()::VARCHAR,'note',$title,(SELECT value FROM j.meta WHERE key='collector'),current_actor(),'dashboard',NULL,NULL,'done','silent',NULL,now(),NULL,NULL,NULL,now(),current_actor(),now(),current_actor(),now()",
+                "INSERT INTO j.events SELECT now(),id,current_actor(),'add',title FROM j.items WHERE kind='note' AND created_at=now() AND title=$title"
+              ],
+              "commit": "Journal: save note"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "add": {
+    "label": "${t:export_add}",
+    "inputs": {
+      "title": {
+        "type": "text",
+        "label": "${t:input_what}",
+        "required": true,
+        "max_length": 200
+      }
+    },
+    "workflow": {
+      "steps": [
+        {
+          "name": "save",
+          "type": "tool_call",
+          "tool_call": {
+            "tool": "data_sql",
+            "allow_side_effects": true,
+            "args": {
+              "sources": {
+                "j": "${source}"
+              },
+              "params": {
+                "title": "{{ inputs.title }}"
+              },
+              "sql": [
+                "INSERT INTO j.items SELECT 'task:' || uuid()::VARCHAR,'commitment',$title,(SELECT value FROM j.meta WHERE key='collector'),current_actor(),'dashboard',NULL,NULL,'open','digest',NULL,now(),NULL,NULL,NULL,now(),current_actor(),now(),current_actor(),NULL",
+                "INSERT INTO j.events SELECT now(),id,current_actor(),'add',title FROM j.items WHERE created_at=now() AND title=$title"
+              ],
+              "commit": "Journal: add commitment"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "tomorrow": {
+    "label": "${t:export_tomorrow}",
+    "inputs": {
+      "id": {
+        "type": "text",
+        "label": "${t:input_item}",
+        "max_length": 200,
+        "required": true
+      }
+    },
+    "workflow": {
+      "steps": [
+        {
+          "name": "save",
+          "type": "tool_call",
+          "tool_call": {
+            "tool": "data_sql",
+            "allow_side_effects": true,
+            "args": {
+              "sources": {
+                "j": "${source}"
+              },
+              "params": {
+                "id": "{{ inputs.id }}"
+              },
+              "sql": [
+                "UPDATE j.items SET next_at=timezone(z,date_trunc('day',timezone(z,now())) + INTERVAL '1 day 9 hours'),updated_at=now(),updated_by=current_actor() FROM (SELECT value AS z FROM j.meta WHERE key='timezone') WHERE id=$id AND owner LIKE 'user:%' AND state NOT IN ('done','dropped') AND kind NOT IN ('event','waiting_for') AND (CASE WHEN kind='reminder' THEN next_at ELSE due_at END)<timezone(z,date_trunc('day',timezone(z,now())) + INTERVAL '1 day')",
+                "INSERT INTO j.events SELECT now(),id,current_actor(),'snooze','${q:event_tomorrow}' FROM j.items WHERE id=$id AND updated_at=now()"
+              ],
+              "commit": "Journal: morning reminder"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "done": {
+    "label": "${t:action_done}",
+    "inputs": {
+      "id": {
+        "type": "text",
+        "label": "${t:input_item}",
+        "max_length": 200,
+        "required": true
+      }
+    },
+    "optimistic": {
+      "hide": true
+    },
+    "undo": {
+      "run": "reopen",
+      "inputs_from": "result",
+      "item_input": "id"
+    },
+    "workflow": {
+      "steps": [
+        {
+          "name": "save",
+          "type": "tool_call",
+          "tool_call": {
+            "tool": "data_sql",
+            "allow_side_effects": true,
+            "args": {
+              "sources": {
+                "j": "${source}"
+              },
+              "params": {
+                "id": "{{ inputs.id }}"
+              },
+              "sql": [
+                "UPDATE j.items SET data = json_merge_patch(coalesce(data, '{}'), json_object('before_done', state)), state = 'done', closed_at = now(), updated_at = now(), updated_by = current_actor() WHERE id = $id AND state NOT IN ('done', 'dropped')",
+                "INSERT INTO j.events SELECT now(), id, current_actor(), 'close', '${q:event_done}' FROM j.items WHERE id = $id AND updated_at = now()",
+                "SELECT CAST(epoch_us(updated_at) AS VARCHAR) AS at FROM j.items WHERE id = $id AND updated_at = now() AND state = 'done'"
+              ],
+              "commit": "journal: done"
+            },
+            "outputs": {
+              "undo": "{{ {'id': inputs.id, 'at': result.value.rows[0].at} if result.value.rows else {} }}"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "reopen": {
+    "label": "${t:action_reopen}",
+    "inputs": {
+      "id": {
+        "type": "text",
+        "label": "${t:input_item}",
+        "max_length": 200,
+        "required": true
+      },
+      "at": {
+        "type": "text",
+        "label": "${t:input_write}",
+        "max_length": 40,
+        "required": true
+      }
+    },
+    "workflow": {
+      "steps": [
+        {
+          "name": "save",
+          "type": "tool_call",
+          "tool_call": {
+            "tool": "data_sql",
+            "allow_side_effects": true,
+            "args": {
+              "sources": {
+                "j": "${source}"
+              },
+              "params": {
+                "id": "{{ inputs.id }}",
+                "at": "{{ inputs.at }}"
+              },
+              "sql": [
+                "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM j.items WHERE id = $id AND state = 'done' AND CAST(epoch_us(updated_at) AS VARCHAR) = $at) THEN error('${q:error_undo_changed}') END",
+                "UPDATE j.items SET state = json_extract_string(data, '$.before_done'), closed_at = NULL, data = json_merge_patch(data, '{\"before_done\": null}'), updated_at = now(), updated_by = current_actor() WHERE id = $id AND state = 'done' AND CAST(epoch_us(updated_at) AS VARCHAR) = $at AND json_extract_string(data, '$.before_done') IS NOT NULL",
+                "INSERT INTO j.events SELECT now(), id, current_actor(), 'reopen', '${q:event_reopened}' FROM j.items WHERE id = $id AND updated_at = now()"
+              ],
+              "commit": "journal: reopen"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "snooze_until": {
+    "label": "${t:action_snooze}",
+    "inputs": {
+      "id": {
+        "type": "text",
+        "label": "${t:input_item}",
+        "max_length": 200,
+        "required": true
+      },
+      "until": {
+        "type": "datetime",
+        "label": "${t:input_until}"
+      }
+    },
+    "optimistic": {
+      "hide": true
+    },
+    "undo": {
+      "run": "unsnooze",
+      "inputs_from": "result",
+      "item_input": "id"
+    },
+    "workflow": {
+      "steps": [
+        {
+          "name": "save",
+          "type": "tool_call",
+          "tool_call": {
+            "tool": "data_sql",
+            "allow_side_effects": true,
+            "args": {
+              "sources": {
+                "j": "${source}"
+              },
+              "params": {
+                "id": "{{ inputs.id }}",
+                "until": "{{ inputs.until }}"
+              },
+              "sql": [
+                "SELECT CASE WHEN TRY_CAST($until AS TIMESTAMPTZ) IS NULL OR CAST($until AS TIMESTAMPTZ) <= now() THEN error('${q:error_until}') END",
+                "UPDATE j.items SET data = json_merge_patch(coalesce(data, '{}'), json_object('snooze', json_object('state', state, 'next_at', CAST(next_at AS VARCHAR)))), state = 'snoozed', next_at = CAST($until AS TIMESTAMPTZ), updated_at = now(), updated_by = current_actor() WHERE id = $id AND state NOT IN ('done', 'dropped')",
+                "INSERT INTO j.events SELECT now(), id, current_actor(), 'snooze', '${q:event_snoozed_until} ' || strftime(timezone((SELECT coalesce(max(value), 'UTC') FROM j.meta WHERE key = 'timezone'), next_at), '%Y-%m-%d %H:%M') FROM j.items WHERE id = $id AND updated_at = now()",
+                "SELECT CAST(epoch_us(updated_at) AS VARCHAR) AS at FROM j.items WHERE id = $id AND updated_at = now() AND state = 'snoozed'"
+              ],
+              "commit": "journal: snooze"
+            },
+            "outputs": {
+              "undo": "{{ {'id': inputs.id, 'at': result.value.rows[0].at, 'until': inputs.until} if result.value.rows else {} }}"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "unsnooze": {
+    "label": "${t:action_unsnooze}",
+    "inputs": {
+      "id": {
+        "type": "text",
+        "label": "${t:input_item}",
+        "max_length": 200,
+        "required": true
+      },
+      "at": {
+        "type": "text",
+        "label": "${t:input_write}",
+        "max_length": 40,
+        "required": true
+      },
+      "until": {
+        "type": "datetime",
+        "label": "${t:input_until}"
+      }
+    },
+    "workflow": {
+      "steps": [
+        {
+          "name": "save",
+          "type": "tool_call",
+          "tool_call": {
+            "tool": "data_sql",
+            "allow_side_effects": true,
+            "args": {
+              "sources": {
+                "j": "${source}"
+              },
+              "params": {
+                "id": "{{ inputs.id }}",
+                "at": "{{ inputs.at }}",
+                "until": "{{ inputs.until }}"
+              },
+              "sql": [
+                "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM j.items WHERE id = $id AND state = 'snoozed' AND CAST(epoch_us(updated_at) AS VARCHAR) = $at) THEN error('${q:error_undo_changed}') END",
+                "UPDATE j.items SET state = json_extract_string(data, '$.snooze.state'), next_at = TRY_CAST(json_extract_string(data, '$.snooze.next_at') AS TIMESTAMPTZ), data = json_merge_patch(data, '{\"snooze\": null}'), updated_at = now(), updated_by = current_actor() WHERE id = $id AND state = 'snoozed' AND CAST(epoch_us(updated_at) AS VARCHAR) = $at AND next_at = TRY_CAST($until AS TIMESTAMPTZ) AND json_extract_string(data, '$.snooze.state') IS NOT NULL",
+                "INSERT INTO j.events SELECT now(), id, current_actor(), 'unsnooze', '${q:event_unsnoozed}' FROM j.items WHERE id = $id AND updated_at = now()"
+              ],
+              "commit": "journal: unsnooze"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "drop": {
+    "label": "${t:action_drop}",
+    "inputs": {
+      "id": {
+        "type": "text",
+        "label": "${t:input_item}",
+        "max_length": 200,
+        "required": true
+      }
+    },
+    "optimistic": {
+      "hide": true
+    },
+    "undo": {
+      "run": "undrop",
+      "inputs_from": "result",
+      "item_input": "id"
+    },
+    "workflow": {
+      "steps": [
+        {
+          "name": "save",
+          "type": "tool_call",
+          "tool_call": {
+            "tool": "data_sql",
+            "allow_side_effects": true,
+            "args": {
+              "sources": {
+                "j": "${source}"
+              },
+              "params": {
+                "id": "{{ inputs.id }}"
+              },
+              "sql": [
+                "UPDATE j.items SET data = json_merge_patch(coalesce(data, '{}'), json_object('before_drop', state)), state = 'dropped', closed_at = now(), updated_at = now(), updated_by = current_actor() WHERE id = $id AND state NOT IN ('done', 'dropped')",
+                "INSERT INTO j.events SELECT now(), id, current_actor(), 'drop', '${q:event_dropped}' FROM j.items WHERE id = $id AND updated_at = now()",
+                "SELECT CAST(epoch_us(updated_at) AS VARCHAR) AS at FROM j.items WHERE id = $id AND updated_at = now() AND state = 'dropped'"
+              ],
+              "commit": "journal: drop"
+            },
+            "outputs": {
+              "undo": "{{ {'id': inputs.id, 'at': result.value.rows[0].at} if result.value.rows else {} }}"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "undrop": {
+    "label": "${t:action_undrop}",
+    "inputs": {
+      "id": {
+        "type": "text",
+        "label": "${t:input_item}",
+        "max_length": 200,
+        "required": true
+      },
+      "at": {
+        "type": "text",
+        "label": "${t:input_write}",
+        "max_length": 40,
+        "required": true
+      }
+    },
+    "workflow": {
+      "steps": [
+        {
+          "name": "save",
+          "type": "tool_call",
+          "tool_call": {
+            "tool": "data_sql",
+            "allow_side_effects": true,
+            "args": {
+              "sources": {
+                "j": "${source}"
+              },
+              "params": {
+                "id": "{{ inputs.id }}",
+                "at": "{{ inputs.at }}"
+              },
+              "sql": [
+                "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM j.items WHERE id = $id AND state = 'dropped' AND CAST(epoch_us(updated_at) AS VARCHAR) = $at) THEN error('${q:error_undo_changed}') END",
+                "UPDATE j.items SET state = json_extract_string(data, '$.before_drop'), closed_at = NULL, data = json_merge_patch(data, '{\"before_drop\": null}'), updated_at = now(), updated_by = current_actor() WHERE id = $id AND state = 'dropped' AND CAST(epoch_us(updated_at) AS VARCHAR) = $at AND json_extract_string(data, '$.before_drop') IS NOT NULL",
+                "INSERT INTO j.events SELECT now(), id, current_actor(), 'undrop', '${q:event_undropped}' FROM j.items WHERE id = $id AND updated_at = now()"
+              ],
+              "commit": "journal: undrop"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "edit": {
+    "label": "${t:action_edit}",
+    "inputs": {
+      "id": {
+        "type": "text",
+        "label": "${t:input_item}",
+        "max_length": 200,
+        "required": true
+      },
+      "at": {
+        "type": "text",
+        "label": "${t:input_write}",
+        "max_length": 40,
+        "required": true
+      },
+      "title": {
+        "type": "text",
+        "label": "${t:input_what}",
+        "max_length": 200,
+        "required": true
+      },
+      "notes": {
+        "type": "text",
+        "label": "${t:input_note}",
+        "max_length": 2001,
+        "default": ""
+      }
+    },
+    "workflow": {
+      "steps": [
+        {
+          "name": "save",
+          "type": "tool_call",
+          "tool_call": {
+            "tool": "data_sql",
+            "allow_side_effects": true,
+            "args": {
+              "sources": {
+                "j": "${source}"
+              },
+              "params": {
+                "id": "{{ inputs.id }}",
+                "at": "{{ inputs.at }}",
+                "title": "{{ inputs.title }}",
+                "notes": "{{ inputs.notes or '' }}"
+              },
+              "sql": [
+                "SELECT CASE WHEN EXISTS (SELECT 1 FROM j.items WHERE id = $id AND CAST(epoch_us(updated_at) AS VARCHAR) IS DISTINCT FROM $at) THEN error('${q:error_edit_changed}') END",
+                "SELECT CASE WHEN length($notes) > 2000 AND NOT EXISTS (SELECT 1 FROM j.items WHERE id = $id AND $notes = left(notes, 2000) || '…') OR EXISTS (SELECT 1 FROM j.items WHERE id = $id AND length(notes) > 2000 AND $notes <> left(notes, 2000) || '…') THEN error('${q:error_note_long}') END",
+                "UPDATE j.items SET title = $title, notes = CASE WHEN length(notes) > 2000 THEN notes ELSE nullif($notes, '') END, updated_at = now(), updated_by = current_actor() WHERE id = $id AND state NOT IN ('done', 'dropped') AND (title IS DISTINCT FROM $title OR notes IS DISTINCT FROM CASE WHEN length(notes) > 2000 THEN notes ELSE nullif($notes, '') END)",
+                "INSERT INTO j.events SELECT now(), id, current_actor(), 'update', '${q:event_edited}' FROM j.items WHERE id = $id AND updated_at = now()"
+              ],
+              "commit": "journal: edit"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "decide": {
+    "label": "${t:action_decide}",
+    "inputs": {
+      "id": {
+        "type": "text",
+        "label": "${t:input_item}",
+        "max_length": 200,
+        "required": true
+      },
+      "choice": {
+        "type": "text",
+        "label": "${t:input_choice}",
+        "max_length": 200,
+        "required": true
+      }
+    },
+    "optimistic": {
+      "hide": true
+    },
+    "workflow": {
+      "steps": [
+        {
+          "name": "save",
+          "type": "tool_call",
+          "tool_call": {
+            "tool": "data_sql",
+            "allow_side_effects": true,
+            "args": {
+              "sources": {
+                "j": "${source}"
+              },
+              "params": {
+                "id": "{{ inputs.id }}",
+                "choice": "{{ inputs.choice }}"
+              },
+              "sql": [
+                "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM j.items WHERE id = $id AND kind = 'decision' AND state NOT IN ('done', 'dropped') AND json_extract_string(data, '$.choice.id') IS NULL) THEN error('${q:error_decided}') END",
+                "UPDATE j.items SET data = json_merge_patch(coalesce(data, '{}'), json_object('choice', json_object('id', $choice, 'label', $choice), 'decided_at', strftime(timezone('UTC', now()), '%Y-%m-%dT%H:%M:%S.%fZ'), 'decided_digest', md5(CAST(row(id, kind, title, agent_id, source, source_ref, fingerprint, urgency, due_at, dlv_id, notes, created_at, created_by, closed_at, json_merge_patch(coalesce(data, '{}'), '{\"choice\": null, \"decided_at\": null, \"decided_digest\": null}')) AS VARCHAR)))), owner = 'agent:' || agent_id, next_at = now(), updated_at = now(), updated_by = current_actor() WHERE id = $id AND kind = 'decision' AND state NOT IN ('done', 'dropped') AND json_extract_string(data, '$.choice.id') IS NULL",
+                "INSERT INTO j.events SELECT now(), id, current_actor(), 'decided', $choice FROM j.items WHERE id = $id AND updated_at = now()"
+              ],
+              "commit": "journal: decided"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "delegate": {
+    "label": "${t:action_delegate}",
+    "inputs": {
+      "id": {
+        "type": "text",
+        "label": "${t:input_item}",
+        "max_length": 200,
+        "required": true
+      }
+    },
+    "optimistic": {
+      "hide": true
+    },
+    "workflow": {
+      "steps": [
+        {
+          "name": "save",
+          "type": "tool_call",
+          "tool_call": {
+            "tool": "data_sql",
+            "allow_side_effects": true,
+            "args": {
+              "sources": {
+                "j": "${source}"
+              },
+              "params": {
+                "id": "{{ inputs.id }}"
+              },
+              "sql": [
+                "UPDATE j.items SET owner = 'agent:' || agent_id, next_at = now(), updated_at = now(), updated_by = current_actor() WHERE id = $id AND state NOT IN ('done', 'dropped') AND owner LIKE 'user:%' AND kind NOT IN ('decision', 'event', 'note')",
+                "INSERT INTO j.events SELECT now(), id, current_actor(), 'delegate', '${q:event_delegated}' FROM j.items WHERE id = $id AND updated_at = now()"
+              ],
+              "commit": "journal: delegate"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "capture": {
+    "label": "${t:action_capture}",
+    "inputs": {
+      "title": {
+        "type": "text",
+        "label": "${t:input_what}",
+        "max_length": 200,
+        "required": true
+      },
+      "when": {
+        "type": "datetime",
+        "label": "${t:input_when}"
+      }
+    },
+    "workflow": {
+      "steps": [
+        {
+          "name": "save",
+          "type": "tool_call",
+          "tool_call": {
+            "tool": "data_sql",
+            "allow_side_effects": true,
+            "args": {
+              "sources": {
+                "j": "${source}"
+              },
+              "params": {
+                "title": "{{ inputs.title }}",
+                "when": "{{ inputs.when or '' }}"
+              },
+              "sql": [
+                "INSERT INTO j.items SELECT CASE WHEN $when = '' THEN 'task:' || md5($title || CAST(now() AS VARCHAR)) ELSE 'rem:' || md5($title || $when) END, CASE WHEN $when = '' THEN 'commitment' ELSE 'reminder' END, $title, (SELECT value FROM j.meta WHERE key = 'collector'), current_actor(), 'dashboard', NULL, NULL, 'open', CASE WHEN $when = '' THEN 'digest' ELSE 'immediate' END, NULL, TRY_CAST(nullif($when, '') AS TIMESTAMPTZ), NULL, NULL, NULL, now(), current_actor(), now(), current_actor(), NULL WHERE NOT EXISTS (SELECT 1 FROM j.items WHERE id = 'rem:' || md5($title || $when) AND $when <> '')",
+                "INSERT INTO j.events SELECT now(), id, current_actor(), 'add', title FROM j.items WHERE created_at = now() AND title = $title"
+              ],
+              "commit": "journal: capture"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

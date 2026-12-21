@@ -35,6 +35,15 @@
   let agentIds = $state<ReadonlySet<string> | null>(untrack(() => (projectId ? new Set<string>() : null)));
   // An existing app's saved agents stay listed and untouched; the server tells which of them the project no longer allows.
   const saved = untrack(() => (configurationId ? agentValues(schema, current) : []));
+  const readers = $derived(schema.properties?.sources?.['x-cognis-readers']);
+  const writer = $derived(!project && readers ? agentValues(schema, values)[0] : null);
+  const inventory = $derived(writer ? Promise.all([api.agents.effectiveTools(writer), api.packages.configurations()]) : null);
+  const sources = $derived(values.sources as Record<string,unknown> | undefined);
+  const czech = $derived(values.language === 'cs');
+  const sourceNames: Record<string, string> = {
+    Calendar: 'Kalendář', 'Email highlights': 'Důležité e-maily', Tasks: 'Úkoly',
+    Weather: 'Počasí', 'Markets / FX': 'Trhy a kurzy', News: 'Zprávy', Journal: 'Deník'
+  };
   const mayPlan = $derived(projectStatus === 'ready' || (configurationId !== null && projectStatus === 'failed'));
   const offersAgent = $derived(JSON.stringify(schema).includes('"x-cognis-agent":true'));
 
@@ -90,6 +99,33 @@
 <form class="min-w-0 space-y-5" onsubmit={submit} aria-label="Configure" novalidate>
   <ProjectChoice value={projectId} locked={projectLocked || configurationId !== null} disabled={busy} onchange={projectChosen} />
   <SchemaForm {schema} value={values} {errors} locked={configurationId !== null} {agentIds} agentsPending={projectStatus === 'loading'} onchange={edited} />
+  {#if inventory}
+    <section class="space-y-1 text-sm" aria-live="polite">
+      <strong>{czech ? 'Dostupné zdroje autora' : 'Writer source access'}</strong>
+      {#await inventory}
+        <p>{czech ? 'Ověřuji nástroje…' : 'Checking tools…'}</p>
+      {:then [result, apps]}
+        {@const enabled = result.live_state.tools.filter(tool => tool.enabled)}
+        {@const ids = new Set(enabled.map(tool => tool.tool_id))}
+        {#each Object.entries(readers ?? {}) as [label, reader]}
+          {@const installed = reader.package && apps.filter(app => app.package_id === reader.package && !app.project_id && app.status === 'active').length === 1}
+          {@const urls = reader.urls && sources?.[reader.urls]}
+          {@const builtin = reader.builtin && ids.has(`builtin:${reader.builtin}`) && (!reader.requires || ids.has(`builtin:${reader.requires}`)) && (!reader.urls || (Array.isArray(urls) && urls.some(url => typeof url === 'string' && /^https:\/\/[^\s]+$/.test(url))))}
+          {@const mcp = reader.mcp_tool && reader.server && enabled.filter(t => t.tool_id === `mcp:${t.source.server_id}:${reader.mcp_tool}` && t.source.server_name?.toLowerCase().includes(reader.server!.replace(/^\*|\*$/g,'').toLowerCase())).length === 1}
+          {@const available = installed || builtin || mcp}
+          <div class="flex justify-between gap-2 py-1">
+            <span>{czech ? sourceNames[label] ?? label : label}</span>
+            <span class:text-secondary={!available}>
+              {available ? (czech ? '✓ Dostupné' : '✓ Available') : (czech ? 'Nepřipojeno' : 'Not connected')}
+            </span>
+          </div>
+        {/each}
+        <p class="text-secondary">{czech ? 'Kontrola ověřuje nástroje a aplikace, ne přihlašovací údaje. Dostupné zdroje se nezapínají automaticky.' : 'This checks tools and apps, not credentials. Available sources are not automatically enabled.'}</p>
+      {:catch}
+        <p>Access unknown / Přístup se nepodařilo ověřit</p>
+      {/await}
+    </section>
+  {/if}
   {#if message}<p class="text-sm text-danger" role="alert">{message}</p>{/if}
   <div class="flex flex-wrap items-center gap-2">
     <Button type="submit" disabled={busy || !mayPlan}>{busy ? 'Planning…' : submitLabel}</Button>

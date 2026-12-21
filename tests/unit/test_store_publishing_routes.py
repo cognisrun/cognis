@@ -24,7 +24,7 @@ from cognis.api.routes.store import router
 from cognis.core.packages import releases
 from cognis.core.packages.catalog import StoreCatalogService
 from cognis.core.packages.service import PackageRuntime, PackageService
-from cognis.store.models import PackageConfigurationRow, SkillRow
+from cognis.store.models import PackageConfigurationRow, PackageVersionRow, SkillRow
 from cognis.store.queries import create_skill
 from tests.unit.instance_package_fixtures import PACKAGE_ID, SKILL_ID, notes_release
 from tests.unit.package_env import ATLAS, OTHER, OWNER, VIEWER, PackageEnv, package_env
@@ -78,7 +78,22 @@ async def publish(
     validate_only: bool = False,
     **package: Any,
 ) -> httpx.Response:
-    artifact_id = await upload(env, notes_release(tmp_path, version, **package))
+    # A personal app's later versions come from its source file, edited in place; an
+    # archive from elsewhere is imported with package_release instead.
+    async with env.factory() as db:
+        own = sorted(
+            await db.scalars(
+                sa.select(PackageVersionRow).where(PackageVersionRow.package_id == PACKAGE_ID)
+            ),
+            key=lambda row: releases.version_key(row.version),
+            reverse=True,
+        )
+        head = await releases.source_head(db, OWNER, own)
+    artifact_id = await upload(
+        env,
+        notes_release(tmp_path, version, **package),
+        supersedes=None if head is None else head.artifact_id,
+    )
     return await client.post(
         f"{STORE}/publish",
         json={
@@ -325,6 +340,13 @@ async def test_service_refusals_map_to_their_codes(tmp_path: Path, backend: str)
         assert checked.status_code == 200, checked.text
         assert checked.json()["report"]["errors"] == report["errors"]
         assert checked.json()["listing"] is None
+        # A file from outside the app's source is not published; package_release imports it.
+        elsewhere = await upload(env, notes_release(tmp_path / "elsewhere", "1.1.0"))
+        assert code_of(
+            await alice.post(
+                f"{STORE}/publish", json={"archive_artifact_id": elsewhere, "visibility": "private"}
+            )
+        ) == (409, "source_elsewhere")
 
         audience = {"version": "1.0.0", "audience": USER}
         assert (await alice.post(f"{PRODUCT}/install", json=audience)).status_code == 200

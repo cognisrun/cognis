@@ -1,7 +1,7 @@
 # Appearance
 
-Cognis includes four appearance families: **Classic** (the default),
-**Porcelain**, **Gruvbox**, and **Paper**. Every family supports **System**,
+Cognis includes four appearance families: **Porcelain** (the default),
+**Classic**, **Gruvbox**, and **Paper**. Every family supports **System**,
 **Light**, and **Dark** appearance. System follows
 the operating system, including changes while Cognis is open. An explicit
 choice stays fixed until you change it. Appearance updates in place without
@@ -17,14 +17,14 @@ The existing account preferences own this setting. It follows the verified
 account and server profile, including preference resets and failed-save
 rollback. A device-local cosmetic hint keeps loading and expired-session pages
 consistent while verified preferences are unavailable. Explicit logout removes
-that hint and returns to Classic/System.
+that hint and returns to Porcelain/System.
 
 ## Bundled families
 
 | Family | Character |
 |---|---|
-| Porcelain | Neutral white and soft charcoal paired surfaces with restrained jade accents and shared geometry. |
-| Classic | The default Cognis family. Dark colors are source-restored from the pre-theming UI; semantic roles consolidate some former alpha layers, so this is not a claim of exact historical pixel parity. |
+| Porcelain | The default Cognis family. Neutral white and soft charcoal paired surfaces with restrained jade accents and shared geometry. |
+| Classic | Dark colors are source-restored from the pre-theming UI; semantic roles consolidate some former alpha layers, so this is not a claim of exact historical pixel parity. |
 | Gruvbox | The original warm palette, including yellow `#fbf1c7` Light surfaces, brown-gray text and earth-tone accents. |
 | Paper | Claude-inspired warm neutral Light/Dark surfaces with compact chat typography. |
 
@@ -35,7 +35,7 @@ Family selection does not change chat layout, message identity or saved content.
 ## Appearance gallery
 
 The same Usage data from the fictional Lumen demo workspace is shown in each
-view. These figures are not actual inference or billing. Classic remains the default;
+view. These figures are not actual inference or billing. Porcelain is the default;
 Porcelain Light is used for the documentation examples.
 
 | Family | Light | Dark |
@@ -58,16 +58,16 @@ to read. Do not rely on syntax color alone to understand code or status.
 Before account verification, a small device-local cosmetic hint supplies the
 loading screen and browser chrome appearance. It contains only the resolved
 family, mode and palette, never account data or permissions. Missing account
-preferences do not overwrite this hint with Classic defaults while loading.
-Without a valid hint, startup uses Classic with the operating system's mode.
+preferences do not overwrite this hint with Porcelain defaults while loading.
+Without a valid hint, startup uses Porcelain with the operating system's mode.
 The verified account's cached or freshly loaded preferences remain authoritative.
 
 Apple launch images can follow only the operating system, not the verified
-account's family or mode. Their backgrounds are Classic Dark (`#07111A`) and
-Classic Light (`#D4DCE5`), with the same centered jade mark. A custom family
+account's family or mode. Their backgrounds are Porcelain Dark (`#18191A`) and
+Porcelain Light (`#ECECED`), with the same centered jade mark. A custom family
 therefore appears after the OS launch screen when the cosmetic hint or verified
 account preferences are applied. The
-static web manifest uses Classic Light for both `theme_color` and
+static web manifest uses Porcelain Light for both `theme_color` and
 `background_color`, matching the page's default metadata; runtime browser/native
 chrome continues to follow the resolved account appearance.
 
@@ -186,9 +186,9 @@ store, not individual components.
 `ui/src/lib/theme/catalog.ts` owns the supported family IDs and their displayed
 names and descriptions through `THEME_FAMILIES`. The preference contract stores
 `display.theme_family` separately from `display.theme`. Existing preference JSON
-without the key, or with an invalid stored family, uses Classic; no SQL migration
+without the key, or with an invalid stored family, uses Porcelain; no SQL migration
 is required. All explicitly saved valid families and modes are preserved,
-including Porcelain saved while it was the default. Existing JSON cannot
+including Porcelain saved while it was the earlier default. Existing JSON cannot
 distinguish that former implicit default from an intentional choice.
 
 During rollout, a legacy preferences PUT with an explicit `display` object

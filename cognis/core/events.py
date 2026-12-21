@@ -116,6 +116,8 @@ class EventType(StrEnum):
     NOTIFICATION_RESOLVED = "notification_resolved"
     INBOX_CREATED = "inbox_created"
     INBOX_CHANGED = "inbox_changed"
+    # The owner's stored preferences changed; their pages re-read them.
+    PREFERENCES_CHANGED = "preferences_changed"
 
     # Content-free recording status for its owner; local to the publishing replica,
     # clients poll while processing as the cross-replica fallback.

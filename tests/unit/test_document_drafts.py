@@ -91,6 +91,116 @@ async def tool(env, name, args, **scope):
     )
 
 
+async def test_program_large_draft_edit(drafts_env, tmp_path, monkeypatch):
+    import hashlib
+
+    import httpx
+
+    from cognis.core.tool_router import ToolRouter
+    from cognis.models.agent import AgentDefinition, AgentPermissions
+    from cognis.models.session import SessionModel
+    from cognis.models.tool import Permission
+    from cognis.providers.guardrails.intaris import IntarisProvider
+    from cognis.runtime_context import current_user_email
+    from cognis.tools.registry import RegisteredTool, ToolRegistry
+    from tests.unit.test_program_bridge_live import _run_python_execute
+
+    made = await tool(
+        drafts_env, "artifact_write", {"filename": "notes.txt", "content": "END", "draft": True}
+    )
+    ref = made.metadata["artifact_id"]
+    text = "abcč\n" * 9600
+    evaluated = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        args = body["args"]
+        size = len(json.dumps(args, separators=(",", ":")))
+        if size > 65536:
+            return httpx.Response(
+                422,
+                json={
+                    "detail": [
+                        {
+                            "loc": ["body", "args"],
+                            "type": "args_too_large",
+                            "ctx": {"size": size, "limit": 65536},
+                        }
+                    ]
+                },
+            )
+        evaluated.append(args)
+        return httpx.Response(
+            200,
+            json=dict(
+                decision="approve",
+                risk="low",
+                path="fast",
+                reasoning="edit",
+                latency_ms=1,
+                call_id="edit",
+            ),
+        )
+
+    provider = IntarisProvider(
+        "http://intaris.test", SimpleNamespace(sign_service_jwt=lambda *a, **kw: "signed")
+    )
+    await provider.client.aclose()
+    registry = ToolRegistry()
+    registry.register(RegisteredTool(definition=ARTIFACT_WRITE_TOOL))
+    router = ToolRouter(
+        guardrails=provider, session_factory=drafts_env.factory, artifact_store=drafts_env.store
+    )
+    session = SessionModel(
+        session_id="test",
+        conversation_id="chat",
+        user_email="drafts@example.com",
+        agent_id="author",
+    )
+    agent = AgentDefinition(
+        agent_id="author",
+        name="Author",
+        owner_email=session.user_email,
+        permissions=AgentPermissions(tool_permissions={"artifact_write": Permission.EVALUATE}),
+    )
+
+    failures = []
+
+    async def write(call):
+        token = current_user_email.set(session.user_email)
+        try:
+            return await router.execute(call, session, agent, registry, None)
+        except Exception as exc:
+            failures.append(exc)
+            raise
+        finally:
+            current_user_email.reset(token)
+
+    async with httpx.AsyncClient(
+        base_url="http://intaris.test", transport=httpx.MockTransport(respond)
+    ) as provider.client:
+        result, _, _ = await _run_python_execute(
+            tmp_path,
+            monkeypatch,
+            description="Append to draft",
+            child_result=write,
+            code=f"await cognis.tools.artifact_write(supersedes={ref!r}, "
+            "edits=[dict(old_string='END', new_string='abcč\\n' * 9600)])",
+        )
+    if failures:
+        raise failures[0]
+    assert not result.is_error, result.output
+    assert json.loads(result.output)["status"] == "completed", result.output
+    assert evaluated[0]["supersedes"] == ref
+    edit = evaluated[0]["edits"][0]
+    assert edit["old_string"] == "END"
+    assert edit["new_string"]["sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    assert edit["new_string"]["chars"] == 48000
+    assert edit["new_string"]["head"].startswith("abcč\n")
+    read = await tool(drafts_env, "artifact_get_content", {"artifact_id": ref})
+    assert read.metadata["content"] == text
+
+
 @pytest.mark.parametrize("draft", [False, True])
 @pytest.mark.parametrize("rich", [False, True])
 @pytest.mark.parametrize("form", ["edits", "wrapped_edits", "json_patch", "envelope", "diff"])

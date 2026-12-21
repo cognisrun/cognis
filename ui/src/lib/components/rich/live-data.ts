@@ -10,7 +10,10 @@ export interface LiveState {
   invalid: string[];
   result: RichDataResponse | null;
   error: string;
+  /** The reader can no longer read the document or its sources; nothing loads again. */
+  ended?: boolean;
   loading: boolean;
+  stepBack?: { page: string | null; label: string };
   /** Sequence number of the latest data load started and of the latest one whose data was applied. */
   requested?: number;
   applied?: number;
@@ -31,6 +34,7 @@ export interface LiveContext {
   state: Writable<LiveState>;
   filterParams: Writable<string[]>;
   change(name: string, value: unknown): void;
+  changeMany?(values: Record<string, unknown>, destination?: { page: string; top: number }): void;
   saveDefaults(names: string[]): Promise<void>;
   refresh?: () => Promise<void>;
   /** The viewer switched pages: evaluate that page unless its data is already current. */
@@ -108,7 +112,7 @@ function nonblank(value: unknown): boolean {
   return (typeof value === 'string' && value.trim() !== '') || (typeof value === 'number' && Number.isFinite(value));
 }
 
-export function applyEvaluation(payload: unknown, result: RichDataResponse | null, error = ''): unknown {
+export function applyEvaluation(payload: unknown, result: RichDataResponse | null, error = '', ended = false): unknown {
   if (!payload || typeof payload !== 'object') return payload;
   const copy = JSON.parse(JSON.stringify(payload)) as Record<string, unknown>;
   copy.media_manifest = { ...((copy.media_manifest as Record<string, unknown> | undefined) ?? {}), ...result?.media_manifest };
@@ -153,7 +157,8 @@ export function applyEvaluation(payload: unknown, result: RichDataResponse | nul
     });
     let pending = false;
     for (const [key, field] of Object.entries(block)) {
-      if (data && Object.hasOwn(data.fields, key)) continue;
+      // A query `when` is a visibility rule the viewer reads from `block_visibility`, not data.
+      if ((data && Object.hasOwn(data.fields, key)) || key === 'when') continue;
       const [resolved, unresolved] = visit(field, `${path}.${key}`);
       block[key] = resolved;
       // A gallery's items are child blocks only when authored as a list; a bind or query
@@ -162,7 +167,8 @@ export function applyEvaluation(payload: unknown, result: RichDataResponse | nul
         || (key === 'items' && layouts.has(String(block.type)) && Array.isArray(field));
       if (!childBlocks) pending ||= unresolved;
     }
-    if (pending && !data) block.__data_status = error ? 'unavailable' : 'loading';
+    // A failed request is a failure to load, not a missing source: only ended access is.
+    if (pending && !data) block.__data_status = ended ? 'unavailable' : error ? 'failed' : 'loading';
     return [block, pending];
   }
   if (Array.isArray(copy.pages)) {

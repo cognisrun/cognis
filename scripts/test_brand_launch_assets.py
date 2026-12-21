@@ -24,8 +24,10 @@ brand = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(brand)
 
 
-@pytest.mark.parametrize("suffix,background", [("", "#07111a"), ("light-", "#e9eef4")])
-def test_committed_launch_artwork_geometry_and_classic_colors(suffix: str, background: str) -> None:
+@pytest.mark.parametrize("suffix,background", [("", "#18191a"), ("light-", "#ececed")])
+def test_committed_launch_artwork_geometry_and_porcelain_colors(
+    suffix: str, background: str
+) -> None:
     """Check every launch size, exact flat background and unchanged jade composition."""
     html = (ROOT / "ui/src/app.html").read_text()
     color = brand.serialize(brand.color_mark())
@@ -59,7 +61,7 @@ def test_splash_only_generator_does_not_write_icons(
         "apple-splash-192-256.png",
         "apple-splash-light-192-256.png",
     }
-    for suffix, background in [("", "#07111a"), ("light-", "#e9eef4")]:
+    for suffix, background in [("", "#18191a"), ("light-", "#ececed")]:
         with Image.open(static / "pwa" / f"apple-splash-{suffix}192-256.png") as image:
             assert image.getpixel((0, 0)) == Image.new("RGB", (1, 1), background).getpixel((0, 0))
 
@@ -80,9 +82,9 @@ def test_full_canonical_generator_preserves_distribution_assets(
             assert generated.read_bytes() == (original / generated.relative_to(static)).read_bytes()
 
 
-def test_manifest_keeps_icon_contract_with_classic_static_defaults() -> None:
+def test_manifest_keeps_icon_contract_with_porcelain_static_defaults() -> None:
     manifest = json.loads((brand.STATIC / "manifest.webmanifest").read_text())
-    assert manifest["theme_color"] == manifest["background_color"] == "#E9EEF4"
+    assert manifest["theme_color"] == manifest["background_color"] == "#ECECED"
     assert manifest["id"] == manifest["scope"] == "/"
     assert manifest["start_url"] == "/chat"
     assert manifest["display"] == "standalone"

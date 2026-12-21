@@ -1166,12 +1166,14 @@ export interface PackagePlanToolPresentation {
   summary: string;
 }
 
-/** A `package_plan` result that names its plan; the chat card fetches the plan itself. */
+/** A `package_plan` or `package_make_app` result that names its plan; the chat card fetches the plan itself. */
 export function packagePlanToolPresentation(item: ToolCallSummaryInput): PackagePlanToolPresentation | null {
-  if (normalizedToolName(item.toolName) !== 'packageplan' || item.isError) return null;
+  const name = normalizedToolName(item.toolName);
+  if (!['packageplan', 'packagemakeapp'].includes(name) || item.isError) return null;
   const raw = cleanToolResult(item.result);
   const planId = stringField(parsedToolResult(raw)?.plan_id) || raw.match(/\bpplan_[0-9a-f]+/)?.[0] || '';
   if (!planId) return null;
+  if (name === 'packagemakeapp') return { kind: 'package_plan', planId, summary: 'Make this an app' };
   const packageId = stringField(item.arguments?.package_id);
   return { kind: 'package_plan', planId, summary: packageId ? `Plan for ${packageId}` : 'Package plan' };
 }

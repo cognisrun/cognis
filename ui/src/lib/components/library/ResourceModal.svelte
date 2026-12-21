@@ -19,7 +19,9 @@
   const opener = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement ? document.activeElement : null;
   onDestroy(() => { if (opener?.isConnected) queueMicrotask(() => opener.focus({ preventScroll: true })); });
   const presentation = $derived(item ? readerPresentation(item) : 'content');
-  function close() { if (!busy && (!dirty || confirm('Discard unsaved artifact changes?'))) onClose(); }
+  /** Whether the document may go now: not while it saves, and only after the person agrees to drop unsaved changes. */
+  export function confirmClose(): boolean { return !busy && (!dirty || confirm('Discard unsaved artifact changes?')); }
+  function close() { if (confirmClose()) onClose(); }
   $effect(() => {
     const id = ref;
     const type = kind;

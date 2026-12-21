@@ -15,19 +15,11 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem!
     private var mainWindow: NSWindow!
     private var compactWindow: DesktopPanel!
-    private var railWindow: DesktopPanel?
-    private var railWeb: BundleWebView?
-    private var railSize = NSSize(width: 64, height: 64)
-    private var railDragOrigin: (frameY: CGFloat, pointerY: CGFloat)?
-    private var railPointerDown: (frameY: CGFloat, pointerY: CGFloat)?
-    private var railPresentationRevision = 0
-    private var railHasContent = false
     private var bundleWeb: BundleWebView?
     private var compactWeb: BundleWebView?
     private let standalone = StandaloneDocuments()
     private var conversationWindows: [String: NSWindow] { standalone.windows }
     private var conversationWeb: [String: BundleWebView] { standalone.hosts }
-    private var workspaceRelay: WorkspaceRelay?
     private var failedDocuments = Set<String>()
     private var profile: ServerProfile?
     private var snapshot: Snapshot?
@@ -36,12 +28,10 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var mainPath = "/"
     private var compactConversation: String?
     private var compactAgent: String?
-    private var compactDirect = false
     private var compactFocusRequest: String?
     private var previousApplication: NSRunningApplication?
     private var resident = false
     private var ready = false
-    private var desktopVisible = true
     private var terminating = false
     private var stateLabel = "Not connected"
     private var visibilityObservers: [NSObjectProtocol] = []
@@ -96,7 +86,7 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func drainPendingLink() {
         guard ready, snapshot?.authenticated == true, let destination = pendingLink else { return }
         // Authentication publishes before workspace restoration and agent discovery.
-        if case .panel = destination, snapshot?.panelTargets?.ready != true { return }
+        if case .panel = destination, snapshot?.agentsReady != true { return }
         pendingLink = nil
         open(destination)
     }
@@ -106,23 +96,20 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch destination {
         case .main(let route): openMain(); navigate(route)
         case .window(let target): openStandaloneWindow(target)
-        case .panel(let requested, let conversation, let direct):
+        case .panel(let requested):
             guard let snapshot, let profile else { return }
-            switch PanelTarget.presentation(requested: requested, conversation: conversation, direct: direct,
+            switch PanelTarget.presentation(requested: requested,
                 lastAgent: defaults.string(forKey: PanelTarget.historyKey(profile: profile)), snapshot: snapshot) {
             case .pending: pendingLink = destination
             case .unavailable: showError("No available agent. Create or enable an agent in Cognis first.")
-            case .unretainedConversation:
-                showError("This conversation is not a retained tab for this agent. Open its /chat/ link, or pin the conversation first.")
-            case .open(let agent, let conversation, let direct):
-                openAgent(agent, conversation: conversation, direct: direct)
+            case .open(let agent): openAgent(agent)
             }
         }
     }
 
     @objc private func toggleLastPanel() {
         guard profile != nil else { openMain(); return }
-        pendingLink = .panel(agent: nil, conversation: nil, direct: false)
+        pendingLink = .panel(agent: nil)
         drainPendingLink()
         if snapshot?.authenticated == false { openMain() }
     }
@@ -188,7 +175,6 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem.button?.image = template
         statusItem.button?.toolTip = appName + " — " + configuration.flavor.rawValue
         recorder.statusItem = statusItem
-        desktopVisible = defaults.object(forKey: "desktopVisible") as? Bool ?? true
         createWindows()
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
@@ -217,12 +203,7 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             [weak self] event in
             // AX/WebKit may synthesize a local action without an NSWindow.
             // It is not proof of a genuine click outside this application.
-            if let self, let window = event.window {
-                if window === self.railWindow, event.type == .leftMouseDown {
-                    self.railPointerDown = (window.frame.minY, NSEvent.mouseLocation.y)
-                }
-                self.outsideClick(window)
-            }
+            if let self, let window = event.window { self.outsideClick(window) }
             return event
         }
         globalClicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) {
@@ -238,7 +219,7 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                      NSApplication.didResignActiveNotification] {
             visibilityObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) {
                 [weak self] _ in MainActor.assumeIsolated {
-                    self?.publishVisibility(); self?.publishRailState()
+                    self?.publishVisibility()
                 }
             })
         }
@@ -318,15 +299,12 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         compactWindow.orderOut(nil)
         profile = value
         servers.remember(value)
-        desktopVisible = defaults.object(forKey: railKey + "-enabled") as? Bool
-            ?? defaults.object(forKey: "desktopVisible") as? Bool ?? true
         epoch = 0; currentPath = restoringPath.flatMap { validRoute($0) ? $0 : nil } ?? "/"
         mainPath = currentPath; resident = background; ready = false
         do {
             let root = Bundle.main.resourceURL!.appendingPathComponent("Web", isDirectory: true)
             let host = try BundleWebView(profile: value, root: root)
             bundleWeb = host
-            workspaceRelay = WorkspaceRelay(profile: value.origin.absoluteString, main: host.generation)
             host.onMessage = { [weak self, weak host] message in
                 guard let self, let host, self.bundleWeb === host else { return }
                 self.receive(message)
@@ -346,7 +324,7 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             host.onFailure = { [weak self, weak host] message in
                 guard let self, let host, self.bundleWeb === host else { return }
-                self.ready = false; self.workspaceRelay = nil
+                self.ready = false
                 self.invalidateSecondaryDocuments()
                 host.invalidate()
                 self.stateLabel = "App error — use Reload"; self.updateMenu()
@@ -383,6 +361,13 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         loadProfile(profile, background: resident, restoringPath: currentPath)
     }
 
+    /// A validated `#rrggbb` bridge colour (see `BridgeMessage.decode`).
+    private static func color(hex: String) -> NSColor {
+        let rgb = UInt32(hex.dropFirst(), radix: 16) ?? 0
+        return NSColor(srgbRed: CGFloat((rgb >> 16) & 255) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
+                       blue: CGFloat(rgb & 255) / 255, alpha: 1)
+    }
+
     private func receive(_ message: BridgeMessage) {
         switch message {
         case .notificationSettings(let action):
@@ -391,8 +376,6 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 publishNotificationStatus()
                 if action == "show" { showNotificationOptions() }
             }
-        case .workspace(let frame):
-            if let host = bundleWeb { relayWorkspace(frame, from: host) }
         case .notificationScope(let scope, let account):
             notifications.setScope(scope, account: account, profile: profile?.origin.absoluteString)
             recorder.setAccount(account, profile: profile)
@@ -405,16 +388,12 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .openResourceWindow(let target): openStandaloneWindow(target)
         case .saveDiagnostic, .openReference, .keepAwake:
             break // File saves and display assertions belong to the trusted originating WebView.
-        case .avatar, .rail, .railSize, .panelState:
-            break // Rail/panel capabilities are accepted only from their own documents.
+        case .panelState:
+            break // Panel state is accepted only from the panel document.
         case .appearance(let theme, let background):
-            let rgb = UInt32(background.dropFirst(), radix: 16) ?? 0
-            let color = NSColor(srgbRed: CGFloat((rgb >> 16) & 255) / 255,
-                                green: CGFloat((rgb >> 8) & 255) / 255,
-                                blue: CGFloat(rgb & 255) / 255, alpha: 1)
+            let color = Self.color(hex: background)
             let appearance = NSAppearance(named: theme == "dark" ? .darkAqua : .aqua)
             mainWindow.appearance = appearance; compactWindow.appearance = appearance
-            railWindow?.appearance = appearance
             for window in conversationWindows.values {
                 window.appearance = appearance; window.backgroundColor = color
                 window.contentView?.layer?.backgroundColor = color.cgColor
@@ -422,6 +401,10 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             mainWindow.backgroundColor = color
             mainSurface?.layer?.backgroundColor = color.cgColor
             compactSurface?.layer?.backgroundColor = color.cgColor
+        case .topChrome(let background):
+            // Only the main window's title bar strip: the document under it paints this colour at its top edge
+            // (an app band). The window background and the other windows keep the app colour.
+            mainSurface?.layer?.backgroundColor = Self.color(hex: background).cgColor
         case .snapshot(let value):
             guard value.epoch >= epoch else { return }
             if value.epoch != epoch {
@@ -436,9 +419,7 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if !value.authenticated {
                 invalidateSecondaryDocuments()
                 if pendingLink != nil { openMain() }
-            } else if compactDirect, !value.agents.contains(where: { $0.agentId == compactAgent }) {
-                dismissCompact()
-            } else if !compactDirect, let id = compactConversation, !value.pins.contains(where: { $0.conversationId == id }) {
+            } else if let agent = compactAgent, !value.agents.contains(where: { $0.agentId == agent }) {
                 dismissCompact()
             }
             if let review = pendingReview {
@@ -446,7 +427,6 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 bundleWeb?.send(review.command)
             }
             stateLabel = value.authenticated ? value.connection.capitalized : "Sign in"
-            rebuildIcons()
             updateMenu()
             drainPendingLink()
         case .route(let path):
@@ -483,37 +463,23 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Existing agent picker; creates nothing without explicit user action.
         navigate("/chat/new")
     }
-    private func openPin(_ pin: Pin) {
-        guard bundleWeb != nil, ready, snapshot?.authenticated == true,
-               snapshot?.pins.contains(pin) == true else { return }
-        openAgent(pin.agentId, conversation: pin.conversationId)
-    }
-    static func shouldTogglePinnedPopup(visible: Bool, currentAgent: String?, targetAgent: String,
-                                       explicitConversation: String?) -> Bool {
-        PanelTarget.shouldDismiss(visible: visible, currentAgent: currentAgent, targetAgent: targetAgent,
-            explicitConversation: explicitConversation, ownedInteraction: false)
-    }
-    static func railDragY(frameY: CGFloat, pointerStartY: CGFloat, currentPointerY: CGFloat) -> CGFloat {
-        frameY + currentPointerY - pointerStartY
-    }
-    private func openAgent(_ agentId: String, conversation: String? = nil, direct: Bool = false) {
+    /// Shows an agent's direct chat in the compact panel, or hides it when that agent is already showing.
+    private func openAgent(_ agentId: String) {
         guard ready, snapshot?.authenticated == true, validIdentifier(agentId) else { return }
         if compactWindow.isVisible,
            interactionDepth > 0 || compactWindow.attachedSheet != nil || NSApp.modalWindow != nil {
             compactWindow.orderFrontRegardless()
             return
         }
-        if PanelTarget.shouldDismiss(visible: compactWindow.isVisible, currentAgent: compactAgent,
-            targetAgent: agentId, explicitConversation: conversation,
+        if PanelTarget.shouldDismiss(visible: compactWindow.isVisible, currentAgent: compactAgent, targetAgent: agentId,
             ownedInteraction: interactionDepth > 0 || compactWindow.attachedSheet != nil || NSApp.modalWindow != nil) {
             dismissCompact()
             return
         }
-        let path = "/native-pinned?agent=\(agentId)" + (direct ? "&direct=1" : (conversation.map { "&conversation=\($0)" } ?? ""))
-        let sameDocument = compactAgent == agentId && compactDirect == direct && (direct || compactConversation == conversation)
-        compactDirect = direct
+        let path = "/native-pinned?agent=\(agentId)"
+        let sameDocument = compactAgent == agentId
         compactAgent = agentId
-        if !sameDocument { compactConversation = conversation }
+        if !sameDocument { compactConversation = nil }
         if compactWeb == nil {
             guard let host = makeSecondaryDocument(surface: "pinned") else { return }
             compactWeb = host
@@ -524,18 +490,14 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else if !sameDocument {
             compactWeb?.send(["type": "navigate", "path": path])
         }
-        compactWindow.title = "Pinned conversation — " + appName
+        compactWindow.title = "Agent chat — " + appName
         if !NSApp.isActive { previousApplication = NSWorkspace.shared.frontmostApplication }
-        if let icon = railWindow, let visible = icon.screen?.visibleFrame {
-            compactWindow.setFrame(anchoredFrame(icon: icon.frame, size: compactWindow.frame.size,
-                                                visible: visible), display: true)
-        } else { clamp(compactWindow) }
+        clamp(compactWindow)
         compactWindow.makeKeyAndOrderFront(nil)
         compactWindow.makeFirstResponder(compactWeb?.web)
         NSApp.activate()
         compactFocusRequest = UUID().uuidString
         if let profile { defaults.set(agentId, forKey: PanelTarget.historyKey(profile: profile)) }
-        publishRailState()
         publishVisibility()
         focusCompactComposer()
     }
@@ -555,8 +517,6 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         compactWeb?.send(["type": "navigate", "path": "/companion"])
         compactConversation = nil
         compactAgent = nil
-        compactDirect = false
-        publishRailState()
         if NSApp.isActive, !mainWindow.isVisible, !conversationWindows.values.contains(where: \.isVisible),
            settings?.window?.isVisible != true { previous?.activate() }
     }
@@ -565,7 +525,6 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let owned = interactionDepth > 0 || compactWindow.attachedSheet != nil
             || NSApp.modalWindow != nil
         let inside = clickedWindow === compactWindow
-            || clickedWindow === railWindow
             || clickedWindow?.parent === compactWindow
             || clickedWindow?.level == .popUpMenu
         if shouldDismissPanel(outside: !inside, ownedInteraction: owned) { dismissCompact() }
@@ -591,13 +550,13 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return false
     }
     private func publishVisibility() {
-        let hosts = [bundleWeb, compactWeb, railWeb] + conversationWeb.values.map(Optional.some)
+        let hosts = [bundleWeb, compactWeb] + conversationWeb.values.map(Optional.some)
         for host in hosts {
             guard let host else { continue }
             let window = host.web.window
             let visible = window?.isVisible == true && window?.isMiniaturized == false
                 && window?.occlusionState.contains(.visible) == true
-            let focused = host !== railWeb && visible && window?.isKeyWindow == true
+            let focused = visible && window?.isKeyWindow == true
             host.setDocumentVisible(visible)
             host.send(["type": "visibility", "visible": visible, "focused": focused])
         }
@@ -611,18 +570,12 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if self.compactWeb === host { self.focusCompactComposer() }
         }
         host.onOpenLink = { [weak self] destination in self?.open(destination) }
-        (host.web as? RailWebView)?.onPointerChange = { [weak self, weak host] in
-            guard let self, let host, self.railWeb === host else { return }
-            self.publishRailState()
-        }
         host.onFailure = { [weak self, weak host] message in
             guard let self, let host, self.activeDocuments.contains(where: { $0 === host }) else { return }
             host.setDocumentVisible(false)
             host.send(["type": "visibility", "visible": false, "focused": false])
             if self.compactWeb === host {
                 self.dismissCompact(); host.invalidate(); self.compactWeb = nil; self.compactWindow.contentView = nil
-            } else if self.railWeb === host {
-                self.dismissCompact(); self.retireRail()
             } else if let id = self.conversationWeb.first(where: { $0.value === host })?.key {
                 self.failedDocuments.insert(id)
                 host.invalidate()
@@ -633,11 +586,9 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         host.onReload = { [weak self, weak host] in
             guard let self, let host, self.activeDocuments.contains(where: { $0 === host }) else { return }
             if self.compactWeb === host {
-                let agent = self.compactAgent, conversation = self.compactConversation, direct = self.compactDirect
+                let agent = self.compactAgent
                 self.dismissCompact(); host.invalidate(); self.compactWeb = nil; self.compactWindow.contentView = nil
-                if let agent { self.openAgent(agent, conversation: conversation, direct: direct) }
-            } else if self.railWeb === host {
-                self.dismissCompact(); self.retireRail(); self.rebuildIcons()
+                if let agent { self.openAgent(agent) }
             } else if let id = self.conversationWeb.first(where: { $0.value === host })?.key,
                       let window = self.conversationWindows[id], let target = self.standalone.target(id: id) {
                 _ = self.windowShouldClose(window); window.close(); self.openStandaloneWindow(target)
@@ -645,30 +596,20 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         host.onMessage = { [weak self, weak host] message in
             guard let self, let host, self.profile == host.profile,
-                  self.compactWeb === host || self.railWeb === host || self.conversationWeb.values.contains(where: { $0 === host })
+                  self.compactWeb === host || self.conversationWeb.values.contains(where: { $0 === host })
             else { return }
             switch message {
-            case .workspace(let frame): self.relayWorkspace(frame, from: host)
             case .openWindow(let id): self.openConversationWindow(id)
             case .openResourceWindow(let target): self.openStandaloneWindow(target)
             case .notificationSettings(let action): self.receive(.notificationSettings(action))
             case .openMain(let path): self.openMain(); self.navigate(path)
-            case .rail(let action, let agentId, let delta):
-                guard self.railWeb === host else { return }
-                self.handleRail(action, agentId: agentId, delta: delta)
-            case .railSize(let width, let height):
-                guard self.railWeb === host else { return }
-                self.railHasContent = true
-                self.railSize = NSSize(width: width, height: height); self.layoutRail()
-                if self.desktopVisible { self.railWindow?.orderFrontRegardless() }
             case .panelState(let agentId, let conversationId):
                 guard self.compactWeb === host, self.compactWindow.isVisible else { return }
                 guard agentId == self.compactAgent else { return }
                 self.compactConversation = conversationId
-                self.publishRailState()
                 self.focusCompactComposer()
             case .dismiss:
-                if self.compactWeb === host || self.railWeb === host { self.dismissCompact() }
+                if self.compactWeb === host { self.dismissCompact() }
                 else { host.web.window?.performClose(nil) }
             default: break // Only the resident main document owns native projections/notifications.
             }
@@ -715,7 +656,6 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         publishVisibility()
     }
     private func invalidateSecondaryDocuments() {
-        retireRail()
         compactWeb?.invalidate(); compactWeb = nil
         compactWindow?.contentView = nil; compactWindow?.orderOut(nil)
         compactConversation = nil
@@ -725,152 +665,21 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         failedDocuments.removeAll()
     }
     private var activeDocuments: [BundleWebView] {
-        [bundleWeb, compactWeb, railWeb].compactMap { $0 } + Array(conversationWeb.values)
-    }
-    private func relayWorkspace(_ frame: WorkspaceFrame, from host: BundleWebView) {
-        guard let workspaceRelay, activeDocuments.contains(where: { $0 === host }) else { return }
-        let documents = activeDocuments
-        let targets = workspaceRelay.route(frame, source: host.generation,
-            documents: Set(documents.map(\.generation))) {
-                for replica in documents where replica !== bundleWeb {
-                    replica.send(["type": "workspace-reset"])
-                }
-            }
-        for target in documents where targets.contains(target.generation) {
-            target.send(["type": "workspace", "frame": frame.value])
-        }
+        [bundleWeb, compactWeb].compactMap { $0 } + Array(conversationWeb.values)
     }
     private func clearProjection() {
         snapshot = nil
-        retireRail()
         compactConversation = nil
-    }
-    private func rebuildIcons() {
-        guard snapshot?.authenticated == true, desktopVisible else {
-            railWindow?.orderOut(nil); return
-        }
-        if railWeb == nil {
-            guard let host = makeSecondaryDocument(surface: "rail") else { return }
-            let panel = DesktopPanel(contentRect: NSRect(origin: .zero, size: railSize),
-                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-            panel.level = .floating; panel.hidesOnDeactivate = false
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            panel.backgroundColor = .clear; panel.isOpaque = false; panel.hasShadow = false
-            panel.isReleasedWhenClosed = false
-            railWeb = host; railWindow = panel
-            panel.contentView = host.web
-            layoutRail()
-            host.start(path: "/native-rail")
-        }
-        layoutRail()
-        if railHasContent { railWindow?.orderFrontRegardless() }
-        publishRailState()
-    }
-    private func retireRail() {
-        railDragOrigin = nil
-        railPointerDown = nil
-        railHasContent = false
-        railWeb?.invalidate(); railWeb = nil
-        railWindow?.contentView = nil; railWindow?.close(); railWindow = nil
-    }
-    private func publishRailState() {
-        let mouse = NSEvent.mouseLocation
-        let inside = railWindow?.isVisible == true && railWindow?.frame.contains(mouse) == true
-        let local = railWindow.map { $0.convertPoint(fromScreen: mouse) } ?? .zero
-        railPresentationRevision += 1
-        railWeb?.send(["type": "rail-state",
-            "revision": railPresentationRevision, "pointerInside": inside,
-            "pointerX": local.x, "pointerY": (railWindow?.frame.height ?? 0) - local.y,
-            "focused": railWindow?.isKeyWindow == true,
-            "selectedAgentId": compactWindow?.isVisible == true ? compactAgent as Any? ?? NSNull() : NSNull(),
-            "side": defaults.string(forKey: railKey + "-side") == "left" ? "left" : "right"])
-    }
-    private func handleRail(_ action: String, agentId: String?, delta: Double?) {
-        guard snapshot?.authenticated == true else { return }
-        switch action {
-        case "open": if let agentId { openAgent(agentId) }
-        case "ready": publishRailState()
-        case "empty": railHasContent = false; railWindow?.orderOut(nil); dismissCompact()
-        case "drag-start":
-            dismissCompact()
-            railDragOrigin = railPointerDown
-        case "drag-move":
-            guard let origin = railDragOrigin else { return }
-            let pointer = NSEvent.mouseLocation
-            railPlacement.drag(pointer: pointer,
-                y: Self.railDragY(frameY: origin.frameY, pointerStartY: origin.pointerY, currentPointerY: pointer.y),
-                displays: railDisplays, size: railSize)
-            layoutRail()
-        case "drag-end":
-            if railDragOrigin != nil { handleRail("drag-move", agentId: nil, delta: nil) }
-            railDragOrigin = nil; railPointerDown = nil
-        case "step":
-            dismissCompact()
-            if let y = railWindow?.frame.minY, let delta { positionRail(y: y - delta) }
-        default: break
-        }
-    }
-    private var railKey: String { "CognisRail-\(profile?.storageIdentifier.uuidString ?? "")" }
-    private var railPlacement: DesktopRailPlacement { DesktopRailPlacement(defaults: defaults, key: railKey) }
-    private var railDisplays: [DesktopRailPlacement.Display] { NSScreen.screens.map(DesktopRailPlacement.display) }
-    private func layoutRail() {
-        guard let screen = railPlacement.selected(in: railDisplays), let railWindow else { return }
-        let frame = railPlacement.frame(on: screen, size: railSize)
-        if frame != railWindow.frame { railWindow.setFrame(frame, display: true) }
-        publishRailState()
-    }
-    private func positionRail(y: CGFloat) {
-        guard let screen = railPlacement.selected(in: railDisplays) else { return }
-        railPlacement.move(y: y, on: screen, size: railSize)
-        layoutRail()
-    }
-    @objc private func dockLeft() { dismissCompact(); defaults.set("left", forKey: railKey + "-side"); layoutRail() }
-    @objc private func dockRight() { dismissCompact(); defaults.set("right", forKey: railKey + "-side"); layoutRail() }
-    @objc private func toggleRailTuck() { railWeb?.send(["type": "rail-tuck"]) }
-    private func pinMenuItem(_ pin: Pin) -> NSMenuItem {
-        let item = NSMenuItem(title: pin.agentName + " — " + pin.title, action: #selector(pinSelected(_:)), keyEquivalent: "")
-        item.representedObject = pin.conversationId
-        item.target = self
-        return item
-    }
-    @objc private func pinSelected(_ sender: NSMenuItem) {
-        if let id = sender.representedObject as? String, let pin = snapshot?.pins.first(where: { $0.conversationId == id }) {
-            openPin(pin)
-        }
-    }
-    @objc private func toggleDesktop() {
-        desktopVisible.toggle()
-        defaults.set(desktopVisible, forKey: railKey + "-enabled")
-        rebuildIcons()
-        if !desktopVisible && compactWindow.isVisible { dismissCompact() }
-        updateMenu()
     }
     @objc private func agentSelected(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String,
               snapshot?.agents.contains(where: { $0.agentId == id }) == true else { return }
-        openAgent(id, direct: true)
+        openAgent(id)
     }
     @objc private func showSettings() {
         settings?.close()
-        settings = NativeSettingsWindow(railVisible: desktopVisible,
-            left: defaults.string(forKey: railKey + "-side") == "left",
-            displays: NSScreen.screens.map { screen in
-                (id: DesktopRailPlacement.display(screen).id, name: screen.localizedName)
-            },
-            selectedDisplay: railPlacement.selected(in: railDisplays)?.id,
-            displayChanged: { [weak self] id in
-                guard let self, let display = self.railDisplays.first(where: { $0.id == id }) else { return }
-                self.dismissCompact()
-                self.railPlacement.select(display)
-                self.layoutRail()
-            },
+        settings = NativeSettingsWindow(
             previews: defaults.object(forKey: "notificationPreviews") as? Bool ?? true,
-            rail: { [weak self] in self?.toggleDesktop() },
-            side: { [weak self] left in
-                if left { self?.dockLeft() } else { self?.dockRight() }
-                self?.showSettings()
-            },
-            tuck: { [weak self] in self?.toggleRailTuck() },
             preview: { [weak self] in self?.toggleNotificationPreviews() },
             notifications: { [weak self] in self?.showNotificationOptions() }, startup: login.menu(),
             shortcut: HotKeyPreference.load(from: defaults), shortcutStatus: hotKey.status,
@@ -932,14 +741,11 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 < $1.visibleFrame.intersection(frame).width * $1.visibleFrame.intersection(frame).height
         } ?? NSScreen.main
         guard let visible = display?.visibleFrame else { return }
-        let width = min(frame.width, visible.width), height = min(frame.height, visible.height)
-        let next = NSRect(x: min(max(frame.minX, visible.minX), visible.maxX - width),
-                          y: min(max(frame.minY, visible.minY), visible.maxY - height), width: width, height: height)
+        let next = confinedFrame(frame, to: visible)
         if next != frame { window.setFrame(next, display: true) }
     }
     private func clampAll() {
         clamp(mainWindow); clamp(compactWindow)
-        layoutRail()
     }
     func windowDidChangeBackingProperties(_ notification: Notification) { clampAll() }
     func windowDidResize(_ notification: Notification) {
@@ -971,7 +777,7 @@ final class CompanionApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     private func publishNotificationStatus() {
-        for host in [bundleWeb, compactWeb, railWeb].compactMap({ $0 }) + Array(conversationWeb.values) {
+        for host in activeDocuments {
             host.send(notifications.status)
         }
     }

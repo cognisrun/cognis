@@ -512,6 +512,89 @@ async def test_deliver_task_result_direct_sends_channel_message_without_follow_u
 
 
 @pytest.mark.asyncio
+async def test_direct_notification_of_a_complete_step_is_sent_as_written(
+    tmp_path: object,
+) -> None:
+    engine, session_factory = await _runtime(tmp_path)
+    channel_delivery = _ChannelDelivery()
+    workflow_engine = WorkflowEngine(
+        session_factory=session_factory,
+        providers=SimpleNamespace(guardrails=_Guardrails()),
+        agent_loop=SimpleNamespace(),
+        step_evaluator=SimpleNamespace(),
+        workflow_registry=SimpleNamespace(),
+        session_manager=SimpleNamespace(),
+        event_bus=EventBus(),
+        pause_waiter=SimpleNamespace(),
+        channel_delivery=channel_delivery,
+    )
+    async with session_factory() as session:
+        await create_user(
+            session, email="user@example.com", name="User", password_hash="hash", role="user"
+        )
+        await create_agent(
+            session, agent_id="agent-1", owner_email="user@example.com", name="Agent"
+        )
+        conversation = await create_conversation(
+            session,
+            user_email="user@example.com",
+            agent_id="agent-1",
+            context_type="signal",
+            context_ref="signal:acct-1:chat-1",
+            context_data={"channel_type": "signal", "account_id": "acct-1", "chat_id": "chat-1"},
+            title="Signal",
+        )
+        await session.commit()
+
+    message = "Morning: water the plants\nNext: 09:00 Standup\n/d/dlv_example?from=apps"
+    workflow = Workflow(
+        workflow_id="workflow-brief",
+        name="Brief",
+        steps=[
+            StepDefinition(
+                name="notify",
+                type="complete",
+                complete={"status": "completed", "summary": message},
+            )
+        ],
+    )
+    state = WorkflowState(
+        current_step="notify",
+        step_outputs={"notify": {"summary": message, "notification": {"mode": "direct"}}},
+    )
+
+    def brief(task_id: str, result_data: dict[str, object] | None) -> TaskModel:
+        return TaskModel(
+            task_id=task_id,
+            title="Daily brief",
+            description="Publish the daily brief",
+            status=TaskStatus.COMPLETED,
+            priority=0,
+            created_by="user@example.com",
+            agent_id="agent-1",
+            source_type="chat",
+            source_ref=conversation.conversation_id,
+            delivery=TaskDelivery(mode="same_conversation"),
+            completion_delivery=CompletionDeliveryPolicy(completion_mode_family="direct"),
+            result_summary=message,
+            result_data=result_data,
+            applied_completion_mode="direct",
+        )
+
+    written = brief("task-brief-direct", None)
+    written.result_data = await workflow_engine._build_result_data(written, state, workflow)
+    await workflow_engine._deliver_task_result(written)
+    # A task outcome without a step-written notification keeps its wrapper.
+    await workflow_engine._deliver_task_result(brief("task-brief-default", None))
+
+    assert [call[1] for call in channel_delivery.calls] == [
+        message,
+        f"Task completed: Daily brief\n\nGoal: Publish the daily brief\n\n{message}",
+    ]
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_direct_workflow_partial_delivery_stays_on_durable_path_without_fallback(
     tmp_path: object,
 ) -> None:

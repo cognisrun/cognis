@@ -12,12 +12,14 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from cognis import json_codec as json
 from cognis.api.serializers import (
     project_agent_to_response,
     project_grant_to_response,
     project_source_to_response,
     project_to_response,
 )
+from cognis.core.packages.ownership import OwnedByAppError
 from cognis.core.project_access import (
     ProjectAssignmentError,
     append_project_instructions,
@@ -28,6 +30,7 @@ from cognis.core.project_access import (
 from cognis.core.project_knowledge import project_knowledgebase_metadata, set_project_knowledgebase
 from cognis.core.project_management import ProjectManagementService, require_project
 from cognis.core.skill_sharing import list_project_skills
+from cognis.core.workflow_management import refuse_app_workflow_binding
 from cognis.models.tool import NativeToolDefinition as ToolDefinition
 from cognis.models.tool import ToolCapability, ToolSource
 from cognis.store.project_knowledge import list_project_knowledgebases
@@ -394,6 +397,19 @@ def project_tools() -> list[ToolDefinition]:
     return [*_READ_TOOLS, *_MANAGE_TOOLS]
 
 
+async def _app_binding_refusal(
+    session: AsyncSession, workflow_id: str, viewer_email: str, *, detach_from: str | None = None
+) -> None:
+    """Refuse moving an installed app's workflow between projects, naming the app to
+    whoever may read its setup."""
+    try:
+        await refuse_app_workflow_binding(
+            session, workflow_id, viewer_email, detach_from=detach_from
+        )
+    except OwnedByAppError as exc:
+        raise ValueError(json.dumps(exc.payload)) from exc
+
+
 def build_project_tool_handlers(
     session_factory: async_sessionmaker[AsyncSession],
     *,
@@ -687,6 +703,7 @@ def build_project_tool_handlers(
         await service.require_workflow(str(arguments["workflow_id"]), project_id, _user(context))
         async with session_factory() as session:
             await _require_role(session, project_id, _user(context), "manage")
+            await _app_binding_refusal(session, str(arguments["workflow_id"]), _user(context))
             await attach_project_workflow(session, project_id, str(arguments["workflow_id"]))
             await session.commit()
         return {"ok": True}
@@ -697,6 +714,12 @@ def build_project_tool_handlers(
         project_id = str(arguments["project_id"])
         async with session_factory() as session:
             await _require_role(session, project_id, _user(context), "manage")
+            await _app_binding_refusal(
+                session,
+                str(arguments["workflow_id"]),
+                _user(context),
+                detach_from=project_id,
+            )
             ok = await detach_project_workflow(session, project_id, str(arguments["workflow_id"]))
             await session.commit()
         return {"ok": ok}

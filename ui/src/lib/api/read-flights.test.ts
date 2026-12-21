@@ -71,6 +71,27 @@ describe('metadata read flights', () => {
     await expect(second).resolves.toBe('after hint');
   });
 
+  it('keeps event-owned reads through mutations but not through other invalidation', async () => {
+    const flights = new ReadFlights();
+    const event = deferred<string>();
+    const transport = deferred<string>();
+    const kept = flights.run('event', () => event.promise, null, 'event');
+    const dropped = flights.run('transport', () => transport.promise);
+    flights.invalidate({ preserveEventOwned: true });
+    transport.resolve('stale');
+    await expect(dropped).rejects.toBeInstanceOf(MetadataReadInvalidatedError);
+    event.resolve('answer');
+    await expect(kept).resolves.toBe('answer');
+
+    const later = flights.run('event', (signal) => new Promise<string>((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }), null, 'event');
+    const rejected = expect(later).rejects.toBeInstanceOf(MetadataReadInvalidatedError);
+    await Promise.resolve();
+    flights.invalidate();
+    await rejected;
+  });
+
   it('still fences a sealed read when access or data is invalidated', async () => {
     const flights = new ReadFlights();
     const old = deferred<string>();

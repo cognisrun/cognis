@@ -21,5 +21,7 @@ export default defineConfig({
   projects: [
     { name: 'chromium-1440', use: { browserName: 'chromium', viewport: { width: 1440, height: 900 } } },
     { name: 'webkit-iphone-390', use: { ...devices['iPhone 14'], viewport: { width: 390, height: 844 } } },
+    { name: 'chromium-390', use: { ...devices['Pixel 7'], browserName: 'chromium', viewport: { width: 390, height: 844 } } },
+    { name: 'webkit-1440', use: { browserName: 'webkit', viewport: { width: 1440, height: 900 } } },
   ],
 });

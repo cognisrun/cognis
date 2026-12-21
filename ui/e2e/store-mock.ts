@@ -65,8 +65,10 @@ export interface StoreMockOptions {
   dismissStatus?: number;
   /** The personal journal has an entry document (`ENTRY_ID`), so tapping its tile opens the document instead of the app page. */
   entry?: boolean;
+  /** One saved Journal still on the recorded older version. */
+  bundledUpdate?: boolean;
   /** Phase B: an executable instance app. `get`: not got yet. `update`: got at 1.0.0, and 1.1.0 can do more, so it waits for the OK. */
-  instance?: 'get' | 'update';
+  instance?: 'get' | 'update' | 'clean';
   /** Phase C: what Cognis Store answers. `ok` lists its apps beside the others; `unreachable` and `disabled` list none. */
   official?: 'ok' | 'unreachable' | 'disabled';
   /** With `official: 'ok'`: three store apps with real art (Car service book, Coffee brewer, Family tree) lead the hero. */
@@ -87,7 +89,8 @@ export async function installStoreMock(page: Page, options: StoreMockOptions = {
   let followupReads = 0;
   let recovered = false;
   let dismissAttempted = false;
-  let notesGot = options.instance === 'update';
+  const clean = options.instance === 'clean';
+  let notesGot = options.instance === 'update' || clean;
   let notesAccepted = false;
   let storeSkillGot = false;
   const requests: { method: string; path: string; body: any }[] = [];
@@ -95,18 +98,19 @@ export async function installStoreMock(page: Page, options: StoreMockOptions = {
   // setup is applied, and the follow-up turning healthy once its problems are checked again.
   const followup = () => (recovered
     ? { ...followupSummary, status: 'active', status_detail: null, health_status: 'ok', health_issue_count: 0 } : followupSummary);
-  const personal = options.entry ? { ...personalSummary, entry: { kind: 'deliverable' as const, id: ENTRY_ID, title: null } } : personalSummary;
+  const personal = { ...personalSummary, entry: options.entry ? { kind: 'deliverable' as const, id: ENTRY_ID, title: null } : personalSummary.entry };
+  if (options.bundledUpdate) personal.package_version = recorded.product.configurations[1].package_version;
   // With `instance: 'update'` the person also has a Notes app set up, whose tile then offers the update.
-  const notesSetUp = { ...personalSummary, id: 'pcfg_notes', package_id: NOTES_ID, package_name: 'Notes', title: 'Notes', entry: null, badge: 0 };
-  const configurations = () => [
+  const notesSetUp = { ...personalSummary, id: 'pcfg_notes', package_id: NOTES_ID, package_version: '1.0.0', package_name: 'Notes', title: 'Notes', entry: options.entry ? personal.entry : null, badge: 0 };
+  const configurations = () => options.bundledUpdate ? [personal] : [
     followup(), personal, ...(applied ? [packages.configurations[0]] : []), ...(projects ? [teamSummary] : []),
-    ...(options.instance === 'update' ? [notesSetUp] : []),
+    ...(options.instance === 'update' || clean ? [notesSetUp] : []),
   ];
   const marketing = () => project(PROJECT_ID, 'Marketing', projectRole, {
     agents: PROJECT_AGENTS.map(projectAgent),
     apps: projects ? [{
       configuration_id: TEAM_ID, package_id: PACKAGE_ID, title: teamSummary.title, health_status: teamSummary.health_status,
-      icon_url: teamSummary.icon_url, entry: teamSummary.entry,
+      icon_url: teamSummary.icon_url, entry: options.entry ? personal.entry : teamSummary.entry,
     }] : [],
   });
   const worst = () => {
@@ -142,8 +146,16 @@ export async function installStoreMock(page: Page, options: StoreMockOptions = {
   };
   const listings = () => catalog().listings;
   const notes = (): StoreProduct => {
-    if (options.instance === 'update') {
-      const waiting = notesWithGrownUpdate({ pending: !notesAccepted });
+    if (options.instance === 'update' || clean) {
+      const waiting = notesWithGrownUpdate({ pending: !notesAccepted && !clean });
+      waiting.configurations = [notesSetUp];
+      waiting.configuration_count = 1;
+      if (clean) {
+        const audience = waiting.audiences[0];
+        audience.update = { to_version: '1.1.0', needs_ok: false, becomes_executable: false, items: [] };
+        const first = waiting.versions.find(v => v.version === '1.0.0')!;
+        waiting.versions = [first, { ...first, version: '1.1.0' }];
+      }
       return notesAccepted
         ? { ...waiting, update_available: false, installed_version: '1.1.0', got: { version: '1.1.0', pending_version: null },
           audiences: [{ ...waiting.audiences[0], version: '1.1.0', pending_version: null, update: null }] }
@@ -211,9 +223,9 @@ export async function installStoreMock(page: Page, options: StoreMockOptions = {
       if (path === `/api/v1/store/packages/${NOTES_ID}`) return json(notes());
       if (path.endsWith('/install')) { notesGot = true; return json(notes()); }
       if (path.endsWith('/update')) {
-        notesAccepted = notesAccepted || body.accept === true;
+        notesAccepted = clean || notesAccepted || body.accept === true;
         return json({ package_id: NOTES_ID, version: body.version, changes: [
-          { audience: { type: 'user', id: null }, version: notesAccepted ? body.version : '1.0.0', pending_version: notesAccepted ? null : body.version, outcome: notesAccepted ? 'accepted' : 'pending' }] });
+          { audience: { type: 'user', id: null }, version: notesAccepted ? body.version : '1.0.0', pending_version: notesAccepted ? null : body.version, outcome: clean ? 'updated' : notesAccepted ? 'accepted' : 'pending' }] });
       }
     }
     if (options.instance && path === `/api/v1/packages/${NOTES_ID}`) {
@@ -240,9 +252,10 @@ export async function installStoreMock(page: Page, options: StoreMockOptions = {
     if (path === '/api/v1/packages') return json(packages.catalog);
     if (path === `/api/v1/packages/${PACKAGE_ID}`) return json({ ...packages.package, configurations: configurations() });
     if (path === '/api/v1/package-configurations') return json(configurations());
+    if (path === '/api/v1/package-configurations/pcfg_notes') return json({ ...packages.configuration, ...notesSetUp });
     if (path === `/api/v1/package-configurations/${CONFIGURATION_ID}`) return json(options.withoutDashboard ? { ...packages.configuration, entry: null } : packages.configuration);
     if (path === `/api/v1/package-configurations/${TEAM_ID}`) return json(teamDetail);
-    if (path === `/api/v1/package-configurations/${personalSummary.id}`) return json({ ...packages.configuration, id: personalSummary.id, title: personalSummary.title, entry: personal.entry });
+    if (path === `/api/v1/package-configurations/${personalSummary.id}`) return json({ ...packages.configuration, ...personal });
     if (path === `/api/v1/package-configurations/${FOLLOWUP_ID}`) {
       // The first read shows the problems; later reads (Check again) find them fixed.
       followupReads += 1;
@@ -251,12 +264,26 @@ export async function installStoreMock(page: Page, options: StoreMockOptions = {
         ? { ...followupDetail, status: 'active', status_detail: null, health_status: 'ok', health_issue_count: 0, health: { status: 'ok', issues: [] } } : followupDetail);
     }
     if (path === '/api/v1/package-plans' && method === 'POST') {
+      if (options.bundledUpdate && body.configuration_id === PERSONAL_ID) {
+        return json({ ...packages.plans.new, configuration_id: PERSONAL_ID, package_version: recorded.product.installed_version });
+      }
+      if (body.configuration_id === notesSetUp.id && notesAccepted) {
+        return json({ ...packages.plans.new, package_id: NOTES_ID, package_version: '1.1.0', configuration_id: notesSetUp.id });
+      }
       if (!body.config?.collector?.agent_id || !body.config?.handlers?.length) {
         return json(packages.errors.invalid_config_required.body, packages.errors.invalid_config_required.status);
       }
       return json({ ...packages.plans.new, project_id: body.project_id ?? null });
     }
     if (path === `/api/v1/package-plans/${packages.plans.new.plan_id}/apply`) {
+      if (options.bundledUpdate) {
+        if (apply === 'done') personal.package_version = recorded.product.installed_version;
+        return json({ ...packages.apply[apply], configuration_id: PERSONAL_ID });
+      }
+      if (notesAccepted) {
+        if (apply === 'done') notesSetUp.package_version = '1.1.0';
+        return json({ ...packages.apply[apply], configuration_id: notesSetUp.id });
+      }
       applied = true;
       return json(packages.apply[apply]);
     }

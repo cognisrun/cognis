@@ -74,8 +74,10 @@ export function storeFixtures({ recorded, configuration }: FixtureSource) {
   });
 
   const [followupSummary, personalSummary]: PackageConfigurationSummary[] = clone(recorded.product.configurations);
+  // Default scenarios have current setups; update scenarios use the older recording.
+  followupSummary.package_version = personalSummary.package_version = journal.installed_version!;
   const followupDetail: PackageConfigurationDetail = {
-    ...clone(configuration), id: followupSummary.id, title: followupSummary.title, status: followupSummary.status,
+    ...clone(configuration), id: followupSummary.id, package_version: followupSummary.package_version, title: followupSummary.title, status: followupSummary.status,
     status_detail: followupSummary.status_detail, health_status: 'error', health_issue_count: FOLLOWUP_ISSUES.length,
     health: { status: 'error', issues: clone(FOLLOWUP_ISSUES) },
   };

@@ -8,7 +8,7 @@ export interface RichViewerContext {
   tabs: Map<string, string>;
   currentPage: () => string;
   /** Show another page of a `pages` document, as its tab would; set by the viewer once mounted. */
-  openPage?: (id: string) => void;
+  openPage?: (id: string, values?: Record<string, unknown>) => void;
   /** The revision whose definition the viewer renders; a followed head replaces it. */
   revision: () => string;
   /** Rendered revisions that received another revision's results; their custom views are retired. */

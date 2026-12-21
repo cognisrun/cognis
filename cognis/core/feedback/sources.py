@@ -72,6 +72,16 @@ def rich_text(value: Any) -> str:
     if isinstance(value, list):
         return "\n".join(rich_text(item) for item in value)
     if isinstance(value, dict):
+        # Quiz solutions are not reader text or comment anchors.
+        if value.get("type") == "quiz" and isinstance(value.get("questions"), list):
+            value = {
+                **value,
+                "questions": [
+                    {k: v for k, v in q.items() if k not in ("solution", "solution64")}
+                    for q in value["questions"]
+                    if isinstance(q, dict)
+                ],
+            }
         return "\n".join(rich_text(value[key]) for key in sorted(value))
     return ""
 
@@ -160,6 +170,8 @@ class Sources:
         if subject is None:
             raise FeedbackError(404, "not_found", "Feedback source is unavailable")
         if actor.share_id:
+            from cognis.core.packages.privacy import public_ref_allowed
+
             share = await db.get(rows.FeedbackShareRow, actor.share_id)
             if (
                 share is None
@@ -168,6 +180,7 @@ class Sources:
                 or share.source != subject.source
                 or share.content_digest != subject.content_digest
                 or aware(share.expires_at) <= datetime.now(UTC)
+                or not await public_ref_allowed(db, subject.source["content_ref"])
                 or not await self.content_access(db, subject, share.owner_email)
             ):
                 raise FeedbackError(404, "not_found", "Comment share is unavailable")

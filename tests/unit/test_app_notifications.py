@@ -17,9 +17,18 @@ from cognis.api.authentication import AuthenticatedUser
 from cognis.api.routes.dashboard import router
 from cognis.core.artifact_sharing import manage_document_shares
 from cognis.core.schedule_management import delete_user_schedule
+from cognis.core.user_preferences import UserPreferencesService
 from cognis.store.models import Schedule
 from cognis.store.queries import create_schedule
-from tests.unit.package_env import ATLAS, BROOK, OTHER, OWNER, PackageEnv, package_env
+from tests.unit.package_env import (
+    ATLAS,
+    BROOK,
+    OTHER,
+    OWNER,
+    PackageEnv,
+    as_before_apps_owned_their_resources,
+    package_env,
+)
 from tests.unit.test_journal_package import NEW_CONFIG, ledger_of, make_service, plan
 
 pytestmark = pytest.mark.asyncio
@@ -34,6 +43,8 @@ async def dashboard_client(env: PackageEnv, email: str) -> AsyncIterator[httpx.A
     app = FastAPI()
     app.include_router(router)
     app.state.session_factory = env.factory
+    # Dashboard notices a person dismissed live in their preferences.
+    app.state.user_preferences = UserPreferencesService(env.factory, None)
 
     @app.middleware("http")
     async def authenticate(request: Request, call_next: RequestResponseEndpoint) -> Response:
@@ -75,13 +86,14 @@ async def test_an_unhealthy_app_is_one_notification_that_can_be_dismissed(
         async with dashboard_client(env, OWNER) as client:
             assert await issues(client) == []
 
-            await delete_user_schedule(
-                session_factory=env.factory,
-                scheduler=None,
-                notification_service=None,
-                owner_email=OWNER,
-                schedule_id=ledger["schedule.collect"],
-            )
+            with as_before_apps_owned_their_resources():
+                await delete_user_schedule(
+                    session_factory=env.factory,
+                    scheduler=None,
+                    notification_service=None,
+                    owner_email=OWNER,
+                    schedule_id=ledger["schedule.collect"],
+                )
             # A failed schedule the app manages is folded into it; an unmanaged one is not.
             async with env.factory() as db:
                 unmanaged = await create_schedule(
@@ -207,13 +219,14 @@ async def test_a_schedule_failure_shows_while_an_unrelated_app_finding_is_dismis
 async def test_only_the_owner_sees_and_dismisses_an_apps_issue(tmp_path: Path) -> None:
     async with package_env(tmp_path) as env:
         configuration, ledger = await configured(env)
-        await delete_user_schedule(
-            session_factory=env.factory,
-            scheduler=None,
-            notification_service=None,
-            owner_email=OWNER,
-            schedule_id=ledger["schedule.collect"],
-        )
+        with as_before_apps_owned_their_resources():
+            await delete_user_schedule(
+                session_factory=env.factory,
+                scheduler=None,
+                notification_service=None,
+                owner_email=OWNER,
+                schedule_id=ledger["schedule.collect"],
+            )
         async with dashboard_client(env, OTHER) as client:
             assert await issues(client) == []
             assert (await dismiss(client, configuration, COLLECT_MISSING)).status_code == 404

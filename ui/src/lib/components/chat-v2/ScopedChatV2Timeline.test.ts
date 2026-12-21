@@ -207,36 +207,6 @@ describe('ScopedChatV2Timeline history backfill', () => {
     view.unmount();
   });
 
-  it('fills a reduced editable history window and stops automatic retries after a page error', async () => {
-    const editableScope: TimelineScope = {
-      key: 'conversation:reduced-history',
-      kind: 'conversation',
-      conversation_id: 'reduced-history',
-    };
-    const payload = snapshot(editableScope, [message(3)], 'before-3');
-    payload.timeline.history_window_reduced = true;
-    const api = {
-      snapshot: vi.fn().mockResolvedValue(payload),
-      sync: vi.fn(),
-      timeline: vi.fn()
-        .mockResolvedValueOnce(backfill(editableScope, [message(2)], 'before-2'))
-        .mockRejectedValueOnce(new Error('Document storage unavailable'))
-        .mockResolvedValueOnce(backfill(editableScope, [message(1)], null)),
-    };
-    render(ScopedChatV2Timeline, {
-      scope: editableScope, api, realtime: realtime(), hasEditableComposer: true,
-    });
-    await screen.findByText('Document storage unavailable');
-    expect(api.timeline).toHaveBeenCalledTimes(2);
-    expect(api.timeline).toHaveBeenNthCalledWith(1, editableScope, timelineOptions('before-3'));
-    expect(api.timeline).toHaveBeenNthCalledWith(2, editableScope, timelineOptions('before-2'));
-    ResizeObserverMock.instances.forEach((observer) => observer.emit());
-    await waitFor(() => expect(api.timeline).toHaveBeenCalledTimes(2));
-    await fireEvent.click(screen.getByRole('button', { name: /^Try again$/ }));
-    await screen.findByText('message 1');
-    expect(api.timeline).toHaveBeenNthCalledWith(3, editableScope, timelineOptions('before-2'));
-  });
-
   it('can move live feedback outside the transcript without changing runtime or editability', async () => {
     const payload = snapshot(scope, [message(1)], null);
     payload.runtime.has_active_turn = true;
@@ -251,27 +221,6 @@ describe('ScopedChatV2Timeline history backfill', () => {
     await view.rerender({ ...props, showLiveIndicator: true });
     expect(await screen.findByTestId('timeline-running-indicator')).toBeInTheDocument();
     expect(api.snapshot).toHaveBeenCalledOnce();
-  });
-
-  it('advances empty initial history without an animation frame and stops at a repeated cursor', async () => {
-    const originalRaf = globalThis.requestAnimationFrame;
-    vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
-    const api = {
-      snapshot: vi.fn().mockResolvedValue(snapshot(scope, [], 'empty-before-1')),
-      sync: vi.fn(),
-      timeline: vi.fn()
-        .mockResolvedValueOnce(backfill(scope, [], 'empty-before-2'))
-        .mockResolvedValueOnce(backfill(scope, [], 'empty-before-2')),
-    };
-    try {
-      render(ScopedChatV2Timeline, { scope, api, realtime: realtime(), autoBackfill: false });
-      await screen.findByText('Earlier history could not be advanced.');
-      expect(api.timeline).toHaveBeenCalledTimes(2);
-      expect(screen.queryByText('Loading timeline…')).toBeNull();
-      expect(screen.queryByText('Loading earlier timeline history.')).toBeNull();
-    } finally {
-      vi.stubGlobal('requestAnimationFrame', originalRaf);
-    }
   });
 
   it('keeps typed critical event-store failures actionable while the WebSocket is degraded', async () => {
@@ -545,45 +494,6 @@ describe('ScopedChatV2Timeline history backfill', () => {
     });
   });
 
-  it('mounts the newest rows of a long history and reveals loaded older rows before fetching', async () => {
-    const api = {
-      snapshot: vi.fn().mockResolvedValue(snapshot(scope, Array.from({ length: 80 }, (_, index) => message(index + 1)), 'before-1')),
-      sync: vi.fn(),
-      timeline: vi.fn().mockResolvedValue(backfill(scope, [message(0)], null)),
-    };
-    // Every row ever mounted, including ones removed again in the same flush.
-    const mountedRowKeys = new Set<string>();
-    const observer = new MutationObserver((records) => {
-      for (const record of records) {
-        for (const node of record.addedNodes) {
-          if (!(node instanceof HTMLElement)) continue;
-          for (const row of [node, ...node.querySelectorAll<HTMLElement>('[data-timeline-row-key]')]) {
-            if (row.dataset.timelineRowKey) mountedRowKeys.add(row.dataset.timelineRowKey);
-          }
-        }
-      }
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
-    render(ScopedChatV2Timeline, { scope, api, realtime: realtime(), hasEditableComposer: true });
-    const viewport = await readyViewport();
-    await screen.findByText('message 80');
-    await tick();
-    observer.disconnect();
-    expect(mountedRowKeys.size).toBe(60);
-    expect(viewport.querySelectorAll('[data-timeline-row-key]').length).toBe(60);
-    expect(screen.queryByText('message 20')).toBeNull();
-
-    viewport.scrollTop = 0;
-    await fireEvent.wheel(viewport, { deltaY: -20 });
-
-    await screen.findByText('message 1');
-    expect(api.timeline).not.toHaveBeenCalled();
-
-    await fireEvent.click(screen.getByRole('button', { name: 'Load earlier history' }));
-    await screen.findByText('message 0');
-    expect(api.timeline).toHaveBeenCalledWith(scope, timelineOptions('before-1'));
-  }, 60_000);
-
   it('loads on wheel-up at the top without a prior click', async () => {
     const api = {
       snapshot: vi.fn().mockResolvedValue(snapshot(scope, [1, 2, 3, 4].map((item) => message(item)), 'before-1')),
@@ -599,60 +509,6 @@ describe('ScopedChatV2Timeline history backfill', () => {
 
     await waitFor(() => expect(api.timeline).toHaveBeenCalledWith(scope, timelineOptions('before-1')));
     expect(screen.getByText('message 0')).toBeTruthy();
-  });
-
-  it('preserves the visual anchor after trusted top-edge backfill on an editable view', async () => {
-    const api = {
-      snapshot: vi.fn().mockResolvedValue(snapshot(scope, [1, 2, 3, 4].map((item) => message(item)), 'before-1')),
-      sync: vi.fn(),
-      timeline: vi.fn().mockResolvedValue(backfill(scope, [message(0)], null)),
-    };
-    render(ScopedChatV2Timeline, {
-      scope,
-      api,
-      realtime: realtime(),
-      hasEditableComposer: true,
-    });
-    const viewport = await readyViewport();
-    await screen.findByText('message 4');
-    expect(api.timeline).not.toHaveBeenCalled();
-    viewport.scrollTop = 0;
-
-    await fireEvent.wheel(viewport, { deltaY: -20 });
-    await fireEvent.wheel(viewport, { deltaY: -20 });
-
-    await screen.findByText('message 0');
-    await waitFor(() => expect(viewport.scrollTop).toBe(100));
-  });
-
-  it('loads one page for each distinct editable top-edge encounter', async () => {
-    const api = {
-      snapshot: vi.fn().mockResolvedValue(snapshot(scope, [1, 2, 3, 4].map((item) => message(item)), 'before-1')),
-      sync: vi.fn(),
-      timeline: vi.fn()
-        .mockResolvedValueOnce(backfill(scope, [message(0)], 'before-0'))
-        .mockResolvedValueOnce(backfill(scope, [message(-1)], null)),
-    };
-    render(ScopedChatV2Timeline, {
-      scope,
-      api,
-      realtime: realtime(),
-      hasEditableComposer: true,
-    });
-    const viewport = await readyViewport();
-    await screen.findByText('message 4');
-
-    viewport.scrollTop = 0;
-    await fireEvent.wheel(viewport, { deltaY: -20 });
-    await screen.findByText('message 0');
-    expect(api.timeline).toHaveBeenCalledOnce();
-    await waitFor(() => expect(screen.queryByText('Loading earlier timeline history.')).toBeNull());
-
-    viewport.scrollTop = 0;
-    await fireEvent.wheel(viewport, { deltaY: -20 });
-    await screen.findByText('message -1');
-    expect(api.timeline).toHaveBeenCalledTimes(2);
-    expect(api.timeline.mock.calls.map((call) => call[1]?.before)).toEqual(['before-1', 'before-0']);
   });
 
   it('deduplicates concurrent near-top events for the same cursor', async () => {
@@ -675,60 +531,6 @@ describe('ScopedChatV2Timeline history backfill', () => {
     expect(api.timeline).toHaveBeenCalledOnce();
     resolvePage?.(backfill(scope, [message(0)], null));
     await screen.findByText('message 0');
-  });
-
-  it('follows delayed row resize until a trusted upward scroll disengages it', async () => {
-    ResizeObserverMock.instances = [];
-    const channel = realtime();
-    const api = {
-      snapshot: vi.fn().mockResolvedValue(snapshot(scope, Array.from({ length: 8 }, (_, index) => message(index + 1)), null)),
-      sync: vi.fn(),
-      timeline: vi.fn(),
-    };
-    const view = render(ScopedChatV2Timeline, {
-      scope,
-      api,
-      realtime: channel,
-      hasEditableComposer: true,
-    });
-    const viewport = await readyViewport();
-    await screen.findByText('message 8');
-    expect(viewport.scrollTop).toBe(viewport.scrollHeight);
-
-    channel.emit({
-      type: 'chat_v2_frame',
-      schema_version: 2,
-      projection_version: 'test',
-      conversation_id: 'conversation',
-      scope,
-      cursor_before: 'cursor:session:child',
-      cursor_after: 'cursor:resize-follow',
-      ops: [{ op: 'upsert_item', item: message(9, 'delayed resize row') }],
-      runtime: null,
-      server_time: '',
-    } as ChatRealtimeFrame);
-    await screen.findByText('delayed resize row');
-    await fireEvent.pointerDown(viewport);
-    await fireEvent.wheel(viewport, { deltaY: 100 });
-    await fireEvent.keyDown(viewport, { key: 'ArrowDown' });
-    await fireEvent.scroll(viewport);
-    expect(screen.queryByRole('button', { name: 'Resume live follow' })).toBeNull();
-    ResizeObserverMock.instances.forEach((observer) => observer.emit());
-    expect(viewport.scrollTop).toBe(viewport.scrollHeight);
-
-    viewport.scrollTop = 200;
-    await fireEvent.wheel(viewport, { deltaY: -100 });
-    await fireEvent.scroll(viewport);
-    const pausedTop = viewport.scrollTop;
-    expect(screen.getByRole('button', { name: 'Resume live follow' })).toBeVisible();
-    const row = screen.getByText('delayed resize row');
-    await view.rerender({ scope: { ...scope }, api, realtime: channel, hasEditableComposer: true });
-    expect(screen.getByTestId('scoped-timeline-viewport')).toBe(viewport);
-    expect(screen.getByText('delayed resize row')).toBe(row);
-    expect(screen.getByRole('button', { name: 'Resume live follow' })).toBeVisible();
-    ResizeObserverMock.instances.forEach((observer) => observer.emit());
-    expect(viewport.scrollTop).toBe(pausedTop);
-    expect(api.snapshot).toHaveBeenCalledOnce();
   });
 
   it('loads when a scrollbar scroll reaches the top', async () => {
@@ -763,11 +565,13 @@ describe('ScopedChatV2Timeline history backfill', () => {
     await fireEvent.wheel(viewport, { deltaY: -100 });
     await fireEvent.scroll(viewport);
     expect(screen.getByRole('button', { name: 'Resume live follow' })).toBeVisible();
-    component.stageOptimisticMessage({ scopeKey: scope.key, content: 'Restored draft', clientMessageId: 'restored-draft' });
-    await screen.findByText('Restored draft');
+    component.diagnosticStore().addOptimisticUser({ content: 'Restored draft', clientMessageId: 'restored-draft' });
+    await tick();
     expect(screen.getByRole('button', { name: 'Resume live follow' })).toBeVisible();
-    component.stageOptimisticMessage({ scopeKey: scope.key, content: 'New submission', clientMessageId: 'submitted-draft', follow: true });
+    component.diagnosticStore().addOptimisticUser({ content: 'New submission', clientMessageId: 'submitted-draft' });
+    component.followTail();
     await screen.findByText('New submission');
+    expect(screen.getByText('Restored draft')).toBeTruthy();
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Resume live follow' })).not.toBeInTheDocument());
     expect(viewport.scrollTop).toBe(viewport.scrollHeight);
   });
@@ -857,35 +661,6 @@ describe('ScopedChatV2Timeline history backfill', () => {
     expect(screen.getAllByText('message 3')).toHaveLength(1);
   });
 
-  it('bounds automatic empty-page loading and continues after a user action', async () => {
-    const api = {
-      snapshot: vi.fn().mockResolvedValue(snapshot(scope, [], 'before-9')),
-      sync: vi.fn(),
-      timeline: vi.fn()
-        .mockResolvedValueOnce(backfill(scope, [], 'before-8'))
-        .mockResolvedValueOnce(backfill(scope, [], 'before-7'))
-        .mockResolvedValueOnce(backfill(scope, [], 'before-6'))
-        .mockResolvedValueOnce(backfill(scope, [], 'before-5'))
-        .mockResolvedValueOnce(backfill(scope, [], 'before-4'))
-        .mockResolvedValueOnce(backfill(scope, [], 'before-3'))
-        .mockResolvedValueOnce(backfill(scope, [], 'before-2'))
-        .mockResolvedValueOnce(backfill(scope, [], 'before-1'))
-        .mockResolvedValueOnce(backfill(scope, [message(0, 'continued row')], null)),
-    };
-
-    render(ScopedChatV2Timeline, { scope, api, realtime: realtime() });
-
-    await waitFor(() => expect(api.timeline).toHaveBeenCalledTimes(8));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(api.timeline).toHaveBeenCalledTimes(8);
-    expect(screen.queryByText('No events recorded yet.')).toBeNull();
-    const viewport = screen.getByTestId('scoped-timeline-viewport');
-    viewport.scrollTop = 0;
-    await fireEvent.wheel(viewport, { deltaY: -20 });
-    await screen.findByText('continued row');
-    expect(api.timeline).toHaveBeenCalledTimes(9);
-  });
-
   it('stops on a repeated cursor without issuing a duplicate request', async () => {
     const api = {
       snapshot: vi.fn().mockResolvedValue(snapshot(scope, [], 'repeated')),
@@ -924,9 +699,10 @@ describe('ScopedChatV2Timeline history backfill', () => {
     await screen.findByText('message 4');
     viewport.scrollTop = 0;
     await fireEvent.wheel(viewport, { deltaY: -20 });
-    await screen.findByText('temporary history failure');
+    await waitFor(() => expect(api.timeline).toHaveBeenCalledOnce());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Load earlier history' })).toBeEnabled());
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Load earlier history' }));
     await screen.findByText('retried older row');
     expect(api.timeline).toHaveBeenCalledTimes(2);
     expect(api.timeline.mock.calls.map((call) => call[1]?.before)).toEqual([
@@ -1071,53 +847,6 @@ describe('ScopedChatV2Timeline history backfill', () => {
     expect(api.timeline).toHaveBeenNthCalledWith(2, scope, timelineOptions('before-refresh'));
   });
 
-  it('blocks all older-loading interactions until refresh settles', async () => {
-    let resolveInitialPage: ((page: TimelineBackfillResponse) => void) | undefined;
-    const initialPage = new Promise<TimelineBackfillResponse>((resolve) => {
-      resolveInitialPage = resolve;
-    });
-    let resolveRefresh: ((value: ChatSnapshot) => void) | undefined;
-    const refreshedSnapshot = new Promise<ChatSnapshot>((resolve) => {
-      resolveRefresh = resolve;
-    });
-    const api = {
-      snapshot: vi.fn()
-        .mockResolvedValueOnce(snapshot(scope, [1, 2, 3, 4].map((item) => message(item)), 'before-old'))
-        .mockReturnValueOnce(refreshedSnapshot),
-      sync: vi.fn(),
-      timeline: vi.fn()
-        .mockReturnValueOnce(initialPage)
-        .mockResolvedValueOnce(backfill(scope, [message(10, 'post-refresh older row')], null)),
-    };
-    const view = render(ScopedChatV2Timeline, { scope, api, realtime: realtime(), autoBackfill: false });
-    await screen.findByText('message 4');
-    const viewport = await readyViewport();
-    viewport.scrollTop = 0;
-    await fireEvent.wheel(viewport, { deltaY: -20 });
-    await waitFor(() => expect(api.timeline).toHaveBeenCalledOnce());
-
-    const refresh = view.component.refresh();
-    await waitFor(() => expect(api.snapshot).toHaveBeenCalledTimes(2));
-    expect(screen.queryByText(/Load older/i)).not.toBeInTheDocument();
-    await fireEvent.wheel(viewport, { deltaY: -20 });
-    await fireEvent.touchStart(viewport, { touches: [{ clientY: 100 }] });
-    await fireEvent.touchMove(viewport, { touches: [{ clientY: 120 }] });
-    await fireEvent.keyDown(viewport, { key: 'PageUp' });
-    expect(api.timeline).toHaveBeenCalledOnce();
-
-    resolveRefresh?.(snapshot(scope, [11, 12, 13, 14].map((item) => message(item)), 'before-refresh'));
-    await screen.findByText('message 14');
-    await refresh;
-    viewport.scrollTop = 0;
-    await fireEvent.wheel(viewport, { deltaY: -20 });
-    await screen.findByText('post-refresh older row');
-    resolveInitialPage?.(backfill(scope, [message(0, 'stale older row')], null));
-    await Promise.resolve();
-    expect(screen.queryByText('stale older row')).toBeNull();
-    expect(api.timeline).toHaveBeenCalledTimes(2);
-    expect(api.timeline).toHaveBeenNthCalledWith(2, scope, timelineOptions('before-refresh'));
-  });
-
   it('preserves a realtime row that arrives while a backfill is pending', async () => {
     let resolvePage: ((page: TimelineBackfillResponse) => void) | undefined;
     const page = new Promise<TimelineBackfillResponse>((resolve) => {
@@ -1151,7 +880,9 @@ describe('ScopedChatV2Timeline history backfill', () => {
     resolvePage?.(backfill(scope, [message(0, 'older row')], null));
 
     await screen.findByText('older row');
-    expect(screen.getByText('realtime row')).toBeTruthy();
+    // The reader paged up, so the new row waits below until they follow again.
+    await fireEvent.click(screen.getByRole('button', { name: 'Resume live follow' }));
+    expect(await screen.findByText('realtime row')).toBeTruthy();
   });
 
   it('aborts a pending snapshot on unmount and ignores its late result', async () => {

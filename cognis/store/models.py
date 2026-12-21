@@ -322,6 +322,8 @@ class ControllerInstanceRow(Base):
     updated_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
     )
+    # COGNIS_PROCESS_ROLE of the incarnation; null for controllers that predate roles.
+    process_role: Mapped[str | None] = mapped_column(String, nullable=True)
 
     __table_args__ = (
         CheckConstraint(
@@ -969,6 +971,13 @@ class Conversation(Base):
     title: Mapped[str | None] = mapped_column(String, nullable=True)
     title_source: Mapped[str] = mapped_column(String, nullable=False, default="unset")
     title_generation_retry_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    # Topic icon as ``lucide:<name>``; icon_source mirrors title_source.
+    icon: Mapped[str | None] = mapped_column(String, nullable=True)
+    icon_source: Mapped[str] = mapped_column(String, nullable=False, default="unset")
+    # Last icon-only generation claim; edits never clear it (hourly cap).
+    icon_claimed_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
     )
     context_type: Mapped[str] = mapped_column(String, nullable=False)
@@ -1809,6 +1818,7 @@ class ManagedConversationLink(Base):
             "handoff_controller_session_id",
             "handoff_controller_turn_id",
         ),
+        Index("ix_managed_conversation_links_owner_external_key", "user_email", "external_key"),
     )
 
     link_id: Mapped[str] = mapped_column(
@@ -1870,6 +1880,11 @@ class ManagedConversationLink(Base):
     handoff_controller_turn_id: Mapped[str | None] = mapped_column(String, nullable=True)
     handoff_tool_call_id: Mapped[str | None] = mapped_column(String, nullable=True)
     control_metadata: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    # The external item this work is about (docs/specs/work-items.md).
+    external_system: Mapped[str | None] = mapped_column(String, nullable=True)
+    external_key: Mapped[str | None] = mapped_column(String, nullable=True)
+    external_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    external_title: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow
     )
@@ -2184,6 +2199,10 @@ class DeliverableActionRun(Base):
     status: Mapped[str] = mapped_column(String, nullable=False, default="pending")
     outcome_summary: Mapped[str | None] = mapped_column(Text)
     error: Mapped[str | None] = mapped_column(Text)
+    # The reader-supplied title of what the run acted on, for their action history.
+    item_label: Mapped[str | None] = mapped_column(Text)
+    # The run this one reverts through the action's declared undo.
+    undo_of: Mapped[str | None] = mapped_column(String, index=True)
     task_id: Mapped[str | None] = mapped_column(
         ForeignKey("tasks.task_id", ondelete="SET NULL"), unique=True
     )
@@ -2462,6 +2481,8 @@ class Task(Base):
             "source_session_id",
             "task_id",
         ),
+        Index("ix_tasks_owner_origin", "created_by", "origin_type", "origin_id"),
+        Index("ix_tasks_owner_external_key", "created_by", "external_key"),
     )
 
     task_id: Mapped[str] = mapped_column(String, primary_key=True)
@@ -2480,6 +2501,15 @@ class Task(Base):
     source_type: Mapped[str] = mapped_column(String, nullable=False, default="api")
     source_ref: Mapped[str | None] = mapped_column(String, nullable=True)
     source_session_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Work item links (docs/specs/work-items.md). The server stamps origin_* from
+    # the creating execution; external_* is the caller's external item.
+    origin_type: Mapped[str | None] = mapped_column(String, nullable=True)
+    origin_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    origin_anchor: Mapped[str | None] = mapped_column(String, nullable=True)
+    external_system: Mapped[str | None] = mapped_column(String, nullable=True)
+    external_key: Mapped[str | None] = mapped_column(String, nullable=True)
+    external_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    external_title: Mapped[str | None] = mapped_column(Text, nullable=True)
     delivery_mode: Mapped[str] = mapped_column(
         String,
         nullable=False,
@@ -5284,6 +5314,9 @@ class PackageVersionRow(Base):
     executable: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=false()
     )
+    # The publisher's artifact revision this instance release was published from: its
+    # package source, which a later version is made from (migration 221).
+    source_artifact_id: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class PackagePublisherRow(Base):
@@ -5385,6 +5418,9 @@ class PackageConfigurationRow(Base):
     ledger_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # Health incident token the owner dismissed from notifications.
     dismissed_health_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The one short line the app shows on the dashboard (migration 223): text, tone and
+    # updated_at. State like data: writing it never touches ``updated_at`` below.
+    status_line: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
 

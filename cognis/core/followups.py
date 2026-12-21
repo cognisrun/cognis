@@ -822,6 +822,54 @@ class FollowUpPolicy:
         ).inc()
         return follow_up
 
+    def build_schedule_failure_follow_up(
+        self,
+        *,
+        conversation_id: str,
+        schedule_id: str,
+        schedule_name: str,
+        occurrence: str,
+        error: str,
+        disabled: bool,
+        retry_at: str | None,
+    ) -> OtherFollowUp:
+        """A schedule failure that no task outcome reports, for the schedule's agent."""
+        name = truncate_follow_up_text(schedule_name, max_chars=180) or schedule_id
+        follow_up = OtherFollowUp(
+            follow_up_id=build_follow_up_id(
+                kind="schedule_failure",
+                conversation_id=conversation_id,
+                parts={"schedule_id": schedule_id, "occurrence": occurrence, "disabled": disabled},
+            ),
+            mode=FollowUpMode.HANDLE,
+            origin_kind=FollowUpOriginKind.OTHER,
+            relevance_hint=FollowUpRelevanceHint.UNKNOWN,
+            required_action=FollowUpRequiredAction.HANDLE_OUTCOME,
+            topic_ref=schedule_id,
+            status=FollowUpStatus.FAILED,
+            title=(
+                f'Schedule "{name}" was disabled after repeated failures'
+                if disabled
+                else f'Schedule "{name}" failed'
+            ),
+            summary=truncate_follow_up_text(error, max_chars=_MAX_TEXT_FIELD_CHARS),
+            description=(
+                "The schedule failed without a task outcome, so no task result reports it."
+            ),
+            metadata={
+                "schedule_id": schedule_id,
+                "schedule_url": f"/schedules/{schedule_id}",
+                "disabled": disabled,
+                "next_attempt_at": None if disabled else retry_at,
+            },
+        )
+        FOLLOW_UP_CLASSIFICATIONS_TOTAL.labels(
+            mode=follow_up.mode.value,
+            origin=follow_up.origin_kind.value,
+            source="policy",
+        ).inc()
+        return follow_up
+
     def build_delegation_follow_up(
         self,
         *,

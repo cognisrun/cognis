@@ -2,6 +2,8 @@
   import { renderInlineMarkdown, stripMarkdown } from '$lib/markdown';
   import { blockText, blockTitle, type RichBlock } from '$lib/rich-deliverable';
   import { agendaTime, normalizeDayAgenda } from '../day-agenda';
+  import { editionLanguage } from '../edition';
+  const cs = editionLanguage();
   export let block: RichBlock;
   $: agenda = normalizeDayAgenda(block);
 </script>
@@ -16,13 +18,12 @@
       {#if blockText(block, 'eyebrow')}<p>{@html renderInlineMarkdown(blockText(block, 'eyebrow'))}</p>{/if}
       <h2>{@html renderInlineMarkdown(blockTitle(block) || "Today's agenda")}</h2>
     </div>
-    <div class="rich-agenda-clock">
-      {#if agenda.now}<time datetime={agenda.now.toISOString()}>{agendaTime(agenda.now, agenda.timezone)}</time>{/if}
-      {#if agenda.timezone}<small>{agenda.timezone}</small>{/if}
-    </div>
+    {#if agenda.timezone && agenda.timezone !== Intl.DateTimeFormat().resolvedOptions().timeZone}
+      <small class="rich-agenda-clock">{agenda.timezone}</small>
+    {/if}
   </header>
   {#if agenda.allDay.length}
-    <div class="rich-agenda-all-day"><strong>All day</strong>
+    <div class="rich-agenda-all-day"><strong>{cs() ? 'Celý den' : 'All day'}</strong>
       {#each agenda.allDay as item}<span>{@html renderInlineMarkdown(item.title)}</span>{/each}
     </div>
   {/if}
@@ -40,7 +41,7 @@
             {#if item.end}<time datetime={item.end.toISOString()}>{agendaTime(item.end, agenda.timezone)}</time>{/if}
           </div>
           <div>
-            {#if item.isNext}<small>{item.state === 'current' ? 'Now' : 'Next'}</small>{/if}
+            {#if item.isNext}<small>{item.state === 'current' ? (cs() ? 'Nyní' : 'Now') : (cs() ? 'Následuje' : 'Next')}</small>{/if}
             <strong>{@html renderInlineMarkdown(item.title)}</strong>
             {#if item.location}<span>{@html renderInlineMarkdown(item.location)}</span>{/if}
             {#if item.description}<p>{@html renderInlineMarkdown(item.description)}</p>{/if}
@@ -58,7 +59,7 @@
   {/if}
   {#if agenda.tasks.length}
     <div class="rich-agenda-tasks" aria-label="Todoist úkoly">
-      <strong>Tasks · {agenda.tasks.length}</strong>
+      <strong>{cs() ? 'Úkoly' : 'Tasks'} · {agenda.tasks.length}</strong>
       <ul>{#each agenda.tasks.slice(0, 4) as task}<li>{@html renderInlineMarkdown(task.title)}</li>{/each}</ul>
     </div>
   {/if}

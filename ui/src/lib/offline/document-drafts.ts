@@ -105,7 +105,8 @@ export class DocumentDrafts {
 
   private context(key: string) {
     const owner = this.owner();
-    this.lease ??= owner.capture();
+    // Observed revisions stay valid for the same account, server and login after storage was lost.
+    this.lease = this.lease ? owner.renew(this.lease) : owner.capture();
     this.lease.assertCurrent();
     return { owner, lease: this.lease, key: owner.storageName(key, this.lease) };
   }

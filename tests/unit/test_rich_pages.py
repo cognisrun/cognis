@@ -133,6 +133,8 @@ async def test_pages_evaluate_independent_filters_and_refresh_hidden_content(
         refreshed = await runtime.evaluate(request)
         assert refreshed["blocks"]["$.pages[0].blocks[1]"]["fields"]["value"] == 300
         assert refreshed["blocks"]["$.pages[1].blocks[1]"]["fields"]["value"] == 100
+        # The worker also returns what it learned of options queries, for the service.
+        refreshed.pop("option_queries")
         rendered = evaluated_payload(
             request["payload"],
             DeliverableDataResponse(

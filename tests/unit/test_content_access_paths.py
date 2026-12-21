@@ -243,6 +243,9 @@ NOT_RECORDING_TOOLS = {
     "artifact_write",
     # Stores the source's bytes under a new purpose; the agent gets only the new ID.
     "artifact_copy",
+    # Publishes the owner's app archive as its next version; the agent gets the
+    # release, its validation report and the update plans, not the archive.
+    "package_release",
     "artifact_share",
     "artifact_set_labels",
     # Trash, restore, deletion, lifecycle rules and storage statistics work on

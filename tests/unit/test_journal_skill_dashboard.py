@@ -113,7 +113,9 @@ def test_label_tables_cover_every_template_key() -> None:
     labels = {
         language: json.loads(skill_text(f"locales/{language}.json")) for language in LANGUAGES
     }
-    template = skill_text("dashboard/dashboard.rich.json")
+    template = skill_text("dashboard/dashboard.rich.json") + skill_text(
+        "dashboard/exported-actions.json"
+    )
     used = {
         part.split("}", 1)[0] for marker in ("${t:", "${q:") for part in template.split(marker)[1:]
     }
@@ -218,7 +220,16 @@ def block_of(payload: dict[str, Any], page: str, title: str) -> dict[str, Any]:
 
 def test_pro_tebe_is_one_expandable_list_per_kind_in_the_order_that_needs_you_most() -> None:
     payload = rendered("en")
-    lists = [block for block in payload["pages"][0]["blocks"] if block["type"] == "data_table"]
+    tables = [block for block in payload["pages"][0]["blocks"] if block["type"] == "data_table"]
+    # The page's quick capture leads, above the first list, on an untitled list of what you just added.
+    added, lists = tables[0], tables[1:]
+    assert "title" not in added and not added.get("hide_when_empty") and "empty" not in added
+    assert added["item"]["capture"] == {
+        "run": "capture",
+        "text_input": "title",
+        "when_input": "when",
+        "placeholder": "Add… e.g. “Call tomorrow at 9”",
+    }
 
     assert [block["title"] for block in lists] == [
         "Decide",
@@ -227,12 +238,13 @@ def test_pro_tebe_is_one_expandable_list_per_kind_in_the_order_that_needs_you_mo
         "Reminders",
         "Other",
         "You wait for others",
+        "Snoozed",
         "Coming up (14 days)",
     ]
-    assert all(
-        block["layout"] == "list" and block["expandable"] and block["hide_when_empty"]
-        for block in lists
-    )
+    assert all(block["layout"] == "items" for block in tables)
+    assert all(block.get("hide_when_empty") and "capture" not in block["item"] for block in lists)
+    # Only waiting for others is shortened; the Agents tab lists it in full.
+    assert [block["item"].get("limit") for block in lists] == [None] * 5 + [5, None, None]
     assert [(block["icon"], block["color"]) for block in lists] == [
         ("scale", "violet"),
         ("alert", "rose"),
@@ -240,10 +252,17 @@ def test_pro_tebe_is_one_expandable_list_per_kind_in_the_order_that_needs_you_mo
         ("bell", "amber"),
         ("info", "gray"),
         ("hourglass", "blue"),
+        ("clock", "slate"),
         ("calendar", "sky"),
     ]
-    # Snooze is the clock, not the archive box; every action is a labelled button in the row.
-    assert [action["icon"] for action in lists[0]["row_actions"]] == ["check", "clock", "trash"]
+    slots = ("done", "snooze", "edit", "decide", "delegate", "drop")
+    assert [name for name in slots if name in lists[0]["item"]] == list(slots)
+    assert lists[0]["item"]["snooze"]["run"] == "snooze_until"
+    # Waiting for someone: settle, snooze, edit or drop, never decide or hand over.
+    waiting = lists[5]["item"]
+    assert [name for name in slots if name in waiting] == ["done", "snooze", "edit", "drop"]
+    assert waiting["done"]["label"] == "Settled"
+    assert not [block for block in lists if "row_actions" in block]
 
 
 def test_a_list_row_is_its_text_with_a_marker_and_the_rest_in_the_expansion() -> None:
@@ -257,6 +276,10 @@ def test_a_list_row_is_its_text_with_a_marker_and_the_rest_in_the_expansion() ->
     )
     # Monday 7 December 2026, 08:00 in Prague.
     now = "TIMESTAMPTZ '2026-12-07 07:00:00+00'"
+    connection.execute(
+        "CREATE TABLE journal.events (ts TIMESTAMPTZ, item_id VARCHAR, actor VARCHAR, "
+        "action VARCHAR, detail VARCHAR)"
+    )
     connection.execute(
         "INSERT INTO journal.items VALUES "
         "('late', 'decision', 'Renew the hosting?', 'riker', 'user:a@example.org', 'open', "
@@ -273,6 +296,20 @@ def test_a_list_row_is_its_text_with_a_marker_and_the_rest_in_the_expansion() ->
         "'2026-12-06 10:00:00+00', 'riker'), "
         "('done', 'decision', 'Closed', 'riker', 'user:a@example.org', 'done', NULL, NULL, NULL, "
         "'2026-12-01 10:00:00+00', 'riker')"
+    )
+    connection.execute("ALTER TABLE journal.items ADD COLUMN data JSON")
+    connection.execute("ALTER TABLE journal.items ADD COLUMN source VARCHAR DEFAULT 'chat'")
+    connection.execute(
+        "ALTER TABLE journal.items ADD COLUMN updated_at TIMESTAMPTZ "
+        "DEFAULT TIMESTAMPTZ '2026-12-02 09:00:00+00'"
+    )
+    connection.execute(
+        """UPDATE journal.items SET data = '{"options": ["Renew", "Move"]}' WHERE id = 'late'"""
+    )
+    connection.execute(
+        "INSERT INTO journal.events VALUES ('2026-12-01 10:00:00+00', 'late', 'riker', 'add', "
+        "'Renew the hosting?'), ('2026-12-02 09:00:00+00', 'late', 'user:a@example.org', "
+        "'update', 'edited')"
     )
     payload = rendered("en")
 
@@ -301,7 +338,25 @@ def test_a_list_row_is_its_text_with_a_marker_and_the_rest_in_the_expansion() ->
         "by": "riker",
         "since": "1 Dec · 6 d",
         "notes": "Ends 31 December.",
+        "item_kind": "decision",
+        # Its last write, 2 Dec 09:00 UTC, in microseconds: what an edit opened now is based on.
+        "version": "1796202000000000",
+        "due_iso": "2026-12-04T10:00:00Z",
+        "note": "Ends 31 December.",
+        "options": '["Renew","Move"]',
+        "can_decide": True,
+        "can_delegate": False,
+        "source_label": "Chat",
+        "history": json.dumps(
+            [
+                {"at": "2026-12-02T09:00:00Z", "actor": "you", "text": "updated: edited"},
+                {"at": "2026-12-01T10:00:00Z", "actor": "riker", "text": "added"},
+            ],
+            separators=(",", ":"),
+        ),
     }
+    # Without options or events the decision offers only a free answer and no history.
+    assert decide[2]["options"] == "[]" and decide[2]["history"] is None
     # An unset value is empty text, never a dash.
     assert decide[2]["by"] == "you" and decide[2]["due"] == "20 Dec" and decide[2]["notes"] == ""
     waiting = rows(0, "You wait for others")
@@ -310,6 +365,14 @@ def test_a_list_row_is_its_text_with_a_marker_and_the_rest_in_the_expansion() ->
         ("new", "Shop", ""),
     ]
     assert waiting[0]["kind_icon"] == "hourglass" and waiting[0]["kind_hue"] == "blue"
+
+    # Snoozing a follow-up moves it from waiting for others to Snoozed, like your own items.
+    connection.execute(
+        "UPDATE journal.items SET state = 'snoozed', next_at = '2026-12-09 08:00:00+00' "
+        "WHERE id IN ('new', 'soon')"
+    )
+    assert [row["id"] for row in rows(0, "You wait for others")] == ["old"]
+    assert sorted(row["id"] for row in rows(0, "Snoozed")) == ["new", "soon"]
 
 
 def test_the_agent_filter_narrows_a_list_to_its_agents_items() -> None:
@@ -325,6 +388,13 @@ def test_the_agent_filter_narrows_a_list_to_its_agents_items() -> None:
         "INSERT INTO journal.items VALUES "
         "('a', 'commitment', 'Mine', 'riker', 'user:a@example.org', 'open', NULL, NULL, NULL, now(), 'riker'), "
         "('b', 'commitment', 'Theirs', 'lumi', 'user:a@example.org', 'open', NULL, NULL, NULL, now(), 'lumi')"
+    )
+    connection.execute("ALTER TABLE journal.items ADD COLUMN data JSON")
+    connection.execute("ALTER TABLE journal.items ADD COLUMN source VARCHAR")
+    connection.execute("ALTER TABLE journal.items ADD COLUMN updated_at TIMESTAMPTZ")
+    connection.execute(
+        "CREATE TABLE journal.events (ts TIMESTAMPTZ, item_id VARCHAR, actor VARCHAR, "
+        "action VARCHAR, detail VARCHAR)"
     )
     query = block_of(rendered("en"), "overview", "You promised")["rows"]["query"]
 
@@ -343,7 +413,8 @@ def garden_connection() -> tuple[Any, str]:
         "created_by VARCHAR, updated_by VARCHAR, closed_at TIMESTAMPTZ)"
     )
     connection.execute(
-        "CREATE TABLE journal.events (item_id VARCHAR, ts TIMESTAMPTZ, actor VARCHAR, action VARCHAR)"
+        "CREATE TABLE journal.events (item_id VARCHAR, ts TIMESTAMPTZ, actor VARCHAR, action VARCHAR, "
+        "detail VARCHAR)"
     )
     # Monday 7 December 2026, 00:30 in Prague: local midnight is just behind us.
     now = "TIMESTAMPTZ '2026-12-06 23:30:00+00'"
@@ -384,8 +455,16 @@ def garden_connection() -> tuple[Any, str]:
     )
     connection.execute("INSERT INTO journal.items VALUES " + ", ".join(values))
     connection.execute(
-        "INSERT INTO journal.events VALUES ('today', '2026-12-06 23:15:00+00', 'user:a@example.org', 'close')"
+        "INSERT INTO journal.events VALUES ('today', '2026-12-06 23:15:00+00', 'user:a@example.org', 'close', NULL)"
     )
+    for column in (
+        "next_at TIMESTAMPTZ",
+        "owner VARCHAR",
+        "data JSON",
+        "source VARCHAR",
+        "updated_at TIMESTAMPTZ",
+    ):
+        connection.execute(f"ALTER TABLE journal.items ADD COLUMN {column}")
     return connection, now
 
 
@@ -619,8 +698,16 @@ async def test_czech_dashboard_keeps_the_deník_wording(tmp_path: Path, store: J
     ]
     assert {name: action["label"] for name, action in payload["actions"].items()} == {
         "done": "Hotovo",
+        "reopen": "Znovu otevřít",
         "snooze": "Odložit",
+        "snooze_until": "Odložit",
+        "unsnooze": "Zrušit odložení",
         "drop": "Zahodit",
+        "undrop": "Vrátit zahozené",
+        "edit": "Upravit",
+        "decide": "Rozhodnout",
+        "delegate": "Předat agentovi",
+        "capture": "Přidat",
         "remind": "Nová připomínka",
     }
     connection = duckdb.connect()
@@ -637,12 +724,15 @@ async def test_czech_dashboard_keeps_the_deník_wording(tmp_path: Path, store: J
 
 async def run_action(
     tmp_path: Path, store: JournalStore, name: str, inputs: dict[str, Any], language: str = "en"
-) -> None:
+) -> dict[str, Any] | None:
     payload = rendered(language)
     step = payload["actions"][name]["workflow"]["steps"][0]["tool_call"]
     args = WorkflowRenderer().render_native(step["args"], {"inputs": inputs})
     assert args["sources"] == {"j": JOURNAL} and step["allow_side_effects"] is True
-    store.sql(args["sql"], args["params"], actor=OWNER_ACTOR, commit=f"journal: {name}")
+    result = store.sql(args["sql"], args["params"], actor=OWNER_ACTOR, commit=f"journal: {name}")
+    # What the undo of this run would submit to the inverse action.
+    context = {"inputs": inputs, "result": {"value": result}}
+    return WorkflowRenderer().render_native(step.get("outputs", {}), context).get("undo")
 
 
 @pytest.fixture
@@ -711,3 +801,276 @@ async def test_reminder_is_added_once_and_needs_a_time(
         await run_action(
             workdir, store, "remind", {"title": "Later", "when": "", "note": None}, language
         )
+
+
+def item(store: JournalStore, item_id: str) -> dict[str, Any]:
+    return store.query(
+        "SELECT state, owner, CAST(next_at AS VARCHAR) AS next_at, closed_at IS NOT NULL AS closed, "
+        # An undo leaves no trace in data: an emptied object reads as no data.
+        "nullif(CAST(data AS VARCHAR), '{}') AS data FROM j.items WHERE id = $id",
+        {"id": item_id},
+    )[0]
+
+
+def last_event(store: JournalStore, item_id: str) -> str:
+    return store.query(
+        "SELECT action FROM j.events WHERE item_id = $id ORDER BY ts DESC LIMIT 1", {"id": item_id}
+    )[0]["action"]
+
+
+@pytest.mark.parametrize(("action", "inverse"), [("done", "reopen"), ("drop", "undrop")])
+async def test_undo_of_closing_restores_the_previous_state_once(
+    workdir: Path, store: JournalStore, action: str, inverse: str
+) -> None:
+    before = item(store, "wait:1")
+
+    undo = await run_action(workdir, store, action, {"id": "wait:1"})
+    assert item(store, "wait:1")["closed"] is True
+    await run_action(workdir, store, inverse, undo)
+
+    assert item(store, "wait:1") == before
+    assert last_event(store, "wait:1") == inverse
+    # The inverse acts only on the state it undoes: on an open item it writes nothing.
+    head = store.head
+    with pytest.raises(SQLFailure, match="can no longer be undone"):
+        await run_action(workdir, store, inverse, undo)
+    assert store.head == head
+    # Closing what is already closed changes nothing, so there is nothing to undo.
+    await run_action(workdir, store, action, {"id": "wait:1"})
+    assert await run_action(workdir, store, action, {"id": "wait:1"}) == {}
+
+
+def opened(store: JournalStore, item_id: str) -> dict[str, str]:
+    """The edit inputs of a form opened now: the item's id and the time of its last write."""
+    [row] = store.query(
+        "SELECT CAST(epoch_us(updated_at) AS VARCHAR) AS at FROM j.items WHERE id = $id",
+        {"id": item_id},
+    )
+    return {"id": item_id, "at": row["at"]}
+
+
+def events(store: JournalStore, item_id: str) -> list[dict[str, Any]]:
+    return store.query(
+        "SELECT CAST(ts AS VARCHAR) AS ts, actor, action, detail FROM j.events "
+        "WHERE item_id = $id ORDER BY ts",
+        {"id": item_id},
+    )
+
+
+@pytest.mark.parametrize(
+    ("forward", "inverse", "since"),
+    [
+        # Closed in one document, reopened and closed again in another.
+        ("done", "reopen", [("reopen", None), ("done", {})]),
+        ("drop", "undrop", [("undrop", None), ("drop", {})]),
+        # Snoozed in one document, its note edited from the other one's Snoozed list.
+        (
+            "snooze_until",
+            "unsnooze",
+            [("edit", {"title": "Wait for the invoice", "notes": "Call Friday"})],
+        ),
+    ],
+)
+async def test_a_stale_undo_leaves_a_later_change_alone(
+    workdir: Path,
+    store: JournalStore,
+    forward: str,
+    inverse: str,
+    since: list[tuple[str, dict[str, Any] | None]],
+) -> None:
+    first = {"id": "wait:1", "until": "2030-01-01T08:00:00.000Z"}
+    stale = await run_action(workdir, store, forward, first)
+    for name, extra in since:
+        # Another document's own undo inputs, or the plain inputs of a later write.
+        inputs = stale if extra is None else {**first, **opened(store, "wait:1"), **extra}
+        await run_action(workdir, store, name, inputs)
+    after, log, head = item(store, "wait:1"), events(store, "wait:1"), store.head
+
+    with pytest.raises(SQLFailure, match="can no longer be undone"):
+        await run_action(workdir, store, inverse, stale)
+
+    assert (item(store, "wait:1"), events(store, "wait:1"), store.head) == (after, log, head)
+
+
+async def test_unsnooze_puts_back_state_and_time_only_while_that_snooze_holds(
+    workdir: Path, store: JournalStore
+) -> None:
+    before = item(store, "rem:1")
+    first = {"id": "rem:1", "until": "2030-01-01T08:00:00.000Z"}
+
+    undo = await run_action(workdir, store, "snooze_until", first)
+    assert undo is not None and {k: v for k, v in undo.items() if k != "at"} == first
+    snoozed = item(store, "rem:1")
+    assert (snoozed["state"], snoozed["next_at"]) == ("snoozed", "2030-01-01 08:00:00+00")
+    await run_action(workdir, store, "unsnooze", undo)
+    assert item(store, "rem:1") == before
+    assert last_event(store, "rem:1") == "unsnooze"
+
+    # Snoozed again since: the older undo no longer matches and writes nothing.
+    older = await run_action(workdir, store, "snooze_until", first)
+    await run_action(workdir, store, "snooze_until", {**first, "until": "2030-02-01T08:00:00Z"})
+    head = store.head
+    with pytest.raises(SQLFailure, match="can no longer be undone"):
+        await run_action(workdir, store, "unsnooze", older)
+    assert store.head == head
+
+
+async def test_snooze_needs_a_future_time(workdir: Path, store: JournalStore) -> None:
+    with pytest.raises(SQLFailure, match="Pick a time in the future"):
+        await run_action(
+            workdir, store, "snooze_until", {"id": "rem:1", "until": "2020-01-01T08:00:00Z"}
+        )
+
+
+async def test_edit_changes_title_and_notes(workdir: Path, store: JournalStore) -> None:
+    await run_action(
+        workdir,
+        store,
+        "edit",
+        {**opened(store, "rem:1"), "title": "Call the bank at 9", "notes": "Ask about fees"},
+    )
+
+    assert store.query("SELECT title, notes FROM j.items WHERE id = 'rem:1'") == [
+        {"title": "Call the bank at 9", "notes": "Ask about fees"}
+    ]
+    assert last_event(store, "rem:1") == "update"
+
+
+async def test_an_edit_opened_before_a_later_change_does_not_overwrite_it(
+    workdir: Path, store: JournalStore
+) -> None:
+    # Opened in My Day, then the note changes in the Journal, then My Day saves a title change.
+    stale = {**opened(store, "rem:1"), "title": "Call the bank", "notes": ""}
+    await run_action(
+        workdir,
+        store,
+        "edit",
+        {**opened(store, "rem:1"), "title": "Call the bank", "notes": "Ask about fees"},
+    )
+    after, log, head = item(store, "rem:1"), events(store, "rem:1"), store.head
+
+    with pytest.raises(SQLFailure, match="changed since"):
+        await run_action(workdir, store, "edit", {**stale, "title": "Call the bank at 9"})
+
+    assert (item(store, "rem:1"), events(store, "rem:1"), store.head) == (after, log, head)
+
+    # A year later the collector removed its history; the item stays editable.
+    store.sql("DELETE FROM j.events WHERE item_id = 'rem:1'", {}, actor=OWNER_ACTOR, commit="prune")
+    fresh = {**opened(store, "rem:1"), "title": "Call the bank at 9", "notes": "Ask about fees"}
+    await run_action(workdir, store, "edit", fresh)
+    assert store.query("SELECT title FROM j.items WHERE id = 'rem:1'") == [
+        {"title": "Call the bank at 9"}
+    ]
+
+
+async def test_a_note_longer_than_the_form_holds_is_refused_not_dropped(
+    workdir: Path, store: JournalStore
+) -> None:
+    edit = {**opened(store, "rem:1"), "title": "Call the bank"}
+    with pytest.raises(SQLFailure, match="at most 2,000 characters"):
+        await run_action(workdir, store, "edit", {**edit, "notes": "x" * 2001})
+
+    # An agent wrote a longer note: the form shows it cut, and only that cut text keeps it.
+    long = "y" * 2500
+    store.sql(
+        [
+            "UPDATE j.items SET notes = $n, updated_at = now(), updated_by = current_actor() "
+            "WHERE id = 'rem:1'",
+            "INSERT INTO j.events SELECT now(), id, current_actor(), 'update', NULL "
+            "FROM j.items WHERE id = 'rem:1'",
+        ],
+        {"n": long},
+        actor=OWNER_ACTOR,
+        commit="journal: note",
+    )
+    edit = {**opened(store, "rem:1"), "title": "Call the bank"}
+    await run_action(
+        workdir, store, "edit", {**edit, "title": "Call the bank at 9", "notes": long[:2000] + "…"}
+    )
+    assert store.query("SELECT title, notes FROM j.items WHERE id = 'rem:1'") == [
+        {"title": "Call the bank at 9", "notes": long}
+    ]
+    edit = {**opened(store, "rem:1"), "title": "Call the bank at 9"}
+    with pytest.raises(SQLFailure, match="at most 2,000 characters"):
+        await run_action(workdir, store, "edit", {**edit, "notes": "short correction"})
+    assert store.query("SELECT notes FROM j.items WHERE id = 'rem:1'") == [{"notes": long}]
+
+
+async def test_decide_records_the_choice_for_the_handler_once(
+    workdir: Path, store: JournalStore
+) -> None:
+    store.sql(
+        [
+            "INSERT INTO j.items SELECT 'dec:1', 'decision', 'Renew the hosting?', 'riker', "
+            f"'{OWNER_ACTOR}', 'chat', 'conv_' || repeat('a', 32), NULL, 'open', 'digest', NULL, "
+            """NULL, NULL, '{"options": ["Renew", "Move"]}', NULL, now(), current_actor(), now(), """
+            "current_actor(), NULL",
+            "INSERT INTO j.events SELECT now(), 'dec:1', current_actor(), 'add', NULL",
+        ],
+        actor="riker",
+        commit="seed",
+    )
+
+    await run_action(workdir, store, "decide", {"id": "dec:1", "choice": "Move"})
+
+    decided = item(store, "dec:1")
+    assert decided["owner"] == "agent:riker" and decided["state"] == "open"
+    assert json.loads(decided["data"])["choice"] == {"id": "Move", "label": "Move"}
+    assert store.query(
+        "SELECT action, detail FROM j.events WHERE item_id = 'dec:1' ORDER BY ts DESC LIMIT 1"
+    ) == [{"action": "decided", "detail": "Move"}]
+    with pytest.raises(SQLFailure, match="already closed or decided"):
+        await run_action(workdir, store, "decide", {"id": "dec:1", "choice": "Renew"})
+
+
+async def test_delegate_hands_a_personal_item_to_its_handler(
+    workdir: Path, store: JournalStore
+) -> None:
+    await run_action(workdir, store, "delegate", {"id": "rem:1"})
+
+    assert item(store, "rem:1")["owner"] == "agent:riker"
+    assert last_event(store, "rem:1") == "delegate"
+    # Someone else's item is not the person's to hand over.
+    head = store.head
+    await run_action(workdir, store, "delegate", {"id": "wait:1"})
+    assert store.head == head
+
+
+async def test_capture_adds_a_promise_or_a_timed_reminder(
+    workdir: Path, store: JournalStore
+) -> None:
+    await run_action(workdir, store, "capture", {"title": "Book the dentist", "when": None})
+    await run_action(
+        workdir, store, "capture", {"title": "Call Alice", "when": "2030-05-01T09:00:00+02:00"}
+    )
+
+    assert store.query(
+        "SELECT title, kind, owner, CAST(next_at AS VARCHAR) AS next_at FROM j.items "
+        "WHERE source = 'dashboard' ORDER BY title"
+    ) == [
+        {"title": "Book the dentist", "kind": "commitment", "owner": OWNER_ACTOR, "next_at": None},
+        {
+            "title": "Call Alice",
+            "kind": "reminder",
+            "owner": OWNER_ACTOR,
+            "next_at": "2030-05-01 07:00:00+00",
+        },
+    ]
+
+
+def test_exported_actions_are_the_dashboard_actions() -> None:
+    dashboard = json.loads(
+        skill_text("dashboard/dashboard.rich.json").replace("${journal}", "${source}")
+    )["actions"]
+    exported = json.loads(skill_text("dashboard/exported-actions.json"))
+
+    shared = set(dashboard) & set(exported)
+    assert shared == {
+        "done", "reopen", "snooze_until", "unsnooze", "drop", "undrop", "edit", "decide",
+        "delegate", "capture",
+    }  # fmt: skip
+    assert {name: exported[name] for name in shared} == {name: dashboard[name] for name in shared}
+    # Every exported undo names an exported inverse.
+    assert all(
+        action["undo"]["run"] in exported for action in exported.values() if "undo" in action
+    )

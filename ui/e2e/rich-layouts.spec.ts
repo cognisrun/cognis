@@ -4,6 +4,78 @@ const entry = '/e2e/fixtures/rich-layouts/index.html';
 // The dev server compiles the lazy blocks on the first visit.
 test.setTimeout(180_000);
 
+test('metric icons replace both heading dots, plain labels keep one', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.assign(window, { __capture: { media: {}, payload: {
+      type: 'pulse', title: 'Snapshot', blocks: [
+        { type: 'dashboard', blocks: [
+          { type: 'metric', icon: 'flag', label: 'Launch', value: '14:30' },
+          { type: 'metric', icon: 'info', label: 'Hilltop', value: '6–9 °C', description: 'Clear later' },
+          { type: 'metric', icon: 'scale', label: 'Mass', value: '28 kg' },
+          { type: 'metric', icon: 'check', label: 'Reviews', value: '5 PR' },
+        ] },
+        { type: 'metric', label: 'Queue', value: 3 },
+      ],
+    } } });
+  });
+  const headings = page.locator('.rich-metric-heading');
+  for (const family of ['paper', 'classic', 'porcelain']) for (const theme of ['dark', 'light']) {
+    await page.goto(`${entry}?family=${family}&theme=${theme}&surface=embedded`);
+    await headings.first().waitFor();
+    await expect(headings).toHaveCount(5);
+    await expect(headings.locator('.rich-icon svg')).toHaveCount(4);
+    await page.evaluate(() => document.fonts.ready);
+    const markers = await headings.evaluateAll(nodes => nodes.map(node =>
+      [...node.children].filter(child => getComputedStyle(child, '::before').content !== 'none').length
+    ));
+    expect(markers).toEqual([0, 0, 0, 0, 1]);
+    await expect(page.locator('.rich-metric-heading > :not(.rich-icon, .rich-metric-label)')).toHaveCount(0);
+    const tiles = await headings.locator('.rich-icon').evaluateAll(icons => icons.map(icon => {
+      const tile = icon.getBoundingClientRect();
+      const label = icon.nextElementSibling!.getBoundingClientRect();
+      const neutral = document.createElement('span');
+      neutral.style.color = 'var(--rich-tone-neutral-fg)';
+      icon.append(neutral);
+      const expected = getComputedStyle(neutral).color;
+      neutral.remove();
+      return {
+        offset: Math.abs(tile.top + tile.height / 2 - label.top - label.height / 2),
+        gap: label.left - tile.right,
+        color: getComputedStyle(icon).color,
+        expected,
+      };
+    }));
+    for (const tile of tiles) {
+      expect(tile.offset).toBeLessThan(1);
+      expect(tile.gap).toBeGreaterThan(3);
+      expect(tile.gap).toBeLessThan(12);
+      expect(tile.color).toBe(tile.expected);
+    }
+  }
+});
+
+test('checklist distinguishes status from a pending action', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.assign(window, { __capture: { media: {}, payload: {
+      title: 'Tasks', actions: { update: { label: 'Update', workflow: 'update', inputs: {
+        id: { type: 'text', max_length: 100 }, done: { type: 'boolean' },
+      } } },
+      blocks: [{ type: 'checklist', items: [{ title: 'Ready', done: true }] },
+        { type: 'checklist', run: 'update', items: [{ id: 'a', title: 'Review' }] }],
+    } } });
+  });
+  await page.goto(entry);
+  const status = page.getByRole('checkbox', { name: 'Ready' });
+  await expect(status).toBeDisabled();
+  await expect(status).toBeChecked();
+  const box = page.getByRole('checkbox', { name: 'Review' });
+  await expect(box).toBeEnabled();
+  await box.click();
+  await expect(box).toBeDisabled();
+  await expect(box).not.toBeChecked();
+  await expect(page.getByText(/Saving…|Running…/)).toBeVisible();
+});
+
 test('family trees fit two generations and keep the available height for larger trees', async ({ page, viewport }) => {
   await page.addInitScript(() => {
     const people = Array.from({ length: 60 }, (_, i) => ({ id: `p${i}`, name: `Person ${i}` }));

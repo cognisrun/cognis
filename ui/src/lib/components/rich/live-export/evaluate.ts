@@ -8,7 +8,7 @@
  * `tests/fixtures/rich_live_parity` keeps both sides equal.
  */
 import { DataType, type Field, type Table } from 'apache-arrow';
-import type { RichDataResponse, RichDataWire } from '$lib/rich-deliverable';
+import type { RichDataResponse, RichDataWire, RichLiveTheme } from '$lib/rich-deliverable';
 import { evaluatedSeriesColors } from '$lib/rich-data';
 
 export interface LiveBlockPlan {
@@ -38,6 +38,40 @@ export interface LiveManifest {
   media: { purpose: Record<string, MediaItem>; documents: Record<string, MediaItem>; uploads: Record<string, MediaItem> };
   /** Basemap tile URL template, when the exporter opted in. */
   tiles: string | null;
+  /** Top-level blocks with a query condition → its named parameters (older exports: absent). */
+  conditions?: Record<string, string[]>;
+  /** The named parameters of `viewer_identity.theme`, when the document has one. */
+  theme?: string[] | null;
+}
+
+const HEX = /^#[0-9a-fA-F]{6}$/;
+
+/** Port of `rich_evaluation._theme`: one row with checked columns. A refused row is `{}`
+ * on the wire too, so the authored accent stays. */
+function liveTheme(rows: Record<string, unknown>[]): RichLiveTheme {
+  if (rows.length !== 1) return {};
+  const row = rows[0];
+  const accent = row.accent;
+  if (typeof accent !== 'string' || !(accent === 'none' || HEX.test(accent) || /^[a-z]+$/.test(accent))) return {};
+  const theme: RichLiveTheme = { accent: accent.toLowerCase() };
+  if (row.accent_end != null) {
+    if (typeof row.accent_end !== 'string' || !HEX.test(row.accent_end)) return {};
+    theme.accent_end = row.accent_end.toLowerCase();
+  }
+  if (row.band_tone != null) {
+    if (row.band_tone !== 'light' && row.band_tone !== 'dark') return {};
+    theme.band_tone = row.band_tone;
+  }
+  if (row.celestial != null) {
+    if ((row.celestial !== 'sun' && row.celestial !== 'moon') || typeof row.arc !== 'number' || !Number.isFinite(row.arc)) return {};
+    theme.celestial = row.celestial;
+    theme.arc = Math.min(1, Math.max(0, row.arc));
+  }
+  if (row.refresh_at != null) {
+    if (typeof row.refresh_at !== 'string' || Number.isNaN(Date.parse(row.refresh_at))) return {};
+    theme.refresh_at = row.refresh_at;
+  }
+  return theme;
 }
 
 export interface LiveQueryEngine {
@@ -575,8 +609,31 @@ export async function evaluateLive(
     if (!(error instanceof InvalidParameters)) throw error;
   }
   const blocks: Record<string, BlockResult> = {};
+  const visibility: Record<string, boolean> = {};
+  const hidden: string[] = [];
+  for (const [address, names] of Object.entries(manifest.conditions ?? {})) {
+    if (params === null) break;
+    try {
+      const rows = await executeQuery(engine, String((blockAt(payload, address).when as Block).query), names, params, manifest.timezone);
+      visibility[address] = rows.length === 1 && rows[0].value === true;
+    } catch {
+      visibility[address] = false;
+    }
+    if (!visibility[address]) hidden.push(address);
+  }
+  let theme: RichLiveTheme | null = null;
+  const themeQuery = ((payload.metadata as Block | undefined)?.viewer_identity as Block | undefined)?.theme as Block | undefined;
+  if (manifest.theme && themeQuery && params !== null) {
+    try {
+      theme = liveTheme(await executeQuery(engine, String(themeQuery.query), manifest.theme, params, manifest.timezone));
+    } catch {
+      theme = {};
+    }
+  }
   for (const address of addresses) {
     const plan = manifest.blocks[address];
+    // Hidden blocks, and what they contain, are not evaluated.
+    if (hidden.some(root => address === root || address.startsWith(`${root}.`))) continue;
     if (params === null) {
       blocks[address] = { status: 'failed', fields: {}, error: 'invalid_parameters', source_time: null };
       continue;
@@ -607,5 +664,6 @@ export async function evaluateLive(
     blocks, media_manifest: media, series_colors: evaluatedSeriesColors(payload, evaluated),
     evaluated_at: new Date(now).toISOString(), evaluator_version: manifest.snapshot.evaluator_version,
     action_choices: {}, action_choice_sets: [],
+    block_visibility: visibility, theme,
   };
 }

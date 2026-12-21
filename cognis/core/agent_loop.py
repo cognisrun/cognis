@@ -116,6 +116,7 @@ from cognis.core.deliverable_writes import DeliverablePersistenceError, write_de
 from cognis.core.direct_turn_runtime import (
     BackgroundDirectTurnFence,
     DirectTurnExecutionFence,
+    JoinedDirectTurnFence,
     StaleDirectTurnOwner,
 )
 from cognis.core.document_chat_policy import (
@@ -147,6 +148,7 @@ from cognis.core.feedback.child_admission import (
     ChildAdmission,
     ChildTarget,
     prepare_child_admission,
+    turn_feedback_origin,
 )
 from cognis.core.feedback.comment_links import publication_comment_link
 from cognis.core.feedback.primitives import FeedbackError
@@ -432,6 +434,7 @@ from cognis.models.session import (
     with_session_events_turn_id,
 )
 from cognis.models.skill import ResolvedSkillSet, SkillToolRecipe
+from cognis.models.task import WorkExternal, WorkOrigin, work_external_of, work_origin_of
 from cognis.models.tool import (
     NativeToolDefinition,
     Permission,
@@ -576,6 +579,7 @@ from cognis.tools.registry import ToolRegistry
 if TYPE_CHECKING:
     from cognis.core.step_profiles import StepProfileRegistry
     from cognis.core.tool_router import ToolScope
+    from cognis.models.task import TaskModel
 
 logger = get_logger(__name__)
 
@@ -6141,6 +6145,8 @@ class StepContext:
     user_origin: EvidenceOrigin | None = None
     # A follow-up turn continuing a chain the owner started (``continues_owner_chain``).
     owner_chain: bool = False
+    task_creation_origin: str | None = None
+    authority_task: TaskModel | None = None
     trusted_evidence_admission: TrustedEvidenceAdmission | None = None
     current_deliverable_id: str | None = None
     current_deliverable_version: int | None = None
@@ -8041,7 +8047,8 @@ class AgentLoop:
         explicit ``step_complete`` (is_direct=False) to prevent premature
         completion.
 
-        Returns the StepOutput on success, None on failure.
+        Returns the StepOutput. A failed delegation sets ``error`` to the
+        reason, and ``content`` to the child's saved tool work when there is any.
 
         Side effects (always executed):
         - Updates child session status in Cognis DB
@@ -8074,6 +8081,8 @@ class AgentLoop:
         output: StepOutput | None = None
         child_runtime: ResolvedStepRuntime | None = None
         child_ctx: StepContext | None = None
+        # Saved tool work of a failed child, reported with its failure.
+        failure_salvage: _DelegationResultContent | None = None
 
         try:
             resolved_agent = await self._resolve_child_agent(
@@ -8474,7 +8483,6 @@ class AgentLoop:
                     )
                     if continuation_turn is not None:
                         child_ctx.turn_id = continuation_turn
-                salvage_selection: _DelegationResultContent | None = None
                 if continuation_exhausted is not None or output is None or output.error is not None:
                     error_text = (
                         str(continuation_exhausted)
@@ -8488,29 +8496,17 @@ class AgentLoop:
                         step_output=output if continuation_exhausted is None else None,
                         result_turn_ids=result_turn_ids,
                     )
+                    # Saved tool work never turns a failed child into a completed one;
+                    # it travels with the failure below.
                     if salvage_selection.source == "saved_tool_results":
-                        output = StepOutput(
-                            summary=("Partial delegated result recovered from saved tool outputs."),
-                            content=salvage_selection.content,
-                            outputs={
-                                "recovered_from_saved_tool_results": True,
-                                "original_error": error_text,
-                            },
-                            claims=[],
-                            session_id=child_session.session_id,
-                            intaris_session_id=child_session.intaris_session_id,
-                            completed_at=datetime.now(UTC),
-                        )
-                    elif continuation_exhausted is not None:
+                        failure_salvage = salvage_selection
+                    if continuation_exhausted is not None:
                         raise continuation_exhausted
-                    else:
-                        raise RuntimeError(f"Delegation step failed: {error_text}")
+                    raise RuntimeError(f"Delegation step failed: {error_text}")
                 if (output.metadata or {}).get("continuation_reason") == "session_terminal":
                     raise RuntimeError("Delegation session became terminal during execution")
                 result_summary = output.summary if output and output.summary else "Completed."
-                if salvage_selection is not None:
-                    result_selection = salvage_selection
-                elif internal:
+                if internal:
                     result_selection = _DelegationResultContent(
                         content=output.content or output.summary,
                         source="step_output",
@@ -8801,10 +8797,23 @@ class AgentLoop:
             )
             # Each operation guarded independently
             failure_notice = (
-                "Delegated sub-session failed. No saved result was confirmed for recovery."
+                "Delegated sub-session failed. Its saved tool outputs are kept in the failed result."
+                if failure_salvage is not None
+                else "Delegated sub-session failed. No saved result was confirmed for recovery."
             )
             failure_notice_id = (
                 f"{parent_intaris_session_id}:{child_session_id}:delegation_recovery:child_session"
+            )
+            salvage_data: dict[str, Any] = (
+                {
+                    "result_content": failure_salvage.content,
+                    "result_source": failure_salvage.source,
+                    "result_partial": True,
+                    "result_truncated": failure_salvage.truncated,
+                    "result_anchors": failure_salvage.anchors,
+                }
+                if failure_salvage is not None
+                else {}
             )
             try:
                 physical_child_session_id = (
@@ -8814,6 +8823,7 @@ class AgentLoop:
                     await self.session_manager.mark_failed(
                         physical_child_session_id,
                         result_summary=failed_summary,
+                        result_content=salvage_data.get("result_content"),
                     )
             except Exception:
                 logger.warning("delegation: failed to mark child session as failed", exc_info=True)
@@ -8847,6 +8857,7 @@ class AgentLoop:
                                     "used_agent_id": child_session.agent_id,
                                     "error": error_summary,
                                     "recoverable": True,
+                                    **salvage_data,
                                     "delegation_metadata": delegation_metadata,
                                     "continuation": _delegate_continuation(
                                         child_session_id,
@@ -8944,7 +8955,23 @@ class AgentLoop:
                     )
                 )
             DELEGATIONS_TOTAL.labels(status="failed").inc()
-            output = None
+            output = StepOutput(
+                summary=failed_summary,
+                content=failure_salvage.content if failure_salvage is not None else "",
+                error=error_summary,
+                metadata=(
+                    {
+                        "delegation_result_source": failure_salvage.source,
+                        "delegation_result_truncated": failure_salvage.truncated,
+                        "delegation_result_anchors": failure_salvage.anchors,
+                    }
+                    if failure_salvage is not None
+                    else {}
+                ),
+                session_id=child_session_id,
+                intaris_session_id=child_session.intaris_session_id,
+                completed_at=datetime.now(UTC),
+            )
         finally:
             if child_runtime is not None:
                 await child_runtime.cleanup()
@@ -9462,7 +9489,7 @@ class AgentLoop:
             if execution_fence is not None:
                 await execution_fence.assert_current()
             assert output is None or isinstance(output, StepOutput)
-            status = "completed" if output else "failed"
+            status = "completed" if output is not None and output.error is None else "failed"
             result_summary = output.summary if output else None
         except (asyncio.CancelledError, StepInterrupted, StaleTaskExecutionOwner):
             return
@@ -19827,6 +19854,13 @@ class AgentLoop:
                 if ctx.get_boundary_action_generation is not None
                 else None
             )
+            # The child shares the waiting parent's direct-turn fence until a
+            # boundary yield detaches it; task fences keep owning their children.
+            child_fence = (
+                JoinedDirectTurnFence(ctx.execution_fence)
+                if isinstance(ctx.execution_fence, DirectTurnExecutionFence)
+                else ctx.execution_fence
+            )
             child_task = asyncio.create_task(
                 self._run_child_session(
                     child_session=child_session,
@@ -19856,7 +19890,7 @@ class AgentLoop:
                     wait=wait,
                     delegation_started_at=delegation_started_at,
                     cancel_event=ctx.cancel_event,
-                    execution_fence=ctx.execution_fence,
+                    execution_fence=child_fence,
                 )
             )
             await self._track_child(ctx.session.session_id, child_session.session_id, child_task)
@@ -19869,9 +19903,18 @@ class AgentLoop:
                 raise
             assert output is None or isinstance(output, StepOutput)
             if yield_reason is not None:
+                # The parent turn continues and may settle before the child
+                # does; the child must survive that like background work.
+                detached_fence: JoinedDirectTurnFence | None = None
+                if isinstance(child_fence, JoinedDirectTurnFence):
+                    child_fence.detach()
+                    detached_fence = child_fence
                 observer = asyncio.create_task(
                     self._observe_joined_child(
-                        child_task, ctx=ctx, child_session_id=child_session.session_id
+                        child_task,
+                        ctx=ctx,
+                        child_session_id=child_session.session_id,
+                        execution_fence=detached_fence,
                     )
                 )
                 observer.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
@@ -19894,7 +19937,7 @@ class AgentLoop:
                 )
             await self._untrack_child(ctx.session.session_id, child_session.session_id)
             duration_ms = int((asyncio.get_running_loop().time() - started_at) * 1000)
-            if output:
+            if output is not None and output.error is None:
                 if ctx.step_run_id is not None and output.deliverable_id is not None:
                     self._clear_cached_deliverable(ctx)
                 # Prefer full content over summary for delegation results
@@ -19951,20 +19994,31 @@ class AgentLoop:
                     },
                 )
             else:
-                return ToolResult(
-                    output=json.dumps(
-                        {
-                            "status": "failed",
-                            "session_id": child_session.session_id,
-                            "duration_ms": duration_ms,
-                            "started_at": delegation_started_at,
-                            "message": "Sub-session failed to complete.",
-                            "continuation": _delegate_continuation(
-                                child_session.session_id,
-                                status="failed",
-                            ),
-                        }
+                failed_child_payload: dict[str, Any] = {
+                    "status": "failed",
+                    "session_id": child_session.session_id,
+                    "duration_ms": duration_ms,
+                    "started_at": delegation_started_at,
+                    "message": "Sub-session failed to complete.",
+                    "error": output.error if output is not None else None,
+                    "continuation": _delegate_continuation(
+                        child_session.session_id,
+                        status="failed",
                     ),
+                }
+                if output is not None and output.content:
+                    # The child's saved tool work, kept with its failure.
+                    failure_metadata = output.metadata if isinstance(output.metadata, dict) else {}
+                    failed_child_payload.update(
+                        {
+                            "result": output.content,
+                            "result_source": failure_metadata.get("delegation_result_source"),
+                            "result_partial": True,
+                            "result_anchors": failure_metadata.get("delegation_result_anchors"),
+                        }
+                    )
+                return ToolResult(
+                    output=json.dumps(failed_child_payload),
                     is_error=True,
                     metadata={"orchestration": True, "mode": "delegate", "wait": True},
                 )
@@ -20020,10 +20074,14 @@ class AgentLoop:
         *,
         ctx: StepContext,
         child_session_id: str,
+        execution_fence: JoinedDirectTurnFence | None,
     ) -> None:
         """Own completion delivery after a joined child yields for a parent question."""
         try:
             output = await child_task
+            if execution_fence is not None:
+                # Like background work, deliver only while the spawning owner holds.
+                await execution_fence.assert_current()
         except (asyncio.CancelledError, StepInterrupted, StaleTaskExecutionOwner):
             return
         except Exception:
@@ -20034,7 +20092,7 @@ class AgentLoop:
         follow_up = self._follow_up_policy.build_delegation_follow_up(
             conversation_id=ctx.conversation.conversation_id,
             child_session_id=child_session_id,
-            status="completed" if output else "failed",
+            status="completed" if output is not None and output.error is None else "failed",
             result_summary=output.summary if output else None,
         )
         await self.event_bus.publish(
@@ -21876,6 +21934,16 @@ class AgentLoop:
                     output=json.dumps({"status": "error", "message": str(exc)}),
                     is_error=True,
                 )
+            external_raw = tc.arguments.get("external")
+            try:
+                managed_external = (
+                    WorkExternal.model_validate(external_raw) if external_raw else None
+                )
+            except ValidationError as exc:
+                return ToolResult(
+                    output=json.dumps({"status": "error", "message": f"Invalid external: {exc}"}),
+                    is_error=True,
+                )
             target_agent = await _require_managed_target_agent(agent_id)
             if isinstance(target_agent, ToolResult):
                 return target_agent
@@ -21967,6 +22035,7 @@ class AgentLoop:
                         handoff_controller_session_id=ctx.session.session_id if wait else None,
                         handoff_controller_turn_id=ctx.turn_id if wait else None,
                         handoff_tool_call_id=tc.call_id if wait else None,
+                        external=managed_external,
                     )
                     await queries.update_conversation_context_data(
                         db,
@@ -22017,6 +22086,7 @@ class AgentLoop:
                 error = await self._submit_managed_turn(
                     conversation.conversation_id,
                     initial_message,
+                    managed_owner_link=self.managed_owner_link(ctx, link),
                     user_email=user_email,
                     attachments=[item.model_dump(mode="json") for item in private_attachments],
                     one_shot_chat_mode=_chat_mode_arg(),
@@ -22343,6 +22413,7 @@ class AgentLoop:
                 error = await self._submit_managed_turn(
                     conversation_id,
                     message,
+                    managed_owner_link=self.managed_owner_link(ctx, link),
                     user_email=user_email,
                     attachments=[item.model_dump(mode="json") for item in private_attachments],
                     user_message_metadata={
@@ -23289,6 +23360,7 @@ class AgentLoop:
                     turn_state="running" if message else "idle",
                     active_turn_id=fork_turn_id,
                     notify_on_completion=bool(message) and not wait,
+                    external=work_external_of(link),
                 )
                 await queries.update_conversation_context_data(
                     db,
@@ -23325,6 +23397,7 @@ class AgentLoop:
                 error = await self._submit_managed_turn(
                     new_conversation.conversation_id,
                     message,
+                    managed_owner_link=self.managed_owner_link(ctx, new_link),
                     user_email=user_email,
                     one_shot_chat_mode=_chat_mode_arg(),
                     turn_observers=(fork_progress_observer or ManagedConversationTurnObserver(),),
@@ -23847,6 +23920,16 @@ class AgentLoop:
                         ),
                         is_error=True,
                     )
+                external_raw = tc.arguments.get("external")
+                try:
+                    external = WorkExternal.model_validate(external_raw) if external_raw else None
+                except ValidationError as exc:
+                    return ToolResult(
+                        output=json.dumps(
+                            {"status": "error", "message": f"Invalid external: {exc}"}
+                        ),
+                        is_error=True,
+                    )
                 create_method = (
                     task_queue.create_draft if requested_status == "draft" else task_queue.submit
                 )
@@ -23863,7 +23946,7 @@ class AgentLoop:
                     expected_output=tc.arguments.get("expected_output"),
                     priority=tc.arguments.get("priority", 0),
                     created_by_agent_id=ctx.agent.agent_id,
-                    creation_origin=self._agent_creation_origin(ctx),
+                    creation_origin=await self._current_creation_origin(ctx),
                     configured_by_agent_id=ctx.agent.agent_id,
                     source_type=source_type,
                     source_ref=source_ref,
@@ -23899,6 +23982,8 @@ class AgentLoop:
                     project_id=str(project_id) if project_id else None,
                     workspace_root=ctx.workspace_root,
                     working_directory=ctx.working_directory,
+                    origin=await self._agent_work_origin(ctx, feedback_child),
+                    external=external,
                     **({"creation_participant": feedback_child.task} if feedback_child else {}),
                 )
 
@@ -24008,9 +24093,15 @@ class AgentLoop:
                     created_by=owner_email,
                     schedule_id=schedule_id,
                     project_id=tc.arguments.get("project_id"),
+                    origin_type=tc.arguments.get("origin_type"),
+                    origin_id=tc.arguments.get("origin_id"),
+                    origin_anchor=tc.arguments.get("origin_anchor"),
+                    external_key=tc.arguments.get("external_key"),
                 )
             items = []
             for t in tasks:
+                origin = work_origin_of(t)
+                external = work_external_of(t)
                 items.append(
                     {
                         "task_id": t.task_id,
@@ -24019,6 +24110,8 @@ class AgentLoop:
                         "priority": t.priority,
                         "workflow_id": t.workflow_id,
                         "project_id": getattr(t, "project_id", None),
+                        "origin": origin.model_dump(mode="json") if origin else None,
+                        "external": external.model_dump(mode="json") if external else None,
                         "created_at": str(t.created_at) if t.created_at else None,
                         "completed_at": str(t.completed_at) if t.completed_at else None,
                         "schedule_id": t.source_ref if t.source_type == "scheduler" else None,
@@ -24028,6 +24121,34 @@ class AgentLoop:
             return ToolResult(
                 output=json.dumps({"tasks": items, "count": len(items)}, default=str),
             )
+
+        elif tc.name == "list_work_items":
+            from cognis.core.work_items import WorkItemFilters, list_work_items
+
+            owner_email = getattr(ctx.session, "user_email", None) or ctx.agent.owner_email
+            try:
+                async with self.session_manager.session_factory() as db:
+                    page = await list_work_items(
+                        db,
+                        user_email=owner_email,
+                        filters=WorkItemFilters(
+                            project_id=tc.arguments.get("project_id"),
+                            origin_type=tc.arguments.get("origin_type"),
+                            origin_id=tc.arguments.get("origin_id"),
+                            origin_anchor=tc.arguments.get("origin_anchor"),
+                            external_key=tc.arguments.get("external_key"),
+                            states=((tc.arguments["state"],) if tc.arguments.get("state") else ()),
+                            agent_id=tc.arguments.get("agent_id"),
+                        ),
+                        limit=int(tc.arguments.get("limit") or 50),
+                        cursor=tc.arguments.get("cursor"),
+                    )
+            except ValueError as exc:
+                return ToolResult(
+                    output=json.dumps({"status": "error", "message": str(exc)}),
+                    is_error=True,
+                )
+            return ToolResult(output=page.model_dump_json(exclude_none=True))
 
         elif tc.name == "get_task":
             task_id = tc.arguments.get("task_id", "")
@@ -24630,7 +24751,7 @@ class AgentLoop:
                     # A replaced workflow carries this agent's authority, not the
                     # task's earlier grant.
                     creation_origin=(
-                        self._agent_creation_origin(ctx) if replaces_workflow else None
+                        await self._current_creation_origin(ctx) if replaces_workflow else None
                     ),
                     configured_by_agent_id=ctx.agent.agent_id if replaces_workflow else None,
                     # The authority decision above used this read of the workflow.
@@ -25334,6 +25455,7 @@ class AgentLoop:
 
         from cognis.api.serializers import workflow_to_response
         from cognis.core.management import workflow_row_to_summary
+        from cognis.core.packages.ownership import OwnedByAppError
         from cognis.core.workflow_management import (
             WorkflowDigestConflict,
             create_user_workflow,
@@ -25396,7 +25518,7 @@ class AgentLoop:
                     workflow_id=workflow_id,
                     owner_email=owner_email,
                     editing_agent_id=ctx.agent.agent_id,
-                    editor_origin=self._agent_creation_origin(ctx),
+                    editor_origin=await self._current_creation_origin(ctx),
                     expected_digest=tc.arguments.get("expected_digest"),
                     payload={
                         key: value
@@ -25414,6 +25536,10 @@ class AgentLoop:
                         }
                     ),
                     is_error=True,
+                )
+            except OwnedByAppError as exc:
+                return ToolResult(
+                    output=json.dumps({"error": str(exc), **exc.payload}), is_error=True
                 )
             except ValueError as exc:
                 return ToolResult(output=json.dumps({"error": str(exc)}), is_error=True)
@@ -25433,6 +25559,10 @@ class AgentLoop:
                     session_factory=self.session_manager.session_factory,
                     workflow_id=workflow_id,
                     owner_email=owner_email,
+                )
+            except OwnedByAppError as exc:
+                return ToolResult(
+                    output=json.dumps({"error": str(exc), **exc.payload}), is_error=True
                 )
             except ValueError as exc:
                 return ToolResult(output=json.dumps({"error": str(exc)}), is_error=True)
@@ -26015,7 +26145,7 @@ class AgentLoop:
                     workflow_registry=workflow_registry,
                     owner_email=owner_email,
                     payload=schedule_payload,
-                    creation_origin=self._agent_creation_origin(ctx),
+                    creation_origin=await self._current_creation_origin(ctx),
                     configured_by_agent_id=ctx.agent.agent_id,
                 )
             except ValueError as exc:
@@ -26034,7 +26164,7 @@ class AgentLoop:
                     expected_output=expected_output,
                     priority=args.priority or 0,
                     created_by_agent_id=ctx.agent.agent_id,
-                    creation_origin=self._agent_creation_origin(ctx),
+                    creation_origin=await self._current_creation_origin(ctx),
                     configured_by_agent_id=ctx.agent.agent_id,
                     source_type="agent",
                     source_ref=ctx.conversation.conversation_id,
@@ -26046,6 +26176,7 @@ class AgentLoop:
                     workflow_id=persisted_workflow_id,
                     workspace_root=ctx.workspace_root,
                     working_directory=ctx.working_directory,
+                    origin=await self._agent_work_origin(ctx, feedback_child),
                     **({"creation_participant": feedback_child.task} if feedback_child else {}),
                 )
             except (ValueError, RuntimeError, FeedbackError) as exc:
@@ -28015,6 +28146,8 @@ class AgentLoop:
                     )
 
             runtime_metadata = self._tool_runtime_metadata_for_call(ctx, tc)
+            if runtime_metadata.get("agent_creation_origin") == "owner_delegated" and ctx.task_id:
+                runtime_metadata["agent_creation_origin"] = await self._current_creation_origin(ctx)
             trusted_caller = tc.runtime_metadata.get("_program_caller")
             if isinstance(trusted_caller, dict):
                 runtime_metadata["caller"] = {
@@ -34911,9 +35044,25 @@ class AgentLoop:
         return ctx.workflow_step_scope
 
     @staticmethod
+    def managed_owner_link(ctx: StepContext, link: Any) -> dict[str, str] | None:
+        """Bind this instruction to the qualifying controller, not future sends."""
+        if (
+            link.kind == "agent"
+            and ctx.turn_id
+            and link.user_email == ctx.session.user_email
+            and link.controller_conversation_id == ctx.conversation.conversation_id
+            and link.controller_agent_id == ctx.agent.agent_id
+            and AgentLoop._agent_creation_origin(ctx) == "owner_delegated"
+        ):
+            return {"controller_turn_id": ctx.turn_id, "link_id": link.link_id}
+        return None
+
+    @staticmethod
     def _agent_creation_origin(ctx: StepContext) -> str:
         """Return the provenance of tasks, schedules and workflow edits this turn makes."""
         origin = ctx.user_origin
+        if getattr(ctx.conversation, "user_email", None) != ctx.session.user_email:
+            return "agent_composed"
         return agent_creation_origin(
             RuntimeAccessContext(
                 user_email=ctx.session.user_email,
@@ -34932,9 +35081,41 @@ class AgentLoop:
             # The owner's authenticated input, or a follow-up of a chain it started.
             owner_admitted=(
                 origin is not None and origin.authenticated and not origin.system_initiated
-            )
-            or ctx.owner_chain,
+            ),
+            owner_chain=ctx.owner_chain,
+            task_creation_origin=getattr(ctx, "task_creation_origin", None),
         )
+
+    async def _agent_work_origin(self, ctx: StepContext, feedback_child: Any | None) -> WorkOrigin:
+        """Where agent-created work starts (docs/specs/work-items.md).
+
+        Derived from the execution only; tool arguments never name an origin. Chat
+        work of a turn admitted with document feedback (a follow-up) belongs under
+        that feedback's thread.
+        """
+        if feedback_child is not None and feedback_child.origin is not None:
+            return cast(WorkOrigin, feedback_child.origin)
+        if ctx.orchestration_mode == OrchestrationMode.TASK_PRIMARY and ctx.task_id:
+            return WorkOrigin(type="task", id=ctx.task_id)
+        if self._feedback_agents is not None and ctx.turn_id and not ctx.task_id:
+            scope = await self._feedback_agents.scope(ctx.session.session_id, ctx.turn_id)
+            followed = await turn_feedback_origin(self._feedback_agents, scope)
+            if followed is not None:
+                return followed
+        return WorkOrigin(type="chat", id=ctx.conversation.conversation_id)
+
+    async def _current_creation_origin(self, ctx: StepContext) -> str:
+        """A long-running step cannot propagate authority revoked since admission."""
+        origin = self._agent_creation_origin(ctx)
+        if origin != "owner_delegated" or not ctx.task_id:
+            return origin
+        from cognis.core.workflow_step_scope import GRANTING_ORIGINS, refresh_scope_origin
+
+        task = ctx.authority_task
+        if task is None or task.task_id != ctx.task_id:
+            return "agent_composed"
+        current = await refresh_scope_origin(task, self.session_manager.session_factory)
+        return origin if current.task.creation_origin in GRANTING_ORIGINS else "agent_composed"
 
     def _tool_runtime_metadata(self, ctx: StepContext) -> dict[str, Any]:
         metadata: dict[str, Any] = {}
@@ -35032,6 +35213,8 @@ class AgentLoop:
             "package_apply",
             "package_install",
             "package_update",
+            "package_make_app",
+            "package_release",
         }:
             # These tools cannot see the turn's admission; schedules they create
             # or change, and the apps they get for the owner, follow this provenance.

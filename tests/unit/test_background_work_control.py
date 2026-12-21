@@ -535,4 +535,6 @@ def test_projection_offers_stop_only_for_running_work(
         actions = {
             item["work_id"]: item["actions"] for item in response.json()["background_work"]["items"]
         }
-        assert actions == {task_id: ["stop"], "shell-run": ["stop"], "shell-done": []}
+        # The running task is a work item; only chat-local work is listed here.
+        assert task_id not in actions
+        assert actions == {"shell-run": ["stop"], "shell-done": []}

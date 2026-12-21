@@ -20,13 +20,13 @@
   const openLightbox = lightboxOwner();
 
   type Card = {
-    title: string; caption: string; badge: string; tone: string | null;
+    title: string; caption: string; badges: { label: string; tone: string | null }[];
     src: string; target: string | number | null; image: LightboxImage | null;
   };
   const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
   const czech = $derived((viewer?.language() ?? '').toLowerCase().startsWith('cs'));
   const link = $derived(block.link && typeof block.link === 'object' && !Array.isArray(block.link)
-    ? block.link as { param?: unknown; value?: unknown } : null);
+    ? block.link as { param?: unknown; value?: unknown; page?: string } : null);
   const title = $derived(blockTitle(block));
   // The authored picture for rows without one (an authorized media key), else the icon placeholder.
   const fallbackKey = $derived.by(() => {
@@ -46,17 +46,21 @@
     const target = link && typeof link.param === 'string' && typeof link.value === 'string'
       ? linkTarget($liveState, link.param, values[link.value]) : null;
     return [{
-      title: name, caption, badge: text(values.badge), tone: statusTone(values.tone), src, target,
+      title: name, caption, src, target,
+      badges: (Array.isArray(values.badges) ? values.badges : [{ label: values.badge, tone: values.tone }])
+        .map(b => ({ label: text(b?.label), tone: statusTone(b?.tone) })).filter(b => b.label),
       image: src ? { src, alt: name, caption: caption ? `${name} · ${caption}` : name } : null,
     }];
   }));
   const images = $derived(cards.flatMap(card => card.image ? [card.image] : []));
   let failed = $state<Record<string, true>>({});
   let previewError = $state('');
-  const label = (card: Card) => [card.title, card.badge, card.caption].filter(Boolean).join(', ');
+  const label = (card: Card) => [card.title, ...card.badges.map(b => b.label), card.caption].filter(Boolean).join(', ');
 
   function select(card: Card) {
-    if (link && typeof link.param === 'string' && card.target !== null) live?.change(link.param, card.target);
+    if (!link || typeof link.param !== 'string' || card.target === null) return;
+    if (link.page) viewer?.openPage?.(link.page, { [link.param]: card.target });
+    else live?.change(link.param, card.target);
   }
   async function enlarge(card: Card, event: Event) {
     if (!card.image) return;
@@ -82,7 +86,13 @@
     {:else}
       <span class="qg-placeholder" data-gallery-placeholder><ImageIcon size={32} aria-hidden="true" /></span>
     {/if}
-    {#if card.badge}<span class="qg-badge" data-tone={card.tone ?? 'neutral'}>{card.badge}</span>{/if}
+    {#if card.badges.length}
+      <span class="qg-badges">
+        {#each card.badges as badge}
+          <span class="qg-badge" data-tone={badge.tone ?? 'neutral'}>{badge.label}</span>
+        {/each}
+      </span>
+    {/if}
   </span>
   <span class="qg-text">
     <span class="qg-title">{card.title}</span>
@@ -90,7 +100,7 @@
   </span>
 {/snippet}
 
-<section class="qg" data-rich-block-type="gallery" aria-label={title || (czech ? 'Galerie' : 'Gallery')}>
+<section class="qg" class:hero={block.size === 'hero'} data-rich-block-type="gallery" aria-label={title || (czech ? 'Galerie' : 'Gallery')}>
   {#if title}<h4 class="qg-heading">{title}</h4>{/if}
   {#if block.__data_status === 'loading'}
     <ul class="qg-grid" role="status" aria-label={czech ? 'Načítání' : 'Loading'}>
@@ -140,12 +150,20 @@
   /* A fixed 4:3 frame, so pictures loading in never move the layout. */
   .qg-frame { position: relative; display: block; width: 100%; aspect-ratio: 4 / 3; background: var(--rich-surface-wash); }
   .qg-frame img { display: block; width: 100%; height: 100%; object-fit: cover; }
+  .hero .qg-grid { grid-template-columns: minmax(0, 1fr); }
+  .hero .qg-frame { max-height: 480px; }
+  .hero .qg-frame:has(img) { aspect-ratio: auto; }
+  .hero .qg-frame img { height: auto; max-height: 480px; }
   .qg-placeholder { display: grid; width: 100%; height: 100%; place-items: center; color: var(--rich-muted); }
   .qg-skeleton .qg-frame { animation: qg-pulse 1.4s ease-in-out infinite; }
   @keyframes qg-pulse { 50% { opacity: .55; } }
   @media (prefers-reduced-motion: reduce) { .qg-skeleton .qg-frame { animation: none; } }
-  .qg-badge {
+  .qg-badges {
     position: absolute; top: var(--rich-space-2, .5rem); left: var(--rich-space-2, .5rem); max-width: calc(100% - 1rem);
+    display: flex; gap: .25rem; flex-wrap: wrap;
+  }
+  .qg-badge {
+    max-width: 100%;
     overflow: hidden; padding: .2rem .6rem; border: 1px solid var(--rich-line); border-radius: 999px;
     background: var(--rich-surface-raised); color: var(--rich-text); font-size: var(--rich-fs-xs, .75rem);
     font-weight: var(--rich-fw-semibold, 600); text-overflow: ellipsis; white-space: nowrap;

@@ -2663,6 +2663,14 @@ def test_task_create_allows_non_chat_source_refs(monkeypatch: object, tmp_path: 
                 "title": "Scheduled task",
                 "source_type": "scheduler",
                 "source_ref": "sched_daily_review",
+                # A caller cannot claim an origin; REST work is always "api".
+                "origin": {"type": "document", "id": "dlv_spoofed", "anchor": "blk"},
+                "external": {
+                    "system": "github",
+                    "key": "github:example/repo#7",
+                    "url": "https://example.org/repo/pull/7",
+                    "title": "Fix the parser",
+                },
             },
         )
         assert response.status_code == 200
@@ -2670,6 +2678,20 @@ def test_task_create_allows_non_chat_source_refs(monkeypatch: object, tmp_path: 
         assert body["source_type"] == "scheduler"
         assert body["source_ref"] == "sched_daily_review"
         assert body["delivery"]["mode"] == "preferred_channel"
+        assert body["origin"] == {"type": "api", "id": None, "anchor": None}
+        assert body["external"]["key"] == "github:example/repo#7"
+        listed = client.get(
+            "/api/v1/tasks",
+            headers=_auth_headers(app, email="user@example.com"),
+            params={"external_key": "github:example/repo#7", "origin_type": "api"},
+        )
+        assert [item["task_id"] for item in listed.json()["items"]] == [body["task_id"]]
+        spoofed = client.get(
+            "/api/v1/tasks",
+            headers=_auth_headers(app, email="user@example.com"),
+            params={"origin_id": "dlv_spoofed"},
+        )
+        assert spoofed.json()["items"] == []
 
 
 def test_task_create_rejects_explicit_creator_agent_without_side_effects() -> None:

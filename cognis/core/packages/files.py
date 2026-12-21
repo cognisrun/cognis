@@ -32,6 +32,18 @@ class PackageFileLimitError(PackageFileError):
     """A package exceeded a read limit."""
 
 
+def pack_archive(entries: Mapping[str, bytes]) -> bytes:
+    """A deterministic ZIP of package files: sorted entries, fixed timestamps and modes."""
+    buffer = BytesIO()
+    with ZipFile(buffer, "w", compression=ZIP_DEFLATED) as archive:
+        for path, data in sorted(entries.items()):
+            info = ZipInfo(path, date_time=(1980, 1, 1, 0, 0, 0))
+            info.create_system = 3
+            info.external_attr = (stat.S_IFREG | 0o644) << 16
+            archive.writestr(info, data, compress_type=ZIP_DEFLATED)
+    return buffer.getvalue()
+
+
 class PackageFiles(Protocol):
     """Read-only interface for the relative files in one package."""
 

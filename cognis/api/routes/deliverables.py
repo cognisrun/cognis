@@ -66,7 +66,6 @@ from cognis.core.rich_data import (
     DOCUMENT_EVALUATION_TIMEOUT_SECONDS,
     data_service,
     evaluated_payload,
-    for_viewer,
 )
 from cognis.models.document_chat import DocumentChatMessageRequest, DocumentChatState
 from cognis.models.rich_actions import (
@@ -91,7 +90,7 @@ from cognis.rendering.deliverables import (
     render_standalone_shell,
 )
 from cognis.rendering.offline_deliverables import render_offline_html
-from cognis.rendering.render_worker import RenderWorkerError
+from cognis.rendering.render_worker import WORKER_OUTAGES, RenderWorkerError
 from cognis.rendering.rich_video import VIDEO_PLAYER_ORIGINS
 from cognis.rendering.rich_visuals import MediaReference, ResolvedMedia
 from cognis.store.content_liveness import deliverable_row_is_readable
@@ -175,13 +174,27 @@ async def run_action(
 
 
 @router.get("/{deliverable_id}/action-runs", response_model=ActionRunsResponse)
-async def action_runs(deliverable_id: str, request: Request) -> ActionRunsResponse:
-    """Read the retained action audit under current document access."""
+async def action_runs(
+    deliverable_id: str,
+    request: Request,
+    mine: bool = False,
+    limit: int | None = Query(default=None, ge=1, le=50),
+    cursor: str | None = Query(default=None, max_length=128),
+    action: list[str] = Query(default_factory=list, max_length=128),
+) -> ActionRunsResponse:
+    """Read the retained action audit, or a page of the caller's history, under access."""
     actor = Actor.user(require_current_user(request).email)
     from cognis.core.rich_actions import RichActions
 
     actions: RichActions = request.app.state.rich_actions
-    return await actions.list(actor, await actions.subject(actor, deliverable_id))
+    return await actions.list(
+        actor,
+        await actions.subject(actor, deliverable_id),
+        mine=mine,
+        limit=limit,
+        cursor=cursor,
+        action_names=action,
+    )
 
 
 @router.get("/{deliverable_id}/action-runs/{run_id}", response_model=ActionRunResponse)
@@ -426,14 +439,20 @@ async def _data_response(
     can_export_live: bool = False,
     viewer_email: str | None = None,
 ) -> Response:
+    timing: dict[str, float] = {}
+    started = time.perf_counter()
     try:
         result = await data_service(request.app.state.session_factory).evaluate(
-            row, _data_params(request), page=_data_page(request), viewer_email=viewer_email
+            row,
+            _data_params(request),
+            page=_data_page(request),
+            viewer_email=viewer_email,
+            timing=timing,
         )
-        result = for_viewer(result, request.query_params.get("choices") == "shared")
     except EvaluationError as exc:
         status = 422 if str(exc) in {"invalid_parameters", "invalid_page"} else 503
         raise api_exception(status, str(exc), "Dashboard evaluation failed") from exc
+    timing["total"] = time.perf_counter() - started
     note_contents_access(
         "artifact",
         (source.artifact_id for source in result.source_vector.values()),
@@ -442,6 +461,11 @@ async def _data_response(
     body = result.model_dump_json().encode()
     etag = '"' + hashlib.sha256(body).hexdigest() + '"'
     headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
+    # Where the evaluation's time went, for browser developer tools and measurements.
+    headers["Server-Timing"] = ", ".join(
+        f"{name};desc=hit" if name.endswith("_cache") else f"{name};dur={seconds * 1000:.1f}"
+        for name, seconds in timing.items()
+    )
     headers["X-Rich-Can-Edit"] = "true" if can_edit else "false"
     headers["X-Rich-Can-Export-Live"] = "true" if can_export_live else "false"
     fresh = all(block.status in {"fresh", "empty"} for block in result.blocks.values())
@@ -751,13 +775,15 @@ async def public_deliverable_custom_asset(
 
 @router.get("/share/{token}/definition", response_model=RichDefinitionResponse)
 async def public_deliverable_definition(request: Request, token: str) -> RichDefinitionResponse:
+    from cognis.models.rich_quiz import reader_payload
+
     row = await _shared_deliverable(request, token)
     if row.rich_payload is None:
         raise api_exception(404, "not_found", "Rich definition unavailable")
     return RichDefinitionResponse(
         deliverable_id=row.deliverable_id,
         title=row.title or "",
-        rich_payload=row.rich_payload,
+        rich_payload=reader_payload(row.rich_payload),
     )
 
 
@@ -993,7 +1019,7 @@ async def deliverable_view(
     )
     query = f"?{media_query}" if media_query else ""
     html_bytes = (
-        _try_render_standalone_response(
+        await _try_render_standalone_response(
             row,
             theme_family=await _publication_theme_family(request, row),
             media_base=f"/api/v1/deliverables/{quote(row.deliverable_id)}/media",
@@ -1099,6 +1125,7 @@ async def deliverable_live_download(
     The file contains all data of the document's sources. ``live_clock`` keeps the clock
     running instead of the export time; ``basemap`` adds the online map tiles.
     """
+    from cognis.core.packages.privacy import personal_setup
     from cognis.core.rich_details import person_may_edit
     from cognis.core.rich_live_export import LiveExportTooLarge, build_live_export
 
@@ -1107,7 +1134,9 @@ async def deliverable_live_download(
     )
     user = require_current_user(request)
     async with request.app.state.session_factory() as session:
-        allowed = await person_may_edit(session, row, user.email, allow_edit=user.role != "viewer")
+        allowed = not await personal_setup(session, row) and await person_may_edit(
+            session, row, user.email, allow_edit=user.role != "viewer"
+        )
     if not allowed:
         raise api_exception(
             403, "live_export_denied", "Downloading a live app needs write access to the document"
@@ -1155,14 +1184,17 @@ async def deliverable_live_download(
 
 @router.get("/{deliverable_id}/download.md")
 async def deliverable_markdown_download(
-    request: Request, deliverable_id: str, accessor_conversation_id: str | None = None
+    request: Request,
+    deliverable_id: str,
+    accessor_conversation_id: str | None = None,
+    worksheet: bool = False,
 ) -> Response:
     """Download canonical Markdown or rich fallback content."""
 
     row = await _authorized_deliverable(
         request, deliverable_id, accessor_conversation_id=accessor_conversation_id
     )
-    return _markdown_response(row, cache_control="private, no-store")
+    return _markdown_response(row, cache_control="private, no-store", worksheet=worksheet)
 
 
 class DeliverableShareOptions(BaseModel):
@@ -1210,7 +1242,12 @@ async def deliverable_share_link(
 
     forbid_mutation_for_viewer(request)
     # Public links are an owner decision; project readers cannot mint them.
-    await _authorized_deliverable(request, deliverable_id, allow_project_reader=False)
+    from cognis.core.packages.privacy import personal_setup
+
+    row = await _authorized_deliverable(request, deliverable_id, allow_project_reader=False)
+    async with request.app.state.session_factory() as session:
+        if await personal_setup(session, row):
+            raise api_exception(403, "share_denied", "Personal app documents cannot be shared.")
     ttl_seconds = (
         options.ttl_seconds
         if options and options.ttl_seconds is not None
@@ -1260,7 +1297,7 @@ async def public_deliverable_view(request: Request, token: str) -> Response:
         raise api_exception(404, "not_found", str(exc)) from exc
     row = await _public_deliverable(request, deliverable_id)
     html_bytes = (
-        _try_render_standalone_response(
+        await _try_render_standalone_response(
             row,
             theme_family=await _publication_theme_family(request, row),
             media_base=f"/api/v1/deliverables/share/{quote(token)}/media",
@@ -1287,7 +1324,7 @@ async def public_deliverable_view(request: Request, token: str) -> Response:
             definition = row.rich_payload
             row = copy.copy(row)
             row.rich_payload = evaluated_payload(definition, evaluation)
-        html_document = _render_html_with_media(
+        html_document = await _render_html_with_media(
             row,
             download_pdf_url=f"/api/v1/deliverables/share/{quote(token)}/download.pdf",
             media_resolver=_proxy_media_resolver(
@@ -1360,11 +1397,13 @@ async def public_deliverable_html_download(request: Request, token: str) -> Resp
 
 
 @router.get("/share/{token}/download.md")
-async def public_deliverable_markdown_download(request: Request, token: str) -> Response:
+async def public_deliverable_markdown_download(
+    request: Request, token: str, worksheet: bool = False
+) -> Response:
     """Download the Markdown fallback using a valid share token."""
 
     row = await _shared_deliverable(request, token)
-    return _markdown_response(row, cache_control="no-store")
+    return _markdown_response(row, cache_control="no-store", worksheet=worksheet)
 
 
 @router.get("/share/{token}/download")
@@ -1448,10 +1487,18 @@ async def _publication_theme_family(
     return await theme_family_for_user(request.app.state.session_factory, email)
 
 
-def _markdown_response(row: DeliverableRow, *, cache_control: str) -> Response:
+def _markdown_response(
+    row: DeliverableRow, *, cache_control: str, worksheet: bool = False
+) -> Response:
     if row.format not in {"rich", "markdown"}:
         raise api_exception(404, "not_found", "Markdown export not available")
     document = str(row.content or "").encode("utf-8")
+    if worksheet and row.format == "rich" and row.rich_payload:
+        from cognis.channels.rich_markdown import render_quiz_worksheet
+
+        sheet = render_quiz_worksheet(row.rich_payload, title=row.title or "Quiz")
+        if sheet:
+            document = sheet.encode()
     return Response(
         document,
         media_type="text/markdown; charset=utf-8",
@@ -1507,11 +1554,14 @@ async def _public_deliverable(request: Request, deliverable_id: str) -> Delivera
     Links name the revision they were created from, but outside viewers always see the latest
     version; the head must belong to the same owner and also be publishable.
     """
+    from cognis.core.packages.privacy import personal_setup
+
     async with request.app.state.session_factory() as session:
         row = await get_deliverable(session, deliverable_id)
         if (
             row is None
             or not deliverable_row_is_readable(row)
+            or await personal_setup(session, row)
             or await _is_managed_deliverable(session, row)
         ):
             raise api_exception(404, "not_found", "Deliverable not found")
@@ -1677,6 +1727,10 @@ async def _pdf_page_preview(
             media_key,
             type(exc).__name__ if isinstance(exc, TimeoutError) else exc.category,
         )
+        if isinstance(exc, RenderWorkerError) and exc.category in WORKER_OUTAGES:
+            raise api_exception(
+                503, "render_worker_unavailable", "Previews are unavailable right now; try again"
+            ) from exc
         raise api_exception(
             422, "preview_unavailable", "This PDF has no preview; open the file"
         ) from exc
@@ -1720,18 +1774,24 @@ def _proxy_media_resolver(
     return resolve
 
 
-def _render_html_with_media(
+async def _render_html_with_media(
     row: DeliverableRow,
     *,
     download_pdf_url: str | None,
     media_resolver: Any,
 ) -> str:
+    from cognis.rendering.rich_math import prepare
+
+    page = await prepare(row)
     if _media_manifest(row):
         return render_standalone_html(
             row,
             download_pdf_url=download_pdf_url,
             media_resolver=media_resolver,
+            math_page=page,
         )
+    if page.css:
+        return render_standalone_html(row, download_pdf_url=download_pdf_url, math_page=page)
     return render_standalone_html(row, download_pdf_url=download_pdf_url)
 
 
@@ -1774,7 +1834,7 @@ def _wrapped_standalone_rich_payload(row: DeliverableRow, *, format_: str) -> di
     return {"metadata": metadata, "blocks": [{"type": block_type, "content": content}]}
 
 
-def _try_render_standalone_response(
+async def _try_render_standalone_response(
     row: DeliverableRow,
     *,
     media_base: str,
@@ -1791,8 +1851,11 @@ def _try_render_standalone_response(
         None if format_ == "rich" else _wrapped_standalone_rich_payload(row, format_=format_)
     )
     try:
+        from cognis.rendering.rich_math import prepare
+
         document = render_standalone_shell(
             row,
+            math_page=await prepare(row),
             media_base=media_base,
             standalone_url=standalone_url,
             pdf_url=pdf_url,
@@ -1866,13 +1929,14 @@ async def _cached_html(request: Request, row: DeliverableRow, *, media_query: st
         return html.encode()
     if media_query:
         # Chat-scoped media URLs belong to one reader, so they never enter the shared cache.
-        return _render_html_with_media(
+        document = await _render_html_with_media(
             row,
             download_pdf_url=download_pdf_url,
             media_resolver=_proxy_media_resolver(
                 row, route_prefix=media_prefix, media_query=media_query
             ),
-        ).encode()
+        )
+        return document.encode()
     artifact_store = request.app.state.artifact_store
     namespace, object_id = deliverable_storage_ref(row)
     cache_key = deliverable_cache_key(row)
@@ -1881,11 +1945,12 @@ async def _cached_html(request: Request, row: DeliverableRow, *, media_query: st
     ):
         content, _mime = await artifact_store.async_load(namespace, object_id, HTML_CACHE_FILENAME)
         return cast(bytes, content)
-    html_bytes = _render_html_with_media(
+    document = await _render_html_with_media(
         row,
         download_pdf_url=download_pdf_url,
         media_resolver=_proxy_media_resolver(row, route_prefix=media_prefix),
-    ).encode()
+    )
+    html_bytes = document.encode()
     await artifact_store.async_save(
         namespace, object_id, HTML_CACHE_FILENAME, html_bytes, "text/html; charset=utf-8"
     )
@@ -1897,21 +1962,27 @@ async def _cached_html(request: Request, row: DeliverableRow, *, media_query: st
 async def _cached_pdf(request: Request, row: DeliverableRow, *, access_scope: str) -> bytes:
     del access_scope
     state = request.app.state
-    if (row.rich_payload or {}).get("data_sources"):
-        pdf = await cached_deliverable_pdf(
-            row,
-            artifact_store=state.artifact_store,
-            session_factory=state.session_factory,
-            params=_data_params(request),
-            reader=_reader(request),
-        )
-    else:
-        try:
+    try:
+        if (row.rich_payload or {}).get("data_sources"):
+            pdf = await cached_deliverable_pdf(
+                row,
+                artifact_store=state.artifact_store,
+                session_factory=state.session_factory,
+                params=_data_params(request),
+                reader=_reader(request),
+            )
+        else:
             pdf = await cached_deliverable_pdf(
                 row, artifact_store=state.artifact_store, session_factory=state.session_factory
             )
-        except DeliverableRenderError as exc:
-            raise api_exception(503, "render_unavailable", exc.reason) from exc
+    except DeliverableRenderError as exc:
+        raise api_exception(503, "render_unavailable", exc.reason) from exc
+    except EvaluationError as exc:
+        if str(exc) in {"invalid_parameters", "invalid_page"}:
+            raise api_exception(422, str(exc), "Dashboard evaluation failed") from exc
+        raise api_exception(
+            503, str(exc), "The document's data cannot be evaluated right now; try again"
+        ) from exc
     return pdf
 
 

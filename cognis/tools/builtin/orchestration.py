@@ -99,6 +99,7 @@ SUBSESSION_TOOL_NAMES = {
 TASK_TOOL_NAMES = {
     "create_task",
     "list_tasks",
+    "list_work_items",
     "get_task",
     "get_task_output",
     "get_task_step_output",
@@ -116,7 +117,7 @@ TASK_TOOL_NAMES = {
 }
 # Owner-scoped status reads that every orchestration mode admits, so task steps,
 # workflow programs and schedule prechecks can check task health unattended.
-TASK_STATUS_READ_TOOL_NAMES = frozenset({"list_tasks", "get_task"})
+TASK_STATUS_READ_TOOL_NAMES = frozenset({"list_tasks", "list_work_items", "get_task"})
 WORKFLOW_TOOL_NAMES = {
     "list_workflows",
     "get_workflow",
@@ -449,6 +450,47 @@ TASK_OUTCOME_PROPERTIES: dict[str, Any] = {
 }
 
 
+WORK_EXTERNAL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "The external item this work is about, such as a pull request or an issue. "
+        "key is stable and unique within system, for example github:org/repo#12."
+    ),
+    "properties": {
+        "system": {"type": "string", "minLength": 1, "maxLength": 64},
+        "key": {"type": "string", "minLength": 1, "maxLength": 512},
+        "url": {"type": "string", "maxLength": 2048},
+        "title": {"type": "string", "maxLength": 500},
+    },
+    "required": ["system", "key"],
+    "additionalProperties": False,
+}
+
+# Filters shared by list_tasks and list_work_items (docs/specs/work-items.md).
+WORK_LINK_FILTER_PROPERTIES: dict[str, Any] = {
+    "origin_type": {
+        "type": "string",
+        "enum": ["app", "document", "chat", "schedule", "task", "api"],
+        "description": "Only work that started from this kind of place.",
+    },
+    "origin_id": {
+        "type": "string",
+        "description": (
+            "Only work that started from this app setup, document lineage, "
+            "conversation, schedule or task."
+        ),
+    },
+    "origin_anchor": {
+        "type": "string",
+        "description": "Only work started from this block or comment of the origin document.",
+    },
+    "external_key": {
+        "type": "string",
+        "description": "Only work about this external item key.",
+    },
+}
+
+
 CREATE_TASK_TOOL = ToolDefinition(
     name="create_task",
     description=(
@@ -544,6 +586,7 @@ CREATE_TASK_TOOL = ToolDefinition(
                     "Prefer plain English strings for policy entries."
                 ),
             },
+            "external": WORK_EXTERNAL_SCHEMA,
             **TASK_OUTCOME_PROPERTIES,
         },
         "required": ["title", "description"],
@@ -598,11 +641,58 @@ LIST_TASKS_TOOL = ToolDefinition(
                 "type": "string",
                 "description": "List the tasks one of your schedules created.",
             },
+            **WORK_LINK_FILTER_PROPERTIES,
             "limit": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 200,
                 "description": "Maximum tasks to return. Default: 50.",
+            },
+        },
+    },
+    source=ToolSource(type="builtin"),
+    category="orchestration",
+    read_only=True,
+)
+
+LIST_WORK_ITEMS_TOOL = ToolDefinition(
+    name="list_work_items",
+    description=(
+        "List your work items: tasks and managed agent conversations as one model, newest "
+        "change first. Each item has a state (queued, running, waiting_for_you, paused, "
+        "done, failed, cancelled), what it waits for, its origin and external item, and the "
+        "actions its owner can take. Use the task or agent_conversation tools to act on an "
+        "item. With project_id it also lists project-visible tasks of other members. "
+        "Read-only, so it is also available in task steps and workflow programs."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string", "description": "Optional project ID filter."},
+            **WORK_LINK_FILTER_PROPERTIES,
+            "state": {
+                "type": "string",
+                "enum": [
+                    "queued",
+                    "running",
+                    "waiting_for_you",
+                    "paused",
+                    "done",
+                    "failed",
+                    "cancelled",
+                ],
+                "description": "Only items in this state.",
+            },
+            "agent_id": {"type": "string", "description": "Only items run by this agent."},
+            "cursor": {
+                "type": "string",
+                "description": "next_cursor from a previous call, to read the next page.",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 200,
+                "description": "Maximum items to return. Default: 50.",
             },
         },
     },
@@ -1018,11 +1108,12 @@ _ALL_SUBSESSION_TOOLS = [
     CANCEL_SUBSESSION_TOOL,
 ]
 
-_TASK_STATUS_READ_TOOLS = [LIST_TASKS_TOOL, GET_TASK_TOOL]
+_TASK_STATUS_READ_TOOLS = [LIST_TASKS_TOOL, LIST_WORK_ITEMS_TOOL, GET_TASK_TOOL]
 
 _ALL_TASK_TOOLS = [
     CREATE_TASK_TOOL,
     LIST_TASKS_TOOL,
+    LIST_WORK_ITEMS_TOOL,
     GET_TASK_TOOL,
     GET_TASK_OUTPUT_TOOL,
     GET_TASK_STEP_OUTPUT_TOOL,
@@ -1091,6 +1182,7 @@ AGENT_CONVERSATION_CREATE_TOOL = ToolDefinition(
         "properties": {
             **FEEDBACK_CHILD_PROPERTIES,
             "agent_id": {"type": "string", "description": "Target agent ID."},
+            "external": WORK_EXTERNAL_SCHEMA,
             "agent_profile_id": {
                 "type": "string",
                 "description": (

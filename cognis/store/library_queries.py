@@ -90,7 +90,12 @@ def human_content_clause(model: Any, user_email: str) -> Any:
             ),
         )
         shared = sa.and_(shared, unmanaged_deliverable_clause(model))
-    return sa.or_(model.owner_email == user_email, shared, user_grant_clause(model, user_email))
+    from cognis.core.packages.privacy import within_personal_scope
+
+    return sa.and_(
+        within_personal_scope(model, user_email),
+        sa.or_(model.owner_email == user_email, shared, user_grant_clause(model, user_email)),
+    )
 
 
 def discoverable_content_clause(model: Any, *, exact: bool = False) -> Any:

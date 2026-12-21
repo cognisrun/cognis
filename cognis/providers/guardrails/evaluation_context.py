@@ -3,17 +3,51 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from typing import Any
 
 # Deployed EvaluateRequest contract: compact JSON characters, ASCII escaped.
 CONTEXT_LIMIT = 8192
+ARGS_LIMIT = 65536
 _MARKER = "[TRUNCATED]"
 
 
 def serialized_size(value: Any) -> int:
     """Use the receiving validator's exact serialized-size convention."""
     return len(json.dumps(value, separators=(",", ":"), default=str))
+
+
+def fit_artifact_write(args: dict[str, Any]) -> dict[str, Any]:
+    """Project document text only. Keep the target and mutation controls exact."""
+    if serialized_size(args) <= ARGS_LIMIT:
+        return args
+    fitted = copy.deepcopy(args)
+    fields = [(fitted, "content")]
+    for container in (fitted, fitted.get("patch")):
+        if isinstance(container, dict) and isinstance(container.get("edits"), list):
+            for edit in container["edits"]:
+                if isinstance(edit, dict):
+                    fields.extend((edit, key) for key in ("old_string", "new_string"))
+    for parent, key in fields:
+        text = parent.get(key)
+        if not isinstance(text, str) or serialized_size(text) <= 1024:
+            continue
+        raw = text.encode()
+        parent[key] = {
+            "truncated": True,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "chars": len(text),
+            "bytes": len(raw),
+            "head": text[:128],
+        }
+    size = serialized_size(fitted)
+    if size > ARGS_LIMIT:
+        raise ValueError(
+            f"Intaris artifact_write args still exceed serialized limit after text projection: "
+            f"size={size}, limit={ARGS_LIMIT}"
+        )
+    return fitted
 
 
 class EvaluationContextTooLarge(ValueError):

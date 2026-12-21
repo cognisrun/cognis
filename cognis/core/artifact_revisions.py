@@ -26,6 +26,7 @@ import mimetypes
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import sqlalchemy as sa
@@ -57,6 +58,75 @@ ARTIFACT_WRITE_MAX_BYTES = 1_000_000
 ARTIFACT_DOCUMENT_NAMESPACE = "artifacts"
 ArtifactWriteParticipant = Callable[[AsyncSession, str, bool], Awaitable[None]]
 DocumentWriteFence = Callable[[AsyncSession], Awaitable[None]]
+
+
+_DATABASE_SUFFIXES = (".duckdb", ".db", ".sqlite", ".sqlite3")
+_DATABASE_MIME_TYPES = frozenset(
+    {"application/x-duckdb", "application/vnd.sqlite3", "application/x-sqlite3"}
+)
+
+
+def _named_database(row: Any) -> bool:
+    return (row.filename or "").lower().endswith(_DATABASE_SUFFIXES) or (row.mime_type or "").split(
+        ";", 1
+    )[0].strip().lower() in _DATABASE_MIME_TYPES
+
+
+async def _app_data_is_database(
+    session_factory: Any, artifact_store: Any, supersedes: str
+) -> bool | None:
+    """Whether the revision a write supersedes is a database by its bytes (as the SQL
+    engine reads it), when it is an installed app's adopted data file; None when it is
+    not one now. Read before the write's transaction, which holds no lock over I/O."""
+    from cognis.core.packages.ownership import app_owner
+    from cognis.core.rich_data import source_format
+
+    async with session_factory() as session:
+        row = await get_artifact_record(session, supersedes)
+        if (
+            row is None
+            or await app_owner(session, ("data_artifact",), row.lineage_id or row.artifact_id)
+            is None
+        ):
+            return None
+        named = _named_database(row)
+        source = SimpleNamespace(filename=row.filename, mime_type=row.mime_type)
+        location = (row.namespace, row.object_id, row.filename)
+        size = int(row.size_bytes or 0)
+        await session.rollback()
+    if named:
+        return True
+    if not size:
+        return False
+    # The file type is in its first 16 bytes; never load the whole file.
+    header = b"".join(
+        [chunk async for chunk in artifact_store.async_read_range(*location, 0, min(size, 16) - 1)]
+    )
+    return source_format(source, header) in {"duckdb", "sqlite"}
+
+
+async def _refuse_app_database(
+    session: AsyncSession, target: ArtifactRecordRow, database: bool | None
+) -> None:
+    """An installed app's database takes no file written over it.
+
+    Its rows change through ``data_sql`` and its tables and views only through the
+    app's plan (``packages.ownership``); a whole new file would bypass both. An app's
+    JSON, CSV or other flat data file has no schema apart from its data, so its next
+    revision is a data write and stays allowed. ``database`` is what the target's bytes
+    showed before the transaction (``_app_data_is_database``); a data file that became
+    an app's since then, unread, is refused too.
+    """
+    from cognis.core.packages.ownership import RESOURCE_OWNED_BY_APP, structure_owner
+
+    lineage = target.lineage_id or target.artifact_id
+    owner = await structure_owner(session, ("duckdb_artifact",), lineage)
+    if owner is None and (database is not False or _named_database(target)):
+        owner = await structure_owner(session, ("data_artifact",), lineage)
+    if owner is not None:
+        raise ArtifactRevisionError(
+            RESOURCE_OWNED_BY_APP, owner.change_message, details=owner.details
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -470,6 +540,11 @@ async def write_artifact_document(
     content_hash: str | None
     # Streamed uploads are measured by the storage inventory.
     stored_bytes: int | None = None
+    app_database = (
+        await _app_data_is_database(session_factory, artifact_store, supersedes)
+        if supersedes
+        else None
+    )
     if staged is None:
         assert content is not None
         size_bytes, content_hash, stored_bytes = await _stage_artifact_bytes(
@@ -521,6 +596,7 @@ async def write_artifact_document(
                             session, ArtifactRecordRow, [preliminary.lineage_id or supersedes]
                         )
                     target = await authorize_artifact_revision_target(session, actor, supersedes)
+                    await _refuse_app_database(session, target, app_database)
                 row = await _insert_artifact_revision(
                     session,
                     actor=actor,
@@ -742,6 +818,9 @@ async def artifact_batch_receipt(
     return outputs
 
 
+SaveParticipant = Callable[[AsyncSession, str], Awaitable[None]]
+
+
 async def write_artifact_batch(
     *,
     session_factory: Any,
@@ -756,6 +835,8 @@ async def write_artifact_batch(
     session_ref: str | None = None,
     session_commit: bool = False,
     project_id: str | None = None,
+    save_purpose: str | None = None,
+    on_save: SaveParticipant | None = None,
 ) -> tuple[dict[str, ArtifactRecordRow], dict[str, str]]:
     """Publish all SQL outputs or none; the caller supplies the authorized CAS vector.
 
@@ -860,7 +941,7 @@ async def write_artifact_batch(
                     artifact_id=artifact_id,
                     namespace=namespace,
                     filename=filename,
-                    purpose=target.purpose if target else "artifact_write",
+                    purpose=target.purpose if target else (save_purpose or "artifact_write"),
                     kind=target.kind if target else "file",
                     size_bytes=size,
                     stored_bytes=stored_bytes,
@@ -871,6 +952,8 @@ async def write_artifact_batch(
                     source_anchor=f"data_sql:{digest}:{len(outputs)}:{alias}"
                     + (f":{session_ref}" if session_ref else ""),
                 )
+            if on_save is not None:
+                await on_save(session, revisions["$save_as"].artifact_id)
             if session_receipt is not None:
                 session_receipt.state = "sql_session:" + json.dumps(
                     {

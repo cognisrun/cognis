@@ -9,7 +9,7 @@
   import { useSectionConnectivity } from '$lib/connectivity-section.svelte';
   import ActivityAvatar from '$lib/components/ActivityAvatar.svelte';
   import AttentionPanel from '$lib/components/task-cockpit/AttentionPanel.svelte';
-  import TaskControlChat from '$lib/components/task-cockpit/TaskControlChat.svelte';
+  import ChatSurface from '$lib/components/chat-surface/ChatSurface.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import WorkView from '$lib/components/work/WorkView.svelte';
   import { conversationTimelineScope } from '$lib/chat-v2/types';
@@ -591,12 +591,17 @@
         </div>
       {:else if taskAgentDock.tab === 'chat' && chat}
         {@const activeChat = chat}
-        <TaskControlChat
-          chat={activeChat}
-          {agent}
-          onSent={ensureChat}
-          onRuntimeActiveChange={(active) => handleRuntimeActiveChange(active, activeChat)}
-        />
+        <section class="flex h-full min-h-0 flex-col" aria-label="Task control chat" data-testid="task-control-native-chat">
+          <ChatSurface
+            variant="panel"
+            conversationId={activeChat.conversation_id}
+            agents={agent ? [agent] : []}
+            onSent={ensureChat}
+            onRuntimeActiveChange={(active) => handleRuntimeActiveChange(active, activeChat)}
+            emptyLabel="Start a task-control conversation." composerAriaLabel="Task control message"
+            composerTestId="task-control-composer" sendAriaLabel="Send task control message"
+          />
+        </section>
        {:else if taskAgentDock.tab === 'work' && workScope}
          <div class="h-full overflow-y-auto p-4" data-testid="task-agent-work">
             {#key taskDockWorkKey(workScope, taskAgentDock.workCategory, taskAgentDock.workSessionId)}

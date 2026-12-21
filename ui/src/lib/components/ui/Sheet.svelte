@@ -46,6 +46,8 @@
     /** Inline presentation retains the same panel subtree without modal behavior. */
     modal?: boolean;
     panelStyle?: string;
+    /** Extra classes on the content area, e.g. a bounded flex column for content that scrolls itself. */
+    bodyClass?: string;
   }
 
   let {
@@ -65,7 +67,8 @@
     panelId,
     restoreFocusOnClose = true,
     modal = true,
-    panelStyle
+    panelStyle,
+    bodyClass = ''
   }: Props = $props();
 
   let panelEl = $state<HTMLDivElement | null>(null);
@@ -264,7 +267,7 @@
         </div>
       {/if}
 
-      <div class={`min-h-0 flex-1 overflow-y-auto overscroll-contain ${modal ? 'bg-elevated px-5 pb-5 pt-4' : 'px-4 pb-4 pt-6'}`} data-testid="sheet-content-surface">
+      <div class={cn('min-h-0 flex-1 overflow-y-auto overscroll-contain', modal ? 'bg-elevated px-5 pb-5 pt-4' : 'px-4 pb-4 pt-6', bodyClass)} data-testid="sheet-content-surface">
         {@render children()}
       </div>
       {#if footer}

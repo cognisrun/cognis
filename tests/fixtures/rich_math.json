@@ -1,0 +1,15 @@
+[
+  ["$$\nS=k_B\\ln\\Omega\n$$", ["S=k_B\\ln\\Omega"]],
+  ["Price $5, $x$ and \\\\(literal\\\\)", []],
+  ["`\\(x\\)` [text](\\(url\\)) <abbr title=\"\\(x\\)\">", []],
+  ["```tex\n\\(bad\\)\n```\n\\(x^2\\)", ["x^2"]],
+  ["\\[\n\\frac{1}{2}\n\\]", ["\\frac{1}{2}"]],
+  ["\\(\\begin{pmatrix}1&2\\\\3&4\\end{pmatrix}\\)", ["\\begin{pmatrix}1&2\\\\3&4\\end{pmatrix}"]],
+  ["\\(\\href{a}{b}\\)", null],
+  ["\\(\\htmlClass{a}{b}\\)", null],
+  ["\\(\\def\\a{x}\\)", null],
+  ["\\(\\includegraphics{x}\\)", null],
+  ["\\(\\begin{array}x\\end{array}\\)", null],
+  ["\\(x", null],
+  ["\\[x\\]", null]
+]

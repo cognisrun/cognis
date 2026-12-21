@@ -1066,9 +1066,13 @@ export async function installTaskCockpitFixture(
       options.dashboardConversation ? dashboardConversation : taskChatConversation,
     );
     if (path === '/api/v1/conversations/conv-task-chat-b') return json(taskChatConversationB);
+    if (/^\/api\/v1\/conversations\/[^/]+\/side-threads$/.test(path) && method === 'GET') return json({ threads: [] });
+    const staging = path.match(/^\/api\/v1\/feedback\/conversations\/([^/]+)\/staging$/);
+    if (staging && method === 'GET') return json({ conversation_id: staging[1], version: 1, items: [], receipts: [] });
+    if (path === '/api/v1/artifacts/upload/limits') return json({ max_upload_bytes: 25 * 1024 * 1024, max_attachments_per_message: 10 });
     if (path === '/api/v1/conversations/conv-task-chat-b/opened' && method === 'POST') return json({ ok: true });
     if (path === '/api/v1/conversations/conv-task-chat-b/read' && method === 'POST') return json({ ok: true });
-    if (path === '/api/v1/conversations/conv-task-chat-b/queue') return json({ items: [], queued_count: 0 });
+    if (path === '/api/v1/conversations/conv-task-chat-b/queue') return json({ messages: [], queued_count: 0 });
     if (path === '/api/v1/conversations/conv-task-chat-b/sessions') return json([taskChatSessionB]);
     if (path === '/api/v1/sessions/sess-task-chat-b/intaris') {
       return json({
@@ -1134,7 +1138,7 @@ export async function installTaskCockpitFixture(
       return json({ ok: true });
     }
     if (path === '/api/v1/conversations/conv-task-chat/queue') {
-      return json({ items: [], queued_count: 0 });
+      return json({ messages: [], queued_count: 0 });
     }
     if (
       path.match(/^\/api\/v1\/chat\/v2\/conversations\/conv-task-chat\/commands\/[^/]+$/)
@@ -1335,6 +1339,21 @@ export async function installTaskCockpitFixture(
         }
       });
     }
+    if (path === '/api/v1/work-items' && method === 'GET') {
+      const state = ({ running: 'running', paused: 'paused', failed: 'failed', draft: 'queued' } as Record<string, string>)[status];
+      const wanted = url.searchParams.getAll('state');
+      const listed = state && (!wanted.length || wanted.includes(state));
+      return json({
+        items: listed ? [{
+          id: `task:${TASK_ID}`, kind: 'task', title: 'Release safety review', agent_id: 'riker', project_id: null,
+          origin: { type: 'chat', id: 'conversation-origin', anchor: null }, external: null, state, waiting: null,
+          step: null, last_result: null, failure: null, open_url: `/tasks/${TASK_ID}`, started_at: NOW, updated_at: NOW,
+          actions: ['open', 'cancel'],
+        }] : [],
+        next_cursor: null,
+        revision: 1,
+      });
+    }
     if (path === '/api/v1/tasks/board') {
       const boardItem = {
         task_id: TASK_ID,
@@ -1372,7 +1391,7 @@ export async function installTaskCockpitFixture(
       });
     }
     if (path === '/api/v1/conversations/sidebar') {
-      const isTaskFilter = url.searchParams.getAll('context_types').includes('task_chat');
+      const isTaskFilter = url.searchParams.getAll('context_types').includes('task');
       return json({
         agents: [{
           agent_id: 'agent-stage39',

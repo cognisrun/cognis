@@ -1,9 +1,11 @@
 # High availability
 
-Cognis HA uses one controller StatefulSet/image, one logical external load
-balancer, one public Service, and optionally one Ingress. Scheduler, workflow,
-channel, and turn workers remain in every controller process and coordinate
-through durable ownership rather than separate microservices.
+Cognis HA uses one controller image, one logical external load balancer, one
+public Service, and optionally one Ingress. Every controller process runs
+turns, tasks, schedules, workflows and channels, coordinated through durable
+ownership. An optional `worker` process role takes over the cluster's
+lease-owned background loops so API replicas spend their CPU on requests; see
+Process roles below.
 
 ## Mode matrix
 
@@ -15,6 +17,74 @@ through durable ownership rather than separate microservices.
 | Crypto | May auto-generate | External recommended | External required |
 | Schema | Startup `auto` | `auto` or migrate + `validate` | Migration Job + `validate` |
 | Redis | Optional | Optional | Optional; recommended for full realtime multi-controller UX |
+
+## Process roles
+
+`COGNIS_PROCESS_ROLE` selects which share of the cluster's work a controller
+process runs. It accepts `all` (the default), `api`, or `worker`; `api` and
+`worker` require `COGNIS_RUNTIME_MODE=ha`, and startup fails otherwise.
+
+| Work | `all` | `api` | `worker` |
+|---|---|---|---|
+| HTTP API, WebSockets, executor connections | yes | yes | yes, but receives no client traffic |
+| Web UI, Chat v2 snapshot warming | yes | yes | no |
+| Turns, tasks, schedules, workflows, channels | yes | yes | yes |
+| Lease-owned background loops | yes | no | yes |
+| Rich data evaluation (DuckDB), PDF and image rendering | in its own children | on a worker | in its own children, also for `api` replicas |
+
+The lease-owned background loops are artifact, storage-inventory, content
+lifecycle and lifecycle-rule maintenance, tool-output maintenance, audio,
+recording-transcription and video jobs, binary-transfer cleanup, untitled
+conversation titles, the knowledge base indexer, the provider monitor, the
+observability inventory, and the auto-recap scan. Each runs on exactly one
+process that holds its `coordination_leases` row. An `api` process never asks
+for these leases, so they stay with worker (or `all`) processes; it still
+exports its own metrics. Every process that serves clients drains its own
+conversation-icon queue: the row claim and the per-user hourly cap live in the
+database, so that drain needs no lease.
+
+An `api` process starts no DuckDB, PDF or image child process. Every Rich data
+operation (document and page evaluation, live-export catalogs, `data_sql` jobs,
+source descriptions and searches) and every PDF, preview and image conversion
+goes to a ready worker that the controller directory lists with role `worker`;
+requests for the same document keep to the same worker while the set of
+workers is unchanged. Sources travel as artifact references, and the worker
+stages them, resolves source authority again with the document's identity
+before it reads any cache, and keeps the staged copies, evaluation catalogs and
+response caches. Its admission limit answers `evaluation_busy` to the API
+caller as it would locally. When no worker is ready, or the chosen one does not
+answer, the operation fails with `evaluation_worker_unavailable` (HTTP 503 for
+document data) or `render_worker_unavailable`; an `api` process never falls
+back to running the job itself.
+
+Workers serve this on `POST /api/internal/offload/{operation}`, mounted only in
+the `worker` role. The caller presents a short-lived ES256 controller token whose
+subject must be a live incarnation in the controller directory, and names the
+worker incarnation it chose, so a request meant for an earlier pod never runs.
+Like the controller bridge, the hop is plain HTTP on the internal URLs and
+ignores proxy environment variables; restrict the port to controller pods with a
+NetworkPolicy, and use an encrypted pod network where the pod network is not
+trusted. A worker that refuses the connection or answers for another
+incarnation is skipped for 20 seconds and the next ready worker takes the job;
+a job that may have started is never sent twice. When the caller gives up (its
+deadline passed or its request was cancelled) the connection closes and the
+worker cancels the job.
+
+A worker is not behind the public Service, so browsers and executors never
+connect to it. It still needs an internal URL in the controller directory,
+because API replicas send it jobs, and turns and tasks it owns reach executors
+through the controller bridge of the API replica that holds the connection;
+their live Chat v2 frames reach browsers through the Redis relay. Run at least
+two workers whenever every other replica runs as `api`: with no ready worker no
+process runs the background loops and document data cannot be evaluated, and a
+single worker leaves that gap open during every rolling update.
+
+Roll out in two steps: add the workers while the API replicas stay on `all`
+(the leases decide which process runs each loop), then switch the API replicas
+to `api`. Roll back by setting the API replicas to `all` and scaling the
+workers to zero; the leases move back within their 30-second TTL.
+
+## Durable state
 
 PostgreSQL owns durable orchestration, leases, and fencing. Intaris owns
 canonical conversation/session content. Redis is disposable acceleration only:

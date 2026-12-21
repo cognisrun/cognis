@@ -2,12 +2,20 @@
   import Button from '$lib/components/ui/Button.svelte';
   import Input from '$lib/components/ui/Input.svelte';
   import { api, asApiError } from '$lib/api/client';
+  import { decidePending } from '$lib/chat-v2/pending-interactions.svelte';
   import type { Notification } from '$lib/types/api';
 
-  let { notification, compact = false, onResolved } = $props<{
+  type DecisionPayload = Parameters<typeof api.notifications.resolve>[1];
+
+  /**
+   * `decide` lets a host that owns the pending model send the decision (and
+   * refresh its model); without it the form sends it through the same guard.
+   */
+  let { notification, compact = false, onResolved, decide } = $props<{
     notification: Notification;
     compact?: boolean;
     onResolved?: (decision: string) => void | Promise<void>;
+    decide?: (payload: DecisionPayload) => Promise<boolean>;
   }>();
 
   let values = $state<Record<string, string>>({});
@@ -66,15 +74,13 @@
     error = '';
     submitting = true;
     try {
+      let body: DecisionPayload;
       if (decision === 'approve') {
         if (useCustomInput) {
-          await api.notifications.resolve(notification.notification_id, {
-            decision,
-            response: customInput,
-          });
+          body = { decision, response: customInput };
         } else {
           const credentialPayload = Object.fromEntries(fields.map((field) => [field, values[field] ?? '']));
-          await api.notifications.resolve(notification.notification_id, {
+          body = {
             decision,
             credential: {
               credential_id: credentialId,
@@ -87,11 +93,13 @@
               description: typeof payload.description === 'string' ? payload.description : null,
               expires_at: null,
             },
-          });
+          };
         }
       } else {
-        await api.notifications.resolve(notification.notification_id, { decision });
+        body = { decision };
       }
+      // Either way the shared in-flight guard sends it: another view deciding the same request wins.
+      if (!(await (decide ? decide(body) : decidePending(notification.notification_id, body)))) return;
       await onResolved?.(decision);
     } catch (caughtError) {
       error = asApiError(caughtError).message;

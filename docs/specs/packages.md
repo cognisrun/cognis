@@ -151,9 +151,10 @@ a `$eval` given in `for_each_key`). Kinds:
 Rich templates use the placeholder syntax Journal already uses:
 `${t:key}` text, `${q:key}` text escaped for a SQL string literal, `${name}`
 binding. Text comes from the package's language catalogs (below). A
-`rich_document` is created once. Later plans update it only when the
-template, catalogs, language or bindings digest differs from the ledger **and** the live head
-is still the revision the ledger recorded; otherwise the operation is `kept`
+`rich_document` is created once. Later plans check the template, catalogs,
+language and bindings against the ledger and compare patched custom view
+sources with the live document. An update requires the live head to be
+the revision the ledger recorded; otherwise the operation is `kept`
 ("changed locally") and nothing is written. An adopted document is never
 treated as package-authored: its ledger entry records the live head as observed,
 and template updates apply only after a later package version changes the
@@ -438,6 +439,10 @@ the chat card of an applied plan) shows what each operation did.
 
 ### Health
 
+`needs_owner_approval` (error) is reported for each live managed schedule
+outside `GRANTING_ORIGINS`, matching the planner's repair regardless of step
+type. The summary flag of the same name lets owners start review from the list.
+
 Health is computed on every read (`cognis/core/packages/health.py`); there is no
 table and no job. `PackageHealth = {status: ok | warning | error, issues[]}`,
 with `status` the worst severity. An issue is `{severity, code, title, message,
@@ -482,6 +487,13 @@ and are mirrored in `ui/src/lib/types/api.ts`; contract coverage in
   `noop` are left out and counted in `unchanged`, the figure `package_plan` reports. The hash names the exact plan the agent saw; any agent of
   the owner (or the owner) may apply a plan another agent computed.
 - `package_discard(plan_id)`: discards a pending plan.
+- `package_status(configuration_id, text, tone?)`: sets the one status line (1 to 80
+  characters, plain text, tone `neutral` or `attention`) the dashboard shows for the
+  owner's setup: the dock tooltip, the apps strip and, for My Day, the home greeting. It
+  is state, not a change of the app (the setup's `updated_at` stays), and a line older than
+  18 hours is no longer returned as `status_line` on the setup summary. A package's own
+  program steps call it through the same tool (My Day does at the end of every publish).
+  Like the others it is search-only.
 
 All five are search-only on every surface: they are in the seeded `deferred`
 list of `system:default`, which the other system step profiles inherit, so an

@@ -124,11 +124,11 @@ def preview(destination: Path, color: bytes) -> None:
 
 
 def generate_splash_images(color: bytes) -> None:
-    """Render OS-selected Classic launch screens without account preferences."""
+    """Render OS-selected Porcelain launch screens without account preferences."""
     for width, height in SPLASH_SIZES:
         size = round(min(width, height) * 0.25)
         mark = Image.open(io.BytesIO(raster(color, size))).convert("RGBA")
-        for suffix, background in [("", "#07111a"), ("light-", "#e9eef4")]:
+        for suffix, background in [("", "#18191a"), ("light-", "#ececed")]:
             canvas = Image.new("RGB", (width, height), background)
             canvas.paste(mark, ((width - size) // 2, (height - size) // 2), mark)
             canvas.save(

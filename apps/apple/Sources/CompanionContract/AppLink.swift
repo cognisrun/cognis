@@ -5,7 +5,8 @@ public struct AppLink: Equatable, Sendable {
     public enum Destination: Equatable, Sendable {
         case main(String)
         case window(StandaloneTarget)
-        case panel(agent: String?, conversation: String?, direct: Bool)
+        /// An agent's direct chat in the compact panel; nil opens the last used agent.
+        case panel(agent: String?)
     }
     public enum LinkError: Error { case invalid, serverMismatch }
     public let destination: Destination
@@ -46,14 +47,9 @@ public struct AppLink: Equatable, Sendable {
         }
         let path = parts.path
         if path == "/native-pinned" {
-            guard Set(query.keys).isSubset(of: ["agent", "conversation", "direct"]),
-                  query["agent"].map(validIdentifier) ?? true,
-                  query["conversation"].map(validIdentifier) ?? true,
-                  query["direct"] == nil || query["direct"] == "1",
-                  query["conversation"] == nil || query["direct"] == nil,
-                  query["agent"] != nil || (query["conversation"] == nil && query["direct"] == nil)
+            guard Set(query.keys).isSubset(of: ["agent"]), query["agent"].map(validIdentifier) ?? true
             else { throw LinkError.invalid }
-            destination = .panel(agent: query["agent"], conversation: query["conversation"], direct: query["direct"] == "1")
+            destination = .panel(agent: query["agent"])
             return
         }
         if path == "/chat", Set(query.keys) == ["scope", "agent_id"],

@@ -28,6 +28,7 @@ _RICH_ACTIONS = {
     "rich": None,
     "rich:dashboard": "dashboard",
     "rich:pulse": "pulse",
+    "rich:explainer": "explainer",
 }
 _FORBIDDEN_RICH_ARGUMENTS = frozenset({"content", "format", "rich", "title", "target", "outputs"})
 
@@ -134,6 +135,7 @@ async def resolve_deliverable_authoring(
     expected_artifact_id: str | None = None,
     expected_digest: str | None = None,
     own_files: Collection[str] | None = None,
+    configuration_id: str | None = None,
 ) -> ResolvedDeliverableAuthoring:
     """Resolve and normalize one authoring call under the current access scope.
 
@@ -206,12 +208,13 @@ async def resolve_deliverable_authoring(
         )
     explicit_type = payload.get("type")
     if explicit_type is not None and (
-        not isinstance(explicit_type, str) or explicit_type not in {"report", "dashboard", "pulse"}
+        not isinstance(explicit_type, str)
+        or explicit_type not in {"report", "dashboard", "pulse", "explainer"}
     ):
         raise DeliverableAuthoringError(
             "invalid_type",
             "$.payload.type",
-            "Rich type must be report, dashboard, or pulse.",
+            "Rich type must be report, dashboard, explainer, or pulse.",
         )
     if explicit_type is not None and specialized is not None and explicit_type != specialized:
         raise DeliverableAuthoringError(
@@ -250,6 +253,12 @@ async def resolve_deliverable_authoring(
                 "presentation"
             )
     selected = explicit_type or base_type or legacy or specialized or "report"
+    if legacy and legacy != selected and "explainer" in (selected, legacy):
+        raise DeliverableAuthoringError(
+            "conflicting_presentation",
+            "$.payload.metadata.presentation",
+            "Match the explainer kind.",
+        )
     if specialized is not None and selected != specialized:
         raise DeliverableAuthoringError(
             "conflicting_presentation",
@@ -268,6 +277,19 @@ async def resolve_deliverable_authoring(
         payload["metadata"]["presentation"] = selected
     normalized, _warnings = normalize_required_rich_payload(payload)
     from cognis.core.rich_custom import authorize_custom_sources
+    from cognis.rendering.rich_math import formulas, typeset
+
+    expressions = formulas(normalized)
+    if expressions:
+        try:
+            rendered_math = await typeset(expressions)
+        except (RuntimeError, TimeoutError, OSError) as exc:
+            raise DeliverableAuthoringError(
+                "math_unavailable", "$", "Check the bundled math renderer and fonts."
+            ) from exc
+        for expression, path in expressions.items():
+            if expression not in rendered_math:
+                raise DeliverableAuthoringError("invalid_math", path, "Check the TeX expression.")
 
     await authorize_custom_sources(
         session_factory,
@@ -305,6 +327,7 @@ async def resolve_deliverable_authoring(
                 deliverable_id="authoring:"
                 + hashlib.sha256(json.dumps(normalized, sort_keys=True).encode()).hexdigest(),
                 rich_payload=normalized,
+                configuration_id=configuration_id,
                 author_email=owner_email,
                 owner_email=owner_email,
                 author_agent_id=agent_id,

@@ -21,7 +21,7 @@ from cognis.models.schedule import (
     describe_interval,
     describe_schedule,
 )
-from cognis.models.task import TaskDelivery
+from cognis.models.task import TaskDelivery, WorkOrigin
 from cognis.tools.builtin import schedule as schedule_mod
 from cognis.tools.introspection import validate_available_tool_call_with_context
 from cognis.tools.native_validation import NativeValidationContext
@@ -440,6 +440,9 @@ async def test_fire_schedule_defaults_empty_delivery_to_preferred_channel(
     async def _count_active_tasks_for_schedule(*_args: Any, **_kwargs: Any) -> int:
         return 0
 
+    async def _no_app_owner(*_args: Any) -> None:
+        return None
+
     scheduler = Scheduler.__new__(Scheduler)
     scheduler._task_queue = _TaskQueue()  # type: ignore[attr-defined]
     scheduler._db_session = lambda: _Session()  # type: ignore[attr-defined]
@@ -460,6 +463,8 @@ async def test_fire_schedule_defaults_empty_delivery_to_preferred_channel(
         "cognis.core.scheduler.count_active_tasks_for_schedule",
         _count_active_tasks_for_schedule,
     )
+    # The fake schedule belongs to no installed app.
+    monkeypatch.setattr("cognis.core.scheduler.app_owner", _no_app_owner)
 
     task_id = await scheduler._fire_schedule("sched_1")  # type: ignore[attr-defined]
 
@@ -471,6 +476,7 @@ async def test_fire_schedule_defaults_empty_delivery_to_preferred_channel(
     assert captured_submit["session_policy"]["intaris_evaluation"] == evaluation
     assert captured_submit["session_policy"]["deny_policies"] == ["No push"]
     assert captured_submit["creation_origin"] == origin
+    assert captured_submit["origin"] == WorkOrigin(type="schedule", id="sched_1")
     assert captured_submit["scheduled_for"] is not None
     assert updates[0]["consecutive_errors"] == 2
 
@@ -500,6 +506,9 @@ async def test_fire_schedule_error_publishes_schedule_context(
     async def _count_active_tasks_for_schedule(*_args: Any, **_kwargs: Any) -> int:
         return 0
 
+    async def _no_app_owner(*_args: Any) -> None:
+        return None
+
     events: list[Any] = []
     bus = EventBus()
 
@@ -527,6 +536,7 @@ async def test_fire_schedule_error_publishes_schedule_context(
         "cognis.core.scheduler.count_active_tasks_for_schedule",
         _count_active_tasks_for_schedule,
     )
+    monkeypatch.setattr("cognis.core.scheduler.app_owner", _no_app_owner)
 
     await scheduler._fire_schedule("sched_1")  # type: ignore[attr-defined]
 
@@ -814,6 +824,12 @@ class TestScheduleToolClassification:
 
 class TestScheduleToolDefinitionOutput:
     """Test LLM-facing schedule tool output and safe patch behavior."""
+
+    @pytest.fixture(autouse=True)
+    def _no_installed_apps(self, monkeypatch: Any) -> None:
+        # These tests fake the schedule rows; none belongs to an installed app (the
+        # ownership check reads the database, covered in test_package_app_ownership).
+        monkeypatch.setattr(schedule_mod, "refuse_app_schedule_change", AsyncMock())
 
     def test_definition_payload_includes_full_editable_definition(self) -> None:
         payload = schedule_mod._schedule_definition_payload(_schedule_row(), active_tasks=1)

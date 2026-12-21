@@ -35,6 +35,43 @@ async function fillSetup(page: Page) {
   await page.getByRole('option', { name: AGENT_NAME }).click();
 }
 
+for (const start of ['apps', 'health']) {
+  test(`owner approval from ${start} reviews saved settings before applying`, async ({ page }) => {
+    await installLibraryFixture(page);
+    const mock = await installStoreMock(page);
+    const app = packages.approval;
+    const plan = packages.plans.approval;
+    let approved = false;
+    await page.route('**/api/v1/package-**', async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith('/package-configurations')) return route.fulfill({ json: [app] });
+      if (path.endsWith(`/${app.id}`)) return route.fulfill({ json: approved
+        ? { ...app, health: { status: 'ok', issues: [] }, health_issue_count: 0, health_status: 'ok', needs_owner_approval: false } : app });
+      if (path.endsWith('/package-plans')) {
+        expect(route.request().postDataJSON()).toEqual({ package_id: app.package_id, configuration_id: app.id, action: 'configure', config: app.config });
+        return route.fulfill({ json: plan });
+      }
+      if (path.endsWith(`/${plan.plan_id}/apply`)) {
+        expect(route.request().postDataJSON()).toEqual({ plan_hash: plan.plan_hash });
+        approved = true;
+        return route.fulfill({ json: packages.apply.approval });
+      }
+      return route.fallback();
+    });
+    await page.goto(start === 'apps' ? '/apps' : `/apps/${app.id}`);
+    const card = page.getByTestId('health-card');
+    if (start === 'apps') await page.getByRole('link', { name: 'Approve', exact: true }).click();
+    else await card.getByRole('button', { name: 'Approve', exact: true }).click();
+    const review = page.getByTestId('plan-review');
+    await expect(review.getByText(/Restore your approval/).first()).toBeVisible();
+    expect(approved).toBe(false);
+    await review.getByRole('button', { name: 'Apply' }).click();
+    await expect(card).toContainText('No problems found');
+    expect(approved).toBe(true);
+    expect(mock.requests.filter((item) => item.path.includes('/package-'))).toEqual([]);
+  });
+}
+
 test('Apps → Store → search → product → Set up → review → app detail with health', async ({ page }, info) => {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
@@ -103,7 +140,7 @@ test('Apps → Store → search → product → Set up → review → app detail
     await expect(page.getByTestId('screenshots-computer').getByRole('figure')).toHaveCount(4);
     await expect(page.getByTestId('screenshots')).toBeHidden();
   }
-  await expect(page.getByTestId('whats-new')).toContainText('One list per kind');
+  await expect(page.getByTestId('whats-new')).toContainText('no longer count snoozed items');
   // What it can do reads in plain words; the raw identifiers wait behind Technical details.
   const abilities = page.getByRole('list', { name: 'What it can do' });
   await expect(abilities).toContainText('Add check');
@@ -117,7 +154,7 @@ test('Apps → Store → search → product → Set up → review → app detail
   await expect(page.getByText('Bundled')).toHaveCount(0);
   await expect(page.getByTestId('product-information')).toContainText('BSL-1.1');
   await expect(page.getByTestId('product-open')).toHaveAttribute('href', '/apps');
-  await expect(page.getByTestId('product-facts').getByRole('definition')).toHaveText(['Productivity', '1.3.0', 'Any', 'BSL-1.1']);
+  await expect(page.getByTestId('product-facts').getByRole('definition')).toHaveText(['Productivity', '1.4.1', 'Any', 'BSL-1.1']);
   const headings = await page.locator('h2, h3').allTextContents();
   expect(headings.filter((text) => ['What’s New', 'Information', 'What it can do'].includes(text))).toEqual(['What’s New', 'Information', 'What it can do']);
   await imagesLoaded(page);
@@ -146,7 +183,7 @@ test('Apps → Store → search → product → Set up → review → app detail
   await shot('11-review');
   await review.getByRole('button', { name: 'Apply' }).click();
   // A complete setup takes the person into the app itself: the dashboard it created, not the Applied review.
-  await expect(page).toHaveURL(new RegExp(`/d/${packages.configuration.entry.id}$`));
+  await expect(page).toHaveURL(new RegExp(`/d/${packages.configuration.entry.id}\\?from=apps$`));
   await expect(page.getByText('Journal is ready')).toBeVisible();
   expect(mock.requests.find((item) => item.path.endsWith('/apply'))?.body).toEqual({ plan_hash: packages.plans.new.plan_hash });
   expect(mock.requests.find((item) => item.path === '/api/v1/package-plans')!.body).toMatchObject({
@@ -214,7 +251,8 @@ test('an unhealthy app is a notification that can be dismissed', async ({ page }
   const issue = page.getByTestId(`dashboard-issue-${ISSUE_ID}`);
   await expect(issue).toContainText('Follow-up Journal');
   await expect(issue).toContainText('and 2 more');
-  await expect(issue).toHaveClass(/border-danger-border/);
+  // Needs you marks a critical issue by its icon's tone.
+  await expect(issue.locator('span.bg-inset')).toHaveClass(/\btext-danger\b/);
   await expect(page.locator('html')).toHaveAttribute('data-resolved-theme', 'dark');
   await page.screenshot({ path: info.outputPath(`15-dashboard-notification-${info.project.name}.png`), animations: 'disabled' });
   await page.getByTestId(`dashboard-issue-dismiss-${ISSUE_ID}`).click();
@@ -399,7 +437,7 @@ test('an app tile shows the release icon and launches the entry document; the vi
   const tile = page.getByTestId('app-tile').filter({ hasText: 'Personal Journal' });
   await expect(tile.locator('img')).toHaveAttribute('src', /\/api\/v1\/store\/packages\/cognis\.journal\/versions\/[^/]+\/media\/media\/icon\.svg$/);
   await imagesLoaded(page);
-  await expect(tile).toHaveAttribute('href', `/d/${ENTRY_ID}`);
+  await expect(tile).toHaveAttribute('href', `/d/${ENTRY_ID}?from=apps`);
   // Right-click opens the menu instead of the browser's; the app without an entry has no separate Open.
   await tile.click({ button: 'right' });
   const menu = page.getByRole('menu', { name: 'Personal Journal options' });
@@ -410,7 +448,7 @@ test('an app tile shows the release icon and launches the entry document; the vi
   await expect(menu).toBeHidden();
 
   await tile.click();
-  await expect(page).toHaveURL(new RegExp(`/d/${ENTRY_ID}$`));
+  await expect(page).toHaveURL(new RegExp(`/d/${ENTRY_ID}\\?from=apps$`));
   await expect(page.getByTestId('resource-reader')).toBeVisible();
   const appDetails = await menuItem(page, 'App details');
   await expect(appDetails).toBeVisible();
@@ -418,6 +456,97 @@ test('an app tile shows the release icon and launches the entry document; the vi
   await appDetails.click();
   await expect(page).toHaveURL(new RegExp(`/apps/${PERSONAL_ID}$`));
   expect(errors).toEqual([]);
+});
+
+test('Make this an app: one sentence and one button, kinds and IDs under Details, then the review link', async ({ page }, info) => {
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await installLibraryFixture(page);
+  await installStoreMock(page);
+  const { preview, result: made } = packages.make_app;
+  const sentence = 'Káva becomes an app. It keeps your document, its data (coffee.json), 1 workflow and 1 schedule. Nothing is copied or deleted.';
+  const coffee = { ...libraryCatalog[0], id: preview.document_id, lineage_id: preview.document_id, title: 'Káva', format: 'rich', revision: 1,
+    project_id: null, project_name: null, project_icon: null, project_color: null, sharing: [] };
+  await installLibraryRoutes(page, [...libraryCatalog, coffee]);
+  await page.route(`**/api/v1/library/deliverables/${coffee.id}/content`, (route) => route.fulfill({ json: {
+    deliverable_id: coffee.id, title: 'Káva', format: 'rich', status: 'delivered', lineage_id: coffee.id, revision: 1, version: 1,
+    latest_deliverable_id: coffee.id, latest_revision: 1, revision_count: 1, is_latest: true, content: '# Káva\n\nCoffee on the shelf.',
+    rich_payload: { type: 'report', title: 'Káva', metadata: { viewer_identity: { label: 'Káva', icon: { name: 'flag' }, accent: 'amber' } },
+      blocks: [{ type: 'markdown', content: 'Coffee on the shelf.' }] } } }));
+  const posted: unknown[] = [];
+  await page.route('**/api/v1/package-apps**', (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/preview')) {
+      expect(url.searchParams.get('document_id')).toBe(coffee.id);
+      return route.fulfill({ json: preview });
+    }
+    posted.push(route.request().postDataJSON());
+    return route.fulfill({ json: made });
+  });
+  let applied = false;
+  await page.route(`**/api/v1/package-plans/${made.plan.plan_id}**`, (route) => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: made.plan });
+    expect(route.request().postDataJSON()).toEqual({ plan_hash: made.plan.plan_hash });
+    applied = true;
+    return route.fulfill({ json: { plan_id: made.plan.plan_id, status: 'applied', configuration_id: PERSONAL_ID, applied_by_agent_id: null, operation_results: [] } });
+  });
+
+  await page.goto(`/d/${coffee.id}`);
+  await expect(page.getByTestId('resource-reader')).toBeVisible();
+  const makeItem = await menuItem(page, 'Make this an app');
+  await expect(makeItem).toBeVisible();
+  await page.screenshot({ path: info.outputPath(`30-document-menu-make-app-${info.project.name}.png`), animations: 'disabled' });
+  await makeItem.click();
+
+  const dialog = page.getByTestId('make-app-dialog');
+  await expect(dialog.getByTestId('make-app-summary')).toHaveText(sentence);
+  // Kinds, IDs and the uncertain writers wait under Details; the writers are not adopted by default.
+  await expect(dialog.getByTestId('make-app-adopted').first()).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Make it an app' })).toBeVisible();
+  expect(await overflow(page)).toBeLessThanOrEqual(0);
+  await page.screenshot({ path: info.outputPath(`31-make-app-${info.project.name}.png`), animations: 'disabled' });
+  await dialog.getByText('Details', { exact: true }).click();
+  const adopted = dialog.getByTestId('make-app-adopted');
+  await expect(adopted).toHaveCount(preview.adopts.length);
+  for (const [index, item] of preview.adopts.entries()) await expect(adopted.nth(index)).toContainText(item.id);
+  await expect(dialog.getByTestId('make-app-optional')).toHaveCount(preview.optional.length);
+  for (const box of await dialog.getByTestId('make-app-optional').all()) await expect(box).not.toBeChecked();
+  await page.screenshot({ path: info.outputPath(`32-make-app-details-${info.project.name}.png`), animations: 'disabled' });
+
+  await page.getByRole('button', { name: 'Make it an app' }).click();
+  await expect(page.getByRole('heading', { name: 'Káva is an app' })).toBeVisible();
+  expect(posted).toEqual([{ document_id: coffee.id, include: [] }]);
+  expect(applied).toBe(true);
+  await expect(page.getByRole('link', { name: 'App details' })).toHaveAttribute('href', `/apps/${PERSONAL_ID}`);
+  await page.screenshot({ path: info.outputPath(`33-made-app-${info.project.name}.png`), animations: 'disabled' });
+
+  // The review link an agent gives for the plan it made reads the same way.
+  applied = false;
+  await page.goto(`/apps/review/${made.plan.plan_id}`);
+  const review = page.getByTestId('plan-review');
+  await expect(review.getByTestId('adoption-summary')).toHaveText(sentence);
+  await expect(review.getByTestId('adopted-object').first()).toBeHidden();
+  await expect(review.getByRole('button', { name: 'Make it an app' })).toBeVisible();
+  expect(await overflow(page)).toBeLessThanOrEqual(0);
+  await capture(page, info, '34-make-app-plan-review');
+  await review.getByText('Details', { exact: true }).click();
+  await expect(review.getByTestId('adopted-object')).toHaveCount(made.plan.operations.length);
+  await capture(page, info, '35-make-app-plan-review-details');
+  expect(errors).toEqual([]);
+});
+
+test('Make this an app is offered only for the person’s own Rich documents', async ({ page }) => {
+  await installLibraryFixture(page);
+  await installStoreMock(page);
+  // A Markdown document of the person's own, and a Rich document someone shared with them.
+  const shared = { ...libraryCatalog[0], id: 'dlv_shared_rich', lineage_id: 'dlv_shared_rich', format: 'rich', owner_email: 'colleague@cognis.test', is_readonly: true };
+  await installLibraryRoutes(page, [...libraryCatalog, shared]);
+  for (const id of ['dlv_library_design', 'dlv_shared_rich']) {
+    await page.goto(`/d/${id}`);
+    await expect(page.getByTestId('resource-reader')).toBeVisible();
+    await expect(await menuItem(page, 'Copy document')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Make this an app' })).toHaveCount(0);
+  }
 });
 
 test('the viewer menu offers App details only for an entry document', async ({ page }) => {
@@ -429,16 +558,17 @@ test('the viewer menu offers App details only for an entry document', async ({ p
   await expect(page.getByRole('button', { name: 'App details' })).toHaveCount(0);
 });
 
-test('the Control Center Apps tab launches the entry document and keeps the menu one right-click away', async ({ page }, info) => {
+test('the dashboard Apps strip launches the entry document and keeps the menu one right-click away', async ({ page }, info) => {
   await installLibraryFixture(page);
   await installStoreMock(page, { entry: true });
+  // The Apps strip is a phone surface; a desktop dashboard has the apps in its dock.
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/');
-  // The Apps tab is the first tab here; selecting it again would collapse the panel.
-  const appsTab = page.getByRole('tab', { name: /Apps/ });
-  if ((await appsTab.getAttribute('aria-selected')) !== 'true') await appsTab.click();
-  const strip = page.getByTestId('dashboard-app-strip');
+  // The home shows the strip directly, without a tab to choose.
+  const strip = page.getByRole('navigation', { name: 'Apps' });
+  await expect(strip).toHaveAttribute('data-testid', 'dashboard-app-strip');
   const tile = strip.getByTestId('app-tile').filter({ hasText: 'Personal Journal' });
-  await expect(tile).toHaveAttribute('href', `/d/${ENTRY_ID}`);
+  await expect(tile).toHaveAttribute('href', `/d/${ENTRY_ID}?from=apps`);
   await expect(tile.locator('img')).toBeVisible();
   await expect(page.locator('html')).toHaveAttribute('data-resolved-theme', 'dark');
   await page.screenshot({ path: info.outputPath(`23-control-center-apps-${info.project.name}.png`), animations: 'disabled' });
@@ -468,7 +598,7 @@ test('a long press on a phone opens the app menu without launching the app or se
   // A plain tap launches.
   await page.keyboard.press('Escape');
   await tile.tap();
-  await expect(page).toHaveURL(new RegExp(`/d/${ENTRY_ID}$`));
+  await expect(page).toHaveURL(new RegExp(`/d/${ENTRY_ID}\\?from=apps$`));
 });
 
 test('an executable app shows its trust line before Get, and an app is set up straight after', async ({ page }, info) => {
@@ -591,6 +721,60 @@ test('a disabled store leaves no trace in the store', async ({ page }) => {
   await expect(page.getByText('Cognis Store')).toHaveCount(0);
 });
 
+test('bundled update is visible across Apps and Store and opens the upgraded dashboard', async ({ page }) => {
+  await installLibraryFixture(page);
+  const mock = await installStoreMock(page, { bundledUpdate: true, entry: true });
+  const href = `/store/${PACKAGE_ID}`;
+  await page.goto('/apps');
+  const badge = page.getByTestId('app-tile-update');
+  await expect(badge).toBeVisible();
+  await expect(badge).toHaveAttribute('href', href);
+  await page.goto('/store');
+  const yours = page.getByTestId('store-your-apps').getByTestId('app-tile-update');
+  await expect(yours).toBeVisible();
+  await expect(yours).toHaveAttribute('href', href);
+  await page.goto('/store?tab=installed');
+  await expect(page.getByTestId('installed-row').getByRole('link', { name: 'Update to 1.4.1' })).toHaveAttribute('href', href);
+  await page.goto(`/apps/${PERSONAL_ID}`);
+  await page.getByTestId('app-update').click();
+  await expect(page).toHaveURL(href);
+  const update = page.getByRole('button', { name: 'Update to 1.4.1' });
+  await expect(update).toBeVisible();
+  await update.click();
+  await expect(page).toHaveURL(new RegExp(`/d/${ENTRY_ID}\\?from=apps$`));
+  expect(mock.requests.filter(r => r.method === 'POST' && /\/(update|package-plans|apply)$/.test(r.path)).map(r => r.body)).toEqual([
+    { action: 'configure', package_id: PACKAGE_ID, configuration_id: PERSONAL_ID },
+    { plan_hash: packages.plans.new.plan_hash },
+  ]);
+  await page.goto(`/apps/${PERSONAL_ID}`);
+  await expect(page.getByTestId('app-header')).toContainText('1.4.1');
+  await expect(page.getByTestId('app-update')).toHaveCount(0);
+});
+
+test('update badge upgrades the saved app and opens its dashboard', async ({ page }) => {
+  await installLibraryFixture(page);
+  const mock = await installStoreMock(page, { instance: 'clean', entry: true });
+  await page.goto('/apps');
+  await page.getByTestId('app-tile-update').click();
+  await page.getByTestId('update-available').getByRole('button').click();
+  await expect.poll(() => mock.requests.find(r => r.path.endsWith('/package-plans'))?.body).toEqual({
+    action: 'configure', package_id: NOTES_ID, configuration_id: 'pcfg_notes',
+  });
+  await expect(page).toHaveURL(new RegExp(`/d/${ENTRY_ID}\\?from=apps$`));
+  expect(mock.requests.find(r => r.path.endsWith('/apply'))?.body).toEqual({ plan_hash: packages.plans.new.plan_hash });
+});
+
+test('update badge survives a failed apply even after the Store release changed', async ({ page }) => {
+  await installLibraryFixture(page);
+  await installStoreMock(page, { instance: 'clean', apply: 'failed' });
+  await page.goto(`/store/${NOTES_ID}`);
+  await page.getByTestId('update-available').getByRole('button').click();
+  await expect(page.getByTestId('plan-review')).toContainText('Applying stopped at the first failure.');
+  await page.goto('/apps');
+  await page.getByTestId('app-tile-update').click();
+  await expect(page.getByRole('button', { name: 'Update to 1.1.0' })).toBeVisible();
+});
+
 test('an update that can do more waits for the person’s OK, with what changes', async ({ page }, info) => {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
@@ -618,8 +802,10 @@ test('an update that can do more waits for the person’s OK, with what changes'
   expect(await overflow(page)).toBeLessThanOrEqual(0);
   await capture(page, info, '20-update-needs-ok');
 
-  await panel.getByRole('button', { name: 'Accept', exact: true }).click();
-  await expect(page.getByTestId('store-notice')).toHaveText('You: now on 1.1.0.');
+  expect(mock.requests).not.toContainEqual(expect.objectContaining({ path: '/api/v1/package-plans' }));
+  await panel.getByRole('button', { name: 'Update', exact: true }).click();
+  await expect(page).toHaveURL(/\/apps\/pcfg_notes$/);
+  await page.goto(`/store/${NOTES_ID}`);
   await expect(page.getByTestId('update-needs-ok')).toHaveCount(0);
   await expect(page.getByTestId('store-audiences')).toContainText('Version 1.1.0');
   expect(mock.requests.find((item) => item.path.endsWith('/update'))!.body).toEqual({ version: '1.1.0', accept: true, expected: [{ audience: { type: 'user', id: null }, from_version: '1.0.0' }] });

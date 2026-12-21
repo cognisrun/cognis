@@ -4,6 +4,7 @@
   import Button from '$lib/components/ui/Button.svelte';
   import { planFailure } from '$lib/packages';
   import { launcherOrder, productHref } from '$lib/store';
+  import { appUpdateVersion } from '$lib/store-lifecycle';
   import { auth } from '$lib/stores/auth';
   import type { PackageConfigurationSummary } from '$lib/types/api';
   import YourAppTile from './YourAppTile.svelte';
@@ -25,7 +26,10 @@
       // The badge is a hint: without the catalog the tiles still launch.
       if (items.length && $auth.user?.role !== 'viewer') {
         void api.store.catalog()
-          .then((catalog) => { updates = new Set(catalog.listings.filter((item) => item.update_available).map((item) => item.package_id)); })
+          .then((catalog) => {
+            const listings = new Map(catalog.listings.map(item => [item.package_id, item]));
+            updates = new Set(items.filter(app => appUpdateVersion(listings.get(app.package_id), app)).map(app => app.id));
+          })
           .catch(() => undefined);
       }
       if (items.some((item) => item.project_id)) {
@@ -59,7 +63,7 @@
     <ul class="grid grid-cols-[repeat(auto-fill,minmax(8.5rem,1fr))] gap-2 sm:gap-4" aria-label="Your apps">
       {#each ordered as item (item.id)}
         <li class="min-w-0">
-          <YourAppTile app={item} updateHref={updates.has(item.package_id) && $auth.user?.role !== 'viewer' ? productHref(item.package_id) : null}
+          <YourAppTile app={item} updateHref={updates.has(item.id) && $auth.user?.role !== 'viewer' ? productHref(item.package_id) : null}
             project={item.project_id ? projects[item.project_id] ?? null : null} />
         </li>
       {/each}

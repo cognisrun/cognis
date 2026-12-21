@@ -13,7 +13,9 @@ Setting it up creates:
 - one schedule per handler agent, a collect schedule and the optional ones,
 - a dashboard with one readable list per kind of item (what waits for you, what
   you wait for and what is coming), plus a Garden where finished items bloom as
-  flowers and open ones grow as weeds.
+  flowers and open ones grow as weeds. You finish, snooze, edit, decide, hand
+  over or drop an item right in the list, add one in a line, and undo what you
+  did from the bar that follows or from History.
 
 An existing journal set up earlier with the cognis-journal skill can be adopted
 as it is: its schedules keep their times, working days and on/off state, and

@@ -42,7 +42,7 @@ const cases = [
   // strong borders; the accent tint is sky-500 at palette-owned 10% opacity.
   ['classic', 'dark', '020617 07111a 0f172a 020617 020617 1e293b e2e8f0 cbd5e1 94a3b8 1e293b 334155 94a3b8 0ea5e9 38bdf8 020617 0ea5e9'],
   ['porcelain', 'light', 'f9f9fa ececed ffffff f3f3f4 ffffff e5e6e7 18191a 424344 606162 e4e4e5 d4d4d5 969798 176a55 10513f ffffff e2e6e4'],
-  ['porcelain', 'dark', '111213 18191a 222324 151617 2a2b2c 323334 eeeff0 c1c2c3 a2a3a4 3b3c3d 68696a a2a3a4 77be9f 93d1b5 111814 2b302d'],
+  ['porcelain', 'dark', '111213 18191a 222324 151617 2a2b2c 323334 eeeff0 c1c2c3 a2a3a4 303132 68696a a2a3a4 77be9f 93d1b5 111814 2b302d'],
   ['gruvbox', 'light', 'fbf1c7 f2e5bc f4e8be f2e5bc f2e5bc eee0b7 654735 4f3829 7c6f64 e5d5ad 7c6f64 654735 45707a 654735 fbf1c7 dadec0'],
   ['gruvbox', 'dark', '282828 1b1b1b 32302f 1b1b1b 32302f 45403d d4be98 ddc7a1 a89984 45403d a89984 d4be98 a9b665 89b482 282828 3b4439'],
   ['paper', 'light', 'faf9f5 efede6 ffffff f3f1ec ffffff e9e7e0 131313 383835 66645e e6e3da d6d2c7 969288 9b4c32 783923 ffffff eeece6'],

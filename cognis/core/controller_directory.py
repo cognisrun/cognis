@@ -28,6 +28,7 @@ class ControllerInstance:
     incarnation_id: str
     internal_url: str | None
     lifecycle_state: str
+    process_role: str | None = None
 
 
 class ControllerInstanceDirectory:
@@ -39,10 +40,12 @@ class ControllerInstanceDirectory:
         identity: ControllerRuntime,
         *,
         internal_url: str | None,
+        process_role: str = "all",
     ) -> None:
         self._session_factory = session_factory
         self._identity = identity
         self._internal_url = internal_url
+        self._process_role = process_role
         self._state = "starting"
         self._task: asyncio.Task[None] | None = None
         self._write_lock = asyncio.Lock()
@@ -127,6 +130,31 @@ class ControllerInstanceDirectory:
                 )
                 for row in rows
             }
+
+    async def list_ready_workers(self) -> list[ControllerInstance]:
+        """Ready worker-role incarnations that can be reached, in a stable order."""
+        async with self._session_factory() as session:
+            rows = await session.scalars(
+                select(ControllerInstanceRow)
+                .where(
+                    ControllerInstanceRow.process_role == "worker",
+                    ControllerInstanceRow.lifecycle_state == "ready",
+                    ControllerInstanceRow.expires_at > database_now_expression(session),
+                    ControllerInstanceRow.internal_url.is_not(None),
+                )
+                .order_by(ControllerInstanceRow.owner_id)
+            )
+            return [
+                ControllerInstance(
+                    owner_id=row.owner_id,
+                    controller_id=row.controller_id,
+                    incarnation_id=row.incarnation_id,
+                    internal_url=row.internal_url,
+                    lifecycle_state=row.lifecycle_state,
+                    process_role=row.process_role,
+                )
+                for row in rows
+            ]
 
     async def get_ready_replacement(self, owner_id: str) -> ControllerInstance | None:
         """Resolve a ready replacement for one draining controller incarnation."""
@@ -224,6 +252,7 @@ class ControllerInstanceDirectory:
                         expires_at=expires_at,
                         created_at=now,
                         updated_at=now,
+                        process_role=self._process_role,
                     )
                 )
             else:
@@ -236,6 +265,7 @@ class ControllerInstanceDirectory:
                         heartbeat_at=now,
                         expires_at=expires_at,
                         updated_at=now,
+                        process_role=self._process_role,
                     )
                 )
             await session.commit()

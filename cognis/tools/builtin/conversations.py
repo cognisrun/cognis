@@ -9,6 +9,7 @@ from typing import Any, cast
 from cognis import json_codec as json
 from cognis.api.serializers import conversation_to_response, serialize_event_rows
 from cognis.core.agent_registry import AgentRegistry
+from cognis.core.agent_routing import AgentRoutingError, route_agent
 from cognis.core.artifact_inputs import safe_attachment_metadata
 from cognis.core.conversation_search import join_session_matches
 from cognis.core.historical_tool_output import source_session_authority
@@ -180,6 +181,68 @@ SUMMARIZE_CONVERSATION_TOOL = _tool(
 )
 
 
+ROUTE_CONVERSATION_AGENT_TOOL = _tool(
+    "route_conversation_agent",
+    (
+        "Suggest which of the user's primary agents is best suited to handle a new "
+        "conversation that starts with the given message, as the new-chat composer does. "
+        "Read-only: it starts nothing. The default agent wins unless another agent is "
+        "sufficiently confident. With project_id, only agents assigned to that project are "
+        "candidates. Returns agent_id, confidence (null when no model decided), reason and "
+        "alternatives."
+    ),
+    {
+        "text": {
+            "type": "string",
+            "description": "The first message; only the first 2000 characters are classified.",
+        },
+        "project_id": {
+            "type": "string",
+            "description": "Restrict candidates to agents assigned to this project.",
+        },
+    },
+    ["text"],
+)
+
+
+CONVERSATION_UPDATE_TOOL = ToolDefinition(
+    name="conversation_update",
+    description=(
+        "Rename one of your own conversations or set its topic icon, as the user can in the "
+        "chat header. Changes only the visible title and icon; messages, sessions and access "
+        "stay the same. A title or icon you set is never replaced by a generated one. "
+        "Defaults to the current conversation."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "conversation_id": {
+                "type": "string",
+                "description": "Conversation to update. Defaults to the current conversation.",
+            },
+            "title": {
+                "type": ["string", "null"],
+                "description": "New visible title. Omit it or pass null to keep the current title.",
+            },
+            "icon": {
+                "type": ["string", "null"],
+                "description": (
+                    "Topic icon as lucide:<name> (or the bare name) from the conversation icon "
+                    "allowlist, for example lucide:rocket or lucide:receipt. Null shows no "
+                    "icon. Omit it to keep the current icon."
+                ),
+            },
+        },
+        "required": [],
+    },
+    source=_SOURCE,
+    category="conversations",
+    profile_group="conversations",
+    read_only=False,
+    capabilities=[ToolCapability.WRITE],
+)
+
+
 def conversation_tools() -> list[ToolDefinition]:
     return [
         LIST_CONVERSATIONS_TOOL,
@@ -187,6 +250,8 @@ def conversation_tools() -> list[ToolDefinition]:
         SEARCH_CONVERSATIONS_TOOL,
         READ_CONVERSATION_MESSAGES_TOOL,
         SUMMARIZE_CONVERSATION_TOOL,
+        ROUTE_CONVERSATION_AGENT_TOOL,
+        CONVERSATION_UPDATE_TOOL,
     ]
 
 
@@ -444,7 +509,93 @@ def build_conversation_tool_handlers(
     session_factory: Any,
     intaris: Any,
     compaction_strategy: Any | None = None,
+    *,
+    event_bus: Any | None = None,
+    llm: Any | None = None,
 ) -> dict[str, Any]:
+    async def route_conversation_agent_handler(
+        arguments: dict[str, Any], context: ToolExecutionContext
+    ) -> dict[str, Any]:
+        """Same routing as POST /api/v1/conversations/route, for the calling user only."""
+        if llm is None:
+            raise ValueError("Agent routing is unavailable")
+        text = arguments.get("text")
+        project_id = arguments.get("project_id")
+        if not isinstance(text, str):
+            raise ValueError("text must be a string")
+        if project_id is not None and not isinstance(project_id, str):
+            raise ValueError("project_id must be a string")
+        try:
+            decision = await route_agent(
+                llm,
+                session_factory,
+                user_email=_user(context),
+                text=text,
+                project_id=project_id,
+            )
+        except AgentRoutingError as exc:
+            raise ValueError(str(exc)) from exc
+        return {
+            "agent_id": decision.agent_id,
+            "confidence": decision.confidence,
+            "reason": decision.reason,
+            "alternatives": [
+                {"agent_id": agent_id, "confidence": score}
+                for agent_id, score in decision.alternatives
+            ],
+        }
+
+    async def conversation_update_handler(
+        arguments: dict[str, Any], context: ToolExecutionContext
+    ) -> dict[str, Any]:
+        """Apply the same owner-only title/icon change as PATCH /conversations/{id}."""
+        from cognis.core.conversation_icons import (
+            apply_manual_title_and_icon,
+            normalize_icon_input,
+        )
+        from cognis.core.title_policy import publish_conversation_title_updated
+        from cognis.store.queries import get_user
+
+        actor = _user(context)
+        conversation_id = arguments.get("conversation_id") or _current_conversation_id(context)
+        if not isinstance(conversation_id, str) or not conversation_id:
+            raise ValueError("Conversation context is unavailable")
+        title = arguments.get("title")
+        if title is not None and not isinstance(title, str):
+            raise ValueError("title must be a string")
+        set_icon = "icon" in arguments
+        icon = normalize_icon_input(arguments.get("icon")) if set_icon else None
+        if title is None and not set_icon:
+            raise ValueError("Provide title, icon, or both")
+        async with session_factory() as session:
+            user = await get_user(session, actor)
+            if user is None or not user.is_active or user.role == "viewer":
+                raise ValueError("User may not change conversations")
+            row = await get_conversation(session, conversation_id)
+            # Missing and someone else's conversation look the same.
+            if row is None or row.status == "deleted" or row.user_email != actor:
+                raise ValueError("Conversation not found")
+            apply_manual_title_and_icon(row, title=title, set_icon=set_icon, icon=icon)
+            row.updated_at = datetime.now(UTC)
+            await session.commit()
+            new_title, new_icon = row.title, row.icon
+            result = {
+                "ok": True,
+                "conversation_id": row.conversation_id,
+                "title": new_title,
+                "title_source": row.title_source,
+                "icon": new_icon,
+                "icon_source": row.icon_source,
+            }
+        await publish_conversation_title_updated(
+            event_bus,
+            conversation_id=conversation_id,
+            title=new_title,
+            with_icon=set_icon,
+            icon=new_icon,
+        )
+        return result
+
     async def list_project_conversations_handler(
         arguments: dict[str, Any], context: ToolExecutionContext
     ) -> dict[str, Any]:
@@ -1228,4 +1379,6 @@ def build_conversation_tool_handlers(
         "search_conversations": search_conversations_handler,
         "read_conversation_messages": read_conversation_messages_handler,
         "summarize_conversation": summarize_conversation_handler,
+        "route_conversation_agent": route_conversation_agent_handler,
+        "conversation_update": conversation_update_handler,
     }

@@ -1,5 +1,5 @@
 import { get } from 'svelte/store';
-import { resolveDataResponse, type RichDataResponse, type RichParameter } from '$lib/rich-deliverable';
+import { resolveDataResponse, type RichDataResponse, type RichPage, type RichParameter } from '$lib/rich-deliverable';
 import type { RichDetails } from './details';
 import type { DocumentChange, DocumentDataClient, LiveContext } from './live-data';
 
@@ -7,6 +7,7 @@ const ASSET_READ_MS = 5 * 60_000;
 
 /** One mounted view owns generations, aborts, parameters and its event subscription. */
 export function startLiveData(options: {
+  onStep?: () => void;
   id: string; payload: Record<string, unknown>; context: LiveContext;
   endpoint: string; embedded: boolean; mode: 'follow' | 'pinned';
   /** Show the followed head's payload and its revision ID, whose media URLs it references. */
@@ -27,12 +28,18 @@ export function startLiveData(options: {
   accessorConversationId?: string;
 }): () => void {
   const { context, payload } = options;
+  let locale = (payload.number_format as { locale?: string })?.locale;
   let generation = 0, abort: AbortController | undefined, disposed = false;
   let shownId = options.id, endpoint = options.endpoint, previousHeads = '';
+  // The load running now, and heads the watch announced meanwhile: that load's answer
+  // decides whether they need another evaluation (a watch announces its heads when it starts).
+  let running: number | undefined;
+  let awaitedHeads: DocumentChange | undefined;
   // A followed head whose definition is not loaded yet; a newer load that aborts its
   // request takes it over, so a page switch never drops a head change.
   let pendingHead: string | undefined;
   let definitionPages = pageIds(payload);
+  let pageInputs = pageDefinitions(payload);
   /**
    * A document URL scoped to the reader's conversation, when there is one. Endpoints are
    * query-free bases (a share link carries its token in the path).
@@ -68,9 +75,10 @@ export function startLiveData(options: {
   function endAccess(error: string) {
     generation += 1;
     abort?.abort();
+    awaitedHeads = undefined;
     pages.clear();
     stop();
-    context.state.update(state => ({ ...state, result: null, options: {}, error, loading: false }));
+    context.state.update(state => ({ ...state, result: null, options: {}, error, ended: true, loading: false }));
   }
   /** Address prefix of a page's blocks; every block for a document without pages. */
   function pagePrefix(page: string | null): string {
@@ -78,16 +86,43 @@ export function startLiveData(options: {
   }
   const storageKey = `cognis-rich-params:${options.id}`;
   let params: Record<string, unknown> = {};
+  /**
+   * This document's values in the page address. In the app one address serves every document a
+   * page shows (a dashboard's workspace windows, a chat), so the values a document writes there
+   * name it; values without a name are a link to whichever document opens it. A standalone page
+   * shows one document and owns its address.
+   */
+  function linkedValues(): string | null {
+    const address = new URL(location.href).searchParams;
+    const owner = address.get('params_for');
+    return !options.embedded || owner === null || owner === options.id ? address.get('params') : null;
+  }
+  /**
+   * A link to a repeated page's tab (`#<page>-<value>`) without values selects the tab's value. Once the reader
+   * navigates, the address carries the values and this no longer applies.
+   */
+  function linkedTab(definition: Record<string, unknown> | undefined) {
+    const tab = location.hash.slice(1);
+    const repeated = ((definition?.pages ?? []) as RichPage[]).find(page => page.repeat && tab.startsWith(`${page.id}-`));
+    if (new URL(location.href).searchParams.has('params') || !repeated?.repeat) return;
+    try { params[repeated.repeat.param] = decodeURIComponent(tab.slice(repeated.id.length + 1)); } catch { /* Not a tab. */ }
+  }
   /** Transient params (a selected person) live in the URL only, never in remembered filters. */
   const remembered = (values: Record<string, unknown>) => Object.fromEntries(Object.entries(values)
     .filter(([name]) => !transientParam(get(context.state).definitions, name)));
   try {
-    const linked = new URL(location.href).searchParams.get('params');
+    const linked = linkedValues();
     const encoded = linked ?? localStorage.getItem(storageKey);
-    if (encoded) params = JSON.parse(encoded);
-    if (!linked) params = Object.fromEntries(Object.entries(params)
-      .filter(([name]) => !transientParam((payload.params ?? {}) as Record<string, RichParameter>, name)));
+    const declared = (payload.params ?? {}) as Record<string, RichParameter>;
+    const values: unknown = encoded ? JSON.parse(encoded) : {};
+    // Links and remembered values may predate this revision: only the document's own
+    // parameters are kept, as the evaluator refuses every other name.
+    if (values && typeof values === 'object' && !Array.isArray(values)) {
+      params = Object.fromEntries(Object.entries(values).filter(([name]) =>
+        Object.hasOwn(declared, name) && (linked !== null || !transientParam(declared, name))));
+    }
   } catch { /* Corrupt or unavailable optional view preferences do not grant access. */ }
+  linkedTab(payload);
   // Load sequence numbers outlive a restart of this view so pending actions keep comparing against them.
   let loadSeq = get(context.state).requested ?? 0;
   context.state.set({
@@ -95,17 +130,27 @@ export function startLiveData(options: {
     options: {}, invalid: [], result: null, error: '', loading: true,
     requested: loadSeq, applied: get(context.state).applied ?? 0,
   });
-  function persist() {
+  const scope = crypto.randomUUID();
+  const path = location.pathname;
+  function persist(push = false, page?: string) {
     const url = new URL(location.href);
+    if (page) url.hash = page;
     url.searchParams.set('params', JSON.stringify(params));
-    history.replaceState(history.state, '', url);
+    if (options.embedded) url.searchParams.set('params_for', options.id);
+    if (push) {
+      history.pushState({ ...history.state, richIndex: (history.state?.richIndex ?? 0) + 1,
+        richTop: undefined, richStep: scope, richPage: activePage(), richValues: params }, '', url);
+      options.onStep?.();
+    }
+    else history.replaceState(history.state, '', url);
     try { localStorage.setItem(storageKey, JSON.stringify(remembered(params))); } catch { /* Optional persistence. */ }
   }
-  async function load(followed?: string) {
+  async function load(followed?: string, corrected = false) {
     const headId = followed ?? pendingHead;
     pendingHead = headId;
     const ownGeneration = ++generation;
     const ownLoad = ++loadSeq;
+    running = ownGeneration;
     abort?.abort();
     abort = new AbortController();
     const signal = abort.signal;
@@ -121,7 +166,7 @@ export function startLiveData(options: {
         if (options.client) definition = await options.client.definition();
         else {
           const response = await fetch(definitionUrl, { credentials: 'same-origin', signal });
-          if (!response.ok) throw new Error('Document is unavailable.');
+          if (!response.ok) throw Object.assign(new Error('Document is unavailable.'), { status: response.status });
           definition = await response.json();
         }
         if (ownGeneration !== generation || disposed) return;
@@ -135,9 +180,13 @@ export function startLiveData(options: {
           if (ownGeneration !== generation || disposed) return;
         }
         options.definition(definition.rich_payload, revisionId);
+        locale = (definition.rich_payload?.number_format as { locale?: string })?.locale;
         definitionPages = pageIds(definition.rich_payload);
+        pageInputs = pageDefinitions(definition.rich_payload);
         pages.clear();
         params = Object.fromEntries(Object.entries(params).filter(([name]) => name in (definition.rich_payload?.params ?? {})));
+        // The followed head may be the revision that added the linked repeated page.
+        linkedTab(definition.rich_payload);
         context.state.update(state => ({
           ...state, definitions: definition.rich_payload?.params ?? {},
         }));
@@ -157,12 +206,17 @@ export function startLiveData(options: {
       if (options.client) result = resolveDataResponse(await options.client.evaluate(params, page ?? undefined));
       else {
         // A live app has a data client and may have no origin (file:// in Firefox).
-        const url = scoped(`${endpoint}/data`, { params: JSON.stringify(params), ...(page ? { page } : {}), choices: 'shared' });
+        const url = scoped(`${endpoint}/data`, { params: JSON.stringify(params), ...(page ? { page } : {}) });
         response = await fetch(url, {
           credentials: 'same-origin', signal, headers: cached?.etag ? { 'If-None-Match': cached.etag } : {},
         });
         if (response.status === 304 && cached) {
           if (ownGeneration === generation && !disposed) {
+            const missed = unanswered(cached.result);
+            if (missed) {
+              void load(missed.head_id ?? undefined);
+              return;
+            }
             cached.current = true;
             context.state.update(state => ({ ...state, result: merged(cached.result), applied: ownLoad, page }));
           }
@@ -181,11 +235,32 @@ export function startLiveData(options: {
         await load(result.deliverable_id);
         return;
       }
+      const missed = unanswered(result);
+      if (missed) {
+        void load(missed.head_id ?? undefined);
+        return;
+      }
       // A followed source can advance to a new artifact without a new document revision.
       artifacts = null;
       const degraded = Object.values(result.blocks).some(block => block.status !== 'fresh' && block.status !== 'empty');
       if (degraded) previousHeads = '';
       const definitions = get(context.state).definitions;
+      // Re-evaluate the page, not just the picker, when a saved choice disappeared.
+      // An unavailable query is not evidence that the choice was removed.
+      const corrections: Record<string, unknown> = {};
+      for (const name of result.invalid_params) {
+        const def = definitions[name];
+        if (def?.type !== 'enum' || !def.history || !('query' in def.options)) continue;
+        const choices = result.options[name];
+        if (!choices?.length || choices.includes(params[name])) continue;
+        corrections[name] = choices.includes(def.default) ? def.default : choices[0];
+      }
+      if (!corrected && Object.keys(corrections).length) {
+        const next = { ...params, ...corrections };
+        if (history.state?.richOwner === scope) history.replaceState({ ...history.state, richValues: next }, '');
+        update(next, false, true);
+        return;
+      }
       for (const [name, value] of Object.entries(result.params)) {
         if (!(name in params) && definitions[name]?.type !== 'date_range') params[name] = value;
       }
@@ -208,6 +283,13 @@ export function startLiveData(options: {
         if (!disposed) endAccess(String(error));
         return;
       }
+      if (ownGeneration === generation && !disposed && !signal.aborted && awaitedHeads) {
+        // Heads announced during the failed load are evaluated anew, as they would have been.
+        const announced = awaitedHeads;
+        awaitedHeads = undefined;
+        void load(announced.head_id ?? undefined);
+        return;
+      }
       if (ownGeneration === generation && !disposed && !signal.aborted) {
         previousHeads = '';
         const failed = pages.get(page ?? '');
@@ -225,19 +307,73 @@ export function startLiveData(options: {
         }));
       }
     } finally {
+      if (running === ownGeneration) running = undefined;
       if (ownGeneration === generation && !disposed) context.state.update(state => ({ ...state, loading: false }));
     }
   }
-  // Every page shares the document params, so a new value retires all evaluated pages.
-  context.change = (name, value) => {
-    params = { ...params, [name]: value };
-    pages.clear();
-    // Navigation keeps the current data on screen until the new selection's data arrives.
-    const keep = transientParam(get(context.state).definitions, name);
-    context.state.update(state => ({ ...state, params, result: keep ? state.result : null, error: '' }));
-    persist();
-    void load();
+  /**
+   * Whether a response was evaluated against these heads: the announced revision and the
+   * revision of every source it read. Such a response needs no second evaluation.
+   */
+  /** Heads announced while a load ran that its answer was not evaluated against; taken once. */
+  function unanswered(result: RichDataResponse): DocumentChange | undefined {
+    const announced = awaitedHeads;
+    awaitedHeads = undefined;
+    return announced && !answers(result, announced) ? announced : undefined;
+  }
+  function answers(result: RichDataResponse, event: DocumentChange): boolean {
+    if (!event.head_id || result.deliverable_id !== event.head_id) return false;
+    const sources = Object.values(result.source_vector ?? {});
+    return sources.every(source => event.heads[source.lineage_id] === source.artifact_id)
+      && Object.entries(event.heads).every(([lineage, id]) => id === event.head_id
+        || sources.some(source => source.lineage_id === lineage));
+  }
+  // Keep unrelated pages warm. A name anywhere in the definition counts as a
+  // possible dependency, including shared options and the hoisted header.
+  function update(values: Record<string, unknown>, push: boolean, corrected = false, page?: string) {
+    const changed = Object.keys({ ...params, ...values }).filter(key => params[key] !== values[key]);
+    params = values;
+    for (const [id, entry] of pages) {
+      const inputs = pageInputs.get(id);
+      if (!inputs || id === activePage() || !entry.current ||
+          changed.some(key => inputs.includes(key.toLowerCase()))) pages.delete(id);
+      else entry.result = { ...entry.result, params: { ...values } };
+    }
+    const state = get(context.state);
+    const keep = Object.keys({ ...state.params, ...params }).every(name =>
+      params[name] === state.params[name] || transientParam(state.definitions, name));
+    persist(push, page);
+    context.state.update(s => ({ ...s, params, result: keep ? s.result : null, error: '',
+      stepBack: history.state?.richStep === scope ? {
+        page: history.state.richPage,
+        label: /^cs(-|$)/i.test(locale ||
+          document.documentElement.lang || navigator.language) ? '‹ Zpět' : '‹ Back',
+      } : undefined }));
+    void load(undefined, corrected);
+  }
+  context.changeMany = (values, destination) => {
+    const defs = get(context.state).definitions;
+    const push = !!destination || Object.keys(values).some(name => {
+      const def = defs[name];
+      return def?.type === 'enum' && def.history && params[name] !== values[name];
+    });
+    if (push) history.replaceState({ ...history.state, richOwner: scope,
+      richTop: destination?.top, richValues: params }, '', location.href);
+    update({ ...params, ...values }, push, false, destination?.page);
   };
+  context.change = (name, value) => context.changeMany?.({ [name]: value });
+  function restore(event: PopStateEvent) {
+    if (location.pathname !== path || disposed || event.state?.richOwner !== scope) return;
+    const next = { ...params };
+    const saved = event.state.richValues;
+    for (const [name, def] of Object.entries(get(context.state).definitions)) {
+      if (def.type !== 'enum' || !def.history) continue;
+      if (Object.hasOwn(saved, name)) next[name] = saved[name];
+      else delete next[name];
+    }
+    update(next, false);
+  }
+  window.addEventListener('popstate', restore);
   context.refresh = async () => {
     for (const entry of pages.values()) Object.assign(entry, { current: false, etag: '' });
     await load();
@@ -342,10 +478,23 @@ export function startLiveData(options: {
     const heads = JSON.stringify(event.heads);
     if (heads === previousHeads && !event.unavailable) return;
     previousHeads = heads;
-    // Sources may have changed: every evaluated page revalidates before it is reused.
-    for (const entry of pages.values()) entry.current = false;
-    if (event.unavailable) endAccess('Source unavailable.');
-    else void load(event.head_id ?? undefined);
+    if (event.unavailable) {
+      endAccess('Source unavailable.');
+      return;
+    }
+    // Sources may have changed: an evaluated page is reused only if it answers these heads.
+    for (const entry of pages.values()) if (!answers(entry.result, event)) entry.current = false;
+    if (pendingHead === undefined && event.head_id === shownId) {
+      // The running load decides once it answers; a shown page that answers needs nothing.
+      if (running !== undefined) {
+        awaitedHeads = event;
+        return;
+      }
+      if (pages.get(activePage() ?? '')?.current) return;
+    }
+    // This announcement supersedes any a running load was to answer.
+    awaitedHeads = undefined;
+    void load(event.head_id ?? undefined);
   }
   let stop = () => {};
   if (options.client) {
@@ -366,6 +515,8 @@ export function startLiveData(options: {
   return () => {
     disposed = true; generation += 1; abort?.abort(); stop();
     context.change = () => {};
+    context.changeMany = undefined;
+    window.removeEventListener('popstate', restore);
     context.refresh = undefined;
     context.showPage = undefined;
     context.customSource = undefined;
@@ -377,10 +528,20 @@ export function startLiveData(options: {
 
 function transientParam(definitions: Record<string, RichParameter>, name: string): boolean {
   const definition = definitions[name];
-  return definition?.type === 'text' && definition.transient === true;
+  return ((definition?.type === 'text' || definition?.type === 'date_range') && definition.transient === true)
+    || (definition?.type === 'enum' && definition.history === true);
 }
 
 function pageIds(definition: unknown): string[] {
   const pages = (definition as { pages?: unknown } | null)?.pages;
   return Array.isArray(pages) ? pages.map(page => String((page as { id?: unknown }).id)) : [];
+}
+
+function pageDefinitions(definition: unknown): Map<string, string> {
+  const { pages, params, ...shared } = (definition ?? {}) as Record<string, unknown>;
+  if (!Array.isArray(pages)) return new Map();
+  const first = pages[0]?.blocks?.[0];
+  const common = JSON.stringify([shared, Object.values(params ?? {}), pages.map(p => [p.when, p.repeat]),
+    first?.type === 'metric' ? null : first]).toLowerCase();
+  return new Map(pages.map(page => [page.id, common + JSON.stringify(page).toLowerCase()]));
 }

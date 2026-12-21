@@ -54,7 +54,7 @@ from cognis.models.session import (
     SessionModel,
     SessionTransition,
 )
-from cognis.models.task import TaskDelivery
+from cognis.models.task import TaskDelivery, WorkOrigin
 from cognis.providers.guardrails.event_keys import event_idempotency_key
 from cognis.providers.llm.reasoning import (
     normalize_reasoning_effort,
@@ -2165,6 +2165,7 @@ class CommandDispatcher:
             workspace_root=platform_data.get("workspace_root"),
             working_directory=platform_data.get("working_directory"),
             status="queued",
+            origin=WorkOrigin(type="chat", id=conversation.conversation_id),
         )
         return CommandResult(
             type="queued",

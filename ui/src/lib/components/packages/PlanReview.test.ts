@@ -83,6 +83,33 @@ describe('plan review', () => {
     expect(within(rowOf(plan, 'dashboard')).getByTestId('operation-reason')).toHaveTextContent('No longer managed');
   });
 
+  it('says in one sentence what a removal moves to Trash and keeps the list under Details', async () => {
+    const removal = fixture((all) => all.plans.remove);
+    const plan: PackagePlan = {
+      ...removal,
+      operations: removal.operations.map((operation) => {
+        if (operation.resource_key === 'dashboard') {
+          return { ...operation, action: 'trash', detail: null, risk: 'deletes', summary: 'Moves to Trash. You can restore it from Trash for a while.' };
+        }
+        if (operation.resource_key === 'journal') return { ...operation, summary: 'Stays: still used by 1 document.' };
+        return operation;
+      }),
+    };
+    createPlan.mockResolvedValue({ ...plan, plan_id: 'pplan_next' });
+    render(PlanReview, { plan: { ...plan, status: 'stale' } });
+
+    expect(screen.getByTestId('trash-summary')).toHaveTextContent(
+      '1 item moves to Trash, where you can restore it for a while; 1 item stays because something else uses or shares it.');
+    const details = screen.getByTestId('trash-details');
+    expect(details).not.toHaveAttribute('open');
+    expect(within(details).getByText('Stays: still used by 1 document.')).toBeInTheDocument();
+    expect(within(details).getAllByTestId('plan-operation').find((item) => item.dataset.action === 'trash')).toHaveTextContent('To Trash');
+    // Planning a stale one again keeps the owner's choice to delete the data.
+    await fireEvent.click(screen.getByRole('button', { name: 'Plan again' }));
+    await waitFor(() => expect(createPlan).toHaveBeenCalledOnce());
+    expect(createPlan.mock.calls[0][0]).toMatchObject({ action: 'remove', trash_data: true });
+  });
+
   it('names a schedule that is left alone because another one was selected', () => {
     const plan = fixture((all) => all.plans.adopt);
     render(PlanReview, { plan });

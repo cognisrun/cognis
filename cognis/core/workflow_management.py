@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 import sqlalchemy as sa
@@ -14,6 +17,7 @@ from cognis.core.management import (
     count_active_task_references_for_workflow,
     validate_workflow_definition,
 )
+from cognis.core.packages.ownership import ApplyClaim, OwnedByAppError, structure_owner
 from cognis.models.workflow import StepDefinition, Workflow, canonical_workflow_digest
 from cognis.store.models import WorkflowRow
 from cognis.store.queries import (
@@ -37,6 +41,145 @@ class WorkflowDigestConflict(ValueError):
             f"Current definition_digest: {current}"
         )
         self.current = current
+
+
+async def refuse_app_workflow_binding(
+    session: AsyncSession, workflow_id: str, viewer_email: str, *, detach_from: str | None = None
+) -> None:
+    """Attaching an installed app's workflow to a project, or detaching it, changes where
+    it runs: only the app's plan does that. Locks the workflow row first, as adopting a
+    workflow does, so the check and an adoption never both commit unseen.
+
+    ``detach_from`` is the project of a detach: one that has no such binding changes
+    nothing and learns nothing. The app and setup are named only to a viewer who may
+    read the setup.
+    """
+    import sqlalchemy as sa
+
+    from cognis.core.packages.ownership import may_read_setup
+    from cognis.store.models import ProjectWorkflowRow
+
+    await get_workflow(session, workflow_id, for_update=True)
+    if detach_from is not None and not await session.scalar(
+        sa.select(ProjectWorkflowRow.workflow_id).where(
+            ProjectWorkflowRow.project_id == detach_from,
+            ProjectWorkflowRow.workflow_id == workflow_id,
+        )
+    ):
+        return
+    owner = await structure_owner(session, ("workflow",), workflow_id)
+    if owner is not None:
+        raise OwnedByAppError(owner, named=await may_read_setup(session, owner, viewer_email))
+
+
+@dataclass(frozen=True)
+class DerivedSync:
+    """What an installed app derives in one of its workflows from its data right now: the
+    value per field, the data heads read, and the derivations and setup it used
+    (``ownership.committed_derivations``)."""
+
+    values: dict[str, Any]
+    heads: dict[str, str]
+    derivations: dict[str, Any]
+    configuration_id: str
+
+
+async def _derived_sync(
+    session_factory: Any, workflow_id: str, owner_email: str
+) -> DerivedSync | None:
+    """The derived fields of an installed app's workflow computed now, as its apply would
+    write them; None for a workflow no app derives anything in. Reads the app's data
+    with no transaction open."""
+    from cognis.core.packages.config_schema import pointer_get
+    from cognis.core.packages.live import LiveReader
+    from cognis.core.packages.ownership import app_owner, governing_derivations
+    from cognis.core.rich_data import data_service
+
+    async with session_factory() as session:
+        owner = await app_owner(session, ("workflow",), workflow_id)
+        if owner is None:
+            return None
+        row = await get_workflow(session, workflow_id)
+        live = dict(row.definition or {}) if row is not None else {}
+        derivations = await governing_derivations(
+            session, owner.configuration_id, workflow_id, live
+        )
+    if not derivations:
+        return None
+    reader = LiveReader(session_factory, data_service(session_factory).artifact_store, owner_email)
+    values: dict[str, Any] = {}
+    heads: dict[str, str] = {}
+    for pointer, spec in derivations.items():
+        derived = await reader.derive(spec, pointer_get(live, pointer))
+        values[pointer] = derived.value
+        heads.update(derived.heads)
+    return DerivedSync(values, heads, derivations, owner.configuration_id)
+
+
+async def _hold_derived_sources(session: AsyncSession, sync: DerivedSync) -> bool:
+    """Hold the data a derived value was read from, as the app's apply does: until this
+    transaction commits no new revision lands. False when one landed since the read."""
+    from cognis.store.document_locks import lock_document_lineages
+    from cognis.store.models import ArtifactRecordRow
+    from cognis.store.queries import get_artifact_lineage_head
+
+    await lock_document_lineages(session, ArtifactRecordRow, sorted(sync.heads), shared=True)
+    for lineage, head in sync.heads.items():
+        current = await get_artifact_lineage_head(session, lineage)
+        if current is None or current.artifact_id != head:
+            return False
+    return True
+
+
+async def _derivations_current(
+    session: AsyncSession, workflow_id: str, live: dict[str, Any], sync: DerivedSync
+) -> bool:
+    """Under the workflow's row lock, which the app's apply takes to change it: whether
+    the derivations ``sync`` used still govern the locked definition ``live``."""
+    from cognis.core.packages.ownership import governing_derivations
+
+    current = await governing_derivations(session, sync.configuration_id, workflow_id, live)
+    return _canonical(current) == _canonical(sync.derivations)
+
+
+def _canonical(value: Any) -> str:
+    # Type-sensitive: true and 1 differ, as they do in the stored JSON.
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+async def _refuse_app_workflow(
+    session: AsyncSession,
+    workflow_id: str,
+    apply_claim: ApplyClaim | None,
+    change: tuple[dict[str, Any], dict[str, Any]] | None = None,
+    sync: DerivedSync | None = None,
+) -> bool:
+    """An installed app's workflow changes or goes only through its plan and apply.
+
+    ``change`` is an edit's (current, new) definition. It is the app's own state, not a
+    structural change, when it differs only in fields the app derives from its data
+    and sets them to exactly what the app derives now (``sync``, read from data the
+    caller holds unchanged, by derivations checked current): what the app's next apply
+    would write there. Returns whether the edit was allowed only as such a sync.
+    """
+    from cognis.core.packages.config_schema import pointer_get
+    from cognis.core.packages.planner import delete_pointer
+
+    owner = await structure_owner(session, ("workflow",), workflow_id, apply_claim)
+    if owner is None:
+        return False
+    if change is not None and sync is not None and sync.values:
+        current, new = (validate_workflow_definition(copy.deepcopy(item)) for item in change)
+        derived_as_now = all(
+            _canonical(pointer_get(new, pointer)) == _canonical(value)
+            for pointer, value in sync.values.items()
+        )
+        for pointer in sync.values:
+            delete_pointer(current, pointer)
+            delete_pointer(new, pointer)
+        if derived_as_now and _canonical(current) == _canonical(new):
+            return True
+    raise OwnedByAppError(owner)
 
 
 def workflow_definition_digest(definition: dict[str, Any]) -> str:
@@ -338,6 +481,7 @@ async def update_user_workflow(
     editor_origin: str | None = None,
     expected_digest: str | None = None,
     fence: WorkflowFence | None = None,
+    apply_claim: ApplyClaim | None = None,
 ) -> Any:
     """Update a user-owned workflow after validation and active-run checks.
 
@@ -348,7 +492,9 @@ async def update_user_workflow(
 
     ``expected_digest`` is a compare-and-set on the stored definition, checked
     under the row lock: a different digest raises :class:`WorkflowDigestConflict`
-    and writes nothing. ``fence(session)`` runs in the same transaction.
+    and writes nothing. ``fence(session)`` runs in the same transaction. An installed
+    app's workflow changes only with that app's ``apply_claim`` (``OwnedByAppError``
+    otherwise).
     """
 
     async with session_factory() as session:
@@ -365,9 +511,22 @@ async def update_user_workflow(
     if await count_active_task_references_for_workflow(session_factory, workflow_id) > 0:
         raise ValueError("Cannot modify a workflow referenced by active tasks")
 
+    sync = None
+    if apply_claim is None:
+        from cognis.core.evaluation_runtime import EvaluationError
+        from cognis.core.packages.live import PackageFailure
+
+        try:
+            sync = await _derived_sync(session_factory, workflow_id, owner_email)
+        except (PackageFailure, EvaluationError):
+            # Unreadable app data confirms nothing: the edit is judged without it.
+            sync = None
+
     async with session_factory() as session:
         if fence is not None:
             await fence(session)
+        # The data derived values were read from first, as the app's apply holds it.
+        moved = sync is not None and not await _hold_derived_sources(session, sync)
         # Write-locked before it is read, so concurrent edits cannot both build on
         # the same definition and lose one: a no-op write takes the row lock on
         # PostgreSQL and the database write lock on SQLite, which ignores FOR UPDATE.
@@ -379,6 +538,15 @@ async def update_user_workflow(
         )
         row = await get_workflow(session, workflow_id, for_update=True)
         assert row is not None
+        if moved or (
+            sync is not None
+            and not await _derivations_current(
+                session, workflow_id, dict(row.definition or {}), sync
+            )
+        ):
+            # The app's data or the app changed since its derived values were read, or
+            # the app is being changed now: read again.
+            raise WorkflowDigestConflict(workflow_definition_digest(dict(row.definition or {})))
         if expected_digest is not None:
             current = workflow_definition_digest(dict(row.definition or {}))
             if current != expected_digest:
@@ -399,6 +567,18 @@ async def update_user_workflow(
         if definition.get("lifecycle") == "ephemeral" and not allow_ephemeral:
             raise ValueError("Ephemeral lifecycle is reserved for composed workflows")
         definition = validate_workflow_definition(definition)
+        # The edit as it will be stored, compared under the row lock adoption takes too.
+        synced = await _refuse_app_workflow(
+            session, workflow_id, apply_claim, (dict(row.definition or {}), definition), sync
+        )
+        if synced and _canonical(validate_workflow_definition(dict(row.definition or {}))) == (
+            _canonical(definition)
+        ):
+            # Already as the app derives it: nothing to write, no authorship to record.
+            # Detached as loaded, so the caller can still read it.
+            session.expunge(row)
+            await session.rollback()
+            return row
         ok = await update_workflow(
             session,
             workflow_id,
@@ -533,10 +713,12 @@ async def delete_user_workflow(
     workflow_id: str,
     owner_email: str,
     fence: WorkflowFence | None = None,
+    apply_claim: ApplyClaim | None = None,
 ) -> bool:
     """Delete a user-owned workflow if it is safe to do so.
 
-    ``fence(session)`` runs in the deleting transaction and may raise to keep it.
+    ``fence(session)`` runs in the deleting transaction and may raise to keep it. An
+    installed app's workflow goes only with that app's ``apply_claim``.
     """
 
     async with session_factory() as session:
@@ -549,6 +731,7 @@ async def delete_user_workflow(
             raise ValueError("Ephemeral workflows are read-only; promote or duplicate them first")
         if row.owner_email != owner_email:
             raise ValueError("Workflow access denied")
+        await _refuse_app_workflow(session, workflow_id, apply_claim)
 
     if await count_active_task_references_for_workflow(session_factory, workflow_id) > 0:
         raise ValueError("Cannot delete a workflow referenced by active tasks")
@@ -556,6 +739,9 @@ async def delete_user_workflow(
     async with session_factory() as session:
         if fence is not None:
             await fence(session)
+        # The row lock orders this delete against adoption, which locks it too.
+        await get_workflow(session, workflow_id, for_update=True)
+        await _refuse_app_workflow(session, workflow_id, apply_claim)
         ok = await delete_workflow(session, workflow_id)
         await session.commit()
         return ok

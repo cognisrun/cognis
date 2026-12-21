@@ -45,6 +45,22 @@ describe('plan flow', () => {
     expect(createPlan).toHaveBeenCalledWith({ package_id: 'cognis.journal', configuration_id: configuration().id, action: 'remove' });
   });
 
+  it('moves the app data to Trash only when the owner ticks it, and plans the removal again', async () => {
+    createPlan.mockResolvedValue(fixture((all) => all.plans.remove));
+    render(PlanFlow, { kind: 'remove', detail: detail(), configuration: configuration(), onClose: vi.fn() });
+    const box = screen.getByRole('checkbox', { name: 'Also delete app data (moved to Trash)' });
+    expect(box).not.toBeChecked();
+    expect(await screen.findByRole('button', { name: 'Apply' })).toBeInTheDocument();
+    expect(createPlan).toHaveBeenCalledWith({ package_id: 'cognis.journal', configuration_id: configuration().id, action: 'remove' });
+
+    await fireEvent.click(box);
+    await waitFor(() => expect(createPlan).toHaveBeenCalledTimes(2));
+    expect(createPlan).toHaveBeenLastCalledWith({
+      package_id: 'cognis.journal', configuration_id: configuration().id, action: 'remove', trash_data: true,
+    });
+    expect(await screen.findByRole('button', { name: 'Apply' })).toBeInTheDocument();
+  });
+
   it('does not plan again after a failed removal plan until the owner retries', async () => {
     createPlan.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(fixture((all) => all.plans.remove));
     render(PlanFlow, { kind: 'remove', detail: detail(), configuration: configuration(), onClose: vi.fn() });

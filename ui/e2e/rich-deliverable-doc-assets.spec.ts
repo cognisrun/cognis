@@ -15,7 +15,8 @@ const showcaseCapture = process.env.SHOWCASE_SCREENSHOTS_ONLY === '1';
 
 if (showcaseCapture) {
   test.use({ video: 'off', trace: 'off' });
-  test.beforeEach(async ({ page }) => {
+  test.beforeEach(async ({ page, colorScheme }) => {
+    const appearance = colorScheme === 'dark' ? 'dark' : 'light';
     const seedPath = process.env.SHOWCASE_MANIFEST;
     const privatePath = process.env.SHOWCASE_PRIVATE_ENV;
     if (!seedPath || !privatePath || (statSync(privatePath).mode & 0o777) !== 0o600) {
@@ -34,13 +35,13 @@ if (showcaseCapture) {
     await page.goto('/settings?tab=display');
     const main = page.getByRole('main');
     await main.getByRole('combobox', { name: /^Family\b/ }).selectOption('porcelain');
-    await main.getByRole('combobox', { name: /^Appearance\b/ }).selectOption('light');
+    await main.getByRole('combobox', { name: /^Appearance\b/ }).selectOption(appearance);
     await expect.poll(async () => {
       const response = await page.request.get('/api/v1/user-preferences');
       if (!response.ok()) return null;
       const preferences = await response.json();
       return [preferences.display?.theme_family, preferences.display?.theme];
-    }).toEqual(['porcelain', 'light']);
+    }).toEqual(['porcelain', appearance]);
   });
 }
 
@@ -141,6 +142,38 @@ const documentationManifest = {
     filename: preview.filename,
   })),
 };
+
+test.describe('Living guide captures', () => {
+  test.skip(!showcaseCapture || !updateAssets, 'Isolated showcase only');
+  test.use({ deviceScaleFactor: 2 });
+  for (const [scenario, block] of [['lamp', 'model'], ['harbour', 'card']]) {
+    for (const theme of ['light', 'dark'] as const) {
+      test.describe(`${scenario} in ${theme}`, () => {
+      test.use({ colorScheme: theme });
+      test('capture', async ({ page }) => {
+        await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' });
+        for (const width of [1280, 390]) {
+          await page.setViewportSize({ width, height: width === 390 ? 848 : 800 });
+          await page.goto(`/rich-deliverable-fixture?fixture=${scenario}&theme=${theme}&width=${width}&capture=viewer`);
+          const viewer = page.getByTestId('rich-deliverable').first();
+          await expect(viewer).toHaveAttribute('data-viewer-theme', theme);
+          const target = block === 'model'
+            ? viewer.getByRole('region', { name: 'Light the lamp' })
+            : viewer.locator('[data-rich-card-variant="news"]');
+          await expect(target).toBeVisible();
+          if (block === 'card') await expect(target.locator('a[href="https://example.org/pier"]').first()).toBeVisible();
+          else await expect(target.locator('svg').first()).toBeVisible();
+          await page.evaluate(() => document.fonts.ready);
+          await target.screenshot({
+            path: join(process.env.SHOWCASE_OUTPUT!, `${scenario}-${width}-${theme}.png`),
+            animations: 'disabled',
+          });
+        }
+      });
+      });
+    }
+  }
+});
 
 test('compact gallery toolbar matches its documentation image', async ({ page }) => {
   await page.setViewportSize({ width: 1230, height: 900 });

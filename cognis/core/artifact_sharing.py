@@ -117,6 +117,7 @@ async def manage_document_shares(
     agent_ids: list[str] | None = None,
     write_agent_ids: list[str] | None = None,
     permission: str = "read",
+    configuration_id: str | None = None,
 ) -> dict[str, Any]:
     """Use Library lineage sharing; the caller transaction owns commit/cancellation.
 
@@ -165,6 +166,8 @@ async def manage_document_shares(
                 writers.append(agent_id)
         else:
             selected = [recipient for recipient in selected if recipient != agent_id]
-    return (await replace_explicit_shares(session, row, owner_email, selected, writers)).model_dump(
-        mode="json"
-    )
+    return (
+        await replace_explicit_shares(
+            session, row, owner_email, selected, writers, configuration_id=configuration_id
+        )
+    ).model_dump(mode="json")

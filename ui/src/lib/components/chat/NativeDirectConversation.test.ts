@@ -8,13 +8,13 @@ const state = writable<AuthState>({ status: 'anonymous', initialized: true, user
 const visibility = writable({ visible: true, focused: true });
 vi.mock('$lib/stores/auth', () => ({ auth: { subscribe: (...args: Parameters<typeof state.subscribe>) => state.subscribe(...args) } }));
 vi.mock('$lib/native/host', () => ({ postNative: mocks.send, isWorkspaceReplica: () => true, isNativeHost: () => true,
-  nativeVisibility: { subscribe: (...args: Parameters<typeof visibility.subscribe>) => visibility.subscribe(...args) } }));
+  nativeVisibility: { subscribe: (...args: Parameters<typeof visibility.subscribe>) => visibility.subscribe(...args) },
+  nativeComposerFocus: writable(null) }));
 vi.mock('$lib/api/client', () => ({ api: {
   agents: { detail: mocks.detail }, conversations: { resolve: mocks.resolve, markRead: mocks.read },
 }, asApiError: (error: Error) => error }));
-vi.mock('$lib/components/chat-v2/CompactConversationChat.svelte', () => import('./NativeDirectConversation.test-fixture.svelte'));
+vi.mock('$lib/components/chat-surface/ChatSurface.svelte', () => import('./NativeDirectConversation.test-fixture.svelte'));
 import NativeDirectConversation from './NativeDirectConversation.svelte';
-import { conversationWorkspace } from '$lib/dashboard/conversation-workspace';
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -25,14 +25,12 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-it('opens an unpinned agent through the canonical resolver without pinning; keeps a mounted chat', async () => {
-  const before = conversationWorkspace.snapshot();
+it('opens an agent through the canonical resolver; keeps a mounted chat', async () => {
   const view = render(NativeDirectConversation, { agentId: 'agent_fixture' });
   expect(await screen.findByTestId('compact-conversation')).toHaveTextContent('conv_existing');
   expect(mocks.resolve).toHaveBeenCalledExactlyOnceWith({ agent_id: 'agent_fixture', scope: 'agent_direct' });
   await view.rerender({ agentId: 'agent_fixture' });
   expect(mocks.resolve).toHaveBeenCalledTimes(1);
-  expect(conversationWorkspace.snapshot()).toEqual(before);
   expect(mocks.send).toHaveBeenCalledWith('panel-state', { agentId: 'agent_fixture', conversationId: 'conv_existing' });
 });
 it.each([{ disabled: true }, { is_system: true }])('does not resolve unavailable agents: %s', async (flags) => {

@@ -29,6 +29,9 @@
     };
   });
   $: selected = $state?.items.find(run => run.run_id === $state?.selected);
+  // A run's live state and actions come from the work store, read by the run's task; loaded only once there are runs.
+  let WorkAnchor: typeof import('$lib/components/work/WorkAnchor.svelte').default | null = null;
+  $: if ($state?.workOrigin && $state.items.length && !WorkAnchor) void import('$lib/components/work/WorkAnchor.svelte').then(module => { WorkAnchor = module.default; });
 </script>
 
 {#if context && $state}
@@ -88,7 +91,8 @@
               <span class="text-xs">{run.guest_label ? `Guest ${run.guest_label}` : run.triggered_by.replace(/^user:/, '')} · {run.surface}{run.share_id ? ` ${run.share_id.slice(-4)}` : ''}</span>
             {:else if column.key === 'time'}<span class="text-xs">{new Date(run.created_at).toLocaleString()}</span>
             {:else if column.key === 'status'}<StatusBadge status={run.status} />
-            {:else}<span class="flex flex-wrap items-center gap-2"><span class="text-xs">{run.error ?? run.outcome_summary ?? '—'}</span>{#if run.conversation_id}<ActionConversationLink conversationId={run.conversation_id} />{/if}</span>{/if}
+            {:else}<span class="flex flex-wrap items-center gap-2"><span class="text-xs">{run.error ?? run.outcome_summary ?? '—'}</span>{#if run.conversation_id}<ActionConversationLink conversationId={run.conversation_id} />{/if}</span>
+              {#if WorkAnchor && run.task_id}<svelte:component this={WorkAnchor} origin={$state.workOrigin} compact match={(work) => work.id === `task:${run.task_id}`} />{/if}{/if}
           {/snippet}
         </DataTable>
       {:else}<p class="text-sm text-muted">No action runs yet.</p>{/if}

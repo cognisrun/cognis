@@ -134,7 +134,7 @@ final class DownloadTests: XCTestCase {
         _ = try await host.web.callAsyncJavaScript("""
             window.webkit.messageHandlers.cognis.postMessage({
               version:1,generation:__cognisNative.generation,type:'snapshot',
-              payload:{epoch:2,authenticated:false,connection:'idle',pins:[],agents:[]}
+              payload:{epoch:2,authenticated:false,connection:'idle',agents:[],agentsReady:false}
             });
             return true;
             """, arguments: [:], in: nil, contentWorld: .page)
@@ -144,19 +144,14 @@ final class DownloadTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
     }
 
-    func testRailAndInactiveWindowsCannotStartDownloads() async throws {
+    func testInactiveWindowsCannotStartDownloads() async throws {
         var picks = 0
-        let (rail, railWindow, railRoot) = try await makeHost(surface: "rail") { _, _, reply in
-            picks += 1; reply(nil); return {}
-        }
-        defer { clean(rail, railWindow, railRoot) }
-        try await blob(rail)
         let (host, window, root) = try await makeHost { _, _, reply in picks += 1; reply(nil); return {} }
         defer { clean(host, window, root) }
         window.orderOut(nil)
         try await blob(host)
         // Barrier: await a later message from each originating web process.
-        for item in [rail, host] { _ = try await item.web.evaluateJavaScript("document.body.childElementCount") }
+        _ = try await host.web.evaluateJavaScript("document.body.childElementCount")
         XCTAssertEqual(picks, 0)
     }
 

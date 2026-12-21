@@ -224,7 +224,46 @@ export const linksReport = {
   ],
 };
 
+/** The app dashboard with another accent: each band palette has its own top colour. */
+const accented = (accent: string) => ({
+  ...kavaDashboard,
+  metadata: { ...kavaDashboard.metadata, viewer_identity: { label: 'Káva', icon: { name: 'activity', alt: 'Káva' }, accent } },
+});
+
+/** A long unpaged report with an accent: no app band, only the header wash. */
+const accentedReport = (accent: string, toc: boolean) => ({
+  type: 'report',
+  title: 'Quarterly notes',
+  metadata: { toc, viewer_identity: { label: 'Quarterly notes', accent } },
+  blocks: [
+    { type: 'hero', title: 'Quarterly notes', dek: 'A report with an accent and no app band.' },
+    ...Array.from({ length: 10 }, (_, index) => longSection('Notes', index + 1)),
+  ],
+});
+
 export const pagesFixtures = {
+  bandBlue: accented('#2563eb'), bandGreen: accented('#16a34a'), bandBrown: accented('#b45309'),
+  reportAccent: accentedReport('#2563eb', false), reportAccentToc: accentedReport('#16a34a', true),
+  reportPlain: { ...accentedReport('none', false), metadata: { toc: false } },
+  lamp: {
+    type: 'explainer', title: 'What makes a lamp brighter?',
+    blocks: [{
+      type: 'model', version: 1, title: 'Light the lamp',
+      parameters: { name: 'circuit', voltage: 6, resistance: 6 },
+      description: 'A six-volt battery powers a lamp.',
+      change_description: 'Raise the resistance to reduce the current.',
+    }],
+  },
+  harbour: {
+    type: 'pulse', title: 'Harbour morning',
+    metadata: { pulse_version: 3, pulse_variant: 'daily', thin_edition: true, edition_at: '2026-06-02T07:00:00Z' },
+    sources: [{ id: 'pier', title: 'Harbour Gazette', url: 'https://example.org/pier' }],
+    blocks: [{
+      type: 'card', variant: 'news', lead: true, title: 'The ferry returns to North Pier',
+      content: 'The first boat leaves at 07:30. Cyclists can board from the new ramp beside the market.',
+      outlet: 'Harbour Gazette', source_id: 'pier', href: 'https://example.org/pier',
+    }, { type: 'source_list' }],
+  },
   links: linksReport, testar: testarReport, coffee: coffeeLab, long: longReport, longNoToc: longReportNoToc,
   kava: kavaDashboard, kavaImage: kavaImageIcon, kavaPlain: kavaNoAccent,
   kavaLong: kavaLongTitle, kavaUnpaged, kavaHero, kavaLinked,

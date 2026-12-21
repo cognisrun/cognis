@@ -167,10 +167,13 @@ async def withdraw_version(request: Request, package_id: str, version: str) -> R
 
 @router.post("/packages/{package_id}/versions/{version}/export")
 async def export_version(request: Request, package_id: str, version: str) -> StoreExportResult:
-    """Write a visible release to a new artifact owned by the caller."""
+    """The source file of a visible release: the publisher's own source revision, or a
+    copy of the archive the caller owns. Importing it again is ``package_release``."""
     user = require_current_user(request)
     forbid_mutation_for_viewer(request)
-    artifact_id = await _call(_packages(request).store.export(user.email, package_id, version))
+    artifact_id, _version = await _call(
+        _packages(request).store.export(user.email, package_id, version)
+    )
     return StoreExportResult(artifact_id=artifact_id)
 
 

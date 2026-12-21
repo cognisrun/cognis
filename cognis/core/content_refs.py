@@ -296,6 +296,10 @@ async def authorize_deliverable_access(
     if not user_email or not deliverable_row_is_readable(deliverable):
         return None
     if deliverable.owner_email != user_email:
+        from cognis.core.packages.privacy import personal_setup
+
+        if await personal_setup(session, deliverable):
+            return None
         # Explicit document sharing is authoritative. Task/chat publication can
         # supply read-only provenance for outputs without a document project.
         task = (

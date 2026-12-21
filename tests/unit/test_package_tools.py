@@ -23,7 +23,15 @@ from cognis.runtime_context import RuntimeAccessContext
 from cognis.store.models import PackageConfigurationRow, PackagePlanRow, Schedule, WorkflowRow
 from cognis.tools import classification
 from tests.unit.journal_package_fixtures import build_legacy_journal
-from tests.unit.package_env import ATLAS, BROOK, OTHER, OWNER, VIEWER, package_env
+from tests.unit.package_env import (
+    ATLAS,
+    BROOK,
+    OTHER,
+    OWNER,
+    VIEWER,
+    as_before_apps_owned_their_resources,
+    package_env,
+)
 from tests.unit.test_journal_package import NEW_CONFIG, ledger_of, make_service, snapshot
 
 PACKAGE_TOOLS = {
@@ -32,11 +40,14 @@ PACKAGE_TOOLS = {
     "package_plan",
     "package_apply",
     "package_discard",
+    "package_status",
     "package_publish",
     "package_export",
     "package_install",
     "package_update",
     "package_uninstall",
+    "package_make_app",
+    "package_release",
 }
 OWNER_CHAT = SimpleNamespace(runtime_metadata={"agent_creation_origin": "owner_delegated"})
 TASK_STEP = SimpleNamespace(runtime_metadata={"agent_creation_origin": "agent_composed"})
@@ -121,7 +132,7 @@ async def test_tools_act_for_the_runtime_user(tmp_path: Path) -> None:
         handlers = tools_for(service, agent=BROOK)
 
         listed = await handlers["package_list"]({}, None)
-        assert [item["id"] for item in listed["packages"]] == ["cognis.journal"]
+        assert [item["id"] for item in listed["packages"]] == ["cognis.journal", "cognis.my-day"]
         detail = await handlers["package_get"]({"package_id": "cognis.journal"}, None)
         assert "collector" in detail["config_schema"]["properties"]
         assert detail["agent_brief"].startswith("# Setting up the Journal")
@@ -366,12 +377,13 @@ async def test_a_workflow_edit_in_the_same_apply_takes_its_schedules_approval_as
             item.resource_id for item in collect.resources if item.key == "workflow.collect"
         )
         # The person edited the collect workflow by hand; the plan restores it.
-        await update_user_workflow(
-            session_factory=env.factory,
-            workflow_id=workflow_id,
-            owner_email=OWNER,
-            payload={"description": "Edited by hand."},
-        )
+        with as_before_apps_owned_their_resources():
+            await update_user_workflow(
+                session_factory=env.factory,
+                workflow_id=workflow_id,
+                owner_email=OWNER,
+                payload={"description": "Edited by hand."},
+            )
         collector = {**adopted["config"]["collector"], "cron": "*/40 8-20 * * *"}
         changed = await plan_from_task_step(handlers, adopted, collector=collector)
         actions = {op["resource_key"]: op["action"] for op in changed["operations"]}
@@ -401,12 +413,13 @@ async def test_an_approval_restored_while_applying_is_not_taken_by_its_workflow_
         handlers, adopted, legacy = await adopted_from_a_task_step(env, service)
         brook = legacy.schedules[f"handler[{BROOK}]"]
         # The person edited the handler workflow by hand; the plan restores it.
-        await update_user_workflow(
-            session_factory=env.factory,
-            workflow_id=legacy.workflows["handler"],
-            owner_email=OWNER,
-            payload={"description": "Edited by hand."},
-        )
+        with as_before_apps_owned_their_resources():
+            await update_user_workflow(
+                session_factory=env.factory,
+                workflow_id=legacy.workflows["handler"],
+                owner_email=OWNER,
+                payload={"description": "Edited by hand."},
+            )
         later = [
             {**item, "cron": "15 9-17 * * 1-5"} if item["agent_id"] == BROOK else item
             for item in adopted["config"]["handlers"]
@@ -603,7 +616,9 @@ def agent_turn(kind: str, agent: str = ATLAS) -> Any:
         ),
         agent=SimpleNamespace(agent_id=agent, owner_email=OWNER, agent_type="primary"),
         conversation=SimpleNamespace(
-            conversation_id="conversation-1", context=ConversationContext(type="web")
+            conversation_id="conversation-1",
+            user_email=OWNER,
+            context=ConversationContext(type="web"),
         ),
         task_id="task-1" if step else None,
         step_run_id="step-run-1" if step else None,
@@ -715,6 +730,135 @@ async def through_the_runtime(
     return await router.execute(
         call, _session(), _agent(), runtime.tool_registry, runtime.executor_connection
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_managed_primary_applies_with_controller_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    from cognis.core.agent_loop import AgentLoop
+    from cognis.core.workflow_step_scope import continues_owner_chain
+    from cognis.store import queries
+    from cognis.store.models import DirectTurnRequestRow, ManagedConversationLink
+    from tests.unit.test_tool_router import _Guardrails
+
+    async with package_env(tmp_path, backend) as env:
+        service = await make_service(env)
+        child = agent_turn("owner_chat")
+        child.user_origin = None
+        child.conversation.conversation_id = "work"
+        child.conversation.context.type = "agent_work"
+        async with env.factory() as db:
+            await queries.create_conversation(
+                db, OWNER, BROOK, "web", conversation_id="conversation-1"
+            )
+            await queries.create_conversation(
+                db, OWNER, ATLAS, "agent_work", conversation_id="work"
+            )
+            link = ManagedConversationLink(
+                controller_conversation_id="conversation-1",
+                controller_agent_id=BROOK,
+                target_conversation_id="work",
+                target_agent_id=ATLAS,
+                user_email=OWNER,
+                kind="agent",
+            )
+            db.add(link)
+            await db.flush()
+            from cognis.core.trusted_evidence import serialize_evidence_origin
+
+            db.add(
+                DirectTurnRequestRow(
+                    turn_id="controller-turn",
+                    conversation_id="conversation-1",
+                    agent_id=BROOK,
+                    user_id=OWNER,
+                    idempotency_scope="test",
+                    idempotency_key="controller",
+                    admission_hash="x",
+                    payload_hash="x",
+                    status="completed",
+                    payload={
+                        "schema_version": 1,
+                        "content": "setup",
+                        "metadata": {
+                            "evidence_origin": serialize_evidence_origin(
+                                agent_turn("owner_chat", BROOK).user_origin
+                            )
+                        },
+                    },
+                )
+            )
+            for kind in ("agent", "unverified", "shared", "hook", "channel", "orphan"):
+                parent = agent_turn("owner_chat", BROOK)
+                parent.turn_id = "absent" if kind == "orphan" else "controller-turn"
+                if kind == "unverified":
+                    parent.conversation.context.type = "signal"
+                    parent.user_origin = None
+                elif kind == "shared":
+                    parent.agent.owner_email = OTHER
+                elif kind == "hook":
+                    parent.session.parent_session_id = "parent"
+                    parent.session.delegation_mode = "hook"
+                link.kind = "channel" if kind == "channel" else "agent"
+                stamp = AgentLoop.managed_owner_link(parent, link)
+                db.add(
+                    DirectTurnRequestRow(
+                        turn_id=kind,
+                        conversation_id="work",
+                        agent_id=ATLAS,
+                        user_id=OWNER,
+                        idempotency_scope="test",
+                        idempotency_key=kind,
+                        admission_hash="x",
+                        payload_hash="x",
+                        payload={
+                            "schema_version": 1,
+                            "content": "setup",
+                            "metadata": {"managed_owner_link": stamp},
+                        },
+                        status="completed",
+                    )
+                )
+            link.kind = "agent"
+            await db.commit()
+
+        async def admitted(turn_id: str) -> bool:
+            return await continues_owner_chain(
+                env.factory,
+                owner_email=OWNER,
+                conversation_id="work",
+                conversation_type="agent_work",
+                turn_id=turn_id,
+                follow_up=None,
+            )
+
+        for denied in ("unverified", "shared", "hook", "channel", "missing", "orphan"):
+            assert not await admitted(denied)
+        child.owner_chain = await admitted("agent")
+        async with agent_runtime(env, service, monkeypatch, ATLAS) as runtime:
+            guard = _Guardrails()
+            shown = await through_the_runtime(
+                runtime,
+                child,
+                guard,
+                "package_plan",
+                {"package_id": "cognis.journal", "action": "configure", "config": NEW_CONFIG},
+            )
+            assert not shown.is_error, shown.output
+            async with env.factory() as db:
+                (plan,) = (await db.scalars(sa.select(PackagePlanRow))).all()
+            applied = await through_the_runtime(
+                runtime,
+                child,
+                guard,
+                "package_apply",
+                {"plan_id": plan.plan_id, "plan_hash": plan.plan_hash},
+            )
+            assert not applied.is_error, applied.output
+            assert applied.metadata["evaluation"]["decision"] == "approve"
+        assert {row.creation_origin for row in await schedules(env)} == {"owner_delegated"}
 
 
 @pytest.mark.asyncio

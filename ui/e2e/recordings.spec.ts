@@ -330,10 +330,10 @@ for (const message of ['', 'List the decisions and who owns them.']) {
     await openRecording(page);
     await page.getByRole('button', { name: 'Start conversation' }).click();
     const dialog = page.getByRole('dialog', { name: 'Discuss this recording' });
-    await expect(dialog.getByRole('combobox', { name: /Primary agent/ })).toHaveValue('agent-stage39');
-    if (message) await dialog.getByLabel(/Message/).fill(message);
+    await expect(dialog.getByTestId('quick-chat-agent-name')).toBeVisible();
+    if (message) await dialog.getByTestId('quick-chat-input').fill(message);
     await page.screenshot({ path: test.info().outputPath(`recording-start-${message ? 'message' : 'draft'}-dialog.png`), fullPage: true });
-    await dialog.getByRole('button', { name: message ? 'Start and send' : 'Start conversation' }).click();
+    await dialog.getByTestId('quick-chat-send').click();
     await expect(page).toHaveURL(/\/chat\/conv-task-chat/);
     if (message) {
       await expect.poll(() => sent.length, { timeout: 15_000 }).toBe(1);

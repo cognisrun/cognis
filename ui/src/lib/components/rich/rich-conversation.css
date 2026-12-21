@@ -20,6 +20,11 @@
     display: grid; grid-template-columns: minmax(11rem, 14rem) minmax(0, 1fr); gap: 1.4rem; align-items: start;
   }
   &.hosted .rich-document.rich-inline-document.inline-toc-sidebar > .rich-body { padding: 0; }
+  /* In a workspace window the text keeps its padding beside docked Contents, so the window grows by exactly the
+     Contents track and gap and gives that width back when they close. */
+  &.hosted.in-window .rich-document.rich-inline-document.inline-toc-sidebar > .rich-body {
+    padding: clamp(0.85rem, 1.9vw, 1.2rem);
+  }
   & .rich-document.rich-inline-document.chat-toc-enabled {
     display: grid; grid-template-columns: minmax(0, 1fr) 2rem; gap: .5rem;
   }

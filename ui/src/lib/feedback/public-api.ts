@@ -1,6 +1,6 @@
 import type { CanonicalFeedbackText, FeedbackAnchor, FeedbackEntryVersion, FeedbackLocator, FeedbackSourceRef, FeedbackTextRequest, FeedbackThread, FeedbackThreadPage, ObservedCaptureCandidate, ResolvedFeedbackSource, ScopedCanonicalFeedbackText } from './types';
 import type { DocumentAudioClient } from '$lib/document-audio';
-import type { DocumentActionClient } from '$lib/components/rich/actions';
+import { actionRunsParams, type ActionRunsQuery, type DocumentActionClient } from '$lib/components/rich/actions';
 import type { DocumentChatClient } from '$lib/components/rich/document-chat';
 import type { DocumentDataClient } from '$lib/components/rich/live-data';
 
@@ -94,7 +94,7 @@ export class PublicFeedbackClient {
   content(): Promise<PublicFeedbackContent> { return this.request('source'); }
   data(): DocumentDataClient {
     return {
-      evaluate: (params, page) => this.request(`data?${new URLSearchParams({ params: JSON.stringify(params), ...(page ? { page } : {}), choices: 'shared' })}`),
+      evaluate: (params, page) => this.request(`data?${new URLSearchParams({ params: JSON.stringify(params), ...(page ? { page } : {}) })}`),
       details: () => this.request('details'),
       definition: () => this.request('definition'),
       customSource: artifactId => this.request(`custom-sources/${encodeURIComponent(artifactId)}`),
@@ -131,7 +131,7 @@ export class PublicFeedbackClient {
   }
   actions(): DocumentActionClient {
     return {
-      list: id => this.request(`action-runs?${new URLSearchParams({ deliverable_id: id })}`),
+      list: (id, query?: ActionRunsQuery) => this.request(`action-runs?${new URLSearchParams([['deliverable_id', id], ...actionRunsParams(query)])}`),
       run: (id, action, input) => this.request(`actions/${encodeURIComponent(action)}/runs?${new URLSearchParams({ deliverable_id: id })}`,
         { method: 'POST', body: JSON.stringify(input) }),
       upload: async (id, action, input, key, slot, file, progress) => {

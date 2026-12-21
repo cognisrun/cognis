@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from urllib.parse import quote
 
 import sqlalchemy as sa
@@ -15,9 +17,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.api.models import (
     DashboardIssue,
+    DashboardIssueKind,
     DashboardIssueResource,
     DashboardIssuesResponse,
     DashboardIssuesSummary,
+    DismissedNotice,
 )
 from cognis.core.packages.health import (
     configuration_health,
@@ -48,6 +52,8 @@ TOOL_OBSERVATION_STALE_AFTER = timedelta(minutes=10)
 EXECUTOR_OFFLINE_GRACE = timedelta(seconds=30)
 _SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
 _UNHEALTHY_RUNTIME_STATES = {"offline", "stale", "blocked", "error", "unavailable"}
+# Kinds this module produces; the page adds its own (provider health, first-run setup).
+_SERVER_KINDS = frozenset(get_args(DashboardIssueKind))
 
 
 @dataclass(frozen=True)
@@ -107,6 +113,8 @@ async def _app_issues(
         if not found or row.dismissed_health_token == incident_token(found):
             continue
         health = package_health(found)
+        approval = next((i for i in health.issues if i.code == "needs_owner_approval"), None)
+        url = f"/apps/{quote(row.configuration_id, safe='')}"
         more = len(health.issues) - 1
         issues.append(
             _issue(
@@ -116,9 +124,12 @@ async def _app_issues(
                     type="app", id=row.configuration_id, label=row.title
                 ),
                 title=row.title,
-                detail=health.issues[0].title + (f" and {more} more" if more else ""),
+                detail=approval.title
+                if approval
+                else health.issues[0].title + (f" and {more} more" if more else ""),
                 observed_at=_optional_utc(row.updated_at),
-                action_url=f"/apps/{quote(row.configuration_id, safe='')}",
+                action_url=f"{url}?approve=1" if approval else url,
+                action_label="Approve" if approval else "View",
                 dismiss_token=incident_token(found),
             )
         )
@@ -147,6 +158,49 @@ async def dismiss_app_issue(
     return "dismissed"
 
 
+_KEY_SUBJECT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$")
+
+
+def notice_key(issue: DashboardIssue) -> str:
+    """The key under which the person's dismissal of ``issue`` is stored.
+
+    An issue that carries an incident token (a schedule's failed run, an app's fault) is a new
+    notice with every incident, so the token is part of the key. An id the key cannot hold (a
+    provider id with odd characters) is replaced by a digest of it.
+    """
+    subject = (
+        issue.id
+        if _KEY_SUBJECT.fullmatch(issue.id)
+        else "h" + hashlib.sha256(issue.id.encode()).hexdigest()[:32]
+    )
+    if issue.dismiss_token:
+        subject = f"{subject}:{issue.dismiss_token[:16]}"
+    return f"{issue.kind}:{subject}"
+
+
+def notice_dismissed(issue: DashboardIssue, entry: DismissedNotice | None, now: datetime) -> bool:
+    """Whether ``entry`` still hides ``issue``: not snoozed past its time and not worse than dismissed."""
+    if entry is None or (entry.until is not None and _as_utc(entry.until) <= now):
+        return False
+    return _SEVERITY_ORDER[issue.severity] >= _SEVERITY_ORDER[entry.level]
+
+
+def stale_notice_keys(
+    dismissed: Mapping[str, DismissedNotice], current_keys: set[str], now: datetime
+) -> list[str]:
+    """Dismissals that no longer mean anything: a snooze that ran out, or a notice that went away.
+
+    A notice that is gone ended its incident, so it must show again if it comes back. Only keys of
+    kinds this module produces are judged against ``current_keys``; the page keeps the others.
+    """
+    return [
+        key
+        for key, entry in dismissed.items()
+        if (entry.until is not None and _as_utc(entry.until) <= now)
+        or (key.partition(":")[0] in _SERVER_KINDS and key not in current_keys)
+    ]
+
+
 async def collect_dashboard_issues(
     session: AsyncSession,
     *,
@@ -154,7 +208,15 @@ async def collect_dashboard_issues(
     now: datetime | None = None,
     candidate_limit: int | None = CANDIDATE_LIMIT,
     issue_limit: int | None = ISSUE_LIMIT,
+    dismissed: Mapping[str, DismissedNotice] | None = None,
+    stale_keys: list[str] | None = None,
 ) -> DashboardIssuesResponse:
+    """The person's current issues, without the notices in ``dismissed`` that still hide them.
+
+    ``stale_keys`` receives the dismissals that can be forgotten (see ``stale_notice_keys``);
+    it stays empty unless the read was complete.
+    """
+    dismissed = dismissed or {}
     generated_at = _as_utc(now or datetime.now(UTC))
     # PostgreSQL JSON is stored as text: casting serializes the entire catalog.
     # Inspect its type instead; empty arrays still represent an observation.
@@ -348,6 +410,22 @@ async def collect_dashboard_issues(
             )
 
     issues.sort(key=_issue_sort_key)
+    for issue in issues:
+        issue.notice_key = notice_key(issue)
+    sources_truncated = apps_truncated or any(
+        len(rows) == candidate_limit
+        for rows in (executor_rows, server_rows, oauth_rows, schedule_rows, provider_rows)
+    )
+    if stale_keys is not None and not sources_truncated:
+        # Only a complete read can say which notices are gone.
+        stale_keys.extend(
+            stale_notice_keys(dismissed, {notice_key(issue) for issue in issues}, generated_at)
+        )
+    issues = [
+        issue
+        for issue in issues
+        if not notice_dismissed(issue, dismissed.get(notice_key(issue)), generated_at)
+    ]
     total = len(issues)
     selected = issues[:issue_limit]
     return DashboardIssuesResponse(
@@ -358,12 +436,7 @@ async def collect_dashboard_issues(
             critical=sum(issue.severity == "critical" for issue in issues),
             warning=sum(issue.severity == "warning" for issue in issues),
             info=sum(issue.severity == "info" for issue in issues),
-            truncated=(issue_limit is not None and total > issue_limit)
-            or apps_truncated
-            or any(
-                len(rows) == candidate_limit
-                for rows in (executor_rows, server_rows, oauth_rows, schedule_rows, provider_rows)
-            ),
+            truncated=(issue_limit is not None and total > issue_limit) or sources_truncated,
         ),
     )
 

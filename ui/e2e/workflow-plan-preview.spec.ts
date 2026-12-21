@@ -24,6 +24,7 @@ for (const width of [1440, 390]) {
       timezone: 'UTC',
       agent_id: 'agent-stage39',
       workflow_id: workflow.workflow_id,
+      project_id: 'project-plan-preview',
       task_template: { title: 'Sample catalog health', description: 'Check the synthetic catalog health.' },
       enabled: true,
       next_fire_at: '2099-01-01T08:00:00Z',
@@ -36,8 +37,20 @@ for (const width of [1440, 390]) {
         ? schedule : [schedule],
     }));
     await page.route(`**/api/v1/workflows/${workflow.workflow_id}`, (route) => route.fulfill({ json: workflow }));
-    await page.goto('/');
-    await page.getByTestId(`dashboard-schedule-row-${schedule.schedule_id}`).click();
+    const project = {
+      project_id: 'project-plan-preview', name: 'Plan preview', description: null,
+      status: 'active', instructions: '', sources: [], workflow_ids: [],
+      agents: [], grants: [], caller_role: 'owner', is_readonly_for_caller: false,
+    };
+    await page.route('**/api/v1/projects/**', (route) => {
+      const path = new URL(route.request().url()).pathname;
+      const json = path.endsWith('/conversations/page') || path.endsWith('/tasks/page')
+        ? { items: [], cursor: null, has_more: false }
+        : path.endsWith('/agents') ? []
+          : path.endsWith('/activity') ? { deliverables: [], artifacts: [] } : project;
+      return route.fulfill({ json });
+    });
+    await page.goto(`/projects/${project.project_id}?view=schedule&item=${schedule.schedule_id}`);
     await page.getByTestId('dashboard-schedule-modal-tab-steps').click();
     const plan = page.getByTestId('dashboard-schedule-planned-steps');
     await expect(plan).toContainText('Notify only when unhealthy');

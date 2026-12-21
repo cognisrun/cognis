@@ -232,6 +232,24 @@ def test_global_route_serves_each_user_only_their_eligible_targets(monkeypatch, 
             json={**personal_only, "owner_scope": "global"},
         )
         assert rejected.status_code == 422
+        duplicate_target = {"provider_id": "shared", "model": "gpt-4o-mini", "priority": 0}
+        duplicate = client.post(
+            "/api/v1/inference-routes",
+            headers=admin,
+            json={"name": "twice", "targets": [duplicate_target, duplicate_target]},
+        )
+        assert duplicate.status_code == 422
+        assert duplicate.json()["error"]["message"] == (
+            "A route cannot contain duplicate provider/model targets"
+        )
+        out_of_range = client.post(
+            "/api/v1/inference-routes",
+            headers=admin,
+            json={"name": "x", "targets": [{**duplicate_target, "priority": 5000}]},
+        )
+        assert out_of_range.json()["error"]["message"] == (
+            "targets.0.priority: Input should be less than or equal to 1000"
+        )
         mixed = {
             "name": "mixed",
             "targets": [

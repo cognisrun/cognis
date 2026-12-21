@@ -93,6 +93,20 @@ Use action-specific buttons: **Send feedback**, **Start follow-up**, or **Reques
 
 A single submission has one destination. A multi-file code review can submit together. If selected sources have different producers, require one explicit common destination or split the submission; never silently fan out.
 
+### Rich follow-ups
+
+A revision may suggest up to four whole-document comments. A click explicitly
+saves and submits just that comment (`follow_request`, no composer content).
+Both fields are untrusted author text, never permission or a destination.
+Require an available producer conversation and normal feedback access; hide in
+other chats, older revisions, guest views and exports. Reject stale follow-ups
+rather than moving them to a newer revision. Recheck destination access at
+prepare, dispatch and admission. Chat stages `follow_up` separately from
+composer `included`; a manual inclusion can take over a saved comment by CAS.
+Standalone uses the producer destination and dispatch journal. On reload, match
+the reader's outbox or journal by revision and suggestion index before enabling
+a fresh send. Reconcile uncertain delivery by the original creation key.
+
 ### Chat context and the composer
 
 Feedback created inside a conversation stays in that conversation. This includes

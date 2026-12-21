@@ -10,6 +10,8 @@ import type {
   PackageConfigurationDetail,
   PackageConfigurationSummary,
   PackageDetail,
+  PackageMakeAppPreview,
+  PackageMakeAppResult,
   PackagePlan,
   PackagePlanResult,
   PackageSummary,
@@ -36,6 +38,8 @@ interface PackagesFixtures {
   >;
   adopt_input: Record<string, string>;
   adopt_selection: Record<string, string>;
+  /** "Make this an app" for a synthetic legacy app document: what it adopts, then the made app and its plan. */
+  make_app: { preview: PackageMakeAppPreview; result: PackageMakeAppResult };
 }
 
 const source = raw as unknown as PackagesFixtures;

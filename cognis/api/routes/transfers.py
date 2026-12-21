@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 
 from cognis.core.binary_transfers import BinaryTransferService, TransferRejected
 from cognis.transfers.models import TransferReceipt, UploadDescriptor, UploadRequest
@@ -22,6 +22,29 @@ def _service(request: Request) -> BinaryTransferService:
     if not isinstance(service, BinaryTransferService):
         raise RuntimeError("Binary transfer service is unavailable")
     return service
+
+
+@router.get("/sources/{ref}")
+async def download_sql_source(request: Request, ref: str) -> Response:
+    """Stream an exact revision under a live executor grant, never a public link."""
+    from cognis.api.routes.artifacts import _artifact_body_response
+
+    try:
+        row = await _service(request).sql_source(_token(request), ref)
+    except TransferRejected as exc:
+        raise HTTPException(403, str(exc)) from None
+    response = await _artifact_body_response(
+        request,
+        namespace=row.namespace,
+        object_id=row.object_id,
+        filename=row.filename,
+        mime_type=row.mime_type,
+        size_bytes=row.size_bytes,
+        mode="download",
+        raw=True,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @router.post("", response_model=UploadDescriptor)

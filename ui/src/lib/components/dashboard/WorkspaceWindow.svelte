@@ -9,7 +9,9 @@
   import X from 'lucide-svelte/icons/x';
   import { keepInViewport } from '$lib/actions/keep-in-viewport';
   import { workspaceWindowStatusLabel } from '$lib/dashboard/workspace-activity';
+  import { motionAllowed, playGenie } from '$lib/dashboard/window-motion';
   import DeliverableIcon from '$lib/components/DeliverableIcon.svelte';
+  import TopicIcon from '$lib/components/TopicIcon.svelte';
   import { provideHostedWindow } from '$lib/components/document/hosted-window';
 
   import {
@@ -31,6 +33,7 @@
     onToggleInspector,
     parkWhenMinimized = false,
     canPark = () => true,
+    topicIcon = undefined,
     children,
   } = $props<{
     window: WorkspaceWindowState;
@@ -46,16 +49,31 @@
     parkWhenMinimized?: boolean;
     /** Asked when the park delay ends; false keeps the body for another delay. */
     canPark?: () => boolean;
+    /** A topic chat's generated or chosen icon; undefined for windows that are not topic chats. */
+    topicIcon?: string | null;
     children: Snippet;
   }>();
 
   // A document window lends its title bar to the document's own controls.
   // A window's key, and with it its kind, never changes.
   const hostsDocument = untrack(() => window.kind === 'artifact' || window.kind === 'deliverable');
-  const hosted = hostsDocument ? provideHostedWindow() : null;
+  const hosted = hostsDocument ? provideHostedWindow(untrack(() => window.contentsOpen === true)) : null;
   const controlsSlot = hosted?.slot;
   const liveBadge = hosted?.badge;
   const openLive = hosted?.openLive;
+  // The reader's Contents choice is kept with the window, so a reload reopens them.
+  const contentsOpen = hosted?.contentsOpen;
+  $effect(() => {
+    if (!contentsOpen) return;
+    const open = $contentsOpen;
+    if (untrack(() => window.contentsOpen ?? false) !== open) manager.updateMetadata(window.key, { contentsOpen: open });
+  });
+  // The document's panels dock beside its text only when the window has room for them (see WorkspaceManager).
+  $effect(() => {
+    void window.rect;
+    void window.sidebar;
+    if (hosted) hosted.panelRoom.set(manager.sidePanelRoom(window.key));
+  });
   // Stale or failed data makes the closed panel's toggle the way to Live status, as the Details toggle does
   // elsewhere; once the panel is open the same toggle closes it, the badge staying on it.
   const opensLive = $derived(!!$liveBadge && !!$openLive && !inspectorExpanded);
@@ -119,9 +137,23 @@
 
   $effect(() => {
     if (current.minimized || current.focusRevision === seenFocusRevision) return;
+    const switched = seenFocusRevision !== 0;
     seenFocusRevision = current.focusRevision;
     queueMicrotask(() => panelElement?.focus({ preventScroll: true }));
+    if (switched) flashFocus();
   });
+
+  /** Closing fades and scales the window out; a hidden window, reduced motion or no animation support closes at once. */
+  function windowClose(node: Element): { duration: number; css?: (t: number) => string } {
+    if (current.minimized || !motionAllowed(node)) return { duration: 0 };
+    return { duration: 160, css: (t) => `opacity:${t};transform:scale(${0.94 + 0.06 * t})` };
+  }
+
+  /** A short highlight on the window that just took focus: an overlay's opacity, so it never repaints. */
+  function flashFocus(): void {
+    const flash = panelElement?.querySelector<HTMLElement>('.window-focus-flash');
+    if (flash && motionAllowed(flash)) flash.animate([{ opacity: 0.9 }, { opacity: 0 }], { duration: 360, easing: 'ease-out' });
+  }
 
   function recordEdit(event: Event): void {
     const field = event.target;
@@ -162,6 +194,8 @@
   $effect(() => {
     const minimized = current.minimized;
     if (minimized) {
+      // The window shrinks toward its dock tile while the plain minimize transition fades it out beneath.
+      if (minimizationInitialized && !previousMinimized && panelElement) playGenie(panelElement, current.rect, current.key, 'to');
       opening = false;
       restoring = false;
       if (restoreTimer) clearTimeout(restoreTimer);
@@ -173,6 +207,7 @@
       parked = false;
     }
     if (!minimized && minimizationInitialized && previousMinimized) {
+      if (panelElement) playGenie(panelElement, current.rect, current.key, 'from');
       restoring = true;
       if (restoreTimer) clearTimeout(restoreTimer);
       restoreTimer = setTimeout(() => {
@@ -185,6 +220,8 @@
   });
 
   onMount(() => {
+    // A new window grows out of the tile that stands for it.
+    if (panelElement && !current.minimized) playGenie(panelElement, current.rect, current.key, 'from');
     openingTimer = setTimeout(() => {
       opening = false;
       openingTimer = null;
@@ -328,6 +365,7 @@
   data-opening={opening}
   data-restoring={restoring}
   role="dialog"
+  out:windowClose|global
   style={`left:${displayedRect.x}px;top:${displayedRect.y}px;width:${displayedRect.width}px;height:${displayedRect.height}px;z-index:${70 + current.zOrder};pointer-events:${current.minimized ? 'none' : 'auto'};`}
   tabindex="-1"
   onpointerdown={() => manager.raise(current.key)}
@@ -336,9 +374,10 @@
     if (event.animationName === 'workspace-window-restore') restoring = false;
   }}
 >
+  <span class="window-focus-flash" aria-hidden="true"></span>
   <header
     role="presentation"
-    class="window-title-bar app-keyboard-stable-header relative z-20 flex min-h-[40px] shrink-0 select-none items-center gap-1.5 border-b border-separator bg-chrome/95 material-chrome px-2.5"
+    class="window-title-bar app-keyboard-stable-header relative z-20 flex min-h-[40px] shrink-0 select-none items-center gap-1.5 border-b border-separator bg-chrome px-2.5"
     data-testid={`workspace-window-drag-${current.key}`}
     style="touch-action:none"
     onpointerdown={(event) => startInteraction(event, 'move')}
@@ -352,6 +391,8 @@
           {#snippet fallback()}<FileText class="h-3.5 w-3.5 text-muted" aria-hidden="true" />{/snippet}
         </DeliverableIcon>
       </span>
+    {:else if topicIcon !== undefined}
+      <TopicIcon icon={topicIcon} title={current.title} />
     {/if}
     <div class="min-w-0 flex-1">
       <h2 class="truncate text-sm font-semibold text-strong">{current.title}</h2>
@@ -380,6 +421,7 @@
       class:window-document-optional={hostsDocument}
       class={`grid shrink-0 place-items-center rounded-lg text-secondary hover:bg-raised hover:text-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${largeControls ? 'h-[40px] w-[40px]' : 'h-8 w-8'}`}
       data-testid={`workspace-window-external-${current.key}`}
+      data-full-page
       href={current.canonicalHref}
       title="Open full page"
     ><ExternalLink class="h-4 w-4" /></a>
@@ -398,6 +440,7 @@
           <a
             class="window-narrow-only block w-full rounded-lg px-3 py-2 text-left text-sm text-foreground hover:bg-raised"
             data-testid={`workspace-window-external-menu-${current.key}`}
+            data-full-page
             href={current.canonicalHref}
             role="menuitem"
           >Open full page</a>
@@ -479,6 +522,11 @@
     .window-narrow-only { display: block; }
   }
 
+  .window-focus-flash {
+    position: absolute; inset: 0; z-index: 30; border-radius: inherit; pointer-events: none; opacity: 0;
+    box-shadow: inset 0 0 0 2px rgb(var(--color-accent));
+  }
+
   .workspace-window {
     opacity: 1;
     transform: translateY(0) scale(1);
@@ -513,6 +561,13 @@
     transform: translateY(28px) scale(0.84);
     visibility: hidden;
     transition-delay: 0s, 0s, 0s, 0s, 0s, 0s, 0s, 0s, 220ms;
+  }
+
+  /* A minimized window is hidden, not unmounted: its spinners and rings would keep running for no one. */
+  .workspace-window[data-minimized='true'] :global(*),
+  .workspace-window[data-minimized='true'] :global(*::before),
+  .workspace-window[data-minimized='true'] :global(*::after) {
+    animation-play-state: paused !important;
   }
 
   .workspace-window[data-restoring='true'] {

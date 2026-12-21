@@ -17,7 +17,7 @@ from cognis.rendering.deliverables import (
 from cognis.rendering.render_worker import RenderWorkerError, run_render_worker
 from cognis.rendering.rich_visuals import MediaReference, MediaResolver, ResolvedMedia
 
-PREVIEW_POLICY = "rich-preview-v4-first4-1280x1800-6MiB"
+PREVIEW_POLICY = "rich-preview-v7-first4-1280x1800-6MiB"
 PREVIEW_MAX_PAGES = 4
 PREVIEW_MAX_WIDTH = 1280
 PREVIEW_MAX_HEIGHT = 1800
@@ -112,9 +112,12 @@ async def prepare_deliverable_html(
         require_all=require_all,
         embedded=embedded,
     )
+    from cognis.rendering.rich_math import prepare
+
     return await asyncio.to_thread(
         render_standalone_html,
         row,
+        math_page=await prepare(row),
         media_resolver=resolver,
         render_target="pdf",
         page_media_resolver=page_media_resolver,

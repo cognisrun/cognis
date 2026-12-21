@@ -169,6 +169,33 @@ describe('transactional profile authority', () => {
     }, 6_000);
   }
 
+  it('renews a lease lost with storage only for the same account, server and login', async () => {
+    const f = fixture(), a = f.create(), b = f.create();
+    await a.initialize(); await a.verified('one@coordination.invalid');
+    const pending = a.capture();
+    const lost = vi.spyOn(f.indexedDB, 'open').mockImplementation(() => {
+      throw new DOMException('Connection to Indexed Database server lost.', 'UnknownError');
+    });
+    await expect(pending.validate()).rejects.toThrow(CoordinationUnavailableError);
+    // Fail closed until the account is verified again.
+    expect(pending.signal.aborted).toBe(true);
+    expect(() => a.renew(pending)).toThrow(StaleDocumentError);
+    lost.mockRestore();
+    await a.initialize(); await a.verified('one@coordination.invalid');
+    const renewed = a.renew(pending);
+    await renewed.validate();
+    expect(renewed.owner).toBe(pending.owner);
+    expect(renewed.epoch).toBe(pending.epoch);
+
+    // Another login in a sibling document is a different identity: the old work stays cancelled.
+    await b.beginLogin(); await b.verified('two@coordination.invalid');
+    await a.initialize();
+    expect(() => a.renew(pending)).toThrow(StaleDocumentError);
+    await a.verified('two@coordination.invalid');
+    expect(() => a.renew(pending)).toThrow(StaleDocumentError);
+    a.dispose(); b.dispose();
+  });
+
   it('validates authority after acquiring a lock, with no nested metadata lock', async () => {
     const f = fixture(), a = f.create(), b = f.create();
     await a.initialize(); await a.verified('one@coordination.invalid');

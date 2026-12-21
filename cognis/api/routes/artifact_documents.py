@@ -98,8 +98,8 @@ def _author(request: Request) -> str:
 
 def _error(exc: Exception) -> Any:
     if isinstance(exc, ArtifactRevisionError):
-        status = 409 if "latest" in exc.code else 400
-        return api_exception(status, exc.code, str(exc))
+        status = 409 if "latest" in exc.code or exc.details else 400
+        return api_exception(status, exc.code, str(exc), details=exc.details or None)
     if isinstance(exc, LookupError):
         return api_exception(404, "not_found", "Document not found")
     return api_exception(400, "validation_error", str(exc))

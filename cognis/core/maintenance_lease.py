@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
 import uuid
 from collections.abc import Awaitable, Callable
 
@@ -28,7 +29,8 @@ async def run_periodic_maintenance(
     A lease cannot fence an already-issued storage request. Cleanup operations
     must remain idempotent and must never delete objects still attachable.
     """
-    owner_id = uuid.uuid4().hex
+    # The host name (the pod name on Kubernetes) tells operators which process runs it.
+    owner_id = f"{socket.gethostname()}:{uuid.uuid4().hex}"
 
     async def passes() -> None:
         while not stop.is_set():

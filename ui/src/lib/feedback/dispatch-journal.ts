@@ -63,12 +63,21 @@ export class FeedbackDispatchJournal {
     });
   }
   clearAccepted(creationKey: string): Promise<void> {
+    return this.clear(creationKey, 'accepted');
+  }
+  clearFailedFollowUp(creationKey: string): Promise<void> {
+    if (!creationKey.startsWith('rich:')) throw new Error('Expected a follow-up.');
+    return this.clear(creationKey, 'failed');
+  }
+  private clear(creationKey: string, outcome: 'accepted' | 'failed'): Promise<void> {
     return this.enqueue(async () => {
       await this.lease.validate();
       const value = await this.read();
       if (!value || value.creation_key !== creationKey) throw new Error('The reviewed request changed. Reopen its receipt before starting another review.');
-      if (value.receipt?.delivery !== 'accepted' || value.receipt.creation_key !== value.creation_key
-        || value.receipt.manifest_hash !== value.preflight.manifest_hash) throw new Error('Resolve delivery before starting another feedback request.');
+      const resolved = outcome === 'accepted' ? value.receipt?.delivery === 'accepted'
+        : !value.receipt || value.receipt.delivery === 'rejected';
+      if (!resolved || (value.receipt && (value.receipt.creation_key !== value.creation_key
+        || value.receipt.manifest_hash !== value.preflight.manifest_hash))) throw new Error('Resolve delivery before starting another feedback request.');
       await this.drafts.removeIfValue(await this.key, JSON.stringify(value));
       this.lease.assertCurrent();
       if (await this.read()) throw new Error('Feedback delivery changed in another window. Check the saved send before starting another review.');

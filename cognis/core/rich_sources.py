@@ -7,7 +7,7 @@ from typing import Any
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from cognis.core.artifact_access import artifact_authorized_for_conversation
+from cognis.core.artifact_access import artifacts_authorized_for_conversation
 from cognis.models.deliverable import RichPayloadValidationError
 from cognis.store.models import ArtifactRecordRow
 
@@ -49,9 +49,15 @@ async def resolve_sources(
             )
             .label("rank"),
         )
+        # The same rows as ``coalesce(lineage_id, artifact_id) IN lineages``, in a form the
+        # lineage index and the primary key serve; the coalesce scans the whole table.
         .where(
-            sa.func.coalesce(ArtifactRecordRow.lineage_id, ArtifactRecordRow.artifact_id).in_(
-                lineages
+            sa.or_(
+                ArtifactRecordRow.lineage_id.in_(lineages),
+                sa.and_(
+                    ArtifactRecordRow.lineage_id.is_(None),
+                    ArtifactRecordRow.artifact_id.in_(lineages),
+                ),
             )
         )
         .subquery()
@@ -72,23 +78,26 @@ async def resolve_sources(
     ).all()
     by_id = {r.artifact_id: r for r, _ in rows}
     heads = {r.lineage_id or r.artifact_id: r for r, is_head in rows if is_head}
-    result: dict[str, ArtifactRecordRow] = {}
+    chosen: dict[str, ArtifactRecordRow] = {}
     for name, declaration in declarations.items():
         base = declared.get(declaration["artifact"])
         lineage = (base.lineage_id or base.artifact_id) if base else declaration["artifact"]
         row = by_id.get(declaration["pinned"]) if declaration.get("pinned") else heads.get(lineage)
-        authorized = (
-            row is not None
-            and (row.lineage_id or row.artifact_id) == lineage
-            and await artifact_authorized_for_conversation(
-                session,
-                artifact=row,
-                owner_email=owner_email,
-                conversation_id=conversation_id,
-                agent_id=agent_id,
-            )
-        )
-        if not authorized or row is None:
+        if row is not None and (row.lineage_id or row.artifact_id) == lineage:
+            chosen[name] = row
+    # One authorization for every source: a missing, mismatched or forbidden source is
+    # the same error, and the first one in declaration order names itself.
+    allowed = await artifacts_authorized_for_conversation(
+        session,
+        artifacts=list(chosen.values()),
+        owner_email=owner_email,
+        conversation_id=conversation_id,
+        agent_id=agent_id,
+    )
+    result: dict[str, ArtifactRecordRow] = {}
+    for name in declarations:
+        row = chosen.get(name)
+        if row is None or row.artifact_id not in allowed:
             raise RichPayloadValidationError(
                 reason="rich_source_unavailable",
                 path=f"$.data_sources.{name}",

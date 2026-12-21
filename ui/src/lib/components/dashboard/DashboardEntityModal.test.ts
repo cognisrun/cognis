@@ -35,9 +35,14 @@ vi.mock('$lib/stores/auth', async () => {
     auth: { ...store, getSnapshot: () => get(store) }
   };
 });
-vi.mock('./ConversationModalWorkspace.svelte', async () => (
-  import('./ConversationModalWorkspace.test-fixture.svelte')
-));
+vi.mock('$lib/components/chat-surface/ChatSurface.svelte', async () => {
+  const [{ realSurface }, actual] = await Promise.all([
+    import('./conversation-workspace-fixture-state'),
+    vi.importActual<{ default: never }>('$lib/components/chat-surface/ChatSurface.svelte'),
+  ]);
+  realSurface.component = actual.default;
+  return import('./DashboardEntityModal.chat-surface-test-fixture.svelte');
+});
 vi.mock('$lib/components/chat-v2/ScopedChatV2Timeline.svelte', async () => (
   import('./DelegateTimeline.test-fixture.svelte')
 ));
@@ -51,6 +56,11 @@ vi.mock('$lib/api/client', () => ({
       stepResponse: vi.fn()
     },
     conversations: { detail: conversationDetail, sessions: vi.fn().mockResolvedValue([]) },
+    // A delegate outside the loaded work tree opens under its owning conversation, read from its session.
+    sessions: { detail: vi.fn(async (sessionId: string) => ({
+      session_id: sessionId, conversation_id: 'conversation-prepare', agent_id: 'riker', status: 'completed',
+      delegation_mode: 'delegate', delegation_task: 'Delegate',
+    })) },
     deliverables: { getForStepRun: vi.fn(), get: getDeliverable },
     notifications: { list: vi.fn().mockResolvedValue([]), resolve: vi.fn() }
   },
@@ -457,7 +467,7 @@ describe('DashboardEntityModal', () => {
     expect(workspace).toHaveAttribute('data-inspector-control-in-header', 'true');
     expect(screen.queryByTestId('conversation-mobile-inspector-control')).not.toBeInTheDocument();
     const inspectorButton = screen.getByTestId('dashboard-entity-modal-inspector');
-    await fireEvent.click(inspectorButton);
+    // The inspector starts collapsed.
     expect(workspace).toHaveAttribute('data-inspector-open', 'false');
     expect(inspectorButton).toHaveAttribute('aria-expanded', 'false');
     await fireEvent.click(inspectorButton);
@@ -499,7 +509,6 @@ describe('DashboardEntityModal', () => {
     }));
     await screen.findByText('Updated title');
     expect(screen.getByTestId('conversation-modal-workspace')).toBe(workspace);
-    expect(screen.getByTestId('workspace-session')).toHaveTextContent('session-2');
     expect(screen.getByTestId('workspace-inspector-tab')).toHaveValue('session');
     expect(conversationWorkspaceSubscriptionCount()).toBe(1);
 

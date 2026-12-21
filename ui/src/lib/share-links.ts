@@ -3,6 +3,9 @@ export function documentLink(id: string): string {
   return `/d/${encodeURIComponent(id)}`;
 }
 
+/** Query marker on an app's launch link: the document it opens belongs to Apps. */
+export const APP_LAUNCH_MARKER = { name: 'from', value: 'apps' } as const;
+
 // Links created before short tokens carry `<share id>.<secret>` and still open at /feedback.
 const SHORT_TOKEN = /^[0-9A-Za-z]{22}$/;
 

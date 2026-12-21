@@ -373,11 +373,14 @@ linked_tool_ids:
   - builtin:package_plan
   - builtin:package_apply
   - builtin:package_discard
+  - builtin:package_status
   - builtin:package_publish
   - builtin:package_export
   - builtin:package_install
   - builtin:package_update
   - builtin:package_uninstall
+  - builtin:package_make_app
+  - builtin:package_release
 ---
 
 Use this skill to set up, change, remove or check a Cognis package, an app such
@@ -402,6 +405,9 @@ skill holds the mechanics.
    When adopting, any revision ID of a document works as an input. In the
    plan, `unchanged` counts operations already managed and as wanted; `adopted`
    counts existing objects already as wanted that applying only starts to manage.
+   If `needs_owner_approval` lists schedules, ask the person to approve the app
+   in Cognis (Your apps → Approve → review → Apply). Do not promise scheduled
+   runs until the app's health confirms approval.
 4. Discard a plan that is no longer wanted with `package_discard` (a plan that
    had expired comes back with status `expired`). An expired
    plan, or `plan_stale` (the plan went stale or was computed for another kind of
@@ -479,12 +485,100 @@ Later releases and removal:
 - `package_uninstall` removes the user's copy or an audience they manage. It
   returns `in_use` while a setup needs it: remove those setups first with
   `package_plan` action `remove`.
-- `package_export` writes a release the user can see to a new artifact (it
-  returns its `artifact_id`), to read it or publish a changed copy as a new
-  version. The user changes visibility and withdraws versions in the Store.
+- A removal keeps the app's documents and data unless the user asked to delete
+  them too: then plan it with `trash_data: true`. The plan moves them to Trash
+  (restorable there) and lists as kept, with the reason, what something outside
+  the app uses or other people share.
+
+What belongs to an installed app:
+
+- While a setup is installed, its documents, data files, workflows and
+  schedules belong to the app, created or adopted. Deleting them, a new revision
+  of its documents, CREATE, ALTER or DROP on its data through `data_sql`, and
+  editing or deleting its workflows and schedules return
+  `resource_owned_by_app` with `app` and `configuration_id`. Change the app
+  instead (its next version, below, or its settings) or uninstall it; do not
+  work around it.
+- Writing rows (`data_sql` INSERT, UPDATE, DELETE), document actions,
+  turning an app's schedule on or off with `manage_schedules`, and the app's own
+  tools keeping derived values current (Journal's `journal_add_check`) stay
+  allowed.
+- Restoring one item the app moved to Trash brings back only that item; restore
+  its data too when it needs it.
+- `package_export` returns the source of a release the user can see as a file
+  (`artifact_id`, `version`; the newest unless `version` is given): for the
+  user's own app the app's source file itself. The user changes visibility and
+  withdraws versions in the Store.
 - `version_exists`, `version_in_use`, `in_use`, `skill_id_taken` and
   `tasks_running` are real refusals: report them and what the user can do, do
   not retry.
+
+Make an app from a document:
+
+- An app is always a package setup. `package_make_app` turns one of the user's
+  own Rich documents into a personal app (an owner-only `local.*` release) that
+  adopts the document, the data files its live data reads and the workflows and
+  schedules found to keep them current, exactly as they are: same IDs, links,
+  grants and schedules. Nothing is copied, changed or deleted, and removing the
+  app later only lets them go. The app's source keeps the document's payload as
+  its template (`documents/<slug>.rich.json`), how its later versions change it.
+- First call it with `preview=true` (it writes nothing). Tell the user its
+  `summary`. `optional` lists workflows and schedules that only mention the
+  data; decide from each `reason` and name the ones that keep the data current
+  in `include` (leave the others out; when unsure, ask). `exclude` drops a found
+  one. `left_out` says what cannot be adopted (another person's, another
+  project's, already in another app) and why.
+- Without `preview` it writes the app's package source to a file the user owns,
+  publishes the release, gets it for the user and returns `adopts`, `plan_id`,
+  `plan_hash` and the `review` link. Only in the user's own chat when they asked
+  for it (`consent_required` otherwise). Apply with `package_apply` as above, or
+  give the user the `review` link. Calling it again for the same document makes
+  the app's next version from the same source file.
+- To uninstall: `package_plan` action `remove` and `package_apply`; then
+  `package_uninstall`. The adopted objects stay exactly as they are, unless the
+  user asked to delete the app's data too (`trash_data: true`).
+- `document_not_found`, `adopt_invalid`, `adopt_unsupported`, `already_an_app`
+  and `forbidden` are real refusals: report them, do not retry.
+
+Change the user's own app (one source, every change a new version):
+
+- An app the user made has one source: its package directory
+  as a `.cognispkg` file the user owns, whose revisions are the app's versions.
+  Work on it in place, or `package_export` it, edit it anywhere and import it.
+- `package_release` (`package_id`, and `files` written over the current source
+  or `source_artifact_id` with the whole archive) validates the source, saves it
+  as the next revision, publishes the next version (the next patch unless
+  `version` is given) and returns a plan per setup. It never applies: show the
+  user each plan and apply only when they ask. `validation_failed` lists each
+  problem with its file: fix them and release again (nothing was written).
+- `package_publish` of a file from outside the app's source is refused
+  (`source_elsewhere`): release it with `package_release` instead.
+  `source_in_trash` means the app's source file is in Trash: the user restores
+  it first.
+
+Change a document of the user's app (never publish a revision of it directly):
+
+1. `package_export` the app (`package_id`) and read its manifest. The adopted
+   document's resource (`"adopt": "dlv_..."`) names its `template`, e.g.
+   `documents/<slug>.rich.json`: the document's payload as the app keeps it.
+2. Edit only what should change in that file.
+3. `package_release` with `files` holding the changed file (and a changelog
+   line). It returns a plan per setup: the document's operation is an
+   `update` of the same document (the next revision, same ID, links and data)
+   with a `diff` of exactly what changes. Check the diff, show it to the user;
+   apply only when they ask.
+4. `detail: changed_locally` and a warning mean the document changed outside
+   the app since the app last wrote it: applying replaces those changes (they
+   stay in its history). Say so before the user applies. A document that has a
+   `chat` can't be changed this way yet: report it.
+
+Apps made before documents had templates have no `template` yet. Migrate once:
+export, add `documents/<slug>.rich.json` with the document's current payload
+(read the document; leave out `media_manifest`, keep media named by `key`), add
+`"template": "documents/<slug>.rich.json"` to the adopted document's resource
+and release. The plan's document operation must be `noop` (the template equals
+the document); then change it as above. You can also put the change into the
+first template: the diff is then against the live document.
 
 Apps from Cognis Store:
 
@@ -663,20 +757,28 @@ than memory. When `web_research` is exposed (Tavily backends), it gives a
 turnkey multi-source report; otherwise follow this recipe. Never call
 `web_research` when it is not in your tool list.
 
-Plan for useful visuals alongside factual research: for example, find the
-specific film posters or product photos that help identify or compare items,
-or evidence for a diagram explaining relationships or a process. Search for
-media when appropriate, verify that it depicts the correct subject, and retain
-its source and usable artifact reference for the author. Do not invent URLs or
-substitute generic imagery. Omit visuals when they add no value or cannot be
-verified.
+Gather visuals alongside facts from the first search, before choosing a layout.
+Find photos for each candidate or sources for an explanatory diagram. Verify
+the subject and retain sources and usable artifact references. Ask delegated
+researchers to return image URLs per candidate; do the same when delegated.
+Omit unverifiable or decorative images. Never invent URLs.
+
+Follow the assigned output contract and explicit format requests. In chat,
+start a Rich comparison or interactive explanation in the first round when
+seeing or trying something helps this reader understand or decide, even with
+a clear winner. Keep quick facts and discussion inline. Revise the same
+document only when the findings or presentation change, not for questions alone.
 
 1. Run `web_search` with two or three phrasings of the question and combine the
    results.
 2. Pick three to seven varied sources, preferring primary ones such as official
    docs, specifications, vendors, and regulators over aggregators.
 3. Fetch them in parallel with `web_fetch`. It also stores PDFs, images, and
-   other files as artifacts; PDFs return their extracted text.
+   other files as artifacts; PDFs return their extracted text. For news use
+   include_media="metadata"; record canonical URL, full outlet, published time
+   with offset (not crawl or update time) and a relevant article photo. Inspect
+   og:image via artifact_read, retain the materialized ID and article URL.
+   Deduplicate syndicated copies; skip logos, stock art and generated pictures.
 4. Backends and browser fallback come from system settings. If `web_fetch`
    reports that both the primary fetch and the browser fallback failed, pick
    another source or ask the user instead of retrying, and do not bypass it with
@@ -690,6 +792,83 @@ verified.
 
 Lead with the direct answer, support it by source, end with a `## Sources` list
 of `[title](url)` links, and give a confidence level when the question allows.
+""",
+    },
+    "cognis-explainer": {
+        "skill_id": "cognis-explainer",
+        "content": """---
+name: Cognis Explainer
+description: Teach a concept at the reader's level with an interactive model and a self-check.
+tags: [cognis, teaching, explainer]
+linked_tool_ids:
+  - builtin:describe_tool
+  - builtin:validate_tool_call
+  - builtin:write_deliverable
+---
+# Teach one idea
+
+Choose the language of the reader (cs or en), not necessarily the requester.
+Use prior knowledge, not age alone. For an unspecified adult use lower_secondary
+concepts in adult language. Ask only if the answer changes the lesson materially.
+
+- preschool: read aloud, 4–7 words at a time. Show one movement. One spoken
+  choice with an adult. Use simple mode.
+- elementary: one new term, familiar object, short sentences. Predict, tap,
+  explain. Counts or equal parts; one or two questions.
+- lower_secondary: define terms, explain cause, say where the analogy breaks.
+  Two or three questions, including a new situation. No formulas at these first three levels.
+- high_school: connect mechanism to a worked case. Define symbols and units.
+  Two to four checks including application.
+- university: state prerequisites and assumptions. Derive a result, cite the
+  relevant section, test a limiting case. Three to five checks.
+- expert: contrast models, evidence, uncertainty and failure conditions.
+  Three to six diagnostic questions. Use math only when it earns its place.
+
+Describe write_deliverable operation rich:explainer. Use its six blocks in order:
+1. markdown: open with a prediction in one or two sentences.
+2. model version 1: prefer a native model below, circuit, fractions (circle or bar) or process.
+   - water_cycle: route river or groundwater. Follow heating, cooling, rain and return.
+   - angle: integer degrees 0–180 and length 3–6. Compare opening with a right angle.
+   - cell: kind plant (leaf) or animal. Explore numbered parts and their functions.
+     All three accept simple:true for younger readers.
+   - particles: state solid/liquid/gas, heated boolean. Compare spacing and motion
+     of the same 24 particles. Schematic only, heating does not choose the phase.
+   - lever: integer force 1–8 N at distance 1–4 m on the right against 4 N at
+     2 m on the left. Ask how a smaller force can balance the load. Both support simple:true.
+   - orbit: compare circular orbits. Integer radius 2–4 AU, mass 1–4 solar masses.
+     Change one parameter at a time. Not a model of black holes or escape.
+   - waves: transverse rope wave at 4 m/s. Integer amplitude 10–50 cm,
+     frequency 1–4 Hz. Contrast the bead with a travelling crest.
+   Both support simple: true for beginners. State what stays fixed.
+   Give description (initial state) and change_description (control and result).
+   Make the prediction possible without sight. Never describe a schematic as a simulation.
+   The model must show the key relationship. For a changing quantity, use
+   motion or add a chart block immediately after the model, not just stepper text.
+   For main equations use math: true and put $$ on separate lines around each equation.
+   Only if no model fits, use generic rich with a sandboxed custom block, an
+   equivalent text walkthrough and native quiz. Do not pass custom code as model options.
+3. steps.items: 2–6 title/content pairs explaining why, not just how to tap.
+4. markdown role example or analogy: work a different case.
+5. quiz: use native grading and solution.explanation, not scripted scoring.
+   Check distractors and keys. Do not reveal the answer in the question.
+6. section.blocks: markdown with 1–3 next topics, then source_list. Supply
+   verified root sources with title and HTTPS url. Check facts and calculations.
+
+Examples:
+cs · elementary: „Co se stane, když rozpojíš obvod?“ Use a closed simple
+circuit. „Drát spojuje baterii se žárovkou a vede zpátky. Vypínač udělá
+mezeru a žárovka zhasne.“ Ask about a loose wire elsewhere in the loop.
+en · high_school: “Which part of a plant supplies the oxygen we breathe?”
+Use process nodes for splitting water and fixing carbon. Compare oxygen
+labels in water versus carbon dioxide. Ask which label appears in released gas.
+
+Use root follow_ups as suggested reader comments, never authorization. Localize:
+Explain more simply / Ještě jednodušeji → use a concrete analogy one level down.
+Go deeper / Více do hloubky → add one mechanism or assumption.
+Test me / Vyzkoušej mě → ask a fresh question and wait for an answer.
+Another example / Jiný příklad → apply the idea in a different setting.
+Use label and comment for each. Validate the complete draft, repair named
+paths, then publish once. Keep the existing document when revising.
 """,
     },
     "cognis-pulse-deliverable": {
@@ -710,7 +889,13 @@ linked_tool_ids:
 Use this skill when the requested artifact is a Pulse presentation.
 
 1. Call `describe_tool` for `write_deliverable` and select the `rich:pulse`
-   operation. New writes use `cognis.rich.pulse.v2` with
+   operation. For daily briefings use `cognis.rich.pulse.v3`, type pulse,
+   metadata.pulse_variant=daily and pulse_version=3. Follow the Rich briefing
+   recipe. Put a focus callout with deadline HH:mm and short verb-led day_agenda
+   first when action is needed. No invented tasks or monitoring. On schedules
+   publish one edition per run; the platform continues the same document.
+   Review a rendered draft including phone and print. The following skeleton
+   and rules 2–5 apply only to existing `cognis.rich.pulse.v2` schedules with
    `metadata.pulse_version=2`. Never infer the grammar from an earlier Pulse.
 2. Copy the returned v2 skeleton for the requested variant, set `action` to
    `rich:pulse`, and replace the sample values while keeping the required block
@@ -767,19 +952,28 @@ linked_tool_ids:
 Use this skill to compose a generic Rich deliverable. Compose for the reader
 and the content: one clear focal point, real hierarchy, and prose kept as prose.
 
-Keep debugging results, investigations with a clear answer, bug fixes, and
-implementation status inline by default: short cause, evidence, fix, remaining
-checks. Choose Rich for requested reports or documents, substantial designs or
-plans, research or comparisons meant to be revisited, and durable handoffs.
+Follow task and workflow contracts and explicit format requests first. When
+seeing or trying something helps this reader understand or decide, start Rich
+in the first round without waiting to be asked. Show prices and trade-offs
+even with a clear winner. Explain a process with a diagram or interactive
+microapp; simplify and animate for a child or beginner. Keep quick facts,
+architecture and design discussions, planning, code reviews, debugging and
+implementation reports in chat.
 
-Choose rich elements that improve recognition, understanding, comparison, or
-decisions, rather than putting everything in Markdown blocks. Use verified,
-subject-specific media such as film posters or product photos where useful;
-place it with the relevant item and include specific alt text and provenance.
-Inspect the media and use a usable source or artifact reference, never an
-invented URL or unrelated generic image. Use a `figure` or `mermaid` diagram
-when it clarifies relationships, architecture, or a process. If no suitable
-visual is available, omit it rather than decorate or force a quota.
+When the reader has a natural next step, offer up to four document-level
+`follow_ups` with a distinct `label` (48 characters) and a self-contained
+`comment` (500 characters). Match the label to the comment: one click sends
+it as feedback, not authorization. Declare still-useful suggestions again on revision.
+
+Collect photos, diagrams and sources while researching. Ask delegated
+researchers for image URLs per candidate. Verify each subject and place
+media by its item with specific alt text and provenance. Use real source or
+artifact references; omit decoration and unverified images.
+
+Keep one document per subject in the conversation. Revise with `supersedes`
+when content changes, not for every message. Reply to questions without
+revising. Let the document stand alone; if the channel can't render it,
+send a short summary and link.
 
 # Block families
 
@@ -792,7 +986,14 @@ visual is available, omit it rather than decorate or force a quota.
 - **Comparison and decision**: `product_comparison` for things to buy,
   `comparison_matrix`, `decision_matrix`, `table` for other choices.
 - **Sequence**: `timeline`, `steps`, `step_timer` (a running timer, below),
-  `day_agenda`, `incident_timeline`, `checklist`.
+  `day_agenda`, `incident_timeline`, `checklist` (read-only status unless bound).
+- **Living apps**: for things the reader does or handles (tasks, requests,
+  reminders, decisions), a `data_table` with `layout: "items"` and an `item`
+  declaration: swipe/keys/menu gestures (`done`, `snooze` with presets,
+  `edit`, `decide`, `delegate`, `ask`, `open`, `drop`) run declared actions;
+  actions with `optimistic` and `undo` update at once and offer an undo bar.
+  Add `action_history` so readers see and undo what they did. Load
+  `living-apps.md` first.
 - **Prose and layout**: `markdown`, `section`, `stack`, `columns`, `grid`,
   `hero`.
   Prefer Markdown over raw HTML: only the inline tags `small`, `sub`, `sup`, `kbd`,
@@ -844,6 +1045,13 @@ visual is available, omit it rather than decorate or force a quota.
   Load `map.md` first.
 - **Calendar**: `calendar` for a month view and agenda of dated events,
   including yearly anniversaries. Load `calendar.md` first.
+- **Practice**: `quiz` with unique `id`, `title` and 1–6 `questions`. Give each
+  an `id`, `prompt`, `kind` and `solution` with `answer` and `explanation`.
+  For `single`, `multiple`, `ordering` give shuffled `options` (opaque `id`
+  and `label`); answer with one ID, an ID set as a list, or the correct order.
+  For `numeric` use decimal strings for answer and `tolerance`, units in prompt.
+  For `short` use a list of strings and `match: exact` or `normalized`.
+  Do not repeat solutions outside the key. Local practice, not a secure test.
 - **Step timer**: `step_timer` for a guided timer through timed steps (brewing,
   cooking, workouts) with a clock, rings, cues and a scale that follows a param.
   Exports print the steps as a numbered list. Load `step-timer.md` first.
@@ -949,6 +1157,9 @@ CSS, SVG, or placement.
   when the patch needs current values (an append to `/-` does not). Do not use
   bash, MCP, programs or agents for arithmetic or plain writes. Fewer steps run faster.
   Use actions for real next steps in reports, dashboards and Pulse, not decoration.
+  To record progress, set `run` on `checklist` or `incident_checklist` and give
+  each item a unique `id`. The workflow takes `id` and boolean `done` (only
+  `id` for one-way completion). Otherwise show status, not a pretend control.
   Static/download views do not execute them.
 - **Custom block**: load `custom-block.md`. Write HTML/CSS/JS in `source` (64 KiB)
   or publish one `text/html` artifact for `source_artifact` (1 MiB). It runs in an
@@ -973,7 +1184,17 @@ CSS, SVG, or placement.
   revisions for ad-hoc design corrections; data corrections update the source.
   Each reader gets one conversation per
   document; permission follows actions. Omit it for documents nobody else reads.
-- **Pulse slots**: hero, signals, bounded stories/agenda, one closing decision,
+- **Briefing** for stay-informed requests: one-off action rich, type report;
+  recurring requests schedule rich:pulse v3. Set metadata.edition_at with ISO
+  offset, number_format.locale and sources with id/title/url. One card variant
+  news lead=true, then card_grid.blocks with 2–4 more news cards. Each needs
+  title, outlet, source_id, published_at with offset if known, content (two
+  sentences: change, consequence); topic only when informative. Use inspected
+  article media.artifact_id with alt and source_url, otherwise omit media.
+  Never invent an image or time. Use thin_edition=true in metadata for fewer
+  verified stories. Follow with themed sections of compact=true news cards,
+  optional timeline then source_list. Do not duplicate links in body text.
+- **Legacy Pulse slots**: hero, signals, bounded stories/agenda, one closing decision,
   sources. Load Cognis Pulse Deliverable for its composition contract.
 - These slots are semantic guides, not styling quotas. Omit what does not apply
   rather than inventing data. Loadable assets `report.rich.json`,
@@ -1009,8 +1230,10 @@ CSS, SVG, or placement.
   top-level `actions` map per option. For a decision that is a journal item
   (Cognis Journal skill), each option is that skill's journal decision action:
   the click records the choice in the journal and the item's handler carries it
-  out, with no conversation. Otherwise each option is a `chat` action whose
-  instruction names the selected option and the item it decides; keep `chat`
+   out, with no conversation. Give every option's action the same `group`
+   (for example `"group": "decision"`), so the viewer marks the chosen option
+   and disables the others after a run. Otherwise each option is a `chat` action whose
+   instruction names the selected option and the item it decides; keep `chat`
   for that and for a real question to you. Treat a chat selection as the
   caller's answer: check that the caller (`triggered_by`) is the owner before
   treating it as the owner's decision, and follow your normal approval rules. Reference the recommended option in an

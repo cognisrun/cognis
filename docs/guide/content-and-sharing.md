@@ -140,6 +140,9 @@ same browser, scoped to that project.
   CSV/TSV tables, and Mermaid diagrams open rendered immediately; code and JSON
   stay highlighted, PDFs have page and zoom controls, and HTML stays sandboxed.
   **Edit** opens the original text source; **Preview** shows the draft.
+- In the image lightbox, choose **Fit width** to read a tall screenshot from the
+  top. Drag or scroll to move around, use the magnifiers to zoom in or out,
+  and choose **Fit image** to see the whole picture again.
 - Use the **star** beside a document or in its preview header to add or remove a
   personal favorite. In chat, open an attachment preview or image lightbox to
   favorite it; message attachment rows and thumbnails stay free of stars.
@@ -416,7 +419,8 @@ which links back with **Manage lifecycle rules**.
   everything younger than `keep_all_younger_than`, and the newest revision of
   each of the last `daily_for` days, `weekly_for` weeks and `monthly_for` months,
   counted in the time zone the rule names (a person's rule names theirs;
-  instance rules count in UTC); the current revision always stays. *Trash documents* moves whole documents. *Expire
+  instance rules count in UTC); the current revision and the first revision,
+  whose ID names the document, always stay. *Trash documents* moves whole documents. *Expire
   uploads* ends temporary uploads that were never sent once they are older than
   `older_than` (at least 1 hour); they are removed for good, without Trash, and
   cannot be restored. *Keep* exempts matching content.

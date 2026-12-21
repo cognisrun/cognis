@@ -1,5 +1,7 @@
 """Dashboard-specific lightweight API routes."""
 
+import contextlib
+
 from fastapi import APIRouter, Request
 
 from cognis.api.common import api_exception, forbid_mutation_for_viewer, require_current_user
@@ -14,6 +16,7 @@ from cognis.api.routes.conversations import (
     _active_background_shells,
     sidebar_active_conversation_ids,
 )
+from cognis.core.user_preferences import UserPreferencesService
 
 router = APIRouter(prefix="/api/v1/dashboard", tags=["dashboard"])
 
@@ -22,6 +25,8 @@ router = APIRouter(prefix="/api/v1/dashboard", tags=["dashboard"])
 async def navigation_summary(request: Request) -> NavigationSummaryResponse:
     user = require_current_user(request)
     background_shells = await _active_background_shells(request, user_email=user.email)
+    service: UserPreferencesService = request.app.state.user_preferences
+    dismissed = await service.dismissed_notices(user.email)
     async with request.app.state.session_factory() as session:
 
         async def resolve_active_ids(conversation_ids: list[str]) -> set[str]:
@@ -34,15 +39,30 @@ async def navigation_summary(request: Request) -> NavigationSummaryResponse:
             )
 
         return await collect_navigation_summary(
-            session, user_email=user.email, resolve_active_ids=resolve_active_ids
+            session,
+            user_email=user.email,
+            resolve_active_ids=resolve_active_ids,
+            dismissed=dismissed,
         )
 
 
 @router.get("/issues", response_model=DashboardIssuesResponse)
 async def dashboard_issues(request: Request) -> DashboardIssuesResponse:
+    """The caller's issues, without the notices they dismissed or snoozed."""
     user = require_current_user(request)
+    service: UserPreferencesService = request.app.state.user_preferences
+    dismissed = await service.dismissed_notices(user.email)
+    stale: list[str] = []
     async with request.app.state.session_factory() as session:
-        return await collect_dashboard_issues(session, user_email=user.email)
+        response = await collect_dashboard_issues(
+            session, user_email=user.email, dismissed=dismissed, stale_keys=stale
+        )
+    if stale:
+        # A notice that went away ended its incident; one that comes back must show again.
+        # A viewer cannot change preferences; the stale entries are harmless.
+        with contextlib.suppress(PermissionError):
+            await service.forget_notices(user.email, {key: dismissed[key] for key in stale})
+    return response
 
 
 @router.post("/issues/schedules/{schedule_id}/dismiss", response_model=dict)

@@ -184,7 +184,7 @@
     <span class="text-accent">{detail.escalated_count} escalated</span>
   </div>
   {#if detail.runtime_selection}
-    <section class="mt-3 rounded-2xl border border-accent/70 bg-accent-subtle p-3" data-testid="session-selected-runtime">
+    <section class="mt-3 rounded-2xl bg-accent-subtle p-3" data-testid="session-selected-runtime">
       <p class="text-[10px] font-semibold uppercase tracking-widest text-accent">Selected for next message</p>
       <dl class="mt-2 grid gap-2 text-xs sm:grid-cols-3">
         <div><dt class="text-quiet">Profile</dt><dd class="mt-0.5 text-foreground">{detail.runtime_selection.profile_id}</dd></div>

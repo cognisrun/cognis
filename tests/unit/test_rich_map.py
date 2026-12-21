@@ -334,3 +334,188 @@ async def test_live_map_rows_photo_grants_and_publication_validation(actions):  
     document["data_sources"]["places"]["artifact"] = bad_source.source.content_ref
     with pytest.raises(RichPayloadValidationError):
         await publish(h, body=document)
+
+
+def app_payload(block: dict) -> dict:
+    """A two-page app: the map selects a place and its popup opens people on another page."""
+    return {
+        "type": "report",
+        "title": "Places",
+        "data_sources": {"places": {"artifact": "art_" + "0" * 32}},
+        "params": {
+            "place": {"type": "enum", "options": ["", "p1", "p2"], "default": "", "history": True},
+            "person": {"type": "text", "max_length": 32},
+        },
+        "pages": [
+            {
+                "id": "places",
+                "title": "Places",
+                "blocks": [{"type": "map", "points": {"query": "select * from places"}, **block}],
+            },
+            {"id": "person", "title": "Person", "blocks": [{"type": "markdown", "content": "x"}]},
+        ],
+    }
+
+
+POPUP_BLOCK = {
+    "select_param": "place",
+    "link": {"param": "person", "value": "person_id", "page": "person"},
+    "point_rows": {"query": "select * from place_people"},
+    "popup": {
+        "subtitle": "region",
+        "fields": [{"label": "Events", "value": "events"}],
+        "list": {
+            "title": "People",
+            "link": {"page": "person", "param": "person", "value": "id"},
+            "empty": "Nobody",
+        },
+        "actions": [
+            {"label": "Open in maps", "url": "maps_url"},
+            {"label": "Show", "link": {"param": "person", "value": "id"}},
+        ],
+    },
+}
+
+
+def test_map_popup_select_param_and_page_links_normalize() -> None:
+    result, _ = normalize_rich_payload(app_payload(POPUP_BLOCK))
+    block = result["pages"][0]["blocks"][0]
+    assert {key: block[key] for key in POPUP_BLOCK} == POPUP_BLOCK
+
+
+@pytest.mark.parametrize(
+    ("change", "path"),
+    [
+        ({"select_param": "absent"}, "select_param"),
+        ({"link": {"param": "person", "value": "id", "page": "missing"}}, "link.page"),
+        (
+            {"popup": {**POPUP_BLOCK["popup"], "list": {"link": {"param": "nope", "value": "id"}}}},
+            "popup.list.link.param",
+        ),
+        (
+            {
+                "popup": {
+                    **POPUP_BLOCK["popup"],
+                    "actions": [
+                        {"label": "Go", "link": {"param": "person", "value": "id", "page": "x"}}
+                    ],
+                }
+            },
+            "popup.actions[0].link.page",
+        ),
+    ],
+)
+def test_map_references_must_name_declared_params_and_pages(change: dict, path: str) -> None:
+    with pytest.raises(RichPayloadValidationError, match=path.replace("[", r"\[")):
+        normalize_rich_payload(app_payload({**POPUP_BLOCK, **change}))
+
+
+def test_select_param_enum_must_offer_an_empty_choice() -> None:
+    document = app_payload(POPUP_BLOCK)
+    document["params"]["place"] = {"type": "enum", "options": ["p1", "p2"], "default": "p1"}
+    with pytest.raises(RichPayloadValidationError, match="select_param"):
+        normalize_rich_payload(document)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"point_rows": None},
+        {"popup": {"subtitle": "region"}},
+        {
+            "popup": {
+                "actions": [
+                    {"label": "Both", "url": "u", "link": {"param": "person", "value": "id"}}
+                ]
+            }
+        },
+        {"popup": {"actions": [{"label": "Neither"}]}},
+        {"popup": {"html": "<b>x</b>"}},
+    ],
+)
+def test_invalid_map_popups_fail(change: dict) -> None:
+    block = {key: value for key, value in {**POPUP_BLOCK, **change}.items() if value is not None}
+    with pytest.raises(RichPayloadValidationError):
+        normalize_rich_payload(app_payload(block))
+
+
+@pytest.mark.parametrize("weight", [-1, "5", True, float("inf")])
+def test_invalid_weights_fail(weight: object) -> None:
+    with pytest.raises(ValueError, match="weight"):
+        validate_rows("map", {"points": [{"id": 1, "lat": 1, "lon": 2, "weight": weight}]})
+
+
+def test_weights_and_point_rows_are_accepted() -> None:
+    validate_rows(
+        "map",
+        {
+            "points": [
+                {"id": 1, "lat": 1, "lon": 2, "weight": 0},
+                {"id": 2, "lat": 1, "lon": 2, "weight": 2.5},
+                {"id": 3, "lat": 1, "lon": 2, "weight": None},
+            ],
+            "point_rows": [{"point": 1, "title": "Ada", "subtitle": None, "photo": None}],
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"point": None, "title": "Ada"},
+        {"point": 1, "title": " "},
+        {"point": 1, "title": "Ada", "photo": "https://example.org/a.png"},
+    ],
+)
+def test_invalid_point_rows_fail(row: dict) -> None:
+    with pytest.raises(ValueError, match="point_rows"):
+        validate_rows("map", {"points": [], "point_rows": [row]})
+
+
+@pytest.mark.parametrize(
+    ("fallback", "lead"),
+    [
+        ("Static places", "Static places"),
+        (None, "The interactive map is available in the live document."),
+    ],
+)
+def test_export_lists_point_labels_and_kinds_heaviest_first(
+    fallback: str | None, lead: str
+) -> None:
+    block: dict = {"kinds": {"town": {"label": "Town"}}}
+    if fallback:
+        block["fallback"] = fallback
+    document, _ = normalize_rich_payload(payload(block))
+    response = DeliverableDataResponse(
+        deliverable_id="dlv_map",
+        evaluated_at="2026-01-01T00:00:00Z",
+        evaluator_version="test",
+        source_vector={},
+        params={},
+        blocks={
+            "$.blocks[0]": BlockData(
+                status="fresh",
+                fields={
+                    "points": [
+                        {"id": "a", "lat": 1, "lon": 2, "label": "Small *town*", "weight": 1},
+                        {
+                            "id": "b",
+                            "lat": 1,
+                            "lon": 2,
+                            "label": "Capital",
+                            "kind": "town",
+                            "weight": 9,
+                        },
+                        {"id": "hidden-id", "lat": 1, "lon": 2, "detail": "private note"},
+                    ]
+                },
+            )
+        },
+    )
+    exported = evaluated_payload(document, response)
+    assert exported["blocks"][0]["fallback"] == (f"{lead}\n\n- Capital (Town)\n- Small \\*town\\*")
+    markdown = render_rich_markdown(
+        exported, title="Places", full_view_link=None, deliverable_id="dlv_map", fallback_text=""
+    )
+    assert "Capital (Town)" in markdown
+    assert "hidden-id" not in markdown and "private note" not in markdown

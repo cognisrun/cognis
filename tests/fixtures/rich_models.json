@@ -1,0 +1,5 @@
+[
+  {"type":"model","version":1,"title":"Lamp","parameters":{"name":"circuit","voltage":6,"resistance":6}},
+  {"type":"model","version":1,"title":"Chocolate","parameters":{"name":"fractions","parts":4,"selected":2}},
+  {"type":"model","version":1,"title":"Review","parameters":{"name":"process","steps":[{"label":"Draft","explanation":"Prepare a draft."},{"label":"Check","explanation":"Read the draft."}]}}
+]

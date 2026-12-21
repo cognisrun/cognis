@@ -49,6 +49,7 @@ class ProviderRegistry:
     channel_binding_lookup: Any | None = None
     managed_channel_service: Any | None = None
     recipient_resolution_service: Any | None = None
+    user_preferences: Any | None = None
 
     async def health(self) -> dict[str, ProviderHealth]:
         return {

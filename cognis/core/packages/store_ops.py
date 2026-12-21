@@ -229,41 +229,18 @@ class StoreOperations:
         version: str | None = None,
     ) -> list[str]:
         """Change who sees one release, or every unwithdrawn release of the actor's package."""
-        if version is not None:
-            versions = [version]
-        else:
-            async with self.factory() as db:
-                versions = [
-                    str(item.version)
-                    for item in sorted(
-                        await db.scalars(
-                            sa.select(PackageVersionRow).where(
-                                PackageVersionRow.package_id == package_id,
-                                PackageVersionRow.source == "instance",
-                                PackageVersionRow.published_by == actor,
-                                PackageVersionRow.withdrawn_at.is_(None),
-                            )
-                        ),
-                        key=lambda item: releases.version_key(item.version),
-                        reverse=True,
-                    )
-                ]
-            if not versions:
-                raise PackageError(404, "package_not_found", "This app is not available.")
-        for item in versions:
-            await releases.set_visibility(
-                self.factory, actor, package_id, item, visibility, targets
-            )
-        return versions
+        return await releases.set_visibility(
+            self.factory, actor, package_id, version, visibility, targets
+        )
 
     async def withdraw(self, actor: str, package_id: str, version: str) -> None:
         """Tombstone a release the actor published."""
         await releases.withdraw(self.factory, actor, package_id, version)
 
     async def export(
-        self, actor: str, package_id: str, version: str, *, agent_id: str | None = None
-    ) -> str:
-        """Write a release the actor can see to a new artifact they own; return its ID."""
+        self, actor: str, package_id: str, version: str | None, *, agent_id: str | None = None
+    ) -> tuple[str, str]:
+        """The source file of a release the actor can see: ``(artifact_id, version)``."""
         return await releases.export(
             self.factory, self.artifact_store, actor, package_id, version, agent_id=agent_id
         )

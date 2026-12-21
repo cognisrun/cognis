@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -55,6 +55,7 @@ from cognis.core.deliverable_links import (
 from cognis.core.deliverable_media import resolve_deliverable_media
 from cognis.core.deliverable_pdf import deliverable_revision_pdf
 from cognis.core.events import Event, EventBus, EventType
+from cognis.core.link_previews import cognis_links_in_text, resolve_links, rewrite_cognis_links
 from cognis.logging import get_logger
 from cognis.models.channel import ChannelDeliveryDescriptor, MediaAttachment, OutboundMessage
 from cognis.rendering.deliverables import DeliverableRenderError
@@ -67,6 +68,9 @@ from cognis.store.queries import (
     get_latest_active_conversation_for_channel_account,
     get_preferred_channel_account_for_agent,
 )
+
+if TYPE_CHECKING:
+    from cognis.core.packages.service import PackageService
 
 logger = get_logger(__name__)
 
@@ -299,8 +303,10 @@ class ChannelDeliveryService:
         turn_scheduler: Any | None = None,  # TurnScheduler (for observer flush)
         public_base_url: str = "",
         cluster_signals: ClusterSignalService | None = None,
+        package_service: PackageService | None = None,
     ) -> None:
         self._session_factory = session_factory
+        self._package_service = package_service
         self._event_bus = event_bus
         self._channel_manager_ref = channel_manager_ref
         self._turn_scheduler = turn_scheduler
@@ -385,15 +391,26 @@ class ChannelDeliveryService:
             return bool(conversation is not None and conversation.context_type == "web")
 
         channel_type, account_id, chat_id, thread_id = channel_info
-        owner_email: str | None = None
-        if deliverable_id or (
-            attachments
-            and any(isinstance(attachment.get("artifact_id"), str) for attachment in attachments)
-        ):
+        sends_content = bool(
+            deliverable_id
+            or (
+                attachments
+                and any(
+                    isinstance(attachment.get("artifact_id"), str) for attachment in attachments
+                )
+            )
+        )
+        links_content = bool(
+            self._public_base_url and cognis_links_in_text(content, self._public_base_url)
+        )
+        conversation_owner: str | None = None
+        if sends_content or links_content:
             async with self._session_factory() as session:
                 conversation = await get_conversation(session, conversation_id)
-            owner_email = conversation.user_email if conversation is not None else None
+            conversation_owner = conversation.user_email if conversation is not None else None
+        owner_email = conversation_owner if sends_content else None
         status = await self._send_to_route(
+            link_reader_email=conversation_owner,
             channel_type=channel_type,
             account_id=account_id,
             chat_id=chat_id,
@@ -620,12 +637,16 @@ class ChannelDeliveryService:
         delivery_conversation_id: str | None = None,
         reject_active_managed_binding: bool = False,
         failure_metadata: dict[str, Any] | None = None,
+        link_reader_email: str | None = None,
     ) -> ChannelDeliveryStatus:
         """Send content to a resolved channel route.
 
         Returns ``sent`` when all chunks were delivered, ``failed`` when
         nothing was sent, and ``partial`` when some chunks were sent
         before a later chunk failed.
+
+        Links to Cognis documents and apps that ``link_reader_email`` may read
+        are written with the app's name and the document's title.
         """
 
         if channel_type == "web":
@@ -703,6 +724,19 @@ class ChannelDeliveryService:
             f"\nview-link:{deliverable_id}" for deliverable_id, _line in document_links
         )
         content = _append_attachment_fallback(content, [line for _id, line in document_links])
+        if link_reader_email is not None:
+            described = await self._describe_cognis_links(
+                content,
+                link_reader_email,
+                account_id=account_id,
+                chat_id=chat_id,
+                thread_id=thread_id,
+            )
+            if described != content:
+                # A renamed app or document changes the chunks: like a changed link
+                # choice, that must fail a resumed multipart send as uncertain.
+                identity_text += f"\nlink-labels:{described}"
+                content = described
         linked_ids = {linked_id for linked_id, _line in document_links}
         if start_chunk_index == 0:
             (
@@ -1009,6 +1043,39 @@ class ChannelDeliveryService:
 
         return ChannelDeliveryStatus.SENT if delivered else ChannelDeliveryStatus.FAILED
 
+    async def _describe_cognis_links(
+        self,
+        content: str,
+        reader_email: str,
+        *,
+        account_id: str,
+        chat_id: str,
+        thread_id: str | None,
+    ) -> str:
+        """Name the app and document behind each Cognis link the owner may open.
+
+        Only on the owner's own routes: a managed conversation's participant is
+        someone else, who must not learn the names of the owner's documents.
+        """
+        if not self._public_base_url:
+            return content
+        links = cognis_links_in_text(content, self._public_base_url)
+        if not links:
+            return content
+        async with self._session_factory() as session:
+            if await active_managed_binding_id(
+                session,
+                user_email=reader_email,
+                account_id=account_id,
+                chat_id=chat_id,
+                thread_id=thread_id,
+            ):
+                return content
+        resolved = await resolve_links(
+            self._session_factory, self._package_service, reader_email, links
+        )
+        return rewrite_cognis_links(content, self._public_base_url, resolved)
+
     async def _deliverable_attachments(
         self,
         attachments: list[dict[str, Any]],
@@ -1167,8 +1234,11 @@ class ChannelDeliveryService:
         await self.send_to_conversation(conversation_id, content, attachments=attachments)
 
     async def _handle_schedule_event(self, event: Event) -> None:
-        """Handle schedule fire failures before a task exists."""
+        """Send a schedule failure whose completion policy delivers it directly."""
 
+        if event.data.get("completion_mode") != "direct":
+            # The schedule's agent handles it in a turn instead.
+            return
         user_email = event.data.get("created_by")
         agent_id = event.data.get("agent_id")
         if not isinstance(user_email, str) or not isinstance(agent_id, str):
@@ -2238,6 +2308,11 @@ class ChannelDeliveryService:
                 delivery_idempotency_key=delivery_id,
                 delivery_owner_email=getattr(row, "user_email", None),
                 delivery_conversation_id=row.conversation_id,
+                link_reader_email=(
+                    None
+                    if row.source_type in {"channel_recipient", "managed_channel_final"}
+                    else getattr(row, "user_email", None)
+                ),
                 reject_active_managed_binding=(
                     getattr(row, "source_type", None) == "channel_recipient"
                 ),

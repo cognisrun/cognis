@@ -11,13 +11,17 @@ export const TASK_BOARD_COLUMNS = [
 
 export type TaskBoardColumnId = (typeof TASK_BOARD_COLUMNS)[number]['id'];
 
+/** Work that waits for the person; read from the work store, not from the task board. */
+export const WAITING_COLUMN = { id: 'waiting', label: 'Waiting for you' } as const;
+export type TaskBoardViewColumnId = TaskBoardColumnId | typeof WAITING_COLUMN.id;
+
 export function isTaskBoardColumnId(value: string | null | undefined): value is TaskBoardColumnId {
   return TASK_BOARD_COLUMNS.some((column) => column.id === value);
 }
 
-export function taskBoardColumnFromSearchParams(searchParams: URLSearchParams): TaskBoardColumnId {
+export function taskBoardColumnFromSearchParams(searchParams: URLSearchParams): TaskBoardViewColumnId {
   const column = searchParams.get('col');
-  return isTaskBoardColumnId(column) ? column : 'running';
+  return isTaskBoardColumnId(column) || column === WAITING_COLUMN.id ? column : 'running';
 }
 
 export function boardColumnForStatus(status: string): TaskBoardColumnId {
@@ -87,7 +91,7 @@ export function taskFiltersToSearchParams(filters: TaskFilterState): URLSearchPa
   return searchParams;
 }
 
-export function taskBoardUrlForState(filters: TaskFilterState, column: TaskBoardColumnId = 'running'): string {
+export function taskBoardUrlForState(filters: TaskFilterState, column: TaskBoardViewColumnId = 'running'): string {
   const searchParams = taskFiltersToSearchParams(filters);
   if (column !== 'running') {
     searchParams.set('col', column);

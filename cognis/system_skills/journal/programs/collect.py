@@ -152,6 +152,24 @@ def check_statements(check):
         f"FROM {t} t JOIN j.checks c ON c.id = '{cid}' "
         "WHERE NOT EXISTS (SELECT 1 FROM j.items i WHERE i.id = t.id)",
     ]
+    if check["recipe_id"] == "crew-health" and not check.get("incomplete"):
+        # A healthy schedule has no transformed row. Require positive evidence
+        # of recovery, never infer it from a missing schedule or a failed read.
+        recovered = (
+            f"source = 'check:{cid}' AND kind = 'crew_health' AND state NOT IN ('done','dropped') "
+            f"AND EXISTS (SELECT 1 FROM j.checks c WHERE c.id = '{cid}' AND c.enabled "
+            f"AND {definition_hash('c')} = '{check['def_hash']}') "
+            f"AND source_ref IN (WITH {RAW}, schedules AS (SELECT unnest(json_extract(payload, '$[*]')) AS r "
+            f"FROM raw WHERE check_id = '{cid}' AND error IS NULL) "
+            "SELECT (r->>'schedule_id') || ':failing' FROM schedules "
+            "WHERE (r->>'enabled')::BOOLEAN AND (r->>'consecutive_errors')::INTEGER = 0)"
+        )
+        stmts += [
+            "INSERT INTO j.events (ts, item_id, actor, action, detail) "
+            f"SELECT now(), id, current_actor(), 'check', 'schedule recovered' FROM j.items WHERE {recovered}",
+            "UPDATE j.items SET state = 'done', closed_at = now(), "
+            f"updated_at = now(), updated_by = current_actor() WHERE {recovered}",
+        ]
     if snapshot:
         # A snapshot check returns the full current set: future items it no longer
         # returns vanished at the source. An empty answer never wipes the set.
@@ -274,7 +292,7 @@ while True:
     page = await cognis.tools.data_sql(
         sources=sources,
         sql=(
-            f"SELECT id, tool, args, transform_sql, snapshot, {definition_hash('c')} AS def_hash "
+            f"SELECT id, recipe_id, tool, args, transform_sql, snapshot, {definition_hash('c')} AS def_hash "
             "FROM j.checks c "
             "WHERE enabled AND (expires_at IS NULL OR expires_at > now()) AND id > $after "
             "AND (epoch(now())::BIGINT // 1800) % greatest(interval_minutes // 30, 1) = 0 ORDER BY id"

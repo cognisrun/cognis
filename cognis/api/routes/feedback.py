@@ -15,7 +15,7 @@ from fastapi.exceptions import HTTPException, RequestValidationError
 from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse
 
-from cognis.api.common import require_current_user
+from cognis.api.common import can_mutate, forbid_mutation_for_viewer, require_current_user
 from cognis.api.proxy import trusted_request_scheme
 from cognis.api.user_preferences import theme_family_for_user
 from cognis.core.audio_context import document_audio_context
@@ -26,7 +26,7 @@ from cognis.core.feedback.service import FeedbackService
 from cognis.core.feedback.sources import SOURCE_ADAPTER, SourceEvidence
 from cognis.core.feedback.submissions import DispatchCommand
 from cognis.core.public_document_audio import public_audio_job, public_audio_request
-from cognis.core.rich_data import data_service, for_viewer
+from cognis.core.rich_data import data_service
 from cognis.core.speech_models import (
     AudioJobCreate,
     AudioJobView,
@@ -50,6 +50,7 @@ from cognis.models.rich_actions import (
 from cognis.models.rich_custom import CustomSourceResponse
 from cognis.models.rich_data import DeliverableDataResponse, RichDefinitionResponse
 from cognis.models.rich_details import RichDetailsResponse
+from cognis.models.rich_quiz import reader_payload
 from cognis.rendering.deliverables import render_standalone_shell
 from cognis.store import feedback_models as rows
 from cognis.store.content_liveness import deliverable_row_is_readable
@@ -169,10 +170,13 @@ async def public_send_document_chat_message(
 async def public_rich_definition(request: Request) -> RichDefinitionResponse:
     actor, share = await public_source(request)
     _, head, _ = await service(request).sources.rich_document(actor, share.subject_id)
+
     assert head.rich_payload is not None
     note_content_access("deliverable", head.deliverable_id, "public")
     return RichDefinitionResponse(
-        deliverable_id=head.deliverable_id, title=head.title or "", rich_payload=head.rich_payload
+        deliverable_id=head.deliverable_id,
+        title=head.title or "",
+        rich_payload=reader_payload(head.rich_payload),
     )
 
 
@@ -193,7 +197,6 @@ async def public_rich_data(
     request: Request,
     params: str = Query(default="{}", max_length=16384),
     page: str | None = Query(default=None, max_length=64),
-    choices: Literal["shared"] | None = None,
 ) -> DeliverableDataResponse:
     from cognis.core.evaluation_runtime import EvaluationError
 
@@ -213,7 +216,7 @@ async def public_rich_data(
         note_contents_access(
             "artifact", (item.artifact_id for item in evaluated.source_vector.values()), "public"
         )
-        return for_viewer(evaluated, choices == "shared")
+        return evaluated
     except EvaluationError as exc:
         if str(exc) != "invalid_page":
             raise
@@ -296,12 +299,20 @@ async def public_document_events(request: Request) -> Any:
 
 
 @public_router.get("/action-runs", response_model=ActionRunsResponse)
-async def public_action_runs(request: Request) -> ActionRunsResponse:
+async def public_action_runs(
+    request: Request,
+    mine: bool = False,
+    limit: int | None = Query(default=None, ge=1, le=50),
+    cursor: str | None = Query(default=None, max_length=128),
+    action: list[str] = Query(default_factory=list, max_length=128),
+) -> ActionRunsResponse:
     from cognis.core.rich_actions import RichActions
 
     actor, share = await public_source(request)
     actions: RichActions = request.app.state.rich_actions
-    return await actions.list(actor, share.subject_id)
+    return await actions.list(
+        actor, share.subject_id, mine=mine, limit=limit, cursor=cursor, action_names=action
+    )
 
 
 @public_router.get("/action-runs/{run_id}", response_model=ActionRunResponse)
@@ -418,7 +429,11 @@ def public_thread(thread: dto.FeedbackThread, share_id: str) -> dto.FeedbackThre
 async def resolve(
     request: Request, payload: dto.ResolveSourceRequest
 ) -> dto.ResolvedFeedbackSource:
-    return await service(request).sources.resolve(signed(request), payload)
+    source = await service(request).sources.resolve(signed(request), payload)
+    if not can_mutate(request):
+        caps = source.capabilities.model_copy(update={"dispatch": False})
+        return source.model_copy(update={"capabilities": caps})
+    return source
 
 
 @router.post("/sources/text", response_model=dto.ScopedCanonicalFeedbackText)
@@ -441,6 +456,8 @@ async def threads(
 @router.post("/threads", response_model=dto.FeedbackThread, status_code=201)
 async def create_thread(request: Request, payload: dto.ThreadCreateRequest) -> dto.FeedbackThread:
     actor = signed(request)
+    if payload.creation_key.startswith("rich-follow-up:"):
+        forbid_mutation_for_viewer(request)
     await service(request).public.rate(actor, "comment", 60)
     return await service(request).threads.create(actor, payload)
 
@@ -562,6 +579,8 @@ async def unstage(
 async def destinations(
     request: Request, payload: dto.DestinationRequest
 ) -> dto.DestinationResponse:
+    if not can_mutate(request):
+        return dto.DestinationResponse(options=[])
     return await service(request).submissions.destinations(signed(request), payload)
 
 
@@ -569,12 +588,14 @@ async def destinations(
 async def preflight(
     request: Request, payload: dto.FeedbackPreflightRequest
 ) -> dto.FeedbackPreflight:
+    forbid_mutation_for_viewer(request)
     return await service(request).submissions.preflight(signed(request), payload)
 
 
 @router.post("/submissions", response_model=dto.SubmissionReceipt, status_code=202)
 async def submit(request: Request, payload: dto.SubmissionCreateRequest) -> dto.SubmissionReceipt:
     actor = signed(request)
+    forbid_mutation_for_viewer(request)
     submission = await service(request).submissions.prepare(
         actor, payload, DispatchCommand(), standalone=True
     )
@@ -830,7 +851,7 @@ async def source_content(request: Request) -> dto.PublicContentResponse:
         mime_type=evidence.mime_type or source_mime(evidence.format),
         filename=evidence.title,
         content=content,
-        rich_payload=evidence.rich_payload,
+        rich_payload=reader_payload(evidence.rich_payload) if evidence.rich_payload else None,
         theme_family=await theme_family_for_user(
             service(request).sources.factory, share.owner_email
         ),
@@ -863,6 +884,12 @@ async def source_bytes(request: Request, download: bool = False) -> Response:
     _note_shared_source(share)
     data = evidence.data
     mime = evidence.mime_type or source_mime(evidence.format)
+    if not download and evidence.rich_payload:
+        from cognis.core.feedback.primitives import encode
+
+        payload = reader_payload(evidence.rich_payload)
+        if payload is not evidence.rich_payload:
+            data = encode({**json.loads(data), "rich_payload": payload})
     if download and share.source["content_ref"].startswith("dlv_"):
         if evidence.format == "rich":
             from cognis.api.routes.deliverables import _single_html_response

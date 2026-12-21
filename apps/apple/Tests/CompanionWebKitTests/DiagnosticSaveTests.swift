@@ -114,7 +114,8 @@ final class DiagnosticSaveTests: XCTestCase {
         let (host, window, root) = try await makeHost { _, _, completion in selected = completion }
         defer { clean(host, window, root) }
         func snapshot(_ epoch: Int, _ authenticated: Bool) -> [String: Any] {
-            ["epoch": epoch, "authenticated": authenticated, "connection": "connected", "pins": [], "agents": []]
+            ["epoch": epoch, "authenticated": authenticated, "connection": "connected", "agents": [],
+             "agentsReady": authenticated]
         }
         try await send(host, type: "snapshot", payload: snapshot(1, true))
         try await send(host)
@@ -124,12 +125,8 @@ final class DiagnosticSaveTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
     }
 
-    func testRailAndNonKeyWindowsCannotRequestSaveSheets() async throws {
+    func testNonKeyWindowsCannotRequestSaveSheets() async throws {
         var picks = 0
-        let (rail, railWindow, railRoot) = try await makeHost(surface: "rail") { _, _, _ in picks += 1 }
-        defer { clean(rail, railWindow, railRoot) }
-        try await send(rail)
-        XCTAssertEqual(picks, 0)
         let (host, window, root) = try await makeHost { _, _, _ in picks += 1 }
         defer { clean(host, window, root) }
         window.orderOut(nil)

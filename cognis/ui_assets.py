@@ -13,7 +13,7 @@ from __future__ import annotations
 import mimetypes
 import re
 import zlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -21,7 +21,7 @@ from typing import Any
 import anyio
 import anyio.to_thread
 from starlette.datastructures import Headers
-from starlette.responses import FileResponse, Response, StreamingResponse
+from starlette.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from cognis import json_codec as json
@@ -320,11 +320,21 @@ class SPAMiddleware:
 
     All other requests (API calls, WebSocket upgrades, POST/PUT/…) pass
     straight through to the inner application.
+
+    ``page_head`` may return the ``<head>`` tags (title and link preview) of an
+    app route; they replace the page's default ``<title>``.
     """
 
-    def __init__(self, app: ASGIApp, *, directory: Path) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        directory: Path,
+        page_head: Callable[[str], Awaitable[str | None]] | None = None,
+    ) -> None:
         self.app = app
         self.directory = directory
+        self.page_head = page_head
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -362,6 +372,14 @@ class SPAMiddleware:
         # routes (no file extension).
         if "." not in Path(path).name:
             index = self.directory / "index.html"
+            head = await self.page_head(path) if self.page_head is not None else None
+            if head is not None and index.is_file():
+                page = await anyio.Path(index).read_text(encoding="utf-8")
+                await HTMLResponse(
+                    page.replace("<title>Cognis</title>", head, 1),
+                    headers={"Cache-Control": "no-cache"},
+                )(scope, receive, send)
+                return
             if index.is_file():
                 response = _file_response(
                     index,

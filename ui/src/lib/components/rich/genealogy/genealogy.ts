@@ -27,6 +27,7 @@ export const COPY = {
     unknown: '(beze jména)', search: 'Hledat osobu', searchTree: 'Najít ve stromu', noMatch: 'Nikdo neodpovídá',
     zoomIn: 'Přiblížit', zoomOut: 'Oddálit', fit: 'Celý strom', home: 'Já', center: 'Zaostřit strom na osobu',
     moreUp: 'Další předci', moreDown: 'Další potomci', treeLabel: 'Rodokmen', open: 'Otevřít kartu osoby',
+    expandUp: 'Rozbalit předky', expandDown: 'Rozbalit potomky', expandAll: 'Rozbalit všechny generace', collapseAll: 'Sbalit strom',
     close: 'Zavřít', showInTree: 'Zobrazit ve stromu', facts: 'Údaje', events: 'Životní události',
     family: 'Rodina', parents: 'Rodiče', partners: 'Partneři', siblings: 'Sourozenci', children: 'Děti',
     photos: 'Fotky', notes: 'Poznámky', sources: 'Prameny', born: 'Narození', died: 'Úmrtí', loading: 'Načítám…',
@@ -42,6 +43,7 @@ export const COPY = {
     unknown: '(no name)', search: 'Search people', searchTree: 'Find in tree', noMatch: 'No one matches',
     zoomIn: 'Zoom in', zoomOut: 'Zoom out', fit: 'Whole tree', home: 'Me', center: 'Center the tree on this person',
     moreUp: 'More ancestors', moreDown: 'More descendants', treeLabel: 'Family tree', open: 'Open person profile',
+    expandUp: 'Show more ancestors here', expandDown: 'Show more descendants here', expandAll: 'Expand all generations', collapseAll: 'Collapse tree',
     close: 'Close', showInTree: 'Show in tree', facts: 'Facts', events: 'Life events',
     family: 'Family', parents: 'Parents', partners: 'Partners', siblings: 'Siblings', children: 'Children',
     photos: 'Photos', notes: 'Notes', sources: 'Sources', born: 'Born', died: 'Died', loading: 'Loading…',
@@ -217,7 +219,22 @@ export function siblingsOf(graph: Graph, id: string): string[] {
 }
 
 export type NodeKind = 'focus' | 'ancestor' | 'descendant' | 'partner' | 'sibling';
-export interface TreeNode { key: string; id: string; x: number; y: number; kind: NodeKind; moreUp: boolean; moreDown: boolean }
+/**
+ * `moreUp`/`moreDown`: the person has ancestors or descendants the layout does not show.
+ * `grows`: those continue in place when the person's line is expanded (see `TreeOptions`);
+ * otherwise they show only when the tree is focused on the person.
+ */
+export interface TreeNode { key: string; id: string; x: number; y: number; kind: NodeKind; moreUp: boolean; moreDown: boolean; grows: boolean }
+export interface TreeOptions {
+  ancestors: number;
+  descendants: number;
+  /** People whose own ancestors continue `EXPAND_GENERATIONS` further than the tree's depth. */
+  expandUp?: ReadonlySet<string>;
+  /** People whose descendants continue `EXPAND_GENERATIONS` further than the tree's depth. */
+  expandDown?: ReadonlySet<string>;
+}
+/** Generations one expansion of a line adds. */
+export const EXPAND_GENERATIONS = 2;
 /** One SVG path; `family` lines (parents to children) are drawn over a gap in earlier ones. */
 export interface TreeLine { d: string; dashed: boolean; family: boolean }
 /** A relation tag on a parent-to-child line other than birth. */
@@ -248,16 +265,16 @@ interface Link { parents: TreeNode[]; kids: { node: TreeNode; enter: number }[] 
  * siblings hang from their own couple. Below, every person is a couple unit over its children.
  * Node x is the card centre, y its top edge; the focus card is centred at x = 0.
  */
-export function layoutTree(graph: Graph, focus: string, options: { ancestors: number; descendants: number }, metrics: TreeMetrics = TREE_METRICS): TreeLayout {
+export function layoutTree(graph: Graph, focus: string, options: TreeOptions, metrics: TreeMetrics = TREE_METRICS): TreeLayout {
   const { width: W, height: H, gapX, gapY, coupleGap } = metrics;
   const siblingGap = gapX * 3;
   const rowY = (level: number) => level * (H + gapY);
   const nodes: TreeNode[] = [];
   const seen = new Map<string, number>();
-  const add = (id: string, x: number, level: number, kind: NodeKind, moreUp = false, moreDown = false) => {
+  const add = (id: string, x: number, level: number, kind: NodeKind, moreUp = false, moreDown = false, grows = false) => {
     const count = seen.get(id) ?? 0;
     seen.set(id, count + 1);
-    const node = { key: count ? `${id}#${count}` : id, id, x, y: rowY(level), kind, moreUp, moreDown };
+    const node = { key: count ? `${id}#${count}` : id, id, x, y: rowY(level), kind, moreUp, moreDown, grows };
     nodes.push(node);
     return node;
   };
@@ -305,8 +322,12 @@ export function layoutTree(graph: Graph, focus: string, options: { ancestors: nu
   // Ancestors.
   interface Item { ids: string[]; enter: number }
   const itemWidth = (item: Item) => item.ids.length * W + (item.ids.length - 1) * coupleGap;
-  const ancestorItems = (id: string, depth: number, path: Set<string>) => {
-    if (depth >= options.ancestors || path.has(id)) return null;
+  // Each line carries its own generation limit: the tree's, raised where a person is expanded.
+  // Widths are keyed by the limit a person inherits, since the same person can stand in two lines.
+  const upLimit = (id: string, depth: number, inherited: number) =>
+    options.expandUp?.has(id) ? Math.max(inherited, depth + EXPAND_GENERATIONS) : inherited;
+  const ancestorItems = (id: string, depth: number, path: Set<string>, limit: number) => {
+    if (depth >= limit || path.has(id)) return null;
     const [own, ...others] = parentGroups(graph, id);
     if (!own) return null;
     const left: Item[] = [], right: Item[] = [];
@@ -323,20 +344,22 @@ export function layoutTree(graph: Graph, focus: string, options: { ancestors: nu
     return { own: own.parents, left, right };
   };
   const ancestorWidth = new Map<string, number>();
-  const widthUp = (id: string, depth: number, path: Set<string>): number => {
-    const items = ancestorItems(id, depth, path);
+  const widthUp = (id: string, depth: number, path: Set<string>, inherited: number): number => {
+    const limit = upLimit(id, depth, inherited);
+    const items = ancestorItems(id, depth, path, limit);
     const next = new Set(path).add(id);
     const widths = items ? [
-      ...items.left.map(itemWidth), ...items.own.map((parent) => widthUp(parent, depth + 1, next)), ...items.right.map(itemWidth),
+      ...items.left.map(itemWidth), ...items.own.map((parent) => widthUp(parent, depth + 1, next, limit)), ...items.right.map(itemWidth),
     ] : [];
     const width = Math.max(W, widths.reduce((sum, value) => sum + value, 0) + gapX * Math.max(0, widths.length - 1));
-    ancestorWidth.set(`${id}@${depth}`, width);
+    ancestorWidth.set(`${id}@${depth}@${inherited}`, width);
     return width;
   };
   let focusParents: TreeNode[] = [];
   const extraNodes = new Map<string, TreeNode>();
-  const placeUp = (id: string, depth: number, left: number, path: Set<string>, child: (x: number) => TreeNode): TreeNode => {
-    const items = ancestorItems(id, depth, path);
+  const placeUp = (id: string, depth: number, left: number, path: Set<string>, inherited: number, child: (x: number) => TreeNode): TreeNode => {
+    const limit = upLimit(id, depth, inherited);
+    const items = ancestorItems(id, depth, path, limit);
     if (!items) return child(left + W / 2);
     const next = new Set(path).add(id);
     const level = -(depth + 1);
@@ -350,9 +373,11 @@ export function layoutTree(graph: Graph, focus: string, options: { ancestors: nu
     };
     const leftCards = [...items.left].reverse().map(cards);
     const own = items.own.map((parent) => {
-      const width = ancestorWidth.get(`${parent}@${depth + 1}`) ?? W;
-      const shown = depth + 1 < options.ancestors && !next.has(parent);
-      const node = placeUp(parent, depth + 1, cursor, next, (x) => add(parent, x, level, 'ancestor', !shown && hasParents(parent)));
+      const width = ancestorWidth.get(`${parent}@${depth + 1}@${limit}`) ?? W;
+      const shown = depth + 1 < upLimit(parent, depth + 1, limit) && !next.has(parent);
+      const more = !shown && hasParents(parent);
+      const node = placeUp(parent, depth + 1, cursor, next, limit,
+        (x) => add(parent, x, level, 'ancestor', more, false, more && !next.has(parent)));
       cursor += width + gapX;
       return node;
     });
@@ -368,8 +393,8 @@ export function layoutTree(graph: Graph, focus: string, options: { ancestors: nu
     if (depth === 0) focusParents = own;
     return node;
   };
-  const upWidth = widthUp(focus, 0, new Set());
-  const focusNode = placeUp(focus, 0, -upWidth / 2, new Set(), (x) => add(focus, x, 0, 'focus'));
+  const upWidth = widthUp(focus, 0, new Set(), options.ancestors);
+  const focusNode = placeUp(focus, 0, -upWidth / 2, new Set(), options.ancestors, (x) => add(focus, x, 0, 'focus'));
   const upShift = -focusNode.x;
   for (const node of nodes) node.x += upShift;
 
@@ -388,24 +413,28 @@ export function layoutTree(graph: Graph, focus: string, options: { ancestors: nu
     const unionOf = (kid: string) => (graph.parents.get(kid) ?? []).find((parent) => rank.has(parent) && parent !== '') ?? '';
     return [...(graph.children.get(id) ?? [])].sort((a, b) => (rank.get(unionOf(a))! - rank.get(unionOf(b))!) || order(a, b));
   };
+  const downLimit = (id: string, depth: number, inherited: number) =>
+    options.expandDown?.has(id) ? Math.max(inherited, depth + EXPAND_GENERATIONS) : inherited;
   const descendantWidth = new Map<string, number>();
-  const widthDown = (id: string, depth: number, path: Set<string>): number => {
-    const kids = depth < options.descendants && !path.has(id) ? childrenOf(id) : [];
+  const widthDown = (id: string, depth: number, path: Set<string>, inherited: number): number => {
+    const limit = downLimit(id, depth, inherited);
+    const kids = depth < limit && !path.has(id) ? childrenOf(id) : [];
     const next = new Set(path).add(id);
-    const kidsWidth = kids.reduce((sum, kid) => sum + widthDown(kid, depth + 1, next), 0) + gapX * Math.max(0, kids.length - 1);
+    const kidsWidth = kids.reduce((sum, kid) => sum + widthDown(kid, depth + 1, next, limit), 0) + gapX * Math.max(0, kids.length - 1);
     const width = Math.max(unitWidth(id), kidsWidth);
-    descendantWidth.set(`${id}@${depth}`, width);
+    descendantWidth.set(`${id}@${depth}@${inherited}`, width);
     return width;
   };
-  const placeDown = (id: string, depth: number, left: number, path: Set<string>, existing?: TreeNode): TreeNode => {
-    const kids = depth < options.descendants && !path.has(id) ? childrenOf(id) : [];
+  const placeDown = (id: string, depth: number, left: number, path: Set<string>, inherited: number, existing?: TreeNode): TreeNode => {
+    const limit = downLimit(id, depth, inherited);
+    const kids = depth < limit && !path.has(id) ? childrenOf(id) : [];
     const next = new Set(path).add(id);
-    const width = descendantWidth.get(`${id}@${depth}`) ?? unitWidth(id);
-    const kidsWidth = kids.reduce((sum, kid) => sum + (descendantWidth.get(`${kid}@${depth + 1}`) ?? W), 0) + gapX * Math.max(0, kids.length - 1);
+    const width = descendantWidth.get(`${id}@${depth}@${inherited}`) ?? unitWidth(id);
+    const kidsWidth = kids.reduce((sum, kid) => sum + (descendantWidth.get(`${kid}@${depth + 1}@${limit}`) ?? W), 0) + gapX * Math.max(0, kids.length - 1);
     let cursor = left + (width - kidsWidth) / 2;
     const kidNodes = kids.map((kid) => {
-      const node = placeDown(kid, depth + 1, cursor, next);
-      cursor += (descendantWidth.get(`${kid}@${depth + 1}`) ?? W) + gapX;
+      const node = placeDown(kid, depth + 1, cursor, next, limit);
+      cursor += (descendantWidth.get(`${kid}@${depth + 1}@${limit}`) ?? W) + gapX;
       return node;
     });
     const { left: leftPartners, right: rightPartners } = sides(id);
@@ -413,9 +442,9 @@ export function layoutTree(graph: Graph, focus: string, options: { ancestors: nu
     const centre = kidNodes.length ? (kidNodes[0].x + kidNodes[kidNodes.length - 1].x) / 2 : left + width / 2;
     const unitLeft = Math.min(Math.max(centre - unit / 2, left), left + width - unit);
     const personX = unitLeft + leftPartners.length * (W + coupleGap) + W / 2;
-    const moreDown = !(depth < options.descendants) && hasChildren(id);
-    const node = existing ?? add(id, personX, depth, 'descendant', false, moreDown);
-    if (existing) Object.assign(existing, { x: personX, y: rowY(depth), moreDown });
+    const moreDown = !(depth < limit) && hasChildren(id);
+    const node = existing ?? add(id, personX, depth, 'descendant', false, moreDown, moreDown);
+    if (existing) Object.assign(existing, { x: personX, y: rowY(depth), moreDown, grows: existing.grows || moreDown });
     const partnerNodes = new Map<string, TreeNode>();
     leftPartners.forEach((partner, index) => partnerNodes.set(partner, add(partner, personX - (index + 1) * (W + coupleGap), depth, 'partner', hasParents(partner))));
     rightPartners.forEach((partner, index) => partnerNodes.set(partner, add(partner, personX + (index + 1) * (W + coupleGap), depth, 'partner', hasParents(partner))));
@@ -436,9 +465,9 @@ export function layoutTree(graph: Graph, focus: string, options: { ancestors: nu
     }
     return node;
   };
-  const downWidth = widthDown(focus, 0, new Set());
+  const downWidth = widthDown(focus, 0, new Set(), options.descendants);
   const before = nodes.length;
-  placeDown(focus, 0, -downWidth / 2, new Set(), focusNode);
+  placeDown(focus, 0, -downWidth / 2, new Set(), options.descendants, focusNode);
   const downShift = -focusNode.x;
   for (const node of [focusNode, ...nodes.slice(before)]) node.x += downShift;
 

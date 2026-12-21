@@ -20,6 +20,7 @@ from cognis.models.rich_data import (
     Query,
     TextDefinition,
 )
+from cognis.models.task import WorkOrigin
 from cognis.models.workflow import StepDefinition, Workflow
 
 ACTION_FILE_MAX_BYTES = 20 * 1024 * 1024
@@ -213,6 +214,43 @@ class InlineActionWorkflow(Definition):
         return self
 
 
+OptimisticValue = Annotated[str, Field(max_length=2048)] | int | float | bool | None
+
+
+class ActionOptimistic(Definition):
+    """What an item list shows at once while a run is in flight.
+
+    ``hide`` removes the item's row; ``set`` overlays row columns. Presentation only:
+    a failed run restores the row, and the next data load shows server state.
+    """
+
+    hide: Literal[True] | None = None
+    set: dict[Annotated[str, Field(min_length=1, max_length=128)], OptimisticValue] | None = Field(
+        default=None, min_length=1, max_length=24
+    )
+
+    @model_validator(mode="after")
+    def check_one(self) -> ActionOptimistic:
+        if (self.hide is None) == (self.set is None):
+            raise ValueError("optimistic needs exactly one of hide: true or set")
+        return self
+
+
+class ActionUndo(Definition):
+    """The declared inverse of a workflow action.
+
+    Undo runs ``run`` as a new run of that action with the inputs the completed
+    workflow returned in ``outputs.undo``; the server takes them from the result,
+    never from the caller. ``item_input`` names this action's input that identifies
+    the changed item: undo stays possible until a later run changes the same item
+    (without it, until any later run of the document).
+    """
+
+    run: str = Field(pattern=NAME_PATTERN)
+    inputs_from: Literal["result"] = "result"
+    item_input: str | None = Field(default=None, pattern=NAME_PATTERN)
+
+
 class ActionDefinition(Definition):
     label: str = Field(min_length=1, max_length=120)
     description: str | None = Field(default=None, max_length=2048)
@@ -228,11 +266,23 @@ class ActionDefinition(Definition):
     confirm_in_view: bool = Field(default=True, exclude_if=lambda value: value is True)
     # Only one-click workflows can reuse a completed result.
     idempotent: bool = Field(default=False, exclude_if=lambda value: value is False)
+    optimistic: ActionOptimistic | None = None
+    undo: ActionUndo | None = None
+    # Presentation only: actions sharing a group are alternatives of one choice, and
+    # the viewer marks the one a run chose. Omitted when unset so inline workflow IDs
+    # keep their shape.
+    group: str | None = Field(
+        default=None, pattern=NAME_PATTERN, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def check_target(self) -> ActionDefinition:
         if (self.workflow is None) == (self.chat is None):
             raise ValueError("exactly one workflow or chat target is required")
+        if self.chat is not None and (self.optimistic or self.undo):
+            raise ValueError("optimistic and undo need a workflow action")
+        if self.undo and self.undo.item_input and self.undo.item_input not in self.inputs:
+            raise ValueError("undo item_input must name a declared input")
         if isinstance(self.workflow, str) and not 0 < len(self.workflow.strip()) <= 128:
             raise ValueError("workflow ID must be nonempty and bounded")
         if any(re.fullmatch(NAME_PATTERN, name) is None for name in self.inputs):
@@ -373,6 +423,53 @@ def _validate_row_actions(
     ]
 
 
+class ChecklistTarget(Definition):
+    """Fixed identity for a checklist workflow."""
+
+    id: str | int | float
+
+
+def _validate_checklist(block: dict[str, Any], action: ActionDefinition) -> None:
+    if not action.workflow or set(action.inputs) not in ({"id"}, {"id", "done"}):
+        raise ValueError("checklist run requires a workflow with id and optional boolean done")
+    if "done" in action.inputs and not isinstance(action.inputs["done"], BooleanActionInput):
+        raise ValueError("checklist done input must be boolean")
+    identity = action.inputs["id"]
+    items = block.get("items")
+    if (
+        not isinstance(items, list)
+        or not items
+        or any(name in block for name in ("checklist", "remediation", "actions"))
+    ):
+        raise ValueError("checklist run requires items with unique ids")
+    seen: set[str | int | float] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("checklist run requires item objects")
+        key = ChecklistTarget.model_validate({"id": item.get("id")}, strict=True).id
+        if (isinstance(key, str) and not key.strip()) or key in seen:
+            raise ValueError("checklist ids must be nonempty and unique")
+        seen.add(key)
+        if not (
+            (
+                isinstance(identity, TextActionInput)
+                and isinstance(key, str)
+                and len(key) <= identity.max_length
+            )
+            or (
+                isinstance(identity, NumberActionInput)
+                and isinstance(key, (float, int))
+                and identity.min <= key <= identity.max
+            )
+            or (
+                isinstance(identity, EnumActionInput)
+                and not identity.multiple
+                and (not isinstance(identity.options, list) or key in identity.options)
+            )
+        ):
+            raise ValueError("checklist item id must match a text, number or single enum input")
+
+
 def validate_actions_contract(payload: dict[str, Any]) -> None:
     """Validate definitions and references without reading private source data."""
     from cognis.models.deliverable import RichPayloadValidationError
@@ -401,6 +498,13 @@ def validate_actions_contract(payload: dict[str, Any]) -> None:
             raise ValueError(
                 f"at most {MAX_OPTION_QUERIES} distinct enum options queries per document"
             )
+        for name, definition in actions.items():
+            undo = definition.undo
+            if undo is None:
+                continue
+            inverse = actions.get(undo.run)
+            if inverse is None or inverse.workflow is None:
+                raise ValueError(f"action {name!r} undo run must name a declared workflow action")
         if actions:
             payload["actions"] = {
                 name: definition.model_dump(mode="json", exclude_none=True)
@@ -516,6 +620,18 @@ def validate_actions_contract(payload: dict[str, Any]) -> None:
                     ):
                         raise ValueError("row_actions requires a bounded row_key column")
                     block["row_actions"] = _validate_row_actions(block["row_actions"], actions)
+                if block.get("type") == "data_table" and isinstance(block.get("item"), dict):
+                    from cognis.models.rich_items import ITEM_ADAPTER, validate_item_actions
+
+                    validate_item_actions(
+                        ITEM_ADAPTER.validate_python(block["item"]),
+                        actions,
+                        payload.get("params") or {},
+                    )
+                if block.get("type") == "action_history":
+                    for name in block.get("actions") or []:
+                        if name not in actions:
+                            raise ValueError(f"action_history action {name!r} must be declared")
                 empty = block.get("empty")
                 if (
                     isinstance(empty, dict)
@@ -525,15 +641,17 @@ def validate_actions_contract(payload: dict[str, Any]) -> None:
                     raise ValueError("empty run must name a declared action")
                 if "run" in block and (
                     not (
-                        block.get("type") == "action"
+                        block.get("type") in ("action", "checklist", "incident_checklist")
                         or (block.get("type") == "callout" and block.get("variant") == "focus")
                     )
                     or not isinstance(block["run"], str)
                     or block["run"] not in actions
                 ):
                     raise ValueError(
-                        "action block and focus callout run must name a declared action"
+                        "action block, checklist and focus callout run must name a declared action"
                     )
+                if "run" in block and block.get("type") in ("checklist", "incident_checklist"):
+                    _validate_checklist(block, actions[block["run"]])
                 if block.get("type") == "custom":
                     for name in block.get("actions", []):
                         action = actions.get(name)
@@ -575,6 +693,22 @@ class ActionRunRequest(Definition):
     inputs: dict[str, Any] = Field(default_factory=dict, max_length=24)
     params: dict[str, Any] = Field(default_factory=dict, max_length=24)
     idempotency_key: str = Field(min_length=1, max_length=128)
+    # What the reader acted on (an item's title), shown in their action history.
+    item_label: str | None = Field(default=None, min_length=1, max_length=200)
+    # Run the declared inverse of this earlier run of the caller; the server takes
+    # the inputs from that run's result and ignores the submitted ones.
+    undo_of: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class ActionRunUndo(Definition):
+    """Whether the declared inverse of a completed run can still run."""
+
+    run: str
+    available: bool
+    # Why not: "undone" already reverted, "changed" a later run changed the item,
+    # "no_result" the workflow returned nothing to undo, "other" someone else's run,
+    # "revised" a later revision changed the action's undo or its inverse.
+    reason: Literal["undone", "changed", "no_result", "other", "revised"] | None = None
 
 
 class ActionRunResponse(Definition):
@@ -589,8 +723,11 @@ class ActionRunResponse(Definition):
     status: str
     outcome_summary: str | None = None
     error: str | None = None
-    # "document" when ``error`` is the document's own error() text, shown as written.
-    error_source: Literal["document"] | None = None
+    # "document" marks a refusal: ``error`` is the document's own error() text, shown as
+    # written at the button. "revision" marks a conflict with a newer revision of the document
+    # (the person refreshes). A failed run without either is a failure; ``error`` is then a
+    # reason only when one is worth showing (never a task or run detail).
+    error_source: Literal["document", "revision"] | None = None
     task_id: str | None = None
     submission_id: str | None = None
     conversation_id: str | None = None
@@ -605,6 +742,10 @@ class ActionRunResponse(Definition):
     # run, "debounced" an identical run admitted moments ago, "unchanged" the
     # last completed identical run of an opted-in workflow with nothing changed.
     joined: Literal["in_flight", "debounced", "unchanged"] | None = None
+    item_label: str | None = None
+    undo_of: str | None = None
+    # Present on a completed run of an action that declares undo.
+    undo: ActionRunUndo | None = None
 
 
 class ActionStepResponse(Definition):
@@ -618,3 +759,8 @@ class ActionRunsResponse(Definition):
     agent_name: str | None = None
     can_act: bool
     can_inspect: bool = False
+    # Cursor of the next older page when more runs exist.
+    next_cursor: str | None = None
+    # Owner only: the origin action runs of this document file their work under
+    # (docs/specs/work-items.md); the work-items list reads it with the run anchors.
+    work_origin: WorkOrigin | None = None

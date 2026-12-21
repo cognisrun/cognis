@@ -22,6 +22,7 @@
   export let mediaUrlFor: RichMediaUrlFor = () => '';
 
   const viewer = getRichViewerContext();
+  $: cs = viewer?.language() === 'cs';
   const prefix = allocateRichInstanceNamespace('');
   $: identity = richIdentity(block)?.block_id ?? String(block.id ?? prefix);
   let selected = '';
@@ -60,7 +61,7 @@
       <summary>
         <svg class="disclosure-chevron" viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="m7 4 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" /></svg>
         <span class="disclosure-label">{@html renderInlineMarkdownNoLinks(blockTitle(child) || 'Details')}</span>
-        <span class="disclosure-state" aria-hidden="true"><span class="when-closed">Collapsed</span><span class="when-open">Expanded</span></span>
+        <span class="disclosure-state" aria-hidden="true"><span class="when-closed">{cs ? 'Sbaleno' : 'Collapsed'}</span><span class="when-open">{cs ? 'Rozbaleno' : 'Expanded'}</span></span>
         {#if blockText(child, 'summary') || blockText(child, 'dek')}<small>{@html renderInlineMarkdownNoLinks(blockText(child, 'summary') || blockText(child, 'dek'))}</small>{/if}
       </summary>
       {@render panel(child)}

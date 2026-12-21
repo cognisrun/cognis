@@ -1,6 +1,7 @@
 <script lang="ts">
   import Button from '$lib/components/ui/Button.svelte';
   import { blockTitle, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
+  import { dataFailureText } from '../data-failure';
   import { getLiveContext } from '../live-data';
   import { getRichViewerContext } from '../viewer-context';
   import { LIGHTBOX_LOAD_ERROR, lightboxOwner } from '../lightbox';
@@ -62,6 +63,8 @@
   </div>
   {#if block.__data_status === 'loading'}
     <p class="photo-grid-empty" role="status">{copy.loading}</p>
+  {:else if block.__data_status === 'failed' || block.__data_status === 'unavailable'}
+    <p class="photo-grid-empty" role="status">{dataFailureText(block.__data_status, block.__data_error, viewer?.language() === 'cs')}</p>
   {:else if !filtered.length}
     <p class="photo-grid-empty">{query ? copy.noMatch : copy.empty}</p>
   {:else}

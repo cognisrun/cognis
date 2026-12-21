@@ -675,20 +675,23 @@ async def test_revision_thinning_trashes_old_revisions_one_entry_each(rules):
     )
     await _sweep(rules)
     run = await _last_run(rules, MINE, created.rule_id)
-    assert (run.matched, run.trashed) == (1, 2)
-    assert [await env.status(ref) for ref in refs] == ["trashed", "trashed", "attached", "attached"]
-    entries = await _entries(env, root)
-    assert sorted((entry.scope, entry.item_count) for entry in entries) == [
-        ("revision", 1),
-        ("revision", 1),
+    # The first revision's ID names the file, so it stays with the two newest.
+    assert (run.matched, run.trashed) == (1, 1)
+    assert [await env.status(ref) for ref in refs] == [
+        "attached",
+        "trashed",
+        "attached",
+        "attached",
     ]
+    entries = await _entries(env, root)
+    assert sorted((entry.scope, entry.item_count) for entry in entries) == [("revision", 1)]
 
 
 async def test_a_chat_keeps_only_the_latest_revision_of_its_document(rules):
     env, service = rules.env, rules.service
-    # An agent rewrites a database in its chat, and a person attached the first one.
+    # An agent rewrites a database in its chat, and a person attached the second one.
     refs: list[str] = []
-    for number in range(1, 4):
+    for number in range(1, 5):
         refs.append(
             await env.file(
                 kind="file",
@@ -703,7 +706,7 @@ async def test_a_chat_keeps_only_the_latest_revision_of_its_document(rules):
             )
         )
     async with env.factory() as session:
-        await record_chat_attachments(session, OTHER_CHAT, [refs[0]])
+        await record_chat_attachments(session, OTHER_CHAT, [refs[1]])
         await session.commit()
     created = await service.create_rule(
         MINE,
@@ -716,10 +719,12 @@ async def test_a_chat_keeps_only_the_latest_revision_of_its_document(rules):
     await _sweep(rules)
     run = await _last_run(rules, MINE, created.rule_id)
     # The revision a person attached stays where that chat shows it.
+    # The first revision names the document and is never a candidate.
     assert (run.trashed, run.skipped_in_use) == (1, 1)
-    assert [await env.status(ref) for ref in refs] == ["attached", "trashed", "attached"]
+    statuses = [await env.status(ref) for ref in refs]
+    assert statuses == ["attached", "attached", "trashed", "attached"]
     async with env.factory() as session:
-        head = await content_uses(session, TrashSet(artifact_ids=frozenset({refs[2]})))
+        head = await content_uses(session, TrashSet(artifact_ids=frozenset({refs[3]})))
     assert [(use.user_kind, use.user_id) for use in head] == [("chat", CHAT)]
 
 
@@ -964,12 +969,14 @@ async def test_thinning_counted_by_revisions_does_what_the_preview_showed(rules)
         state="active",
     )
     preview = await service.preview(MINE, LifecyclePreviewRequest(rule=draft))
-    assert (preview.planned, preview.would_trash) == (3, 3)
+    # The first revision names the document and stays with the newest.
+    assert (preview.planned, preview.would_trash) == (2, 2)
     created = await service.create_rule(MINE, draft)
     await _sweep(rules)
     run = await _last_run(rules, MINE, created.rule_id)
-    assert (run.planned, run.trashed, run.skipped_changed) == (3, 3, 0)
-    assert [await env.status(ref) for ref in refs] == ["trashed"] * 3 + ["attached"]
+    assert (run.planned, run.trashed, run.skipped_changed) == (2, 2, 0)
+    statuses = [await env.status(ref) for ref in refs]
+    assert statuses == ["attached", "trashed", "trashed", "attached"]
 
 
 async def test_an_agent_works_with_instance_rules_only_for_an_admin(rules):

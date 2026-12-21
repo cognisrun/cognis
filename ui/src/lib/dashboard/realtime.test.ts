@@ -185,6 +185,20 @@ describe('subscribeDashboardRealtime', () => {
     });
   });
 
+  it('carries a set and a cleared conversation icon', () => {
+    expect(dashboardConversationPatch({
+      type: 'conversation_updated', conversation_id: 'conversation-1', icon: 'lucide:rocket'
+    })).toEqual({ conversation_id: 'conversation-1', icon: 'lucide:rocket' });
+    expect(dashboardConversationPatch({
+      type: 'sidebar_conversation_upsert',
+      conversation_id: 'conversation-1',
+      conversation: { conversation_id: 'conversation-1', title: 'Trip', icon: null }
+    })).toEqual({ conversation_id: 'conversation-1', title: 'Trip', icon: null });
+    expect(dashboardConversationPatch({
+      type: 'conversation_updated', conversation_id: 'conversation-1', title: 'Trip'
+    })).toEqual({ conversation_id: 'conversation-1', title: 'Trip' });
+  });
+
   it('drops a queued flush after cleanup', async () => {
     let listener: ((event: { type: string }) => void) | null = null;
     const flush = vi.fn();

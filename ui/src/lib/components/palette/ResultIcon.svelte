@@ -13,6 +13,7 @@
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
   import ProjectAvatar from '$lib/components/projects/ProjectAvatar.svelte';
   import DeliverableIcon from '$lib/components/DeliverableIcon.svelte';
+  import AppIcon from '$lib/components/packages/AppIcon.svelte';
   import { navigationItems } from '$lib/navigation';
   import type { PaletteThumbnails } from '$lib/palette/thumbnails';
   import type { PaletteItem } from '$lib/palette/model';
@@ -49,7 +50,9 @@
 <span class="result-icon" class:conversation={item.kind === 'conversation' || item.kind === 'agent'} class:task={item.kind === 'task'}
   class:schedule={item.kind === 'schedule'} class:document={item.kind === 'deliverable' || extension === 'pdf'}
   class:spreadsheet={['xlsx', 'xls', 'csv'].includes(extension)} use:thumbnail>
-  {#if item.kind === 'project'}
+  {#if item.kind === 'app'}
+    <AppIcon app={item.app ?? null} src={item.app_icon_url ?? null} class="h-10 w-10" />
+  {:else if item.kind === 'project'}
     <ProjectAvatar name={item.title} avatarUrl={item.project_avatar_url}
       icon={item.project_icon} color={item.project_color} class="h-10 w-10" />
   {:else if (item.kind === 'conversation' || item.kind === 'agent') && item.agent_name}

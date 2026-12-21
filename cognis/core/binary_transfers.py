@@ -16,7 +16,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis.artifacts.store import ArtifactStore, sanitize_artifact_filename
 from cognis.store.coordination import database_now, database_now_expression
-from cognis.store.models import BinaryTransferRow, BinaryTransferScopeRow, Session
+from cognis.store.models import (
+    ArtifactRecordRow,
+    BinaryTransferRow,
+    BinaryTransferScopeRow,
+    Session,
+)
 from cognis.transfers.models import (
     TransferGrant,
     TransferReceipt,
@@ -95,9 +100,13 @@ class BinaryTransferService:
         call_id: str,
         tool_name: str,
         executor_id: str,
+        sql_sources: tuple[str, ...] = (),
     ) -> tuple[str, TransferGrant]:
         """Issue an internal capability only after the router authorizes the call."""
         token = secrets.token_urlsafe(32)
+        # The stored hash covers the exact revisions as well as the nonce.
+        if sql_sources:
+            token += "." + ".".join(sorted(set(sql_sources)))
         scope_id = uuid.uuid4().hex
         async with self.sessions() as db:
             now = await database_now(db)
@@ -158,6 +167,31 @@ class BinaryTransferService:
             if scope.state != "active" or expires <= now:
                 raise TransferRejected("Transfer admission has expired")
         return scope
+
+    async def sql_source(self, token: str, ref: str) -> ArtifactRecordRow:
+        """Redeem a controller-authorized source only during the owning SQL attempt."""
+        from cognis.core.artifact_revisions import ContentActor
+        from cognis.core.data_sql import authorized_source
+        from cognis.data_sql import INTERNAL_DATA_SQL_TOOL
+        from cognis.models.deliverable import ArtifactRevisionError
+
+        async with self.sessions() as db:
+            scope = await self._scope(db, token, admission=True)
+            if scope.tool_name != INTERNAL_DATA_SQL_TOOL or ref not in token.split(".")[1:]:
+                raise TransferRejected("Source unavailable")
+            actor = ContentActor(
+                user_email=scope.owner_email,
+                agent_id=scope.agent_id,
+                session_id=scope.session_id,
+                conversation_id=scope.conversation_id,
+            )
+            try:
+                row = await authorized_source(db, actor, ref)
+            except ArtifactRevisionError:
+                raise TransferRejected("Source unavailable") from None
+            if row.artifact_id != ref or row.owner_email != scope.owner_email:
+                raise TransferRejected("Source unavailable")
+            return row
 
     def _descriptor(self, row: BinaryTransferRow) -> UploadDescriptor:
         return UploadDescriptor(

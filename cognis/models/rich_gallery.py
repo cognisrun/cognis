@@ -30,6 +30,7 @@ class GalleryLink(Definition):
 
     param: str = Field(pattern=NAME_PATTERN)
     value: str = Field(min_length=1, max_length=128)
+    page: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class GalleryFallbackImage(Definition):
@@ -56,6 +57,9 @@ class GalleryQueryBlock(Definition):
     """Responsive grid of large picture cards from data rows."""
 
     type: Literal["gallery"]
+    size: Literal["hero"] | None = Field(
+        default=None, description="Use hero for one full-column picture per row, up to 480px tall."
+    )
     items: DataField = Field(
         description=(
             "Rows image (art_ id or null), title and optional caption, badge, tone "
@@ -118,6 +122,18 @@ def validate_rows(block_type: str, fields: dict[str, Any]) -> None:
     if len(rows) > MAX_GALLERY_ROWS:
         raise ValueError(f"items must not exceed {MAX_GALLERY_ROWS} rows")
     for row in rows:
+        badges = row.get("badges")
+        if badges is not None:
+            if not isinstance(badges, list) or len(badges) > 8:
+                raise ValueError("items.badges must be a list of up to eight statuses")
+            for badge in badges:
+                if (
+                    not isinstance(badge, dict)
+                    or not isinstance(badge.get("label"), str)
+                    or not badge["label"].strip()
+                    or badge.get("tone", "neutral") not in GALLERY_TONES
+                ):
+                    raise ValueError("each badge needs a label and an optional status tone")
         image = row.get("image")
         if image is not None and not (isinstance(image, str) and _ARTIFACT_ID.fullmatch(image)):
             raise ValueError("items.image must be an artifact id or null")

@@ -79,7 +79,12 @@ async def step(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
     loop._task_queue = queue
     loop._session_factory = factory
 
-    def ctx_for(task_id: str, mode: OrchestrationMode, agent: AgentDefinition) -> StepContext:
+    def ctx_for(
+        task_id: str | None,
+        mode: OrchestrationMode,
+        agent: AgentDefinition,
+        turn_id: str | None = None,
+    ) -> StepContext:
         return StepContext(
             step_definition=StepDefinition(name="handle", type="run", prompt=""),
             session=SimpleNamespace(
@@ -96,7 +101,8 @@ async def step(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
             agent=agent,
             policy=WORKFLOW_POLICY,
             task_id=task_id,
-            step_run_id="step-run",
+            step_run_id="step-run" if task_id else None,
+            turn_id=turn_id,
             orchestration_mode=mode,
         )
 
@@ -104,7 +110,8 @@ async def step(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
         name: str,
         arguments: dict[str, Any],
         *,
-        task_id: str = parent.task_id,
+        task_id: str | None = parent.task_id,
+        turn_id: str | None = None,
         mode: OrchestrationMode = OrchestrationMode.TASK_PRIMARY,
         agent: AgentDefinition = AgentDefinition(
             agent_id="primary", owner_email=_OWNER, name="Primary"
@@ -114,7 +121,7 @@ async def step(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
             arguments = {"description": "Do the follow-up work.", **arguments}
         return await loop._handle_orchestration_tool(
             ToolCall(call_id=f"call-{name}", name=name, arguments=arguments),
-            ctx=ctx_for(task_id, mode, agent),
+            ctx=ctx_for(task_id, mode, agent, turn_id),
             events_to_record=[],
         )
 
@@ -149,6 +156,43 @@ async def test_task_step_creates_task_for_preferred_channel_with_parent(step) ->
     assert task.delivery_target is None
     assert (task.source_type, task.source_ref) == ("task", step.parent_id)
     assert task.source_session_id == "step-session"
+
+
+@pytest.mark.asyncio
+async def test_task_step_work_records_its_task_origin_and_ignores_a_claimed_one(step) -> None:
+    result = await step.call(
+        "create_task",
+        {
+            "title": "Review the pull request",
+            "origin": {"type": "document", "id": "dlv_claimed"},
+            "external": {"system": "github", "key": "github:example/repo#5"},
+        },
+    )
+
+    task = await _stored_task(step, result)
+    assert (task.origin_type, task.origin_id, task.origin_anchor) == ("task", step.parent_id, None)
+    assert (task.external_system, task.external_key) == ("github", "github:example/repo#5")
+    listed = json.loads(
+        (
+            await step.call("list_work_items", {"origin_type": "task", "origin_id": step.parent_id})
+        ).output
+    )
+    assert [item["id"] for item in listed["items"]] == [f"task:{task.task_id}"]
+    assert listed["items"][0]["external"]["key"] == "github:example/repo#5"
+
+
+@pytest.mark.asyncio
+async def test_chat_work_has_a_chat_origin_and_no_turn_anchor(step) -> None:
+    result = await step.call(
+        "create_task", {"title": "Check the logs"}, task_id=None, turn_id="turn-7"
+    )
+
+    task = await _stored_task(step, result)
+    assert (task.origin_type, task.origin_id, task.origin_anchor) == (
+        "chat",
+        "step-conversation",
+        None,
+    )
 
 
 @pytest.mark.asyncio

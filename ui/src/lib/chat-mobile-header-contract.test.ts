@@ -8,13 +8,16 @@ const pageSource = readFileSync(
   resolve('src/routes/(app)/chat/[conversationId]/+page.svelte'),
   'utf8',
 );
+const timelineSource = readFileSync(resolve('src/lib/components/chat-surface/SurfaceTimeline.svelte'), 'utf8');
+// The header block closes the page's `{#if !navigation.selected}` at its own indentation.
+const HEADER_END = '\n      {/if}';
 
 afterEach(cleanup);
 
 describe('mobile chat header contract', () => {
   it('keeps the canonical inspector action inside the single title header', () => {
     const headerStart = pageSource.indexOf('data-testid="chat-header"');
-    const headerEnd = pageSource.indexOf('{#if chatSearchOpen}', headerStart);
+    const headerEnd = pageSource.indexOf(HEADER_END, headerStart);
     const header = pageSource.slice(headerStart, headerEnd);
 
     expect(headerStart).toBeGreaterThan(-1);
@@ -46,9 +49,10 @@ describe('mobile chat header contract', () => {
 
   it('keeps header spacing responsive and delegates status-area ownership to shared CSS', () => {
     const headerStart = pageSource.lastIndexOf('<div', pageSource.indexOf('data-testid="chat-header"'));
-    const headerEnd = pageSource.indexOf('{#if chatSearchOpen}', headerStart);
+    const headerEnd = pageSource.indexOf(HEADER_END, headerStart);
     const header = pageSource.slice(headerStart, headerEnd);
 
+    expect(headerEnd).toBeGreaterThan(headerStart);
     expect(header).toContain('lg:py-1.5');
     expect(header).toContain('sm:text-lg');
     expect(header).not.toContain('safe-area-inset-top');
@@ -80,7 +84,6 @@ describe('mobile chat header contract', () => {
     expect(pageSource).toContain('Expand conversation search');
     expect(pageSource).not.toContain('>Filters</span>');
     expect(pageSource).toContain('<Tooltip placement="bottom" text="Refresh conversations" showOnTouch={false}>');
-    expect(pageSource).toContain('<Tooltip placement="bottom" text="New conversation" showOnTouch={false}>');
     expect(pageSource).toContain('showOnTouch={false}');
     expect(pageSource).toContain('use:observeConversationListEnd');
     expect(pageSource).not.toContain('Load more conversations');
@@ -127,13 +130,19 @@ describe('mobile chat header contract', () => {
   });
 
   it('starts the timeline directly below the chat header separator at all widths', () => {
-    expect(pageSource).toContain('px-2.5 pb-1.5 pt-0 sm:px-4 sm:pb-4"');
+    // The page shows its transcript in the shared SurfaceTimeline with that view's own padding.
+    const tagStart = pageSource.indexOf('<SurfaceTimeline');
+    const tag = pageSource.slice(tagStart, pageSource.indexOf('>\n', tagStart));
+    expect(tagStart).toBeGreaterThan(-1);
+    expect(tag).not.toMatch(/\sclass=/);
+    expect(timelineSource).toContain('px-2.5 pb-1.5 pt-0 sm:px-4 sm:pb-4\'');
+    expect(timelineSource).not.toContain('sm:p-4');
     expect(pageSource).not.toContain('px-2.5 py-1.5 sm:p-4');
     expect(pageSource).not.toContain('sm:p-4');
   });
 
   it('routes unread conversations into the waiting lane', () => {
-    expect(pageSource).toContain('partitionSidebarConversationLanes(visibleConversationList, backgroundWork.items)');
+    expect(pageSource).toContain('partitionSidebarConversationLanes(visibleConversationList, chatWorkItems)');
     expect(pageSource).toContain('waitingReason={dashboardConversationWaitingReason(conversation)}');
     expect(pageSource).not.toContain("'Unread activity'");
   });

@@ -3,12 +3,30 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, height=device-height, initial-scale=1.0" />
-    <meta name="theme-color" content="#E9EEF4" />
+    <script>
+      // An installed app behaves like a native one: the page itself never zooms (app.css adds
+      // the touch-action and overscroll rules). Interactive canvases still pinch, double-tap and
+      // pan through their own pointer handlers. Browser tabs keep normal zoom. The scale limits
+      // go into the initial viewport, before first layout; iOS honours them only when installed.
+      (() => {
+        const installed = matchMedia('(display-mode: standalone)').matches
+          || matchMedia('(display-mode: fullscreen)').matches || navigator.standalone === true;
+        if (!installed) return;
+        document.documentElement.dataset.displayMode = 'standalone';
+        const viewport = document.querySelector('meta[name="viewport"]');
+        viewport.content += ', maximum-scale=1, user-scalable=no';
+        // WebKit's own pinch gesture events; pointer and touch events still reach canvases.
+        const block = (event) => event.preventDefault();
+        document.addEventListener('gesturestart', block, { passive: false });
+        document.addEventListener('gesturechange', block, { passive: false });
+      })();
+    </script>
+    <meta name="theme-color" content="#ECECED" />
     <meta name="color-scheme" content="light dark" />
     <script>
       // Paint the last verified account appearance as a cosmetic hint (see
       // src/lib/theme/startup-appearance.ts); account preferences replace it
-      // once they bind. Without a valid hint, Classic follows the OS.
+      // once they bind. Without a valid hint, Porcelain follows the OS.
       (() => {
         const osDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
         let hint = null;
@@ -22,11 +40,11 @@
         const dark = hint && hint.theme !== 'system' ? hint.theme === 'dark' : osDark;
         const palette = hint && hint[dark ? 'dark' : 'light'];
         const root = document.documentElement;
-        root.dataset.themeFamily = palette ? palette.family : 'classic';
+        root.dataset.themeFamily = palette ? palette.family : 'porcelain';
         root.dataset.resolvedTheme = dark ? 'dark' : 'light';
         root.classList.toggle('dark', dark);
         document.querySelector('meta[name="color-scheme"]').content = dark ? 'dark' : 'light';
-        document.querySelector('meta[name="theme-color"]').content = palette ? palette.chrome : (dark ? '#07111A' : '#E9EEF4');
+        document.querySelector('meta[name="theme-color"]').content = palette ? palette.chrome : (dark ? '#18191A' : '#ECECED');
         if (palette) {
           // Literal colors: application CSS has not loaded yet. Higher
           // specificity than the startup defaults below.
@@ -240,6 +258,8 @@
         window.__cognisStartupRecoverySuccess = () => {
           document.getElementById('cognis-startup-loading')?.remove();
         };
+        // The app's render-failure screen reloads through the same draft-saving path.
+        window.__cognisReloadApp = () => reloadWithSavedDraft(false);
 
         window.addEventListener('vite:preloadError', (event) => {
           if (window.__cognisContainedLoads > 0) {
@@ -282,24 +302,22 @@
       /* Self-contained even when application CSS or JavaScript fails to load. */
       :root {
         color-scheme: light;
-        --startup-bg: rgb(var(--color-chrome, 233 238 244)); --startup-surface: rgb(var(--color-surface, 255 255 255)); --startup-text: rgb(var(--color-foreground, 15 23 42));
-        --startup-border: rgb(var(--color-control-border, 203 213 225)); --startup-accent: rgb(var(--color-accent, 3 111 159)); --startup-on-accent: rgb(var(--color-on-accent, 255 255 255));
+        --startup-bg: rgb(var(--color-chrome, 236 236 237)); --startup-surface: rgb(var(--color-surface, 255 255 255)); --startup-text: rgb(var(--color-foreground, 24 25 26));
+        --startup-border: rgb(var(--color-control-border, 212 212 213)); --startup-accent: rgb(var(--color-accent, 23 106 85)); --startup-on-accent: rgb(var(--color-on-accent, 255 255 255));
       }
       :root[data-resolved-theme='dark'] {
         color-scheme: dark;
-        --startup-bg: rgb(var(--color-chrome, 7 17 26)); --startup-surface: rgb(var(--color-surface, 15 23 42)); --startup-text: rgb(var(--color-foreground, 241 245 249));
-        --startup-border: rgb(var(--color-control-border, 100 116 139)); --startup-accent: rgb(var(--color-accent, 56 189 248)); --startup-on-accent: rgb(var(--color-on-accent, 7 17 26));
+        --startup-bg: rgb(var(--color-chrome, 24 25 26)); --startup-surface: rgb(var(--color-surface, 34 35 36)); --startup-text: rgb(var(--color-foreground, 238 239 240));
+        --startup-border: rgb(var(--color-control-border, 104 105 106)); --startup-accent: rgb(var(--color-accent, 119 190 159)); --startup-on-accent: rgb(var(--color-on-accent, 17 24 20));
       }
       @media (prefers-color-scheme: dark) {
         :root:not([data-resolved-theme]) {
           color-scheme: dark;
-          --startup-bg: rgb(var(--color-chrome, 7 17 26)); --startup-surface: rgb(var(--color-surface, 15 23 42)); --startup-text: rgb(var(--color-foreground, 241 245 249));
-          --startup-border: rgb(var(--color-control-border, 100 116 139)); --startup-accent: rgb(var(--color-accent, 56 189 248)); --startup-on-accent: rgb(var(--color-on-accent, 7 17 26));
+          --startup-bg: rgb(var(--color-chrome, 24 25 26)); --startup-surface: rgb(var(--color-surface, 34 35 36)); --startup-text: rgb(var(--color-foreground, 238 239 240));
+          --startup-border: rgb(var(--color-control-border, 104 105 106)); --startup-accent: rgb(var(--color-accent, 119 190 159)); --startup-on-accent: rgb(var(--color-on-accent, 17 24 20));
         }
       }
       html { background: var(--startup-bg); }
-      html[data-native-surface='rail'], html[data-native-surface='rail'] body { background: transparent !important; }
-      html[data-native-surface='rail'] #cognis-startup-loading { display: none; }
       #cognis-startup-loading {
         position: fixed; inset: 0; z-index: 9998; display: grid; place-content: center;
         justify-items: center; gap: 24px; background: var(--startup-bg); color: var(--startup-text);

@@ -74,7 +74,7 @@ export const feedbackApi = {
     return response.blob();
   },
   staging: (conversation: string) => request<FeedbackStagingSnapshot>(`${root}/conversations/${id(conversation)}/staging`),
-  stage: (conversation: string, entry: string, body: { expected_version: number; entry_version_id: string; inclusion: 'prepared' | 'included' }) =>
+  stage: (conversation: string, entry: string, body: { expected_version: number; entry_version_id: string; inclusion: FeedbackStagedItem['inclusion'] }) =>
     request<FeedbackStagedItem>(`${root}/conversations/${id(conversation)}/staging/${id(entry)}`, { method: 'PUT', body: JSON.stringify(body) }),
   unstage: (conversation: string, item: FeedbackStagedItem) =>
     request<void>(`${root}/conversations/${id(conversation)}/staging/${id(item.entry_id)}?expected_version=${item.staging_version}`, { method: 'DELETE' }),

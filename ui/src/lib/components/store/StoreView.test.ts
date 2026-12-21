@@ -183,7 +183,7 @@ describe('store', () => {
     const { rerender } = render(StoreView, { tab: 'installed', onSelect: vi.fn() });
     const row = await screen.findByTestId('installed-row');
     expect(row).toHaveTextContent('Journal');
-    expect(row).toHaveTextContent('1.3.0');
+    expect(row).toHaveTextContent('1.4.1');
     expect(row).toHaveTextContent('Included with Cognis');
     expect(row).toHaveTextContent('2 apps · Error');
     expect(screen.queryByText(/^Update to/)).not.toBeInTheDocument();
@@ -247,8 +247,8 @@ describe('store', () => {
   it('says what a later Cognis brings of an included app instead of offering an update', async () => {
     catalog.mockResolvedValue(officialCatalog());
     render(StoreView, { tab: 'installed', onSelect: vi.fn() });
-    const row = await screen.findByTestId('installed-row');
-    expect(row).toHaveTextContent('Comes with Cognis 99.0.0');
+    const installed = await screen.findByRole('list', { name: 'Installed' });
+    expect(within(installed).getByText('Comes with Cognis 99.0.0')).toBeVisible();
     expect(screen.queryByText(/^Update to/)).not.toBeInTheDocument();
   });
 

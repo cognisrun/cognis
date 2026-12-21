@@ -64,6 +64,17 @@ describe('ChatV2Composer', () => {
     expect(await screen.findByRole('button', { name: /Record voice message/ })).toBeInTheDocument();
   });
 
+  it('leaves sending to its owner when asked: no send button, the recorder stays, Enter still sends', async () => {
+    const onSend = vi.fn();
+    render(ChatV2Composer, props({ value: 'Draft', showSend: false, minRows: 3, onSend }));
+    const input = screen.getByRole('textbox');
+    expect(input).toHaveAttribute('rows', '3');
+    expect(screen.queryByRole('button', { name: 'Send' })).not.toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /Record voice message/ })).toBeInTheDocument();
+    await fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSend).toHaveBeenCalledOnce();
+  });
+
   it('queues a draft during an active turn and stops when the draft is empty', async () => {
     const onSend = vi.fn();
     const onStop = vi.fn();

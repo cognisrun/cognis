@@ -26,7 +26,7 @@ function props() {
   }) };
   return { id: 'coffee', endpoint: '/coffee', live, payload: { blocks: [{ title: 'Stock' }] },
     actions: { runtime: null, state: writable<ActionState>({ definitions: {}, items: [], pending: [], canAct: false,
-      canInspect: false, interactive: false, open: false, selected: null, error: '', agentName: null }) } };
+      canInspect: false, interactive: false, open: false, selected: null, error: '', agentName: null, workOrigin: null }) } };
 }
 it('shows safe dependencies and opens errors without offering source to a guest', async () => {
   vi.mocked(request).mockResolvedValue(base);

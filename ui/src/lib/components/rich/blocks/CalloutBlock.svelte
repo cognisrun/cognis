@@ -4,6 +4,8 @@
   import { blockTone } from '../block-helpers';
   import { resolveNumberFormat, statusTone, toneLabel } from '$lib/rich-value-tone';
   import { getRichViewerContext } from '../viewer-context';
+  import { editionLanguage } from '../edition';
+  const cs = editionLanguage();
   import { getActionsContext } from '../actions';
   import RichIcon from '../RichIcon.svelte';
   import RichIconTile from '../RichIconTile.svelte';
@@ -11,6 +13,7 @@
   import TriangleAlert from 'lucide-svelte/icons/triangle-alert';
   import OctagonAlert from 'lucide-svelte/icons/octagon-alert';
   import Info from 'lucide-svelte/icons/info';
+  import Clock from 'lucide-svelte/icons/clock';
 
   export let block: RichBlock;
 
@@ -21,7 +24,7 @@
   // A focus callout is a call to action: its tone is the `tone` field (info when absent), never the variant.
   $: tone = focus ? statusTone(block.tone) ?? 'info' : blockTone(block);
   $: run = focus && typeof block.run === 'string' ? block.run : '';
-  $: ToneIcon = toneIcons[tone as keyof typeof toneIcons] ?? Info;
+  $: ToneIcon = block.deadline ? Clock : toneIcons[tone as keyof typeof toneIcons] ?? Info;
   $: spoken = focus ? toneLabel(tone, resolveNumberFormat(viewer?.numberFormat(), block.number_format).locale) : null;
 </script>
 
@@ -31,6 +34,7 @@
       {#if block.icon}<RichIcon icon={block.icon} />{:else}<svelte:component this={ToneIcon} size={22} strokeWidth={2} />{/if}
     </RichIconTile>
     <div class="focus-text">
+      {#if block.deadline}<div class="deadline">{cs() ? 'Rozhodnout do' : 'Decision by'} <time>{block.deadline}</time></div>{/if}
       {#if spoken}<span class="sr-only" lang={spoken.lang}>{spoken.label}</span>{/if}
       <strong>{@html renderInlineMarkdown(blockTitle(block) || 'Note')}</strong>
       <div class="rich-markdown">{@html renderMarkdown(blockBody(block))}</div>
@@ -65,6 +69,9 @@
     box-shadow: 0 0 0 1px var(--rich-tone-border);
   }
   .focus-text { flex: 1 1 14rem; min-width: 0; }
+  .rich-callout-focus:has(.deadline) { background:color-mix(in srgb,var(--rich-accent) 12%,var(--rich-surface)); }
+  .deadline { font-size:1.2rem; font-weight:600; color:var(--rich-text); margin-bottom:.5rem; }
+  .deadline time { color:color-mix(in srgb,var(--rich-accent) 65%,var(--rich-text)); font-size:1.6rem; font-variant-numeric:tabular-nums; }
   .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
   /* The tile must read against the strip, which is washed with the same tone. */
   .rich-callout-focus :global(.rich-icon-tile) { background: color-mix(in srgb, var(--rich-tone-fg) 16%, transparent); }

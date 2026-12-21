@@ -13,6 +13,18 @@ from cognis.store.queries import get_user_ui_state_value
 USER_PREFERENCES_STATE_KEY = "ui.preferences"
 
 
+def stored_preferences(preferences: UserPreferencesResponse) -> dict[str, Any]:
+    """The JSON kept for ``preferences``: without ``dismissed_notices`` while there are none.
+
+    A replica of the previous release rejects a preferences row with a key it does not know, so a
+    person who dismissed nothing keeps a row every replica can read during a rolling upgrade.
+    """
+    value = preferences.model_dump(mode="json")
+    if not value["display"]["dismissed_notices"]:
+        del value["display"]["dismissed_notices"]
+    return value
+
+
 def preferences_from_state(value: dict[str, Any] | None) -> UserPreferencesResponse:
     """Read preferences without changing unknown stored theme families."""
     if not value:

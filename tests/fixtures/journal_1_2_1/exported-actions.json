@@ -1,0 +1,54 @@
+{
+  "note": {
+    "label":"Write to Journal",
+    "inputs":{"title":{"type":"text","label":"Note / Poznámka","required":true,"max_length":200}},
+    "workflow":{"steps":[{"name":"save","type":"tool_call","tool_call":{
+      "tool":"data_sql","allow_side_effects":true,"args":{
+        "sources":{"j":"${source}"},"params":{"title":"{{ inputs.title }}"},
+        "sql":[
+          "INSERT INTO j.items SELECT 'note:' || uuid()::VARCHAR,'note',$title,(SELECT value FROM j.meta WHERE key='collector'),current_actor(),'dashboard',NULL,NULL,'done','silent',NULL,now(),NULL,NULL,NULL,now(),current_actor(),now(),current_actor(),now()",
+          "INSERT INTO j.events SELECT now(),id,current_actor(),'add',title FROM j.items WHERE kind='note' AND created_at=now() AND title=$title"
+        ],"commit":"Journal: save note"
+      }
+    }}]}
+  },
+  "done": {
+    "label":"Mark done",
+    "inputs":{"id":{"type":"text","label":"Item","max_length":200,"required":true}},
+    "workflow":{"steps":[{"name":"save","type":"tool_call","tool_call":{
+      "tool":"data_sql","allow_side_effects":true,"args":{
+        "sources":{"j":"${source}"},"params":{"id":"{{ inputs.id }}"},
+        "sql":[
+          "UPDATE j.items SET state='done', closed_at=now(), updated_at=now(), updated_by=current_actor() WHERE id=$id AND state NOT IN ('done','dropped') AND (owner LIKE 'user:%' OR kind='waiting_for')",
+          "INSERT INTO j.events SELECT now(),id,current_actor(),'close','Marked done' FROM j.items WHERE id=$id AND closed_at=now()"
+        ],"commit":"Journal: mark done"
+      }
+    }}]}
+  },
+  "add": {
+    "label":"Add to Journal",
+    "inputs":{"title":{"type":"text","label":"Title","required":true,"max_length":200}},
+    "workflow":{"steps":[{"name":"save","type":"tool_call","tool_call":{
+      "tool":"data_sql","allow_side_effects":true,"args":{
+        "sources":{"j":"${source}"},"params":{"title":"{{ inputs.title }}"},
+        "sql":[
+          "INSERT INTO j.items SELECT 'task:' || uuid()::VARCHAR,'commitment',$title,(SELECT value FROM j.meta WHERE key='collector'),current_actor(),'dashboard',NULL,NULL,'open','digest',NULL,now(),NULL,NULL,NULL,now(),current_actor(),now(),current_actor(),NULL",
+          "INSERT INTO j.events SELECT now(),id,current_actor(),'add',title FROM j.items WHERE created_at=now() AND title=$title"
+        ],"commit":"Journal: add commitment"
+      }
+    }}]}
+  },
+  "tomorrow": {
+    "label":"Remind me tomorrow",
+    "inputs":{"id":{"type":"text","label":"Item","required":true,"max_length":200}},
+    "workflow":{"steps":[{"name":"save","type":"tool_call","tool_call":{
+      "tool":"data_sql","allow_side_effects":true,"args":{
+        "sources":{"j":"${source}"},"params":{"id":"{{ inputs.id }}"},
+        "sql":[
+          "UPDATE j.items SET next_at=timezone(z,date_trunc('day',timezone(z,now())) + INTERVAL '1 day 9 hours'),updated_at=now(),updated_by=current_actor() FROM (SELECT value AS z FROM j.meta WHERE key='timezone') WHERE id=$id AND owner LIKE 'user:%' AND state NOT IN ('done','dropped') AND kind NOT IN ('event','waiting_for') AND (CASE WHEN kind='reminder' THEN next_at ELSE due_at END)<timezone(z,date_trunc('day',timezone(z,now())) + INTERVAL '1 day')",
+          "INSERT INTO j.events SELECT now(),id,current_actor(),'snooze','Tomorrow' FROM j.items WHERE id=$id AND updated_at=now()"
+        ],"commit":"Journal: morning reminder"
+      }
+    }}]}
+  }
+}

@@ -479,6 +479,8 @@ async def _content_read_predicate(
     candidate_ids: Sequence[str] | None = None,
     listing: bool = False,
 ) -> Any:
+    from cognis.core.packages.privacy import within_personal_scope
+
     owned, outputs = await _owned_content_predicates(
         session,
         owner_email=owner_email,
@@ -521,7 +523,10 @@ async def _content_read_predicate(
                 _within_person_projects(model, person_projects),
             ),
         )
-        return sa.or_(writable, model.project_id.in_(project_ids))
+        return sa.and_(
+            within_personal_scope(model, owner_email),
+            sa.or_(writable, model.project_id.in_(project_ids)),
+        )
     if agent_id:
         retained_projects: Any = sa.false()
         # Project permission is independent of which documents exist. Keep
@@ -553,9 +558,8 @@ async def _content_read_predicate(
             retained_projects,
             sa.and_(owned, explicit, _within_person_projects(model, person_projects)),
         )
-    if not project_ids:
-        return owned
-    return sa.or_(owned, model.project_id.in_(project_ids))
+    allowed = sa.or_(owned, model.project_id.in_(project_ids)) if project_ids else owned
+    return sa.and_(within_personal_scope(model, owner_email), allowed)
 
 
 def _owner_agent_rule(
@@ -733,20 +737,55 @@ async def artifact_authorized_for_conversation(
     session_id: str | None = None,
 ) -> bool:
     """Authorize persisted artifact bytes without loading them."""
-    if artifact is None or not artifact_row_is_live(artifact):
+    if artifact is None:
         return False
-    expires = artifact.expires_at
-    if expires is not None and expires.replace(tzinfo=expires.tzinfo or UTC) <= datetime.now(UTC):
-        return False
-    allowed = await readable_artifact_ids(
+    allowed = await artifacts_authorized_for_conversation(
         session,
-        [artifact.artifact_id],
+        artifacts=[artifact],
         owner_email=owner_email,
         conversation_id=conversation_id,
         agent_id=agent_id,
         session_id=session_id,
     )
     return artifact.artifact_id in allowed
+
+
+async def artifacts_authorized_for_conversation(
+    session: AsyncSession,
+    *,
+    artifacts: Sequence[Any],
+    owner_email: str | None,
+    conversation_id: str | None,
+    agent_id: str | None = None,
+    session_id: str | None = None,
+) -> set[str]:
+    """Authorize several artifact rows by the rules of ``artifact_authorized_for_conversation``.
+
+    Returns the IDs that pass. The number of SQL statements does not depend on how
+    many artifacts are given.
+    """
+    now = datetime.now(UTC)
+    candidates = sorted(
+        {
+            artifact.artifact_id
+            for artifact in artifacts
+            if artifact_row_is_live(artifact)
+            and (
+                artifact.expires_at is None
+                or artifact.expires_at.replace(tzinfo=artifact.expires_at.tzinfo or UTC) > now
+            )
+        }
+    )
+    if not candidates:
+        return set()
+    return await readable_artifact_ids(
+        session,
+        candidates,
+        owner_email=owner_email,
+        conversation_id=conversation_id,
+        agent_id=agent_id,
+        session_id=session_id,
+    )
 
 
 def artifact_row_unavailable(row: Any) -> bool:

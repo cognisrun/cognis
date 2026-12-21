@@ -24,9 +24,13 @@
 
   let hydrated = $state(false);
   let revealed = $state(false);
+  // Chat renders only once signed in; the app-links reply waits for the same.
+  const linksReply = page.url.searchParams.has('app-links') || page.url.searchParams.has('object-refs');
+  let signedIn = $state(!linksReply);
   onMount(() => {
     hydrated = true;
-    if (page.url.searchParams.has('favorites') || contentImage) void auth.bootstrap();
+    if (linksReply) void auth.bootstrap().then(() => { signedIn = true; });
+    else if (page.url.searchParams.has('favorites') || contentImage) void auth.bootstrap();
   });
 
   // ?content-image: a reply and a delivered Markdown task result that show a stored image inline.
@@ -94,7 +98,22 @@
     format: 'markdown', rich_payload: null, title: 'Deposit overdue',
     content: `# Deposit overdue\n\nAmount 32 213 CZK, due 1 December.\n\n![QR payment](${qrImage})\n\nReply by Friday.`,
   });
-  const introductionText = contentImage ? imageReply : page.url.searchParams.has('markdown') ? messageMarkdown : page.url.searchParams.has('tasks') ? taskList : 'The reconnect change is complete. Here is the release assessment and the one remaining check.';
+  // ?app-links: a reply that links an app document, a plain document, a deleted one and another site.
+  const appLinksReply = `Today's edition is ready: [Ranní vydání · 16. 12.](/d/dlv_${'e'.repeat(32)}?from=apps)\n\n`
+    + `The notes are in [/d/dlv_${'c'.repeat(32)}](/d/dlv_${'c'.repeat(32)}), last week's [archive](/d/dlv_${'0'.repeat(32)}) is gone.\n\n`
+    + 'Source: [ČT24](https://ct24.ceskatelevize.cz/).';
+  // ?object-refs: IDs as agents write them, in inline code, in prose and in a code block
+  // (?object-refs=examples: only the two sentences in inline code).
+  const objectRefsReply = "…after the other worker's round-3 branch (`mconv_c9431447f7e6412792fa7e53`) merges…\n\n"
+    + 'Mockup sources: `art_93a0de5f728e43f99311a6e98c8faae3` (HTML/CSS, synthetic data…)'
+    + (page.url.searchParams.get('object-refs') === 'examples' ? '' : `\n\nThe brief is task_${'7'.repeat(32)}, the old one task_${'0'.repeat(32)}.\n\n`
+      + '```sh\ncognis tasks show task_' + '7'.repeat(32) + '\n```'
+      // The same worker again, then an ID far below the fold.
+      + `\n\nAsk mconv_c9431447f7e6412792fa7e53 when it is done, or conv_${'a'.repeat(32)}.\n\n`
+      + Array.from({ length: 80 }, (_, index) => `Note ${index + 1}.`).join('\n\n')
+      + `\n\nFinally, proj_${'f'.repeat(32)}.`);
+  const introductionText = page.url.searchParams.has('object-refs') ? objectRefsReply
+    : page.url.searchParams.has('app-links') ? appLinksReply : contentImage ? imageReply : page.url.searchParams.has('markdown') ? messageMarkdown : page.url.searchParams.has('tasks') ? taskList : 'The reconnect change is complete. Here is the release assessment and the one remaining check.';
   const introduction: MessageTimelineItem = {
     id: 'chat-flow-introduction', kind: 'message', role: 'assistant',
     content: introductionText, html: renderMarkdown(introductionText), seq: null,
@@ -115,8 +134,8 @@
     <div class="p-4"><AttachmentSaveButton filename="preview.txt" resolveUrl={async () => null} /></div>
   {/if}
   <section class="mx-auto w-full px-4 py-8 sm:px-8" class:max-w-5xl={!page.url.searchParams.has('wide') && !page.url.searchParams.has('narrow')} class:max-w-3xl={page.url.searchParams.has('narrow')} data-testid="chat-deliverable-preview">
-    <ChatMessage item={introduction} />
-    {#if page.url.searchParams.has('markdown')}
+    {#if signedIn}<ChatMessage item={introduction} />{/if}
+    {#if page.url.searchParams.has('markdown') && signedIn}
       <ChatMessage item={{ ...introduction, id: 'chat-markdown-user', role: 'user' }} />
       <Button onclick={() => addToast('Conversation created', 'success')}>Show notification</Button>
       <ToastViewport />

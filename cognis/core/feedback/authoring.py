@@ -48,7 +48,9 @@ def result_relation(
 async def assert_writing_execution(db: AsyncSession, scope: ExecutionScope) -> None:
     """Serialize result acceptance with the canonical execution cancellation owner."""
     session = await db.get(Session, scope.session_id)
-    if session is None or session.status != "active":
+    # Startup recovery idles any session untouched for minutes, also one a running step of
+    # another replica still uses; idle is not terminal, the task and step checks decide.
+    if session is None or session.status not in {"active", "idle"}:
         raise FeedbackError(409, "execution_changed", "The producing execution is no longer active")
     if scope.task_id:
         task = await db.scalar(select(Task).where(Task.task_id == scope.task_id).with_for_update())

@@ -134,6 +134,42 @@ def test_person_may_change_any_item(store: JournalStore) -> None:
     ]
 
 
+def test_a_snoozed_item_needs_attention_only_after_it_wakes(store: JournalStore) -> None:
+    add(store, actor=OWNER_ACTOR, agent="laforge", item_id="dl:1", kind="deadline")
+    add(store, actor=OWNER_ACTOR, agent="laforge", item_id="dl:2", kind="deadline")
+    add(store, actor=OWNER_ACTOR, agent="laforge", item_id="wait:1", owner="ext:landlord")
+    assert store.query("SELECT id FROM j.v_attention ORDER BY id") == [
+        {"id": "dl:1"},
+        {"id": "dl:2"},
+        {"id": "wait:1"},
+    ]
+
+    snooze(store, actor=OWNER_ACTOR, item_id="dl:2")
+    snooze(store, actor=OWNER_ACTOR, item_id="wait:1")
+
+    assert store.query("SELECT id, on_you, waiting FROM j.v_attention") == [
+        {"id": "dl:1", "on_you": True, "waiting": False}
+    ]
+
+    # Its time passes: the items are back.
+    store.sql(
+        [
+            "UPDATE j.items SET next_at = now() - INTERVAL 1 HOUR, updated_at = now(), "
+            "updated_by = current_actor() WHERE state = 'snoozed'",
+            "INSERT INTO j.events VALUES (now(), 'dl:2', current_actor(), 'update', NULL)",
+            "INSERT INTO j.events VALUES (now(), 'wait:1', current_actor(), 'update', NULL)",
+        ],
+        {},
+        actor=OWNER_ACTOR,
+        commit="wake",
+    )
+    assert store.query("SELECT id FROM j.v_attention ORDER BY id") == [
+        {"id": "dl:1"},
+        {"id": "dl:2"},
+        {"id": "wait:1"},
+    ]
+
+
 def test_collector_writes_other_agents_items_only_for_a_check(store: JournalStore) -> None:
     add(
         store, actor="riker", agent="lumi", item_id="cal:1", source="check:calendar", action="check"

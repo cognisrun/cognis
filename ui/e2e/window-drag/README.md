@@ -1,6 +1,6 @@
 # Dashboard window geometry acceptance
 
-This compiled fixture mounts actual `CompactConversationChat` components with
+This compiled fixture mounts actual `SurfaceConversation` components with
 120 synthetic markdown messages per chat. All API and WebSocket traffic is mocked.
 It exercises the real manager and retained-layout persistence consumers without
 connecting to a backend.
@@ -10,7 +10,7 @@ connecting to a backend.
 - Default: stable explicit timeline scopes. This is **geometry-isolation evidence
   only**, not acceptance of production chat acquisition or scroll preservation.
 - `DRAG_ORIGINAL_SCOPE=1`: original prop path
-  `<CompactConversationChat conversationId={windowState.entityId} embedded />`.
+  `<SurfaceConversation conversationId={windowState.entityId} embedded />`.
   The same test retains its scroll assertion; a failure must not be skipped or
   treated as accepted geometry-only preservation.
 
@@ -41,7 +41,7 @@ The geometry fix produced one final publication and two writes but failed scroll
 preservation. These observations are not waived by stable-scope success.
 
 Source leads, **not a proven root cause**:
-`CompactConversationChat.svelte:144` derives a scope object;
+`SurfaceConversation.svelte:144` derives a scope object;
 `ScopedChatV2Timeline.svelte:552–573` acquires its controller in a reactive effect
 and resets loading and scroll-follow state. The sync owner must determine which
 tracked dependency/identity causes reacquisition on manager publication and own

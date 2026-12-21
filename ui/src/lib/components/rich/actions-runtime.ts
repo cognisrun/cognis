@@ -1,15 +1,15 @@
 import { get, type Writable } from 'svelte/store';
 import { request } from '$lib/feedback/transport';
-import type { ActionDefinition, ActionRun, ActionState, DocumentActionClient, PendingAction } from './actions';
+import { FAILED_RUN_STATUSES, actionRunsParams, type ActionDefinition, type ActionRun, type ActionRunsQuery, type ActionState, type DocumentActionClient, type PendingAction } from './actions';
 import type { LiveContext } from './live-data';
 
-const FAILED_RUN = new Set(['failed', 'cancelled', 'rejected', 'denied', 'error']);
 const POLL_MS = 1500, SAVED_MS = 2500;
 const REFRESH_HINT = 'Refresh the data and try again.';
 
 function privateActionClient(): DocumentActionClient {
   return {
-    list: id => request(`/api/v1/deliverables/${encodeURIComponent(id)}/action-runs`),
+    list: (id, query?: ActionRunsQuery) => request(`/api/v1/deliverables/${encodeURIComponent(id)}/action-runs${query
+      ? `?${new URLSearchParams(actionRunsParams(query))}` : ''}`),
     run: (id, action, input) => request(`/api/v1/deliverables/${encodeURIComponent(id)}/actions/${encodeURIComponent(action)}/runs`,
       { method: 'POST', body: JSON.stringify(input) }),
     upload: async (id, action, input, key, slot, file, progress) => {
@@ -22,7 +22,7 @@ function privateActionClient(): DocumentActionClient {
 
 export function createActionsRuntime(state: Writable<ActionState>, live?: LiveContext) {
   let client: DocumentActionClient | null = null, privateClient: DocumentActionClient | undefined;
-  let id = '', identity = '', mounted = false, generation = 0;
+  let id = '', identity = '', mounted = false, generation = 0, loaded = false;
   let stopLive = () => {}, poll: ReturnType<typeof setInterval> | undefined;
   const savedTimers = new Map<string, ReturnType<typeof setTimeout>>();
   function patch(pendingId: string, change: Partial<PendingAction>) {
@@ -39,7 +39,7 @@ export function createActionsRuntime(state: Writable<ActionState>, live?: LiveCo
   function failure(run: ActionRun): string {
     // The document's own check explains itself; refreshing would not change its answer.
     if (run.error_source === 'document' && run.error) return run.error;
-    return `${run.error || 'The run did not complete.'} ${REFRESH_HINT}`;
+    return run.error ? `${run.error} ${REFRESH_HINT}` : REFRESH_HINT;
   }
   // A completed run is only shown as saved once a data load that started after the completion was applied.
   function settle() {
@@ -47,7 +47,7 @@ export function createActionsRuntime(state: Writable<ActionState>, live?: LiveCo
       if (item.phase !== 'running' || !item.runId) continue;
       const run = get(state).items.find(value => value.run_id === item.runId);
       if (!run) continue;
-      if (FAILED_RUN.has(run.status)) patch(item.id, { phase: 'failed', error: failure(run) });
+      if (FAILED_RUN_STATUSES.has(run.status)) patch(item.id, { phase: 'failed', error: failure(run) });
       else if (run.status !== 'completed') continue;
       else if (!live) saved(item.id);
       else {
@@ -67,7 +67,7 @@ export function createActionsRuntime(state: Writable<ActionState>, live?: LiveCo
       if (item.phase !== 'syncing') continue;
       if ((data.applied ?? 0) > item.mark) saved(item.id);
       else if (!data.loading && (data.error ? (data.requested ?? 0) : (data.degraded ?? 0)) > item.mark) {
-        patch(item.id, { phase: 'failed', error: `The run completed, but the data could not be reloaded. ${REFRESH_HINT}` });
+        patch(item.id, { phase: 'failed', committed: true, error: `The run completed, but the data could not be reloaded. ${REFRESH_HINT}` });
       }
     }
   }
@@ -77,11 +77,17 @@ export function createActionsRuntime(state: Writable<ActionState>, live?: LiveCo
     try {
       const result = await client.list(id);
       if (epoch !== generation) return;
-      state.update(value => ({ ...value, items: result.items, canAct: result.can_act, canInspect: result.can_inspect, agentName: result.agent_name ?? null, error: '' }));
+      const origin = result.work_origin?.id ? { type: result.work_origin.type, id: result.work_origin.id } : null;
+      loaded = true;
+      state.update(value => ({ ...value, items: result.items, canAct: result.can_act, canInspect: result.can_inspect, agentName: result.agent_name ?? null, workOrigin: origin, error: '' }));
       settle();
     } catch (error) {
       if (epoch !== generation) return;
-      state.update(value => ({ ...value, items: [], selected: null, canAct: false, error: error instanceof Error ? error.message : 'Could not load actions.' }));
+      const message = error instanceof Error ? error.message : 'Could not load actions.';
+      // A failed refresh says so but keeps what the last load established: the person's access and the
+      // recorded runs (a failure and its Retry) do not vanish because one request failed.
+      state.update(value => loaded ? { ...value, error: message }
+        : { ...value, items: [], selected: null, canAct: false, error: message });
     }
   }
   return {
@@ -95,7 +101,7 @@ export function createActionsRuntime(state: Writable<ActionState>, live?: LiveCo
         if (id !== nextId) { id = nextId; void reload(); }
         return;
       }
-      identity = nextIdentity; id = nextId; client = effectiveClient; generation++;
+      identity = nextIdentity; id = nextId; client = effectiveClient; generation++; loaded = false;
       state.update(value => ({ ...value, definitions, interactive: !!client, items: [], pending: [], canAct: false, error: '' }));
       void reload();
     },
@@ -104,7 +110,7 @@ export function createActionsRuntime(state: Writable<ActionState>, live?: LiveCo
       stopLive = live ? live.state.subscribe(syncData) : () => {};
     },
     dispose() {
-      mounted = false; generation++;
+      mounted = false; generation++; loaded = false;
       stopLive(); stopLive = () => {};
       clearInterval(poll); poll = undefined;
       for (const timer of savedTimers.values()) clearTimeout(timer);
@@ -140,10 +146,31 @@ export function createActionsRuntime(state: Writable<ActionState>, live?: LiveCo
       if (!client) throw new Error('Action files are unavailable.');
       return client.file(id, run, artifact);
     },
-    async run(action: string, inputs: Record<string, unknown>, params: Record<string, unknown>, idempotencyKey: string, pendingId?: string) {
+    /** A page of runs for a history view; leaves the shared run list alone. */
+    async history(query: ActionRunsQuery) {
+      if (!client || !id) throw new Error('Action history is unavailable.');
+      return client.list(id, query);
+    },
+    async run(
+      action: string, inputs: Record<string, unknown>, params: Record<string, unknown>, idempotencyKey: string, pendingId?: string,
+      /**
+       * An item list names what the run acts on; an undo names the run it reverts. `work_anchor`
+       * only places the "Spouští se…" card until the server's own anchor arrives; it is not sent.
+       */
+      { work_anchor, ...extra }: { item_label?: string; undo_of?: string; work_anchor?: string } = {},
+    ) {
       if (!client || !get(state).canAct) throw new Error('Running actions is not permitted.');
       const epoch = generation;
-      const result = await client.run(id, action, { inputs, params, idempotency_key: idempotencyKey });
+      const result = await client.run(id, action, { inputs, params, idempotency_key: idempotencyKey, ...extra });
+      const { workOrigin, definitions } = get(state);
+      if (workOrigin && result.task_id && !result.joined) {
+        const label = definitions[action]?.label ?? action;
+        const taskId = result.task_id;
+        // Loaded on demand: only an owner's document shows work, and shared views never need it.
+        void import('$lib/stores/workItems').then(({ insertOptimisticWork }) => insertOptimisticWork(
+          { ...workOrigin, anchor: work_anchor ?? `action:${action}` },
+          { id: `task:${taskId}`, title: extra.item_label ? `${label}: ${extra.item_label}` : label }));
+      }
       if (epoch === generation) {
         state.update(value => ({ ...value, items: [result, ...value.items.filter(run => run.run_id !== result.run_id)] }));
         if (pendingId) { patch(pendingId, { phase: 'running', runId: result.run_id }); settle(); }

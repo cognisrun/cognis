@@ -623,11 +623,11 @@ async def test_views_that_reach_outside_their_source_fail_alone_and_leak_nothing
     blocks = result["blocks"]
     assert blocks["$.blocks[0]"]["status"] == "failed"
     assert blocks["$.blocks[0]"]["diagnostic"] == (
-        f"View family.{name} is not available to dashboard queries: {reason}."
+        f"CatalogException: View family.{name} is not available to dashboard queries: {reason}."
     )
     assert blocks["$.blocks[1]"]["diagnostic"] == (
-        "View family.depends is not available to dashboard queries: it reads the unavailable "
-        f"view family.{name}."
+        "CatalogException: View family.depends is not available to dashboard queries: it reads "
+        f"the unavailable view family.{name}."
     )
     assert blocks["$.blocks[2]"]["fields"]["value"] == 2
     assert blocks["$.blocks[3]"]["fields"]["rows"] == [
@@ -923,6 +923,31 @@ def test_a_param_select_is_filled_from_a_duckdb_query(tmp_path) -> None:
         other = evaluate_job({**job, "operation": "evaluate", "params": {"car": value}})
         assert other["invalid_params"] == ["car"]
         assert other["blocks"]["$.blocks[0]"]["error"] == "no_data_for_selection"
+
+
+def test_a_kept_catalog_answers_like_a_fresh_one_and_keeping_it_is_optional(tmp_path) -> None:
+    from cognis.core.rich_evaluation import evaluate_job
+
+    car = {
+        "type": "enum",
+        "options": {"query": "SELECT id AS value, name AS label FROM garage.cars ORDER BY name"},
+    }
+    job = {
+        **_options_job(tmp_path, {"car": car}, _garage(tmp_path)),
+        "operation": "evaluate",
+        "params": {"car": "c2"},
+    }
+    fresh = evaluate_job(job)
+    assert fresh["blocks"]["$.blocks[0]"]["fields"]["value"] == 300
+    kept = tmp_path / "kept"
+    # The first job keeps the catalog, later jobs read the kept one.
+    assert evaluate_job({**job, "catalog": str(kept)}) == fresh
+    assert (kept / "memory.duckdb").exists()
+    assert evaluate_job({**job, "catalog": str(kept)}) == fresh
+    # A catalog that cannot be kept is no reason to fail the evaluation.
+    blocked = tmp_path / "file"
+    blocked.write_text("not a directory")
+    assert evaluate_job({**job, "catalog": str(blocked / "kept")}) == fresh
 
 
 def test_a_param_with_nothing_to_choose_from_yet_is_unset(tmp_path) -> None:

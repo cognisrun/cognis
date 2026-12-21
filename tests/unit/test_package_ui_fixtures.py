@@ -19,6 +19,8 @@ from cognis.api.package_models import (
     PackageConfigurationDetail,
     PackageConfigurationSummary,
     PackageDetail,
+    PackageMakeAppPreview,
+    PackageMakeAppResult,
     PackagePlan,
     PackagePlanResult,
     PackageSummary,
@@ -26,6 +28,7 @@ from cognis.api.package_models import (
 from cognis.core.packages.config_schema import validate_config
 from cognis.core.packages.health import APPLY_FAILED
 from cognis.core.packages.live import schedule_view
+from cognis.core.packages.locales import package_catalogs, with_language_field
 from cognis.core.packages.manifest import bundled_packages
 from cognis.store.models import Schedule
 
@@ -49,7 +52,7 @@ def test_every_catalog_and_configuration_entry_is_a_model_instance(
         assert reserialized(PackageSummary.model_validate(entry)) == entry
     for entry in fixtures["configurations"]:
         assert reserialized(PackageConfigurationSummary.model_validate(entry)) == entry
-    for key in ("configuration", "configuration_failed"):
+    for key in ("configuration", "configuration_failed", "approval"):
         assert (
             reserialized(PackageConfigurationDetail.model_validate(fixtures[key])) == fixtures[key]
         )
@@ -80,6 +83,10 @@ def test_every_plan_is_a_model_instance_whose_config_satisfies_the_schema(
     fixtures: dict[str, Any],
 ) -> None:
     schema = fixtures["package"]["config_schema"]
+    package = bundled_packages()[fixtures["package"]["id"]]
+    catalogs = package_catalogs(package.manifest, package.files)
+    if catalogs and catalogs.offered:
+        schema = with_language_field(schema, catalogs, None)
     assert set(fixtures["plans"]) >= {
         "new", "applied", "update", "remove", "adopt", "stale", "failed",
     }  # fmt: skip
@@ -124,6 +131,18 @@ def test_error_bodies_are_the_api_envelope(fixtures: dict[str, Any]) -> None:
         assert envelope.error.code and 400 <= entry["status"] < 500, name
     invalid = fixtures["errors"]["invalid_config"]["body"]["error"]["details"]["errors"]
     assert all(item["path"].startswith("/") and item["message"] for item in invalid)
+
+
+def test_an_app_made_from_a_document_is_a_model_instance(fixtures: dict[str, Any]) -> None:
+    preview = PackageMakeAppPreview.model_validate(fixtures["make_app"]["preview"])
+    made = PackageMakeAppResult.model_validate(fixtures["make_app"]["result"])
+    assert reserialized(preview) == fixtures["make_app"]["preview"]
+    assert reserialized(made) == fixtures["make_app"]["result"]
+    # The plan adopts exactly what the preview listed, in place.
+    assert [(op.kind, op.resource_id, op.action, op.detail) for op in made.plan.operations] == [
+        (item.kind, item.id, "adopt", "in_place") for item in preview.adopts
+    ]
+    assert preview.optional and preview.summary == made.summary
 
 
 def test_adopt_candidates_have_the_fields_of_a_schedule_view(fixtures: dict[str, Any]) -> None:

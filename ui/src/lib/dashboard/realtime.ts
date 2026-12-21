@@ -31,6 +31,7 @@ export type DashboardRealtimeEvent = {
   task_id?: unknown;
   schedule_id?: unknown;
   title?: unknown;
+  icon?: unknown;
   status?: unknown;
   agent_id?: unknown;
   agent_profile_id?: unknown;
@@ -49,6 +50,8 @@ export type DashboardRealtimeEvent = {
 export type DashboardConversationPatch = {
   conversation_id: string;
   title?: string;
+  /** Null means the icon was cleared. */
+  icon?: string | null;
   status?: string;
   agent_id?: string;
   agent_profile_id?: string;
@@ -95,7 +98,7 @@ export function dashboardRealtimeLoads(
 }
 
 const CONVERSATION_METADATA_FIELDS = new Set([
-  'title', 'status', 'agent_id', 'agent_profile_id', 'active_session_id',
+  'title', 'icon', 'status', 'agent_id', 'agent_profile_id', 'active_session_id',
   'project_id', 'context', 'context_type', 'context_data'
 ]);
 
@@ -182,6 +185,7 @@ export function dashboardConversationPatch(
   ] as const) {
     if (typeof source[field] === 'string') patch[field] = source[field] as string;
   }
+  if (typeof source.icon === 'string' || source.icon === null) patch.icon = source.icon;
   for (const field of ['has_unread', 'has_active_turn'] as const) {
     if (typeof source[field] === 'boolean') patch[field] = source[field] as boolean;
   }

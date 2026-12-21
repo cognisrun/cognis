@@ -198,7 +198,22 @@ cognis.resize(640)     // fixed height; otherwise the frame follows the content
 await cognis.openLink('https://www.kofio.cz/kava/etiopie') // new tab; declared host, click/key press only
 cognis.canKeepAwake    // whether this viewer can keep the screen awake
 await cognis.keepAwake(true) // screen stays on while the view runs; on from a click/key press only
+const zoom = cognis.zoomable(svg, {max: 5}) // pinch/double-tap/drag/wheel zoom inside svg's parent
 ```
+
+`zoomable(element, options)` lets the reader zoom one element (a wheel, chart or
+diagram) inside its parent, which must clip it (`overflow: hidden`). Pinch, pan,
+double tap, Ctrl/Cmd wheel and trackpad pinch move only that element, never the
+page; at scale 1 one finger still scrolls the page. Options: `min`, `max`
+(default 1 and 4), `doubleTap` (factor, default 2, or `false`), `onChange({scale,
+x, y})`. The result has `scale`, `x`, `y`, `zoomTo(scale, clientX, clientY)`,
+`zoomBy(factor, clientX, clientY)`, `panBy(dx, dy)`, `reset()` and `destroy()`;
+wire your own + and − buttons to `zoomBy`. The tap that ends a pan or pinch and
+the second tap of a double tap do not click. Call `destroy()` before you replace
+the element; it clears the element's inline `transform` and the container's
+`touch-action`. Do not also implement your own
+pinch or scroll-based zoom on the same element. Check `typeof cognis.zoomable ===
+'function'` for older viewers.
 
 `keepAwake(on)` keeps the reader's screen from dimming or locking while the
 view runs something interactive, such as a brew timer. Turn it on directly in a
@@ -221,7 +236,8 @@ without a gesture with a readable message. Render a link as a button that calls
 it, e.g. `button.onclick = () => cognis.openLink(url).catch(e => show(e.message))`.
 
 `on('data')` and `on('params')` fire immediately with current values and again
-on every live update. `runAction` resolves when the run is admitted
+on every live update. A data listener added while the view reloads fires once
+the reload settles, even when the data did not change. `runAction` resolves when the run is admitted
 (`{status, run_id}`); later `action` events report `completed` or `failed`.
 One click or key press handles at most one request. The viewer then asks the
 reader to confirm the run in its own dialog, showing the action, every input and

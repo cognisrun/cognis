@@ -74,7 +74,7 @@ export function publishBackgroundWork(
 /** Same rule as the server's projection count. */
 function activeCount(items: BackgroundWorkProjection['items']): number {
   return items.filter((item) =>
-    ['task', 'delegated_session', 'background_command'].includes(item.kind)
+    ['delegated_session', 'background_command'].includes(item.kind)
     || (item.kind === 'goal' && item.status === 'active')
     || ['queued', 'running', 'waiting', 'blocked'].includes(item.status)).length;
 }

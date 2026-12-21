@@ -8,10 +8,9 @@
   import AccessibleTabs from '$lib/components/ui/AccessibleTabs.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import { useSectionConnectivity } from '$lib/connectivity-section.svelte';
-  import ConversationModalWorkspace from '$lib/components/dashboard/ConversationModalWorkspace.svelte';
+  import ChatSurface from '$lib/components/chat-surface/ChatSurface.svelte';
   import AppContactChat from '$lib/components/AppContactChat.svelte';
   import { appContactBindingId } from '$lib/app-contacts';
-  import CompactConversationChat from '$lib/components/chat-v2/CompactConversationChat.svelte';
   import DashboardModalShell from '$lib/components/dashboard/DashboardModalShell.svelte';
   import ScheduleDashboardModal from '$lib/components/dashboard/ScheduleDashboardModal.svelte';
   import ScheduleDetailWorkspace from '$lib/components/schedules/ScheduleDetailWorkspace.svelte';
@@ -19,14 +18,13 @@
   import AttentionPanel from '$lib/components/task-cockpit/AttentionPanel.svelte';
   import WorkflowPhases from '$lib/components/task-cockpit/WorkflowPhases.svelte';
   import TaskProgressPanel from '$lib/components/task-cockpit/TaskProgressPanel.svelte';
-  import TaskControlChat from '$lib/components/task-cockpit/TaskControlChat.svelte';
   import TaskDashboardControl from '$lib/components/dashboard/TaskDashboardControl.svelte';
   import TaskWorkPanel from '$lib/components/task-cockpit/TaskWorkPanel.svelte';
   import SessionLogsDrawer from '$lib/components/tasks/SessionLogsDrawer.svelte';
   import { api, asApiError } from '$lib/api/client';
   import { auth } from '$lib/stores/auth';
   import type { Agent, Conversation, QuestionSetAnswer, StepRun, TaskControlChatResponse, TaskDetail } from '$lib/types/api';
-  import PinConversationButton from '$lib/components/chat/PinConversationButton.svelte';
+  import KeepInDockButton from '$lib/components/chat/KeepInDockButton.svelte';
   import { conversationWorkspace as retainedWorkspace } from '$lib/dashboard/conversation-workspace';
 
   type TaskTab = 'description' | 'steps' | 'control' | 'control-chat' | 'activity' | 'deliverable';
@@ -44,9 +42,11 @@
     onConversationInitialLoaded,
     onTaskMutationSettled,
     onMetadataChange,
-    inspectorOpen = true,
+    inspectorOpen = false,
     inspectorControlInHeader = false,
+    inspectorDocked,
     onInspectorStateChange,
+    onInspectorWidthChange,
     onContinueConversation,
     onOpenTask,
     canMutateSchedule = true,
@@ -69,7 +69,10 @@
     }) => void;
     inspectorOpen?: boolean;
     inspectorControlInHeader?: boolean;
+    /** Set by a workspace window: whether the inspector sits beside the chat or over it. */
+    inspectorDocked?: boolean;
     onInspectorStateChange?: (open: boolean) => void;
+    onInspectorWidthChange?: (width: number) => void;
     onContinueConversation?: (conversation: Conversation) => void;
     onOpenTask?: (taskId: string) => void;
     canMutateSchedule?: boolean;
@@ -110,8 +113,9 @@
     handleEscape(): boolean;
     toggleInspector(open?: boolean): Promise<void>;
     canPark(): boolean;
+    sidebarWidth(): number | null;
   } | null>(null);
-  let modalInspectorOpen = $state(true);
+  let modalInspectorOpen = $state(false);
   let modalInspectorControlInHeader = $derived(
     inspectorControlInHeader || (!embedded && kind === 'conversation'),
   );
@@ -409,6 +413,11 @@
     return conversationWorkspace?.toggleInspector(open);
   }
 
+  /** The width the conversation inspector takes beside the chat. */
+  export function sidebarWidth(): number | null {
+    return conversationWorkspace?.sidebarWidth() ?? null;
+  }
+
 </script>
 
 {#if kind === 'schedule' && scheduleId}
@@ -523,7 +532,12 @@
           />
         {:else if taskTab === 'control-chat' && taskChat}
           <div class="h-full" data-testid="dashboard-entity-modal-chat-panel">
-            <TaskControlChat chat={taskChat} {agent} onSent={async () => { await load(false); }} />
+            <section class="flex h-full min-h-0 flex-col" aria-label="Task control chat" data-testid="task-control-native-chat">
+              <ChatSurface variant="window" conversationId={taskChat.conversation_id} {agents} inspectorOpen={false}
+                onSent={async () => { await load(false); }}
+                emptyLabel="Start a task-control conversation." composerAriaLabel="Task control message"
+                composerTestId="task-control-composer" sendAriaLabel="Send task control message" />
+            </section>
           </div>
         {:else if taskTab === 'control-chat' && taskChatLoading}
           <p class="p-6 text-center text-sm text-muted">Opening control chat…</p>
@@ -561,32 +575,31 @@
       </div>
     {:else if kind === 'conversation' && resolvedConversationId}
       {#if !embedded && !contactBindingId}
-        <div class="flex shrink-0 justify-end border-b border-separator px-3"><PinConversationButton conversation={conversationDetail} /></div>
+        <div class="flex shrink-0 justify-end border-b border-separator px-3"><KeepInDockButton conversation={conversationDetail} /></div>
       {/if}
       {#if contactBindingId}
         <AppContactChat contactId={contactBindingId} {agent}
           onInitialLoaded={() => onConversationInitialLoaded?.(resolvedConversationId)} />
-      {:else if conversationDetail?.is_readonly_for_caller}
+      {:else}
+      {#if conversationDetail?.is_readonly_for_caller}
         <div class="flex items-center justify-between gap-3 border-b border-separator px-4 py-3 text-sm text-secondary" data-testid="shared-modal-readonly">
           <span>Shared conversation · Read-only</span>
           {#if onContinueConversation && conversationDetail.can_continue}
             <Button size="sm" variant="secondary" onclick={() => onContinueConversation?.(conversationDetail!)}>Continue in my chat</Button>
           {/if}
         </div>
-        <div class="min-h-0 flex-1">
-          <CompactConversationChat conversationId={resolvedConversationId} {agent} readOnly embedded />
-        </div>
-      {:else}
-      <ConversationModalWorkspace
+      {/if}
+      <ChatSurface
         bind:this={conversationWorkspace}
+        variant="window"
         conversationId={resolvedConversationId}
-        sessionId={conversationDetail?.active_session_id ?? ''}
-        {agent}
         {agents}
         onInitialLoaded={onConversationInitialLoaded}
         inspectorOpen={modalInspectorOpen}
         inspectorControlInHeader={modalInspectorControlInHeader}
+        {inspectorDocked}
         onInspectorStateChange={handleInspectorStateChange}
+        {onInspectorWidthChange}
       />
       {/if}
     {/if}

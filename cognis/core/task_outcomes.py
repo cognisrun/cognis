@@ -79,7 +79,14 @@ def task_outcome_reference(task: TaskModel) -> dict[str, Any]:
 def format_task_outcome(
     task: TaskModel, *, content: str | None = None, channel: bool = False
 ) -> str:
-    """Render a self-contained notification with a contextual continuation link."""
+    """Render a self-contained notification with a contextual continuation link.
+
+    A completed workflow whose final step asked for a direct notification is
+    delivered as that step wrote it, without the task wrapper.
+    """
+    verbatim = (task.result_data or {}).get("direct_notification_text")
+    if task.status == TaskStatus.COMPLETED and isinstance(verbatim, str) and verbatim.strip():
+        return verbatim.strip()
     context = task_outcome_context(task)
     lines = [f"Task {task.status}: {task.title[:200]}"]
     if task.description:

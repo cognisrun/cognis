@@ -11,6 +11,7 @@ from sqlalchemy import delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cognis.core.document_chat_policy import is_document_chat
 from cognis.core.feedback.admission import FeedbackTaskAdmission
 from cognis.core.feedback.lifecycle import child_work, task_work, turn_work
 from cognis.core.feedback.primitives import (
@@ -190,6 +191,21 @@ class Submissions:
             ),
         ), task.feedback_state_generation
 
+    async def _writable_conversation(
+        self, db: AsyncSession, actor: Actor, conversation_id: str
+    ) -> Conversation:
+        conversation = await db.get(Conversation, conversation_id, populate_existing=True)
+        if (
+            conversation is None
+            or conversation.user_email != actor.user_email
+            or conversation.status != "active"
+            or conversation.context_type in {"agent_work", "managed_agent_conversation"}
+            or is_document_chat(conversation)
+        ):
+            raise FeedbackError(404, "not_found", "Destination conversation is unavailable")
+        await self._agent_access(db, actor, conversation.agent_id, conversation.project_id)
+        return conversation
+
     async def destination(
         self,
         db: AsyncSession,
@@ -210,14 +226,7 @@ class Submissions:
         if destination.kind == "new_followup":
             await self._agent_access(db, actor, destination.agent_id, destination.project_id)
         else:
-            conversation = await db.get(Conversation, destination.conversation_id)
-            if (
-                conversation is None
-                or conversation.user_email != actor.user_email
-                or conversation.status != "active"
-            ):
-                raise FeedbackError(404, "not_found", "Destination conversation is unavailable")
-            await self._agent_access(db, actor, conversation.agent_id, conversation.project_id)
+            await self._writable_conversation(db, actor, destination.conversation_id)
             if destination.kind == "origin_chat" and (
                 context.kind != "chat" or context.conversation_id != destination.conversation_id
             ):
@@ -407,6 +416,7 @@ class Submissions:
         self, actor: Actor, request: dto.FeedbackPreflightRequest | ActionPreflightRequest
     ) -> dto.FeedbackPreflight:
         entries: list[dto.ManifestEntry] = []
+        pinned: set[str] = set()
         subjects: dict[str, rows.FeedbackSubjectRow] = {}
         evidence_by_id: dict[str, SourceEvidence] = {}
         summaries = []
@@ -454,6 +464,8 @@ class Submissions:
                         )
                     includes_guest = True
                 subjects[subject.subject_id] = subject
+                if entry.creation_key.startswith("rich-follow-up:"):
+                    pinned.add(subject.subject_id)
                 if request.context.kind == "chat":
                     staged = await db.get(
                         rows.FeedbackStagingItemRow,
@@ -461,12 +473,13 @@ class Submissions:
                     )
                     if (
                         staged is None
-                        or staged.inclusion != "included"
+                        or staged.inclusion not in ("included", "follow_up")
                         or staged.version != selected.staging_version
                         or staged.entry_version_id != selected.entry_version_id
                     ):
                         raise FeedbackError(409, "staging_changed", "Included feedback changed")
-        heads: dict[str, rows.FeedbackSubjectRow | None] = {}
+        # Never remap a displayed follow-up revision, even in a mixed selection.
+        heads: dict[str, rows.FeedbackSubjectRow | None] = dict.fromkeys(pinned)
         for selected in request.selection:
             entry_dto = await self.threads.entry(
                 actor, selected.entry_version_id, include_delivery=False, include_avatar=False
@@ -511,6 +524,8 @@ class Submissions:
             evidence = await self.sources.load(
                 actor.identity, SOURCE_ADAPTER.validate_python(subject.source)
             )
+            if key in pinned and evidence.latest_content_ref != subject.source.get("content_ref"):
+                raise FeedbackError(409, "source_head_changed", "a newer version exists")
             if evidence.content_digest != subject.content_digest:
                 raise FeedbackError(409, "source_changed", "Selected source changed")
             evidence_by_id[key] = evidence
@@ -568,6 +583,15 @@ class Submissions:
             )
         preflight_id, expires = identifier("fbpf"), datetime.now(UTC) + timedelta(minutes=15)
         async with self.factory() as db:
+            for key in pinned:
+                current = await db.get(rows.FeedbackSubjectRow, key)
+                if (
+                    current is None
+                    or current.source != subjects[key].source
+                    or current.lineage_id != subjects[key].lineage_id
+                ):
+                    raise FeedbackError(409, "source_head_changed", "a newer version exists")
+                await self._require_latest(db, current)
             db.add(
                 rows.FeedbackPreflightRow(
                     preflight_id=preflight_id,
@@ -619,8 +643,31 @@ class Submissions:
             raise FeedbackError(403, "disclosure_forbidden", "Source disclosure is not authorized")
         return head
 
-    async def _validate_review(self, db: AsyncSession, actor: Actor, review: FrozenReview) -> None:
+    @staticmethod
+    async def _require_latest(db: AsyncSession, subject: rows.FeedbackSubjectRow) -> None:
+        source = SOURCE_ADAPTER.validate_python(subject.source)
+        if source.kind != "document":
+            raise FeedbackError(409, "invalid_source", "Follow-ups require a document")
+        lineage = subject.lineage_id or source.content_ref
+        if source.content_ref.startswith("dlv_"):
+            document = await get_deliverable_lineage_head(db, lineage)
+            head = document.deliverable_id if document else None
+        else:
+            artifact = await get_artifact_lineage_head(db, lineage)
+            head = artifact.artifact_id if artifact else None
+        if source.content_ref != head:
+            raise FeedbackError(409, "source_head_changed", "a newer version exists")
+
+    async def _validate_review(
+        self, db: AsyncSession, actor: Actor, review: FrozenReview
+    ) -> Conversation | None:
         await self.sources.context(db, actor, review.request.context)
+        destination = review.request.destination
+        target = (
+            await self._writable_conversation(db, actor, destination.conversation_id)
+            if isinstance(destination, (dto.OriginChatDestination, dto.ConversationDestination))
+            else None
+        )
         for source in review.manifest.sources:
             subject, caps = await self.sources.authorize(db, actor, source.subject_id, "dispatch")
             if not caps.disclose or subject.content_digest != source.content_digest:
@@ -638,9 +685,7 @@ class Submissions:
                     )
                     head = artifact_head.artifact_id if artifact_head is not None else None
                 if (head or source.source.content_ref) != expected_head:
-                    raise FeedbackError(
-                        409, "source_head_changed", "Source head changed; reconfirm"
-                    )
+                    raise FeedbackError(409, "source_head_changed", "a newer version exists")
         for selected in sorted(review.request.selection, key=lambda item: item.entry_version_id):
             version = await db.get(rows.FeedbackEntryVersionRow, selected.entry_version_id)
             entry = await db.get(rows.FeedbackEntryRow, version.entry_id) if version else None
@@ -652,6 +697,9 @@ class Submissions:
                 or entry.head_version_id != selected.entry_version_id
             ):
                 raise FeedbackError(409, "selection_changed", "Selected entry changed; reconfirm")
+            if entry.creation_key.startswith("rich-follow-up:"):
+                original, _ = await self.sources.authorize(db, actor, thread.subject_id, "dispatch")
+                await self._require_latest(db, original)
             unchanged = await db.execute(
                 update(rows.FeedbackEntryRow)
                 .where(
@@ -675,11 +723,13 @@ class Submissions:
                 )
                 if (
                     staged is None
-                    or staged.inclusion != "included"
+                    or staged.inclusion not in ("included", "follow_up")
                     or staged.version != selected.staging_version
                     or staged.entry_version_id != selected.entry_version_id
                 ):
                     raise FeedbackError(409, "staging_changed", "Included feedback changed")
+
+        return target
 
     async def prepare(
         self,
@@ -740,7 +790,7 @@ class Submissions:
         submission_id = identifier("fbsu")
         destination = review.request.destination
         async with self.factory() as db:
-            await self._validate_review(db, actor, review)
+            target_conversation = await self._validate_review(db, actor, review)
             conversation_id = None
             agent_id = None
             task_id = None
@@ -765,12 +815,7 @@ class Submissions:
                 task_id = destination.task_id
             else:
                 conversation_id = destination.conversation_id
-                target_conversation = await db.get(Conversation, conversation_id)
-                if target_conversation is None or target_conversation.user_email != actor.identity:
-                    raise FeedbackError(404, "not_found", "Destination is unavailable")
-                await self._agent_access(
-                    db, actor, target_conversation.agent_id, target_conversation.project_id
-                )
+                assert target_conversation is not None
                 agent_id = target_conversation.agent_id
             row = rows.FeedbackSubmissionRow(
                 submission_id=submission_id,
@@ -904,7 +949,7 @@ class Submissions:
                         rows.FeedbackStagingItemRow.entry_id == version.entry_id,
                         rows.FeedbackStagingItemRow.entry_version_id == selected.entry_version_id,
                         rows.FeedbackStagingItemRow.version == selected.staging_version,
-                        rows.FeedbackStagingItemRow.inclusion == "included",
+                        rows.FeedbackStagingItemRow.inclusion.in_(("included", "follow_up")),
                     )
                 )
                 if affected(result) != 1:

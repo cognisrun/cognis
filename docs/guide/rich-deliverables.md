@@ -13,6 +13,34 @@ current if I double the resistance and keep the voltage fixed?"
 
 ![Circuit model with voltage and resistance controls](../assets/screenshots/lamp.webp)
 
+## One day at a time
+
+For a daily reader declare `"day": {"type":"date_range","default":"today","max_span_days":1,"transient":true}`
+in `params` (`transient` marks the day as navigation, so moving to another day
+never offers to save it as the reader's default) and add `{"type":"date_range","param":"day","title":"Day"}` to
+`blocks`. A one-day maximum selects the single-date picker, previous and
+next arrows and Today. An explicit selection spans local midnight to the
+next midnight (exclusive); Today restores the relative preset.
+
+## News and daily editions
+
+For a one-off briefing use a report. Set `metadata.edition_at` to an ISO
+timestamp with offset and `number_format.locale` to `en-US` or `cs-CZ`.
+Use `card` with `variant: "news"`, `title`, `content`, `outlet`, a `source_id`
+matching a source with an absolute article URL, and `published_at` with
+offset when known. Age is measured at edition time. Only add an informative
+`topic` and genuine article media with `alt` and `source_url`.
+
+For recurring briefings use `rich:pulse`, `metadata.pulse_version: 3` and
+`pulse_variant: "daily"`. Start with a focus callout (`deadline: "09:00"`)
+and compact agenda when relevant. Follow one `lead: true` story with a
+`card_grid` of two to four news cards. Use `metadata.thin_edition: true`
+when fewer stories can be verified. Finish with optional themed sections
+of `compact: true` news rows, timeline or charts, then `source_list`.
+The same schedule and workflow step continue their prior v3 output via
+the recorded fire, with normal document access and revision checks.
+Earlier v2 editions still use the accordion contract.
+
 Rich deliverables are durable, structured Cognis outputs. They let an agent
 author a deliberate presentation instead of flattening everything into a
 Markdown response, while retaining an accessible Markdown fallback.
@@ -28,6 +56,17 @@ visual structure improves understanding.
 ![A separate sandboxed HTML preview with an interactive audience control](../assets/screenshots/interactive-html.png)
 
 The figures are fictional planning assumptions, not observed performance.
+
+## Follow-ups
+
+Offer a follow-up when the reader has a predictable next step, for example
+`"follow_ups": [{"label": "Quiz me", "comment": "Quiz me on the three key points."}]`.
+Use at most four distinct labels (48 characters each) and self-contained comments
+(500 characters each). One click sends the comment to the original conversation,
+so describe the request accurately. The agent can reply or revise. Only suggestions
+on the latest revision appear, and only for readers who can send feedback. Labels
+must be unique after trimming whitespace and ignoring case. If delivery is uncertain,
+use **Check delivery** to recover the original request, even after reloading.
 
 ## Interactive maps
 
@@ -51,7 +90,72 @@ the initial view to data and offers clustering, category filters and search.
 Maps use Cognis-proxied, cached OpenStreetMap tiles, never direct third-party
 browser requests; attribution is shown. Operators can set `COGNIS_MAP_TILE_URL`
 or disable tiles with an empty value. Exports contain the authored Markdown
-`fallback` or a static note, not map rows or a map image.
+`fallback` (or a static note) followed by a plain list of the point labels and
+kind labels, heaviest first, at most 100; never other row columns, photos or a
+map image.
+
+### Map apps: selection, rich popup, pages and weights
+
+A map can be the centre of a multi-page app (it also works as a board block):
+
+- `select_param` names a declared text or single-select enum param that holds
+  the selected point `id`. Tapping a marker sets it; a value set elsewhere,
+  from a list, a `select` filter or a deep link, highlights and centres that
+  marker and opens its popup. Other blocks react through `when` and the param.
+  Closing the popup clears the param. An enum needs `""` among its options:
+  literal options are checked when the document is written; query or bound
+  options must return a `""` row, or closing keeps the place selected.
+  For Back to return to the previous place, use a single-choice enum with
+  `history: true` and literal or query options, as in the example below.
+- `popup` replaces the plain popup text with declared sections. Every value
+  names a column; data never supplies markup. `subtitle` is a point column;
+  `fields` are up to 12 `{label, value}` rows (empty values are hidden; a
+  value over 32 characters or with a line break takes the full width below its
+  label and is cut at 400 characters);
+  `list` shows the `point_rows` of the point (`title`, `empty` text and a
+  row `link`); `actions` are up to four buttons, each either `url` (a point
+  column holding an `http(s)` address, opened in a new tab; other schemes are
+  dropped) or `link`.
+- `point_rows` is a binding or query (at most 10,000 rows) of the list
+  section: `point` (the point `id` it belongs to), `title`, optional
+  `subtitle`, `photo` (artifact ID granted through `image_purpose`),
+  `photo_crop` and `gender` for the avatar, plus the columns its link uses.
+  `point_rows` and `popup.list` go together.
+- Every link (`link`, `popup.list.link`, `popup.actions[].link`) is
+  `{param, value, page?}`: `value` is a column of the row it is used with, and
+  `page` opens that page of the document with the param set in one history
+  entry, as gallery links do. On a phone the popup is a bottom sheet; it closes
+  before a link navigates or sets a param, so it never stays over the page.
+- A numeric `weight` column (finite, at least 0) sizes markers by area from
+  20 px (no or zero weight) to 44 px (the heaviest point); clusters show the
+  summed weight instead of the count. Kind colours and icons are unchanged.
+
+```json
+{
+  "params": {
+    "place": {"type": "enum", "history": true, "default": "", "options": {"query": "SELECT '' AS value, 'All places' AS label UNION ALL SELECT id, name FROM ledger.place"}},
+    "person": {"type": "text", "max_length": 32, "transient": true}
+  },
+  "pages": [
+    {"id": "places", "title": "Places", "blocks": [{
+      "type": "map",
+      "title": "Family places",
+      "points": {"query": "SELECT p.id, p.lat, p.lon, p.name AS label, 'town' AS kind, p.region, count(*) AS events, count(*) AS weight, 'https://www.openstreetmap.org/?mlat=' || p.lat || '&mlon=' || p.lon AS maps_url FROM ledger.place p JOIN ledger.event e ON e.place = p.id GROUP BY ALL"},
+      "kinds": {"town": {"label": "Town", "color": "teal", "icon": "house"}},
+      "select_param": "place",
+      "image_purpose": "family_photo",
+      "point_rows": {"query": "SELECT DISTINCT e.place AS point, x.id, x.name AS title, x.years AS subtitle, x.photo, x.photo_crop, x.gender FROM ledger.event e JOIN ledger.person x ON x.id = e.person ORDER BY title"},
+      "popup": {
+        "subtitle": "region",
+        "fields": [{"label": "Events", "value": "events"}],
+        "list": {"title": "People", "empty": "Nobody here yet", "link": {"page": "person", "param": "person", "value": "id"}},
+        "actions": [{"label": "Open in maps", "url": "maps_url"}]
+      }
+    }]},
+    {"id": "person", "title": "Person", "blocks": [{"type": "person_profile", "param": "person", "person": {"query": "SELECT * FROM ledger.person WHERE id = $person"}}]}
+  ]
+}
+```
 
 ## Picture galleries from data
 
@@ -71,6 +175,18 @@ whose row has no image instead of the placeholder. `empty` is the text for no ro
 Markdown exports show the authored `fallback` or a static note; a live app keeps
 the cards with the granted pictures. Galleries with a list of figures are
 unchanged.
+
+For a featured photo, set `"size":"hero"` on a query `gallery`. Each row
+fills the available column, including inside a split layout. Images use
+their natural ratio up to 480 px high, then crop to cover without stretching.
+Omit `size` for the responsive grid of 4:3 cards.
+
+On a live gallery, use `"link":{"page":"detail","param":"item","value":"id"}`
+to select the row's `id` and open the `detail` page in one history entry.
+Use `history:true` on the single-choice parameter to restore its previous value
+on Back. A row can return `badges` instead of `badge` and `tone`, for example
+`[{"label":"Due","tone":"warning"},{"label":"Booked","tone":"info"}]`
+(up to eight statuses).
 
 ```json
 {"type": "gallery", "title": "Cars", "image_purpose": "car_picture",
@@ -107,6 +223,166 @@ thumbnail image complete the block.
 PDF, HTML, Markdown, channel and single-file exports never embed a player: they
 show the title, the `media` thumbnail when given, a "Watch on YouTube" link and
 the caption.
+
+## Formulas
+
+Set `math: true` on a literal Markdown block or a practice quiz. Use `\(x^2\)`
+inline. For display math put `\[` and `\]` on their own lines around the
+expression, or put `$$` on its own line before and after the expression.
+In JSON, double each backslash. Single dollar signs stay literal.
+Quiz prompts and explanations support both styles; option labels are inline
+only. Write short-answer keys as plain text.
+
+Use simple TeX such as `\frac{a}{b}`, `\sqrt{x}`, sums and matrices.
+Macros, HTML, external links and images are not available. Limit a document
+to 32 expressions of 512 characters each with at most 16 nested groups.
+The reader loads KaTeX locally. Single HTML and Live app include the engine
+and fonts only for documents containing formulas.
+
+## Native models
+
+Use a `model` block in a document or app. Choose a registered name and
+version, not a component path or script. Reader changes stay local. Reset
+returns to the authored values. PDF shows the comparison without controls.
+
+```json
+{"type":"model","version":1,"title":"Lamp","parameters":{"name":"circuit","voltage":6,"resistance":6}}
+{"type":"model","version":1,"title":"A year on another planet","parameters":{"name":"orbit","mass":1,"radius":3}}
+{"type":"model","version":1,"title":"A wave on a rope","parameters":{"name":"waves","amplitude":30,"frequency":2,"simple":true}}
+```
+
+In English or Czech (`language: "cs"`, title `Žárovka`), tap the lever or press Space on the
+switch to open the loop: current and power drop to zero. Close it and use
+End on voltage: at 12 V and 6 Ω the lamp draws 2 A and dissipates 24 W.
+Use integer volts (1–12) and ohms (1–24), both default 6. `closed` defaults
+to true; `simple: true` hides numbers. This ideal resistor uses
+[Ohm's law](https://openstax.org/books/university-physics-volume-2/pages/9-4-ohms-law);
+brightness illustrates power, not filament temperature or actual light output.
+**Water cycle.** `{"name":"water_cycle","route":"river"}` traces evaporation,
+condensation and rain. Choose `groundwater` to follow infiltration instead
+of surface runoff. Print shows both routes.
+
+**Angles.** `{"name":"angle","degrees":60,"length":5}` compares the opening
+(0–180 whole degrees) with 90°. Change the drawn length (3–6 units) without
+changing the angle. Print compares the same opening at two lengths.
+
+**Cell.** `{"name":"cell","kind":"plant"}` shows a leaf cell. Switch to
+`animal` to compare a typical animal cell. Select a numbered part to learn
+its function. Print includes both diagrams and a key. All three models
+support `simple:true`.
+
+**Particles.** Start with `{"name":"particles","state":"solid","heated":false}`.
+Choose `solid`, `liquid` or `gas` and follow the gold particle. Heating speeds
+up motion within the chosen state; this schematic does not predict transitions.
+Print compares all three states with the same 24 particles.
+
+**Lever.** Start with `{"name":"lever","force":2,"distance":4}`.
+Change the right downward force (integer 1–8 N) and its distance along the
+beam (integer 1–4 m). Compare moments at the horizontal starting position
+against 4 N at 2 m on the left. Tilt shows direction only. Both models
+accept `simple:true` for younger readers.
+
+**Orbit.** Compare circular Newtonian orbits of a negligible planet.
+`radius` is 2–4 AU (default 2), `mass` is 1–4 solar masses (default 1).
+The period in years is the square root of radius cubed divided by mass.
+Arrows show directions, not magnitudes. Two seconds represent a year.
+Body sizes are illustrative. This is not a model of capture or relativity.
+
+**Waves.** At a fixed speed of 4 m/s, change `frequency` (1–4 Hz, default 2)
+or `amplitude` (10–50 cm, default 30). The bracket spans one wavelength;
+the ring marks a crest and the gold bead stays at one position along the rope.
+Playback is at quarter speed. Both models take integers, accept `simple: true`
+and offer manual steps of one eighth of a cycle with reduced motion.
+
+The dots move at a speed proportional to current while the closed circuit is
+visible. Reduced motion keeps them still.
+
+```json
+{"type":"model","version":1,"title":"Share a pizza","parameters":{"name":"fractions","shape":"circle","parts":8,"selected":5}}
+```
+
+Choose `shape: "circle"` for slices or `"bar"` (the default) for chocolate.
+Use the arrow keys to split the same whole into 2–12 pieces and select
+zero to all of them. Two quarters (the default) equal half; one more piece
+gives three quarters. Compare equal areas in circles or lengths in bars. See
+[equivalent fractions](https://www.thecorestandards.org/Math/Content/4/NF/A/1/).
+
+## Process diagrams
+
+List 2–6 steps in order. Each arrow leads to the next named node.
+Choose a node directly or press Enter on Next or Back to change the
+highlight and hear its explanation. Print lists every step.
+
+```json
+{"type":"model","version":1,"title":"Review","parameters":{"name":"process","steps":[{"label":"Draft","explanation":"Prepare a draft."},{"label":"Check","explanation":"Read the draft."}]}}
+```
+
+For example, `Návrh` → `Kontrola` with `Připravte návrh.` and `Přečtěte
+si návrh.` describes the same sequence in Czech. This is a linear diagram,
+not a branching workflow or an executable action.
+
+## Teaching one idea
+
+Load `cognis-explainer` and describe `write_deliverable` operation `rich:explainer`.
+Use `language` (`cs` or `en`) and `audience`: `preschool`, `elementary`,
+`lower_secondary`, `high_school`, `university` or `expert`. Only the last
+three allow typeset math. Keep the lesson under 64 KiB. Use a single page
+with intuition, model, steps, example or analogy, practice and further reading.
+For a changing quantity, insert one optional `chart` immediately after the
+model to show the relationship, for example bars for the number of ways
+to get zero through four heads in four coin flips (1, 4, 6, 4, 1).
+The model's two text alternatives should explain the starting state and what
+changes without requiring sight. Follow-ups are suggested comments, not actions.
+
+```json
+{"action":"rich:explainer","payload":{
+  "title":"How much is half?","language":"en","audience":"elementary",
+  "blocks":[
+    {"type":"markdown","content":"Can three slices be half a pizza?"},
+    {"type":"model","version":1,"title":"Share a pizza","parameters":{"name":"fractions","shape":"circle","parts":6,"selected":3},"description":"Three of six equal slices are selected.","change_description":"Select one more and the share grows beyond half."},
+    {"type":"steps","items":[{"title":"Divide","content":"Make six equal slices."},{"title":"Share","content":"Give each friend three. Both get the same amount."}]},
+    {"type":"markdown","role":"example","content":"Four of eight equal pieces also make half."},
+    {"type":"quiz","id":"share","title":"Try it","questions":[{"id":"pieces","kind":"single","prompt":"Half of ten equal pieces?","options":[{"id":"a","label":"Five"},{"id":"b","label":"Four"}],"solution":{"answer":"a","explanation":"Two groups of five make ten."}}]},
+    {"type":"section","title":"Go deeper","blocks":[{"type":"markdown","content":"What if the slices have different sizes?"},{"type":"source_list","title":"Explore"}]}
+  ],
+  "sources":[{"id":"parts","title":"PhET: Fractions Intro","url":"https://phet.colorado.edu/en/simulations/fractions-intro"}]
+}}
+```
+
+## Practice quizzes
+
+Use a native `quiz` for self-checks. Each **Check** locks and explains just
+that question, awarding one point for a complete match. **Try again** resets
+the whole quiz. Progress lives in the open reader only. No scores are sent.
+The key travels encoded with the document and can be inspected; this is not
+a secure exam. Print and PDF include blank questions and a final key.
+Channel messages and ordinary Markdown omit answers. For a questions-only
+worksheet with a separate end key, add `worksheet=true` to the `download.md`
+URL. Set document `language` to `cs` for Czech controls and decimal commas.
+
+```json
+{"type":"quiz","id":"check","title":"Halves","questions":[
+  {"id":"pieces","kind":"numeric","prompt":"Half of eight pieces?",
+   "solution":{"answer":"4","tolerance":"0","explanation":"Two groups of four make eight."}}
+]}
+```
+
+Give each quiz a document-unique ID and each of its 1–6 questions a unique
+ID. Use stable IDs starting with a letter, then letters, digits, `_` or `-`
+(ASCII, 48 characters total). Prompts and explanations are plain text up to
+800 characters. Keep titles, option labels and accepted answers within 240.
+Do not disclose solutions in prompts or IDs. No bindings or custom grading.
+
+- `single`, `multiple`, `ordering`: 2–8 `options` with unique `id` and `label`.
+  The answer is one ID, a nonempty array of IDs (exact set), or a full
+  permutation different from the displayed order. Use the move buttons
+  or explicitly confirm the initial order.
+- `numeric`: decimal strings for the answer and nonnegative absolute
+  `tolerance`, inclusive. Use a dot, up to 12 integer and 9 fractional digits,
+  no grouping. State units in the prompt.
+- `short`: `answer` lists 1–8 alternatives. Set `solution.match` to `exact`
+  or `normalized` (NFC, trim, collapse whitespace and lowercase, keeping
+  punctuation and accents). Translate accepted answers with the question.
 
 ## Step timers
 
@@ -237,15 +513,99 @@ only controls authored on the current page. Saving leaves other defaults intact:
 }
 ```
 
+**Conditional pages.** Keep the first page unconditional. On later pages of a
+live dashboard, add `"when":{"query":"SELECT EXISTS (SELECT 1 FROM editions WHERE day = $day) AS value"}`.
+The query uses the current sources and parameters on every page. Only one row
+with boolean `value` equal to `true` shows the tab. Alternatively use
+`"when":{"param":"ready","equals":true}` for a boolean parameter, or compare
+a single-choice enum with a literal option as below. Hidden tabs are omitted
+from navigation and links to them open the first page. This is not access control.
+
+**A tab per row.** A later page of a live dashboard can repeat for each row of
+a query, for example one tab per car after a garage overview:
+
+```json
+{"id": "car", "title": "Car",
+ "repeat": {"query": "SELECT id AS value, name AS label FROM src.v_cars ORDER BY name", "param": "car"},
+ "blocks": [{"type": "metric", "label": "Mileage", "value": {"query": "SELECT km AS value FROM src.v_cars WHERE id = $car"}}]}
+```
+
+Each row with a distinct non-empty text `value` becomes a tab after the page's
+place, labelled with `label` (or the value). At most 12 tabs are generated;
+further rows are left out. `param` is a declared text or single-choice enum
+parameter (with `history: true` for Back and Forward); the page's blocks read
+the selected row through it. Choosing a tab sets the param, and changing the
+param another way, such as a picker on the page, moves the tab with it. A link
+or gallery `link` to the page (`"page": "car"`) opens the tab of the value it
+sets. A tab's address is `#<page>-<value>` (`#car-a5`), so a shared link opens
+that tab with its value. When a row disappears its tab goes, and a reader on it
+returns to the first page. Keep the query independent of `param`. Static
+exports show the page once, titled by the current tab. `repeat` can't be
+combined with `when` or used on the first page.
+
+**Stepped flows.** In a live dashboard, use a single-choice enum with literal
+options. This fragment uses a select; a custom picker can instead call
+`cognis.setParams({step: 'review', item: id})` with both parameters declared.
+
+```json
+{
+  "params": {"step": {"type": "enum", "options": ["pick", "review"], "history": true}},
+  "blocks": [
+    {"type": "select", "param": "step"},
+    {"type": "markdown", "when": {"param": "step", "equals": "pick"}, "content": "Choose an item."},
+    {"type": "markdown", "when": {"param": "step", "equals": "review"}, "content": "Review your choice."}
+  ]
+}
+```
+
+**Conditional blocks.** A block directly on a page (or in `blocks` of an
+unpaged live document) can also take `"when":{"query":"..."}` with the same
+one-row boolean `value` rule. The server evaluates the condition first and does
+not evaluate a hidden block; exports leave it out. Nested blocks use the param
+form only. Use it to change what a page leads with, for example by time of day.
+
+**Live accent.** `metadata.viewer_identity.theme` takes `{"query":"..."}`
+returning one row: `accent` (hue token, `#rrggbb` or `none` for neutral greys),
+optional `accent_end` (`#rrggbb`, the header band's second colour),
+optional `band_tone` (`dark` paints a deep band with light text in light themes too),
+optional `celestial` (`sun` or `moon`) with `arc` (0–1, its place on a small
+arc in the band) and optional `refresh_at` (TIMESTAMPTZ: the open viewer
+evaluates again then, at least a minute apart). The result replaces the
+authored `accent` in the reader, the band and the browser's theme colour; a
+query that fails or returns another shape keeps the authored accent. The
+`now()` of the query is the evaluation time in the document's timezone.
+
+Changing a history parameter adds one browser entry per gesture. Back and
+Forward restore the step without undoing ordinary filters. Steps aren't remembered
+on this device. `when` controls visibility, not access to data or query execution.
+The `pick` → `review` example above slides forward and Back reverses the slide.
+Page tabs use a shorter fade and slide. Motion is automatic, never plays on
+initial load and respects the device's reduced-motion preference.
+
+Use `"layout":"board"` on a page for a full-width canvas below a single
+scrollable navigation row beside the toolbar. Put a `family_tree` or `map`
+first in `blocks`. Further blocks share a horizontally scrollable dock below
+the canvas, bottom left from 768 px and full width below that. The initial
+fit excludes the dock. Prefer short `metric` labels and `actions` buttons;
+keep custom content to one line. Board sizing replaces `fill:true` in the interactive
+reader; exports keep the normal block order.
+
+Single-choice steps also accept query options, for example
+`"item": {"type":"enum","options":{"query":"SELECT id AS value FROM src ORDER BY id"},"default":2,"history":true}`.
+If a saved ID disappears, the viewer uses the default if available, otherwise
+the first current option. Keep the query order stable.
+
 Data sources, params and actions stay document-wide. The viewer evaluates and
 renders only the shown page: opening a document loads that page's data, and
 switching to another page loads its data then. A page that was already loaded
 for the current filters opens again without evaluating anything. Changing a
 filter reloads the shown page and every other page when it is shown next; a
 source change revalidates every loaded page before it is reused. A later page's
-response also carries the document header block. Static HTML, PDF, previews and
-document chat evaluate the whole document. Block evaluation addresses include
-page indices, for example `$.pages[1].blocks[0]`.
+response also carries the document header block. Static HTML, PDF, previews,
+document chat and authoring checks evaluate every page, each in its own job as a
+reader's request would, so one page's time, memory and result budget never counts
+against another page. Block evaluation addresses include page indices, for example
+`$.pages[1].blocks[0]`.
 
 ### Size limits
 
@@ -271,11 +631,15 @@ Composition hints flag a page with more than 64 blocks and a dashboard with
 more than 40 blocks and no pages.
 
 A viewer page evaluates within the 5-second worker deadline and returns at most
-2 MB of evaluated data, including the enum choices and bound defaults of every
-declared action. Each distinct choice list counts once, however many actions
-bind it; a run evaluates only its own action. Whole-document evaluation for exports, previews,
-document chat, saved defaults and authoring checks gets 20 seconds and 2 MB per
-page of the document. PDF rendering runs in a separate process with a 1.5 GiB
+2 MB of evaluated data. Resolving the parameters, including the enum choices and
+bound defaults of every declared action, gets another 5 seconds and 2 MB; the
+first page a reader opens is evaluated in the same job, with both deadlines. Each
+distinct choice list counts once, however many actions bind it; a run evaluates
+only its own action. Resolved parameters are reused for 60 seconds, and the
+result of an options query for 5 minutes, for the same document revision, source
+revisions and the parameter values the query reads; a new source revision is
+evaluated at once. Exports, previews, document chat, saved defaults and authoring
+checks get 20 seconds and 2 MB per page. PDF rendering runs in a separate process with a 1.5 GiB
 address-space ceiling, at most two at a time per controller and a 90-second
 deadline that covers diagram rendering and waiting for a slot. No diagram starts
 after the deadline, but a diagram already being drawn finishes first (each is
@@ -705,9 +1069,10 @@ table the session created. `save_as.table` saves one session table and a single
 `SELECT` saves its result, as a table named `data`.
 
 Artifact-only calls run in the controller pool without external access, on one
-thread with a 512 MB DuckDB buffer budget and 64 MB of spill space; dashboard
+thread with a 512 MB DuckDB buffer budget and 512 MB of spill space; dashboard
 queries get the same budget. A statement over it fails with
-`evaluation_memory_limit`. The budget follows the query plan as well as the
+`evaluation_memory_limit`; in a dashboard only the block that runs it fails, with
+that error. The budget follows the query plan as well as the
 data. In plans measured with DuckDB 1.4.3, each hash-join build input kept up to
 about 8 MiB until the statement ended, even for a few rows, and each `UNION ALL`
 branch inside an `IN` or `NOT IN` subquery was one such input, so a view of
@@ -801,6 +1166,27 @@ the run. PDF and static exports list the actions without controls.
 
 `items` holds 1–12 declared actions; `label` (default: the action's label) and
 `icon` (`pencil`, `trash`, `play`, `check`, `plus`, `copy`, `archive`, `clock`) are optional.
+
+A button that runs a whole action (an `action` card, an `actions` panel, a focus
+callout or an empty state) shows the outcome of its runs from the retained run
+records, so it survives a reload and shows the same in chat, the Library and on
+the phone: **Started · 09:04** while it runs, **Done · 09:05** or **Failed** when
+it ends, a count such as **2×** after repeated runs, and a link to the run's task
+or conversation. The badge opens the run.
+
+When actions are alternatives of one decision, give them the same `group`
+(a bounded identifier). Once a reader runs one of them, it is marked
+**Chosen: <label>** and the other buttons of the group are dimmed and disabled.
+A failed run chooses nothing. Each reader sees their own choice; the owner sees
+the newest run of anyone. Without `group`, only each button's own state shows.
+
+```json
+"actions": {
+  "write_now": {"label": "Write the draft now", "group": "article", "chat": "..."},
+  "postpone": {"label": "Postpone a week", "group": "article", "chat": "..."},
+  "skip": {"label": "Don't write it", "group": "article", "chat": "..."}
+}
+```
 
 Owners can act; project members can comment and act by default. Email recipients
 need **Can act**. Link visitors need **Allow actions**, even when signed in or
@@ -942,6 +1328,15 @@ run reverts the row and shows its error with a refresh hint. Pending state is
 not persisted, so a reload shows server state. Chat actions show
 **Question sent · Running…**.
 
+### Checklist actions
+
+`checklist` and `incident_checklist` show read-only status by default. To record
+progress, use `{"type":"checklist","run":"update","items":[{"id":"a","title":"Review","done":false}]}`.
+The declared workflow receives the unique `id` (text, number or single enum)
+and the new boolean `done`. An `id`-only workflow marks items done one way.
+The workflow must persist the change and revise the document for future loads.
+Exports and readers without action permission see status only.
+
 ### Table row actions
 
 On a `table` or `data_table`, declare a `row_key` column and
@@ -1048,6 +1443,103 @@ only four numbers from 0 to 100 with `x1 < x2` and `y1 < y2`; it does not
 check that the crop is square or which photo it belongs to, so the workflow
 keeps the photo from its own mapped input.
 
+## Living apps: items, actions, undo, history
+
+For things the reader does or handles (tasks, requests, reminders, decisions),
+a `data_table` with `layout: "items"` turns each row into an item handled in
+place, and an `action_history` block shows what the reader just did, with Undo.
+The Rich skill asset `living-apps.md` has the full reference and a larger
+example with snooze, edit and quick capture.
+
+`layout: "items"` needs `row_key` and an `item` declaration. `title_column` is
+required; `kind_column` with `kinds` (`{value: {label, icon?, hue?}}`),
+`due_column` (ISO date or datetime; overdue reads red, today amber), `source`
+(`{label_column, url_column?, kind_column?}`), `work_column` (attached work item
+IDs, shown as a count for now), `detail` (`{columns?, notes_column?,
+history_column?}`, the detail sheet) and `capture` (`{run, text_input,
+when_input?, kind_input?, placeholder?}`, quick capture that reads "zítra v 9" or
+"tomorrow at 9pm" in the document time zone) are optional. Every named column
+must be declared. An empty list with `capture` shows just the capture box unless
+the block declares `empty`; for one capture at the top of a page, put it on an
+untitled first items block whose rows are what the reader just added.
+
+`limit` (1–100) shows only the first N rows, followed by **Zobrazit všech N**
+(**Show all N**) that expands the list in place. The count and the data stay
+whole. Use it to keep overview pages short and leave focused lists full.
+
+Gesture slots `done`, `snooze`, `edit`, `decide`, `delegate`, `ask`, `open`
+and `drop` each take `{run, label?, inputs?, when?}` like `row_actions`.
+`snooze` adds `until_input` (a datetime input) and `presets` (`hour`,
+`evening`, `morning`, `next_week`, `pick`) with `morning`/`evening` as
+`"HH:MM"` or `{"param": …}`; the menu shows each resolved time. `decide` adds
+`choice_input` and `options_column`. On phones, swipe right completes, swipe
+left snoozes, and a long press or ⋯ opens every gesture; with reduced motion a
+swipe opens the menu. On desktop, hover shows snooze, edit and ask, and the
+focused list takes `j`/`k`, `x` done, `s` snooze, `e` edit, `a` ask, `d`
+delegate, Enter for the detail, `n` new and `z` undo; the key hint shows once
+per page, under the focused list or else the first one. A slot whose inputs the
+row fills runs at once; otherwise, and always for `edit` and `ask`, the action's
+form opens prefilled. Static exports show a plain list.
+
+An action's `optimistic` (`{"hide": true}` or `{"set": {column: value}}`)
+changes the row at once. `undo: {"run", "inputs_from": "result", "item_input"?}`
+names the inverse action; the workflow returns its inputs as `outputs.undo`.
+An undo bar then offers **Vrátit** (Undo) for about 6 seconds; a failure puts
+the row back and offers **Znovu** (Retry). Undo stays valid until it ran, a
+later run touched the same item (same `item_input` value), or a revision changed
+the action's `undo` or the inverse action. The inverse runs with the inputs the
+workflow returned and the params of the original run. It is also an ordinary
+action that anyone who may act can run directly, so give it no more authority
+than the action it reverses.
+
+```json
+{
+  "type": "report", "title": "Úkoly", "timezone": "Europe/Prague",
+  "data_sources": {"tasks": {"artifact": "art_<DuckDB artifact>"}},
+  "actions": {
+    "complete": {
+      "label": "Hotovo",
+      "inputs": {"id": {"type": "text", "max_length": 200}},
+      "optimistic": {"hide": true},
+      "undo": {"run": "restore", "inputs_from": "result", "item_input": "id"},
+      "workflow": {"steps": [{"name": "save", "type": "tool_call", "tool_call": {
+        "tool": "data_sql", "allow_side_effects": true,
+        "args": {"sources": {"db": "{{ sources.tasks }}"}, "commit": "Done",
+                 "sql": "UPDATE db.tasks SET state = 'done' WHERE id = $id",
+                 "params": {"id": "{{ inputs.id }}"}},
+        "outputs": {"undo": {"id": "{{ inputs.id }}"}}
+      }}]}
+    },
+    "restore": {
+      "label": "Obnovit",
+      "inputs": {"id": {"type": "text", "max_length": 200}},
+      "workflow": {"steps": [{"name": "save", "type": "tool_call", "tool_call": {
+        "tool": "data_sql", "allow_side_effects": true,
+        "args": {"sources": {"db": "{{ sources.tasks }}"}, "commit": "Undo",
+                 "sql": "UPDATE db.tasks SET state = 'open' WHERE id = $id AND state = 'done'",
+                 "params": {"id": "{{ inputs.id }}"}}
+      }}]}
+    }
+  },
+  "blocks": [
+    {"type": "data_table", "title": "Na tobě", "layout": "items", "row_key": "id",
+     "rows": {"query": "SELECT * FROM tasks.tasks WHERE state = 'open' ORDER BY due NULLS LAST"},
+     "columns": [{"key": "title", "label": "Úkol", "priority": 1},
+                 {"key": "due", "label": "Termín", "priority": 3},
+                 {"key": "state", "label": "Stav", "priority": 3}],
+     "item": {"title_column": "title", "due_column": "due",
+              "done": {"run": "complete", "inputs": {"id": "id"}}}},
+    {"type": "action_history", "title": "Co jsem udělal", "limit": 10}
+  ]
+}
+```
+
+`action_history` lists the reader's own recent runs on the document, newest
+first, with time, action, item and state, and Undo while it is still valid
+(otherwise the reason, such as "The item changed since"). `limit` (1-50,
+default 10) sets the page size and **Načíst další** (Load more) loads older
+runs; `actions` restricts it to some action names. Exports print a note.
+
 ## Custom blocks
 
 A `custom` block holds HTML, CSS and JavaScript that the agent writes for a
@@ -1056,6 +1548,14 @@ simulator, a bespoke chart or a guided picker. It is not a way to restyle
 content an existing block already shows; built-in blocks follow the reader's
 theme and appear in every export, while a custom block shows only its fallback
 outside the live viewer.
+
+Set `"retain": true` on a top-level custom view only if it handles
+`cognis.on('suspend', stop)` and `cognis.on('resume', redraw)`. Stop timers,
+media and animations while suspended. On return, derive elapsed time from the
+clock rather than counting ticks. The viewer releases screen locks and blocks
+requests while the view is inactive. It keeps at most three inactive views,
+evicting the least recently visited first. Don't rely on retention for durable
+data. Without the flag, changing pages still unloads the view.
 
 ```json
 {
@@ -1109,6 +1609,7 @@ Exports show the fallback, so they need no assets.
 | `openLink(url)` | Open an http(s) URL on a host declared in `links` in a new tab |
 | `canKeepAwake`, `keepAwake(on)` | Keep the reader's screen on while the view runs something interactive |
 | `assets`, `asset(name)` | Declared asset names; a `blob:` URL of one, loaded on first use |
+| `zoomable(element, options)` | Pinch, double-tap, drag and wheel zoom of one element inside its container |
 
 `data` uses the same evaluator, sources, params and stale/last-good rules as
 other bound blocks, capped at 1 MiB per block; while a reload is pending or has
@@ -1152,6 +1653,21 @@ iPhone and iPad from iOS 18.4, also as a Home Screen app); the Mac app keeps the
 display awake natively. It resolves `true` while the screen is kept awake and
 `false` when the viewer cannot do it; `canKeepAwake` says whether it can at all.
 The frame itself has no screen wake lock.
+
+`zoomable(element, options)` makes one element of the view, such as a chart, a
+wheel or a map drawn in SVG, zoomable inside its parent, which should clip it
+(`overflow: hidden`). Two fingers pinch and pan it, a double tap zooms in (and
+back out at the largest scale), a finger or mouse drag pans it while zoomed, and
+Ctrl or Cmd with the wheel or a trackpad pinch zooms it. These gestures never
+zoom or scroll the page; at scale 1 one finger still scrolls the page, and a
+plain wheel only pans the element while it is zoomed. The tap that ends a pan or
+pinch and the second tap of a double tap do not click. Options: `min` and `max`
+scale (default 1 and 4), `doubleTap` (zoom factor, default 2, or `false`) and
+`onChange({scale, x, y})`. It returns `{scale, x, y, zoomTo(scale, clientX,
+clientY), zoomBy(factor, clientX, clientY), panBy(dx, dy), reset(), destroy()}`;
+without a point, zooming keeps the container's centre in place. Call `destroy()`
+before replacing the element; it removes the listeners and clears the element's
+inline `transform` and the container's `touch-action`.
 
 `libraries` loads only the declared libraries from the Cognis origin with
 pinned integrity hashes. Chart.js 4 (`chartjs`) already draws the built-in
@@ -1373,30 +1889,39 @@ backward-history page.
 
 ## Choosing the output format
 
-Explicit user format requests and workflow output contracts take precedence.
-Deliverables preserve results with short-, medium-, or long-term reference
-value; assistant messages can be difficult to find and revisit later. A reusable
-result belongs in a deliverable even when it is concise or visually simple.
-Otherwise:
+Task steps, workflows and internal handoffs follow their output contracts first.
+Agents honor explicit format requests. Otherwise, they use the conversation to
+judge what helps the reader understand or decide right now.
 
-| Output | Default |
-|---|---|
-| Quick factual answer, clarification, acknowledgment, progress update, routine implementation status | Inline message |
-| Completed research report, decision brief, option comparison, dashboard, digest, timeline, structured reference document | Rich deliverable |
-| Requested standalone prose-only document, such as a letter or essay | Markdown deliverable |
-| Requested downloadable file | Artifact/document tools; no Rich wrapper required |
-| Internal handoff | Assigned return format unless a durable artifact is required |
+When seeing or trying something helps, the agent starts a Rich deliverable or
+microapp in the first round, without waiting to be asked. For example:
 
-Agents should choose Rich for qualifying outputs without waiting for a request
-for Rich or a visual layout. Length, images, and charts are not prerequisites:
-a concise comparison or evidence-backed report still qualifies. Being writable
-in prose is not a reason to downgrade a report to Markdown. Conversely, a few
-bullets or headings alone do not turn a quick answer into a deliverable.
+- A shopping comparison can rank options with photos, prices and trade-offs,
+  even when one is the clear winner. Agents gather and verify photos, diagrams
+  and sources during research and ask delegates for image URLs per candidate.
+- A child learning about electricity can flip a switch in a simple animated
+  circuit. A more experienced reader might prefer a detailed diagram.
+- A map can show how close places are, a chart can reveal a trend, and a
+  timer can guide someone through a process.
+
+Discussing architecture, design or plans stays in chat, as do quick facts,
+clarifications, status updates, code reviews, debugging and implementation
+reports. Requested reports and documents normally use Rich. A task step that
+gives the user something to act on uses a Rich Notice card.
+
 Operational dashboards use `rich:dashboard`; daily Pulse presentations use
 `rich:pulse`, following their registered contracts. Discover the tool if it is
 not visible; explain unavailability or a failed write rather than claiming delivery.
 
 ## Delivering the outcome
+
+Keep one document per subject in a conversation. For recurring requests like
+“news every morning at 7”, schedule updates to that document instead of
+creating a new one each time. Update it when the content
+changes, not on every message. For example, add cheaper candidates to the same
+comparison, but answer “Why did this one win?” in the thread without revising.
+Apply clear changes from one feedback submission in one revision, reply to
+the affected comments and ask about anything unclear.
 
 Author Rich outputs in a private mutable draft before creating a public revision:
 
@@ -1418,12 +1943,10 @@ after their last edit, and cannot be referenced by published documents.
 Direct writes remain appropriate for small, already-final changes. Never publish
 just to preview.
 
-The deliverable is the main user-facing outcome. It should contain everything
-the reader needs, including conclusions, caveats, and next actions. Agents
-should not repeat or summarize those results in an accompanying chat message.
-After successful delivery, no additional message is needed unless the execution
-contract requires one; in that case, use a brief acknowledgment without
-duplicating content. Required workflow completion calls still apply.
+The deliverable is the main outcome. Include conclusions, caveats and next
+actions. If the channel cannot render the document, send a short summary and
+link. Otherwise, send at most a brief acknowledgment without repeating the
+content. Required comment replies and workflow completion calls still apply.
 
 ## How they differ from artifacts and documents
 
@@ -1801,11 +2324,13 @@ with a link to the latest revision.
 
 ## Choose the smallest useful format
 
-- Use ordinary Markdown for prose that does not benefit from visual hierarchy.
+- Use chat for conversation and quick answers.
+- Use Rich from the first round when a comparison, visual explanation or
+  interactive view makes it easier to understand or decide. Revise only when
+  the document changes.
+- Use a Markdown deliverable for a requested prose-only document, such as a letter.
 - Use an artifact for a file the reader should download or retain.
 - Use `document_generate` for a print-ready PDF.
-- Use a rich deliverable when the reader benefits from structured navigation,
-  comparison, evidence, metrics, or an interactive standalone view.
 
 ## Continue
 

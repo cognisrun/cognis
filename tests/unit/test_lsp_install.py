@@ -68,11 +68,11 @@ class TestNpmInstall:
         for definition, relative_entry in (
             (
                 VUE,
-                "vue/3.4.1+typescript@6.0.3/node_modules/@vue/language-server/bin/vue-language-server.js",
+                "vue/3.4.3+typescript@6.0.3/node_modules/@vue/language-server/bin/vue-language-server.js",
             ),
             (
                 VUE_TYPESCRIPT,
-                "vue-typescript/6.1.0+typescript@6.0.3+@vue_typescript-plugin@3.4.1/"
+                "vue-typescript/6.1.0+typescript@6.0.3+@vue_typescript-plugin@3.4.3/"
                 "node_modules/typescript-language-server/lib/cli.mjs",
             ),
         ):

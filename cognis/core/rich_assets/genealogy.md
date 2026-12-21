@@ -191,17 +191,21 @@ reference first with that region. The full input contract is in the guide
   beyond another one (an arc above the row). A person shown twice (two brothers
   who both married the same person) is joined only within the family where
   each card stands.
-- **Phones.** On narrow screens the tree shows up to two generations of
-  ancestors, and only the parents when the grandparents would push them off
-  the screen (the chevrons on the parents continue upwards). The search and
+- **Phones.** On narrow screens the tree opens with up to three generations of
+  ancestors, fewer when the older ones would push the parents off the screen
+  (the chevrons on the top cards continue upwards). The search and
   buttons sit in a bar above the tree, the tree is at least 440 px tall, and it
   opens with the focus and its parents in view at a readable size.
 
 Cards show the photo (or silhouette), name and life span. Readers drag or use the arrow keys to pan, pinch, Ctrl/⌘ +
 wheel or the buttons to zoom, and find anyone by name (accent-insensitive). The
-crosshair on a card, "Zobrazit ve stromu" in a profile and the chevrons on
-cards with more ancestors or descendants refocus with an animated transition;
-the house button returns to the reader's own person. Load all people once (the
+crosshair on a card and "Zobrazit ve stromu" in a profile refocus with an
+animated transition; the house button returns to the reader's own person. The
+chevron on an ancestor or descendant card with more generations continues that
+line two generations further in place, keeping the focus and the card on screen;
+chevrons on siblings and partners refocus. A toolbar button shows every
+generation (8 above, 6 below) and collapses the tree back to `ancestors` and
+`descendants`; a new focus starts from them again. Load all people once (the
 query should not reference `$focus`); refocusing then needs no new rows. Each
 row costs about 100 bytes: 1,000 people are about 100 KB.
 
@@ -260,7 +264,8 @@ then fills in when the data arrives.
 
 `people` rows: `id`, `name`, optional `birth`, `death`, `gender`, `photo`,
 `photo_crop`, `place`, `surname` (sorting by surname uses it; otherwise the last word of
-`name`). `open_param` makes the cards open the profile. Readers search
+`name`), `sort_last` (boolean; true rows, such as unknown or placeholder names, come
+after all others in every sort order). `open_param` makes the cards open the profile. Readers search
 (accent-insensitive, also matching place and years), sort by surname, name or
 birth year, and filter to people with photos. It shows 120 cards at a time with
 a "show all" button, so a thousand people stay fast.

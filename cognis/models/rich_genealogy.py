@@ -183,7 +183,8 @@ class PersonGridBlock(_GenealogyBlock):
     type: Literal["person_grid"]
     people: DataField = Field(
         description=(
-            "Rows id, name and optional birth, death, gender, photo, photo_crop, place, surname."
+            "Rows id, name and optional birth, death, gender, photo, photo_crop, place, surname, "
+            "sort_last (boolean: listed after the others in every sort order)."
         )
     )
     open_param: Name | None = Field(default=None, description="Text param a click sets.")
@@ -258,6 +259,15 @@ def validate_rows(block_type: str, fields: dict[str, Any]) -> None:
             )
         if name in {"person", "home"} and len(rows) > 1:
             raise ValueError(f"{name} must evaluate to at most one row")
+        if (
+            block_type == "person_grid"
+            and name == "people"
+            and any(
+                row.get("sort_last") is not None and not isinstance(row["sort_last"], bool)
+                for row in rows
+            )
+        ):
+            raise ValueError("people.sort_last must be a boolean or null")
         if name == "people":
             ids = [row["id"] for row in rows]
             if len(set(ids)) != len(ids):

@@ -404,11 +404,13 @@ def _turn(*, owner_chain: bool, **overrides: Any) -> Any:
         agent=SimpleNamespace(**agent),
         conversation=SimpleNamespace(
             conversation_id=CONVERSATION,
+            user_email=OWNER,
             context=overrides.pop("context", ConversationContext(type="web")),
         ),
         task_id=overrides.pop("task_id", None),
         step_run_id=overrides.pop("step_run_id", None),
         user_origin=FOLLOW_UP,
+        task_creation_origin=overrides.pop("task_creation_origin", None),
         owner_chain=owner_chain,
     )
 
@@ -437,10 +439,33 @@ def _turn(*, owner_chain: bool, **overrides: Any) -> Any:
             _turn(owner_chain=True, task_id="task-1", step_run_id="sr-1"),
             "agent_composed",
         ),
-        (_turn(owner_chain=True, context=ConversationContext(type="agent_work")), "agent_composed"),
+        (
+            _turn(owner_chain=False, context=ConversationContext(type="agent_work")),
+            "agent_composed",
+        ),
+        (
+            _turn(owner_chain=True, context=ConversationContext(type="agent_work")),
+            "owner_delegated",
+        ),
+        (
+            _turn(
+                owner_chain=False,
+                task_id="task-1",
+                step_run_id="sr-1",
+                task_creation_origin="owner_configured",
+            ),
+            "owner_delegated",
+        ),
+        (
+            _turn(
+                owner_chain=False,
+                task_id="task-1",
+                step_run_id="sr-1",
+                task_creation_origin="agent_composed",
+            ),
+            "agent_composed",
+        ),
     ],
 )
-def test_only_the_owners_primary_root_chat_inherits_the_owners_chain(
-    turn: Any, expected: str
-) -> None:
+def test_only_the_owners_primary_agent_inherits_a_verified_chain(turn: Any, expected: str) -> None:
     assert AgentLoop._agent_creation_origin(turn) == expected

@@ -34,6 +34,7 @@ async def workflow_output(
     h: Harness,
     *,
     content: str = "Approved workflow output",
+    rich: dict | None = None,
     project_id: str | None = None,
     supersedes: str | None = None,
     status: DeliverableStatus = DeliverableStatus.APPROVED,
@@ -60,6 +61,8 @@ async def workflow_output(
             db,
             step_run_id=step.step_run_id,
             content=content,
+            format="rich" if rich else "markdown",
+            rich=rich,
             artifact_store=h.store,
             supersedes_deliverable_id=supersedes,
             project_id=project_id,
@@ -176,6 +179,48 @@ async def test_other_live_workflow_states_follow_canonical_policy(
     async with h.factory() as db:
         head = await get_deliverable_lineage_head(db, document.lineage_id)
         assert head is not None and head.deliverable_id == source.source.content_ref
+
+
+@pytest.mark.asyncio
+async def test_guest_quiz_source(harness: Harness) -> None:
+    import json
+    from pathlib import Path
+
+    from cognis.models.deliverable import (
+        RichPayloadValidationError,
+        normalize_required_rich_payload,
+    )
+
+    h = harness
+    quiz = json.loads((Path(__file__).parents[1] / "fixtures/rich_quiz.json").read_text())
+    rich, _ = normalize_required_rich_payload({"blocks": [quiz]})
+    request = request_for(h, await workflow_output(h, rich=rich))
+    source = await h.service.sources.resolve(h.actor, request)
+    share = await h.service.public.create_share(
+        h.actor,
+        source.subject_id,
+        dto.ShareRequest(
+            source=request.source,
+            expected_content_digest=source.content_digest,
+            allow_comments=True,
+            discussion="shared",
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+        ),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=h.app()), base_url="http://feedback.test"
+    ) as client:
+        prefix = "/api/v1/public/feedback"
+        exchange = await client.post(f"{prefix}/exchange", json={"share_token": share.share_token})
+        headers = {"X-Cognis-Feedback-Capability": exchange.json()["capability"]}
+        for path in ("source", "source/bytes"):
+            result = await client.get(f"{prefix}/{path}", headers=headers)
+            assert result.status_code == 200
+            payload = result.json()["rich_payload"]
+            assert "solution64" in payload["blocks"][0]["questions"][0]
+            assert '"solution"' not in result.text and "Praha" not in result.text
+        with pytest.raises(RichPayloadValidationError, match="invalid_quiz_block"):
+            normalize_required_rich_payload(payload)
 
 
 @pytest.mark.asyncio

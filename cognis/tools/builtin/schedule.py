@@ -12,8 +12,10 @@ from typing import Any
 from cognis import json_codec as json
 from cognis.api.serializers import agent_to_response
 from cognis.core.agent_profiles import normalize_agent_profile_id, resolve_agent_profile
+from cognis.core.packages.ownership import OwnedByAppError
 from cognis.core.schedule_management import (
     next_fire_for_update,
+    refuse_app_schedule_change,
     timing_changed,
     validated_trigger_lineages,
 )
@@ -980,7 +982,11 @@ async def _handle_update(
         fields["creation_origin"] = creation_origin
         fields["configured_by_agent_id"] = agent_id
         try:
+            # An app's schedule only pauses and resumes here; its plan changes the rest.
+            await refuse_app_schedule_change(db, existing, fields)
             row = await update_schedule(db, schedule_id, **fields)
+        except OwnedByAppError as exc:
+            return _owned_by_app(exc)
         except ContentUnavailableError as exc:
             return ToolResult(output=str(exc), is_error=True)
         active_tasks = await count_active_tasks_for_schedule(db, schedule_id)
@@ -1009,6 +1015,10 @@ async def _handle_delete(
         existing = await get_schedule(db, schedule_id)
         if existing is None or existing.created_by != user_email:
             return ToolResult(output=f"Schedule {schedule_id} not found.", is_error=True)
+        try:
+            await refuse_app_schedule_change(db, existing, None)
+        except OwnedByAppError as exc:
+            return _owned_by_app(exc)
         await delete_schedule(db, schedule_id)
         await db.commit()
 
@@ -1016,6 +1026,15 @@ async def _handle_delete(
         scheduler.wake()
 
     return ToolResult(output=f"Schedule {schedule_id} deleted.")
+
+
+def _owned_by_app(exc: OwnedByAppError) -> ToolResult:
+    """The refusal of a change only the app's plan may make, with the app and its setup."""
+    return ToolResult(
+        output=json.dumps({"error": str(exc), **exc.payload}),
+        is_error=True,
+        metadata=exc.payload,
+    )
 
 
 async def _handle_trigger(

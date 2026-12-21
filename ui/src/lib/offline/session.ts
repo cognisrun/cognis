@@ -3,6 +3,7 @@ import { auth } from '$lib/stores/auth';
 import { documentCoordination, CoordinationUnavailableError } from '$lib/document-coordination';
 import { attachmentUploads } from '$lib/chat-v2/attachment-uploads';
 import { clearTimelineMemory } from '$lib/chat-v2/timeline-controller.svelte';
+import { linkPreviews } from '$lib/cognis-links';
 import { offlineCache } from './cache';
 import { inspectRetainedData } from './quarantine';
 
@@ -15,6 +16,8 @@ let transition = 0;
 export async function wipeAllDeviceData(): Promise<void> {
   attachmentUploads.reset();
   clearTimelineMemory();
+  // What links and IDs showed was what the previous account may read.
+  linkPreviews.clear();
   await offlineCache.setOwner(null);
 }
 
@@ -27,6 +30,7 @@ export function installOfflineSession(): void {
     if (state.status !== 'authenticated' || !state.user?.email) return;
     const owner = state.user.email.trim().toLowerCase();
     if (owner === boundOwner) return;
+    if (boundOwner !== null) linkPreviews.clear();
     boundOwner = owner;
     const generation = ++transition;
     deviceDataReady.set(false);

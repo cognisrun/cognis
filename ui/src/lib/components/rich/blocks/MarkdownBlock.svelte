@@ -4,9 +4,18 @@
   import { blockText, blockTitle, type RichBlock } from '$lib/rich-deliverable';
 
   export let block: RichBlock;
+  export let cs = false;
+  let math: typeof import('../math') | undefined;
+  let failed = false;
+  $: if (block.math === true && typeof document !== 'undefined') {
+    import('../math').then(async (renderer) => { await renderer.loadMath(); math = renderer; })
+      .catch(() => failed = true);
+  }
   const resolveContentImage = contentImageResolver();
 
-  $: rendered = renderMarkdown(blockText(block));
+  $: rendered = block.math === true && math
+    ? math.prose(blockText(block), renderMarkdown, cs)
+    : renderMarkdown(blockText(block));
   $: publicationHtml = renderPublicationMarkdown(rendered, block);
   $: role = typeof block.role === 'string' ? block.role : '';
 
@@ -63,4 +72,8 @@
   }
 </script>
 
-<div class="rich-markdown" data-rich-block-type="markdown" data-rich-role={role || undefined} use:contentImages={{ html: publicationHtml, resolve: resolveContentImage }}>{@html publicationHtml}</div>
+{#if block.math === true && failed}
+  <p role="status">{cs ? 'Vzorec není dostupný' : 'Formula unavailable'}: {blockText(block)}</p>
+{:else}
+  <div class="rich-markdown" data-rich-block-type="markdown" data-rich-role={role || undefined} use:contentImages={{ html: publicationHtml, resolve: resolveContentImage }}>{@html publicationHtml}</div>
+{/if}

@@ -385,6 +385,7 @@ async def attach_workflow_route(
         project_id=project_id,
     )
     async with request.app.state.session_factory() as session:
+        await _refuse_app_workflow_binding(request, session, workflow_id)
         await attach_project_workflow(session, project_id, workflow_id)
         await session.commit()
     return await _project_response(request, project)
@@ -397,9 +398,23 @@ async def detach_workflow_route(
     forbid_mutation_for_viewer(request)
     project = await _require_project(request, project_id, required="manage")
     async with request.app.state.session_factory() as session:
+        await _refuse_app_workflow_binding(request, session, workflow_id, detach_from=project_id)
         await detach_project_workflow(session, project_id, workflow_id)
         await session.commit()
     return await _project_response(request, project)
+
+
+async def _refuse_app_workflow_binding(
+    request: Request, session: Any, workflow_id: str, *, detach_from: str | None = None
+) -> None:
+    from cognis.core.packages.ownership import OwnedByAppError
+    from cognis.core.workflow_management import refuse_app_workflow_binding
+
+    user = require_current_user(request)
+    try:
+        await refuse_app_workflow_binding(session, workflow_id, user.email, detach_from=detach_from)
+    except OwnedByAppError as exc:
+        raise api_exception(409, exc.code, str(exc), details=exc.details or None) from exc
 
 
 @router.get("/{project_id}/grants", response_model=list[ProjectGrantResponse])

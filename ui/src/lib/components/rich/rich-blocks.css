@@ -4,6 +4,8 @@
   max-width: 100%;
 }
 
+.rich-block-anchor:empty { display: none; }
+
 .rich-value-placeholder {
   display: inline-block;
   min-width: 4ch;
@@ -417,7 +419,7 @@
 .rich-agenda-timeline li { display: grid; grid-template-columns: 3.6rem minmax(0, 1fr); gap: .7rem; border-top: 1px solid var(--rich-line); padding: .55rem 0; }
 .rich-agenda-timeline li.next { border-left: 3px solid var(--rich-accent); padding-left: .55rem; }
 .rich-agenda-timeline li.current { background: color-mix(in srgb, var(--rich-accent) 6%, transparent); }
-.rich-agenda-timeline li.past { opacity: .72; }
+.rich-agenda-timeline li.past { opacity: .5; }
 .rich-agenda-timeline li.rich-agenda-now-marker { grid-template-columns: 1fr auto; border-top: 0; padding: .25rem 0; }
 .rich-agenda-timeline li.free { color: var(--rich-muted); padding-block: .35rem; }
 .rich-agenda-time time { display: block; color: var(--rich-muted); font-size: var(--rich-fs-2xs); font-variant-numeric: tabular-nums; }
@@ -432,6 +434,8 @@
 
 @media (max-width: 560px) {
   .rich-day-agenda > header { align-items: start; }
+  .rich-agenda-time time, .rich-agenda-timeline small { font-size: var(--rich-fs-xs); }
+  .rich-agenda-timeline p, .rich-agenda-all-day, .rich-agenda-tasks { font-size: var(--rich-fs-sm); }
   .rich-agenda-tasks { grid-template-columns: 1fr; }
   .rich-agenda-tasks ul { display: grid; }
 }
@@ -759,7 +763,7 @@
   border-radius: 0;
 }
 
-/* Metric tone: the dot before the label (`.rich-metric-heading > span::before`). */
+/* Metric tone: tint the icon, or draw a dot when the label comes first. */
 .rich-metric:is(.tone-success, .tone-positive) { --rich-metric-accent: var(--rich-tone-success-accent); }
 .rich-metric.tone-warning { --rich-metric-accent: var(--rich-tone-warning-accent); }
 .rich-metric:is(.tone-danger, .tone-critical) { --rich-metric-accent: var(--rich-tone-danger-accent); }
@@ -1085,19 +1089,15 @@
   border-color: currentColor;
   box-shadow: var(--rich-shadow-surface);
 }
-/* A row that scrolls sideways fades where more tabs wait (AccessibleTabs sets the data attributes). */
-.rich-pill-tabs .tabs-scroll[data-more-after='true'] {
-  -webkit-mask-image: linear-gradient(to right, black calc(100% - 2rem), transparent);
-  mask-image: linear-gradient(to right, black calc(100% - 2rem), transparent);
+/* A row that scrolls sideways fades where more tabs wait (AccessibleTabs sets the data attributes), under the
+   cue button on that edge. Paint only: the row's layout must not change while it scrolls. */
+.rich-pill-tabs .tabs-scroll {
+  --fade-start: 0px; --fade-end: 0px;
+  -webkit-mask-image: linear-gradient(to right, transparent, black var(--fade-start), black calc(100% - var(--fade-end)), transparent);
+  mask-image: linear-gradient(to right, transparent, black var(--fade-start), black calc(100% - var(--fade-end)), transparent);
 }
-.rich-pill-tabs .tabs-scroll[data-more-before='true'] {
-  -webkit-mask-image: linear-gradient(to left, black calc(100% - 2rem), transparent);
-  mask-image: linear-gradient(to left, black calc(100% - 2rem), transparent);
-}
-.rich-pill-tabs .tabs-scroll[data-more-before='true'][data-more-after='true'] {
-  -webkit-mask-image: linear-gradient(to right, transparent, black 2rem, black calc(100% - 2rem), transparent);
-  mask-image: linear-gradient(to right, transparent, black 2rem, black calc(100% - 2rem), transparent);
-}
+.rich-pill-tabs .tabs-scroll[data-more-after='true'] { --fade-end: 3rem; }
+.rich-pill-tabs .tabs-scroll[data-more-before='true'] { --fade-start: 3rem; }
 
 /* A section's trailing action link, on the title's line. */
 .rich-section-link-row { display: flex; margin: 0 0 .75rem; }
@@ -1116,13 +1116,13 @@
 
 /* Labels: sentence case, secondary colour, no tracking. */
 .rich-section-heading span,
-.rich-metric-heading > span {
+.rich-metric-label {
   color: var(--rich-text-secondary);
   font-size: var(--rich-fs-label);
   font-weight: var(--rich-fw-label);
 }
 
-.rich-metric-heading > span::before {
+.rich-metric-label:first-child::before {
   content: '';
   display: inline-block;
   width: .5rem;
@@ -1265,7 +1265,13 @@
 
 /* The icon and its label sit together at the start; only the timestamp goes to the far end. */
 .rich-metric-heading { align-items: center; justify-content: flex-start; flex-wrap: wrap; }
-.rich-metric-heading .rich-icon { width: 1.7rem; height: 1.7rem; margin-right: -.25rem; }
+.rich-metric-heading .rich-icon {
+  width: 1.7rem;
+  height: 1.7rem;
+  margin-right: -.25rem;
+  color: var(--rich-tone-fg, var(--rich-muted));
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
 .rich-metric-heading time { margin-left: auto; color: var(--rich-muted); font-size: var(--rich-fs-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 .rich-panel summary { display: grid; gap: var(--rich-space-1); min-height: 2.75rem; align-content: center; cursor: pointer; }

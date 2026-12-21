@@ -8,7 +8,7 @@
    * screens, a bottom sheet below 720px. Escape or a press outside closes it and focus
    * returns to where it came from. `Popover` stays a text-only tooltip.
    */
-  let { open, label, anchor, onClose, header, children, width = 384 }: {
+  let { open, label, anchor, onClose, header, children, width = 384, initialFocus, returnFocus }: {
     open: boolean;
     label: string;
     /** Viewport rects of the anchored text; read on every placement. */
@@ -17,6 +17,10 @@
     header?: Snippet;
     children: Snippet;
     width?: number;
+    /** Selector of the element that takes focus on open; the first control when omitted. */
+    initialFocus?: string;
+    /** Where focus goes on close, read then; where focus was on open when omitted or null. */
+    returnFocus?: () => HTMLElement | null;
   } = $props();
 
   const NARROW = 720, MARGIN = 8;
@@ -52,13 +56,13 @@
     observer.observe(panel);
     window.addEventListener('scroll', schedule, true);
     window.addEventListener('resize', schedule);
-    void tick().then(() => panel?.querySelector<HTMLElement>('textarea, button, [tabindex]')?.focus({ preventScroll: true }));
+    void tick().then(() => panel?.querySelector<HTMLElement>(initialFocus ?? 'textarea, button, [tabindex]')?.focus({ preventScroll: true }));
     return () => {
       if (frame) cancelAnimationFrame(frame);
       observer.disconnect();
       window.removeEventListener('scroll', schedule, true);
       window.removeEventListener('resize', schedule);
-      origin?.focus({ preventScroll: true });
+      (returnFocus?.() ?? origin)?.focus({ preventScroll: true });
     };
   });
 

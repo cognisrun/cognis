@@ -33,6 +33,7 @@ from cognis.models.tool import (
 )
 from cognis.providers.executor.websocket import WebSocketExecutorConnection
 from cognis.runtime_context import current_user_email
+from cognis.tools.builtin.artifact_tools import ARTIFACT_WRITE_TOOL
 from cognis.tools.builtin.datetime_tools import DATE_ARITHMETIC_TOOL, handle_date_arithmetic
 from cognis.tools.executor.definitions import BASH_TOOL, WEB_FETCH_TOOL
 from cognis.tools.executor.web.backends.formatting import build_fetch_tool_result
@@ -194,6 +195,7 @@ async def _run_python_execute(
     registry = ToolRegistry()
     registry.register(RegisteredTool(definition=DATE_ARITHMETIC_TOOL))
     registry.register(RegisteredTool(definition=WEB_FETCH_TOOL))
+    registry.register(RegisteredTool(definition=ARTIFACT_WRITE_TOOL))
     if real_bash:
         registry.register(RegisteredTool(definition=BASH_TOOL))
     outcome: asyncio.Future[tuple[ToolResult, bool]] = asyncio.get_running_loop().create_future()

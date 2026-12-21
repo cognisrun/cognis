@@ -16,6 +16,8 @@ def ensure_deliverable_actions(connection: Connection) -> None:
         ("document_user_grants", "allow_actions"),
         ("feedback_shares", "allow_actions"),
         ("feedback_guest_sessions", "principal_email"),
+        ("deliverable_action_runs", "item_label"),
+        ("deliverable_action_runs", "undo_of"),
     ):
         inspector = sa.inspect(connection)
         if inspector.has_table(name) and column_name not in {

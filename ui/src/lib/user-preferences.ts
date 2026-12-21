@@ -11,7 +11,9 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
     pinned_agents_order_by_activity: true,
     conversation_sidebar_sections: true,
     conversation_project_badge: 'name',
-    conversation_sidebar_dense: false
+    conversation_sidebar_dense: false,
+    dock_pins: [],
+    dismissed_notices: {}
   },
   chat: {
     enter_to_send: true,
@@ -29,6 +31,18 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function normalizeDismissedNotices(value: unknown): UserPreferences['display']['dismissed_notices'] {
+  if (!isRecord(value)) return {};
+  const notices: UserPreferences['display']['dismissed_notices'] = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (!isRecord(entry)) continue;
+    const { level, until } = entry;
+    if (level !== 'critical' && level !== 'warning' && level !== 'info') continue;
+    notices[key] = { level, until: typeof until === 'string' ? until : null };
+  }
+  return notices;
 }
 
 export function normalizeUserPreferences(value: unknown): UserPreferences {
@@ -63,7 +77,12 @@ export function normalizeUserPreferences(value: unknown): UserPreferences {
         : DEFAULT_USER_PREFERENCES.display.conversation_sidebar_sections,
       conversation_sidebar_dense: typeof display.conversation_sidebar_dense === 'boolean'
         ? display.conversation_sidebar_dense
-        : DEFAULT_USER_PREFERENCES.display.conversation_sidebar_dense
+        : DEFAULT_USER_PREFERENCES.display.conversation_sidebar_dense,
+      dock_pins: Array.isArray(display.dock_pins)
+        ? [...new Set(display.dock_pins.filter((pin): pin is string => typeof pin === 'string'
+          && /^(agent|app|project|conversation):./.test(pin)))]
+        : [],
+      dismissed_notices: normalizeDismissedNotices(display.dismissed_notices)
     },
     chat: {
       adapt_tts: chat.adapt_tts === true,

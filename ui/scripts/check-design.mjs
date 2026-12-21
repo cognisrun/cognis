@@ -41,8 +41,10 @@ export function lintDiff(diff) {
     if (eligible && added) {
       const report = (rule) => findings.push({ file, line, rule });
       if (/\btext-\[\d+(?:\.\d+)?px\]/.test(text)) report('Use the type scale, not text-[Npx]');
-      if (/(?:[:\s"'([])#[\da-f]{3}(?:[\da-f]{3})?(?:[\da-f]{2})?\b/i.test(text)) report('Use colour tokens, not hex colours');
-      if (/\b(?:rgb|rgba|hsl|hsla)\(\s*[\d.]/i.test(text)) report('Use colour tokens, not literal RGB/HSL colours');
+      // app.html paints before the token stylesheet loads, so its startup colours are literals.
+      const tokens = file !== 'ui/src/app.html';
+      if (tokens && /(?:[:\s"'([])#[\da-f]{3}(?:[\da-f]{3})?(?:[\da-f]{2})?\b/i.test(text)) report('Use colour tokens, not hex colours');
+      if (tokens && /\b(?:rgb|rgba|hsl|hsla)\(\s*[\d.]/i.test(text)) report('Use colour tokens, not literal RGB/HSL colours');
       if (!file.startsWith('ui/src/lib/components/ui/')) {
         if (/<button(?:\s|>|$)/.test(text)) report('Use Button from components/ui');
       }

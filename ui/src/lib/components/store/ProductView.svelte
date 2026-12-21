@@ -187,18 +187,28 @@
    * none. The Store page is replaced, so Back does not return to a finished setup. Anything else stays on the page
    * with the review that explains it.
    */
-  async function applied(result: PackagePlanResult): Promise<void> {
+  async function applied(result: PackagePlanResult, version?: string): Promise<void> {
     if (result.status !== 'applied' || !result.configuration_id) { void load(); return; }
     let configuration: PackageConfigurationDetail;
     try {
       configuration = await api.packages.configuration(result.configuration_id);
+      if (version && configuration.package_version !== version) {
+        notice = 'The app is not on the expected version. Check the app before trying again.';
+        return;
+      }
     } catch {
       // The setup is done; the review below keeps its link to the app page.
+      notice = 'The changes were applied, but the app could not be loaded.';
       void load();
       return;
     }
     if (!mounted) return;
-    await goto(appLaunchHref(configuration), { replaceState: true });
+    try {
+      await goto(appLaunchHref(configuration), { replaceState: true });
+    } catch {
+      notice = 'The changes were applied, but the app could not be opened.';
+      return;
+    }
     addToast(`${configuration.title} is ready`, 'success');
   }
 
@@ -279,7 +289,9 @@
       {/each}
     </dl>
 
-    <UpdatePanel {product} onChanged={(text) => void changed(text)} />
+    {#if $auth.user?.role !== 'viewer'}
+      <UpdatePanel {product} onApplied={applied} onChanged={(text) => void changed(text)} />
+    {/if}
 
     {#if flow && detail}
       <Panel title={flow === 'setup' ? `Set up ${product.name}` : `Adopt an existing ${product.name}`}>
@@ -296,6 +308,9 @@
             <li class="flex items-center justify-between gap-3 py-2">
               <a href={`/apps/${configuration.id}`} class="min-w-0 truncate text-sm font-medium text-accent hover:underline">{configuration.title}</a>
               <HealthDot status={configuration.health_status} />
+              {#if configuration.needs_owner_approval && configuration.can_manage && $auth.user?.role !== 'viewer'}
+                <a href={`/apps/${configuration.id}?approve=1`} class="store-pill strong text-xs">Approve</a>
+              {/if}
             </li>
           {/each}
         </ul>

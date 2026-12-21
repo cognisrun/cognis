@@ -62,6 +62,103 @@ beforeEach(() => {
 });
 afterEach(() => { stop(); vi.unstubAllGlobals(); });
 
+it('restores query choices and uses the evaluated default after a choice disappears', async () => {
+  const live = context();
+  const params = {
+    item: { type: 'enum', options: { query: 'SELECT id AS value FROM s' }, history: true, default: 2 },
+  };
+  let choices = [1, 2, 3];
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    const item = Number(get(live.state).params.item ?? 2);
+    return Response.json({ ...response(first, 'one'), options: { item: choices },
+      params: { item }, invalid_params: choices.includes(item) ? [] : ['item'] });
+  }));
+  stop = startLiveData({
+    id: first, payload: { ...payload, params }, context: live, endpoint: '/view',
+    embedded: true, mode: 'follow', definition: () => {}, page: () => shown,
+  });
+  await settled(live);
+  live.change('item', 3);
+  await settled(live);
+  history.back();
+  await vi.waitFor(() => expect(get(live.state).params.item).toBe(2));
+  history.forward();
+  await vi.waitFor(() => expect(get(live.state).params.item).toBe(3));
+  live.change('item', 1);
+  await settled(live);
+  choices = [1, 2];
+  history.back();
+  await vi.waitFor(() => expect(get(live.state).params.item).toBe(2));
+  history.forward();
+  await vi.waitFor(() => expect(get(live.state).params.item).toBe(1));
+});
+
+it('restores a step without undoing a remembered preference', async () => {
+  const live = context();
+  const params = {
+    step: { type: 'enum', options: ['pick', 'review'], history: true },
+    compact: { type: 'boolean', default: false },
+  };
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json(response(first, 'one'))));
+  stop = startLiveData({
+    id: first, payload: { ...payload, params, number_format: { locale: 'cs-CZ' } }, context: live, endpoint: '/view',
+    embedded: true, mode: 'follow', definition: () => {}, page: () => shown,
+  });
+  await settled(live);
+  const initial = history.length;
+  live.change('step', 'review');
+  live.change('compact', true);
+  expect(get(live.state).stepBack).toEqual({ page: 'one', label: '‹ Zpět' });
+  expect(history.length).toBe(initial + 1);
+  history.back();
+  await vi.waitFor(() => expect(get(live.state).params).toEqual({ compact: true }));
+  history.forward();
+  await vi.waitFor(() => expect(get(live.state).params).toEqual({ step: 'review', compact: true }));
+});
+
+it('sends only its own parameters when the page address carries another document\'s', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json(response(first, 'one'))));
+  // A standalone page follows its document through server events.
+  vi.stubGlobal('EventSource', class { addEventListener() {} close() {} });
+  const params = { method: { type: 'text', max_length: 40, default: '' }, search: { type: 'text', max_length: 40, default: '' } };
+  const open = async (address: string, embedded = true) => {
+    history.replaceState({}, '', address);
+    vi.mocked(fetch).mockClear();
+    const live = context();
+    stop = startLiveData({
+      id: first, payload: { ...payload, params }, context: live, endpoint: `/api/v1/deliverables/${first}`,
+      embedded, mode: 'follow', definition: () => {}, page: () => shown,
+    });
+    await settled(live);
+    stop();
+    return vi.mocked(fetch).mock.calls.map(([input]) =>
+      JSON.parse(new URL(String(input), location.origin).searchParams.get('params')!));
+  };
+  const values = encodeURIComponent(JSON.stringify({ car: 'a5', search: 'oil', method: 'v60' }));
+
+  // A dashboard shows several documents in workspace windows under one address; another
+  // window wrote these values, a same-named filter included.
+  expect(await open(`/?params=${values}&params_for=${second}`)).toEqual([{}]);
+  // Values without a document are a link: this document takes the ones it declares.
+  expect(await open(`/?params=${values}`)).toEqual([{ search: 'oil', method: 'v60' }]);
+  // A standalone page shows one document: its address is its own, even after a new revision.
+  expect(await open(`/share/view?params=${values}&params_for=${second}`, false))
+    .toEqual([{ search: 'oil', method: 'v60' }]);
+
+  // The values a document writes name it.
+  history.replaceState({}, '', '/');
+  const live = context();
+  stop = startLiveData({
+    id: first, payload: { ...payload, params }, context: live, endpoint: `/api/v1/deliverables/${first}`,
+    embedded: true, mode: 'follow', definition: () => {}, page: () => shown,
+  });
+  await settled(live);
+  live.change('method', 'chemex');
+  await settled(live);
+  const address = new URL(location.href).searchParams;
+  expect([JSON.parse(address.get('params')!).method, address.get('params_for')]).toEqual(['chemex', first]);
+});
+
 it('keeps blocks and media of loaded pages and reuses a loaded page without a request', async () => {
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const page = new URL(String(input), location.origin).searchParams.get('page')!;
@@ -80,6 +177,35 @@ it('keeps blocks and media of loaded pages and reuses a loaded page without a re
   expect(state.page).toBe('one');
   expect(Object.keys(state.result!.blocks).sort()).toEqual(['$.pages[0].blocks[0]', '$.pages[1].blocks[0]']);
   expect(Object.keys(state.result!.media_manifest!).sort()).toEqual(['image-one', 'image-two']);
+});
+
+it('keeps an independent page available offline after changing a query parameter elsewhere', async () => {
+  const live = context();
+  const pages = [...payload.pages];
+  pages[0] = { ...pages[0], blocks: [{ type: 'metric', label: 'Selected', value: { query: 'SELECT $choice AS value FROM s' } }] };
+  let online = true;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), location.origin);
+    const page = url.searchParams.get('page')!;
+    const choice = JSON.parse(url.searchParams.get('params')!).choice;
+    return online ? Response.json(response(first, page, page === 'two' ? 42 : choice === 'b' ? 2 : 1)) : new Response('', { status: 503 });
+  }));
+  stop = startLiveData({
+    id: first, payload: { ...payload, pages, params: { choice: { type: 'enum', options: ['a','b'] } } },
+    context: live, endpoint: '/view', embedded: true, mode: 'follow', definition: vi.fn(), page: () => shown,
+  });
+  await settled(live);
+  show(live, 'two');
+  await settled(live);
+  show(live, 'one');
+  live.change('choice', 'b');
+  await settled(live);
+  expect(get(live.state).result!.blocks['$.pages[0].blocks[0]'].fields.value).toBe(2);
+  online = false;
+  show(live, 'two');
+  await settled(live);
+  expect(get(live.state).error).toBe('');
+  expect(get(live.state).result!.blocks['$.pages[1].blocks[0]'].fields.value).toBe(42);
 });
 
 it('a failed page load leaves a loaded page fresh and its error ends when that page is shown', async () => {
@@ -243,6 +369,97 @@ it('an expired share link ends access like a denial from the server', async () =
   expect(fetcher).toHaveBeenCalledTimes(1);
 });
 
+it('evaluates once when the watch announces the heads the running load reads, and again for other heads', async () => {
+  const source = 'art_' + 'c'.repeat(32);
+  const vector = { s: { lineage_id: source, artifact_id: source, revision: 1, source_time: '2026-11-26T00:00:00Z' } };
+  const pending: Array<() => void> = [];
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => new Promise<Response>((resolve) => {
+    const page = new URL(String(input), location.origin).searchParams.get('page')!;
+    pending.push(() => resolve(Response.json({ ...response(first, page), source_vector: vector })));
+  })));
+  const live = context();
+  start(live);
+  await vi.waitFor(() => expect(pending).toHaveLength(1));
+  // The watch starts while the first page loads and names the same revision and source.
+  changed({ head_id: first, heads: { [first]: first, [source]: source } });
+  pending[0]();
+  await settled(live);
+  expect(requests()).toEqual(['data:one']);
+  expect(get(live.state).result!.blocks['$.pages[0].blocks[0]'].status).toBe('fresh');
+
+  // A loaded page that answers a repeated announcement is reused.
+  changed({ head_id: first, heads: { [source]: source, [first]: first } });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(requests()).toEqual(['data:one']);
+
+  // A source revision the data did not read is evaluated, also when it is announced during a load.
+  show(live, 'two');
+  await vi.waitFor(() => expect(pending).toHaveLength(2));
+  changed({ head_id: first, heads: { [first]: first, [source]: 'art_' + 'd'.repeat(32) } });
+  pending[1]();
+  await vi.waitFor(() => expect(pending).toHaveLength(3));
+  expect(requests()).toEqual(['data:one', 'data:two', 'data:two']);
+});
+
+it('a newer head announced during a load is not rolled back by the announcement that load was to answer', async () => {
+  const source = 'art_' + 'c'.repeat(32);
+  const vector = { s: { lineage_id: source, artifact_id: source, revision: 1, source_time: '2026-11-26T00:00:00Z' } };
+  let releaseFirst = () => {};
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), location.origin);
+    if (url.pathname.endsWith('/definition')) return Response.json({ deliverable_id: second, rich_payload: payload });
+    const id = url.pathname.split('/').at(-2)!;
+    if (id === first) {
+      await new Promise<void>((resolve, reject) => {
+        releaseFirst = resolve;
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+      });
+    }
+    return Response.json({ ...response(id, url.searchParams.get('page')!, id === second ? 2 : 1), source_vector: vector });
+  }));
+  const live = context();
+  start(live);
+  await vi.waitFor(() => expect(requests()).toEqual(['data:one']));
+  changed({ head_id: first, heads: { [first]: first, [source]: source } });
+  changed({ head_id: second, heads: { [first]: second, [source]: source } });
+  releaseFirst();
+  await vi.waitFor(() => expect(get(live.state).result?.deliverable_id).toBe(second));
+  await settled(live);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(get(live.state).result!.deliverable_id).toBe(second);
+  expect(vi.mocked(fetch).mock.calls.map(([input]) => new URL(String(input), location.origin).pathname.split('/').slice(-2).join('/')))
+    .toEqual([`${first}/data`, `${second}/definition`, `${second}/data`]);
+});
+
+it('a revalidation that answers 304 for sources announced away meanwhile evaluates again', async () => {
+  const source = 'art_' + 'c'.repeat(32);
+  const vector = (artifact: string) => ({ s: { lineage_id: source, artifact_id: artifact, revision: 1, source_time: '2026-11-26T00:00:00Z' } });
+  let release304 = () => {};
+  let calls = 0;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    calls += 1;
+    const page = new URL(String(input), location.origin).searchParams.get('page')!;
+    if (calls === 2) {
+      // The page revalidates against the sources it was evaluated with; the answer comes late.
+      await new Promise<void>((resolve) => { release304 = resolve; });
+      return new Response(null, { status: 304, headers: { ETag: '"e1"' } });
+    }
+    const artifact = calls === 1 ? source : 'art_' + 'e'.repeat(32);
+    return new Response(JSON.stringify({ ...response(first, page, calls), source_vector: vector(artifact) }),
+      { headers: { ETag: `"e${calls}"`, 'Content-Type': 'application/json' } });
+  }));
+  const live = context();
+  start(live);
+  await settled(live);
+  changed({ head_id: first, heads: { [first]: first, [source]: 'art_' + 'd'.repeat(32) } });
+  await vi.waitFor(() => expect(calls).toBe(2));
+  changed({ head_id: first, heads: { [first]: first, [source]: 'art_' + 'e'.repeat(32) } });
+  release304();
+  await vi.waitFor(() => expect(calls).toBe(3));
+  await settled(live);
+  expect(get(live.state).result!.blocks['$.pages[0].blocks[0]'].fields.value).toBe(3);
+});
+
 it('a head change still loads when the reader switches to a loaded page meanwhile', async () => {
   let releaseDefinition = () => {};
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -309,6 +526,31 @@ it('shows and evaluates a followed head only once the view is ready for it', asy
   await vi.waitFor(() => expect(get(live.state).result!.deliverable_id).toBe(second));
   expect(definition).toHaveBeenCalledWith(payload, second);
   expect(get(live.state).result!.blocks['$.pages[0].blocks[0]'].fields.value).toBe(2);
+});
+
+it('opens a linked tab of a repeated page that only the followed head adds', async () => {
+  const repeated = {
+    ...payload, params: { car: { type: 'text', max_length: 20 } },
+    pages: [payload.pages[0], { ...payload.pages[1], id: 'car', repeat: { query: 'SELECT id AS value FROM s', param: 'car' } }],
+  };
+  const asked: unknown[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), location.origin);
+    if (url.pathname.endsWith('/definition')) return Response.json({ deliverable_id: second, rich_payload: repeated });
+    asked.push(JSON.parse(url.searchParams.get('params')!));
+    return Response.json(response(url.pathname.split('/').at(-2)!, 'one'));
+  }));
+  history.replaceState(null, '', '/library/deliverable/x#car-a6');
+  try {
+    const live = context();
+    start(live);
+    await settled(live);
+    changed({ head_id: second, heads: { s: 'art_new' } });
+    await vi.waitFor(() => expect(asked).toHaveLength(2));
+    expect(asked).toEqual([{}, { car: 'a6' }]);
+  } finally {
+    history.replaceState(null, '', '/');
+  }
 });
 
 it('never shows a followed head superseded while the view got ready for it', async () => {

@@ -14,19 +14,26 @@
   import { isCompactViewport } from '$lib/stores/viewport';
   import StatusBadge from '$lib/components/ui/StatusBadge.svelte';
   import { statusPresentation } from '$lib/status';
-  import { getContext, tick, type ComponentType } from 'svelte';
+  import { getContext, onMount, tick, type ComponentType } from 'svelte';
+  import { claimActionFocus } from './action-focus';
   import {
-    ACTION_OVERLAY_TARGET, ACTIVE_PENDING_PHASES, actionInputFilled, actionInputLabel, chatActionSubtitle, getActionsContext,
-    unmetRequireAny,
+    ACTION_OVERLAY_TARGET, ACTIVE_PENDING_PHASES, FAILED_RUN_STATUSES, actionChoice, actionInputFilled, actionInputLabel,
+    actionRunCaption, actionRunHistory, failedOn, chatActionSubtitle, getActionsContext, unmetRequireAny,
   } from './actions';
+  import { resolveNumberFormat } from '$lib/rich-value-format';
   import { getLiveContext } from './live-data';
   import ActionFilePicker from './ActionFilePicker.svelte';
   import type { ActionFileRef, ActionInput, ImageCropPrefill } from './actions';
   import { getRichViewerContext } from './viewer-context';
   import { richMediaDisplayUrl } from '$lib/rich-deliverable';
   import { cropRegion, type Crop } from './image-crop';
+  import { openTaskDetails } from '$lib/stores/taskDetails';
+  import TriangleAlert from 'lucide-svelte/icons/triangle-alert';
+  import ActionOutcomeDetail from './ActionOutcomeDetail.svelte';
 
   export let name: string;
+  export let checklist: { label: string; done: boolean } | undefined = undefined;
+  let confirmedDone: boolean | undefined;
   export let fixedInputs: Record<string, unknown> = {};
   export let rowLabel = '';
   export let compact = false;
@@ -47,6 +54,9 @@
   const liveContext = getLiveContext();
   const live = liveContext?.state;
   const viewer = getRichViewerContext();
+  // The document's declared language first, then its number format's locale (as ActionHistoryBlock).
+  const cs = () => (viewer?.language()
+    ?? (resolveNumberFormat(viewer?.numberFormat(), undefined).locale?.toLowerCase().startsWith('cs') ? 'cs' : 'en')) === 'cs';
   let values: Record<string, unknown> = {};
   let form: HTMLFormElement;
   let declaration = '', requestKey = '', error = '', resultId = '', pendingId = '';
@@ -56,6 +66,14 @@
   let progress: number | null = null;
   let expanded = autoOpen;
   let launcherWrap: HTMLElement | undefined;
+  // A link to this action (a failed action's row or notification) also opens its detail once there is one.
+  let openDetailOnFocus = false;
+  // A link that names this action (a failed action's notification) lands on its button.
+  onMount(() => {
+    if (!claimActionFocus(name, location)) return;
+    openDetailOnFocus = true;
+    void tick().then(() => (form ?? launcherWrap)?.scrollIntoView?.({ block: 'center' }));
+  });
   let menu: HTMLDetailsElement;
   let advancedOpen = false;
   let advancedSection: HTMLDetailsElement | undefined;
@@ -93,13 +111,52 @@
   $: result = $state?.items.find(run => run.run_id === resultId);
   $: mine = $state?.pending.find(item => item.id === pendingId);
   $: working = !!mine && ACTIVE_PENDING_PHASES.includes(mine.phase);
-  $: runFailed = ['failed', 'cancelled', 'rejected', 'denied', 'error'].includes(result?.status ?? '') || mine?.phase === 'failed';
+  $: if (checklist && mine?.phase === 'saved') confirmedDone = mine.inputs.done !== false;
+  $: checked = confirmedDone ?? checklist?.done ?? false;
+  $: runFailed = FAILED_RUN_STATUSES.has(result?.status ?? '') || mine?.phase === 'failed';
   // Chat actions answer in their own conversation and never wait for data; the rest are done once the
   // saved value is shown, so a completed run whose data is still loading stays in progress.
   $: runActive = busy || working
     || (!!resultId && !runFailed && !(result?.status === 'completed' && (!mine || mine.phase === 'saved')));
-  $: runStatus = !resultId ? null : runFailed ? statusPresentation('failed')
-    : runActive ? statusPresentation('running') : { ...statusPresentation('completed'), label: 'Done' };
+  // A button that stands for the whole action (not a row's or a checklist item's) shows its recorded runs,
+  // so the outcome survives a reload, another device and the inline chat copy of the document.
+  $: recorded = !checklist && !autoOpen && !Object.keys(fixedInputs).length;
+  $: history = recorded && $state ? actionRunHistory($state.items, name) : null;
+  $: choice = recorded && $state ? actionChoice($state.definitions, $state.items, name) : null;
+  $: chosen = choice?.action === name;
+  $: notChosen = !!choice && !chosen;
+  $: shownRun = result ?? history?.latest ?? null;
+  // This view's own submission knows more (data still syncing, a failed reload) than the record does.
+  $: runPhase = resultId ? (runFailed ? 'failed' : runActive ? 'running' : 'completed') : shownRun?.status ?? null;
+  $: runCaption = shownRun && runPhase ? actionRunCaption({ ...shownRun, status: runPhase }, cs()) : null;
+  $: runStatus = runCaption ? {
+    ...statusPresentation(runCaption.state === 'done' ? 'completed' : runCaption.state),
+    label: runCaption.text,
+  } : null;
+  $: runLink = shownRun?.task_id && $state?.canInspect ? `/tasks/${encodeURIComponent(shownRun.task_id)}` : '';
+  // A completed run whose data could not be reloaded is not a failed run; Refresh covers it.
+  // Two kinds of unsuccessful run. A refusal is the document's own check answering "not now"; anything else
+  // is a failure. Both change the button itself (a warning glyph and a short line) and neither locks the
+  // choice group (`actionChoice`). Tapping the button then opens the detail rather than running again.
+  // Only a press made against the document as shown now counts: an outcome from an older revision
+  // is history (the action may have been fixed since), and the button looks normal.
+  $: unsuccessful = !runActive && shownRun && FAILED_RUN_STATUSES.has(shownRun.status)
+    && (!viewer || shownRun.deliverable_id === viewer.revision()) ? shownRun : null;
+  $: refusedRun = recorded && unsuccessful?.error_source === 'document' && unsuccessful.error ? unsuccessful : null;
+  $: failedRun = recorded && unsuccessful && !refusedRun ? unsuccessful : null;
+  $: outcome = (refusedRun ? 'refusal' : failedRun ? 'failure' : null) as 'refusal' | 'failure' | null;
+  $: outcomeLine = outcome === 'refusal' ? (cs() ? 'Teď to nejde' : 'Not now')
+    : outcome === 'failure' ? (cs() ? 'Nepovedlo se' : "Didn't go through") : '';
+  let detailOpen = false;
+  $: if (!outcome) detailOpen = false;
+  $: if (openDetailOnFocus && outcome) { detailOpen = true; openDetailOnFocus = false; }
+  // A run that met a newer revision of the document: the person refreshes, rather than retries blindly.
+  $: changed = failedRun?.error_source === 'revision';
+  $: canShowDetails = !!failedRun?.task_id && !!$state?.canInspect;
+  function showDetails() {
+    if (failedRun?.task_id) openTaskDetails({ taskId: failedRun.task_id, title: definition?.label, reason: failedRun.error ?? '', portalTarget: overlayTarget?.() });
+  }
+  $: choiceText = choice ? `${cs() ? 'Vybráno' : 'Chosen'}: ${choice.label}` : '';
   $: statusText = runStatus?.label ?? (busy ? 'Starting…' : '');
   $: failure = error || (mine?.phase === 'failed' ? mine.error : '');
   $: if (autoOpen && !expanded) onclose?.(resultId);
@@ -116,7 +173,7 @@
     || Object.values($live?.result?.blocks ?? {}).some(block => !['fresh', 'empty'].includes(block.status)));
   $: invalidFixedInput = Object.values(fixedInputs).some(value =>
     typeof value !== 'string' && !(typeof value === 'number' && Number.isFinite(value)));
-  $: disabled = busy || !$state?.canAct || !definition || dataUnavailable || invalidFixedInput;
+  $: disabled = busy || !$state?.canAct || !definition || dataUnavailable || invalidFixedInput || notChosen;
   function initialDefault(key: string, input: ActionInput) {
     if (input.type === 'datetime' && input.default === 'now') return new Date().toISOString();
     if (!('default' in input)) return undefined;
@@ -206,6 +263,7 @@
     // A finished run is never replayed: submitting again starts a new run.
     if (resultId) { resultId = ''; requestKey = ''; uploaded = {}; }
     busy = true; error = ''; requestKey ||= crypto.randomUUID();
+    if (checklist && definition.inputs?.done) values = { ...values, done: !checked };
     if (!isChat) pendingId = actions.runtime!.begin(name, fixedInputs, values);
     try {
       const inputs = { ...values };
@@ -251,7 +309,7 @@
 
 {#if definition && $state?.interactive && (!hasFileInput || $state.canAct)}
   {#snippet actionForm(inSheet = false)}
-  <form bind:this={form} class="rich-action-form" class:direct-row-action={compact && !hasExtraInputs} class:mt-3={!compact} on:submit|preventDefault={() => submit()} aria-label={formLabel}>
+  <form bind:this={form} data-action-name={name} class="rich-action-form" class:direct-row-action={compact && !hasExtraInputs} class:mt-3={!compact} class:action-not-chosen={notChosen && !inSheet} on:submit|preventDefault={() => submit()} aria-label={formLabel}>
     {#if subtitle && !compact}<p class="action-chat-subtitle text-xs text-muted">{subtitle}</p>{/if}
     {#if definition.description && !compact}<p class="text-sm text-secondary">{definition.description}</p>{/if}
     {#each basicInputs as [key, input] (key)}{@render actionInput(key, input)}{/each}
@@ -265,7 +323,7 @@
     {/if}
     {#if progress !== null}<label class="text-sm flex flex-col gap-1">Uploading… {Math.round(progress * 100)}%<progress max="1" value={progress}></progress></label>{/if}
     {#if !inSheet}{@render actionSubmit()}{/if}
-    {#if failure}<p class="text-sm text-danger" role="alert">{failure}</p>
+    {#if failure && !outcome}<p class="text-sm text-danger" role="alert">{failure}</p>
       {#if mine?.phase === 'failed' && liveContext?.refresh}<Button variant="secondary" size="sm" onclick={() => liveContext?.refresh?.()}>Refresh</Button>{/if}
     {:else if !compact || hasExtraInputs}
     {#if invalidFixedInput}<p class="text-sm text-muted">This row has no valid action key.</p>
@@ -274,7 +332,12 @@
       {#if !$live?.loading && !$live?.invalid.length && liveContext?.refresh}
         <Button variant="secondary" size="sm" onclick={() => liveContext?.refresh?.()}>Refresh</Button>
       {/if}
-    {:else if !$state?.canAct}<p class="text-sm text-muted">Running actions is not permitted for this view.</p>{/if}{/if}
+    {:else if !$state?.canAct}
+      {#if $state?.error}
+        <p class="text-sm text-muted" role="status">Could not check whether this view can run actions: {$state.error}</p>
+        <Button variant="secondary" size="sm" onclick={() => void actions?.runtime?.reload()}>Try again</Button>
+      {:else}<p class="text-sm text-muted">Running actions is not permitted for this view.</p>{/if}
+    {/if}{/if}
   </form>
   {/snippet}
   {#snippet actionInput(key: string, input: ActionInput)}
@@ -307,15 +370,19 @@
   {/snippet}
   {#snippet actionSubmit()}
     <div class="flex flex-wrap items-center gap-2">
-      <Button class={compact && !hasExtraInputs ? `row-action-submit gap-1.5${iconOnly ? ' row-action-icon' : ''}` : 'gap-1.5'} variant="primary" size={compact && !hasExtraInputs ? 'inline' : 'sm'}
+      <Button class={compact && !hasExtraInputs ? `row-action-submit gap-1.5${iconOnly ? ' row-action-icon' : ''}` : 'gap-1.5'} variant={notChosen ? 'secondary' : 'primary'} size={compact && !hasExtraInputs ? 'inline' : 'sm'}
         aria-label={compact && !hasExtraInputs && iconOnly ? formLabel : undefined}
-        title={compact && !hasExtraInputs ? subtitle || undefined : undefined}
-        aria-haspopup={definition.confirm ? 'dialog' : undefined}
+        title={notChosen ? choiceText : compact && !hasExtraInputs ? subtitle || undefined : undefined}
+        aria-haspopup={outcome || definition.confirm ? 'dialog' : undefined}
         aria-busy={runActive}
+        data-outcome={outcome ?? undefined}
         disabled={disabled || runActive}
-        onclick={() => void submit()}>
-        {#if resultId && !runActive && !runFailed && compact && !hasExtraInputs}<Check size={16} aria-hidden="true" />{:else}<svelte:component this={triggerIcon} size={16} aria-hidden="true" />{/if}
-        <span class:sr-only={compact && !hasExtraInputs && iconOnly}>{busy ? 'Starting…' : compact && !hasExtraInputs ? triggerText : definition.label}</span>
+        onclick={() => outcome ? (detailOpen = true) : void submit()}>
+        {#if chosen || (resultId && !runActive && !runFailed && compact && !hasExtraInputs)}<Check size={16} aria-hidden="true" />{:else}<svelte:component this={triggerIcon} size={16} aria-hidden="true" />{/if}
+        <span class="flex flex-col items-start leading-tight" class:sr-only={compact && !hasExtraInputs && iconOnly}>
+          <span>{busy ? 'Starting…' : compact && !hasExtraInputs ? triggerText : definition.label}</span>
+          {#if outcome}<span class="action-outcome-line" data-testid="action-outcome"><TriangleAlert size={12} aria-hidden="true" /><span class:sr-only={compact && !hasExtraInputs}>{outcomeLine}</span></span>{/if}
+        </span>
       </Button>
       {#if compact && !hasExtraInputs}<span role="status" class="sr-only">{statusText}</span>
       {:else}
@@ -325,9 +392,11 @@
   {/snippet}
   {#snippet runBadge()}
     <!-- The disabled button is the only progress indicator; the badge reports and opens the run. -->
-    <span role="status">{#if runStatus}<Button class="action-run-status" variant="ghost" size="inline" aria-haspopup="dialog"
-      aria-label={`${runStatus.label} · View run`} onclick={() => actions?.runtime?.open(true, resultId)}><StatusBadge status="" presentation={runStatus} /></Button>{/if}</span>
-    {#if result?.conversation_id}<ActionConversationLink conversationId={result.conversation_id} />{/if}
+    {#if chosen}<span class="action-chosen text-sm font-semibold">{choiceText}</span>{/if}
+    <span role="status">{#if runStatus && shownRun && !outcome}<Button class="action-run-status" variant="ghost" size="inline" aria-haspopup="dialog"
+      aria-label={`${runStatus.label} · View run`} onclick={() => actions?.runtime?.open(true, shownRun.run_id)}><StatusBadge status="" presentation={runStatus} /></Button>{/if}</span>
+    {#if runLink && !outcome}<a class="action-run-link text-sm text-accent hover:underline" href={runLink}>{cs() ? 'Výsledek' : 'Result'} <span aria-hidden="true">↗</span></a>{/if}
+    {#if shownRun?.conversation_id}<ActionConversationLink conversationId={shownRun.conversation_id} />{/if}
   {/snippet}
   {#snippet formHeader()}
     <div class="flex items-center justify-between gap-3">
@@ -335,12 +404,26 @@
       <Button variant="ghost" size="sm" onclick={() => expanded = false}>Close</Button>
     </div>
   {/snippet}
-  {#if launcher}
+  {#if checklist}
+    <form class="check-action" bind:this={form} on:submit|preventDefault>
+      <input type="checkbox" aria-label={checklist.label} {checked}
+        disabled={disabled || runActive || (checked && !definition.inputs?.done)}
+        on:click|preventDefault={() => void submit()} />
+      {#if failure && !outcome}<small role="alert">{failure}</small>
+      {:else if runActive}<small role="status">{mine?.verb ?? 'Running…'}</small>
+      {:else if mine?.phase === 'saved'}<small role="status">{mine.done}</small>{/if}
+    </form>
+  {:else if launcher}
     {#if !autoOpen}
-    <span class="action-launcher" bind:this={launcherWrap}>
-      <Button class="gap-1.5" variant="secondary" size="sm" aria-haspopup="dialog" disabled={runActive}
-        title={subtitle || undefined} onclick={() => { prepareOpen(); expanded = true; }}>
-        <svelte:component this={triggerIcon} size={16} aria-hidden="true" /><span>{triggerText}</span>
+    <span class="action-launcher" class:action-not-chosen={notChosen} bind:this={launcherWrap}>
+      <Button class="gap-1.5" variant="secondary" size="sm" aria-haspopup="dialog" disabled={runActive || notChosen}
+        title={notChosen ? choiceText : subtitle || undefined} data-outcome={outcome ?? undefined}
+        onclick={() => { if (outcome) { detailOpen = true; return; } prepareOpen(); expanded = true; }}>
+        <svelte:component this={chosen ? Check : triggerIcon} size={16} aria-hidden="true" />
+        <span class="flex flex-col items-start leading-tight">
+          <span>{triggerText}</span>
+          {#if outcome}<span class="action-outcome-line" data-testid="action-outcome"><TriangleAlert size={12} aria-hidden="true" />{outcomeLine}</span>{/if}
+        </span>
       </Button>
       {@render runBadge()}
     </span>
@@ -381,6 +464,14 @@
   {:else}
     {@render actionForm()}
   {/if}
+  {#if detailOpen && outcome}
+    <ActionOutcomeDetail kind={outcome} label={definition.label} message={changed ? null : failedRun?.error ?? refusedRun?.error ?? null} {changed}
+      when={failedRun ? failedOn(failedRun.completed_at ?? failedRun.created_at, cs()) : null} czech={cs()}
+      canInspect={canShowDetails} busy={busy} portalTarget={overlayTarget?.() ?? undefined} onClose={() => detailOpen = false}
+      onRefresh={() => { detailOpen = false; void (liveContext?.refresh ? liveContext.refresh() : actions?.runtime?.reload()); }}
+      onTry={() => { detailOpen = false; if (launcher) { prepareOpen(); expanded = true; } else void submit(); }}
+      onTechnical={canShowDetails ? () => { detailOpen = false; showDetails(); } : undefined} />
+  {/if}
   {#if confirming}
     <BlockingDialog label="Confirm action" portalTarget={overlayTarget?.() ?? undefined}
       returnFocus={menu?.querySelector<HTMLElement>('summary') ?? undefined} onClose={cancelConfirmation}>
@@ -399,6 +490,11 @@
 {/if}
 
 <style>
+  .check-action { display: grid; justify-items: start; max-width: 10rem; overflow-wrap: anywhere; }
+  .check-action input { accent-color: var(--rich-accent); margin: 0; }
+  @media (max-width: 639.98px), (pointer: coarse) {
+    .check-action input { width: 44px; height: 44px; }
+  }
   .rich-action-form { display: flex; flex-direction: column; gap: .9rem; min-width: 0; text-align: start; }
   .direct-row-action { flex-direction: row; align-items: center; gap: .5rem; }
   .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
@@ -408,5 +504,8 @@
   .action-advanced > summary { color: var(--rich-text-secondary, inherit); font-size: .875rem; font-weight: 600; }
   .action-advanced-fields { display: flex; flex-direction: column; gap: .9rem; margin-top: .75rem; }
   .action-launcher { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+  .action-not-chosen { opacity: .55; }
+  .action-outcome-line { display: inline-flex; align-items: center; gap: .25rem; font-size: .6875rem; font-weight: 500; color: rgb(var(--color-warning)); opacity: .95; }
+  .action-chosen { color: var(--rich-accent); }
   .row-action-panel { --primitive-card-bg: var(--rich-surface-solid); --primitive-card-border: var(--rich-line); width: min(20rem, calc(100vw - 1rem)); border: 0; padding: 0; background: transparent; white-space: normal; color: var(--rich-text); }
 </style>

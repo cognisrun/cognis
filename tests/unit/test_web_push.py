@@ -453,6 +453,7 @@ def test_schedule_error_event_payload_does_not_require_conversation_id() -> None
                     "schedule_id": "sched_1",
                     "schedule_name": "Daily check",
                     "created_by": "user@example.com",
+                    "completion_mode": "direct",
                 },
             )
         )
@@ -538,6 +539,7 @@ def test_agent_notifications_use_agent_branding_and_system_alerts_do_not(
                     "schedule_name": "Daily check",
                     "created_by": "user@example.com",
                     "agent_id": "agent-a",
+                    "completion_mode": "direct",
                 },
             )
         )

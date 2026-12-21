@@ -19,12 +19,15 @@ export const SUPPORTED_RICH_BLOCK_TYPES = new Set([
   'status_grid',
   'action',
   'actions',
+  'action_history',
   'metric',
   'kv',
   'key_value',
   'timeline',
   'steps',
   'step_timer',
+  'quiz',
+  'model',
   'day_agenda',
   'incident_timeline',
   'incident_checklist',
@@ -58,13 +61,20 @@ export const SUPPORTED_RICH_BLOCK_TYPES = new Set([
 ]);
 
 export interface RichPage {
+  layout?: 'board';
+  when?: { query: string } | { param: string; equals: boolean | number | string };
+  /** One tab per row of the query; the tab sets `param` to the row's value. */
+  repeat?: { query: string; param: string };
   id: string;
   title: string;
   icon?: string;
   blocks: RichBlock[];
 }
 
+export interface RichFollowUp { label: string; comment: string }
+
 export interface RichDeliverablePayload {
+  follow_ups?: RichFollowUp[];
   actions?: Record<string, import('./components/rich/actions').ActionDefinition>;
   chat?: import('./components/rich/document-chat').DocumentChatDeclaration;
   data_sources?: Record<string, { artifact: string; pinned?: string }>;
@@ -76,7 +86,8 @@ export interface RichDeliverablePayload {
   number_format?: { locale?: string; grouping?: string };
   /** Document chart colours by series name: a hue token or #rrggbb. */
   chart_colors?: Record<string, string>;
-  type?: 'report' | 'dashboard' | 'pulse';
+  type?: 'report' | 'dashboard' | 'pulse' | 'explainer';
+  audience?: 'preschool' | 'elementary' | 'lower_secondary' | 'high_school' | 'university' | 'expert';
   /** Optional payload-level document title. The host-supplied `title` prop
    * on `RichDeliverable` (the deliverable's own stored title/label) always
    * takes precedence when set -- this is only a fallback for payloads
@@ -262,15 +273,30 @@ export function normalizeRichDeliverable(value: unknown): RichDeliverablePayload
   const blocks = Array.isArray(raw.blocks)
     ? raw.blocks.map((block) => block && typeof block === 'object' && !Array.isArray(block) ? block as RichBlock : { type: 'unknown', raw: block })
     : [];
-  const type = raw.type === 'report' || raw.type === 'dashboard' || raw.type === 'pulse'
+  const type = raw.type === 'report' || raw.type === 'dashboard' || raw.type === 'pulse' || raw.type === 'explainer'
     ? raw.type : undefined;
   const metadata = raw.metadata && typeof raw.metadata === 'object' && !Array.isArray(raw.metadata)
     ? { ...raw.metadata as Record<string, unknown> } : {};
   if (type === 'report') delete metadata.presentation;
   else if (type) metadata.presentation = type;
+  const suggestions = list('follow_ups');
+  const followUps: RichFollowUp[] = [];
+  const labels = new Set<string>();
+  for (const { label, comment } of suggestions) {
+    if (typeof label !== 'string' || !label.trim() || [...label].length > 48
+      || typeof comment !== 'string' || !comment.trim() || [...comment].length > 500) break;
+    const folded = label.normalize('NFKC').replace(/^[\p{White_Space}\x1c-\x1f]+|[\p{White_Space}\x1c-\x1f]+$/gu, '')
+      .toLowerCase().replaceAll('ß', 'ss');
+    if (labels.has(folded)) break;
+    labels.add(folded);
+    followUps.push({ label: label.trim(), comment: comment.trim() });
+  }
   return {
     type,
+    audience: raw.audience as RichDeliverablePayload['audience'],
     data_sources: raw.data_sources as RichDeliverablePayload['data_sources'],
+    follow_ups: Array.isArray(raw.follow_ups) && raw.follow_ups.length === followUps.length
+      && followUps.length <= 4 ? followUps : [],
     params: raw.params as RichDeliverablePayload['params'],
     timezone: typeof raw.timezone === 'string' ? raw.timezone : 'UTC',
     language: raw.language === 'cs' || raw.language === 'en' ? raw.language : undefined,
@@ -299,18 +325,17 @@ export function normalizeRichDeliverable(value: unknown): RichDeliverablePayload
 
 export type RichBinding<T> = T | { bind: string } | { query: string };
 export type RichParameter =
-  | { type: 'enum'; multiple?: boolean; options: (string | number)[] | { bind: string } | { query: string }; default?: string | number | (string | number)[] | null }
-  | { type: 'date_range'; default: string | [string, string]; max_span_days: number; presets?: string[] | null }
+  | { type: 'enum'; history?: boolean; multiple?: boolean; options: (string | number)[] | { bind: string } | { query: string }; default?: string | number | (string | number)[] | null }
+  | { type: 'date_range'; default: string | [string, string]; max_span_days: number; presets?: string[] | null; transient?: boolean }
   | { type: 'number'; min: number; max: number; default: number }
   | { type: 'boolean'; default?: boolean }
   | { type: 'text'; max_length: number; default?: string; transient?: boolean };
 
 /**
  * The data response as sent: each distinct enum choice list once in `action_choice_sets`,
- * and `action_choices` names it by index per action input. A controller from before
- * this format (during a rolling deploy) sends the lists in `action_options` instead.
+ * and `action_choices` names it by index per action input.
  */
-export type RichDataWire = RichDataResponse & {
+export type RichDataWire = Omit<RichDataResponse, 'action_options' | 'action_option_labels'> & {
   action_choices?: Record<string, Record<string, number>>;
   action_choice_sets?: unknown[][];
   /** The labels of each choice set, by the same index; null for a set without labels. */
@@ -322,8 +347,7 @@ export type OptionLabel = string | null;
 
 /** Resolve the shared enum choice lists into per-action-input lists. */
 export function resolveDataResponse(wire: RichDataWire): RichDataResponse {
-  const { action_choice_sets: sets = [], action_choice_labels: labels = [], action_choices: indexes, ...result } = wire;
-  if (!indexes) return result;
+  const { action_choice_sets: sets = [], action_choice_labels: labels = [], action_choices: indexes = {}, ...result } = wire;
   const options: Record<string, Record<string, unknown[]>> = {};
   const optionLabels: Record<string, Record<string, OptionLabel[]>> = {};
   for (const [action, inputs] of Object.entries(indexes)) {
@@ -337,7 +361,33 @@ export function resolveDataResponse(wire: RichDataWire): RichDataResponse {
   return { ...result, action_options: options, action_option_labels: optionLabels };
 }
 
+export interface RichPageTab {
+  value: string;
+  label: string;
+}
+
+/** The page id of a repeated page's tab: the page's id and the tab's value, safe in a URL fragment. */
+export function repeatedPageId(page: string, value: string): string {
+  return `${page}-${encodeURIComponent(value)}`;
+}
+
+/** The accent a `viewer_identity.theme` query chose; see the Rich guide's "Live accent". */
+export interface RichLiveTheme {
+  accent?: string | null;
+  accent_end?: string | null;
+  band_tone?: 'light' | 'dark' | null;
+  celestial?: 'sun' | 'moon' | null;
+  arc?: number | null;
+  refresh_at?: string | null;
+}
+
 export interface RichDataResponse {
+  page_visibility?: Record<string, boolean>;
+  /** The tabs of each repeated page, in query order. */
+  page_tabs?: Record<string, RichPageTab[]>;
+  /** Top-level blocks with a query `when`, by evaluation address; only `true` shows one. */
+  block_visibility?: Record<string, boolean>;
+  theme?: RichLiveTheme | null;
   media_manifest?: Record<string, Record<string, unknown>>;
   default_params?: Record<string, unknown>;
   action_options?: Record<string, Record<string, unknown[]>>;

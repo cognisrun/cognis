@@ -5,21 +5,28 @@
   import DashboardEntityModal from '$lib/components/dashboard/DashboardEntityModal.svelte';
   import WorkspaceLayer from '$lib/components/dashboard/WorkspaceLayer.svelte';
   import { WorkspaceManager, serializeWorkspaceWindows, workspaceDeviceClass } from '$lib/dashboard/workspace';
-  import { loadUserPreferences, userPreferences } from '$lib/stores/userPreferences';
+  import { loadUserPreferences, moveDockPin, setDockPinned, userPreferences } from '$lib/stores/userPreferences';
   import { addToast } from '$lib/stores/toasts';
   import { workspaceOpenFailureMessage } from '$lib/dashboard/workspace-open-result';
   import type { Agent, Conversation } from '$lib/types/api';
+  import type { ProjectDockInput } from '$lib/dashboard/dock-entries';
   import { wsClient } from '$lib/ws/client';
   import { dashboardConversationPatch, dashboardRealtimeLoads } from '$lib/dashboard/realtime';
   import { DashboardConversationReadTracker } from '$lib/dashboard/conversation-read';
   import { api, asApiError } from '$lib/api/client';
   import { blockingOverlayActive } from '$lib/stores/overlays';
   import { auth } from '$lib/stores/auth';
-  import { registerDashboardLauncher, type DashboardLaunchInput } from '$lib/dashboard/launcher';
+  import { openHrefInWorkspace, registerDashboardLauncher, type DashboardLaunchInput } from '$lib/dashboard/launcher';
+  import { DOCK_CAPS, dockChatPinIds, type DockLauncher } from '$lib/dashboard/dock';
+  import { dockAgentEntry, dockAppEntries, dockChangeSaved, dockChatEntries } from '$lib/dashboard/dock-entries';
+  import { dockChatSummaries, followDockChats, loadDockChats } from '$lib/dashboard/dock-chats';
+  import { recentItems } from '$lib/dashboard/recent-items';
+  import { appLaunchHref } from '$lib/packages';
+  import { backgroundWork } from '$lib/stores/backgroundWork';
   import ResourceModal from '$lib/components/library/ResourceModal.svelte';
   import { libraryHref } from '$lib/library';
 
-  let { projectId, userEmail, kind, entityId, agents, onClose, onRefresh, onContinueConversation, onNavigate, canMutateSchedule = true } = $props<{
+  let { projectId, userEmail, kind, entityId, agents, onClose, onRefresh, onContinueConversation, onNavigate, canMutateSchedule = true, dock = null, docked = $bindable(false) } = $props<{
     projectId: string;
     canMutateSchedule?: boolean;
     userEmail: string;
@@ -30,6 +37,9 @@
     onRefresh: () => Promise<void>;
     onContinueConversation?: (conversation: Conversation) => void;
     onNavigate: (kind: DashboardLaunchInput['kind'], id: string) => void | Promise<void>;
+    dock?: ProjectDockInput | null;
+    /** Whether the dock shows, so the page can leave out what the dock already offers. */
+    docked?: boolean;
   }>();
   let ready = $state(false);
   let windowsEnabled = $state(false);
@@ -68,6 +78,54 @@
     else void onRefresh();
   });
   const useWindows = $derived(windowsEnabled && device !== 'phone');
+  $effect(() => { docked = ready && useWindows && dock !== null; });
+  const openConversationIds = $derived($manager.filter((item) => !item.minimized).flatMap((item) => item.kind === 'conversation'
+    ? [item.entityId] : item.resolvedConversationId ? [item.resolvedConversationId] : []));
+  const reportDockError = (caught: unknown) => addToast(asApiError(caught).message || 'Could not update the Dock.', 'error');
+  // The project's dock: its agents, counting only this project's chats and work, and its apps.
+  const dockLauncher = $derived.by((): DockLauncher | null => {
+    if (!dock) return null;
+    const now = Date.now();
+    // Work items carry no project: the project's chats are its newest chats, those waiting, and its open windows.
+    const chats = new Set([...dock.conversations, ...dock.waiting].map((conversation: Conversation) => conversation.conversation_id));
+    for (const window of $manager) {
+      const id = window.kind === 'conversation' ? window.entityId : window.resolvedConversationId;
+      if (id) chats.add(id);
+    }
+    // Only this project's kept chats show here.
+    const kept = dockChatEntries({
+      pins: $userPreferences.display.dock_pins, summaries: $dockChatSummaries, agents: dock.agents,
+      work: $backgroundWork.items, openConversationIds, projectId,
+    });
+    for (const entry of kept) chats.add(entry.conversation.conversation_id);
+    const work = $backgroundWork.items.filter((item) => item.controller_conversation_id && chats.has(item.controller_conversation_id));
+    return {
+      agents: dock.agents.map((agent: Agent) => dockAgentEntry({
+        agent,
+        directActivity: 0,
+        chats: dock.waiting.filter((conversation: Conversation) => conversation.agent_id === agent.agent_id),
+        topics: dock.conversations.filter((conversation: Conversation) => conversation.agent_id === agent.agent_id),
+        work,
+        openConversationIds,
+      }, now)),
+      apps: dockAppEntries(dock.apps, $recentItems, now),
+      projects: [],
+      chats: kept,
+      pins: $userPreferences.display.dock_pins,
+      caps: device === 'tablet' ? DOCK_CAPS.tablet : DOCK_CAPS.desktop,
+      openAgent: dock.openAgent,
+      newTopicChat: dock.newTopicChat,
+      showRunningWork: (entry) => { if (entry.runningWorkConversationId) void onNavigate('conversation', entry.runningWorkConversationId); },
+      openApp: (app) => void openHrefInWorkspace(appLaunchHref({ id: app.id, entry: app.entry })),
+      openProject: () => undefined,
+      openChat: (conversation) => void onNavigate('conversation', conversation.conversation_id),
+      setPinned: (key, pinned) => dockChangeSaved(setDockPinned(key, pinned), reportDockError),
+      movePin: (key, position) => dockChangeSaved(moveDockPin(key, position), reportDockError),
+      newChat: dock.newChat,
+    };
+  });
+  $effect(() => { if (dock) loadDockChats($auth.user?.email ?? null, dockChatPinIds($userPreferences.display.dock_pins)); });
+  onMount(followDockChats);
   const signedInEmail = $derived($auth.user?.email ?? null);
   $effect(() => {
     if (!signedInEmail || signedInEmail !== userEmail) return;
@@ -132,22 +190,6 @@
     document.addEventListener('visibilitychange', visibility);
     measure();
     window.addEventListener('resize', measure);
-    // Entity links inside reused chat/output renderers stay in this project.
-    // Explicit full-page buttons and modified/new-tab clicks retain their behavior.
-    const navigateLink = (event: MouseEvent) => {
-      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-      const anchor = (event.target as Element | null)?.closest<HTMLAnchorElement>('a[href]');
-      if (!anchor || anchor.target === '_blank' || anchor.hasAttribute('download')) return;
-      if (!anchor.closest('[data-testid="dashboard-entity-modal"], [data-workspace-window], [data-testid^="workspace-window-"]')) return;
-      const url = new URL(anchor.href, window.location.href);
-      if (url.origin !== window.location.origin) return;
-      const match = /^\/(chat|tasks|schedules)\/([^/]+)$/.exec(url.pathname);
-      if (!match || ['new', 'main'].includes(match[2])) return;
-      event.preventDefault();
-      event.stopPropagation();
-      onNavigate(match[1] === 'chat' ? 'conversation' : match[1] === 'tasks' ? 'task' : 'schedule', decodeURIComponent(match[2]));
-    };
-    document.addEventListener('click', navigateLink, true);
     void loadUserPreferences(userEmail).then(() => {
       if (!alive) return;
       windowsEnabled = get(userPreferences).display.dashboard_workspace_windows;
@@ -164,7 +206,7 @@
       alive = false; unsubscribe(); stopEvents(); readTracker.close();
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', visibility);
-      window.removeEventListener('resize', measure); document.removeEventListener('click', navigateLink, true);
+      window.removeEventListener('resize', measure);
     };
   });
 
@@ -188,6 +230,7 @@
 
 {#if ready && useWindows}
   <WorkspaceLayer {manager} {agents} {canMutateSchedule} conversations={Object.values(summaries)} deviceClass={device} {onContinueConversation} onTaskMutationSettled={onRefresh} onOpenTask={(id) => onNavigate('task', id)}
+    {dockLauncher} dockProject={dock?.project ?? null}
     onConversationInitialLoaded={(id) => { loadedChats = new Set([...loadedChats, id]); void refreshConversation(id); }} />
 {:else if ready && kind && entityId}
   {#key `${kind}:${entityId}`}

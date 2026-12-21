@@ -19,6 +19,7 @@ async def palette_search(
     cursor: str | None = Query(default=None, max_length=2048),
     limit: int = Query(default=20, ge=1, le=40),
     types: list[Kind] | None = Query(default=None, max_length=7),
+    project_id: str | None = Query(default=None, min_length=1, max_length=128),
 ) -> PalettePage:
     """Return one ranked keyset page; never invoke external search or payload reads."""
     user = require_current_user(request)
@@ -27,7 +28,13 @@ async def palette_search(
     try:
         async with request.app.state.session_factory() as session:
             return await admission.run(
-                session, user.email, q, cursor=cursor, limit=limit, kinds=types
+                session,
+                user.email,
+                q,
+                cursor=cursor,
+                limit=limit,
+                kinds=types,
+                project_id=project_id,
             )
     except InvalidPaletteCursor as exc:
         raise api_exception(400, "invalid_cursor", str(exc)) from exc

@@ -17,14 +17,21 @@ from cognis.api.package_models import (
     PackageConfigurationDetail,
     PackageConfigurationSummary,
     PackageDetail,
+    PackageMakeAppPreview,
+    PackageMakeAppRequest,
+    PackageMakeAppResult,
     PackagePlan,
     PackagePlanApplyRequest,
     PackagePlanRequest,
     PackagePlanResult,
+    PackageReleaseRequest,
+    PackageReleaseResult,
     PackageSummary,
 )
+from cognis.core.packages.make_app import make_app, preview_app
 from cognis.core.packages.planner import PackageError
 from cognis.core.packages.service import PackageService
+from cognis.core.packages.sources import release_package
 
 router = APIRouter(prefix="/api/v1", tags=["packages"])
 
@@ -105,9 +112,34 @@ async def apply_plan(
     return await _call(_service(request).apply_plan(user.email, plan_id, body.plan_hash))
 
 
+@router.get("/package-apps/preview", response_model=PackageMakeAppPreview)
+async def preview_make_app(request: Request, document_id: str) -> PackageMakeAppPreview:
+    """What making an app from one of the caller's Rich documents would adopt; reads only."""
+    user = require_current_user(request)
+    return await _call(preview_app(_service(request), user.email, document_id))
+
+
+@router.post("/package-apps", response_model=PackageMakeAppResult)
+async def post_make_app(request: Request, body: PackageMakeAppRequest) -> PackageMakeAppResult:
+    """Make an app from one of the caller's Rich documents and plan its setup for review."""
+    user = require_current_user(request)
+    forbid_mutation_for_viewer(request)
+    return await _call(make_app(_service(request), user.email, body))
+
+
 @router.post("/package-plans/{plan_id}/discard", response_model=PackagePlan)
 async def discard_plan(request: Request, plan_id: str) -> PackagePlan:
     """Mark a pending plan discarded."""
     user = require_current_user(request)
     forbid_mutation_for_viewer(request)
     return await _call(_service(request).discard_plan(user.email, plan_id))
+
+
+@router.post("/package-releases", response_model=PackageReleaseResult)
+async def post_release(request: Request, body: PackageReleaseRequest) -> PackageReleaseResult:
+    """Release the next version of one of the caller's own apps from its source (an
+    imported archive or files over the current source) and plan each setup's update;
+    nothing is applied."""
+    user = require_current_user(request)
+    forbid_mutation_for_viewer(request)
+    return await _call(release_package(_service(request), user.email, body))

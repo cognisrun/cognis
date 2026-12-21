@@ -721,6 +721,25 @@ async def test_program_dispatches_normally_with_step_scope_and_emitted_outputs(
     assert len(executor_connection.calls) == 1
     assert runtime.cleanup.await_count == 2
 
+    from cognis.models.workflow import PinnedPackageRelease
+
+    release = PinnedPackageRelease(
+        configuration_id="pcfg_example", package_id="example.notes", version="1.0.0"
+    )
+    with pytest.raises(PermissionError, match="needs the owner's approval.* /apps/pcfg_example"):
+        await engine._execute_tool_call_step(
+            task.model_copy(update={"source_type": "scheduler"}),
+            step,
+            state.model_copy(update={"package_release": release}),
+            workflow,
+            "step-run-scheduled",
+            {},
+            WorkflowRenderer(),
+            {"vars": {"api_key": "secret-value", "rows": [1]}},
+            cancel_event=None,
+        )
+    assert len(executor_connection.calls) == 1
+
     recovered_failure = workflow_engine_module._DeterministicStepResult(
         output=StepOutput(summary="ambiguous"),
         step_run_id="step-run-1",
@@ -1085,7 +1104,9 @@ def _owner_chat_turn(context_type: str, user_origin: Any) -> Any:
         ),
         agent=SimpleNamespace(agent_id="agent-1", owner_email=_OWNER, agent_type="primary"),
         conversation=SimpleNamespace(
-            conversation_id="conversation-chat", context=ConversationContext(type=context_type)
+            conversation_id="conversation-chat",
+            user_email=_OWNER,
+            context=ConversationContext(type=context_type),
         ),
         task_id=None,
         step_run_id=None,
@@ -1200,6 +1221,73 @@ async def test_agent_configured_program_runs_only_when_the_agent_acts_for_the_ow
             await _run_program_step(engine, task, workflow)
         engine._report_deterministic_step_input.assert_not_awaited()
     await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_program_failure_without_a_program_result_names_the_calls_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The executor restarted under a running program: its outcome is unknown
+    # and no program result exists. The summary, whose start a schedule
+    # precheck shows, must still say why the step failed.
+    from cognis.core.tool_result_settlement import uncertain_executor_tool_result
+
+    db, session_factory = await _program_store(tmp_path)
+    workflow_row = await create_user_workflow(
+        session_factory=session_factory,
+        owner_email=_OWNER,
+        payload={
+            "name": "Program",
+            "steps": [_program_step().model_dump(mode="json", exclude_none=True)],
+        },
+    )
+    workflow = Workflow.model_validate(workflow_row.definition)
+    task = await TaskQueue(
+        session_factory=session_factory,
+        workflow_engine=AsyncMock(),
+        workflow_registry=WorkflowRegistry(session_factory),
+        event_bus=EventBus(),
+    ).submit(
+        created_by=_OWNER,
+        agent_id="agent-1",
+        title="Program",
+        workflow_id=workflow.workflow_id,
+        creation_origin="owner_configured",
+    )
+    registry = ToolRegistry()
+    registry.register(RegisteredTool(definition=PYTHON_EXECUTE_TOOL))
+    registry.register(RegisteredTool(definition=READ_TOOL_OUTPUT))
+    engine, agent_loop = _program_engine(monkeypatch, session_factory, registry)
+    engine._report_deterministic_step_input = AsyncMock()  # type: ignore[method-assign]
+    engine._record_deterministic_tool_event = AsyncMock()  # type: ignore[method-assign]
+    failed = workflow_engine_module._DeterministicStepResult(
+        output=StepOutput(summary="failed"), step_run_id="step-run-1", step_run_status="failed"
+    )
+    engine._fail_deterministic_step = AsyncMock(return_value=failed)  # type: ignore[method-assign]
+
+    async def _executor_restarted(_ctx: Any, call: ToolCall) -> ToolResult:
+        return uncertain_executor_tool_result(
+            call,
+            canonical_name=PYTHON_EXECUTE_TOOL_NAME,
+            argument_fingerprint="fingerprint",
+            executor_id="executor-workflow",
+            reason="report_instance_mismatch",
+            original_result=ToolResult(output="", is_error=True),
+        )
+
+    agent_loop.execute_controller_tool = _executor_restarted
+    agent_loop.persist_controller_tool_output = AsyncMock(
+        side_effect=lambda _ctx, _call, result: result
+    )
+    try:
+        await _run_program_step(engine, task, workflow)
+    finally:
+        await db.dispose()
+
+    output = engine._fail_deterministic_step.await_args.kwargs["output"]
+    assert output.summary.startswith("Program failed: ")
+    assert "Outcome of tool 'python_execute' is unknown" in output.summary[:200]
+    assert output.summary.endswith("(program: Count matching records and return their total.)")
 
 
 @pytest.mark.asyncio

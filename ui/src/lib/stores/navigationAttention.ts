@@ -1,7 +1,9 @@
 import { derived, writable } from 'svelte/store';
 import { api } from '$lib/api/client';
 import { dashboardRealtimeLoads } from '$lib/dashboard/realtime';
+import { visibleIssues } from '$lib/dashboard/notices';
 import { navigationAttention } from '$lib/navigation-attention';
+import { userPreferences } from '$lib/stores/userPreferences';
 import { providerNoticeIssues } from '$lib/provider-notices';
 import { auth } from '$lib/stores/auth';
 import { inbox } from '$lib/stores/inbox';
@@ -11,11 +13,14 @@ import { wsClient, wsState } from '$lib/ws/client';
 
 export const navigationSummary = writable<NavigationSummary | null>(null);
 export const navigationBadges = derived(
-  [navigationSummary, inbox, workspaceHealth, auth],
-  ([summary, inboxState, health, authState]) => navigationAttention(
+  [navigationSummary, inbox, workspaceHealth, auth, userPreferences],
+  ([summary, inboxState, health, authState, preferences]) => navigationAttention(
     authState.status === 'authenticated' ? summary : null,
     authState.status === 'authenticated' ? inboxState.unreadCount : 0,
-    authState.status === 'authenticated' ? providerNoticeIssues(health.health) : [],
+    // The badge counts what the dashboard lists: a notice the person dismissed stays out of it.
+    authState.status === 'authenticated'
+      ? visibleIssues(providerNoticeIssues(health.health), preferences.display.dismissed_notices, Date.now())
+      : [],
   ),
 );
 
@@ -76,9 +81,22 @@ export function startNavigationAttention(): () => void {
     ) scheduleRefresh();
   });
   let previousStatus = '';
+  let connectedBefore = false;
   const stopState = wsState.subscribe((state) => {
-    if (state.status === 'connected' && previousStatus !== 'connected') scheduleRefresh();
+    // Events may have been missed while disconnected. The first connection has missed none:
+    // the read that starts with the shell already covers it.
+    if (state.status === 'connected' && previousStatus !== 'connected') {
+      if (connectedBefore) scheduleRefresh();
+      connectedBefore = true;
+    }
     previousStatus = state.status;
+  });
+  // A dismissed or restored notice changes what the dashboard badge counts on the server.
+  let dismissedSeen: string | null = null;
+  const stopDismissals = userPreferences.subscribe((preferences) => {
+    const seen = JSON.stringify(Object.keys(preferences.display.dismissed_notices).sort());
+    if (dismissedSeen !== null && seen !== dismissedSeen) scheduleRefresh();
+    dismissedSeen = seen;
   });
   const onFocus = () => { void refresh(); };
   window.addEventListener('focus', onFocus);
@@ -90,6 +108,7 @@ export function startNavigationAttention(): () => void {
     stopAuth();
     stopEvents();
     stopState();
+    stopDismissals();
     if (debounce !== null) window.clearTimeout(debounce);
     window.clearInterval(timer);
     window.removeEventListener('focus', onFocus);

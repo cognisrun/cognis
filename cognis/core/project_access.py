@@ -14,6 +14,7 @@ from typing import Any, Final, Literal
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.long_lived_chat import is_long_lived_chat_context
+from cognis.core.packages.privacy import personal_setup
 from cognis.models.session import ConversationContext
 from cognis.store.content_liveness import artifact_row_is_live, deliverable_row_is_readable
 
@@ -180,6 +181,8 @@ async def can_project_read_deliverable(session: AsyncSession, row: Any, user_ema
 
     if row is None or not deliverable_row_is_readable(row):
         return False
+    if row.owner_email != user_email and await personal_setup(session, row):
+        return False
     if await _project_document_readable(session, row, user_email):
         return True
     step_run_id = getattr(row, "step_run_id", None)
@@ -209,6 +212,8 @@ async def can_project_read_artifact(session: AsyncSession, row: Any, user_email:
     """
 
     if row is None or not artifact_row_is_live(row):
+        return False
+    if row.owner_email != user_email and await personal_setup(session, row):
         return False
     if await _project_document_readable(session, row, user_email):
         return True

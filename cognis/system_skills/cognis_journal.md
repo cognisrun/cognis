@@ -66,6 +66,16 @@ the person expects the result back there unless they said otherwise.
 - `data.context`: a list of references (`art_...`, `dlv_...`, a file path or
   branch) that hold the state of unfinished work. `data.deliver_to`: the
   conversation ID the result goes back to.
+- `data.options` (decisions owned by the person): the answers they can pick,
+  short labels in their language, your recommendation first, at most 6. The
+  Journal and My Day show them as buttons and record the label as the choice;
+  the person can also type another answer.
+- `data.before_done`, `data.before_drop`, `data.snooze`: written by the
+  dashboard so the person can undo Done, Drop and Snooze. Leave them alone.
+  An undo applies only while the item is as that action left it, so any
+  later write of yours (with `updated_at = now()`) ends it.
+- `notes`: keep a note the person may edit at 2,000 characters or less; the
+  dashboards cannot edit a longer one.
 - `state`: `open`, `prepared`, `delivered`, `snoozed`, `done`, `dropped`.
   `urgency`: `immediate`, `digest`, `silent`. Times in UTC.
 - Titles of items owned by the person are short, plain, in the person's
@@ -146,8 +156,13 @@ item back.
 - Anything the person must decide: a `decision` owned by the person, with a
   draft or recommendation, and a notice card whose buttons record the choice
   (below).
+- An item the person handed you from the dashboard (latest event `delegate`,
+  `owner = 'agent:<you>'`): they want you to take care of it. Handle it like
+  real work within what the item says, and ask them when it is unclear what to
+  do.
 - A decision the person made: the decision action set `data.choice` (`id`,
-  `label`) and `data.decided_at`, handed the item to you (`owner =
+  `label`; from the dashboard both are the picked or typed answer) and
+  `data.decided_at`, handed the item to you (`owner =
   'agent:<you>'`) and wrote an events row with `action = 'decided'`. Read the
   latest `decided` row of the item (`SELECT actor, detail FROM j.events WHERE
   item_id = $id AND action = 'decided' ORDER BY ts DESC LIMIT 1`). When its

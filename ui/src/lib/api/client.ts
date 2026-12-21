@@ -13,7 +13,7 @@ import type {
   LifecycleRule, LifecycleRuleInput, LifecycleRulePreview, LifecycleRunItemPage, LifecycleRunPage, PreviewRequest, RuleLevel,
 } from '$lib/library-rules';
 import type { AgentHook, HookAssignment, HookDefinition, HookRun } from '$lib/hooks';
-import { documentCoordination, StaleDocumentError } from '$lib/document-coordination';
+import { documentCoordination, isCancellation, StaleDocumentError } from '$lib/document-coordination';
 import { hostAllowsObservation } from '$lib/native/host';
 import type { InferenceRoute, InferenceRouteConfig, InferenceRouteScope } from '$lib/inference-routes';
 import { reportError } from '$lib/errors';
@@ -27,9 +27,14 @@ import type {
   PackageConfigurationDetail,
   PackageConfigurationSummary,
   PackageDetail,
+  PackageMakeAppPreview,
+  PackageMakeAppRequest,
+  PackageMakeAppResult,
   PackagePlan,
   PackagePlanRequest,
   PackagePlanResult,
+  PackageReleaseRequest,
+  PackageReleaseResult,
   PackageSummary,
   StoreCatalog,
   StoreInstallRequest,
@@ -45,6 +50,11 @@ import type {
   AttentionActionDetail,
   AttentionActionResolvePayload,
   AttentionActionResolveResponse,
+  WorkItem,
+  WorkItemAction,
+  WorkItemActionInput,
+  WorkItemList,
+  WorkItemQuery,
   DashboardIssuesResponse,
   ProviderMonitor,
   MemoryBackendDescriptor,
@@ -303,7 +313,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     }
   }
   const mutates = !readOnly && !['GET', 'HEAD'].includes(options.method ?? 'GET');
-  if (mutates) metadataReadFlights.invalidate();
+  if (mutates) metadataReadFlights.invalidate({ preserveEventOwned: true });
   const requiresAuth = options.auth !== false;
   const lease = requiresAuth ? documentCoordination().capture() : null;
   const signal = lease
@@ -331,7 +341,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     reportRequestFailure(normalized);
     throw normalized;
   } finally {
-    if (mutates) metadataReadFlights.invalidate();
+    if (mutates) metadataReadFlights.invalidate({ preserveEventOwned: true });
   }
 }
 
@@ -794,10 +804,11 @@ export const api = {
 
   dashboard: {
     navigationSummary(): Promise<import('$lib/types/api').NavigationSummary> {
-      // Its only caller queues a trailing read on every change it reflects;
-      // restarting the request on each push would only repeat it.
+      // Its only caller queues a trailing read on every change it reflects and drops an
+      // answer a later event overtook; restarting the request on a push or on this client's
+      // own mutation (a page load sends several) would only repeat it.
       return request<import('$lib/types/api').NavigationSummary>('/api/v1/dashboard/navigation-summary', {
-        timeoutMs: UI_LOAD_REQUEST_TIMEOUT_MS, coalesceMetadata: true, invalidationOwner: 'refresh',
+        timeoutMs: UI_LOAD_REQUEST_TIMEOUT_MS, coalesceMetadata: true, invalidationOwner: 'event',
       });
     },
     issues(): Promise<DashboardIssuesResponse> {
@@ -828,9 +839,10 @@ export const api = {
   },
 
   search: {
-    palette(query: string, cursor: string | null, signal: AbortSignal, types?: readonly EntityKind[]): Promise<PalettePage> {
+    palette(query: string, cursor: string | null, signal: AbortSignal, types?: readonly EntityKind[], projectId?: string | null): Promise<PalettePage> {
       const params = new URLSearchParams({ q: query, limit: '24' });
       for (const type of types ?? []) params.append('types', type);
+      if (projectId) params.set('project_id', projectId);
       if (cursor) params.set('cursor', cursor);
       return request(`/api/v1/search/palette?${params}`, { signal, timeoutMs: 20_000 });
     },
@@ -876,6 +888,16 @@ export const api = {
   },
 
   conversations: {
+    /** Read-only suggestion of the best primary agent for a first message; sending never re-routes. */
+    routeAgent(
+      payload: { text: string; project_id?: string | null },
+      options: { signal?: AbortSignal } = {},
+    ): Promise<import('$lib/types/api').ConversationAgentRoute> {
+      return request('/api/v1/conversations/route', {
+        method: 'POST', body: JSON.stringify({ text: payload.text, project_id: payload.project_id || null }),
+        signal: options.signal,
+      });
+    },
     linkHandoff(conversationId: string, payload: {
       source_session_id: string; source_event_seq: number; recipient_conversation_id: string;
     }): Promise<{ ok: boolean }> {
@@ -2669,6 +2691,27 @@ export const api = {
         method: 'PUT',
         body: JSON.stringify(payload)
       });
+    },
+
+    /** Keeps an agent, app, project or chat in the dashboard dock, or stops keeping it; a whole-preferences save never changes the pins. */
+    dockPin(payload: { action: 'pin' | 'unpin'; item: string; position?: number }): Promise<UserPreferences> {
+      return request<UserPreferences>('/api/v1/user-preferences/dock-pins', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+    },
+
+    /** Dismisses or snoozes a dashboard notice for the person, or brings it back; a whole-preferences save never changes them. */
+    dismissedNotice(payload: {
+      action: 'dismiss' | 'restore';
+      key: string;
+      level?: 'critical' | 'warning' | 'info';
+      until?: string | null;
+    }): Promise<UserPreferences> {
+      return request<UserPreferences>('/api/v1/user-preferences/dismissed-notices', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
     }
   },
 
@@ -3133,6 +3176,22 @@ export const api = {
     }
   },
 
+  workItems: {
+    list(query: WorkItemQuery & { cursor?: string } = {}, options: { signal?: AbortSignal } = {}): Promise<WorkItemList> {
+      return request<WorkItemList>(`/api/v1/work-items${encodeQuery({ ...query })}`, {
+        timeoutMs: UI_LOAD_REQUEST_TIMEOUT_MS, signal: options.signal,
+      });
+    },
+    get(itemId: string): Promise<WorkItem> {
+      return request<WorkItem>(`/api/v1/work-items/${encodeURIComponent(itemId)}`);
+    },
+    act(itemId: string, action: Exclude<WorkItemAction, 'open' | 'send'>, input: WorkItemActionInput = {}): Promise<WorkItem> {
+      return request<WorkItem>(`/api/v1/work-items/${encodeURIComponent(itemId)}/${action}`, {
+        method: 'POST', body: JSON.stringify(input),
+      });
+    },
+  },
+
   store: {
     catalog(): Promise<StoreCatalog> {
       return request<StoreCatalog>('/api/v1/store/catalog', { coalesceMetadata: true });
@@ -3176,8 +3235,11 @@ export const api = {
       return request<PackageDetail>(`/api/v1/packages/${encodeURIComponent(packageId)}${encodeQuery({ project_id: projectId })}`);
     },
 
-    configurations(): Promise<PackageConfigurationSummary[]> {
-      return request<PackageConfigurationSummary[]>('/api/v1/package-configurations', { coalesceMetadata: true });
+    /** The caller's setups and the project setups they can read; `projectId` keeps one project's. */
+    configurations(projectId?: string): Promise<PackageConfigurationSummary[]> {
+      return request<PackageConfigurationSummary[]>(
+        `/api/v1/package-configurations${encodeQuery({ project_id: projectId })}`, { coalesceMetadata: true },
+      );
     },
 
     configuration(configurationId: string): Promise<PackageConfigurationDetail> {
@@ -3200,6 +3262,29 @@ export const api = {
 
     discardPlan(planId: string): Promise<PackagePlan> {
       return request<PackagePlan>(`/api/v1/package-plans/${encodeURIComponent(planId)}/discard`, { method: 'POST' });
+    },
+
+    /** What making an app from one of the person's Rich documents adopts; writes nothing. */
+    previewApp(documentId: string): Promise<PackageMakeAppPreview> {
+      return request<PackageMakeAppPreview>(`/api/v1/package-apps/preview${encodeQuery({ document_id: documentId })}`);
+    },
+
+    /** Make the app: its personal release and the setup plan, which adopts nothing until applied. */
+    makeApp(body: PackageMakeAppRequest): Promise<PackageMakeAppResult> {
+      return request<PackageMakeAppResult>('/api/v1/package-apps', { method: 'POST', body: JSON.stringify(body) });
+    },
+
+    /** The next version of the person's own app from a source; a plan per setup, none applied. */
+    release(body: PackageReleaseRequest): Promise<PackageReleaseResult> {
+      return request<PackageReleaseResult>('/api/v1/package-releases', { method: 'POST', body: JSON.stringify(body) });
+    },
+
+    /** The source file of a release: the person's own app's source revision, or a copy they own. */
+    exportSource(packageId: string, version: string): Promise<{ artifact_id: string }> {
+      return request<{ artifact_id: string }>(
+        `/api/v1/store/packages/${encodeURIComponent(packageId)}/versions/${encodeURIComponent(version)}/export`,
+        { method: 'POST' },
+      );
     }
   },
 
@@ -3243,7 +3328,12 @@ export async function safeRequest<T>(run: () => Promise<T>, fallback: T): Promis
   }
 }
 
+/**
+ * The displayable form of a failed request. A cancellation is not a failure: it is thrown on, so
+ * the caller that would show it drops it instead.
+ */
 export function asApiError(error: unknown): ApiError {
+  if (isCancellation(error)) throw error;
   if (error instanceof ApiError) {
     return error;
   }

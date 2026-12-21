@@ -4,7 +4,9 @@ import { identity, type EntityKind, type PaletteItem, type PalettePage } from '.
 export interface SearchState {
   items: PaletteItem[]; loading: boolean; cursor: string | null; error: string; capped: boolean; paused: boolean;
 }
-export type FetchPage = (query: string, cursor: string | null, signal: AbortSignal, types?: readonly EntityKind[]) => Promise<PalettePage>;
+export type FetchPage = (
+  query: string, cursor: string | null, signal: AbortSignal, types?: readonly EntityKind[], projectId?: string | null,
+) => Promise<PalettePage>;
 const empty = (): SearchState => ({ items: [], loading: false, cursor: null, error: '', capped: false, paused: false });
 const CACHE_ENTRIES = 16;
 const MAX_ITEMS = 400;
@@ -22,6 +24,7 @@ export class PaletteSearch {
   private state = empty();
   private query = '';
   private types: readonly EntityKind[] | undefined;
+  private projectId: string | null = null;
   private cacheKey = '';
   private epoch = 0;
   private cacheEpoch = 0;
@@ -39,10 +42,11 @@ export class PaletteSearch {
   private publish(value: Partial<SearchState>) {
     this.state = { ...this.state, ...value }; this.store.set(this.state);
   }
-  setQuery(query: string, types: readonly EntityKind[] | undefined = this.types) {
+  setQuery(query: string, types: readonly EntityKind[] | undefined = this.types, projectId: string | null = this.projectId) {
     this.query = query.trim().slice(0, 160); this.opened = true;
     this.types = types ? [...new Set(types)].sort() : undefined;
-    this.cacheKey = JSON.stringify([this.query, this.types ?? null]);
+    this.projectId = projectId;
+    this.cacheKey = JSON.stringify([this.query, this.types ?? null, this.projectId]);
     const epoch = ++this.epoch;
     if (this.timer) clearTimeout(this.timer);
     // Let the admitted server read settle; aborting fetch does not stop its SQL.
@@ -89,10 +93,11 @@ export class PaletteSearch {
     this.flight = controller; this.lastStarted = Date.now();
     const query = this.query;
     const types = this.types;
+    const projectId = this.projectId;
     const cacheKey = this.cacheKey;
     const cacheEpoch = this.cacheEpoch;
     try {
-      const page = await this.fetchPage(query, cursor, controller.signal, types);
+      const page = await this.fetchPage(query, cursor, controller.signal, types, projectId);
       if (epoch !== this.epoch || !this.opened) return;
       this.pages++;
       this.sparsePages = page.items.length ? 0 : this.sparsePages + 1;

@@ -1,0 +1,10 @@
+{
+  "type":"quiz","id":"practice","title":"Practice",
+  "questions":[
+    {"id":"a","kind":"single","prompt":"Which is even?","options":[{"id":"x","label":"Three"},{"id":"y","label":"Four"}],"solution":{"answer":"y","explanation":"Four splits into pairs."}},
+    {"id":"b","kind":"multiple","prompt":"Select all primes.","options":[{"id":"x","label":"Two"},{"id":"y","label":"Nine"},{"id":"z","label":"Five"}],"solution":{"answer":["x","z"],"explanation":"Nine is divisible by three."}},
+    {"id":"c","kind":"numeric","prompt":"Estimate one third.","solution":{"answer":"0.33","tolerance":"0.01","explanation":"The threes repeat."}},
+    {"id":"d","kind":"short","prompt":"Name the Czech capital in Czech.","solution":{"answer":["Praha"],"match":"normalized","explanation":"Leží na Vltavě."}},
+    {"id":"e","kind":"ordering","prompt":"Sort ascending.","options":[{"id":"x","label":"Eight"},{"id":"y","label":"Six"}],"solution":{"answer":["y","x"],"explanation":"Six is smaller."}}
+  ]
+}

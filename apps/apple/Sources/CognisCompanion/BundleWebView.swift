@@ -4,25 +4,6 @@ import WebKit
 import UniformTypeIdentifiers
 import CompanionContract
 
-/// The nonactivating rail accepts its first click and tracks hover while inactive.
-@MainActor
-final class RailWebView: WKWebView {
-    var onPointerChange: (() -> Void)?
-    private var railTracking: NSTrackingArea?
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let railTracking { removeTrackingArea(railTracking) }
-        let area = NSTrackingArea(rect: .zero,
-            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
-            owner: self, userInfo: nil)
-        addTrackingArea(area); railTracking = area
-    }
-    override func mouseEntered(with event: NSEvent) { super.mouseEntered(with: event); onPointerChange?() }
-    override func mouseExited(with event: NSEvent) { super.mouseExited(with: event); onPointerChange?() }
-    override func mouseMoved(with event: NSEvent) { super.mouseMoved(with: event); onPointerChange?() }
-}
-
 /// Keeps the display from idling to sleep while a document's custom view asks for it.
 /// WKWebView refuses the Screen Wake Lock API, so the web viewer asks the host instead.
 final class DisplaySleepAssertion {
@@ -144,12 +125,7 @@ final class BundleWebView: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
         let config = WKWebViewConfiguration()
         config.websiteDataStore = WKWebsiteDataStore(forIdentifier: profile.storageIdentifier)
         config.setURLSchemeHandler(assets, forURLScheme: "cognisbundle")
-        web = surface == "rail" ? RailWebView(frame: .zero, configuration: config)
-                               : WKWebView(frame: .zero, configuration: config)
-        if surface == "rail" {
-            web.setValue(false, forKey: "drawsBackground")
-            web.underPageBackgroundColor = .clear
-        }
+        web = WKWebView(frame: .zero, configuration: config)
         super.init()
         web.navigationDelegate = self
         web.uiDelegate = self

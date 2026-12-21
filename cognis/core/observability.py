@@ -457,7 +457,8 @@ class ObservabilityService:
     def collector(self) -> ObservabilityCollector:
         return self._collector
 
-    async def start(self) -> None:
+    async def start(self, *, refresh_inventory: bool = True) -> None:
+        """Export this process's metrics; also compete for the inventory lease if asked."""
         if not self._registered:
             for collector in (self._collector, TURN_ATTRIBUTED, LLM_REQUEST_ATTRIBUTED):
                 try:
@@ -466,7 +467,7 @@ class ObservabilityService:
                     _metric_inc(OBSERVABILITY_ERRORS, stage="registration")
                 else:
                     self._registered.append(collector)
-        if self._task is None:
+        if refresh_inventory and self._task is None:
             self._task = asyncio.create_task(self._run(), name="cognis-observability-refresh")
 
     async def stop(self) -> None:

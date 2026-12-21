@@ -78,6 +78,7 @@ STRUCTURED_TYPES = {
     "status_grid",
     "steps",
     "step_timer",
+    "action_history",
     "timeline",
     "day_agenda",
     "checklist",
@@ -117,6 +118,25 @@ def composition_hints(payload: dict[str, Any] | None) -> list[CompositionHint]:
 
     def hint(code: str, path: str, message: str) -> None:
         hints.append({"code": code, "path": path, "message": message})
+
+    if payload.get("metadata", {}).get("presentation") == "explainer":
+        lesson = payload["blocks"]
+        opening, model, quiz = lesson[0], lesson[1], lesson[-2]
+        if model["description"] == model["change_description"]:
+            hint("duplicate_description", "$.blocks[1]", "Describe the change separately.")
+        if len(opening["content"]) > 220:
+            hint("long_opening", "$.blocks[0]", "Start with one concrete observation.")
+        if "?" not in opening["content"] + model["change_description"]:
+            hint("prediction", "$.blocks[1]", "Ask for a prediction before the interaction.")
+        if len(quiz["questions"]) > {
+            "preschool": 1,
+            "elementary": 2,
+            "lower_secondary": 3,
+            "high_school": 4,
+            "university": 5,
+        }.get(payload["audience"], 6):
+            hint("long_quiz", f"$.blocks[{len(lesson) - 2}]", "Shorten practice for this audience.")
+        return hints
 
     def color_hints(colors: Any, path: str) -> None:
         if not isinstance(colors, dict):

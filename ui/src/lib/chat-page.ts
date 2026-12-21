@@ -53,20 +53,6 @@ export function canShowConversationLifecycleActions(
 export type ConversationStatusFilter = 'active' | 'starred' | 'archived' | 'all';
 export type ConversationAttentionTone = 'default' | 'amber' | 'rose';
 export type ChatModeTone = 'default' | 'plan' | 'build';
-export type PendingDirectQuestionKind = 'question' | 'auth_challenge';
-export const DEFAULT_INITIAL_TIMELINE_LIMIT = 200;
-export const DIRECT_CHAT_INITIAL_SESSION_LIMIT = 20;
-export const DIRECT_CHAT_INITIAL_TIMELINE_LIMIT = 80;
-
-export function managedEscalationPending(
-  escalations: Array<Pick<Escalation, 'managed_origin_conversation_id'>>,
-  selectedManagedChildConversationId: string | null,
-): boolean {
-  return escalations.some((item) => managedInteractionVisibleInScope(
-    item.managed_origin_conversation_id,
-    selectedManagedChildConversationId,
-  ));
-}
 
 export async function refreshCachedTimeline<Snapshot, Watermark>(operations: {
   captureWatermark: () => Watermark;
@@ -106,36 +92,6 @@ export function snapshotNeedsHistoryRecovery(snapshot: ChatSnapshot): boolean {
     && snapshot.timeline.items.length === 0
     && !snapshot.timeline.has_more_before
   );
-}
-
-export function shouldApplyLegacyLifecycleFrame(chatV2OwnsConversation: boolean): boolean {
-  return !chatV2OwnsConversation;
-}
-
-export const LEGACY_LIFECYCLE_EVENT_TYPES = [
-  'turn_started',
-  'queued',
-  'turn_settled',
-  'message_complete',
-  'conversation_updated',
-  'reconnected',
-  'history_rebased',
-  'session_reset',
-  'session_compacted',
-  'workflow_step_question',
-  'auth_challenge',
-] as const;
-
-export function applyRuntimeAuthoritySequence(params: {
-  chatV2OwnsConversation: boolean;
-  canonicalActive: boolean;
-  legacyFrames: Array<{ type: string; active: boolean }>;
-}): boolean {
-  let active = params.canonicalActive;
-  for (const frame of params.legacyFrames) {
-    if (shouldApplyLegacyLifecycleFrame(params.chatV2OwnsConversation)) active = frame.active;
-  }
-  return active;
 }
 
 const CHAT_V2_OWNED_CONVERSATION_FIELDS = new Set([
@@ -184,75 +140,11 @@ export interface SidebarProjectionFilter {
   selectedProjectId?: string;
 }
 
-/**
- * Safe managed-child origin metadata for a direct question or auth
- * challenge. Sourced from a notification whose conversation is a managed
- * target. `originConversationId`, when present, authorizes an
- * acknowledgement navigation link; it is never an internal session id.
- */
-export interface ManagedQuestionOrigin {
-  title?: string;
-  targetAgentId?: string;
-  originConversationId?: string;
-}
-
-export interface PendingDirectQuestion {
-  notificationId: string;
-  observedStateVersion?: number;
-  stepName?: string;
-  question: string;
-  questionId?: string;
-  options: string[];
-  questions?: QuestionSetQuestion[];
-  context: string;
-  kind?: PendingDirectQuestionKind;
-  structured?: boolean;
-  managedOrigin?: ManagedQuestionOrigin;
-}
-
-/**
- * Sanitize raw managed-origin fields (from a notification payload, pending
- * summary, or push event) into a safe display-only shape. Blank/whitespace
- * values and non-string types are dropped. Returns `undefined` when no
- * managed-origin field carries a usable value, so callers can omit the
- * field entirely instead of storing an empty object.
- */
-export function sanitizeManagedQuestionOrigin(raw: {
-  managed_conversation_title?: string | null;
-  managed_target_agent_id?: string | null;
-  managed_origin_conversation_id?: string | null;
-} | null | undefined): ManagedQuestionOrigin | undefined {
-  if (!raw) return undefined;
-  const title = typeof raw.managed_conversation_title === 'string'
-    ? raw.managed_conversation_title.trim()
-    : '';
-  const targetAgentId = typeof raw.managed_target_agent_id === 'string'
-    ? raw.managed_target_agent_id.trim()
-    : '';
-  const originConversationId = typeof raw.managed_origin_conversation_id === 'string'
-    ? raw.managed_origin_conversation_id.trim()
-    : '';
-  if (!title && !targetAgentId && !originConversationId) return undefined;
-  const origin: ManagedQuestionOrigin = {};
-  if (title) origin.title = title;
-  if (targetAgentId) origin.targetAgentId = targetAgentId;
-  if (originConversationId) origin.originConversationId = originConversationId;
-  return origin;
-}
-
 export interface ConversationPendingSnapshotFlags {
   hasDirectQuestion: boolean;
   hasCredentialRequest: boolean;
   hasEscalation: boolean;
   hasAnyPendingInput: boolean;
-}
-
-export function canonicalStateCanSettleDirectQuestion(
-  stateVersion: number,
-  question: PendingDirectQuestion | null | undefined,
-): boolean {
-  return question?.observedStateVersion !== undefined
-    && stateVersion > question.observedStateVersion;
 }
 
 const DIRECT_QUESTION_NOTIFICATION_TYPES = new Set([
@@ -315,149 +207,12 @@ function directQuestionSummaryContext(context: unknown): string {
   return typeof text === 'string' ? text : '';
 }
 
-export function directQuestionFromPendingSummary(
-  summary: ConversationPendingSummary | null | undefined,
-): PendingDirectQuestion | null {
-  if (!summary || !['step_question', 'auth_challenge'].includes(summary.notification_type)) {
-    return null;
-  }
-  if (summary.task_id) return null;
-
-  const kind: PendingDirectQuestionKind = summary.notification_type === 'auth_challenge'
-    ? 'auth_challenge'
-    : 'question';
-  const questions = Array.isArray(summary.questions) ? summary.questions : [];
-  const firstQuestion = questions[0];
-  const question = (
-    firstQuestion?.question
-    ?? summary.question
-    ?? summary.message
-    ?? summary.label
-    ?? (kind === 'auth_challenge'
-      ? 'Authentication is required to continue.'
-      : 'The assistant needs more input to continue.')
-  ).trim();
-  const options = directQuestionSummaryOptions(firstQuestion?.options ?? summary.options);
-  return {
-    notificationId: summary.notification_id,
-    stepName: summary.step_name ?? undefined,
-    question,
-    questionId: firstQuestion?.id,
-    options,
-    questions,
-    context: directQuestionSummaryContext(summary.context),
-    kind,
-    structured: questions.length > 1
-      || questions.some((item) => Array.isArray(item.options) && item.options.length > 0),
-    managedOrigin: sanitizeManagedQuestionOrigin(summary),
-  };
-}
-
-/**
- * Convert the canonical `pending.escalation` summary into the same
- * `Escalation` shape the legacy push frame and REST catch-up paths produce,
- * so the approval card can hydrate immediately from a conversation-state
- * snapshot/delta without waiting for (or requiring) a matching legacy
- * `escalation` WebSocket frame.
- */
-export function escalationFromPendingSummary(
-  summary: ConversationPendingSummary | null | undefined,
-  now: () => number = Date.now,
-): Escalation | null {
-  if (!summary || summary.notification_type !== 'escalation') return null;
-  const callId = summary.call_id ?? summary.notification_id;
-  if (!callId) return null;
-  return {
-    call_id: callId,
-    session_id: summary.session_id ?? null,
-    tool_name: summary.tool_name ?? null,
-    arguments_display: summary.arguments_display ?? null,
-    decision: 'escalate',
-    resolved: false,
-    reasoning: summary.reasoning ?? null,
-    risk: summary.risk ?? null,
-    timeout_seconds: summary.timeout_seconds ?? undefined,
-    received_at: summary.created_at ? Date.parse(summary.created_at) : now(),
-    ...(summary.managed_conversation_title
-      ? { managed_conversation_title: summary.managed_conversation_title }
-      : {}),
-    ...(summary.managed_target_agent_id
-      ? { managed_target_agent_id: summary.managed_target_agent_id }
-      : {}),
-    ...(summary.managed_origin_conversation_id
-      ? { managed_origin_conversation_id: summary.managed_origin_conversation_id }
-      : {}),
-  };
-}
-
-/**
- * Merge a canonical-state-hydrated escalation into the existing (push/REST
- * sourced) escalation queue, deduplicated by call_id. `excludedCallIds`
- * covers both an escalation currently being resolved locally (in-flight
- * REST call) and any already locally settled (REST-resolved) call, so a
- * settled or in-flight prompt does not reappear from a state snapshot that
- * has not yet observed the resolution.
- */
-export function mergeHydratedEscalation(
-  existing: Escalation[],
-  hydrated: Escalation | null,
-  excludedCallIds: ReadonlySet<string>,
-): Escalation[] {
-  if (!hydrated) return existing;
-  if (excludedCallIds.has(hydrated.call_id)) return existing;
-  const existingIndex = existing.findIndex((item) => item.call_id === hydrated.call_id);
-  if (existingIndex >= 0) {
-    const current = existing[existingIndex];
-    const enriched: Escalation = {
-      ...current,
-      session_id: hydrated.session_id ?? current.session_id,
-      tool_name: hydrated.tool_name ?? current.tool_name,
-      arguments_display: hydrated.arguments_display ?? current.arguments_display,
-      reasoning: hydrated.reasoning ?? current.reasoning,
-      risk: hydrated.risk ?? current.risk,
-      timeout_seconds: hydrated.timeout_seconds ?? current.timeout_seconds,
-      managed_conversation_title:
-        hydrated.managed_conversation_title ?? current.managed_conversation_title,
-      managed_target_agent_id:
-        hydrated.managed_target_agent_id ?? current.managed_target_agent_id,
-      managed_origin_conversation_id:
-        hydrated.managed_origin_conversation_id ?? current.managed_origin_conversation_id,
-    };
-    if (
-      enriched.session_id === current.session_id
-      && enriched.tool_name === current.tool_name
-      && enriched.arguments_display === current.arguments_display
-      && enriched.reasoning === current.reasoning
-      && enriched.risk === current.risk
-      && enriched.timeout_seconds === current.timeout_seconds
-      && enriched.managed_conversation_title === current.managed_conversation_title
-      && enriched.managed_target_agent_id === current.managed_target_agent_id
-      && enriched.managed_origin_conversation_id === current.managed_origin_conversation_id
-    ) {
-      return existing;
-    }
-    const merged = [...existing];
-    merged[existingIndex] = enriched;
-    return merged;
-  }
-  return [...existing, hydrated].sort((left, right) => (left.received_at ?? 0) - (right.received_at ?? 0));
-}
-
 export function managedInteractionVisibleInScope(
   managedOriginConversationId: string | null | undefined,
   selectedManagedConversationId: string | null | undefined,
 ): boolean {
   if (!selectedManagedConversationId) return true;
   return managedOriginConversationId === selectedManagedConversationId;
-}
-
-export interface ConversationInitialLoadPolicy {
-  historyLimit: number;
-  sessionOptions?: {
-    rootOnly: boolean;
-    order: 'asc' | 'desc';
-    limit: number;
-  };
 }
 
 export interface RuntimeStalenessInput {
@@ -573,32 +328,6 @@ export function applyCachedQueueToProjection(
 }
 
 /**
- * Decides the older-messages pagination cursor to hold after applying a
- * fresh Chat v2 snapshot. Ordinary recovery (reconnect, outbox drain, cancel)
- * preserves a deeper cursor already obtained from prior scroll-up backfill,
- * since the snapshot's own cursor is never deeper than what has already been
- * fetched. A lineage reset (server reported cursor_mismatch/reset_required,
- * or no sync cursor could be established at all) invalidates that
- * assumption -- the previously held cursor may reference an event chain that
- * no longer exists, so it must always be replaced from the fresh snapshot.
- */
-export function resolveOlderMessagesCursorAfterSnapshot(params: {
-  currentCursor: string | null;
-  beforeCursor: string | null;
-  hasMoreBefore: boolean;
-  resetLineage: boolean;
-}): { olderMessagesCursor: string | null; hasOlderMessages: boolean } {
-  if (!params.resetLineage && params.currentCursor !== null) {
-    return { olderMessagesCursor: params.currentCursor, hasOlderMessages: true };
-  }
-  const olderMessagesCursor = params.beforeCursor ?? null;
-  return {
-    olderMessagesCursor,
-    hasOlderMessages: Boolean(params.hasMoreBefore && olderMessagesCursor),
-  };
-}
-
-/**
  * Minimum interval between opportunistic conversation-view refreshes. Focus,
  * visibility, pageshow, online, and stale-runtime triggers fire liberally
  * (every window focus, every foregrounding); each refresh does a full snapshot
@@ -609,45 +338,6 @@ export const CONVERSATION_VIEW_REFRESH_MIN_INTERVAL_MS = 5000;
 export const SIDEBAR_RESYNC_MIN_INTERVAL_MS = 5000;
 export const MISSING_CONVERSATION_RECOVERY_COOLDOWN_MS = 5000;
 export const CONVERSATION_SWITCH_TIMEOUT_MS = 35_000;
-
-export interface ChatV2ConversationRealtime {
-  acquireChatV2: (scope: TimelineScope, cursor: string) => void;
-  updateChatV2Cursor: (scope: TimelineScope, cursor: string) => void;
-  releaseChatV2: (scopeKey: string) => void;
-}
-
-/**
- * Own the conversation scope for one mounted main chat page. Recovery and
- * reset snapshots refresh the cursor only; they never create another ref.
- */
-export class ChatV2ConversationLifecycle {
-  private acquiredScopeKey: string | null = null;
-
-  constructor(private readonly realtime: ChatV2ConversationRealtime) {}
-
-  acceptSnapshot(scope: TimelineScope, cursor: string): void {
-    if (this.acquiredScopeKey !== null && this.acquiredScopeKey !== scope.key) {
-      this.release();
-    }
-    if (this.acquiredScopeKey === scope.key) {
-      this.realtime.updateChatV2Cursor(scope, cursor);
-      return;
-    }
-    this.realtime.acquireChatV2(scope, cursor);
-    this.acquiredScopeKey = scope.key;
-  }
-
-  release(): void {
-    if (this.acquiredScopeKey === null) return;
-    const scopeKey = this.acquiredScopeKey;
-    this.acquiredScopeKey = null;
-    this.realtime.releaseChatV2(scopeKey);
-  }
-
-  get scopeKey(): string | null {
-    return this.acquiredScopeKey;
-  }
-}
 
 /**
  * Refresh reasons that must never be debounced: they indicate the client KNOWS
@@ -760,52 +450,6 @@ export function shouldApplyPendingNotificationRefresh(params: {
   return params.currentEpoch === params.requestEpoch;
 }
 
-/**
- * Guards a pending-notification consumer (escalations, direct-question,
- * combined refresh) that fetches via `api.notifications.list(...)` outside
- * the canonical `refreshConversationPendingNotificationTypes` path.
- *
- * A response may only be applied when all of the following hold:
- * - the per-conversation epoch has not advanced past the request (no newer
- *   fetch and no server push landed while this request was in flight);
- * - `currentConversation` still reports the same conversation the request
- *   was made for; and
- * - `loadRequestId`/`activeLoadRequestId` are given, no newer conversation
- *   load/switch (route change) has started since the request was made.
- *
- * `currentConversation` alone is not sufficient: `openConversation()` can
- * leave `currentConversation` pointing at the outgoing conversation for the
- * whole duration of an uncached detail fetch for the incoming one, so a
- * stale request for the outgoing conversation would otherwise still pass
- * the conversation-id check while the switch is in flight. The load
- * generation check (backed by the existing `conversationLoadRequestId`
- * counter via `isCurrentConversationLoad`) closes that gap, including the
- * A→B→A case where the per-conversation epoch for A may not have advanced.
- * `loadRequestId`/`activeLoadRequestId` are optional so existing pure-epoch
- * scenarios can still be exercised without modeling a load generation.
- */
-export function shouldApplyPendingNotificationConsumerRefresh(params: {
-  activeConversationId: string | null | undefined;
-  refreshConversationId: string;
-  requestEpoch: number;
-  currentEpoch: number | undefined;
-  loadRequestId?: number;
-  activeLoadRequestId?: number;
-}): boolean {
-  if (params.activeConversationId !== params.refreshConversationId) return false;
-  if (
-    params.loadRequestId !== undefined
-    && params.activeLoadRequestId !== undefined
-    && !isCurrentConversationLoad(params.loadRequestId, params.activeLoadRequestId)
-  ) {
-    return false;
-  }
-  return shouldApplyPendingNotificationRefresh({
-    requestEpoch: params.requestEpoch,
-    currentEpoch: params.currentEpoch,
-  });
-}
-
 export function shouldApplySidebarProjectionRefresh(params: {
   requestEpoch: number;
   currentEpoch: number;
@@ -825,13 +469,6 @@ export function isConversationSwitchStale(params: {
 
 export function shouldApplyChatV2Recovery(conversationId: string, routeConversationId: string): boolean {
   return Boolean(conversationId) && conversationId === routeConversationId;
-}
-
-export function shouldApplyChatSendFailureSideEffects(
-  sendConversationId: string,
-  routeConversationId: string,
-): boolean {
-  return Boolean(sendConversationId) && sendConversationId === routeConversationId;
 }
 
 export function shouldApplyChatMutationResponse(
@@ -1338,18 +975,6 @@ export class SidebarRevisionAdmission {
   }
 }
 
-/**
- * A pending-input event is replayable across reconnects. Rebuilding the same
- * form must retain its in-memory answers, page, collapsed state, and submit
- * state; only a different notification represents a new form.
- */
-export function shouldResetPendingDirectQuestionForm(
-  currentNotificationId: string | null | undefined,
-  nextNotificationId: string | null | undefined,
-): boolean {
-  return currentNotificationId !== nextNotificationId;
-}
-
 export function mergeSidebarConversationRows(
   existing: Conversation[],
   incoming: Conversation[],
@@ -1454,22 +1079,6 @@ export function isTaskControlConversationSummary(
   conversation: Conversation | null | undefined,
 ): boolean {
   return conversation?.context?.platform_data?.kind === 'task_control';
-}
-
-export function conversationInitialLoadPolicy(
-  conversation: Conversation | null | undefined,
-): ConversationInitialLoadPolicy {
-  if (!isAgentDirectConversationSummary(conversation)) {
-    return { historyLimit: DEFAULT_INITIAL_TIMELINE_LIMIT };
-  }
-  return {
-    historyLimit: DIRECT_CHAT_INITIAL_TIMELINE_LIMIT,
-    sessionOptions: {
-      rootOnly: true,
-      order: 'desc',
-      limit: DIRECT_CHAT_INITIAL_SESSION_LIMIT,
-    },
-  };
 }
 
 export function conversationMatchesSidebarProjectionFilter(
@@ -2254,6 +1863,8 @@ export function conversationShowsAttentionDot(
 
 export interface ConversationUpdatedRowPatchEvent {
   title?: string;
+  /** Null means the icon was cleared. */
+  icon?: string | null;
   has_unread?: boolean;
   has_active_turn?: boolean;
   active_turn_chat_mode?: ChatMode | null;
@@ -2273,6 +1884,7 @@ export function conversationUpdatedRowPatch(
 ): Partial<Conversation> {
   const patch: Partial<Conversation> = {};
   if (typeof event.title === 'string') patch.title = event.title;
+  if (typeof event.icon === 'string' || event.icon === null) patch.icon = event.icon;
   if (typeof event.has_unread === 'boolean') patch.has_unread = event.has_unread;
   if (typeof event.has_active_turn === 'boolean') {
     patch.has_active_turn = event.has_active_turn;
@@ -2539,118 +2151,6 @@ function directQuestionContext(context: unknown): string {
   return '';
 }
 
-export function pendingDirectQuestionFromAuthChallengeEvent(event: {
-  notification_id?: string | null;
-  step_name?: string | null;
-  message?: string | null;
-  label?: string | null;
-  metadata?: unknown;
-  managed_conversation_title?: string | null;
-  managed_target_agent_id?: string | null;
-  managed_origin_conversation_id?: string | null;
-}): PendingDirectQuestion | null {
-  if (!event.notification_id) return null;
-  const question = typeof event.message === 'string' && event.message.trim().length > 0
-    ? event.message.trim()
-    : typeof event.label === 'string' && event.label.trim().length > 0
-      ? event.label.trim()
-      : 'Authentication is required to continue.';
-  return {
-    notificationId: event.notification_id,
-    stepName: event.step_name ?? undefined,
-    question,
-    questionId: undefined,
-    options: [],
-    context: directQuestionContext(event.metadata),
-    kind: 'auth_challenge',
-    managedOrigin: sanitizeManagedQuestionOrigin(event),
-  };
-}
-
-export function questionSetReplyText(reply: QuestionSetReply): string {
-  const parts: string[] = [];
-  for (const answer of reply.answers) {
-    parts.push(...answer.selected_option_ids);
-    const customAnswer = answer.custom_answer?.trim();
-    if (customAnswer) parts.push(customAnswer);
-  }
-  return parts.join('\n').trim();
-}
-
-export function pendingInputRequestKind(params: {
-  pendingStepTool?: ToolCallTimelineItem | null;
-  pendingDirectKind?: PendingDirectQuestionKind | null;
-}): PendingDirectQuestionKind {
-  if (params.pendingStepTool) {
-    return isAuthChallengeToolCall(params.pendingStepTool) ? 'auth_challenge' : 'question';
-  }
-  return params.pendingDirectKind === 'auth_challenge' ? 'auth_challenge' : 'question';
-}
-
-export type DirectQuestionAckKind = 'sent' | 'cancelled';
-
-/**
- * Compact, notification-scoped acknowledgement shown immediately on submit
- * or cancel, before the resolve REST call returns. Keeping it keyed by
- * `notificationId` prevents a delayed terminal event for a different
- * notification (A) from clearing or being confused with an in-flight
- * acknowledgement for another (B).
- */
-export interface DirectQuestionAck {
-  notificationId: string;
-  kind: DirectQuestionAckKind;
-  managedOrigin?: ManagedQuestionOrigin;
-}
-
-export function buildDirectQuestionAck(
-  notificationId: string,
-  kind: DirectQuestionAckKind,
-  managedOrigin?: ManagedQuestionOrigin,
-): DirectQuestionAck {
-  return managedOrigin ? { notificationId, kind, managedOrigin } : { notificationId, kind };
-}
-
-export function directQuestionAckMessage(kind: DirectQuestionAckKind): string {
-  return kind === 'cancelled' ? 'Request cancelled' : 'Response sent';
-}
-
-/**
- * Human-readable managed-child label for the acknowledgement, e.g.
- * "Research helper · lumi". Returns `null` when no managed-origin metadata
- * is available, so the caller can omit the detail line entirely.
- */
-export function directQuestionAckManagedLabel(ack: DirectQuestionAck | null | undefined): string | null {
-  const origin = ack?.managedOrigin;
-  if (!origin) return null;
-  if (origin.title && origin.targetAgentId) return `${origin.title} · ${origin.targetAgentId}`;
-  return origin.title ?? origin.targetAgentId ?? null;
-}
-
-/**
- * The safe navigation target for the acknowledgement, or `null` when the
- * backend did not provide a `managed_origin_conversation_id`. Never derived
- * from an internal session id.
- */
-export function directQuestionAckOriginConversationId(
-  ack: DirectQuestionAck | null | undefined,
-): string | null {
-  return ack?.managedOrigin?.originConversationId ?? null;
-}
-
-/**
- * A submit/cancel REST failure should restore the visible form (clear the
- * optimistic acknowledgement) only when no authoritative terminal event or
- * canonical state has already settled the same notification. Otherwise the
- * settlement that arrived out-of-band (for example forwarded child
- * resolution) must win and stay settled.
- */
-export function shouldRestoreDirectQuestionOnSubmitFailure(
-  notificationId: string,
-  authoritativelySettledIds: ReadonlySet<string>,
-): boolean {
-  return !authoritativelySettledIds.has(notificationId);
-}
-
 /** "Submitting approval…" / "Submitting denial…" — shown while the policy
  * decision REST call is in flight. Escalation resolution stays synchronous
  * (no optimistic approval), so this only changes the wording, not the
@@ -2685,18 +2185,6 @@ export function startCachedTimelineRefresh(
   return timelineRefresh.finally(() => {
     if (isCurrent()) onSettled();
   });
-}
-
-export function shouldReconcileAfterReconnect(params: {
-  remoteLastSeq?: number | null;
-  activeSessionLastSeq: number;
-  remoteHasActiveTurn?: boolean | null;
-  localTurnInProgress: boolean;
-}): boolean {
-  const remoteLastSeq = typeof params.remoteLastSeq === 'number' ? params.remoteLastSeq : 0;
-  if (remoteLastSeq > params.activeSessionLastSeq) return true;
-  if (params.remoteHasActiveTurn === false && params.localTurnInProgress) return true;
-  return false;
 }
 
 export class ChatV2CanonicalRecoveryCoalescer {
@@ -2859,43 +2347,6 @@ export function canonicalTimelineAuthorityIsReady(
   );
 }
 
-export type InitialHistoryBackfillStatus =
-  | 'visible'
-  | 'exhausted'
-  | 'budget_exhausted'
-  | 'rejected'
-  | 'stale';
-
-export async function backfillInitialVisibleHistory<T>(options: {
-  maxPages: number;
-  getState: () => {
-    visibleCount: number;
-    hasMoreBefore: boolean;
-    beforeCursor: string | null;
-  };
-  loadPage: (beforeCursor: string) => Promise<T>;
-  applyPage: (page: T) => boolean;
-  isCurrent: () => boolean;
-}): Promise<InitialHistoryBackfillStatus> {
-  for (let page = 0; page < options.maxPages; page += 1) {
-    if (!options.isCurrent()) return 'stale';
-    const state = options.getState();
-    if (state.visibleCount > 0) return 'visible';
-    if (!state.hasMoreBefore || !state.beforeCursor) return 'exhausted';
-    const beforeCursor = state.beforeCursor;
-    const response = await options.loadPage(beforeCursor);
-    if (!options.isCurrent()) return 'stale';
-    if (!options.applyPage(response)) return 'rejected';
-    const next = options.getState();
-    if (next.visibleCount > 0) return 'visible';
-    if (!next.hasMoreBefore || !next.beforeCursor) return 'exhausted';
-    if (next.beforeCursor === beforeCursor) return 'budget_exhausted';
-  }
-  const finalState = options.getState();
-  if (finalState.visibleCount > 0) return 'visible';
-  return finalState.hasMoreBefore ? 'budget_exhausted' : 'exhausted';
-}
-
 export function shouldSnapshotAfterChatV2Sync(params: {
   resetRequired: boolean;
   outcome: string;
@@ -2987,19 +2438,4 @@ export function isForeignSessionTimelineEvent(params: {
     && typeof params.eventSessionId === 'string'
     && params.eventSessionId.length > 0
     && params.eventSessionId !== params.rootSessionId;
-}
-
-export function shouldSuppressPreSessionSocketError(params: {
-  code?: string | null;
-  message?: string | null;
-  conversation: {
-    status?: string | null;
-    context?: { type?: string | null } | null;
-    active_session_id?: string | null;
-  } | null | undefined;
-  sessionCount: number;
-}): boolean {
-  return params.code === 'not_found'
-    && isPreSessionChatConversation(params.conversation, params.sessionCount)
-    && isMissingSessionError(params.message);
 }

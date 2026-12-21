@@ -8,7 +8,8 @@
   import UserInteractionMessage from '$lib/components/UserInteractionMessage.svelte';
   import WorkflowComposedCard from '$lib/components/WorkflowComposedCard.svelte';
   import TimelineActivityNotice from '$lib/components/timeline/TimelineActivityNotice.svelte';
-  import RateLimitProviderSwitch from '$lib/components/chat/RateLimitProviderSwitch.svelte';
+  import DeferredView from '$lib/components/DeferredView.svelte';
+  import { loadRateLimitProviderSwitch } from '$lib/components/lazy-component';
   import type { CommandV2Response } from '$lib/chat-v2/types';
   import type { AssistantDeliverableTimelineItem, MessageTimelineItem, SystemMessageTimelineItem, TimelineItem, ToolCallTimelineItem, UserInteractionTimelineItem } from '$lib/timeline-render-model';
   import type { TimelineScope } from '$lib/chat-v2/types';
@@ -190,13 +191,20 @@
     >
       {#snippet action()}
         {#if providerRecovery && item.turnId === providerRecovery.turnId && item.providerId && item.model}
-          <RateLimitProviderSwitch
-            conversationId={providerRecovery.conversationId}
-            turnId={providerRecovery.turnId}
-            providerId={item.providerId}
-            model={item.model}
-            onResponse={providerRecovery.onResponse}
-          />
+          {@const recovery = providerRecovery}
+          {@const providerId = item.providerId}
+          {@const model = item.model}
+          <DeferredView load={loadRateLimitProviderSwitch} label="Loading providers…">
+            {#snippet children(RateLimitProviderSwitch)}
+              <RateLimitProviderSwitch
+                conversationId={recovery.conversationId}
+                turnId={recovery.turnId}
+                {providerId}
+                {model}
+                onResponse={recovery.onResponse}
+              />
+            {/snippet}
+          </DeferredView>
         {/if}
       {/snippet}
     </TimelineActivityNotice>

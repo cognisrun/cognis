@@ -2,6 +2,11 @@
   import { renderInlineMarkdown, renderInlineMarkdownNoLinks, stripMarkdown } from '$lib/markdown';
   import { blockText, blockTitle, type RichBlock } from '$lib/rich-deliverable';
   import { objectList } from '../block-helpers';
+  import { getActionsContext, type ChecklistTarget } from '../actions';
+
+  const state = getActionsContext()?.state;
+  $: run = isChecklist && typeof block.run === 'string' ? block.run : '';
+  $: actionable = run && $state?.interactive && $state.canAct && $state.definitions[run];
 
   export let block: RichBlock;
   export let type = 'incident_timeline';
@@ -53,12 +58,24 @@
     <div class="rich-incident-checklist">
       <h5>{@html renderInlineMarkdown(String(block.checklist_title ?? 'Remediation checklist'))}</h5>
       {#each checklist as item, index}
-        <label class:done={item.done === true || item.checked === true || item.status === 'done'}>
-          <input type="checkbox" checked={item.done === true || item.checked === true || item.status === 'done'} aria-label={stripMarkdown(String(item.title ?? item.label ?? item.action ?? item.text ?? `Checklist item ${index + 1}`))} />
-          <span>{@html renderInlineMarkdown(String(item.title ?? item.label ?? item.action ?? item.text ?? `Checklist item ${index + 1}`))}</span>
+        {@const done = item.done === true || item.checked === true || item.status === 'done'}
+        {@const title = String(item.title ?? item.label ?? item.action ?? item.text ?? `Checklist item ${index + 1}`)}
+        {@const label = stripMarkdown(title)}
+        <div class="check-row" class:done={done && !actionable}>
+          {#if actionable && (typeof item.id === 'string' || typeof item.id === 'number')}
+            {#key JSON.stringify([run, item.id, done])}
+              {#await import('../ActionControl.svelte') then control}
+                <svelte:component this={control.default} name={run} fixedInputs={{ id: item.id } satisfies ChecklistTarget}
+                  checklist={{ label, done }} />
+              {/await}
+            {/key}
+          {:else}
+            <span role="checkbox" aria-disabled="true" aria-checked={done} aria-label={label}>{done ? '✓' : '○'}</span>
+          {/if}
+          <span class="title">{@html renderInlineMarkdown(title)}</span>
           {#if item.owner}<em>{@html renderInlineMarkdown(String(item.owner))}</em>{/if}
           {#if item.status}<strong>{@html renderInlineMarkdown(String(item.status))}</strong>{/if}
-        </label>
+        </div>
       {/each}
     </div>
   {/if}
@@ -208,7 +225,7 @@
     padding-top: 1rem;
   }
 
-  .rich-incident-checklist label {
+  .check-row {
     display: grid;
     grid-template-columns: auto 1fr auto auto;
     gap: 0.55rem;
@@ -220,7 +237,7 @@
     padding: 0.65rem;
   }
 
-  .rich-incident-checklist label.done span {
+  .check-row.done .title {
     color: var(--rich-muted);
     text-decoration: line-through;
   }

@@ -1,10 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { WorkstreamRef } from '$lib/chat-v2/types';
-import type { BackgroundWorkItem, Conversation } from '$lib/types/api';
+import type { BackgroundWorkItem } from '$lib/types/api';
 import {
-  canonicalChildView, childViewForWorkstream, childViewScope,
-  controllerRootConversationId, enrichChildWorkstream, eventNeedsTreeRefresh,
-  fallbackWorkstream, parentChildView, resolveChildWorkstreamIdentity,
+  childViewForWorkstream, childViewScope, eventNeedsTreeRefresh,
+  fallbackWorkstream, resolveChildWorkstreamIdentity,
 } from './childView';
 
 function node(overrides: Partial<WorkstreamRef>): WorkstreamRef {
@@ -44,22 +43,22 @@ describe('child view navigation', () => {
     }))).toBeNull();
   });
 
-  it('canonicalizes delegate backing identity once and uses its owning conversation', () => {
-    const view = canonicalChildView([node({
+  it('uses a delegate\'s owning conversation', () => {
+    const view = childViewForWorkstream(node({
       conversation_id: 'owning-conversation',
-    })], 'old-session', 'root-conversation');
+    }), 'root-conversation');
     expect(view).toMatchObject({ kind: 'delegate', sessionId: 'canonical-session', nodeKey: 'delegate' });
-    expect(childViewScope(view!)).toEqual({
+    expect(childViewScope(view)).toEqual({
       key: 'session:canonical-session', kind: 'session',
       session_id: 'canonical-session', conversation_id: 'owning-conversation',
     });
   });
 
   it('falls back to the controller root for delegates without an owning conversation', () => {
-    const view = canonicalChildView([node({
+    const view = childViewForWorkstream(node({
       conversation_id: null,
-    })], 'old-session', 'root-conversation');
-    expect(childViewScope(view!)).toEqual({
+    }), 'root-conversation');
+    expect(childViewScope(view)).toEqual({
       key: 'session:canonical-session', kind: 'session',
       session_id: 'canonical-session', conversation_id: 'root-conversation',
     });
@@ -74,20 +73,6 @@ describe('child view navigation', () => {
       key: 'conversation:target-conversation', kind: 'conversation',
       conversation_id: 'target-conversation',
     });
-  });
-
-  it('prefers the root controller and safely falls back', () => {
-    const payload = JSON.parse(JSON.stringify({
-      conversation_id: 'target',
-      root_controller_conversation_id: 'root',
-      managed_agent: {
-        controller_conversation_id: 'parent',
-      },
-    })) as Conversation;
-    const conversation = payload;
-    expect(controllerRootConversationId(conversation)).toBe('root');
-    conversation.root_controller_conversation_id = null;
-    expect(controllerRootConversationId(conversation)).toBe('target');
   });
 
   it('detects lifecycle, invalidation, and canonical child-creation tool refreshes', () => {
@@ -106,22 +91,6 @@ describe('child view navigation', () => {
       ops: [{ item: { kind: 'tool_call', tool_name: 'bash' } }],
     })).toBe(false);
     expect(eventNeedsTreeRefresh({ type: 'chat_v2_frame', ops: [] })).toBe(false);
-  });
-
-  it('walks nested Back one logical parent while Close can discard the view', () => {
-    const nodes = [
-      node({ key: 'root', parent_key: null, session_id: 'root-session', kind: 'conversation' }),
-      node({ key: 'child', parent_key: 'root', session_id: 'child-session' }),
-      node({ key: 'grandchild', parent_key: 'child', session_id: 'grandchild-session' }),
-    ];
-    const child = childViewForWorkstream(nodes[1], 'root-conversation');
-    const grandchild = childViewForWorkstream(nodes[2], 'root-conversation');
-    expect(parentChildView(nodes, grandchild)?.sessionId).toBe('child-session');
-    expect(parentChildView(nodes, child)).toBeNull();
-    const inspector = { open: true, tab: 'work' };
-    const closedView = null;
-    expect(closedView).toBeNull();
-    expect(inspector).toEqual({ open: true, tab: 'work' });
   });
 
   it('derives delegate and managed fallbacks from projected work without using ID prefixes', () => {
@@ -147,35 +116,5 @@ describe('child view navigation', () => {
       conversationId: 'target-conversation',
     });
     expect(childViewForWorkstream(bare, 'root').kind).toBe('delegate');
-  });
-
-  it('enriches presentation from a late overview without changing the selected scope', () => {
-    const selected = node({
-      key: 'fallback:session',
-      kind: 'managed',
-      conversation_id: 'selected-conversation',
-      session_id: 'selected-session',
-      event_store_session_id: 'selected-session',
-      title: 'Initial title',
-    });
-    const enriched = enrichChildWorkstream(selected, node({
-      key: 'overview-key',
-      kind: 'delegate',
-      conversation_id: 'different-conversation',
-      session_id: 'different-session',
-      event_store_session_id: 'different-session',
-      title: 'Enriched title',
-      status: 'completed',
-    }));
-
-    expect(enriched).toMatchObject({
-      key: 'fallback:session',
-      kind: 'managed',
-      conversation_id: 'selected-conversation',
-      session_id: 'selected-session',
-      event_store_session_id: 'selected-session',
-      title: 'Enriched title',
-      status: 'completed',
-    });
   });
 });

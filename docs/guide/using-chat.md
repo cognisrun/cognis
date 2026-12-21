@@ -82,6 +82,18 @@ on each turn or rotation. Intaris titles may remain read-only suggestions but no
 longer initialize the visible title. Title inference has its own auxiliary cost,
 independent of the guardrails and analytics controls.
 
+The same title call also picks a topic icon from a curated list of about 300
+Lucide icons. Recent conversations, the chat list, the sidebar, the chat header
+and workspace windows show it before the title, or the title's initials when a
+conversation has no icon. A bad or missing icon never loses the title. Agent
+main chats get neither. Titled conversations from before icons existed get one
+lazily when a list shows them: one small call from the title, at most 20 per
+person per hour. To change the icon, click the title and then the icon next to
+it; the picker searches the same list and offers **No icon**. Renaming keeps
+the icon, and an icon you chose is never replaced. Agents change titles and
+icons with the `conversation_update` tool, under the same owner-only rule as the
+API (`PATCH /api/v1/conversations/{id}` with `icon: "lucide:<name>"` or `null`).
+
 ## Review feedback before sending
 
 Open **Feedback** on a document, attachment, preview, message or recorded file
@@ -435,6 +447,31 @@ Assistant responses render Markdown as they stream. Plain `http://` and
 `https://` URLs are clickable even when the agent did not format them as
 Markdown links. URLs inside inline code or fenced code blocks stay as literal
 text.
+
+Links to Cognis apps and documents show as chips. A link to a document an app
+owns (`/d/<id>`, `/library/deliverable/<id>`, with or without `?from=apps`, as
+a relative path or the instance's full URL) or to an app page (`/apps/<id>`)
+shows the app's icon and name, with the link text or the document title
+underneath. A link to any other document shows its kind and title. Agents write
+ordinary Markdown links; no other syntax is needed. A chip opens the app or
+document, and closing it returns to the chat. A target you cannot open, or one
+that was deleted, shows as a muted "Unavailable" chip. Links to other sites and
+links inside code stay as written. One request resolves all links in view, and
+the answers are cached for a few minutes.
+
+IDs of Cognis objects show as small chips in the line, wherever Markdown renders
+(chat, Rich documents, comments, notifications). This covers documents and files
+(`art_…`, `att_…`, `dlv_…`, `drf_…`), apps (`pcfg_…`), conversations (`conv_…`,
+`mconv_…`, `sess_…`), tasks (`task_…`), schedules, projects, step runs and
+workflows, written as plain text or as inline code that holds only the ID. A
+chip shows the kind or the agent's avatar (a conversation shows its topic icon
+with the agent's avatar as a small badge, an agent's main chat just the agent),
+the title and a short detail such as
+"Running · LaForge", "Task · Failed" or "Schedule · 08:00". A click opens the
+object (in a window on the dashboard), and hovering shows the full ID with a copy
+button. An ID you cannot open, or one that does not exist, stays as muted text
+marked "Not available". IDs in code blocks stay as written. The message text
+keeps the raw ID, so copying and search still find it.
 
 Tool results preserve raw output for copying. Filesystem `read` results use
 syntax highlighting when Cognis can infer a language from the file path, while

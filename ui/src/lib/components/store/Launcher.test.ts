@@ -54,11 +54,11 @@ describe('launcher', () => {
     configurations.mockResolvedValue([{ ...healthy(), entry: { kind: 'deliverable', id: 'dlv_journal', title: null }, icon_url: '/icons/journal.svg' }]);
     render(Launcher);
     const tile = await screen.findByTestId('app-tile');
-    expect(tile).toHaveAttribute('href', '/d/dlv_journal');
+    expect(tile).toHaveAttribute('href', '/d/dlv_journal?from=apps');
     expect(tile.querySelector('img')).toHaveAttribute('src', '/icons/journal.svg');
     await fireEvent.contextMenu(tile);
     const menu = screen.getByRole('menu', { name: 'Home journal options' });
-    expect(within(menu).getByRole('menuitem', { name: 'Open' })).toHaveAttribute('href', '/d/dlv_journal');
+    expect(within(menu).getByRole('menuitem', { name: 'Open' })).toHaveAttribute('href', '/d/dlv_journal?from=apps');
     expect(within(menu).getByRole('menuitem', { name: 'App details' })).toHaveAttribute('href', '/apps/pcfg_home');
   });
 

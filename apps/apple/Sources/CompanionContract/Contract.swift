@@ -47,22 +47,6 @@ public struct ServerProfile: Equatable, Sendable {
     }
 }
 
-public struct Pin: Codable, Equatable, Sendable {
-    public let conversationId: String
-    public let agentId: String
-    public let title: String
-    public let agentName: String
-    public let attention: String
-    public var path: String { "/chat/\(conversationId)?window=1" }
-    public var isValid: Bool {
-        validIdentifier(conversationId) && validIdentifier(agentId)
-        && title.count <= 160 && agentName.count <= 80 && !agentName.isEmpty
-        && ["error", "attention", "active", "unread", "idle"].contains(attention)
-        && !title.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
-        && !agentName.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
-    }
-}
-
 public struct TrayAgent: Codable, Equatable, Sendable {
     public let agentId: String
     public let name: String
@@ -72,33 +56,19 @@ public struct TrayAgent: Codable, Equatable, Sendable {
     }
 }
 
-public struct PanelTargets: Codable, Sendable {
-    public let ready: Bool
-    public let pinnedAgents: [String]
-    public var isValid: Bool {
-        pinnedAgents.count <= 24 && pinnedAgents.allSatisfy(validIdentifier)
-            && Set(pinnedAgents).count == pinnedAgents.count
-    }
-}
-
 public struct Snapshot: Codable, Sendable {
     public let epoch: Int
     public let authenticated: Bool
     public let connection: String
-    public let pins: [Pin]
     public let agents: [TrayAgent]
-    // Older bridge-v1 projections can render the shell but cannot admit queued
-    // panel URLs until target discovery is authoritative.
-    public let panelTargets: PanelTargets?
+    /// Queued panel links wait until agent discovery is authoritative.
+    public let agentsReady: Bool
     public var isValid: Bool {
-        epoch >= 1 && epoch <= 1_000_000 && pins.count <= 24
+        epoch >= 1 && epoch <= 1_000_000
         && ["idle", "connecting", "connected", "reconnecting", "stalled"].contains(connection)
-        && pins.allSatisfy(\.isValid)
-        && Set(pins.map(\.conversationId)).count == pins.count
         && agents.allSatisfy(\.isValid)
         && Set(agents.map(\.agentId)).count == agents.count
-        && (panelTargets?.isValid ?? true)
-        && (authenticated || (pins.isEmpty && agents.isEmpty))
+        && (authenticated || (agents.isEmpty && !agentsReady))
     }
 }
 
@@ -108,13 +78,11 @@ public enum BridgeMessage: Sendable {
     case openMain(String)
     case openWindow(String)
     case openResourceWindow(StandaloneTarget)
-    case workspace(WorkspaceFrame)
-    case rail(String, String?, Double?)
-    case railSize(Double, Double)
     case panelState(String?, String?)
     case notificationSettings(String)
-    case avatar(String, Data)
     case appearance(String, String)
+    /// The colour an open app band paints at the document's top edge, or the app colour again, for the title bar.
+    case topChrome(String)
     case snapshot(Snapshot)
     case route(String)
     case dismiss
@@ -134,7 +102,7 @@ public enum BridgeMessage: Sendable {
               let payload = value["payload"] as? [String: Any],
               try JSONSerialization.data(withJSONObject: body).count <= (
                 type == "save-diagnostic" ? DiagnosticExport.maximumEnvelopeBytes
-                  : ["workspace", "snapshot"].contains(type) ? 524_288 : 32_768)
+                  : type == "snapshot" ? 524_288 : 32_768)
         else { throw HostError.invalidMessage }
         switch type {
         case "open-reference":
@@ -146,35 +114,12 @@ public enum BridgeMessage: Sendable {
             guard Set(payload.keys) == ["action"], let action = payload["action"] as? String,
                   ["status", "show"].contains(action) else { throw HostError.invalidMessage }
             return .notificationSettings(action)
-        case "rail":
-            guard let action = payload["action"] as? String else { throw HostError.invalidMessage }
-            if action == "size" {
-                guard Set(payload.keys) == ["action", "width", "height"],
-                      let width = payload["width"] as? Double, let height = payload["height"] as? Double,
-                      width.isFinite, height.isFinite, (32...128).contains(width), (32...2048).contains(height)
-                else { throw HostError.invalidMessage }
-                return .railSize(width, height)
-            }
-            if action == "open" {
-                guard Set(payload.keys) == ["action", "agentId"],
-                      let id = payload["agentId"] as? String, validIdentifier(id) else { throw HostError.invalidMessage }
-                return .rail(action, id, nil)
-            }
-            if action == "step" {
-                guard Set(payload.keys) == ["action", "delta"], let delta = payload["delta"] as? Double,
-                      delta.isFinite, abs(delta) <= 20000 else { throw HostError.invalidMessage }
-                return .rail(action, nil, delta)
-            }
-            guard Set(payload.keys) == ["action"], ["ready", "empty", "drag-start", "drag-move", "drag-end"].contains(action)
-            else { throw HostError.invalidMessage }
-            return .rail(action, nil, nil)
         case "panel-state":
             guard Set(payload.keys) == ["agentId", "conversationId"],
                   payload["agentId"] is NSNull || (payload["agentId"] as? String).map(validIdentifier) == true,
                   payload["conversationId"] is NSNull || (payload["conversationId"] as? String).map(validIdentifier) == true
             else { throw HostError.invalidMessage }
             return .panelState(payload["agentId"] as? String, payload["conversationId"] as? String)
-        case "workspace": return .workspace(try WorkspaceFrame.decode(payload))
         case "notification-scope":
             guard Set(payload.keys) == ["scope", "account"],
                   let scope = payload["scope"] as? String, UUID(uuidString: scope) != nil,
@@ -207,13 +152,6 @@ public enum BridgeMessage: Sendable {
         case "notification-review":
             guard payload.isEmpty else { throw HostError.invalidMessage }
             return .notificationReview
-        case "avatar":
-            guard Set(payload.keys) == ["agentId", "png"],
-                  let id = payload["agentId"] as? String, validIdentifier(id),
-                  let encoded = payload["png"] as? String, encoded.utf8.count <= 24000,
-                  let data = Data(base64Encoded: encoded),
-                  data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) else { throw HostError.invalidMessage }
-            return .avatar(id, data)
         case "appearance":
             guard Set(payload.keys) == ["theme", "background"],
                   let theme = payload["theme"] as? String, ["dark", "light"].contains(theme),
@@ -221,15 +159,14 @@ public enum BridgeMessage: Sendable {
                   background.range(of: #"^#[0-9a-fA-F]{6}$"#, options: .regularExpression) != nil
             else { throw HostError.invalidMessage }
             return .appearance(theme, background)
-        case "snapshot":
-            let keys = Set(payload.keys)
-            guard keys == ["epoch", "authenticated", "connection", "pins", "agents"]
-                || keys == ["epoch", "authenticated", "connection", "pins", "agents", "panelTargets"]
+        case "top-chrome":
+            guard Set(payload.keys) == ["background"], let background = payload["background"] as? String,
+                  background.range(of: #"^#[0-9a-fA-F]{6}\z"#, options: .regularExpression) != nil
             else { throw HostError.invalidMessage }
-            if keys.contains("panelTargets") {
-                guard let targets = payload["panelTargets"] as? [String: Any],
-                      Set(targets.keys) == ["ready", "pinnedAgents"] else { throw HostError.invalidMessage }
-            }
+            return .topChrome(background)
+        case "snapshot":
+            guard Set(payload.keys) == ["epoch", "authenticated", "connection", "agents", "agentsReady"]
+            else { throw HostError.invalidMessage }
             let snapshot = try JSONDecoder().decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: payload))
             guard let agents = payload["agents"] as? [[String: Any]],
                   agents.allSatisfy({ Set($0.keys) == ["agentId", "name"] }) else { throw HostError.invalidMessage }

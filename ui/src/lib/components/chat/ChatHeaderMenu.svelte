@@ -1,11 +1,10 @@
 <script lang="ts">
-  import type { ComponentProps } from 'svelte';
-  import type PinConversationButton from './PinConversationButton.svelte';
+  import type { Conversation } from '$lib/types/api';
   import DeferredView from '../DeferredView.svelte';
   import { headerMenu, type ChatHeaderMenuItem } from './header-menu-definition';
   let { items, conversation, mobileOnly = true }: { items: ChatHeaderMenuItem[];
     mobileOnly?: boolean;
-    conversation?: ComponentProps<typeof PinConversationButton>['conversation'] } = $props();
+    conversation?: Conversation | null } = $props();
   let opened = $state(false), trigger = $state<HTMLButtonElement>();
 </script>
 <div class={mobileOnly ? 'relative sm:hidden' : 'relative'}>

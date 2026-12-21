@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.image_variants import avatar_image_url
+from cognis.core.packages.privacy import personal_setup
 from cognis.store.content_liveness import artifact_live_clause, deliverable_readable_clause
 from cognis.store.models import (
     RECORDING_CHILD_PURPOSES,
@@ -73,6 +74,8 @@ async def public_link(
 
     async with session_factory() as session:
         row = await owned_document(session, kind, ref, owner)
+        if await personal_setup(session, row):
+            raise LookupError("Personal app documents cannot be shared.")
     if isinstance(row, ArtifactRecordRow) and row.purpose == "recording":
         raise LookupError("Recordings cannot be shared by public link.")
     if isinstance(row, DeliverableRow):
@@ -237,8 +240,13 @@ async def replace_explicit_shares(
     owner: str,
     agent_ids: list[str],
     write_agent_ids: list[str] | None = None,
+    *,
+    configuration_id: str | None = None,
 ) -> DocumentAccess:
     """Apply explicit access to existing revisions; future revisions inherit it."""
+    protected = await personal_setup(session, row)
+    if protected and protected != configuration_id:
+        raise ValueError("Personal app access is managed through its setup.")
     request = AgentSharesRequest(agent_ids=agent_ids, write_agent_ids=write_agent_ids or [])
     await validate_recipients(session, owner, request.agent_ids)
     model = type(row)

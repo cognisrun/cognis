@@ -8,6 +8,19 @@
   import Button from '../../ui/Button.svelte';
   import DataTableCell from './DataTableCell.svelte';
   import DataTableCards from './DataTableCards.svelte';
+  import CardBlock from './CardBlock.svelte';
+  import DayAgendaBlock from './DayAgendaBlock.svelte';
+  import CalloutBlock from './CalloutBlock.svelte';
+  import ConditionsStrip from './ConditionsStrip.svelte';
+  import {splitConditions,taskTime} from './brief';
+  let expandedGroup = false;
+  import { onMount } from 'svelte';
+  let now = new Date();
+  onMount(() => {
+    if (block.layout !== 'day_agenda') return;
+    const timer = setInterval(() => now = new Date(), 30000);
+    return () => clearInterval(timer);
+  });
   import RichEmptyState from '../RichEmptyState.svelte';
   import RichKindIcon from '../RichKindIcon.svelte';
   import { cardPlan, tableLayout } from '../table-cards';
@@ -151,7 +164,8 @@
   $: actionColumn = Boolean((rowAction || rowActions.length) && $actionState?.interactive);
   // Cards and list rows replace the table; a table with an image column becomes cards on a phone.
   $: layout = tableLayout(block, columns, $isCompactViewport);
-  $: plan = cardPlan(block, columns);
+  $: plan = cardPlan(block, block.layout === 'list'
+    ? columns.filter(column => column.key !== 'section_heading') : columns);
   $: cardItems = visible.map((row, index) => {
     const id = String(row[String(block.row_key)] ?? page * pageSize + index);
     return { id, row: overlay(row, pendingByRow.get(id)), pending: pendingByRow.get(id) };
@@ -170,7 +184,9 @@
   });
   $: pageSize = Math.min(200, Math.max(10, Number(block.page_size) || 50));
   $: page = Math.min(page, Math.max(0, Math.ceil(rows.length / pageSize) - 1));
-  $: visible = sorted.slice(page * pageSize, (page + 1) * pageSize);
+  $: csBrief = numberFormat.locale?.startsWith('cs') ?? false;
+  $: fold = block.layout === 'list' ? Number(sorted[0]?.fold_after) : 0;
+  $: visible = fold ? (expandedGroup ? sorted : sorted.slice(0,fold)) : sorted.slice(page * pageSize, (page + 1) * pageSize);
 </script>
 {#if rows.length > 0 || block.hide_when_empty !== true}
 <section class="rich-data-table" data-rich-block-type="data_table">
@@ -178,15 +194,144 @@
     {#if block.icon || block.count === true}
       <div class="table-heading">
         {#if block.icon}<RichKindIcon icon={block.icon} hue={block.color} size="md" />{/if}
-        <h4>{blockTitle(block)}</h4>
+        <h4>{block.layout === 'list' && typeof rows[0]?.section_heading === 'string' ? rows[0].section_heading : blockTitle(block)}</h4>
         {#if block.count === true}<span class="table-count">{rows.length}</span>{/if}
       </div>
     {:else}<h4>{blockTitle(block)}</h4>{/if}
   {/if}
-  {#if rows.length === 0}
+  {#if block.layout === 'items'}
+    {#await import('./ItemListBlock.svelte') then list}<list.default {block} {rows} {columns} label={blockTitle(block) || 'Items'} />{/await}
+  {:else if rows.length === 0}
     <RichEmptyState empty={block.empty} />
+  {:else if block.layout === 'decision' && visible[0]?.target_page && visible[0]?.section_heading}
+    <div class="task-preview">
+      {#each [...new Set(visible.map(row=>String(row.section_heading)))] as heading}
+        {@const group=visible.filter(row=>row.section_heading===heading)}
+        <section>
+          <div class="table-heading"><h4>{heading}</h4><span class="table-count">{group[0].total}</span></div>
+          {#each group as item}
+            <Button class="preview-line" variant="ghost" size="inline" onclick={()=>viewer?.openPage?.(String(item.target_page))}>
+              <RichKindIcon icon={item.glyph} hue={item.hue} />
+              <span><small>{item.who ? `${item.who} · ` : ''}{taskTime(item,csBrief)}</small>{item.item}</span>
+            </Button>
+          {/each}
+        </section>
+      {/each}
+    </div>
+  {:else if block.layout === 'list' && visible[0]?.body_md !== undefined}
+    {#await import('./FeedSections.svelte') then feed}<feed.default rows={visible} />{/await}
+  {:else if block.layout === 'list' && (fold || visible[0]?.bucket)}
+    {#each cardItems as entry,i}
+      {@const item=entry.row}
+      {#if item.bucket && item.bucket!==visible[i-1]?.bucket}
+        <small class="bucket">{item.bucket} · {rows.filter(row=>row.bucket===item.bucket).length}</small>
+      {/if}
+      <div class="task-line">
+        <RichKindIcon icon={item.glyph} hue={item.hue} />
+        <span>{#if item.who}<strong>{item.who}</strong> · {/if}{item.item}</span>
+        <time>{taskTime(item,csBrief)}</time>
+        {#if actionColumn}
+          {#await import('../RowActionsCell.svelte') then cell}<cell.default row={item} rowKey={String(block.row_key)} {rowActions} iconOnly />{/await}
+        {/if}
+      </div>
+    {/each}
+    {#if fold && rows.length>fold}
+      <Button variant="link" size="sm" aria-expanded={expandedGroup} onclick={()=>expandedGroup=!expandedGroup}>
+        {expandedGroup ? (csBrief?'Sbalit':'Show less') : (csBrief?`Zobrazit všech ${rows.length}`:`Show all ${rows.length}`)}
+      </Button>
+    {/if}
+  {:else if block.layout === 'decision' && visible[0]?.target_page}
+    <div class="count-links">
+      {#each visible as item}
+        <Button size="inline" variant="ghost" class="count-link" onclick={() => viewer?.openPage?.(String(item.target_page))}>
+          <strong>{item.amount}</strong>{item.label}
+        </Button>
+      {/each}
+    </div>
+  {:else if block.layout === 'decision' && visible[0]?.notice}
+    <div class="edition-message">
+      <RichKindIcon icon="calendar" hue="amber" size="md" />
+      <div>
+        {#if visible[0].heading}<small>{visible[0].heading}</small>{/if}
+        <h3>{visible[0].notice}</h3>
+      </div>
+    </div>
+  {:else if block.layout === 'decision' && visible[0]?.agenda}
+    {@const edition = visible[0]}
+    <details class="previous-edition">
+      <summary>{edition.heading} · {edition.stamp}</summary>
+      <p class:text-secondary={!edition.outcome}>{#if edition.outcome}<strong>{edition.outcome} · </strong>{/if}{splitConditions(edition.decision,null).decision}</p>
+      {#if edition.start}
+        <DayAgendaBlock block={{type:'day_agenda', title:edition.agenda, timezone:edition.zone, now:now.toISOString(), items:visible}} />
+      {/if}
+    </details>
+  {:else if block.layout === 'decision' && visible[0]?.reflection && !visible[0]?.heading}
+    <aside class="reflection">
+      <p>{visible[0].reflection}</p>
+      {#if visible[0].write_label && $actionState?.interactive && $actionState.definitions.note}
+        {#await import('../ActionControl.svelte') then control}
+          <svelte:component this={control.default} name="note" launcher triggerLabel={String(visible[0].write_label)} />
+        {/await}
+      {/if}
+    </aside>
+  {:else if block.layout === 'decision'}
+    {#each visible as row}
+      {@const brief=splitConditions(row.decision,row.facts)}
+      <header class="edition-stamp">
+        <h2>{row.heading}</h2><small>{row.stamp}</small>
+      </header>
+      {#if row.recap}
+        <div class="edition-recap">
+          {#each String(row.recap).split('\n') as line, index}
+            {@const split = index ? line.indexOf(':') : -1}
+            <p>{#if split > 0}<strong>{line.slice(0, split)}</strong> {line.slice(split + 1)}{:else}{line}{/if}</p>
+          {/each}
+        </div>
+        {#if row.reflection}
+          <aside class="reflection">
+            <p>{row.reflection}</p>
+            {#if row.write_label && $actionState?.interactive && $actionState.definitions.note}
+              {#await import('../ActionControl.svelte') then control}
+                <svelte:component this={control.default} name="note" launcher triggerLabel={String(row.write_label)} />
+              {/await}
+            {/if}
+          </aside>
+        {/if}
+      {:else if row.decision && row.focus}
+        <div class="brief-focus">
+          <small>{row.focus}{#if row.deadline}&nbsp;·&nbsp;{row.deadline}{/if}</small>
+          <h3>{brief.decision}</h3>
+        </div>
+      {:else if row.decision}
+        <CalloutBlock block={{type:'callout', variant:'focus', deadline:row.deadline, title:row.decision, tone:'info'}} />
+      {/if}
+      {#if brief.facts}<ConditionsStrip facts={String(brief.facts)} locale={numberFormat.locale} />{/if}
+    {/each}
+  {:else if block.layout === 'day_agenda' && visible[0]?.preview}
+    <div class="upcoming">
+      <strong>{visible[0].preview}</strong>
+      {#each visible as item}
+        {@const clock=new Date(String(item.start)).toLocaleTimeString('en-GB', {timeZone:viewer?.timezone(),hour:'2-digit',minute:'2-digit'})}
+        <div class:all-day={clock==='00:00'}><time>{clock==='00:00'?(csBrief?'Celý den':'All day'):clock}</time>{item.title}</div>
+      {/each}
+    </div>
+  {:else if block.layout === 'day_agenda'}
+    <DayAgendaBlock block={{type:'day_agenda', title:visible[0]?.heading, timezone:visible[0]?.zone, now:now.toISOString(), items:visible}} />
+  {:else if block.layout === 'news'}
+    <div class:headlines={!!visible[0]?.preview} class="news-rows">
+      {#each visible as row,index}
+        {@const image = columns.find(c => c.format === 'image')?.images?.find(i => i.ref === row.image_ref && i.url)}
+        <CardBlock block={{
+          type: 'card', variant: 'news', title: row.title, content: row.preview ? '' : row.consequence,
+          href: row.url, outlet: row.outlet, topic: row.topic,
+          published_at: row.published_at, edition_at: row.edition_at,
+          lead: !row.preview && index===0, compact: !!row.preview,
+          media: image ? { url: image.url, alt: row.alt || image.alt } : undefined,
+        }} />
+      {/each}
+    </div>
   {:else if layout !== 'table'}
-    {#if rows.length > 1 && sortable.length > 0 && !plan.expandable}
+    {#if rows.length > 1 && sortable.length > (block.layout === 'list' ? 1 : 0) && !plan.expandable}
       <div class="card-sort" role="group" aria-label="Sort by">
         <span>Sort by</span>
         {#each sortable as column (column.key)}
@@ -282,7 +427,7 @@
   </div>
   </div>
   {/if}
-  {#if rows.length > pageSize}
+  {#if !fold && rows.length > pageSize}
   <nav aria-label="Table pages">
     <Button variant="secondary" size="sm" disabled={page === 0} onclick={() => page -= 1}>Previous</Button>
     <span>{page + 1} / {Math.max(1, Math.ceil(rows.length / pageSize))} · {rows.length} rows</span>
@@ -290,9 +435,81 @@
   </nav>
   {/if}
 </section>
+{:else}
+  <span hidden class="empty-table-marker"></span>
 {/if}
 {#if previewError}<p role="status">{previewError}</p>{/if}
 <style>
+  :global(.rich-block-list > .rich-block-anchor):has(> .empty-table-marker) { display: none; }
+  .edition-recap { border-inline-start: .25rem solid var(--rich-accent); padding-inline: 1rem; overflow-wrap: anywhere; }
+  .edition-recap p { margin: .55rem 0; line-height: 1.5; }
+  .edition-recap strong { margin-inline-end: .4rem; }
+  .reflection { margin-top:1rem; padding:1rem; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.75rem; background:color-mix(in srgb,var(--rich-accent) 9%, transparent); border-radius:1rem; }
+  .previous-edition summary { cursor:pointer; padding-block:.75rem; font-weight:600; }
+  .previous-edition p { margin-bottom:1rem; overflow-wrap:anywhere; }
+  .edition-message, .brief-focus {
+    background:color-mix(in srgb,var(--rich-accent) 9%,var(--rich-surface-solid));
+    border-radius:1rem; padding:1rem 1.25rem; overflow-wrap:anywhere;
+  }
+  .edition-message { display:flex; align-items:center; gap:1rem; padding-block:2rem }
+  .brief-focus { border-inline-start:.3rem solid var(--rich-accent); }
+  .brief-focus small,.edition-message small { font-size:var(--rich-fs-label);color:var(--rich-text-secondary);font-weight:550 }
+  .brief-focus h3,.edition-message h3 { color:var(--rich-text);margin:.35rem 0 0;font-size:clamp(1.38rem,2vw,1.8rem);line-height:1.22;text-wrap:pretty;font-weight:600 }
+  .count-links,.upcoming,.upcoming div { display:flex;align-items:center;gap:.6rem;flex-wrap:wrap }
+  .upcoming { gap:.4rem 1.6rem }
+  .upcoming div { flex-wrap:nowrap }
+  @media(max-width:700px) {
+    .upcoming {display:grid;grid-template-columns:auto 1fr;align-items:start}
+    .upcoming strong {grid-row:span 2}
+    .upcoming div {grid-column:2}
+  }
+  .upcoming time { color:var(--rich-accent);font-variant-numeric:tabular-nums;font-weight:650 }
+  .count-links :global(.count-link) {
+    display:flex; align-items:center; gap:.4rem; border-radius:2rem; min-height:44px;
+    background:color-mix(in srgb,var(--rich-accent) 9%,transparent);border:1px solid color-mix(in srgb,var(--rich-accent) 35%,transparent);padding:.35rem .85rem;
+    font-size:var(--rich-fs-label);cursor:pointer;
+  }
+  .count-links :global(.count-link:hover) { border-color:var(--rich-accent) }
+  .count-links strong { font-size:1.1rem }
+  .news-rows.headlines { display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:.5rem }
+  .edition-stamp { display:flex; flex-wrap:wrap; align-items:baseline; gap:.3rem 1rem; margin-bottom:1rem; }
+  .edition-stamp h2 { font-size:clamp(1.25rem,2.4vw,1.9rem); letter-spacing:-.03em; text-wrap:balance; margin:0; }
+  .edition-stamp small { color:var(--rich-text-secondary); font-variant-numeric:tabular-nums;font-size:var(--rich-fs-label) }
+  .news-rows { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); }
+  .news-rows:not(.headlines) :global(article:first-child) { grid-column: 1 / -1; }
+  .task-preview {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,21rem),1fr));gap:1.6rem}
+  .task-preview :global(.preview-line),.task-line {display:flex;align-items:center;text-align:left;justify-content:start;gap:.7rem;width:100%;height:auto;white-space:normal;line-height:1.35;padding:.55rem .1rem;border-bottom:1px solid color-mix(in srgb,var(--rich-text) 12%,transparent);font-size:1rem}
+  .task-preview span,.task-line span {min-width:0;overflow-wrap:anywhere}
+  .task-preview small,.bucket,.task-line time {display:block;font-size:var(--rich-fs-label);color:var(--rich-text-secondary);font-weight:550}
+  .task-line time {margin-left:auto;white-space:nowrap}
+  .bucket {margin-top:1rem;color:var(--rich-accent)}
+  .all-day {padding:.35rem .7rem;border-radius:.65rem;background:var(--rich-surface-solid)}
+  @media(max-width:600px){
+    .task-line {display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:.15rem .6rem}
+    .task-line time {grid-area:2/2;margin:0}
+    .task-line > :global(:first-child) {grid-row:1/3}
+    .task-line > :global(:nth-child(4)) {grid-area:1/3/3}
+  }
+  .news-rows:not(.headlines) :global(article.story:not(.lead) h3),
+  .news-rows:not(.headlines) :global(article.story:not(.lead) h3 a) {font-size:1.35rem}
+  .news-rows.headlines :global(article.row) {
+    display:flex;align-items:center;gap:.8rem;grid-column:auto;border-radius:0;
+  }
+  .headlines :global(.story.row .masthead) { aspect-ratio:1.2;font-size:2rem }
+  .headlines :global(.story.row .masthead),
+  .headlines :global(.story.row .rich-media) { flex:0 0 5rem; border-radius:.65rem;overflow:hidden }
+  .headlines :global(.story.row .rich-media img) { aspect-ratio:1.2;object-fit:cover }
+  .headlines :global(.story.row > div) { display:block }
+  .headlines :global(.story.row h3 a) { min-height:0 }
+  @media(min-width:950px) {
+    .news-rows.headlines {gap:1.5rem}
+    .news-rows.headlines :global(article.row) {display:block}
+    .headlines :global(.story.row .masthead) { aspect-ratio:3.2;font-size:4rem }
+    .headlines :global(.story.row .masthead),
+    .headlines :global(.story.row .rich-media) {margin:0 0 .65rem}
+    .headlines :global(.story.row .rich-media img) {aspect-ratio:3.2}
+    .headlines :global(.story.row h3) {font-size:1.35rem;margin-top:.25rem}
+  }
   .rich-data-table { min-width: 0; max-width: 100%; }
   /* A kind's heading is the strongest line of its group: the icon, a larger and heavier title, the count in a pill. */
   .table-heading { display: flex; align-items: center; gap: .75rem; margin: .5rem 0 .625rem; }

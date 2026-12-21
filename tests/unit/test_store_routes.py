@@ -163,7 +163,12 @@ async def test_journal_catalog_and_product(tmp_path: Path, email: str, role: str
         "developer",
         "fun",
     ]
-    (listing,) = catalog["listings"]
+    # Cognis bundles Journal and My Day; Journal is the featured app.
+    assert [item["package_id"] for item in catalog["listings"]] == [
+        "cognis.journal",
+        "cognis.my-day",
+    ]
+    listing = catalog["listings"][0]
     assert catalog["featured"] == listing
     assert {key: product[key] for key in listing} == listing
     assert listing["package_id"] == "cognis.journal"
@@ -195,14 +200,19 @@ async def test_journal_catalog_and_product(tmp_path: Path, email: str, role: str
     assert product["description_md"]
     # Version history comes from the package CHANGELOG, newest first.
     assert [version["version"] for version in product["versions"]] == [
+        "1.4.1",
+        "1.4.0",
+        "1.3.3",
+        "1.3.2",
+        "1.3.1",
         "1.3.0",
         "1.2.1",
         "1.2.0",
         "1.1.0",
         "1.0.0",
     ]
-    assert product["versions"][0]["released_at"] == "2026-12-14"
-    assert "### Changed" in product["versions"][0]["notes_md"]
+    assert product["versions"][0]["released_at"] == "2026-12-17"
+    assert "### Fixed" in product["versions"][0]["notes_md"]
     assert [image["url"] for image in product["screenshots"]] == [
         *(f"{MEDIA}/media/screenshot-{index}.webp" for index in range(1, 4)),
         f"{MEDIA}/media/screenshot-garden.webp",

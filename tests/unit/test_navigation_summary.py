@@ -328,7 +328,9 @@ def test_navigation_activity_uses_sidebar_runtime_and_background_owners(
                         controller_conversation_id="background",
                     ),
                     SimpleNamespace(
-                        kind="task", status="paused", controller_conversation_id="paused-background"
+                        kind="background_command",
+                        status="completed",
+                        controller_conversation_id="paused-background",
                     ),
                 ]
             )
@@ -425,6 +427,8 @@ def test_navigation_activity_matches_real_managed_and_attached_task_projection(
                         source_type="chat",
                         source_ref="task-owner",
                         source_session_id="task-source-session",
+                        origin_type="chat",
+                        origin_id="task-owner",
                     )
                 )
                 await db.commit()
@@ -442,12 +446,5 @@ def test_navigation_activity_matches_real_managed_and_attached_task_projection(
         assert all(group["has_unread"] for group in groups)
         sidebar = client.get("/api/v1/conversations/sidebar", headers=headers)
         assert sidebar.status_code == 200, sidebar.text
-        background = sidebar.json()["background_work"]["items"]
-        assert any(
-            item["kind"] == "task" and item["controller_conversation_id"] == "task-owner"
-            for item in background
-        )
-        assert any(
-            item["kind"] == "managed_conversation" and item["status"] == "queued"
-            for item in background
-        )
+        # The attached task is a work item, not chat-local background work.
+        assert sidebar.json()["background_work"]["items"] == []

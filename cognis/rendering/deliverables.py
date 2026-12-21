@@ -16,7 +16,7 @@ import time
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
 from typing import Any, cast
@@ -30,13 +30,16 @@ from markdown.inlinepatterns import InlineProcessor  # type: ignore[import-untyp
 
 from cognis import json_codec as json
 from cognis.core.svg_sanitizer import sanitize_svg
+from cognis.rendering import rich_math
 from cognis.rendering.chart_colors import SERIES_COLORS_KEY, STATIC_HUE_COLORS, SeriesColor
+from cognis.rendering.control_values import control_value_text
 from cognis.rendering.rich_pages import (
     LIVE_BLOCK_STATIC_NOTES,
     is_query_gallery,
     live_block_static_note,
     section_link_href,
 )
+from cognis.rendering.rich_quiz import quiz_answer, quiz_lines
 from cognis.rendering.rich_step_timer import describe_step_timer
 from cognis.rendering.rich_video import parse_video_source, video_empty_note, video_link_label
 from cognis.rendering.rich_visuals import (
@@ -77,7 +80,7 @@ from cognis.rendering.value_format import (
 )
 from cognis.ui_assets import resolve_standalone_manifest, standalone_asset_url
 
-RENDERER_VERSION = "standalone-deliverable-v41"
+RENDERER_VERSION = "standalone-deliverable-v47"
 HTML_CACHE_FILENAME = "render.html"
 PDF_CACHE_FILENAME = "render.pdf"
 PDF_INPUT_MAX_BYTES = 20 * 1024 * 1024
@@ -369,6 +372,8 @@ class PublicationContext:
         metadata = payload.get("metadata")
         self.metadata = metadata if isinstance(metadata, dict) else {}
         self.language = payload.get("language")
+        self.quiz_questions: list[dict[str, Any]] = []
+        self.math_page = rich_math.EMPTY
         self.presentation = _class_token(
             payload.get("type", self.metadata.get("presentation")), fallback="default"
         )
@@ -420,6 +425,7 @@ class PublicationContext:
         self.toc_depth = _toc_depth(self.metadata)
         self.number_figures = _numbering_enabled(self.metadata, "figures")
         self.number_tables = _numbering_enabled(self.metadata, "tables")
+        self.page_heading: HeadingEntry | None = None
         self._index_blocks(self.blocks)
         self._prepare_citations(self.blocks, self.sources)
 
@@ -445,18 +451,28 @@ class PublicationContext:
                 if markdown_headings and not _block_title(block)
                 else level
             )
-            hidden_when_empty = (
-                block_type == "data_table"
-                and block.get("hide_when_empty") is True
-                and _data_table_is_empty(block)
-            )
-            if title and block_type not in {"hero", "divider"} and not hidden_when_empty:
+            hidden_when_empty = block_type == "data_table" and _data_table_is_hidden(block)
+            if title and block_type not in _NOT_SECTIONS and not hidden_when_empty:
                 anchor = self.ids.user(
                     _text(block, "id") or _text(block, "anchor") or title,
                     fallback="section",
                 )
                 self.heading_ids[id(block)] = anchor
-                self.headings.append(HeadingEntry(anchor=anchor, title=title, level=heading_level))
+                # A page's first block often repeats the page title; the contents list it once.
+                repeats_page = (
+                    level == 2
+                    and self.page_heading is not None
+                    and self.headings[-1] is self.page_heading
+                    and title == self.page_heading.title
+                    and not block.get("page_heading")
+                )
+                if repeats_page:
+                    self.page_heading = None
+                else:
+                    self.headings.append(
+                        HeadingEntry(anchor=anchor, title=title, level=heading_level)
+                    )
+                    self.page_heading = self.headings[-1] if block.get("page_heading") else None
                 if block_type == "markdown":
                     start = 0 if _block_title(block) else 1
                     nested = []
@@ -625,6 +641,7 @@ def deliverable_cache_key(row: Any) -> str:
 def render_standalone_html(
     row: Any,
     *,
+    math_page: rich_math.MathPage = rich_math.EMPTY,
     download_pdf_url: str | None = None,
     media_resolver: MediaResolver | None = None,
     render_target: RenderTarget = "html",
@@ -658,6 +675,7 @@ def render_standalone_html(
     density = _document_density(metadata, density_blocks)
     intro, body, has_toc = _render_document(
         row,
+        math_page=math_page,
         media_resolver=media_resolver,
         render_target=render_target,
         phone_cards=render_target != "pdf" or page_media_resolver is not None,
@@ -727,7 +745,7 @@ def render_standalone_html(
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{html.escape(title)}</title>
 {icon_links}{image_fallback}  <script data-cognis-runtime="theme-bootstrap">{_STANDALONE_THEME_BOOTSTRAP}</script>
-  <style>{stylesheet}</style>
+  <style>{stylesheet}{math_page.css}</style>
 </head>
 <body class="presentation-{presentation}" data-rich-density="{density}" data-rich-canvas="{canvas}">
   <main class="page">
@@ -781,6 +799,7 @@ def _lazy_block_types(value: Any, found: set[str], depth: int = 0) -> set[str]:
 def render_standalone_shell(
     row: Any,
     *,
+    math_page: rich_math.MathPage = rich_math.EMPTY,
     media_base: str,
     standalone_url: str,
     pdf_url: str,
@@ -817,6 +836,8 @@ def render_standalone_shell(
     )
     payload = rich_payload if isinstance(rich_payload, dict) else {}
     description = _standalone_description(payload, content)
+    from cognis.models.rich_quiz import reader_payload
+
     inert_payload = html.escape(
         json.dumps(
             {
@@ -824,7 +845,7 @@ def render_standalone_shell(
                 "instanceId": str(getattr(row, "deliverable_id", "") or ""),
                 "embeddedDocumentUrl": embedded_document_url,
                 "themeFamily": theme_family,
-                "payload": payload,
+                "payload": reader_payload(payload),
                 "title": title,
             },
             ensure_ascii=False,
@@ -832,7 +853,7 @@ def render_standalone_shell(
         ),
         quote=False,
     )
-    intro, body, _has_toc = _render_document(row)
+    intro, body, _has_toc = _render_document(row, noscript=True, math_page=math_page)
     semantic_fallback = _substitute_emoji(f"{intro}{body}")
     styles = "\n".join(
         f'  <link rel="stylesheet" href="{html.escape(standalone_asset_url(path), quote=True)}">'
@@ -879,7 +900,7 @@ def render_standalone_shell(
     data-markdown-url="{html.escape(markdown_url, quote=True)}"
     data-standalone-url="{html.escape(standalone_url, quote=True)}">{inert_payload}</template>
   <div id="cognis-deliverable-root"></div>
-  <noscript><main class="cognis-noscript"><article>{semantic_fallback}</article></main></noscript>
+  <noscript><style>{math_page.css}</style><main class="cognis-noscript"><article>{semantic_fallback}</article></main></noscript>
   <script type="module" src="{html.escape(script_url, quote=True)}"></script>
 </body>
 </html>"""
@@ -979,25 +1000,32 @@ async def render_pdf_bytes(html_document: str) -> RenderedPdf:
 
     if len(html_document.encode("utf-8")) > PDF_INPUT_MAX_BYTES:
         raise DeliverableRenderError("render_input_too_large")
-    from cognis.rendering.render_worker import RenderWorkerError, run_render_worker
+    from cognis.rendering.render_worker import RenderWorkerError, render_offload, run_render_worker
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + PDF_RENDER_TIMEOUT_SECONDS
     try:
         async with asyncio.timeout_at(deadline):
-            if "block-mermaid" in html_document:
-                html_document = await _embed_mermaid_in_slot(
-                    html_document, time.monotonic() + PDF_RENDER_TIMEOUT_SECONDS
+            if (offload := render_offload()) is not None:
+                # A worker draws the diagrams and the PDF under its own deadline; this
+                # one ends the wait first.
+                content = await offload.render_pdf(
+                    html_document, timeout=PDF_RENDER_TIMEOUT_SECONDS + 5.0
                 )
-            encoded = html_document.encode("utf-8")
-            if len(encoded) > PDF_INPUT_MAX_BYTES:
-                raise DeliverableRenderError("render_input_too_large")
-            try:
-                _, (content,) = await run_render_worker(
-                    "pdf", encoded, timeout=deadline - loop.time(), slot=_PDF_RENDER_SLOT
-                )
-            except RenderWorkerError as exc:
-                raise DeliverableRenderError(f"pdf_render_failed: {exc.category}") from exc
+            else:
+                if "block-mermaid" in html_document:
+                    html_document = await _embed_mermaid_in_slot(
+                        html_document, time.monotonic() + PDF_RENDER_TIMEOUT_SECONDS
+                    )
+                encoded = html_document.encode("utf-8")
+                if len(encoded) > PDF_INPUT_MAX_BYTES:
+                    raise DeliverableRenderError("render_input_too_large")
+                try:
+                    _, (content,) = await run_render_worker(
+                        "pdf", encoded, timeout=deadline - loop.time(), slot=_PDF_RENDER_SLOT
+                    )
+                except RenderWorkerError as exc:
+                    raise DeliverableRenderError(f"pdf_render_failed: {exc.category}") from exc
     except TimeoutError as exc:
         raise DeliverableRenderError("render_timeout") from exc
     except DeliverableRenderError:
@@ -1282,6 +1310,8 @@ def _document_density(metadata: object, blocks: list[dict[str, Any]]) -> str:
 def _render_document(
     row: Any,
     *,
+    math_page: rich_math.MathPage = rich_math.EMPTY,
+    noscript: bool = False,
     media_resolver: MediaResolver | None = None,
     render_target: RenderTarget = "html",
     phone_cards: bool | None = None,
@@ -1296,7 +1326,6 @@ def _render_document(
 
             blocks = rich_export_blocks(payload)
             if isinstance(blocks, list) and blocks:
-                valid_blocks = [block for block in blocks if isinstance(block, dict)]
                 payload_sources = payload.get("sources")
                 sources = (
                     [source for source in payload_sources if isinstance(source, dict)]
@@ -1309,6 +1338,9 @@ def _render_document(
                     render_target=render_target,
                     phone_cards=phone_cards,
                 )
+                context.math_page = math_page
+                # The context's own blocks: its heading ids are keyed by block identity.
+                valid_blocks = [block for block in context.blocks if isinstance(block, dict)]
                 first = valid_blocks[0] if valid_blocks else None
                 if first and str(first.get("type") or "") == "hero":
                     intro = _render_intro(
@@ -1334,6 +1366,26 @@ def _render_document(
                 )
                 toc = _render_toc(context) if context.show_toc else ""
                 bibliography = _render_bibliography(context)
+                if context.quiz_questions:
+                    cs = context.language == "cs"
+                    if noscript:
+                        note = "Řešení najdete v PDF." if cs else "See the PDF for the answer key."
+                        bibliography += f"<p>{note}</p>"
+                    else:
+                        label = "Řešení" if cs else "Answer key"
+                        answers = ""
+                        for question in context.quiz_questions:
+                            answer = quiz_answer(question, context.language)
+                            value = (
+                                math_page.prose(answer, context.language)
+                                if question.get("math")
+                                else html.escape(answer)
+                            )
+                            answers += f"<li>{value}</li>"
+                        bibliography += (
+                            '<section style="break-before:page;overflow-wrap:anywhere">'
+                            f"<h2>{label}</h2><ol>{answers}</ol></section>"
+                        )
                 return (
                     intro,
                     f'<div class="document-layout">{toc}'
@@ -1363,6 +1415,17 @@ def _render_intro(
     badge_html = _render_badges(badges)
     viewer_identity_html = _render_viewer_identity(meta.get("viewer_identity"), context)
     subtitle_html = f'<p class="subtitle">{html.escape(subtitle)}</p>' if subtitle else ""
+    if meta.get("pulse_version") == 3 and meta.get("edition_at"):
+        from babel.dates import format_datetime
+
+        stamp = datetime.fromisoformat(meta["edition_at"])
+        cs = _document_locale(context).startswith("cs")
+        date = format_datetime(
+            stamp,
+            "EEEE d. MMMM · HH:mm" if cs else "EEEE d MMM · HH:mm",
+            locale="cs" if cs else "en",
+        )
+        subtitle_html = f'<p class="subtitle">{html.escape(date)}</p>' + subtitle_html
     eyebrow_html = f'<p class="eyebrow">{html.escape(eyebrow)}</p>' if eyebrow else ""
     # Only an `aside` image sits in the intro, beside the title; the lead hero has never printed
     # its other placements, and those documents keep their output.
@@ -1420,7 +1483,14 @@ def _render_block_content(
         heading = _with_section_link(heading, block.get("link"))
     if block_type == "markdown":
         if context:
-            markdown_html = _markdown_with_publication_heading(content, block, context)
+            if block.get("math") is True:
+                markdown_html = context.math_page.prose(
+                    content,
+                    context.language,
+                    lambda text: _markdown_with_publication_heading(text, block, context),
+                )
+            else:
+                markdown_html = _markdown_with_publication_heading(content, block, context)
             if not title:
                 heading = ""
         else:
@@ -1475,6 +1545,16 @@ def _render_block_content(
             sources=available_sources,
             child_html=child_html,
             context=context,
+        )
+    if block_type == "action_history":
+        note = _localized(
+            context,
+            "Your recent actions are listed in the live document.",
+            "Tvé poslední akce jsou v živém dokumentu.",
+        )
+        return (
+            f'<section class="block block-action-history">{_eyebrow(block)}{heading}'
+            f'<p class="action-note">{html.escape(note)}</p></section>'
         )
     if block_type == "actions":
         definitions = context.actions if context else {}
@@ -1551,6 +1631,16 @@ def _render_block_content(
         tone_class = f" tone-{tone}" if tone in _METRIC_TONES else ""
         # Colour is never the only signal: an icon with the tone's localized name marks it.
         tone_html = _tone_marker(tone, _document_locale(context)) if tone in _METRIC_TONES else ""
+        symbol = icon_symbol(block.get("icon"))
+        icon_html = ""
+        if symbol:
+            name = _text(block, "icon_label")
+            spoken = (
+                f'role="img" aria-label="{html.escape(name)}"' if name else 'aria-hidden="true"'
+            )
+            icon_html = (
+                f'<span class="layout-tile{tone_class}" {spoken}>{html.escape(symbol)}</span>'
+            )
         delta = _scalar_text(block.get("delta")) or _scalar_text(block.get("trend"))
         description = _text(block, "description") or _text(block, "summary") or _text(block, "dek")
         unit_html = f'<span class="metric-unit">{html.escape(unit)}</span>' if unit else ""
@@ -1565,7 +1655,8 @@ def _render_block_content(
         progress_html = _render_progress(block.get("progress"), class_name="metric-progress")
         return (
             f'<section class="block block-metric{tone_class}">'
-            f'<p class="metric-label">{html.escape(label)}{tone_html}</p>'
+            f'<p class="metric-label{" has-icon" if icon_html else ""}">'
+            f"{icon_html}{html.escape(label)}{tone_html}</p>"
             f'<p class="metric-value">{html.escape(value)}{suffix_html}{unit_html}</p>'
             f"{delta_html}{sparkline_html}{progress_html}{description_html}{child_html}</section>"
         )
@@ -1627,12 +1718,16 @@ def _render_block_content(
         variant = _class_token(block.get("variant"), fallback="timeline")
         return (
             f'<section class="block block-day-agenda" data-variant="{variant}">'
-            f"{heading}{_render_day_agenda(block)}{child_html}</section>"
+            f"{heading}{_render_day_agenda(block, _document_locale(context).startswith('cs'))}{child_html}</section>"
         )
     if block_type in {"incident_timeline", "checklist", "incident_checklist"}:
         return _render_incident(block, child_html=child_html, heading=heading)
     if block_type in {"source_list"}:
-        if context and context.presentation == "pulse" and context.citation_numbers:
+        if (
+            context
+            and (context.presentation == "pulse" or context.metadata.get("edition_at"))
+            and context.citation_numbers
+        ):
             return ""
         source_key = next(
             (key for key in ("sources", "source_ids", "citations") if key in block),
@@ -1660,13 +1755,14 @@ def _render_block_content(
             f"{heading}{_render_product_comparison(block, context=context)}{child_html}</section>"
         )
     if block_type in {"select", "date_range", "toggle", "search", "segmented"}:
-        return (
-            f'<section class="block block-filter">{heading}'
-            f"<p>{html.escape(_scalar_text(block.get('value', block.get('param'))))}</p></section>"
-        )
+        shown = _filter_value_text(block, context)
+        if not shown:
+            # A control with nothing chosen has nothing to print; the live view shows the field.
+            return ""
+        return f'<section class="block block-filter">{heading}<p>{html.escape(shown)}</p></section>'
     if block_type in {"table", "data_table"}:
         if block_type == "data_table":
-            if block.get("hide_when_empty") is True and _data_table_is_empty(block):
+            if _data_table_is_hidden(block):
                 return ""
             heading = _data_table_heading(
                 block, heading, rows=block.get("rows") or block.get("data")
@@ -1711,6 +1807,29 @@ def _render_block_content(
         )
     if block_type == "video":
         return _render_video(block, heading=heading, context=context)
+    if block_type == "model":
+        from cognis.rendering.rich_native import model_frames
+
+        frames = model_frames(block, context.language if context else None)
+        alternative = "".join(
+            f"<p>{html.escape(block[field])}</p>"
+            for field in ("description", "change_description")
+            if block.get(field)
+        )
+        return f'<section class="block block-model">{heading}{alternative}{frames}</section>'
+    if block_type == "quiz" and context:
+        start = len(context.quiz_questions) + 1
+        items = []
+        for question in block["questions"]:
+            context.quiz_questions.append({**question, "math": block.get("math") is True})
+            lines = "<br>".join(
+                context.math_page.prose(line, context.language)
+                if block.get("math") is True
+                else html.escape(line)
+                for line in quiz_lines(question, context.language)
+            )
+            items.append(f'<li style="break-inside:avoid">{lines}<br>________________</li>')
+        return f'<section class="block block-quiz">{heading}<ol start="{start}">{"".join(items)}</ol></section>'
     if block_type == "step_timer":
         return _render_step_timer(block, heading=heading, context=context)
     if block_type == "divider":
@@ -2001,6 +2120,25 @@ def _explicit_columns_style(block: dict[str, Any]) -> str:
     return f' style="grid-template-columns: repeat({columns}, minmax(0, 1fr))"'
 
 
+def _news_byline(block: dict[str, Any], cs: bool) -> str:
+    parts = [_text(block, "outlet")]
+    if block.get("published_at") and block.get("edition_at"):
+        start = datetime.fromisoformat(block["published_at"])
+        end = datetime.fromisoformat(block["edition_at"])
+        minutes = int((end - start).total_seconds() // 60)
+        age = (
+            f"{minutes} min"
+            if minutes < 60
+            else f"{minutes // 60} h"
+            if minutes < 1440
+            else f"{minutes // 1440} d"
+        )
+        parts.append(f"před {age}" if cs else f"{age} ago")
+    if block.get("topic"):
+        parts.append(_text(block, "topic"))
+    return html.escape(" · ".join(parts))
+
+
 def _render_card(
     block: dict[str, Any],
     *,
@@ -2050,6 +2188,13 @@ def _render_card(
         context=context,
         placement_override="top" if variant == "visual" else None,
     )
+    if block_type == "card" and variant == "news":
+        style = "row" if block.get("compact") else "lead" if block.get("lead") else "secondary"
+        line = _news_byline(block, _document_locale(context).startswith("cs"))
+        return (
+            f'<article class="block block-card story {style}">{media_html}'
+            f"<div><small>{line}</small>{heading}<p>{html.escape(content)}</p></div></article>"
+        )
     if block_type == "callout" and variant == "focus":
         return _render_focus_callout(
             block,
@@ -2216,6 +2361,12 @@ def _positive_dimension(value: Any) -> int | None:
     except (TypeError, ValueError):
         return None
     return dimension if 0 < dimension <= 10000 else None
+
+
+# Blocks whose title names no section of the document, so the contents leave them out.
+_NOT_SECTIONS = frozenset(
+    {"hero", "divider", "select", "date_range", "toggle", "search", "segmented"}
+)
 
 
 def _block_title(block: dict[str, Any]) -> str:
@@ -2928,7 +3079,9 @@ def _render_incident(block: dict[str, Any], *, child_html: str, heading: str) ->
             if _scalar_text(item.get(key))
         ]
         checklist_items.append(
-            f'<li><span class="checkmark">{"✓" if done else "○"}</span> {html.escape(title)}'
+            f'<li><span class="checkmark" role="checkbox" aria-disabled="true" '
+            f'aria-label="{html.escape(title)}" aria-checked="{str(done).lower()}">'
+            f"{'✓' if done else '○'}</span> {html.escape(title)}"
             f"{f'<small>{html.escape(" · ".join(metadata))}</small>' if metadata else ''}</li>"
         )
     pills = [
@@ -3059,11 +3212,11 @@ def _render_figure(
     )
     if source_html:
         source_line = (
-            '<p class="figure-source">Source: '
+            f'<p class="figure-source">{"Zdroj" if _document_locale(context).startswith("cs") else "Source"}: '
             f"{source_html}{f' · {html.escape(timestamp)}' if timestamp else ''}</p>"
         )
     elif timestamp:
-        source_line = f'<p class="figure-source">Updated: {html.escape(timestamp)}</p>'
+        source_line = f'<p class="figure-source">{"Aktualizováno" if _document_locale(context).startswith("cs") else "Updated"}: {html.escape(timestamp)}</p>'
     else:
         source_line = ""
     return (
@@ -3559,7 +3712,7 @@ def _render_empty_state(empty: object, context: PublicationContext | None) -> st
     spec = empty if isinstance(empty, dict) else {}
     title, body = _text(spec, "title"), _text(spec, "body")
     if not title and not body:
-        title = "Nothing here yet"
+        title = _localized(context, "Nothing here yet", "Zatím tu nic není")
     note = _action_note(spec["run"], context) if "run" in spec else ""
     return (
         '<div class="empty-state" role="status">'
@@ -3580,6 +3733,12 @@ def _render_focus_callout(
 ) -> str:
     """The single "what needs me" strip: an icon tile, a title, one line and its action."""
 
+    if block.get("deadline"):
+        label = "Rozhodnout do" if _document_locale(context).startswith("cs") else "Decision by"
+        heading = (
+            f'<strong class="deadline">{label} <time>{html.escape(_text(block, "deadline"))}</time></strong>'
+            + heading
+        )
     named = _class_token(block.get("tone"), fallback="info")
     tone = TONE_ALIASES.get(named, named)
     tone = tone if tone in _METRIC_TONES else "info"
@@ -3595,6 +3754,13 @@ def _render_focus_callout(
         if icon
         else f'<span class="focus-tile">{_tone_marker(tone, locale)}</span>'
     )
+    if block.get("deadline") and not icon:
+        tile = (
+            '<span class="focus-tile"><svg aria-hidden="true" width="22" height="22" '
+            'viewBox="0 0 24 24" fill="none" stroke="#146598" stroke-width="2" '
+            'stroke-linecap="round"><circle cx="12" cy="12" r="10"/>'
+            f'<path d="M12 6v6l4 2"/></svg>{spoken_html}</span>'
+        )
     note = _action_note(block["run"], context) if "run" in block else ""
     return (
         f'<section class="block block-callout card-variant-focus tone-{tone}">'
@@ -3834,6 +4000,39 @@ def _data_table_is_empty(block: dict[str, Any]) -> bool:
     )
 
 
+def _data_table_is_hidden(block: dict[str, Any]) -> bool:
+    """Whether an empty data_table prints nothing at all.
+
+    The author asks for it with `hide_when_empty`. An empty items list with quick capture and no
+    `empty` text is the capture box in the viewer, which an export does not have.
+    """
+
+    if not _data_table_is_empty(block):
+        return False
+    item = block.get("item")
+    return block.get("hide_when_empty") is True or (
+        block.get("layout") == "items"
+        and isinstance(item, dict)
+        and bool(item.get("capture"))
+        and not block.get("empty")
+    )
+
+
+def _localized(context: PublicationContext | None, english: str, czech: str) -> str:
+    """Fixed export wording in the document language (from its number format locale)."""
+
+    return czech if _document_locale(context).startswith("cs") else english
+
+
+def _filter_value_text(block: dict[str, Any], context: PublicationContext | None) -> str:
+    return control_value_text(
+        str(block.get("type")),
+        block.get("value"),
+        timezone=context.timezone if context else "UTC",
+        locale=_document_locale(context),
+    )
+
+
 def _kind_tile(icon: object, hue: object, label: str = "") -> str:
     """The kind mark of a list heading or row: a named icon in a theme hue, as the viewer's tile."""
 
@@ -3862,6 +4061,82 @@ def _data_table_heading(block: dict[str, Any], heading: str, *, rows: object) ->
     return f'<div class="table-heading">{tile}{heading}{count}</div>'
 
 
+def _brief_conditions(raw: str, cs: bool) -> str:
+    try:
+        facts = json.loads(raw)
+    except ValueError:
+        return ""
+    if not isinstance(facts, dict):
+        return ""
+
+    def number(value: float) -> str:
+        formatted = f"{value:,.2f}"
+        return formatted.replace(",", " ").replace(".", ",") if cs else formatted
+
+    names = {
+        "^GSPC": "S&P 500",
+        "^IXIC": "Nasdaq",
+        "^DJI": "Dow Jones",
+        "^STOXX50E": "Euro Stoxx 50",
+    }
+    parts = []
+    for symbol, fact in facts.items():
+        if not isinstance(fact, dict):
+            continue
+        if symbol == "weather":
+            for key, unit in (("celsius", "°C"), ("rain_mm", "mm")):
+                if isinstance(fact.get(key), int | float):
+                    parts.append(f"{number(fact[key])} {unit}")
+        elif isinstance(fact.get("value"), int | float):
+            parts.append(f"{names.get(symbol, symbol)} {number(fact['value'])}")
+    return " · ".join(parts)
+
+
+def _brief_line(row: dict[str, Any], cs: bool) -> str:
+    fields = []
+    for key in (
+        "heading",
+        "section_heading",
+        "bucket",
+        "label",
+        "amount",
+        "stamp",
+        "decision",
+        "deadline",
+        "outcome",
+        "recap",
+        "reflection",
+        "notice",
+        "facts",
+        "start",
+        "topic",
+        "outlet",
+        "title",
+        "description",
+        "consequence",
+        "item",
+        "who",
+    ):
+        value = _scalar_text(row.get(key))
+        if not value:
+            continue
+        if key == "facts":
+            value = _brief_conditions(value, cs)
+        elif key in ("start", "stamp", "deadline") and "T" in value:
+            try:
+                dt = datetime.fromisoformat(value)
+                if dt.tzinfo and row.get("zone"):
+                    dt = dt.astimezone(ZoneInfo(str(row["zone"])))
+                value = dt.strftime("%-d. %-m. %H:%M" if cs else "%d %b %H:%M")
+            except (ValueError, ZoneInfoNotFoundError):
+                pass
+        elif key == "decision":
+            value = f"{row.get('focus') or ('Rozhodnutí' if cs else 'Decision')}: {value}"
+        if value:
+            fields.append(html.escape(value))
+    return "<p>" + " · ".join(fields) + "</p>"
+
+
 def _render_data_table(
     block: dict[str, Any], *, number: int | None, context: PublicationContext | None
 ) -> str:
@@ -3875,6 +4150,21 @@ def _render_data_table(
     if _data_table_is_empty(block):
         return _render_empty_state(block.get("empty"), context)
     layout = block.get("layout")
+    if layout == "items" and isinstance(rows, list) and isinstance(block.get("item"), dict):
+        return _render_item_list(block["item"], rows, context)
+    if (
+        isinstance(rows, list)
+        and all(isinstance(row, dict) for row in rows)
+        and (
+            layout in ("news", "day_agenda", "decision")
+            or (
+                layout == "list"
+                and all("item" in row and ("fold_after" in row or "delta" in row) for row in rows)
+            )
+        )
+    ):
+        cs = _document_locale(context).startswith("cs")
+        return "".join(_brief_line(row, cs) for row in rows)
     table = _render_table(block, number=number, context=context)
     # A PDF is never a phone: it keeps the table, so its images are embedded once.
     phone_default = (
@@ -3897,6 +4187,61 @@ def _render_data_table(
     return (
         f'<div class="table-phone-cards">{table}<div class="table-cards-phone">{cards}</div></div>'
     )
+
+
+def _item_due_text(value: Any, zone: str) -> str:
+    """A due cell as the document zone's date and time; other text as written."""
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    text = value.strip()
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return text
+    if len(text) == 10:
+        return parsed.strftime("%Y-%m-%d")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    # The document timezone is validated on write.
+    return parsed.astimezone(ZoneInfo(zone)).strftime("%Y-%m-%d %H:%M")
+
+
+def _render_item_list(
+    item: dict[str, Any], rows: list[Any], context: PublicationContext | None
+) -> str:
+    """`layout: "items"` outside the live viewer: a plain list of titles and their facts."""
+    zone = context.timezone if context else "UTC"
+    kinds: dict[str, Any] = item["kinds"] if isinstance(item.get("kinds"), dict) else {}
+    source: dict[str, Any] = item["source"] if isinstance(item.get("source"), dict) else {}
+
+    def cell(row: dict[str, Any], key: Any) -> str:
+        value = row.get(key) if isinstance(key, str) else None
+        return str(value).strip() if isinstance(value, str | int | float) else ""
+
+    entries = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        facts = []
+        kind = cell(row, item.get("kind_column"))
+        if kind:
+            declared = kinds.get(kind)
+            label = declared.get("label") if isinstance(declared, dict) else None
+            facts.append(html.escape(str(label or kind)))
+        due_column = item.get("due_column")
+        due = _item_due_text(row.get(due_column), zone) if isinstance(due_column, str) else ""
+        if due:
+            facts.append(f"<time>{html.escape(due)}</time>")
+        label = cell(row, source.get("label_column"))
+        url = cell(row, source.get("url_column"))
+        if url.lower().startswith(("https://", "http://")):
+            facts.append(f'<a href="{html.escape(url)}">{html.escape(label or url)}</a>')
+        elif label:
+            facts.append(html.escape(label))
+        meta = f'<span class="rich-item-meta">{" · ".join(facts)}</span>' if facts else ""
+        title = html.escape(cell(row, item.get("title_column")))
+        entries.append(f'<li><span class="rich-item-title">{title}</span>{meta}</li>')
+    return f'<ul class="rich-item-list">{"".join(entries)}</ul>'
 
 
 def _render_table(
@@ -4153,7 +4498,7 @@ def _render_timeline(block: dict[str, Any], locale: str) -> str:
     return f"<ol>{''.join(rendered)}</ol>" if rendered else ""
 
 
-def _render_day_agenda(block: dict[str, Any]) -> str:
+def _render_day_agenda(block: dict[str, Any], cs: bool = False) -> str:
     raw_items = block.get("items") if "items" in block else block.get("events")
     if not isinstance(raw_items, list):
         raw_items = []
@@ -4258,7 +4603,7 @@ def _render_day_agenda(block: dict[str, Any]) -> str:
         )
         timed.append(
             f'<li class="{classes.strip()}"><div class="agenda-time">{marker}</div><div>'
-            f"{'<small>Current</small>' if current and next_index == index else '<small>Next</small>' if next_index == index else ''}"
+            f"{('<small>Nyní</small>' if cs else '<small>Current</small>') if current and next_index == index else ('<small>Následuje</small>' if cs else '<small>Next</small>') if next_index == index else ''}"
             f"<strong>{html.escape(title)}</strong>"
             f"{f'<span class="agenda-location"> · {html.escape(location)}</span>' if location else ''}"
             f"{f'<p>{html.escape(description)}</p>' if description else ''}</div></li>"
@@ -4293,7 +4638,7 @@ def _render_day_agenda(block: dict[str, Any]) -> str:
         else _text(block, "freshness")
     )
     all_day_html = (
-        f'<div class="agenda-all-day"><strong>All day</strong>{"".join(all_day)}</div>'
+        f'<div class="agenda-all-day"><strong>{"Celý den" if cs else "All day"}</strong>{"".join(all_day)}</div>'
         if all_day
         else ""
     )
@@ -4326,7 +4671,7 @@ def _render_day_agenda(block: dict[str, Any]) -> str:
             + timeline_html
         )
         + (
-            f'<div class="agenda-tasks"><strong>Tasks · {len(tasks)}</strong><ul>{"".join(task_items)}</ul></div>'
+            f'<div class="agenda-tasks"><strong>{"Úkoly" if cs else "Tasks"} · {len(tasks)}</strong><ul>{"".join(task_items)}</ul></div>'
             if task_items
             else ""
         )
@@ -4446,10 +4791,12 @@ def _render_chart(block: dict[str, Any], context: PublicationContext | None = No
         if source_url
         else source_text
     )
+    cs = _document_locale(context).startswith("cs")
+    source_label, update_label = ("Zdroj", "Aktualizováno") if cs else ("Source", "Updated")
     source_line = (
         '<p class="data-source">'
-        f"{f'Source: {source_html}' if source_html else ''}"
-        f"{f' · Updated: {html.escape(timestamp)}' if timestamp else ''}</p>"
+        f"{f'{source_label}: {source_html}' if source_html else ''}"
+        f"{f' · {update_label}: {html.escape(timestamp)}' if timestamp else ''}</p>"
         if source_html or timestamp
         else ""
     )
@@ -4457,7 +4804,16 @@ def _render_chart(block: dict[str, Any], context: PublicationContext | None = No
         headers, rows = chart_rows(model, _block_title(block) or None)
         # Explicit labels: bare string columns would be title-cased like identifiers.
         columns = [{"key": f"c{index}", "label": label} for index, label in enumerate(headers)]
-        table = _render_table({"columns": columns, "rows": rows, "caption": "Chart data"})
+        table = _render_table(
+            {"columns": columns, "rows": rows, "caption": "Data grafu" if cs else "Chart data"}
+        )
+        if (
+            context
+            and context.render_target == "pdf"
+            and _text(block, "description")
+            and model.description
+        ):
+            table = ""
         accessible = html.escape(model.description)
         description_id = (
             "chart-description-"
@@ -4887,7 +5243,8 @@ h1 { max-width: 48rem; margin: 0; font-family: inherit; font-size: var(--rich-fs
 .block-metric { display: inline-block; min-width: 10rem; margin-right: 1rem; border-radius: var(--rich-radius-md); background: var(--surface-raised); box-shadow: 0 1px 2px var(--shadow), 0 6px 18px -8px var(--shadow); padding: .9rem 1.1rem; vertical-align: top; }
 .block-grid > .block-metric, .block-columns > .block-metric { margin-right: 0; }
 .metric-label { display: flex; align-items: center; gap: .5rem; margin: 0; color: var(--muted); font-size: var(--rich-fs-label); font-weight: var(--rich-fw-label); }
-.metric-label::before { content: ""; flex: none; width: .5rem; height: .5rem; border-radius: 50%; background: var(--subtle); }
+.metric-label:not(.has-icon)::before { content: ""; flex: none; width: .5rem; height: .5rem; border-radius: 50%; background: var(--subtle); }
+.metric-label .layout-tile { width: 1.7rem; height: 1.7rem; font-size: 1.1rem; line-height: 1; }
 .block-metric.tone-positive .metric-label::before { background: var(--positive); }
 .block-metric.tone-warning .metric-label::before { background: var(--warning); }
 .block-metric.tone-critical .metric-label::before { background: var(--danger); }
@@ -4940,6 +5297,11 @@ tfoot td { border-top: 2px solid var(--strong-line); font-weight: var(--rich-fw-
 :is(.table-badge-pill, .layout-tile, .block-callout.card-variant-focus).tone-info { --tone-fg: var(--accent); --tone-bg: color-mix(in srgb, var(--accent) 12%, var(--surface-raised)); }
 .table-cards, .table-list { margin: 0; padding: 0; list-style: none; }
 .table-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr)); gap: var(--rich-space-4); }
+.rich-item-list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: var(--rich-radius-sm-plus); background: var(--surface-raised); }
+.rich-item-list li { display: flex; flex-direction: column; gap: .15rem; padding: .7rem 1rem; border-top: 1px solid var(--rich-line); }
+.rich-item-list li:first-child { border-top: 0; }
+.rich-item-title { font-weight: 550; }
+.rich-item-meta { color: var(--rich-muted); font-size: var(--rich-fs-sm); }
 .table-card, .table-list, .empty-state { border: 1px solid var(--line); border-radius: var(--rich-radius-sm-plus); background: var(--surface-raised); box-shadow: 0 1px 3px var(--shadow); }
 .table-card { overflow: hidden; break-inside: avoid; }
 .table-card-cover { position: relative; aspect-ratio: 16 / 8.5; background: var(--soft); }
@@ -5183,6 +5545,16 @@ img, svg { max-width: 100%; height: auto; }
    Print spans the known track count: WeasyPrint lays out `1 / -1` items as empty. */
 /* On screen the preamble's children stay grid items, as before it existed. */
 @media screen { .grid-preamble { display: contents; } }
+.story { overflow-wrap:anywhere; }
+.story small { font-size:.875rem; font-weight:550; }
+.story :is(h2,h3,h4) { text-wrap:balance; margin:.4rem 0; font-size:1.4rem; }
+.story.lead :is(h2,h3,h4) { font-size:1.85rem; }
+.story.row, .block-timeline { max-width:48rem; }
+.deadline { display:block; font-size:1.2em; }
+.deadline time { color:var(--tone-fg); font-size:1.45em; font-weight:700; }
+@media screen and (min-width:701px) {
+  .story.lead:has(.card-media) { display:grid; grid-template-columns:42% 1fr; gap:1.5rem; align-items:center; }
+}
 @media print {
   .grid-preamble > :last-child { margin-bottom: 0; }
   [data-print-tracks="2"] > .grid-preamble { grid-column: 1 / span 2; }
@@ -5282,6 +5654,8 @@ img, svg { max-width: 100%; height: auto; }
   .document-header { margin-bottom: 5mm; padding: 0 0 4mm; border-bottom: .5pt solid #d8dee7; }
   .document-header nav, .action { display: none; }
   h1 { font-family: inherit; font-size: 25pt; line-height: 1.04; }
+  .presentation-pulse { background:white; }
+  .document-header { display:block; }
   .presentation-pulse h1 { font-family: "DejaVu Serif", Georgia, serif; }
   .subtitle { color: #333; font-size: 10.5pt; }
   .eyebrow, .badges span { color: #333; }
@@ -5309,7 +5683,7 @@ img, svg { max-width: 100%; height: auto; }
   details.accordion-item summary { list-style: none; }
   details.accordion-item summary { margin-bottom: 1.5mm; }
   .presentation-pulse .accordion-item { margin-top: 1mm; padding: 1mm 0 2mm; break-inside: auto; }
-  .presentation-pulse .accordion-item .block-card { min-height: 0; padding: 2mm 0; background: transparent; box-shadow: none; break-inside: auto; }
+  .presentation-pulse .accordion-item .block-card { min-height: 0; padding: 2mm 0; background: transparent; box-shadow: none; break-inside: avoid; }
   .chart-data > * { display: block !important; }
   .chart-visual { break-inside: avoid; background: #f7f7f7; }
   .chart-gridline { stroke: #bbb; }
@@ -5336,6 +5710,8 @@ img, svg { max-width: 100%; height: auto; }
   thead { display: table-header-group; }
   tfoot { display: table-footer-group; }
   tr { break-inside: avoid; page-break-inside: avoid; }
+  .rich-item-list li { break-inside: avoid; }
+  .table-heading { break-after: avoid; }
   caption, figcaption { break-before: avoid; }
   .bibliography li { break-inside: avoid; font-size: 7.7pt; }
   .bibliography-dedicated { break-before: page; page-break-before: always; }
@@ -5379,6 +5755,8 @@ img, svg { max-width: 100%; height: auto; }
   a[href^="http"]::after { content: ""; }
   .presentation-pulse .document-header { margin-bottom: 4mm; padding-bottom: 3mm; }
   .presentation-pulse .document-header h1 { font-size: 22pt; }
+  .presentation-pulse .block-day-agenda:first-child,
+  .presentation-pulse .block-day-agenda:first-child > h2 { border-top: 0; padding-top: 0; }
   .presentation-pulse { font-size: 8.5pt; }
   .presentation-pulse p, .presentation-pulse li { line-height: 1.4; }
   .presentation-pulse .block-columns { grid-template-columns: minmax(0, 1.55fr) minmax(42mm, .8fr); gap: 5mm; }
@@ -5395,13 +5773,24 @@ img, svg { max-width: 100%; height: auto; }
   /* Charts take the whole row; a 4-up cell would shrink their text (_child_widths). */
   .presentation-pulse .dashboard-blocks > :is(.block-chart, .block-presentation-chart) { grid-column: 1 / span 4; }
   .presentation-pulse .dashboard-blocks > .block-metric { display: block; min-width: 0; width: auto; margin: 0; padding: 2mm 2.5mm; }
-  .presentation-pulse .dashboard-blocks .metric-label, .presentation-pulse .dashboard-blocks .metric-value { display: block; }
+  .presentation-pulse .dashboard-blocks .metric-value { display: block; }
   .presentation-pulse .dashboard-blocks .metric-value { overflow-wrap: normal; word-break: normal; }
   .presentation-pulse .block { margin-bottom: 2mm; }
   .presentation-pulse .block > h2, .presentation-pulse .block > .grid-preamble > h2 { font-size: 12.5pt; }
   .presentation-pulse .block-figure, .presentation-pulse .block-chart, .presentation-pulse .block-metric { break-inside: avoid; }
   .presentation-pulse .card-media img { width: 100%; height: auto; max-height: 32mm; aspect-ratio: 16 / 9; object-fit: cover; }
-  .presentation-pulse .block-chart { break-inside: auto; }
+  .presentation-pulse .block-chart, .block-card.story { break-inside: avoid; }
+  .block-card_grid:has(.story) { display:block; }
+  .block-card.story { display:block; overflow:visible; margin:0 0 4mm; }
+  .block-card.story .card-media { margin:0 0 2mm; width:100%; }
+  .block-card.story .card-media img { width:100%; height:52mm; object-fit:cover; }
+  .block-card.story.secondary:has(.card-media) { display:flex; align-items:flex-start; }
+  .block-card.story.secondary .card-media { flex:none; width:45mm; margin:0 4mm 0 0; }
+  .block-card.story.secondary .card-media img { height:30mm; }
+  .block-card.story.secondary > div:last-child { min-width:0; flex:1; }
+  .block-card.story :is(h2,h3,h4) { font-size:13pt; }
+  .story small { font-size:9pt; }
+  .block, .block a, .bibliography a { overflow-wrap:anywhere; }
   /* Print charts are drawn at their column's pixel size (_render_chart); a tight
      height clamp would scale their axis text down again. The page-height cap only
      shrinks charts taller than a page, such as progress charts with many rows. */

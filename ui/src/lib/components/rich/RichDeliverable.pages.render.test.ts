@@ -80,6 +80,32 @@ it.each(['standalone', 'embedded'] as const)('deep-links %s pages and scopes syn
   expect(await screen.findByText('250')).toBeVisible();
 });
 
+it.each([true, false])('offers to save a moved day as the default only when the day is not navigation (transient=%s)', async (transient) => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    deliverable_id: id, params: { day: ['2026-12-14T00:00:00+01:00', '2026-12-15T00:00:00+01:00'] },
+    options: {}, invalid_params: [], source_vector: {},
+    default_params: { day: ['2026-12-15T00:00:00+01:00', '2026-12-16T00:00:00+01:00'] },
+    evaluated_at: '2026-12-15T09:00:00Z',
+    blocks: { '$.pages[0].blocks[1]': { status: 'fresh', fields: { value: 3 } } },
+  }, { headers: { 'X-Rich-Can-Edit': 'true' } })));
+  render(RichDeliverable, { props: { instanceId: id, surface: 'standalone', payload: {
+    title: 'Day',
+    data_sources: { state: { artifact: 'art_' + 'b'.repeat(32) } },
+    params: { day: { type: 'date_range', default: 'today', max_span_days: 1, ...(transient ? { transient } : {}) } },
+    pages: [{ id: 'overview', title: 'Overview', blocks: [
+      { type: 'date_range', param: 'day', title: 'Day' },
+      { type: 'metric', label: 'Items', value: { query: 'SELECT 3 AS value' } },
+    ] }],
+  } } });
+  expect(await screen.findByText('3')).toBeVisible();
+  if (transient) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(screen.queryByRole('button', { name: 'Save filters as defaults' })).toBeNull();
+  } else {
+    expect(await screen.findByRole('button', { name: 'Save filters as defaults' })).toBeVisible();
+  }
+});
+
 it('tabs expose one panel with keyboard navigation and retain the choice across page changes', async () => {
   render(RichDeliverable, { props: { instanceId: id, surface: 'standalone', payload: {
     title: 'Alternatives', pages: [
@@ -166,6 +192,24 @@ it('a title line keeps the link reference definitions of its Markdown block', as
   expect(within(header).getByRole('link', { name: 'Setup guide' })).toHaveAttribute('href', 'https://example.com/setup');
 });
 
+it.each([false, true])('resolves a conditional deep link with readiness %s', async ready => {
+  history.replaceState(null, '', '#evening');
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    deliverable_id: id, params: {}, options: {}, invalid_params: [], source_vector: {},
+    page_visibility: { evening: ready }, blocks: {}, evaluated_at: '2026-11-26T00:00:00Z',
+  })));
+  render(RichDeliverable, { props: { instanceId: id, surface: 'standalone', standaloneUrl: '/view', payload: {
+    title: 'Ledger', data_sources: payload.data_sources, pages: [
+      { id: 'overview', title: 'Overview', blocks: [{ type: 'markdown', content: 'Morning edition' }] },
+      { id: 'evening', title: 'Evening', when: { query: 'SELECT ready AS value FROM state' },
+        blocks: [{ type: 'markdown', content: 'Evening edition' }] },
+    ],
+  } } });
+  expect(await screen.findByText(ready ? 'Evening edition' : 'Morning edition')).toBeVisible();
+  expect(await screen.findByRole('tab', { name: ready ? 'Evening' : 'Overview', selected: true })).toBeVisible();
+  expect(screen.queryAllByRole('tab', { name: 'Evening' })).toHaveLength(ready ? 1 : 0);
+});
+
 it('evaluates only the shown page, reuses loaded pages and reloads them after a filter change', async () => {
   const requested: string[] = [];
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
@@ -186,7 +230,8 @@ it('evaluates only the shown page, reuses loaded pages and reloads them after a 
     data_sources: payload.data_sources,
     params: { rated: { type: 'boolean', default: false } },
     pages: [
-      { id: 'overview', title: 'Overview', blocks: [{ type: 'metric', label: 'Total', value: { query: 'SELECT 1 AS value FROM state' } }] },
+      // The overview reads the filter too, so it is evaluated again for a new value.
+      { id: 'overview', title: 'Overview', blocks: [{ type: 'metric', label: 'Total', value: { query: 'SELECT 1 AS value FROM state WHERE $rated OR true' } }] },
       { id: 'detail', title: 'Detail', blocks: [
         { type: 'toggle', title: 'Rated only', param: 'rated' },
         { type: 'metric', label: 'Rated', value: { query: 'SELECT 2 AS value FROM state' } },
@@ -202,7 +247,8 @@ it('evaluates only the shown page, reuses loaded pages and reloads them after a 
   expect(await screen.findByText('100')).toBeVisible();
   expect(requested).toEqual(['overview:false', 'detail:false']);
 
-  // A filter is document-wide: it reloads the shown page now and the other page when shown.
+  // A filter reloads the shown page now and another page that reads it when shown
+  // (a page that does not read it keeps its data, 6aebb85c7).
   await fireEvent.click(screen.getByRole('tab', { name: 'Detail' }));
   await fireEvent.click(within(await screen.findByRole('group', { name: 'Rated only' })).getByRole('button', { name: 'Off' }));
   expect(await screen.findByText('20')).toBeVisible();
