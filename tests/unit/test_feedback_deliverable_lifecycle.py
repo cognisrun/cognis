@@ -13,6 +13,7 @@ from cognis.core.feedback.submissions import DispatchCommand
 from cognis.core.library import item
 from cognis.models import feedback as dto
 from cognis.models.deliverable import DeliverableStatus
+from cognis.providers.map_tiles import MapTileService
 from cognis.store.models import DeliverableRow, StepRun, Task
 from cognis.store.queries import (
     create_deliverable,
@@ -323,6 +324,98 @@ async def test_public_comment_link_follows_live_head_and_fails_closed(
             denied = await client.get(f"/api/v1/public/feedback{path}", headers=headers)
             assert denied.status_code == 404
             assert denied.json()["detail"]["code"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_comment_link_reader_loads_document_images_and_map_tiles(harness: Harness) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+
+    h = harness
+    image = BytesIO()
+    Image.new("RGB", (4, 3), color="white").save(image, format="PNG")
+    picture = await h.source(image.getvalue(), "image/png", "photo.png")
+    unrelated = await h.source(image.getvalue(), "image/png", "other.png")
+    places = await h.source(b"name,lat,lon\nPoint,50.08,14.42\n", "text/csv", "places.csv")
+    rich = {
+        "data_sources": {"places": {"artifact": places.source.content_ref}},
+        "blocks": [
+            {"type": "figure", "media": {"ref": picture.source.content_ref}},
+            {"type": "map", "points": {"query": "select * from places"}},
+        ],
+    }
+    async with h.factory() as db:
+        document = await create_deliverable(
+            db,
+            conversation_id=h.conversation_id,
+            content="Photo report",
+            format="rich",
+            rich=rich,
+            artifact_store=h.store,
+        )
+        await db.commit()
+    request = request_for(h, document)
+    source = await h.service.sources.resolve(h.actor, request)
+    share = await h.service.public.create_share(
+        h.actor,
+        source.subject_id,
+        dto.ShareRequest(
+            source=request.source,
+            expected_content_digest=source.content_digest,
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+        ),
+    )
+    other = "media_" + unrelated.source.content_ref.removeprefix("art_")
+    app = h.app()
+    app.state.session_factory = h.factory
+    app.state.artifact_store = h.store
+    app.state.map_tiles = MapTileService(
+        "https://tiles.example.org/{z}/{x}/{y}.png",
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, content=b"tile", headers={"content-type": "image/png"})
+        ),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://feedback.test"
+    ) as client:
+        prefix = "/api/v1/public/feedback"
+        exchange = await client.post(f"{prefix}/exchange", json={"share_token": share.share_token})
+        capability = exchange.json()["capability"]
+        content = await client.get(
+            f"{prefix}/source", headers={"X-Cognis-Feedback-Capability": capability}
+        )
+        manifest = content.json()["rich_payload"]["media_manifest"]
+        [media] = [
+            key
+            for key, item in manifest.items()
+            if item["artifact_ref"] == picture.source.content_ref
+        ]
+        # An <img> request carries the capability in its URL, not in a header.
+        shown = await client.get(f"{prefix}/media/{media}", params={"capability": capability})
+        assert shown.status_code == 200, shown.text
+        assert shown.headers["content-type"] == "image/png"
+        assert shown.content == image.getvalue()
+        # Only the document's own images, and only with a valid capability.
+        foreign = await client.get(f"{prefix}/media/{other}", params={"capability": capability})
+        assert foreign.status_code == 404
+        assert (await client.get(f"{prefix}/media/{media}")).status_code == 422
+        forged = await client.get(f"{prefix}/media/{media}", params={"capability": "forged"})
+        assert 400 <= forged.status_code < 500 and forged.content != image.getvalue()
+        # Map blocks load base-map tiles the same way.
+        tile = f"{prefix}/map-tiles/1/0/1.png"
+        shown_tile = await client.get(tile, params={"capability": capability})
+        assert shown_tile.status_code == 200, shown_tile.text
+        assert shown_tile.content == b"tile"
+        forged_tile = await client.get(tile, params={"capability": "forged"})
+        assert 400 <= forged_tile.status_code < 500 and forged_tile.content != b"tile"
+        await h.service.public.update_share(
+            h.actor, share.share_id, dto.ShareUpdateRequest(expected_version=1, revoked=True)
+        )
+        revoked = await client.get(f"{prefix}/media/{media}", params={"capability": capability})
+        assert revoked.status_code == 404
+        revoked_tile = await client.get(tile, params={"capability": capability})
+        assert revoked_tile.status_code == 404
 
 
 @pytest.mark.asyncio

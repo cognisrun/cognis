@@ -5,6 +5,10 @@
   import { conversationWorkspace } from '../../src/lib/dashboard/conversation-workspace';
   import { registerDashboardLauncher } from '../../src/lib/dashboard/launcher';
   import { provideCognisRefElement } from '../../src/lib/cognis-ref';
+  import WorkspaceWindow from '../../src/lib/components/dashboard/WorkspaceWindow.svelte';
+  import ItemDetailSheet from '../../src/lib/components/items/ItemDetailSheet.svelte';
+  import { itemCopy } from '../../src/lib/items/copy';
+  import type { ItemView } from '../../src/lib/items/types';
 
   const params = new URLSearchParams(location.search);
   const device = params.get('device') === 'tablet' ? 'tablet' : 'desktop';
@@ -13,6 +17,12 @@
   const scenario = params.get('scenario');
   const OWNER = 'owner@cognis.test';
   const manager = new WorkspaceManager(device, { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight - 56 });
+  const detailItem: ItemView = {
+    key: 'task-1', title: 'Koupit zahradní hadici a rukavice podle dlouhého seznamu nákupů pro víkend',
+    kind: { value: 'reminder', label: 'Připomínka' }, due: { text: 'dnes 9:00', tone: 'today' }, source: { label: 'matrix', url: '', kind: '' },
+    work: [], options: [], slots: ['done', 'snooze', 'delegate', 'edit', 'drop'],
+  };
+  if (scenario === 'item') manager.open({ kind: 'task', entityId: 'item-task', title: 'Můj den', canonicalHref: '/' });
   if (!scenario) {
     manager.open({ kind: 'artifact', entityId: 'art_notes', title: 'Notes', canonicalHref: '/library/artifact/art_notes' });
     // `status: 'buffered'` is the deliverable lifecycle value the palette hands to the launcher.
@@ -21,7 +31,7 @@
   (window as unknown as { __manager: WorkspaceManager }).__manager = manager;
   let ready = $state(false);
   onMount(() => {
-    if (!scenario) return;
+    if (!scenario || scenario === 'item') return;
     let unbind: (() => void) | null = null;
     // Like a reader's clicks, the windows open once the dashboard has measured its text columns in loaded fonts.
     void (async () => {
@@ -59,4 +69,22 @@
 {#if scenario}
   <div data-app-content="true" data-fixture-ready={ready} style="position: fixed; inset: 0 0 0 264px;"></div>
 {/if}
-<WorkspaceLayer {manager} deviceClass={device} />
+{#if scenario === 'item'}
+  <!-- An item list's detail panel inside a dashboard window, the way an app document shows it. -->
+  {#each $manager as itemWindow (itemWindow.key)}
+    <WorkspaceWindow window={itemWindow} {manager}>
+      <div style="height: 100%; padding: 1rem;">Můj den</div>
+      <ItemDetailSheet open item={detailItem} copy={itemCopy('cs')} fields={[{ label: 'Od', value: '2026-12-20' }]}
+        note={{ value: 'Seznam nákupů poslaný e-mailem.', editable: true }}
+        history={[{ at: '21. 12. 9:58', actor: 'ty', text: 'upraveno' }]}
+        onpick={() => {}} onsavenote={() => {}} onclose={() => {}} />
+    </WorkspaceWindow>
+  {/each}
+{:else if scenario === 'item-phone'}
+  <ItemDetailSheet open item={detailItem} copy={itemCopy('cs')} fields={[{ label: 'Od', value: '2026-12-20' }]}
+    note={{ value: 'Seznam nákupů poslaný e-mailem.', editable: true }}
+    history={[{ at: '21. 12. 9:58', actor: 'ty', text: 'upraveno' }]}
+    onpick={() => {}} onsavenote={() => {}} onclose={() => {}} />
+{:else}
+  <WorkspaceLayer {manager} deviceClass={device} />
+{/if}

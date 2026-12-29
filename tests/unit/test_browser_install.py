@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -84,6 +85,21 @@ def test_probe_system_browser_returns_false_when_binary_absent() -> None:
 
     with patch.object(shutil, "which", return_value=None):
         assert _probe_system_browser("chrome") is False
+
+
+def test_probe_system_browser_finds_macos_app_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    binary = tmp_path / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with patch.object(shutil, "which", return_value=None):
+        assert _probe_system_browser("chrome") is True
+        assert _probe_system_browser("msedge") is False
 
 
 def test_probe_system_browser_unknown_channel_returns_false() -> None:

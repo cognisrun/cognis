@@ -186,6 +186,16 @@
             <dd class="mt-1 capitalize text-secondary">{snapshot.runtime?.state ?? executor.runtime_state}</dd>
           </div>
         </dl>
+        {#if snapshot.shared_memory?.total_bytes != null && snapshot.shared_memory.free_bytes != null}
+          <ExecutorResourceMeter
+            label="Shared memory used"
+            value={percentUsed(
+              snapshot.shared_memory.total_bytes - snapshot.shared_memory.free_bytes,
+              snapshot.shared_memory.total_bytes
+            )}
+            detail={`${formatBytes(snapshot.shared_memory.free_bytes)} free of ${formatBytes(snapshot.shared_memory.total_bytes)}`}
+          />
+        {/if}
       </article>
     </div>
   {:else}

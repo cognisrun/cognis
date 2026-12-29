@@ -41,17 +41,25 @@ from cognis.core.document_chat_policy import (
     DOCUMENT_ACTION_RUN,
     DOCUMENT_REVISE,
     DOCUMENT_SOURCE_TOOLS,
+    DOCUMENT_WORK,
+    only_reads_work,
 )
 from cognis.core.step_profiles import STEP_PROFILE_UNAVAILABLE
 from cognis.providers.circuit_breaker import CircuitBreakerError
 from cognis.store.models import Conversation
 
 READER_TOOLS = frozenset(
-    {DOCUMENT_ACTION_RUN, DOCUMENT_REVISE, *DOCUMENT_SOURCE_TOOLS, "document_source_write"}
+    {
+        DOCUMENT_ACTION_RUN,
+        DOCUMENT_REVISE,
+        DOCUMENT_WORK,
+        *DOCUMENT_SOURCE_TOOLS,
+        "document_source_write",
+    }
 )
 # The arguments that name a document event (the action run, the source written,
 # the revision summary).
-EVENT_ARGUMENTS = ("action", "source", "summary")
+EVENT_ARGUMENTS = ("action", "source", "summary", "operation", "verb")
 
 
 def reader_item(item: Any) -> Any | None:
@@ -76,7 +84,11 @@ def reader_item(item: Any) -> Any | None:
         return item.model_copy(
             update={"message_metadata": metadata, "provider_id": None, "model": None}
         )
-    if isinstance(item, ToolCallTimelineItem) and item.tool_name in READER_TOOLS:
+    if (
+        isinstance(item, ToolCallTimelineItem)
+        and item.tool_name in READER_TOOLS
+        and not only_reads_work(item.tool_name, item.arguments)
+    ):
         # The event only, as the standalone transcript shows it: which action or
         # revision, whether it worked, the revision it made. Inputs, patches and
         # results stay with the owner.

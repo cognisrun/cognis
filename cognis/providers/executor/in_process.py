@@ -13,6 +13,7 @@ from prometheus_client import Counter, Histogram
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis import json_codec as json
+from cognis.core.captcha_solving import CaptchaSolveBindings, CaptchaSolver
 from cognis.executor.lsp_runtime import (
     LSPStatusReport,
     build_lsp_manager,
@@ -28,6 +29,7 @@ from cognis.mcp_runtime import (
     mcp_tools_to_definitions,
     runtime_mcp_server_key,
 )
+from cognis.models.captcha import CAPTCHA_BINDING_KEY, CAPTCHA_SOLVE_RPC_KEY
 from cognis.models.config import ProviderHealth
 from cognis.models.program import ProgramRuntimeBinding
 from cognis.models.tool import (
@@ -118,6 +120,8 @@ class InProcessExecutorConnection:
             tuple[str, str, str, str, str],
             Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
         ] = {}
+        self._captcha_solver: CaptchaSolver | None = None
+        self._captcha_bindings = CaptchaSolveBindings()
         self._closed = False
 
     @property
@@ -149,6 +153,10 @@ class InProcessExecutorConnection:
 
     def unregister_program_tool_call_handler(self, binding: ProgramRuntimeBinding) -> None:
         self._program_tool_call_handlers.pop(program_rpc_key(binding), None)
+
+    def register_captcha_solver(self, solver: CaptchaSolver | None) -> None:
+        """Set the solver that answers captcha requests of calls on this connection."""
+        self._captcha_solver = solver
 
     async def _program_tool_call(self, params: dict[str, Any]) -> dict[str, Any]:
         key = program_rpc_key_from_params(params)
@@ -327,10 +335,30 @@ class InProcessExecutorConnection:
                 )
 
         background_control = ToolBackgroundControl()
+        call_id = tool_call.call_id
+        dispatched = await self._captcha_bindings.bind(
+            self._captcha_solver, tool_call, call_id=call_id
+        )
+        if self._closed:
+            # close() ran while the binding read the setting; it found no task to stop.
+            self._captcha_bindings.release(call_id)
+            return ToolResult(output="Executor connection is closed.", is_error=True)
+        captcha_binding = dispatched.runtime_metadata.get(CAPTCHA_BINDING_KEY)
+
+        async def captcha_solve_rpc(request: dict[str, Any]) -> dict[str, Any]:
+            assert isinstance(captcha_binding, dict)
+            return await self._captcha_bindings.solve(
+                self._captcha_solver,
+                {**request, "call_id": call_id, "binding_id": captcha_binding["binding_id"]},
+            )
 
         async def invoke_handler() -> ToolResult:
             start = perf_counter()
-            runtime_metadata = {**self.runtime_metadata, **tool_call.runtime_metadata}
+            runtime_metadata = {**self.runtime_metadata, **dispatched.runtime_metadata}
+            # The token stays in the closure; tools get only the callable.
+            runtime_metadata.pop(CAPTCHA_BINDING_KEY, None)
+            if isinstance(captcha_binding, dict):
+                runtime_metadata[CAPTCHA_SOLVE_RPC_KEY] = captcha_solve_rpc
             from cognis.core.program_config import PROGRAM_RUNTIME_TOOL_NAMES
 
             if tool_call.name in PROGRAM_RUNTIME_TOOL_NAMES:
@@ -386,6 +414,7 @@ class InProcessExecutorConnection:
             error_detail = str(exc)[:1000]
             return ToolResult(output=f"Tool execution failed: {error_detail}", is_error=True)
         finally:
+            self._captcha_bindings.release(call_id)
             self._active_calls.pop(tool_call.call_id, None)
             self._background_controls.pop(tool_call.call_id, None)
 
@@ -445,6 +474,7 @@ class InProcessExecutorProvider:
         self._background_shell_completed_callback: (
             Callable[[str, dict[str, Any]], Awaitable[None]] | None
         ) = None
+        self._captcha_solver: CaptchaSolver | None = None
 
     async def spawn(self, config: ExecutorConfig) -> ExecutorHandle:
         """Spawn a new in-process executor runtime."""
@@ -481,6 +511,7 @@ class InProcessExecutorProvider:
                 tools=[tool.name for tool in runtime_tools],
                 binary_transfers=True,
                 background_shell_stop=True,
+                credential_masking=True,
             )
             registry = ToolRegistry()
             for tool in runtime_tools:
@@ -550,6 +581,7 @@ class InProcessExecutorProvider:
                 },
                 program_runtime=program_runtime,
             )
+            connection.register_captcha_solver(self._captcha_solver)
         except TimeoutError:
             outcome = "timeout"
             EXECUTOR_SPAWN_TOTAL.labels(outcome=outcome).inc()
@@ -638,6 +670,13 @@ class InProcessExecutorProvider:
             if outcome is not ToolBackgroundRequestOutcome.UNKNOWN_CALL:
                 return outcome
         return ToolBackgroundRequestOutcome.UNKNOWN_CALL
+
+    def register_captcha_solver(self, solver: CaptchaSolver | None) -> None:
+        """Set the captcha solver for current and future in-process connections."""
+
+        self._captcha_solver = solver
+        for runtime in self._active.values():
+            runtime.connection.register_captcha_solver(solver)
 
     def register_background_shell_completed_callback(
         self,

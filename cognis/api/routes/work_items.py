@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from cognis.api.common import api_exception, forbid_mutation_for_viewer, require_current_user
 from cognis.api.models import (
@@ -20,6 +20,7 @@ from cognis.api.models import (
     TaskRetryRequest,
     WorkItemActionRequest,
     WorkItemListResponse,
+    WorkItemSendRequest,
 )
 from cognis.api.routes.conversations import (
     managed_conversation_close,
@@ -27,7 +28,16 @@ from cognis.api.routes.conversations import (
 )
 from cognis.api.routes.escalations import resolve_escalation
 from cognis.api.routes.notifications import ResolveRequest, resolve_notification
-from cognis.api.routes.tasks import gate_response, step_response, task_cancel, task_retry
+from cognis.api.routes.tasks import (
+    _require_task,
+    gate_response,
+    step_response,
+    task_cancel,
+    task_retry,
+)
+from cognis.core.managed_conversations import ManagedWork
+from cognis.core.management import respond_task_input
+from cognis.core.question_sets import plain_text_reply_for_questions
 from cognis.core.work_items import (
     WorkItem,
     WorkItemCursorError,
@@ -36,6 +46,7 @@ from cognis.core.work_items import (
     get_work_item,
     list_work_items,
 )
+from cognis.core.workflow_waits import WaitResumeError, WaitResumeRequest
 from cognis.models.task import WorkOriginType
 from cognis.store.models import NotificationRow
 from cognis.store.work_live_invalidation import read_live_work_revision
@@ -55,9 +66,13 @@ async def work_item_list(
     origin_type: WorkOriginType | None = None,
     origin_id: str | None = None,
     origin_anchor: str | None = None,
-    external_key: str | None = None,
+    external_key: Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=512)]] | None,
+        Query(max_length=100),
+    ] = None,
     state: Annotated[list[WorkItemStateFilter] | None, Query()] = None,
     agent_id: str | None = None,
+    include_history: bool = False,
     cursor: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
 ) -> WorkItemListResponse:
@@ -69,9 +84,10 @@ async def work_item_list(
         origin_type=origin_type,
         origin_id=origin_id,
         origin_anchor=origin_anchor,
-        external_key=external_key,
+        external_keys=tuple(dict.fromkeys(external_key or ())),
         states=tuple(dict.fromkeys(state or ())),
         agent_id=agent_id,
+        include_history=include_history,
     )
     async with request.app.state.session_factory() as session:
         # Read the watermark first so a change racing this read is refetched.
@@ -104,6 +120,84 @@ async def work_item_get(request: Request, item_id: str) -> WorkItem:
 def _pending(target: WorkItemTarget, kinds: set[str]) -> NotificationRow | None:
     rows = [row for row in target.pending if row.notification_type in kinds]
     return min(rows, key=lambda row: row.created_at) if rows else None
+
+
+@router.post("/{item_id}/send", response_model=WorkItem, status_code=202)
+async def work_item_send(request: Request, item_id: str, payload: WorkItemSendRequest) -> WorkItem:
+    """Write to the caller's work: a board conversation's agent answers in a turn; a task's
+    running step takes the message at its next turn boundary, or as the answer to the
+    question it waits on."""
+
+    forbid_mutation_for_viewer(request)
+    user = require_current_user(request)
+    managed_work: ManagedWork = request.app.state.managed_work
+    if not item_id.startswith("task:"):
+        return await managed_work.send(
+            user_email=user.email,
+            item_id=item_id,
+            text=payload.text,
+            idempotency_key=payload.idempotency_key,
+        )
+    target = await _target(request, item_id)
+    assert target.task is not None
+    steered = await managed_work.steer_task(
+        user_email=user.email, task_id=target.task.task_id, text=payload.text
+    )
+    if steered == "question":
+        await _answer_shown_question(request, target, payload.text.strip())
+    return (await _target(request, item_id)).item
+
+
+async def _answer_shown_question(request: Request, target: WorkItemTarget, text: str) -> None:
+    """Answer exactly the step question the item showed; any other state is not steerable."""
+    assert target.task is not None
+    question = _pending(target, {"step_question", "step_input"})
+    pause = (target.task.workflow_state or {}).get("pending_pause_payload") or {}
+    pause_id = question.notification_id if question is not None else pause.get("pause_id")
+    try:
+        await respond_task_input(
+            task=await _require_task(request, target.task.task_id),
+            reply=plain_text_reply_for_questions(text, _waiting_questions(target)),
+            pause_waiter=request.app.state.pause_waiter,
+            notification_service=getattr(request.app.state, "notification_service", None),
+            task_queue=request.app.state.task_queue,
+            session_factory=request.app.state.session_factory,
+            user_email=target.task.created_by,
+            notification_id=str(pause_id) if pause_id else None,
+            expected_revision=question.revision if question is not None else None,
+            human_answer=True,
+        )
+    except (ValueError, RuntimeError) as exc:
+        # The question was answered, replaced or never existed.
+        raise api_exception(409, "not_steerable", "This work takes no message now") from exc
+
+
+@router.post("/{item_id}/resume", response_model=WorkItem)
+async def work_item_resume(request: Request, item_id: str, payload: WaitResumeRequest) -> WorkItem:
+    """End the task's wait ``(key, generation)`` with ``met`` or ``failed`` (owner only).
+
+    Repeating a resume that already took effect returns the item unchanged.
+    """
+
+    forbid_mutation_for_viewer(request)
+    user = require_current_user(request)
+    target = await _target(request, item_id)
+    if target.task is None:
+        raise api_exception(409, "stale_wait", "Only a task waits on a key")
+    if target.task.created_by != user.email:
+        raise api_exception(403, "not_owner", "Only the owner of this work can resume it")
+    try:
+        await request.app.state.task_queue.resume_wait(
+            target.task.task_id,
+            key=payload.key,
+            generation=payload.generation,
+            outcome=payload.outcome,
+            evidence=payload.evidence,
+            resolved_by=f"user:{user.email}",
+        )
+    except WaitResumeError as exc:
+        raise api_exception(exc.status, exc.code, exc.message) from exc
+    return (await _target(request, item_id)).item
 
 
 @router.post("/{item_id}/{action}", response_model=WorkItem)
@@ -221,6 +315,8 @@ async def _task_action(
     elif action in {"approve", "deny"}:
         escalation = _pending(target, {"escalation"})
         if escalation is not None:
+            if body.draft_text is not None or body.draft_sha256 is not None:
+                raise api_exception(422, "validation_error", "Only a gate takes a draft.")
             await resolve_escalation(
                 request,
                 escalation.notification_id,
@@ -236,6 +332,8 @@ async def _task_action(
                 expected_revision=gate.revision if gate else None,
                 action=_gate_option(target, action, body),
                 feedback=body.note,
+                draft_text=body.draft_text,
+                draft_sha256=body.draft_sha256,
             ),
         )
     elif action == "retry":

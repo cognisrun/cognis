@@ -30,6 +30,7 @@ import httpx
 
 from cognis.core.controller_directory import ControllerInstance, ControllerInstanceDirectory
 from cognis.core.evaluation_runtime import EvaluationError
+from cognis.http_keepalive import service_limits
 from cognis.models.deliverable import RichPayloadValidationError
 from cognis.models.rich_data import DeliverableDataResponse
 
@@ -152,7 +153,7 @@ class WorkerOffload:
         self._owner_id = owner_id
         self._client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(connect=5.0, read=None, write=60.0, pool=10.0),
-            limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
+            limits=service_limits(max_connections=64, max_keepalive_connections=16),
             # Peer traffic carries document data and controller tokens: never through
             # an ambient proxy.
             trust_env=False,

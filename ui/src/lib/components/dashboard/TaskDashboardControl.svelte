@@ -7,7 +7,7 @@
   import Card from '$lib/components/ui/Card.svelte';
   import { api, asApiError } from '$lib/api/client';
   import { confirmCancel, confirmNewRun, confirmPause } from '$lib/task-actions';
-  import type { QuestionSetAnswer, TaskComment, TaskDetail } from '$lib/types/api';
+  import type { GateDraftResponse, QuestionSetAnswer, TaskComment, TaskDetail } from '$lib/types/api';
 
   type ActivePause = NonNullable<TaskDetail['pending_pause']>;
   type RefreshResult = 'refreshed' | 'superseded' | 'not-found' | 'failed';
@@ -176,7 +176,7 @@
     }
   }
 
-  async function respondToGate(action: string, instruction: string): Promise<void> {
+  async function respondToGate(action: string, instruction: string, draft?: GateDraftResponse): Promise<void> {
     if (!canMutate || busyAction || !activePause) return;
     begin('response');
     let changed = false;
@@ -185,7 +185,8 @@
         pause_id: activePause.pause_id,
         step_name: activePause.step_name,
         action,
-        feedback: instruction.trim() || null
+        feedback: instruction.trim() || null,
+        ...draft
       });
       changed = true;
       await refreshAfter('Decision submitted.');
@@ -263,6 +264,7 @@
     {#if canMutate}
       <AttentionPanel
         pause={activePause}
+        work={{ task_id: task.task_id, title: task.title, origin: task.origin ?? null }}
         compact
         busy={busyAction !== null}
         onGate={respondToGate}

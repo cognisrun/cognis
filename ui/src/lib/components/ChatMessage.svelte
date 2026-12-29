@@ -15,10 +15,11 @@
   import { lazyChatFeedback as chatTextFeedback } from '$lib/feedback/lazy-chat-feedback';
   import { chatBlockPicker } from '$lib/feedback/chat-block-picker';
   import { getCommentWorkspace } from '$lib/feedback/comment-workspace';
-  import { getSideThreads, isFlatTranscript } from '$lib/side-threads/context';
+  import { getSideThreads } from '$lib/side-threads/context';
   import { explainMarks } from '$lib/side-threads/explain-marks-lazy';
   import { derived } from 'svelte/store';
   import { streamReveal } from '$lib/chat-v2/stream-reveal';
+  import { markdownBody } from '$lib/chat-v2/markdown-body';
   import { mermaidDiagrams } from '$lib/actions/mermaid-diagrams';
   import { contentImageResolver, contentImages } from '$lib/content-images';
   import { cognisLinkChips } from '$lib/cognis-link-chips';
@@ -28,6 +29,7 @@
   import type { MessageTimelineItem } from '$lib/timeline-render-model';
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
   import DeferredView from '$lib/components/DeferredView.svelte';
+  import { reserveSentComments } from '$lib/feedback/sent-comments-height';
   import FeedbackIndicator from '$lib/components/feedback/FeedbackIndicator.svelte';
   import { isPrivateInstruction, remoteMessageSender } from '$lib/managed-channel';
   import LiveDots from '$lib/components/LiveDots.svelte';
@@ -43,6 +45,7 @@
   import { formatAbsoluteTime, formatCompactTime } from '$lib/time';
   import type { Agent, AttachmentRef } from '$lib/types/api';
   import { cancellationOriginLabel } from '$lib/cancellation-reason';
+  import { asyncBlockWaiter } from '$lib/chat-v2/row-heights';
   import {
     failedUserMessageActionsContext,
     type FailedUserMessageActions,
@@ -77,10 +80,11 @@
     live?: boolean;
   }>();
   const arrivals = getContext<ChatArrivalRegistry | undefined>(chatArrivalContext);
+  // Link chips and inline images that wait for their targets keep the row at its settled height meanwhile.
+  const linkChipWaiter = asyncBlockWaiter();
   const feedbackSurface = getFeedbackSurface(), feedbackOrigin = getFeedbackContext(), chatFeedback = getChatMessageFeedback();
   let feedbackError = $state('');
   const sideThreads = getSideThreads();
-  const flat = isFlatTranscript();
   const explainThreads = $derived(sideThreads?.store?.explainFor(item.id) ?? []);
   const explainOptions = $derived({ store: sideThreads?.store, key: item.html, text: item.content, threads: explainThreads,
     enabled: item.role === 'assistant' && !item.streaming });
@@ -235,8 +239,9 @@
   }
 
   function deliveryStatusClass(): string {
-    if (deliveryStatusLabel === 'queued') return 'border-info-border bg-info-subtle text-info';
-    if (deliveryStatusLabel === 'failed') return 'border-danger-border bg-danger-subtle text-danger';
+    // The explicit colours sit outside the footer's quiet text colour, so they carry its 70% themselves.
+    if (deliveryStatusLabel === 'queued') return 'border-info-border bg-info-subtle text-info opacity-70';
+    if (deliveryStatusLabel === 'failed') return 'border-danger-border bg-danger-subtle text-danger opacity-70';
     return 'border-current text-inherit';
   }
 
@@ -361,7 +366,7 @@
   }
 
   function codeCopyIcon(copied: boolean): string {
-    return `${copied ? CODE_COPIED_ICON : CODE_COPY_ICON}<span class="sr-only">${copied ? 'Copied code block' : 'Copy code block'}</span>`;
+    return copied ? CODE_COPIED_ICON : CODE_COPY_ICON;
   }
 
   function codeLanguage(code: HTMLElement): string | null {
@@ -540,7 +545,7 @@
         expandButton.className = 'copy-icon-button';
         expandButton.setAttribute('aria-label', 'Open code block in modal');
         expandButton.title = 'Open code block in modal';
-        expandButton.innerHTML = `${CODE_EXPAND_ICON}<span class="sr-only">Open code block in modal</span>`;
+        expandButton.innerHTML = CODE_EXPAND_ICON;
         expandButton.addEventListener('click', () => openCodeModal(code));
 
         const button = document.createElement('button');
@@ -609,7 +614,7 @@
   <div use:messageArrival={{ id: item.id, eligible: !compact && item.arrivalEligible === true, registry: arrivals }}
     class={`flex w-full min-w-0 items-start ${compact ? '' : 'gap-2 sm:gap-3'}`}>
     {#if !compact}
-      <div class="chat-leading-avatar relative mt-0.5 shrink-0" data-copy-exclude>
+      <div class="chat-leading-avatar mt-0.5 shrink-0" class:relative={showAgentProfile} data-copy-exclude>
         {#if agent}
           <button
             type="button"
@@ -633,20 +638,20 @@
         {/if}
       </div>
     {/if}
-    <article data-message-role={item.role} class={flat ? `min-w-0 ${sizeClass()} ${searchRingClass()}`
-      : `chat-message-bubble overflow-hidden rounded-[1.4rem] px-3 py-2.5 shadow-card transition sm:rounded-3xl sm:px-4 sm:py-3 ${sizeClass()} ${bubbleClass()} ${modeClass()} ${searchRingClass()}`}>
+    <article data-message-role={item.role} class={`chat-message-bubble rounded-[1.4rem] px-3 py-2.5 shadow-card transition sm:rounded-3xl sm:px-4 sm:py-3 ${sizeClass()} ${bubbleClass()} ${modeClass()} ${searchRingClass()}`}>
       {#if item.html !== undefined && item.html !== null}
-        <div class:streaming-markdown={item.streaming} use:chatTextFeedback={feedbackOptions} use:explainMarks={explainOptions} use:chatBlockPicker={{ active: commentMode, enabled: feedbackOptions.enabled }} use:addCodeCopyButtons={item.html} use:mermaidDiagrams={{ html: item.html, streaming: item.streaming }} use:contentImages={{ html: item.html, resolve: resolveContentImage, onShown: (ids) => { shownInline = ids; } }} use:cognisLinkChips={{ html: item.html, enabled: !item.streaming }} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} use:streamReveal={{ html: item.html, streaming: Boolean(item.streaming) }} class={`chat-markdown prose max-w-none overflow-x-auto break-words prose-pre:overflow-x-auto ${proseClass()}`}>{@html item.html}</div>
+        <div use:markdownBody={{ html: item.html, blocks: item.streaming ? item.htmlBlocks : undefined }} class:streaming-markdown={item.streaming} use:chatTextFeedback={feedbackOptions} use:explainMarks={explainOptions} use:chatBlockPicker={{ active: commentMode, enabled: feedbackOptions.enabled }} use:addCodeCopyButtons={item.html} use:mermaidDiagrams={{ html: item.html, streaming: item.streaming }} use:contentImages={{ html: item.html, resolve: resolveContentImage, onShown: (ids) => { shownInline = ids; }, wait: linkChipWaiter.until }} use:cognisLinkChips={{ html: item.html, enabled: !item.streaming, wait: linkChipWaiter.until }} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} use:streamReveal={{ html: item.html, streaming: Boolean(item.streaming) }} class={`chat-markdown prose flow-root max-w-none break-words ${proseClass()}`}></div>
       {:else}
         <p use:chatTextFeedback={feedbackOptions} use:explainMarks={explainOptions} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} class="chat-message-text whitespace-pre-wrap break-words leading-6 [overflow-wrap:anywhere]">{item.content}</p>
       {/if}
 
       {#if feedbackError}<p role="alert" class="text-xs text-danger" data-copy-exclude>{feedbackError}</p>{/if}
       {#if explainThreads.length && sideThreads?.store}
-        <!-- Marks are painted text and not focusable; keyboard users reach each explanation here. -->
-        <div class="sr-only gap-2 text-xs focus-within:not-sr-only focus-within:flex" data-copy-exclude>
+        <!-- Marks are painted text: these links are the visible, focusable way back to each explanation. -->
+        <div class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted" data-copy-exclude data-testid="explanation-links">
           {#each explainThreads as explanation, index (explanation.thread_id)}
-            <Button variant="link" size="inline" class="underline" onclick={() => sideThreads.store?.openPanel(explanation.thread_id)}>Explanation {index + 1}</Button>
+            <Button variant="link" size="inline" class="min-h-11 underline sm:min-h-0" data-explanation-link={explanation.thread_id}
+              onclick={() => sideThreads.store?.open(explanation.thread_id)}>Explanation {index + 1}</Button>
           {/each}
         </div>
       {/if}
@@ -659,21 +664,20 @@
         <MessageAttachments attachments={listedAttachments} />
       {/if}
 
-      {#if !flat}
-      <div class="chat-message-meta mt-2.5 flex flex-wrap items-center justify-between gap-3 text-[11px] opacity-80 sm:mt-3" data-copy-exclude>
+      <div class="chat-message-meta chat-meta-quiet mt-2.5 flex flex-wrap items-center justify-between gap-3 text-[11px] sm:mt-3" data-copy-exclude>
         <div class="flex min-w-0 items-center gap-1.5">
           <AgentAvatar name={agentName} avatarUrl={agentAvatarUrl} class="h-4 w-4 rounded-md text-[9px]" />
           <Popover text={runtimeTooltip} placement="top">
-            <span class="truncate font-medium text-foreground">{agentName}</span>
+            <span class="truncate font-medium text-foreground/80">{agentName}</span>
           </Popover>
           {#if explicitChatMode === 'plan' || explicitChatMode === 'build'}
-            <span class={`rounded-full border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.16em] ${modeBadgeClass()}`} title={item.chatModeSource ?? `${explicitChatMode} mode`}>{explicitChatMode}</span>
+            <span class={`rounded-full border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.16em] opacity-80 ${modeBadgeClass()}`} title={item.chatModeSource ?? `${explicitChatMode} mode`}>{explicitChatMode}</span>
           {/if}
           {#if item.partial && !item.streaming}
-            <span class="rounded-full border border-control-border bg-raised/80 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.16em] text-secondary" title={partialStatusTitle}>{partialStatusLabel}</span>
+            <span class="rounded-full border border-control-border bg-raised/80 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.16em] text-secondary opacity-80" title={partialStatusTitle}>{partialStatusLabel}</span>
           {/if}
-          <span class="legacy-quiet text-quiet">·</span>
-          <span class="whitespace-nowrap text-muted" title={formatAbsoluteTime(item.timestamp)}>{formatCompactTime(item.timestamp, nowDate)}</span>
+          <span class="legacy-quiet text-quiet/80">·</span>
+          <span class="whitespace-nowrap text-muted/80" title={formatAbsoluteTime(item.timestamp)}>{formatCompactTime(item.timestamp, nowDate)}</span>
         </div>
         <div class="ml-auto flex shrink-0 items-center gap-2">
           {#if item.streaming}
@@ -750,14 +754,11 @@
           {/if}
         </div>
       </div>
-      {/if}
     </article>
   </div>
-{:else if flat && item.role === 'user'}
-  <p data-message-role="user" class="w-full min-w-0 break-words text-left text-xs text-muted [overflow-wrap:anywhere]"><span class="font-medium">You:</span> {item.content}</p>
 {:else}
   <article use:messageArrival={{ id: item.id, eligible: !compact && item.arrivalEligible === true, registry: arrivals }}
-    data-message-role={item.role} data-message-origin={remoteSender ? 'participant' : privateInstruction ? 'private-instruction' : undefined} class={`chat-message-bubble overflow-hidden rounded-[1.4rem] px-3 py-2.5 shadow-card transition sm:rounded-3xl sm:px-4 sm:py-3 ${sizeClass()} ${bubbleClass()} ${modeClass()} ${searchRingClass()}`}>
+    data-message-role={item.role} data-message-origin={remoteSender ? 'participant' : privateInstruction ? 'private-instruction' : undefined} class={`chat-message-bubble rounded-[1.4rem] px-3 py-2.5 shadow-card transition sm:rounded-3xl sm:px-4 sm:py-3 ${sizeClass()} ${bubbleClass()} ${modeClass()} ${searchRingClass()}`}>
     {#if remoteSender}
       <div class="mb-2 flex items-center gap-2 text-xs font-medium" data-copy-exclude>
         <AgentAvatar name={remoteSender} class="h-6 w-6 text-[10px]" />
@@ -765,10 +766,10 @@
         <span class="text-secondary">Remote participant</span>
       </div>
     {:else if privateInstruction}
-      <p class="mb-2 text-xs font-medium opacity-80" data-copy-exclude>Private instruction · Not shared</p>
+      <p class="chat-meta-quiet mb-2 text-xs font-medium" data-copy-exclude>Private instruction · Not shared</p>
     {/if}
     {#if item.html}
-      <div use:addCodeCopyButtons={item.html} use:mermaidDiagrams={{ html: item.html }} use:contentImages={{ html: item.html, resolve: resolveContentImage, onShown: (ids) => { shownInline = ids; } }} use:cognisLinkChips={{ html: item.html }} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} class={`chat-markdown prose max-w-none overflow-x-auto break-words prose-pre:overflow-x-auto ${proseClass()}`}>{@html item.html}</div>
+      <div use:addCodeCopyButtons={item.html} use:mermaidDiagrams={{ html: item.html }} use:contentImages={{ html: item.html, resolve: resolveContentImage, onShown: (ids) => { shownInline = ids; }, wait: linkChipWaiter.until }} use:cognisLinkChips={{ html: item.html, wait: linkChipWaiter.until }} use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} class={`chat-markdown prose flow-root max-w-none break-words ${proseClass()}`}>{@html item.html}</div>
     {:else}
       <p use:highlightSearch={{ query: searchQuery, active: searchActive, selected: searchSelected }} class="chat-message-text whitespace-pre-wrap break-words leading-6 [overflow-wrap:anywhere]">{item.content}</p>
     {/if}
@@ -778,12 +779,14 @@
     {/if}
     {#if item.messageMetadata?.feedback?.submission_id}
       {@const submissionId = item.messageMetadata.feedback.submission_id}
+      {@const sizes = item.messageMetadata.feedback}
       <DeferredView load={() => import('$lib/components/feedback/SentCommentReferences.svelte')} label="">
-        {#snippet children(loaded)}<loaded.default {submissionId} />{/snippet}
+        {#snippet children(loaded)}<loaded.default {submissionId} {sizes} />{/snippet}
+        {#snippet placeholder()}<div use:reserveSentComments={!linkChipWaiter.rowRemembered() && sizes} aria-hidden="true"></div>{/snippet}
       </DeferredView>
     {/if}
 
-    <div class="mt-2 flex items-center justify-end gap-2 text-[11px] opacity-70 sm:mt-2.5" data-copy-exclude>
+    <div class="chat-meta-quieter mt-2 flex items-center justify-end gap-2 text-[11px] sm:mt-2.5" data-copy-exclude>
       {#if deliveryStatusLabel}
         <span class={`chat-state-handoff rounded-full border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.16em] ${deliveryStatusClass()}`}>{deliveryStatusLabel}</span>
       {/if}
@@ -801,7 +804,7 @@
         </Button>
       {/if}
       {#if explicitChatMode === 'plan' || explicitChatMode === 'build'}
-        <span class={`rounded-full border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.16em] ${modeBadgeClass()}`} title={item.chatModeSource ?? `${explicitChatMode} mode`}>{explicitChatMode}</span>
+        <span class={`rounded-full border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.16em] opacity-70 ${modeBadgeClass()}`} title={item.chatModeSource ?? `${explicitChatMode} mode`}>{explicitChatMode}</span>
       {/if}
       <span title={formatAbsoluteTime(item.timestamp)}>{formatCompactTime(item.timestamp, nowDate)}</span>
       {#if item.streaming && live}
@@ -859,6 +862,11 @@
   .chat-message-assistant > .chat-markdown > :global(:not(.markdown-table-wrap, .chat-code-wrap, pre)) {
     max-width: var(--chat-assistant-measure);
   }
+  /* Quiet footers fade their text colour, not the element: opacity below 1 gives every message its own render
+     layer, and many long chats on screen then cost style, compositing and paint on every window change. Only the
+     occasional status badge keeps its own opacity, since it paints its own fill and border. */
+  .chat-meta-quiet { color: color-mix(in srgb, currentColor 80%, transparent); }
+  .chat-meta-quieter { color: color-mix(in srgb, currentColor 70%, transparent); }
   /* Paper and Porcelain have no bubble or leading avatar; assistant text keeps the tool rows' inset (px-3). */
   :global(:is([data-theme-family='paper'], [data-theme-family='porcelain'])) .chat-leading-avatar { display: none; }
   :global(:is([data-theme-family='paper'], [data-theme-family='porcelain'])) .chat-message-assistant {

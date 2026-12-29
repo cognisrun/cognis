@@ -394,6 +394,26 @@ function mapped(rows: Record<string, unknown>[], kind: string, key: string): unk
       return { label, value };
     });
   }
+  if (kind === 'hero') {
+    // The dek is one sentence: the `value` column of the first row.
+    if (!rows.length) return null;
+    if (rows.length !== 1 || typeof rows[0].value !== 'string') throw new Error('hero dek query requires one row with a text value');
+    return rows[0].value;
+  }
+  if (kind === 'actions') {
+    // The copied text: the `value` column of the only row; NULL or no row copies nothing.
+    if (rows.length > 1 || (rows.length && !('value' in rows[0]))) {
+      throw new Error('copy_text query requires at most one row with a value column');
+    }
+    return rows.length ? rows[0].value : null;
+  }
+  if (kind === 'markdown') {
+    // Markdown text: the `value` column of the only row; NULL or no row shows nothing.
+    if (rows.length > 1 || (rows.length && !(typeof rows[0].value === 'string' || rows[0].value === null))) {
+      throw new Error('markdown content query requires at most one row with a text value');
+    }
+    return rows.length ? rows[0].value : null;
+  }
   if (kind === 'metric' && key === 'sparkline') {
     if (rows.some(row => !('x' in row) || !('y' in row))) throw new Error('metric sparkline query requires x and y columns');
     return rows.filter(row => row.y !== null).map(row => ({ x: row.x, y: row.y }));
@@ -469,9 +489,14 @@ async function evaluateBlock(
       throw new Error('row keys must be unique strings or integers');
     }
   }
+  if (type === 'actions' && fields.copy_text != null
+    && (typeof fields.copy_text !== 'string' || Array.from(fields.copy_text).length > 20_000)) {
+    throw new Error('copy_text must be text of at most 20000 characters');
+  }
   const companions = new Set(['delta', 'tone', 'delta_detail', 'sparkline']);
   const emptyKeys = new Set(Object.entries(fields).filter(([key, value]) => !(type === 'metric' && companions.has(key))
     && !(type === 'step_timer' && key !== 'steps')
+    && type !== 'actions'
     && (value === null || value === '' || (Array.isArray(value) && value.length === 0))).map(([key]) => key));
   if (type === 'metric' && Object.entries(fields).some(([key, value]) => key !== 'sparkline' && !emptyKeys.has(key) && value !== null && !isScalar(value))) {
     throw new Error('metric fields must be scalar');

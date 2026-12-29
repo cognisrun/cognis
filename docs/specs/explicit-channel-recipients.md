@@ -83,15 +83,13 @@ by the channel grant alone, at exposure and at dispatch: a hard profile of
 the target agent cannot remove the controls, and an ungranted
 `write_deliverable` or `attach_artifact` call is rejected before its handler.
 
-Documents a channel writes stay managed outputs (fenced from project readers,
-Library sharing, explicit sends and other conversations) with one exception:
-the managed final delivery of a Cognis app channel sends the channel's own
-document to that binding's participant. The participant then receives it as a
-shared document (the turn's own message beside it, and a person read grant like
-Library sharing, which the owner can revoke); only that participant's grant
-opens channel revisions, so a lineage grant the owner later gives anyone else
-does not. The grant covers the lineage, so while it stays active the
+Documents a channel writes are the owner's documents like any other: the owner
+reads, shares and links them, and project members read them when they belong
+to the project, whichever conversation wrote them. The managed final delivery
+of a Cognis app channel sends the channel's own document to that binding's
+participant. The participant then receives it as a shared document (the turn's
+own message beside it, and a person read grant like Library sharing, which the
+owner can revoke). The grant covers the lineage, so while it stays active the
 participant can also open later revisions the channel writes before they are
 delivered. External channels receive the deliverable's channel projection, as
-for a regular channel turn. The owner cannot share a channel output with anyone
-new until a regular chat publishes it.
+for a regular channel turn.

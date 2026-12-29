@@ -120,7 +120,14 @@
   $effect(() => { if (fresh) recoveries = 0; });
   const valid = $derived(!busy && (!included || Boolean(scoped && !loading && !error && fresh)));
   $effect(() => { onReadyChange?.(valid); });
-  onMount(() => { const timer = setInterval(() => { now = Date.now(); }, 10000); return () => clearInterval(timer); });
+  // Re-evaluate freshness when the packet expires instead of ticking. Updating `now` re-runs this
+  // effect, so a wake capped at the browser's longest timer arms the next one.
+  $effect(() => {
+    const remaining = (packet ? Date.parse(packet.expires_at) : NaN) - now;
+    if (!(remaining > 0)) return;
+    const timer = setTimeout(() => { now = Date.now(); }, Math.min(remaining + 50, 2 ** 31 - 1));
+    return () => clearTimeout(timer);
+  });
   // Everything that was included is gone (sent, resolved, removed): close the fallback list.
   $effect(() => { if (listOpen && !workspace && snapshot && !loading && !snapshot.items.length) untrack(() => { listOpen = false; }); });
   function toggleList() {

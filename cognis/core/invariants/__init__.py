@@ -526,6 +526,8 @@ def _unmet_required_dependency_exists() -> Any:
 async def _count_queued_tasks_ready_to_run(session: Any) -> int:
     stmt = select(Task.task_id).where(
         Task.status == "queued",
+        # Slotted board work waits for its slot (core/work_slots.py), not dependencies.
+        Task.work_slot.is_(None),
         ~_unmet_required_dependency_exists(),
     )
     result = await session.execute(stmt)
@@ -537,6 +539,7 @@ async def _reconcile_queued_tasks_ready_to_run(session: Any) -> int:
         update(Task)
         .where(
             Task.status == "queued",
+            Task.work_slot.is_(None),
             ~_unmet_required_dependency_exists(),
         )
         .values(status="ready")

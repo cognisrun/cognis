@@ -119,6 +119,25 @@ class UserPreferencesService:
         wanted = [validate_pin(item) for item in items]
         return await self._change(user_email, lambda _: wanted)
 
+    async def keymap(self, user_email: str) -> str:
+        """The keys the person's apps answer to: ``standard`` or ``vim``."""
+        async with self._session_factory() as session:
+            value = await get_user_ui_state_value(session, user_email, USER_PREFERENCES_STATE_KEY)
+        return preferences_from_state(value).display.keymap
+
+    async def set_keymap(
+        self, user_email: str, keymap: Literal["standard", "vim"]
+    ) -> UserPreferencesResponse:
+        """Make every app answer to the ``keymap`` keys on all the person's devices."""
+
+        async def apply(_: AsyncSession, preferences: UserPreferencesResponse) -> bool:
+            if preferences.display.keymap == keymap:
+                return False
+            preferences.display.keymap = keymap
+            return True
+
+        return await self._edit(user_email, apply)
+
     async def dismissed_notices(self, user_email: str) -> dict[str, DismissedNotice]:
         """The person's dismissed and snoozed dashboard notices by key."""
         async with self._session_factory() as session:
@@ -252,9 +271,19 @@ class UserPreferencesService:
 async def _require_usable(session: AsyncSession, user_email: str, pins: list[str]) -> None:
     """Raise unless every pin names an agent, app, project or conversation the person can use now.
 
+    The error does not say whether an item is missing or belongs to someone else.
+    """
+    found = await usable_dock_items(session, user_email, pins)
+    for pin in pins:
+        if pin not in found:
+            raise DockPinError(f"{pin} is not one of your agents, apps, projects or conversations")
+
+
+async def usable_dock_items(session: AsyncSession, user_email: str, pins: list[str]) -> set[str]:
+    """The ``agent:``, ``app:``, ``project:`` and ``conversation:`` items the person can use now.
+
     Uses the visibility that lists the dashboard's agents, apps and projects, and the
-    read check of the conversation API; the error does not say whether an item is
-    missing or belongs to someone else.
+    read check of the conversation API. Items of any other form are never usable.
     """
     agents = [pin.removeprefix("agent:") for pin in pins if pin.startswith("agent:")]
     apps = [pin.removeprefix("app:") for pin in pins if pin.startswith("app:")]
@@ -310,6 +339,4 @@ async def _require_usable(session: AsyncSession, user_email: str, pins: list[str
             for configuration_id, manifest in releases
             if (manifest or {}).get("app")
         )
-    for pin in pins:
-        if pin not in found:
-            raise DockPinError(f"{pin} is not one of your agents, apps, projects or conversations")
+    return found

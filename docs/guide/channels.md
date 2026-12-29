@@ -35,6 +35,10 @@ Cognis acts as the recipient's chat client:
   sender's private session, tool calls, reasoning, or controller messages.
 - Receiving a contact does not share the agent, start recipient-side
   execution, or permit unrelated conversations with an unshared agent.
+- Each managed conversation is its own chat for the recipient. Several can run
+  toward the same person at once, from the same or different controller
+  conversations; replies, progress, expiry, delivered documents and document
+  access stay with the conversation they belong to.
 - The recipient can end the exchange or block further app contact from the
   sender. Ending a contact does not delete its delivered messages.
 - Reading the exchange keeps its chat and contact-only agent discoverable.
@@ -80,10 +84,12 @@ replies, not the sender's execution transcript. Existing contact and legacy inbo
 links retain their IDs; opening them does not create an execution session or
 grant access to private sender messages.
 
-A new one-shot send is refused while the same account/chat/thread route has
-an attached managed conversation, on both the app channel and external channels.
-Continue through the managed conversation instead; do not close or recover an
-uncertain route merely to resend. Reusing an already accepted one-shot's
+On external channels a new one-shot send, or a second managed conversation, is
+refused while the same account/chat/thread route has an attached managed
+conversation. Continue through the managed conversation instead; do not close or
+recover an uncertain route merely to resend. On the built-in app channel, managed
+conversations are separate topic chats, so they never block a one-shot send to the
+main or contact chat, and a pending one-shot never blocks a new managed conversation. Reusing an already accepted one-shot's
 idempotency key only checks that delivery and does not submit another message.
 
 The preferred channel is the agent's general messaging default, including task

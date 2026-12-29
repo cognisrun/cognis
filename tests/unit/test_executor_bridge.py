@@ -4479,3 +4479,174 @@ async def test_wait_for_connection_bounds_stalled_authoritative_refresh(
     assert replacement is None
     assert asyncio.get_running_loop().time() - started < 0.2
     assert refresh_cancelled.is_set()
+
+
+def _bridge_with_physical(
+    capabilities: ExecutorCapabilities, *, answer_background: bool = True
+) -> tuple[Any, Any, Any]:
+    auth = SimpleNamespace(
+        verify_controller_jwt=lambda _token: {"typ": "controller", "sub": "controller-a:boot-a"}
+    )
+    app, stub, _ownership = _bridge_app(auth)
+
+    class RecordingSocket:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, Any]] = []
+
+        async def send_json(self, request: dict[str, Any]) -> None:
+            self.sent.append(request)
+            if request.get("method") == "tool.background" and answer_background:
+                # The executor's own reply shape (runner.py, tool.background).
+                physical._pending[request["id"]].set_result(
+                    {
+                        "call_id": request["params"]["call_id"],
+                        "accepted": True,
+                        "outcome": "accepted",
+                    }
+                )
+
+    socket = RecordingSocket()
+    physical = WebSocketExecutorConnection(
+        socket,  # type: ignore[arg-type]
+        stub.connection_owner.executor_id,
+        capabilities,
+        connection_owner=stub.connection_owner,
+    )
+    physical.executor_instance_id = stub.executor_instance_id
+    app.state.providers.executor.websocket.get_local_connection = lambda _executor_id: physical
+    return app, physical, socket
+
+
+def _credential_tool_frame(call_id: str, **arguments: Any) -> dict[str, Any]:
+    return {
+        "type": "call",
+        "call_id": call_id,
+        "operation": "tool",
+        "payload": {
+            "tool_call": {
+                "call_id": call_id,
+                "name": "bash",
+                "arguments": {"command": "true", **arguments},
+                "runtime_metadata": {"secret_values": ["tkn-Zq81xWvY-synthetic"]},
+            }
+        },
+        "timeout_seconds": 5,
+    }
+
+
+def test_forwarded_background_start_is_rejected_on_the_live_capability_of_the_owner() -> None:
+    # The requester's snapshot may claim masking; only the owner's live connection counts.
+    app, _physical, socket = _bridge_with_physical(ExecutorCapabilities())
+
+    with TestClient(app) as client, client.websocket_connect("/api/internal/executor-bridge") as ws:
+        assert _open(ws)["type"] == "opened"
+        ws.send_json(_credential_tool_frame("bg-start", run_in_background=True))
+        frame = ws.receive_json()
+        while frame.get("type") != "result":
+            frame = ws.receive_json()
+
+    result = frame["result"]
+    assert result["is_error"] is True
+    assert result["metadata"]["code"] == "credential_masking_unavailable"
+    assert socket.sent == []
+
+
+def test_forwarded_tool_background_for_a_credential_call_on_a_legacy_executor_is_rejected() -> None:
+    app, physical, socket = _bridge_with_physical(ExecutorCapabilities())
+
+    with TestClient(app) as client, client.websocket_connect("/api/internal/executor-bridge") as ws:
+        assert _open(ws)["type"] == "opened"
+        ws.send_json(_credential_tool_frame("fg-call"))
+        assert ws.receive_json() == {"type": "accepted", "call_id": "fg-call"}
+        ws.send_json(
+            {
+                "type": "call",
+                "call_id": "bg-request",
+                "operation": "rpc",
+                "payload": {"method": "tool.background", "params": {"call_id": "fg-call"}},
+                "timeout_seconds": 2,
+            }
+        )
+        reply: dict[str, Any] = {}
+        while reply.get("call_id") != "bg-request" or reply.get("type") != "result":
+            reply = ws.receive_json()
+        # Finish the foreground call so the bridge can close cleanly.
+        request_id = next(f["id"] for f in socket.sent if f.get("method") == "tool.execute")
+        physical._pending[request_id].set_result({"output": "done", "is_error": False})
+
+    assert reply["result"]["outcome"] == "not_backgroundable"
+    assert not any(frame.get("method") == "tool.background" for frame in socket.sent)
+
+
+def test_forwarded_tool_background_reaches_a_masking_executor() -> None:
+    app, physical, socket = _bridge_with_physical(ExecutorCapabilities(credential_masking=True))
+
+    with TestClient(app) as client, client.websocket_connect("/api/internal/executor-bridge") as ws:
+        assert _open(ws)["type"] == "opened"
+        ws.send_json(_credential_tool_frame("fg-call"))
+        assert ws.receive_json() == {"type": "accepted", "call_id": "fg-call"}
+        ws.send_json(
+            {
+                "type": "call",
+                "call_id": "bg-request",
+                "operation": "rpc",
+                "payload": {"method": "tool.background", "params": {"call_id": "fg-call"}},
+                "timeout_seconds": 2,
+            }
+        )
+        reply: dict[str, Any] = {}
+        while reply.get("call_id") != "bg-request" or reply.get("type") != "result":
+            reply = ws.receive_json()
+        request_id = next(f["id"] for f in socket.sent if f.get("method") == "tool.execute")
+        physical._pending[request_id].set_result({"output": "done", "is_error": False})
+
+    assert reply["result"]["outcome"] == "accepted"
+    assert any(frame.get("method") == "tool.background" for frame in socket.sent)
+
+
+def _relay_background(ws: Any, call_id: str, *, timeout_seconds: float = 2) -> list[dict[str, Any]]:
+    ws.send_json(
+        {
+            "type": "call",
+            "call_id": "bg-relay",
+            "operation": "rpc",
+            "payload": {"method": "tool.background", "params": {"call_id": call_id}},
+            "timeout_seconds": timeout_seconds,
+        }
+    )
+    frames: list[dict[str, Any]] = []
+    while not frames or frames[-1].get("type") not in {"result", "error"}:
+        frames.append(ws.receive_json())
+    return frames
+
+
+def test_forwarded_tool_background_relays_the_executors_full_reply_and_acceptance() -> None:
+    app, _physical, socket = _bridge_with_physical(ExecutorCapabilities())
+
+    with TestClient(app) as client, client.websocket_connect("/api/internal/executor-bridge") as ws:
+        assert _open(ws)["type"] == "opened"
+        frames = _relay_background(ws, "ordinary-call")
+
+    # An ordinary (non-credential) call is relayed unchanged: acceptance is
+    # reported when the request was physically sent, and the reply keeps its shape.
+    assert [frame["type"] for frame in frames] == ["accepted", "result"]
+    assert frames[-1]["result"] == {
+        "call_id": "ordinary-call",
+        "accepted": True,
+        "outcome": "accepted",
+    }
+    assert [f["params"] for f in socket.sent if f.get("method") == "tool.background"] == [
+        {"call_id": "ordinary-call"}
+    ]
+
+
+def test_forwarded_tool_background_timeout_after_dispatch_is_not_reported_as_not_sent() -> None:
+    app, _physical, _socket = _bridge_with_physical(ExecutorCapabilities(), answer_background=False)
+
+    with TestClient(app) as client, client.websocket_connect("/api/internal/executor-bridge") as ws:
+        assert _open(ws)["type"] == "opened"
+        frames = _relay_background(ws, "ordinary-call", timeout_seconds=0.2)
+
+    assert frames[0]["type"] == "accepted"
+    assert frames[-1]["type"] == "error"
+    assert frames[-1]["delivery_state"] != "not_sent"

@@ -18,14 +18,21 @@ from cognis.api.models import (
     CredentialUpsertRequest,
     QuestionSetAnswer,
 )
-from cognis.core.credential_grants import grant_credential_to_agent
+from cognis.api.validation_routes import SanitizedValidationRoute
+from cognis.core.gate_drafts import GateDraftConflict, GateDraftError, draft_resolution_data
 from cognis.core.management import resolve_task_pause_action, respond_task_input
 from cognis.core.notification_resolution import (
-    build_auth_challenge_resolution_data,
-    build_credential_request_resolution_data,
+    CREDENTIAL_NOTIFICATION_TYPES,
+    resolve_credential_notification,
 )
-from cognis.core.notifications import Notification, NotificationService
+from cognis.core.notifications import (
+    Notification,
+    NotificationService,
+    writes_credentials_on_approval,
+)
 from cognis.core.question_sets import plain_text_reply_for_questions, validate_reply_for_questions
+from cognis.core.work_items import TaskWorkContext, task_work_contexts
+from cognis.models.workflow import GATE_DRAFT_MAX_LENGTH
 from cognis.providers.guardrails.resolution_errors import ResolutionRejected
 
 router = APIRouter(prefix="/api/v1/notifications", tags=["notifications"])
@@ -47,6 +54,8 @@ class NotificationResponse(BaseModel):
     resolution: dict[str, object] | None = None
     created_at: str | None = None
     resolved_at: str | None = None
+    #: The task the request belongs to, by title and origin, for a task request.
+    work: TaskWorkContext | None = None
 
 
 class ResolveRequest(BaseModel):
@@ -58,6 +67,10 @@ class ResolveRequest(BaseModel):
     feedback: str | None = None
     response_payload: dict[str, object] | None = None
     credential: CredentialUpsertRequest | None = None
+    #: Edited gate draft, for a gate option with ``edit: true``.
+    draft_text: str | None = Field(default=None, max_length=GATE_DRAFT_MAX_LENGTH)
+    #: SHA-256 of the draft shown; required with ``draft_text``.
+    draft_sha256: str | None = Field(default=None, max_length=64)
 
 
 class AttentionActionResolveRequest(BaseModel):
@@ -71,6 +84,8 @@ class AttentionActionResolveRequest(BaseModel):
     answers: list[QuestionSetAnswer] | None = None
     response_fields: dict[str, str] | None = None
     credential: CredentialUpsertRequest | None = None
+    draft_text: str | None = Field(default=None, max_length=GATE_DRAFT_MAX_LENGTH)
+    draft_sha256: str | None = Field(default=None, max_length=64)
 
 
 class AttentionActionResolveResponse(BaseModel):
@@ -81,8 +96,9 @@ class AttentionActionResolveResponse(BaseModel):
     convergence_id: str
 
 
-def _to_response(n: Notification) -> NotificationResponse:
+def _to_response(n: Notification, work: TaskWorkContext | None = None) -> NotificationResponse:
     return NotificationResponse(
+        work=work,
         notification_id=n.notification_id,
         notification_type=n.notification_type,
         conversation_id=n.conversation_id,
@@ -121,7 +137,11 @@ async def list_notifications(
         task_id=task_id,
         session_id=session_id,
     )
-    return [_to_response(n) for n in notifications]
+    async with request.app.state.session_factory() as db:
+        work = await task_work_contexts(
+            db, user.email, (n.task_id for n in notifications if n.task_id)
+        )
+    return [_to_response(n, work.get(n.task_id or "")) for n in notifications]
 
 
 @router.get("/{notification_id}", response_model=NotificationResponse)
@@ -139,10 +159,13 @@ async def get_notification(
         or notification.notification_type == "agent_question"
     ):
         raise HTTPException(status_code=404, detail="Notification not found")
-    return _to_response(notification)
+    work: dict[str, TaskWorkContext] = {}
+    if notification.task_id:
+        async with request.app.state.session_factory() as db:
+            work = await task_work_contexts(db, user.email, [notification.task_id])
+    return _to_response(notification, work.get(notification.task_id or ""))
 
 
-@router.post("/{notification_id}/resolve", response_model=dict)
 async def resolve_notification(
     request: Request,
     notification_id: str,
@@ -177,19 +200,12 @@ async def resolve_notification(
             detail="OAuth authorization challenges are completed by the provider authorization flow",
         )
 
-    if notification.notification_type == "credential_request":
-        if payload.decision not in {"approve", "cancel", "deny"}:
-            raise HTTPException(status_code=400, detail="Invalid credential request decision")
-        if (
-            payload.decision == "approve"
-            and payload.credential is None
-            and payload.response is None
-            and payload.response_payload is None
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail="Credential payload or response text required for approval",
-            )
+    if notification.notification_type == "credential_request" and payload.decision not in {
+        "approve",
+        "cancel",
+        "deny",
+    }:
+        raise HTTPException(status_code=400, detail="Invalid credential request decision")
     if notification.notification_type == "auth_challenge" and payload.decision not in {
         "approve",
         "continue",
@@ -198,6 +214,38 @@ async def resolve_notification(
         "deny",
     }:
         raise HTTPException(status_code=400, detail="Invalid auth challenge decision")
+
+    if notification.notification_type in CREDENTIAL_NOTIFICATION_TYPES:
+        # The credential input must never reach notification data: only the
+        # shared owner sees it, inside its claim-owned write.
+        safe_data: dict[str, object] = {}
+        if payload.note:
+            safe_data["note"] = payload.note
+        if payload.feedback:
+            safe_data["feedback"] = payload.feedback
+        try:
+            resolved = await resolve_credential_notification(
+                service=svc,
+                notification=notification,
+                decision=payload.decision,
+                user_email=user.email,
+                credentials_provider=request.app.state.providers.credentials,
+                secrets_provider=request.app.state.providers.secrets,
+                response=payload.response,
+                response_payload=payload.response_payload,
+                credential=payload.credential,
+                base_data=safe_data,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ResolutionRejected as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.api_detail()) from None
+        if not resolved:
+            raise HTTPException(
+                status_code=409,
+                detail="Notification already resolved, being resolved, or not found",
+            )
+        return {"ok": True, "notification_id": notification_id, "decision": payload.decision}
 
     # Build resolution data from the request
     data: dict[str, object] = {}
@@ -209,6 +257,25 @@ async def resolve_notification(
         data["feedback"] = payload.feedback
     if payload.response_payload:
         data["response_payload"] = payload.response_payload
+    if payload.draft_text is not None or payload.draft_sha256 is not None:
+        if notification.notification_type != "gate":
+            raise HTTPException(status_code=422, detail="Only a gate takes an edited draft.")
+        gate_payload = notification.payload if isinstance(notification.payload, dict) else {}
+        options = gate_payload.get("options")
+        try:
+            data.update(
+                draft_resolution_data(
+                    gate_payload,
+                    options if isinstance(options, list) else [],
+                    payload.decision,
+                    payload.draft_text,
+                    payload.draft_sha256,
+                )
+            )
+        except GateDraftConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except GateDraftError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     if notification.notification_type == "step_question" and payload.decision not in {
         "cancel",
         "deny",
@@ -240,49 +307,6 @@ async def resolve_notification(
                 data = plain_text_reply_for_questions(payload.response, questions)
             else:
                 raise ValueError("Question response is required")
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    if notification.notification_type == "credential_request" and payload.decision != "approve":
-        data = {}
-    elif notification.notification_type == "credential_request" and payload.decision == "approve":
-        try:
-            data = await build_credential_request_resolution_data(
-                notification=notification,
-                decision=payload.decision,
-                user_email=user.email,
-                credentials_provider=request.app.state.providers.credentials,
-                response=payload.response,
-                response_payload=payload.response_payload,
-                credential=payload.credential,
-            )
-            requested = notification.payload if isinstance(notification.payload, dict) else {}
-            agent_id = requested.get("agent_id")
-            credential_id = data.get("credential_id")
-            if isinstance(agent_id, str) and isinstance(credential_id, str):
-                async with request.app.state.session_factory() as session:
-                    granted = await grant_credential_to_agent(
-                        session,
-                        agent_id=agent_id,
-                        credential_id=credential_id,
-                        owner_email=user.email,
-                    )
-                    if granted:
-                        await session.commit()
-                    data["credential_granted_to_agent"] = True
-                    data["agent_permissions_updated"] = granted
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-    elif notification.notification_type == "auth_challenge":
-        try:
-            data = await build_auth_challenge_resolution_data(
-                notification=notification,
-                decision=payload.decision,
-                user_email=user.email,
-                credentials_provider=request.app.state.providers.credentials,
-                response=payload.response,
-                response_payload=payload.response_payload,
-            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -340,13 +364,12 @@ async def get_attention_action(request: Request, action_id: str) -> AttentionAct
         row = await get_attention_row(session, owner_email=user.email, action_id=action_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Attention action not found")
-        return project_attention_detail(row, can_mutate=user.role != "viewer")
+        work = await task_work_contexts(session, user.email, [row.task_id]) if row.task_id else {}
+        return project_attention_detail(
+            row, can_mutate=user.role != "viewer", work=work.get(row.task_id or "")
+        )
 
 
-@attention_router.post(
-    "/{action_id}/resolve",
-    response_model=AttentionActionResolveResponse,
-)
 async def resolve_attention_action(
     request: Request,
     action_id: str,
@@ -362,9 +385,17 @@ async def resolve_attention_action(
         notification.resolution if isinstance(notification.resolution, dict) else {}
     )
     if notification.status == "resolved":
-        if (
+        same_decision = (
+            str(persisted_resolution.get("decision") or "") == payload.action
+            # A replay reports success only for the exact text the workflow got.
+            and persisted_resolution.get("draft_text") == payload.draft_text
+        )
+        if same_decision and (
             persisted_resolution.get("submission_id") == payload.submission_id
-            and str(persisted_resolution.get("decision") or "") == payload.action
+            or (
+                writes_credentials_on_approval(notification.notification_type, notification.payload)
+                and persisted_resolution.get("state") == "resolved"
+            )
         ):
             return _terminal_action_response(notification)
         raise HTTPException(status_code=409, detail="Attention action is already resolved")
@@ -424,6 +455,8 @@ async def resolve_attention_action(
                     notification_id=action_id,
                     expected_revision=payload.expected_revision,
                     submission_id=payload.submission_id,
+                    draft_text=payload.draft_text,
+                    draft_sha256=payload.draft_sha256,
                 )
             elif payload.action == "cancel":
                 ok = await service.resolve(
@@ -454,13 +487,37 @@ async def resolve_attention_action(
                     submission_id=payload.submission_id,
                     human_answer=True,
                 )
+        except GateDraftConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except GateDraftError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+    elif detail.kind in CREDENTIAL_NOTIFICATION_TYPES:
+        # base_data holds the submission ID and notes only; the credential input
+        # goes to the shared owner and never into notification data.
+        try:
+            resolved = await resolve_credential_notification(
+                service=service,
+                notification=notification,
+                decision=payload.action,
+                user_email=user.email,
+                credentials_provider=request.app.state.providers.credentials,
+                secrets_provider=request.app.state.providers.secrets,
+                response_payload=(
+                    dict(payload.response_fields) if payload.response_fields is not None else None
+                ),
+                credential=payload.credential,
+                base_data=base_data,
+                expected_revision=payload.expected_revision,
+            )
+        except ResolutionRejected as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.api_detail()) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not resolved:
+            raise HTTPException(status_code=409, detail="Attention action changed")
     else:
-        data_factory = None
-        response_fields: dict[str, object] | None = (
-            dict(payload.response_fields) if payload.response_fields is not None else None
-        )
         if detail.kind == "step_question" and payload.action != "cancel":
             if payload.answers is None:
                 raise HTTPException(status_code=400, detail="Question answers are required")
@@ -478,50 +535,6 @@ async def resolve_attention_action(
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-        elif detail.kind == "credential_request":
-
-            async def build_credential() -> dict[str, object]:
-                data = await build_credential_request_resolution_data(
-                    notification=notification,
-                    decision=payload.action,
-                    user_email=user.email,
-                    credentials_provider=request.app.state.providers.credentials,
-                    response_payload=response_fields,
-                    credential=payload.credential,
-                    idempotency_key=f"{action_id}:{payload.submission_id}",
-                )
-                requested = notification.payload if isinstance(notification.payload, dict) else {}
-                agent_id = requested.get("agent_id")
-                credential_id = data.get("credential_id")
-                if isinstance(agent_id, str) and isinstance(credential_id, str):
-                    async with request.app.state.session_factory() as session:
-                        granted = await grant_credential_to_agent(
-                            session,
-                            agent_id=agent_id,
-                            credential_id=credential_id,
-                            owner_email=user.email,
-                        )
-                        if granted:
-                            await session.commit()
-                    data["credential_granted_to_agent"] = True
-                    data["agent_permissions_updated"] = granted
-                return data
-
-            data_factory = build_credential
-        elif detail.kind == "auth_challenge":
-
-            async def build_auth() -> dict[str, object]:
-                return await build_auth_challenge_resolution_data(
-                    notification=notification,
-                    decision=payload.action,
-                    user_email=user.email,
-                    credentials_provider=request.app.state.providers.credentials,
-                    response_payload=response_fields,
-                    idempotency_key=f"{action_id}:{payload.submission_id}",
-                )
-
-            data_factory = build_auth
-
         try:
             ok = await service.resolve(
                 action_id,
@@ -529,7 +542,6 @@ async def resolve_attention_action(
                 base_data,
                 user_email=user.email,
                 expected_revision=payload.expected_revision,
-                data_factory=data_factory,
                 human_answer=detail.kind == "step_question",
             )
         except ResolutionRejected as exc:
@@ -543,3 +555,20 @@ async def resolve_attention_action(
     if terminal.status != "resolved":
         raise HTTPException(status_code=409, detail="Attention action is still resolving")
     return _terminal_action_response(terminal)
+
+
+# Registered explicitly because the decorators cannot select a route class.
+router.add_api_route(
+    "/{notification_id}/resolve",
+    resolve_notification,
+    methods=["POST"],
+    response_model=dict,
+    route_class_override=SanitizedValidationRoute,
+)
+attention_router.add_api_route(
+    "/{action_id}/resolve",
+    resolve_attention_action,
+    methods=["POST"],
+    response_model=AttentionActionResolveResponse,
+    route_class_override=SanitizedValidationRoute,
+)

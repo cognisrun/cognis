@@ -32,6 +32,39 @@ describe('AttentionPanel', () => {
     expect(screen.getByRole('button', { name: 'Reject' })).toBeInTheDocument();
   });
 
+  it('names the task and the app it came from, with the raw error behind Details', () => {
+    render(AttentionPanel, {
+      pause: {
+        pause_type: 'gate',
+        step_name: 'execute_outcome_gate',
+        question: "The 'execute' step didn't succeed. Retry it or cancel the task.",
+        options: [{ action: 'retry', label: 'Retry step' }],
+        detail: 'package_apply rejected the patch at $.pages[0]'
+      },
+      work: {
+        task_id: 'task-release',
+        title: 'Release new photos',
+        origin: { type: 'app', id: 'pcfg-journal', label: 'Journal' }
+      },
+      onGate: vi.fn(),
+      onQuestion: vi.fn()
+    });
+
+    const work = screen.getByTestId('task-attention-work');
+    expect(within(work).getByRole('link', { name: 'Release new photos' })).toHaveAttribute(
+      'href',
+      '/tasks/task-release'
+    );
+    expect(within(work).getByRole('link', { name: 'Journal' })).toHaveAttribute(
+      'href',
+      '/apps/pcfg-journal'
+    );
+    const detail = screen.getByTestId('task-attention-detail');
+    expect(detail.tagName).toBe('DETAILS');
+    expect(detail).not.toHaveAttribute('open');
+    expect(within(detail).getByText('package_apply rejected the patch at $.pages[0]')).toBeInTheDocument();
+  });
+
   it('shows the documents the gate reviews with a link to open them', () => {
     render(AttentionPanel, {
       pause: {
@@ -135,5 +168,36 @@ describe('AttentionPanel', () => {
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel task' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(delivered).toBe('');
+  });
+
+  it('shows a gate draft and sends the edited text only with an edit option that changed it', async () => {
+    const onGate = vi.fn();
+    const draft = 'Line one\nLine two';
+    render(AttentionPanel, {
+      pause: {
+        pause_id: 'gate-d',
+        pause_type: 'gate',
+        step_name: 'review',
+        question: 'Post this reply?',
+        options: [
+          { action: 'continue', label: 'Post', edit: true },
+          { action: 'cancel', label: 'Discard' }
+        ],
+        draft: { text: draft, format: 'markdown', editable: true, sha256: 'sha-d' }
+      },
+      onGate,
+      onQuestion: vi.fn()
+    });
+
+    expect(screen.getByTestId('gate-draft').textContent).toContain('Line two');
+    await fireEvent.click(screen.getByRole('button', { name: 'Post' }));
+    expect(onGate).toHaveBeenLastCalledWith('continue', '', { draft_sha256: 'sha-d' });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Edit draft' }));
+    const edited = 'Příliš žluťoučký\r\nkůň 🐎\n';
+    await fireEvent.input(screen.getByRole('textbox', { name: 'Draft' }), { target: { value: edited } });
+    expect(screen.getByText('Edited')).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('button', { name: 'Post' }));
+    expect(onGate).toHaveBeenLastCalledWith('continue', '', { draft_sha256: 'sha-d', draft_text: edited.replace(/\r\n/g, '\n') });
   });
 });

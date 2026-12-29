@@ -1,4 +1,5 @@
 /** Human Library contracts. Empty scope IDs select the unassigned folder. */
+import { previewKind, type AttachmentPreviewKind } from '$lib/attachments/preview';
 import type { DeliverableIcon, RecordingSummary } from '$lib/types/api';
 
 export type LibraryKind = 'deliverable' | 'artifact';
@@ -439,6 +440,21 @@ export function readerPresentation(item: Pick<LibraryItem, 'kind' | 'format' | '
   const kind = fileKind(item);
   if (item.kind === 'deliverable' && kind === 'rich') return 'fullscreen';
   return kind === 'markdown' || kind === 'text' || (item.kind === 'deliverable' && kind === 'html') ? 'reading' : 'content';
+}
+
+/** What the reader shows of a file inline, from its format and name; null when it can only offer a download. */
+export function artifactViewKind(item: Pick<LibraryItem, 'format' | 'title'>): 'image' | AttachmentPreviewKind | null {
+  if (item.format.startsWith('image/')) return 'image';
+  return previewKind({ filename: item.title ?? '', mime_type: item.format });
+}
+
+/**
+ * Whether the reader (a dashboard window, a modal or a page) can display the resource itself. Every deliverable
+ * renders; a file renders when `ResourceReader` has a view for it. Lists that offer a document to open ask this,
+ * so a new viewer kind reaches them by being added to the reader alone.
+ */
+export function canDisplayResource(item: Pick<LibraryItem, 'kind' | 'format' | 'title'> & { recording?: unknown }): boolean {
+  return item.kind === 'deliverable' || !!item.recording || artifactViewKind(item) !== null;
 }
 
 const thumbnailLimitBytes = 2 * 1024 * 1024;

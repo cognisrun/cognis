@@ -1,6 +1,6 @@
 import { get, type Writable } from 'svelte/store';
 import { request } from '$lib/feedback/transport';
-import { FAILED_RUN_STATUSES, actionRunsParams, type ActionDefinition, type ActionRun, type ActionRunsQuery, type ActionState, type DocumentActionClient, type PendingAction } from './actions';
+import { FAILED_RUN_STATUSES, actionRunFinished, actionRunsParams, type ActionDefinition, type ActionRun, type ActionRunsQuery, type ActionState, type DocumentActionClient, type PendingAction } from './actions';
 import type { LiveContext } from './live-data';
 
 const POLL_MS = 1500, SAVED_MS = 2500;
@@ -57,6 +57,31 @@ export function createActionsRuntime(state: Writable<ActionState>, live?: LiveCo
     }
     watchRuns();
   }
+  // The recorded runs follow the work: a run still going (after a reload, or started on another device) and a
+  // document whose actions start agent work read again when work changes (the app's `work_invalidated` push,
+  // never a timer), so a button is disabled for as long as its run is and comes back when the run ends.
+  let stopWork: (() => void) | null = null, watchingWork = false, reloading = false, reloadAgain = false;
+  function reloadOnWork() {
+    // One read at a time; a push that arrives during it asks for one more.
+    if (reloading) { reloadAgain = true; return; }
+    reloading = true;
+    void reload().finally(() => {
+      reloading = false;
+      if (reloadAgain) { reloadAgain = false; reloadOnWork(); }
+    });
+  }
+  function watchRecordedRuns() {
+    const { items, workOrigin } = get(state);
+    const active = mounted && (!!workOrigin || items.some(run => !actionRunFinished(run.status)));
+    if (active === watchingWork) return;
+    watchingWork = active;
+    if (!active) { stopWork?.(); stopWork = null; return; }
+    // Loaded on demand: only an owner's document with agent work needs the work channel.
+    void import('$lib/stores/workItems').then(({ onWorkChanged }) => {
+      if (!watchingWork || stopWork) return;
+      stopWork = onWorkChanged(reloadOnWork);
+    });
+  }
   function watchRuns() {
     const waiting = get(state).pending.some(item => item.phase === 'running');
     if (waiting && !poll && mounted) poll = setInterval(() => void reload(), POLL_MS);
@@ -71,16 +96,33 @@ export function createActionsRuntime(state: Writable<ActionState>, live?: LiveCo
       }
     }
   }
+  /** The list holds the newest runs only: one still waited for behind many newer ones is looked up by its action. */
+  async function findOlder(source: DocumentActionClient, epoch: number) {
+    const missing = () => get(state).pending.filter(item => item.phase === 'running' && item.runId && !get(state).items.some(run => run.run_id === item.runId));
+    const action = [...new Set(missing().map(item => item.action))];
+    let cursor: string | null | undefined;
+    while (missing().length) {
+      const older = await source.list(id, { mine: true, limit: 50, action, ...(cursor ? { cursor } : {}) });
+      if (epoch !== generation) return;
+      const found = older.items.filter(run => missing().some(item => item.runId === run.run_id));
+      if (found.length) { state.update(value => ({ ...value, items: [...value.items, ...found] })); settle(); }
+      cursor = older.next_cursor;
+      if (!cursor) break;
+    }
+  }
   async function reload() {
     if (!client || !id || !mounted) return;
     const epoch = generation;
     try {
-      const result = await client.list(id);
+      const source = client;
+      const result = await source.list(id);
       if (epoch !== generation) return;
       const origin = result.work_origin?.id ? { type: result.work_origin.type, id: result.work_origin.id } : null;
       loaded = true;
       state.update(value => ({ ...value, items: result.items, canAct: result.can_act, canInspect: result.can_inspect, agentName: result.agent_name ?? null, workOrigin: origin, error: '' }));
       settle();
+      watchRecordedRuns();
+      await findOlder(source, epoch);
     } catch (error) {
       if (epoch !== generation) return;
       const message = error instanceof Error ? error.message : 'Could not load actions.';
@@ -92,6 +134,8 @@ export function createActionsRuntime(state: Writable<ActionState>, live?: LiveCo
   }
   return {
     reload,
+    /** The document the runtime acts on (the ID it was configured with). */
+    documentId: () => id,
     configure(nextId: string, definitions: Record<string, ActionDefinition>, nextClient: DocumentActionClient | null | undefined) {
       const effectiveClient = nextClient === undefined ? (privateClient ??= privateActionClient()) : nextClient;
       const nextIdentity = JSON.stringify(definitions);
@@ -111,6 +155,7 @@ export function createActionsRuntime(state: Writable<ActionState>, live?: LiveCo
     },
     dispose() {
       mounted = false; generation++; loaded = false;
+      watchRecordedRuns();
       stopLive(); stopLive = () => {};
       clearInterval(poll); poll = undefined;
       for (const timer of savedTimers.values()) clearTimeout(timer);
@@ -157,7 +202,7 @@ export function createActionsRuntime(state: Writable<ActionState>, live?: LiveCo
        * An item list names what the run acts on; an undo names the run it reverts. `work_anchor`
        * only places the "Spouští se…" card until the server's own anchor arrives; it is not sent.
        */
-      { work_anchor, ...extra }: { item_label?: string; undo_of?: string; work_anchor?: string } = {},
+      { work_anchor, ...extra }: { item_label?: string; undo_of?: string; retry_of?: string; confirm_repeat?: boolean; work_anchor?: string } = {},
     ) {
       if (!client || !get(state).canAct) throw new Error('Running actions is not permitted.');
       const epoch = generation;

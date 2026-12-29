@@ -62,11 +62,16 @@ async def _refuse_app_revision(
 
 async def _check_chat_declaration(
     session_factory: Any,
-    actor: ContentActor,
-    authoring: ResolvedDeliverableAuthoring,
     raw: dict[str, Any],
+    *,
+    owner: str | None,
+    producer: str | None,
+    project_id: str | None,
 ) -> None:
-    """A chat may name only agents the owner can use and existing hard step profiles."""
+    """A chat may name only agents the owner can use and existing hard step profiles.
+
+    ``producer`` is the lineage's owner agent, which answers the chat at run time.
+    """
     from cognis.core.project_access import resolve_agent_use_grant
     from cognis.core.step_profiles import StepProfileRegistry, StepProfileUnavailableError
     from cognis.models.document_chat import ChatDeclaration
@@ -83,26 +88,7 @@ async def _check_chat_declaration(
             expected="An existing hard step profile, for example system:document-chat",
         ) from exc
     async with session_factory() as db:
-        base = (
-            await authorize_supersedes_target(
-                db,
-                authoring.supersedes,
-                user_email=actor.user_email,
-                accessor_conversation_id=actor.conversation_id,
-                accessor_agent_id=actor.agent_id,
-                accessor_session_id=actor.session_id,
-            )
-            if authoring.supersedes
-            else None
-        )
-        owner = base.owner_email if base is not None else actor.user_email
-        project_id = base.project_id if base is not None else authoring.project_id
-        # "producer" is the lineage's owner agent, which answers the chat at run time.
-        agent_id = (
-            (base.owner_agent_id if base is not None else actor.agent_id)
-            if declaration.agent == "producer"
-            else declaration.agent
-        )
+        agent_id = producer if declaration.agent == "producer" else declaration.agent
         agent = await db.get(Agent, agent_id) if agent_id else None
         usable = (
             owner is not None
@@ -122,6 +108,18 @@ async def _check_chat_declaration(
             path="$.chat.agent",
             expected="producer or an active agent the document owner can use",
         )
+
+
+def _record_chat_profile(row: DeliverableRow, chat: Any) -> None:
+    """Let step-profile deletion find the document's live chat profile."""
+    from cognis.core.document_chat_policy import CHAT_STEP_PROFILE_KEY
+    from cognis.models.document_chat import ChatDeclaration
+
+    if isinstance(chat, dict):
+        row.render_metadata = {
+            **(row.render_metadata or {}),
+            CHAT_STEP_PROFILE_KEY: ChatDeclaration.model_validate(chat).step_profile,
+        }
 
 
 async def write_deliverable_document(
@@ -225,8 +223,25 @@ async def write_deliverable_document(
                 reason="invalid_rich_action_target", path="$.actions", expected=str(exc)
             ) from exc
     if persisted_authoring.rich and persisted_authoring.rich.get("chat"):
+        async with session_factory() as db:
+            revised = (
+                await authorize_supersedes_target(
+                    db,
+                    authoring.supersedes,
+                    user_email=actor.user_email,
+                    accessor_conversation_id=actor.conversation_id,
+                    accessor_agent_id=actor.agent_id,
+                    accessor_session_id=actor.session_id,
+                )
+                if authoring.supersedes
+                else None
+            )
         await _check_chat_declaration(
-            session_factory, actor, authoring, persisted_authoring.rich["chat"]
+            session_factory,
+            persisted_authoring.rich["chat"],
+            owner=revised.owner_email if revised is not None else actor.user_email,
+            producer=revised.owner_agent_id if revised is not None else actor.agent_id,
+            project_id=revised.project_id if revised is not None else authoring.project_id,
         )
     async with session_factory() as db_session:
         try:
@@ -352,16 +367,8 @@ async def write_deliverable_document(
                     **(row.render_metadata or {}),
                     "actions_origin": actions_origin,
                 }
-            chat = persisted_authoring.rich.get("chat") if persisted_authoring.rich else None
-            if isinstance(chat, dict):
-                from cognis.core.document_chat_policy import CHAT_STEP_PROFILE_KEY
-                from cognis.models.document_chat import ChatDeclaration
-
-                # Lets step-profile deletion find the document's live chat profile.
-                row.render_metadata = {
-                    **(row.render_metadata or {}),
-                    CHAT_STEP_PROFILE_KEY: ChatDeclaration.model_validate(chat).step_profile,
-                }
+            if persisted_authoring.rich:
+                _record_chat_profile(row, persisted_authoring.rich.get("chat"))
             if step_run_id is not None:
                 await update_step_run(db_session, step_run_id, deliverable_id=row.deliverable_id)
             if feedback_write is not None:
@@ -389,6 +396,12 @@ async def write_deliverable_document(
             )
             raise DeliverablePersistenceError(f"{type(exc).__name__}: {str(exc)[:500]}") from exc
     return row
+
+
+def chat_revises(payload: dict[str, Any]) -> bool:
+    """Whether a document's chat may revise it, which needs the conversation that wrote it."""
+    chat = payload.get("chat")
+    return isinstance(chat, dict) and bool(chat.get("allow_revisions"))
 
 
 async def publish_human_rich_document(
@@ -460,9 +473,12 @@ async def publish_human_rich_document(
                     "supersedes_not_found",
                     "The deliverable to supersede was not found or is run by another agent.",
                 )
-    if "chat" in payload:
+            revised_project_id = target.project_id
+    if chat_revises(payload):
         raise DeliverableAuthoringError(
-            "invalid_rich_chat_target", "$.chat", "A published document declares no chat."
+            "invalid_rich_chat_target",
+            "$.chat.allow_revisions",
+            "The chat of a document a person publishes cannot revise it.",
         )
     authoring = await resolve_deliverable_authoring(
         {
@@ -499,6 +515,14 @@ async def publish_human_rich_document(
             raise RichPayloadValidationError(
                 reason="invalid_rich_action_target", path="$.actions", expected=str(exc)
             ) from exc
+    if authoring.rich.get("chat"):
+        await _check_chat_declaration(
+            session_factory,
+            authoring.rich["chat"],
+            owner=owner_email,
+            producer=execution_agent_id,
+            project_id=revised_project_id if supersedes is not None else project_id,
+        )
     async with session_factory() as db_session:
         try:
             if fence is not None:
@@ -537,6 +561,7 @@ async def publish_human_rich_document(
                     **(row.render_metadata or {}),
                     "actions_origin": "owner_configured",
                 }
+            _record_chat_profile(row, authoring.rich.get("chat"))
             await db_session.commit()
         except DeliverableRevisionError as exc:
             raise await complete_revision_conflict(db_session, exc) from None

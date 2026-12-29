@@ -3649,7 +3649,7 @@ async def test_runtime_mcp_resolution_passes_workflow_step_context(
         return oauth_service.inject_authorization_header.return_value
 
     oauth_service.inject_authorization_header.side_effect = authorize
-    servers = await _resolve_executor_mcp_servers(
+    runtime = await _resolve_executor_mcp_servers(
         {"config": {"mcp_server_ids": ["mcp-1"]}, "executor_owner_email": "owner@example.com"},
         resolver_sessions,
         providers=SimpleNamespace(mcp_oauth_service=oauth_service),
@@ -3662,7 +3662,7 @@ async def test_runtime_mcp_resolution_passes_workflow_step_context(
         delivery_mode="default",
     )
 
-    assert len(servers) == 1
+    assert len(runtime.servers) == 1
     oauth_service.inject_authorization_header.assert_awaited_once()
     kwargs = oauth_service.inject_authorization_header.await_args.kwargs
     assert kwargs["task_id"] == "task-1"
@@ -3723,7 +3723,7 @@ async def test_runtime_mcp_resolution_skips_unresolved_oauth_server(
     monkeypatch.setattr("cognis.store.queries.get_setting_value", fake_get_setting_value)
 
     diagnostics: dict[str, object] = {}
-    servers = await _resolve_executor_mcp_servers(
+    runtime = await _resolve_executor_mcp_servers(
         {
             "config": {"mcp_server_ids": ["mcp-oauth", "mcp-stdio"]},
             "executor_owner_email": "owner@example.com",
@@ -3734,7 +3734,7 @@ async def test_runtime_mcp_resolution_skips_unresolved_oauth_server(
         diagnostics=diagnostics,
     )
 
-    assert [server.server_id for server in servers] == ["mcp-stdio"]
+    assert [server.server_id for server in runtime.servers] == ["mcp-stdio"]
     assert diagnostics["mcp_servers"][0]["server_id"] == "mcp-oauth"
     assert diagnostics["mcp_servers"][0]["status"] == "authorization_required"
     assert diagnostics["mcp_servers"][0]["transaction_id"] == "txn-1"
@@ -4741,7 +4741,12 @@ async def test_pasted_loopback_callback_completes_authorization(
         executor_provider=FakeExecutorProvider(),
     )
     state, row = _pending_loopback_transaction(service, callback_mode=callback_mode)
-    server = SimpleNamespace(server_id="mcp-1", url="https://mcp.example/mcp", headers={})
+    server = SimpleNamespace(
+        server_id="mcp-1",
+        url="https://mcp.example/mcp",
+        headers={},
+        auth_config={"type": "oauth2"},
+    )
     monkeypatch.setattr(
         "cognis.core.mcp_oauth.get_mcp_oauth_transaction", AsyncMock(return_value=row)
     )
@@ -4873,6 +4878,14 @@ async def test_pasted_callback_loses_race_to_already_claimed_transaction(
     monkeypatch.setattr(
         "cognis.core.mcp_oauth.get_mcp_oauth_transaction", AsyncMock(return_value=row)
     )
+
+    server = SimpleNamespace(
+        server_id="mcp-1",
+        url="https://mcp.example/mcp",
+        headers={},
+        auth_config={"type": "oauth2"},
+    )
+    monkeypatch.setattr("cognis.core.mcp_oauth.get_mcp_server", AsyncMock(return_value=server))
 
     # The executor listener claimed the row between this request's read and its claim.
     async def claimed_elsewhere(session, transaction_id, *, status):

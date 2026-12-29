@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from pydantic import Field, TypeAdapter, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from cognis.models.rich_data import (
     NAME_PATTERN,
@@ -26,6 +27,13 @@ from cognis.models.workflow import StepDefinition, Workflow
 ACTION_FILE_MAX_BYTES = 20 * 1024 * 1024
 MAX_OPTION_QUERIES = 32
 ACTION_GUEST_FILE_MAX_BYTES = 5 * 1024 * 1024
+# The intake input takes what a person would attach to a chat message.
+INTAKE_FILE_MAX_BYTES = 200 * 1024 * 1024
+INTAKE_TEXT_MAX_LENGTH = 8000
+INTAKE_MAX_LINKS = 20
+INTAKE_LINK_MAX_LENGTH = 2048
+INTAKE_MAX_FILES = 10
+INTAKE_MAX_RECORDINGS = 3
 
 
 class ActionInputPresentation(Definition):
@@ -112,12 +120,82 @@ class FileInput(ActionInputPresentation):
 
     @model_validator(mode="after")
     def check_accept(self) -> FileInput:
-        if any(
-            re.fullmatch(r"[a-z0-9!#$&^_.+-]+/(?:[a-z0-9!#$&^_.+-]+|\*)", mime) is None
-            for mime in self.accept
-        ):
-            raise ValueError("accept must contain MIME types or type/* patterns")
+        _check_accept(self.accept)
         return self
+
+
+def _check_accept(accept: list[str]) -> None:
+    if any(
+        re.fullmatch(r"[a-z0-9!#$&^_.+-]+/(?:[a-z0-9!#$&^_.+-]+|\*)", mime) is None
+        for mime in accept
+    ):
+        raise ValueError("accept must contain MIME types or type/* patterns")
+
+
+class IntakeInput(ActionInputPresentation):
+    """A composer: text, links, uploaded files, Library recordings and dictated text.
+
+    The submitted value is ``{text, links, files, recordings, voice_text}``. Files are
+    uploads staged for this action like file inputs; recordings are Library recording
+    IDs the caller may read. Admission hands the workflow file references and, per
+    recording, its transcript artifact or ``transcript_pending``.
+    """
+
+    type: Literal["intake"]
+    required: bool = Field(default=True, exclude_if=lambda value: value is True)
+    placeholder: str | None = Field(default=None, min_length=1, max_length=120)
+    accept: list[str] = Field(default_factory=list, max_length=32)
+    max_files: int = Field(default=INTAKE_MAX_FILES, ge=0, le=INTAKE_MAX_FILES)
+    max_bytes: int = Field(default=INTAKE_FILE_MAX_BYTES, ge=1, le=INTAKE_FILE_MAX_BYTES)
+
+    @model_validator(mode="after")
+    def check_accept(self) -> IntakeInput:
+        _check_accept(self.accept)
+        return self
+
+
+def gives_person_files(definition: ActionDefinition, inputs: dict[str, Any]) -> bool:
+    """Whether raw inputs give files or Library recordings, which only a person may.
+
+    Admission checks uploads and recordings against the person the run acts for; an
+    agent acting for them (any agent entry point) must not pass their files on.
+    """
+    return any(
+        name in inputs
+        and (
+            isinstance(field, FileInput)
+            or (
+                isinstance(field, IntakeInput)
+                and isinstance(inputs[name], dict)
+                and bool(inputs[name].get("files") or inputs[name].get("recordings"))
+            )
+        )
+        for name, field in definition.inputs.items()
+    )
+
+
+def action_file_ids(inputs: dict[str, Any]) -> set[str]:
+    """Every run-bound upload an admitted action's inputs name.
+
+    File inputs are lists of file references; an intake holds its files and the
+    transcripts of its recordings.
+    """
+    refs: list[Any] = []
+    for value in inputs.values():
+        if isinstance(value, list):
+            refs.extend(value)
+        elif isinstance(value, dict):
+            refs.extend(value.get("files") or [])
+            refs.extend(
+                recording.get("transcript")
+                for recording in value.get("recordings") or []
+                if isinstance(recording, dict)
+            )
+    return {
+        ref["artifact_id"]
+        for ref in refs
+        if isinstance(ref, dict) and isinstance(ref.get("artifact_id"), str)
+    }
 
 
 class ActionFileRef(Definition):
@@ -162,6 +240,73 @@ def action_datetime(value: Any) -> str:
     return parsed.isoformat()
 
 
+_ARTIFACT_ID = re.compile(r"art_[0-9a-f]{32}")
+_LINK = re.compile(r"https?://[^\s\x00-\x1f\x7f]+", re.IGNORECASE)
+
+
+def intake_value(value: Any, definition: dict[str, Any]) -> dict[str, Any]:
+    """The canonical intake value: ``{text, links, files, recordings, voice_text}``.
+
+    Files are staged upload IDs and recordings Library recording IDs; admission checks
+    that the caller may hand over each of them.
+    """
+    value = {} if value is None else value
+    if not isinstance(value, dict) or not set(value) <= {
+        "text",
+        "links",
+        "files",
+        "recordings",
+        "voice_text",
+    }:
+        raise ValueError("intake value must be an object")
+    text = value.get("text") or ""
+    voice_text = value.get("voice_text")
+    links = value.get("links") or []
+    files = value.get("files") or []
+    recordings = value.get("recordings") or []
+    if not isinstance(text, str) or len(text) > INTAKE_TEXT_MAX_LENGTH:
+        raise ValueError("intake text exceeds bounds")
+    if voice_text is not None and (
+        not isinstance(voice_text, str) or len(voice_text) > INTAKE_TEXT_MAX_LENGTH
+    ):
+        raise ValueError("intake voice text exceeds bounds")
+    if (
+        not isinstance(links, list)
+        or len(links) > INTAKE_MAX_LINKS
+        or any(
+            not isinstance(link, str)
+            or len(link) > INTAKE_LINK_MAX_LENGTH
+            or _LINK.fullmatch(link) is None
+            for link in links
+        )
+        or len(set(links)) != len(links)
+    ):
+        raise ValueError("intake links must be distinct http(s) URLs")
+    for ids, limit in (
+        (files, definition.get("max_files", INTAKE_MAX_FILES)),
+        (recordings, INTAKE_MAX_RECORDINGS),
+    ):
+        if (
+            not isinstance(ids, list)
+            or len(ids) > limit
+            or any(
+                not isinstance(item, str) or _ARTIFACT_ID.fullmatch(item) is None for item in ids
+            )
+            or len(set(ids)) != len(ids)
+        ):
+            raise ValueError("intake files and recordings must be distinct IDs within limits")
+    result = {
+        "text": text,
+        "links": links,
+        "files": files,
+        "recordings": recordings,
+        "voice_text": voice_text or None,
+    }
+    if definition.get("required", True) and not input_filled(result):
+        raise ValueError("required intake is empty")
+    return result
+
+
 ActionInput = Annotated[
     EnumActionInput
     | DateRangeActionInput
@@ -170,10 +315,12 @@ ActionInput = Annotated[
     | TextActionInput
     | DatetimeInput
     | FileInput
+    | IntakeInput
     | ImageCropInput,
     Field(discriminator="type"),
 ]
-REQUIRE_ANY_INPUTS = (NumberActionInput, TextActionInput, FileInput)
+REQUIRE_ANY_INPUTS = (NumberActionInput, TextActionInput, FileInput, IntakeInput)
+UPLOAD_INPUTS = (FileInput, IntakeInput)
 
 
 def input_label(name: str, definition: ActionInputPresentation) -> str:
@@ -185,12 +332,24 @@ def input_label(name: str, definition: ActionInputPresentation) -> str:
     return spaced[:1].upper() + spaced[1:]
 
 
+def describe_action(name: str, action: ActionDefinition) -> str:
+    """One action for an agent that may run it: its name, label and inputs."""
+    inputs = ", ".join(
+        f"{key} ({input_label(key, field)}; {field.type}"
+        f"{'' if getattr(field, 'required', False) else ', optional'})"
+        for key, field in action.inputs.items()
+    )
+    return f"{name} [{action.label}]: {inputs or 'no inputs'}"
+
+
 def input_filled(value: Any) -> bool:
-    """Whether a canonical number, text or file value counts as provided."""
+    """Whether a canonical number, text, file or intake value counts as provided."""
     if isinstance(value, str):
         return bool(value.strip())
     if isinstance(value, list):
         return bool(value)
+    if isinstance(value, dict):
+        return any(input_filled(part) for part in value.values())
     return value is not None
 
 
@@ -264,6 +423,12 @@ class ActionDefinition(Definition):
     # admission then joins identical requests (RichActions.run). Omitted
     # when true so stored payloads and inline workflow IDs keep their shape.
     confirm_in_view: bool = Field(default=True, exclude_if=lambda value: value is True)
+    # Marks an action nobody can run any more: Work board 0.2.34 and 0.2.35 sent comments
+    # with it. Read so that the other actions of such a board keep working until it is
+    # updated; remove once no board is on those releases.
+    person_only: SkipJsonSchema[bool] = Field(
+        default=False, exclude_if=lambda value: value is False
+    )
     # Only one-click workflows can reuse a completed result.
     idempotent: bool = Field(default=False, exclude_if=lambda value: value is False)
     optimistic: ActionOptimistic | None = None
@@ -293,7 +458,8 @@ class ActionDefinition(Definition):
             for name in group:
                 if not isinstance(self.inputs.get(name), REQUIRE_ANY_INPUTS):
                     raise ValueError(
-                        f"require_any input {name!r} must be a declared number, text or file input"
+                        f"require_any input {name!r} must be a declared number, text, file or "
+                        "intake input"
                     )
         for name, definition in self.inputs.items():
             if (
@@ -401,6 +567,15 @@ ACTION_LAUNCHERS_ADAPTER: TypeAdapter[list[ActionLauncher]] = TypeAdapter(
 )
 
 
+COPY_TEXT_LIMIT = 20_000
+
+
+def validate_copy_text(value: Any) -> None:
+    """The text an `actions` block's Copy button puts on the clipboard."""
+    if not isinstance(value, str) or len(value) > COPY_TEXT_LIMIT:
+        raise ValueError(f"copy_text must be text of at most {COPY_TEXT_LIMIT} characters")
+
+
 def _validate_row_actions(
     value: Any, actions: dict[str, ActionDefinition], field: str = "row_actions"
 ) -> list[dict[str, Any]]:
@@ -468,6 +643,39 @@ def _validate_checklist(block: dict[str, Any], action: ActionDefinition) -> None
             )
         ):
             raise ValueError("checklist item id must match a text, number or single enum input")
+
+
+def _validate_proposal(block: dict[str, Any], actions: dict[str, ActionDefinition]) -> None:
+    """A proposal's Apply sends `{proposal_id, selected: [n]}` and Dismiss `{proposal_id}`."""
+    apply = actions.get(str(block.get("apply")))
+    if apply is None:
+        raise ValueError("proposal apply must name a declared action")
+    selected = apply.inputs.get("selected")
+    if (
+        set(apply.inputs) != {"proposal_id", "selected"}
+        or not isinstance(apply.inputs["proposal_id"], TextActionInput)
+        or not isinstance(selected, EnumActionInput)
+        or not selected.multiple
+        # Apply sends row numbers; listed options must be those numbers, not strings.
+        or (
+            isinstance(selected.options, list)
+            and not all(type(option) is int for option in selected.options)
+        )
+    ):
+        raise ValueError(
+            "proposal apply action must declare exactly a text input proposal_id and a "
+            "multiple enum input selected whose options are row numbers"
+        )
+    if "dismiss" in block:
+        dismiss = actions.get(block["dismiss"])
+        if dismiss is None:
+            raise ValueError("proposal dismiss must name a declared action")
+        if set(dismiss.inputs) != {"proposal_id"} or not isinstance(
+            dismiss.inputs["proposal_id"], TextActionInput
+        ):
+            raise ValueError(
+                "proposal dismiss action must declare exactly a text input proposal_id"
+            )
 
 
 def validate_actions_contract(payload: dict[str, Any]) -> None:
@@ -627,7 +835,14 @@ def validate_actions_contract(payload: dict[str, Any]) -> None:
                         ITEM_ADAPTER.validate_python(block["item"]),
                         actions,
                         payload.get("params") or {},
+                        {page.get("id") for page in payload.get("pages") or []},
                     )
+                if block.get("type") == "item_filter":
+                    from cognis.models.rich_items import validate_item_filter_actions
+
+                    validate_item_filter_actions(block, actions)
+                if block.get("type") == "proposal":
+                    _validate_proposal(block, actions)
                 if block.get("type") == "action_history":
                     for name in block.get("actions") or []:
                         if name not in actions:
@@ -664,6 +879,11 @@ def validate_actions_contract(payload: dict[str, Any]) -> None:
                             )
                     continue
                 if block.get("type") == "actions":
+                    copy_text = block.get("copy_text")
+                    if copy_text is not None and not isinstance(copy_text, dict):
+                        validate_copy_text(copy_text)
+                    if copy_text is not None and block.get("items") is None:
+                        continue  # A panel with only its Copy button.
                     launchers = ACTION_LAUNCHERS_ADAPTER.validate_python(block.get("items"))
                     for launcher in launchers:
                         if launcher.run not in actions:
@@ -698,6 +918,13 @@ class ActionRunRequest(Definition):
     # Run the declared inverse of this earlier run of the caller; the server takes
     # the inputs from that run's result and ignores the submitted ones.
     undo_of: str | None = Field(default=None, min_length=1, max_length=128)
+    # Try the caller's own failed run of this action again. Without ``inputs`` the server uses
+    # what that run recorded, on the current document, and repeats of the request answer with
+    # the one run it starts; with ``inputs`` the person changed something. Either way files the
+    # failed run holds count as uploaded.
+    retry_of: str | None = Field(default=None, min_length=1, max_length=128)
+    # The person agreed to repeat steps of that run that may already have taken effect.
+    confirm_repeat: bool = False
 
 
 class ActionRunUndo(Definition):
@@ -746,6 +973,40 @@ class ActionRunResponse(Definition):
     undo_of: str | None = None
     # Present on a completed run of an action that declares undo.
     undo: ActionRunUndo | None = None
+    # On an unsuccessful run: whether this caller may try it again with the recorded inputs,
+    # and the run that already did.
+    can_retry: bool = False
+    retried_by: str | None = None
+
+
+AgentFixState = Literal["none", "working", "replied", "waiting", "awaiting_owner", "failed"]
+
+
+class ActionFix(Definition):
+    """Where the person's request to the agent about a failed run stands.
+
+    ``state``: ``none`` (not asked yet), ``working`` (the agent is on it), ``replied``
+    (it answered or finished), ``waiting`` (it asked the person something), ``failed``
+    (the request did not reach it), ``awaiting_owner`` (another person commented; only the
+    document owner sends it to the agent).
+    """
+
+    state: AgentFixState
+    #: Whether this person sends to the agent (the owner) or only comments.
+    can_send: bool
+    #: The document's agent, by the name people see.
+    agent_name: str | None = None
+    #: The conversation the request went to, or would go to; the mini chat opens it.
+    conversation_id: str | None = None
+    turn_id: str | None = None
+    #: The comment thread at the action's block.
+    thread_id: str | None = None
+
+
+class AgentFixRequest(Definition):
+    """The prefilled comment the person sends with one tap."""
+
+    body: str = Field(min_length=1, max_length=2000)
 
 
 class ActionStepResponse(Definition):

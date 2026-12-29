@@ -1,20 +1,26 @@
 <script lang="ts">
   import MessageCircle from 'lucide-svelte/icons/message-circle';
   import { auth } from '$lib/stores/auth';
+  import { asyncBlockWaiter } from '$lib/chat-v2/row-heights';
   import { watchDocumentCommentCount } from '$lib/document-comment-counts';
 
   let { id }: { id: string } = $props();
   let count = $state<number>();
   let failed = $state(false);
+  let settled = $state(false);
+  const waiter = asyncBlockWaiter();
   // Lists hand over fresh row objects on every reload; derive the values so the
   // count is read again only when the document or account actually changes.
   const ref = $derived(id);
   const signedIn = $derived(Boolean($auth.user?.email));
   $effect(() => {
-    count = undefined; failed = false;
+    count = undefined; failed = false; settled = false;
     if (!signedIn || !/^(art|dlv)_[a-f0-9]{32}$/.test(ref)) return;
-    return watchDocumentCommentCount(ref, (value, error) => { count = value; failed = error; });
+    return watchDocumentCommentCount(ref, (value: number | undefined, error: boolean, known: boolean) => {
+      count = value; failed = error; settled = known;
+    });
   });
+  $effect(() => waiter.waiting(signedIn && /^(art|dlv)_[a-f0-9]{32}$/.test(ref) && !settled));
 </script>
 
 {#if count}

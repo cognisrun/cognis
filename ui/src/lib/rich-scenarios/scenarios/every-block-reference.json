@@ -82,8 +82,31 @@
             ]
           },
           {
+            "type": "item_filter",
+            "id": "chore_filter",
+            "facets": [{"column": "room", "label": "Room"}],
+            "search_columns": ["title"],
+            "placeholder": "Search chores"
+          },
+          {
             "type": "action_history",
             "title": "Recent treat decisions",
+            "limit": 5
+          },
+          {
+            "type": "proposal",
+            "title": "Proposed chores",
+            "rows": [
+              {"n": 1, "group": "Kitchen", "title": "Refill the water bowl", "meta": "Fresh water, cool", "mode": "auto", "proposal_id": "p-7"},
+              {"n": 2, "group": "Kitchen", "title": "Order more kibble", "meta": "Two bags from the usual shop", "proposal_id": "p-7"},
+              {"n": 3, "group": "Living room", "title": "Vacuum the window perch", "selected": false, "proposal_id": "p-7"}
+            ],
+            "apply": "apply_chores",
+            "dismiss": "dismiss_chores"
+          },
+          {
+            "type": "work_list",
+            "title": "Agents on it now",
             "limit": 5
           },
           {
@@ -830,6 +853,31 @@
       "log_nap": {
         "label": "Log a nap",
         "chat": "Log a completed nap for the household cats."
+      },
+      "apply_chores": {
+        "label": "Apply chores",
+        "chat": "Carry out the chosen chores.",
+        "inputs": {
+          "proposal_id": {
+            "type": "text",
+            "max_length": 64
+          },
+          "selected": {
+            "type": "enum",
+            "multiple": true,
+            "options": [1, 2, 3]
+          }
+        }
+      },
+      "dismiss_chores": {
+        "label": "Dismiss chores",
+        "chat": "Drop the proposed chores.",
+        "inputs": {
+          "proposal_id": {
+            "type": "text",
+            "max_length": 64
+          }
+        }
       }
     },
     "sources": [

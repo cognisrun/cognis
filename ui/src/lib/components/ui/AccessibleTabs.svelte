@@ -51,6 +51,8 @@
 
   // Room kept beside the selected tab so its neighbour shows and the row reads as scrollable.
   const NEIGHBOUR_PEEK = 32;
+  // The button at the edge covers more than that.
+  const CUE_ROOM = 48;
 
   let scroller = $state<HTMLDivElement | null>(null);
   // A row scrolled to the selected tab hides the first tabs; fade the left
@@ -74,7 +76,7 @@
     if (!scroller || !active) return;
     const tab = active.getBoundingClientRect();
     const row = scroller.getBoundingClientRect();
-    const peek = Math.max(0, Math.min(NEIGHBOUR_PEEK, (row.width - tab.width) / 2));
+    const peek = Math.max(0, Math.min(scrollCue ? CUE_ROOM : NEIGHBOUR_PEEK, (row.width - tab.width) / 2));
     if (tab.left < row.left + peek) scroller.scrollLeft += tab.left - row.left - peek;
     else if (tab.right > row.right - peek) scroller.scrollLeft += tab.right - row.right + peek;
     measure();

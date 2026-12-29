@@ -3,6 +3,9 @@ export function documentLink(id: string): string {
   return `/d/${encodeURIComponent(id)}`;
 }
 
+/** A link to a document (or app) at one of its actions, as a failed action's notification carries. */
+export const ACTION_LINK = /^\/(d|apps)\/[^/?#]+\?action=/;
+
 /** Query marker on an app's launch link: the document it opens belongs to Apps. */
 export const APP_LAUNCH_MARKER = { name: 'from', value: 'apps' } as const;
 

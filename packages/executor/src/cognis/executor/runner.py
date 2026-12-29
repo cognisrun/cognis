@@ -28,7 +28,20 @@ from urllib.parse import parse_qs, urlsplit
 from websockets.exceptions import ConnectionClosed
 
 from cognis import json_codec as json
-from cognis.executor.call_journal import MAX_STORED_RESULT_BYTES, CallJournal
+from cognis.executor.background_wait import (
+    BACKGROUND_ARGUMENT,
+    WaitParameter,
+    background_timeout_seconds,
+    background_wait_parameter,
+    run_background_wait,
+    with_background_wait,
+    without_background_arguments,
+)
+from cognis.executor.call_journal import (
+    MAX_STORED_RESULT_BYTES,
+    CallJournal,
+    receipt_journal_path,
+)
 from cognis.executor.component_registry import component_available, load_component
 from cognis.executor.config import get_config_paths
 from cognis.executor.inference_types import json_safe_inference_payload
@@ -54,6 +67,13 @@ from cognis.executor_transport import (
     JSONMessageReceiver,
     JSONMessageSender,
 )
+from cognis.models.captcha import (
+    CAPTCHA_BINDING_KEY,
+    CAPTCHA_CANCEL_METHOD,
+    CAPTCHA_SOLVE_METHOD,
+    CAPTCHA_SOLVE_RPC_KEY,
+    CAPTCHA_SOLVE_TIMEOUT_SECONDS,
+)
 from cognis.models.config import ImageInput
 from cognis.models.executor_calls import EXECUTOR_CALL_SNAPSHOT_MAX_ACTIVE
 from cognis.models.executor_inference import resolve_executor_local_inference_config
@@ -71,7 +91,9 @@ from cognis.models.program import (
 from cognis.models.runtime_capabilities import RuntimeCapabilityReport
 from cognis.models.tool import (
     BACKGROUND_SHELL_STOP_PROTOCOL,
+    CREDENTIAL_MASKING_PROTOCOL,
     MCP_CREDENTIAL_BINDING_PROTOCOL,
+    MCP_SERVER_REPLACE_PROTOCOL,
     ExecutorConfig,
     MCPServerConfig,
     ToolCall,
@@ -82,6 +104,12 @@ from cognis.models.tool import (
 from cognis.providers.circuit_breaker import CircuitBreakerError
 from cognis.providers.llm.stt_segments import STT_SEGMENTS_PROTOCOL
 from cognis.providers.llm.terminal import LLMStreamTerminal, response_incomplete_details
+from cognis.tool_result_masking import (
+    MASKED_AT_SOURCE_KEY,
+    SECRET_VALUES_KEY,
+    ResolvedSecrets,
+    mask_tool_result,
+)
 from cognis.tools.executor.browser.handlers import build_manager_from_config
 from cognis.tools.executor.browser.manager import (
     BROWSER_MANAGER_KEY,
@@ -115,12 +143,20 @@ from cognis.tools.executor.shell import (
     list_background_shell_statuses,
     notify_pending_background_shell_completions,
     set_background_shell_completion_callback,
+    start_background_tool_call,
     stop_background_shell_for_user,
 )
+from cognis.tools.executor.web.definitions import WEB_KNOB_METADATA_KEYS
 from cognis.tools.registry import ToolBackgroundControl, ToolBackgroundRequestOutcome
+from cognis.value_refs import SECRET_REF_PREFIX
 
 logger = logging.getLogger("cognis.executor.runner")
 _PROGRAM_RPC_ACTIVE_TIMEOUT_SECONDS = 300.0
+# The controller's own limit plus room for the image transfer.
+_CAPTCHA_RPC_TIMEOUT_SECONDS = CAPTCHA_SOLVE_TIMEOUT_SECONDS + 15.0
+# How long an abandoned, already started image transfer may still take before
+# the connection that cannot carry it is retired.
+_CAPTCHA_ABANDONED_SEND_SECONDS = 30.0
 
 # Resolve the common MCP runtime only when a configure request supplies servers.
 MCPClient = Any
@@ -217,8 +253,9 @@ def build_mcp_client(*args: Any, **kwargs: Any) -> Any:
     return _mcp_module().build_mcp_client(*args, **kwargs)
 
 
-def mcp_tools_to_definitions(*args: Any, **kwargs: Any) -> Any:
-    return _mcp_module().mcp_tools_to_definitions(*args, **kwargs)
+def mcp_tools_to_definitions(*args: Any, background_wait: bool = True, **kwargs: Any) -> Any:
+    definitions = _mcp_module().mcp_tools_to_definitions(*args, **kwargs)
+    return [with_background_wait(tool) for tool in definitions] if background_wait else definitions
 
 
 def runtime_mcp_server_key(*args: Any, **kwargs: Any) -> Any:
@@ -229,10 +266,40 @@ def validate_unique_server_names(*args: Any, **kwargs: Any) -> Any:
     return _mcp_module().validate_unique_server_names(*args, **kwargs)
 
 
+def _mcp_connection_identity(config: MCPServerConfig) -> tuple[Any, ...]:
+    """What a connection reaches and as whom, apart from the values it refers to.
+
+    A reference gets a new name in every configuration, so only its place counts here; the
+    credential revision tells whether its value changed. The timeout counts because a wait
+    sizes its calls by it.
+    """
+
+    def literals(values: dict[str, str]) -> dict[str, str]:
+        return {
+            name: SECRET_REF_PREFIX if value.startswith(SECRET_REF_PREFIX) else value
+            for name, value in values.items()
+        }
+
+    return (
+        config.transport,
+        config.command,
+        config.args,
+        config.url,
+        literals(config.env),
+        literals(config.headers),
+        config.timeout_seconds,
+    )
+
+
 _HEARTBEAT_INTERVAL = 15
 _RECONNECT_BASE = 1.0
 _RECONNECT_MAX = 60.0
 _MCP_PREPARE_TOTAL_TIMEOUT_SECONDS = 90.0
+# Replacing one server: how long running calls may finish, how long the new process or
+# connection may take, and how long a new call waits for all of it.
+_MCP_CALL_DRAIN_SECONDS = 10.0
+_MCP_REPLACE_START_TIMEOUT_SECONDS = 60.0
+_MCP_REPLACE_CALL_WAIT_SECONDS = 30.0
 _RUNTIME_METADATA_SCHEMA_VERSION = 1
 # Terminal tool results retained in memory so the controller can fetch an
 # outcome after reconnecting to this same executor process.
@@ -441,6 +508,16 @@ def _safe_base_exception_message(exc: BaseException, *, limit: int = 500) -> str
     return _safe_message(str(exc), limit=limit)
 
 
+@dataclass(slots=True)
+class _StartedMCPServer:
+    """Outcome of starting one MCP server; ``client`` is None when it did not come up."""
+
+    client: MCPClient | None
+    tools: list[ToolDefinition]
+    status: dict[str, Any]
+    warnings: list[str]
+
+
 def _mcp_tool_contracts(tools: list[ToolDefinition]) -> list[str]:
     return sorted(
         json.dumps(tool.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
@@ -462,6 +539,23 @@ def _websocket_close_metadata(ws: Any, exc: BaseException | None = None) -> dict
         "close_code": code if isinstance(code, int) else None,
         "close_reason": _safe_message(reason, limit=200) if isinstance(reason, str) else None,
     }
+
+
+def _web_backend_order(web_config: dict[str, Any], axis: str) -> list[str]:
+    """Return the active web backends for one axis in priority order.
+
+    Controllers that predate the ordered lists send only the single default
+    and the availability list; their order is the default first, then the
+    remaining available backends. Remove the fallback once every controller
+    sends ``web_search_backends`` / ``web_fetch_backends``.
+    """
+    ordered = web_config.get(f"web_{axis}_backends")
+    if isinstance(ordered, list):
+        # An empty list means no backend is active; it is not a missing key.
+        return [str(name) for name in ordered]
+    default = str(web_config.get(f"web_{axis}_backend") or "direct")
+    available = web_config.get(f"web_available_{axis}_backends") or []
+    return [default, *(str(name) for name in available if name != default)]
 
 
 def _build_browser_manager(browser_config: dict[str, Any]) -> BrowserManager | None:
@@ -621,7 +715,11 @@ class _ConnectionSender:
     def retire(self) -> None:
         self.retired = True
 
-    async def send(self, payload: str) -> None:
+    async def send(self, payload: str, *, started: asyncio.Event | None = None) -> None:
+        """Send one message; ``started`` is set once its first frame goes out.
+
+        Cancelling before that is clean; cancelling later retires the connection.
+        """
         if self.retired:
             raise RuntimeError("executor connection sender retired")
         send_started = False
@@ -629,6 +727,8 @@ class _ConnectionSender:
         def mark_started() -> None:
             nonlocal send_started
             send_started = True
+            if started is not None:
+                started.set()
 
         try:
             await self.transport.send(payload, on_send_started=mark_started)
@@ -659,6 +759,8 @@ class ExecutorRunner:
         self._speech_streams = ExecutorSpeechStreams()
         self._pending_program_rpcs: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._program_rpc_waiters: dict[str, _ProgramRPCWaiter] = {}
+        # Captcha requests awaiting the controller: future and connection identity.
+        self._pending_captcha_rpcs: dict[str, tuple[asyncio.Future[dict[str, Any]], int]] = {}
         self._program_runtime = ProgramRuntime(executor_id=config.executor_id)
         self._current_ws: Any | None = None
         self._background_controls: dict[str, ToolBackgroundControl] = {}
@@ -696,6 +798,10 @@ class ExecutorRunner:
         self._configured_tool_definitions: list[ToolDefinition] = []
         self._mcp_clients: dict[str, MCPClient] = {}
         self._mcp_client_active_calls: dict[str, int] = {}
+        # Set while one server is being replaced; new calls wait for it.
+        self._mcp_replacements: dict[str, asyncio.Event] = {}
+        # Why a server without a client does not run, shown to a call of one of its tools.
+        self._mcp_unavailable: dict[str, str] = {}
         self._mcp_credential_revisions: dict[str, dict[str, str | int]] = {}
         self._runtime_config_lock = asyncio.Lock()
         self._inference_handler: Any | None = None
@@ -720,11 +826,12 @@ class ExecutorRunner:
 
     async def run(self) -> None:
         if self._call_journal is None:
-            namespace = hashlib.sha256(
-                f"{self.config.controller_url}\0{self.config.executor_id}".encode()
-            ).hexdigest()
             self._call_journal = CallJournal.from_environment(
-                get_config_paths().data_dir / "receipts" / namespace / "dead_letters.sqlite3"
+                receipt_journal_path(
+                    get_config_paths().data_dir,
+                    self.config.controller_url,
+                    self.config.executor_id,
+                )
             )
         watchdog = _EventLoopWatchdog(
             asyncio.get_running_loop(),
@@ -733,6 +840,8 @@ class ExecutorRunner:
         )
         watchdog.start()
         try:
+            # Once per process, before any call can be admitted.
+            await self._call_journal.start()
             while self._running:
                 # Retention expiry must not depend on having a connection: a
                 # long outage would otherwise keep sensitive payloads resident.
@@ -946,6 +1055,7 @@ class ExecutorRunner:
                 if self._current_ws is ws:
                     self._current_ws = None
                 self._fail_program_rpcs_for_connection(ws)
+                self._fail_captcha_rpcs_for_connection(ws)
                 sender = self._connection_senders.pop(id(ws), None)
                 if sender is not None:
                     sender.retire()
@@ -1087,6 +1197,22 @@ class ExecutorRunner:
                 # owns it now; this loop must not pin it until the next frame.
                 del msg, program_future
                 continue
+            if (
+                not isinstance(method, str)
+                and isinstance(msg_id, str)
+                and msg_id in self._pending_captcha_rpcs
+                and ("result" in msg or "error" in msg)
+            ):
+                captcha_future, _connection_id = self._pending_captcha_rpcs.pop(msg_id)
+                if not captcha_future.done():
+                    result = msg.get("result")
+                    if "error" in msg or not isinstance(result, dict):
+                        captcha_future.set_exception(
+                            RuntimeError("Controller rejected the captcha request")
+                        )
+                    else:
+                        captcha_future.set_result(result)
+                continue
             replay_owner = False
             replay_call_id = ""
             if (
@@ -1101,6 +1227,7 @@ class ExecutorRunner:
                     "llm.discover_models",
                     "llm.discover_voices",
                     "executor.mcp.reload_credentials",
+                    "executor.mcp.replace_server",
                 }
                 and isinstance(params, dict)
                 and params.get("_cognis_replay_safe_unary") is True
@@ -1149,14 +1276,19 @@ class ExecutorRunner:
 
             if method == "executor.configure":
                 await self._handle_configure(ws, msg_id, params)
-            elif method == "executor.mcp.reload_credentials":
+            elif method in {"executor.mcp.reload_credentials", "executor.mcp.replace_server"}:
                 creator = (
                     self._create_replay_safe_handler_task
                     if replay_owner
                     else self._create_background_handler_task
                 )
+                handle_mcp_change = (
+                    self._handle_mcp_credential_reload
+                    if method == "executor.mcp.reload_credentials"
+                    else self._handle_mcp_server_replace
+                )
                 creator(
-                    self._handle_mcp_credential_reload(ws, msg_id, params),
+                    handle_mcp_change(ws, msg_id, params),
                     method,
                     **({"call_id": replay_call_id} if replay_owner else {}),
                     **({"owner_ws": ws} if replay_owner else {}),
@@ -1261,8 +1393,14 @@ class ExecutorRunner:
                             },
                         )
                         continue
-                    if not admitted:
-                        report = await self._receipt_report(call_id)
+                    if admitted:
+                        self._remember_accepted_call(call_id)
+                    else:
+                        try:
+                            report = await self._receipt_report(call_id)
+                        except (OSError, ValueError, sqlite3.Error) as exc:
+                            await self._send_receipt_journal_error(ws, msg_id, exc)
+                            continue
                         if report is not None and report.get("state") == "terminal":
                             await self._send_rpc_result(ws, msg_id, report["result"])
                         else:
@@ -1354,12 +1492,22 @@ class ExecutorRunner:
                     )
             elif method == "tool.result_ack":
                 acknowledged = False
-                if self._call_journal is not None:
-                    acknowledged = await self._call_journal.acknowledge(
-                        str(params.get("call_id") or ""),
-                        scope=params.get("scope"),
-                        require_scope=True,
+                if not isinstance(params.get("scope"), dict | None):
+                    await self._send_rpc_error(
+                        ws, msg_id, -32602, "tool.result_ack scope must be an object"
                     )
+                    continue
+                if self._call_journal is not None:
+                    try:
+                        acknowledged = await self._call_journal.acknowledge(
+                            str(params.get("call_id") or ""),
+                            scope=params.get("scope"),
+                            require_scope=True,
+                        )
+                    except (OSError, ValueError, sqlite3.Error) as exc:
+                        # Not acknowledged: the controller keeps the call and asks again.
+                        await self._send_receipt_journal_error(ws, msg_id, exc)
+                        continue
                 if acknowledged:
                     # The controller recorded the result, so it was delivered.
                     tracked = self._unconfirmed_results.pop(str(params["call_id"]), None)
@@ -1738,16 +1886,31 @@ class ExecutorRunner:
         if not call_id:
             await self._send_rpc_error(ws, msg_id, -32602, "tool.result_fetch requires call_id")
             return None
+        if not isinstance(params.get("scope"), dict | None):
+            await self._send_rpc_error(
+                ws, msg_id, -32602, "tool.result_fetch scope must be an object"
+            )
+            return None
         payload: dict[str, Any] = {
             "call_id": call_id,
             "executor_instance_id": self.executor_instance_id,
         }
-        report = await self._receipt_report(call_id, scope=params.get("scope"), require_scope=True)
+        try:
+            report = await self._receipt_report(
+                call_id, scope=params.get("scope"), require_scope=True
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            # Report the failure, not an answer without the journal's evidence.
+            await self._send_receipt_journal_error(ws, msg_id, exc)
+            return
         if report is not None:
             await self._send_rpc_result(ws, msg_id, report)
             return
         self._prune_retained_results()
-        retained = self._completed_call_results.get(call_id)
+        # With a journal, only its row proves the scope a result belongs to. A
+        # call without one predates a journal replacement, so its result is
+        # not handed out.
+        retained = self._completed_call_results.get(call_id) if self._call_journal is None else None
         if retained is not None:
             payload["state"] = "terminal"
             payload["result"] = dict(retained)
@@ -1757,8 +1920,10 @@ class ExecutorRunner:
             # The call definitely reached this process but its result is no
             # longer retained. The outcome is unrecoverable, never "never ran".
             payload["state"] = "terminal_result_unavailable"
-        elif self._accepted_call_ids_overflowed:
-            # History was truncated, so absence proves nothing.
+        elif self._accepted_call_ids_overflowed or (
+            self._call_journal is not None and self._call_journal.evidence_lost
+        ):
+            # History was truncated or replaced, so absence proves nothing.
             payload["state"] = "indeterminate"
         else:
             payload["state"] = "unknown"
@@ -1793,6 +1958,25 @@ class ExecutorRunner:
             elif call_id in self._accepted_call_ids:
                 report["state"] = "terminal_result_unavailable"
         return report
+
+    async def _send_receipt_journal_error(
+        self, ws: Any, msg_id: str | None, exc: OSError | ValueError | sqlite3.Error
+    ) -> None:
+        """Answer a receipt lookup or acknowledgement the journal could not serve."""
+        # The journal already logged the failed operation.
+        await self._send_rpc_error(
+            ws,
+            msg_id,
+            -32000,
+            "Executor receipt journal is unavailable; check executor logs, disk space "
+            "and permissions.",
+            data={
+                "code": "executor_receipt_journal_unavailable",
+                "error_type": type(exc).__name__,
+                "storage_error_code": getattr(exc, "sqlite_errorcode", None)
+                or getattr(exc, "errno", None),
+            },
+        )
 
     async def _dead_letter(
         self, call_id: str, result: dict[str, Any], params: dict[str, Any] | None = None
@@ -2088,17 +2272,12 @@ class ExecutorRunner:
         # Generate dynamic web tool definitions from controller-provided config
         web_config_raw = params.get("web_config") or {}
         web_backends = web_config_raw.get("web_available_backends", ["direct"])
+        web_search_backends = _web_backend_order(web_config_raw, "search")
+        web_fetch_backends = _web_backend_order(web_config_raw, "fetch")
         browser_config = config.get("browser") if isinstance(config, dict) else {}
         web_modules = load_component("web")
         if web_modules:
-            web_defs = web_modules[0].web_tool_definitions(
-                web_backends,
-                default_backend=web_config_raw.get("web_backend"),
-                available_search_backends=web_config_raw.get("web_available_search_backends"),
-                available_fetch_backends=web_config_raw.get("web_available_fetch_backends"),
-                default_search_backend=web_config_raw.get("web_search_backend"),
-                default_fetch_backend=web_config_raw.get("web_fetch_backend"),
-            )
+            web_defs = web_modules[0].web_tool_definitions(web_search_backends, web_fetch_backends)
         else:
             web_defs = []
         browser_config_dict = browser_config if isinstance(browser_config, dict) else {}
@@ -2130,9 +2309,11 @@ class ExecutorRunner:
                 "lsp_idle_timeout_seconds": effective_lsp_config.idle_timeout_seconds,
                 "lsp_max_concurrent_servers": effective_lsp_config.max_concurrent_servers,
                 "lsp_python_type_diagnostics": effective_lsp_config.python_type_diagnostics,
+                "web_search_backends": web_search_backends,
+                "web_fetch_backends": web_fetch_backends,
                 "web_backend": web_config_raw.get("web_backend", "direct"),
-                "web_search_backend": web_config_raw.get("web_search_backend", "direct"),
-                "web_fetch_backend": web_config_raw.get("web_fetch_backend", "direct"),
+                "web_search_backend": web_search_backends[0] if web_search_backends else None,
+                "web_fetch_backend": web_fetch_backends[0] if web_fetch_backends else None,
                 "web_fetch_fallback_browser": web_config_raw.get(
                     "web_fetch_fallback_browser", True
                 ),
@@ -2158,6 +2339,11 @@ class ExecutorRunner:
                 "web_browser_fetch_headed_fallback_enabled": web_config_raw.get(
                     "web_browser_fetch_headed_fallback_enabled", True
                 ),
+                **{
+                    key: web_config_raw[key]
+                    for key in WEB_KNOB_METADATA_KEYS
+                    if key in web_config_raw
+                },
                 "web_concurrency": web_config_raw.get("web_concurrency", {}),
                 "web_available_backends": web_backends,
                 "web_available_search_backends": web_config_raw.get(
@@ -2242,6 +2428,7 @@ class ExecutorRunner:
             old_clients = self._mcp_clients
             self._mcp_clients = staged_mcp_clients
             self._mcp_credential_revisions = dict(params.get("mcp_credential_revisions") or {})
+            self._mcp_unavailable = {}
 
             # Register skill tool handlers from controller-provided manifests
             skill_manifests_raw = params.get("skill_manifests") or []
@@ -2472,7 +2659,21 @@ class ExecutorRunner:
                     await self._send_rpc_result(ws, msg_id, {"state": "superseded"})
                     return
                 self._mcp_clients.update(clients)
+                revisions = params.get("mcp_credential_revisions")
+                for key in clients:
+                    revision = revisions.get(key) if isinstance(revisions, dict) else None
+                    if isinstance(revision, dict):
+                        self._set_mcp_revision(key, revision)
+                    self._mcp_unavailable.pop(key, None)
                 clients = {}
+                retried_keys = {runtime_mcp_server_key(server) for server in servers}
+                self._configured_tool_definitions = [
+                    tool
+                    for tool in self._configured_tool_definitions
+                    if tool.source.type != "local_mcp"
+                    or runtime_mcp_server_key(tool.source) not in retried_keys
+                    or runtime_mcp_server_key(tool.source) not in self._mcp_clients
+                ]
                 self._configured_tool_definitions.extend(tools)
                 for tool in tools:
                     self._tool_handlers[tool.name] = self._build_mcp_handler(tool)
@@ -2491,41 +2692,276 @@ class ExecutorRunner:
                 self._runtime_metadata["warnings"] = [
                     warning for warning in previous_warnings if warning not in failed_warnings
                 ] + warnings
-                self._runtime_state = "degraded" if self._runtime_metadata["warnings"] else "active"
-                report = self._capability_report
-                self._capability_report = (
-                    report.model_copy(
-                        update={
-                            "observed_tools": [
-                                tool.name for tool in self._configured_tool_definitions
-                            ],
-                            "observed_at": datetime.now(UTC).isoformat(),
-                        }
-                    )
-                    if report is not None
-                    else await self._current_capability_report()
-                )
-                self._runtime_metadata["observed_capabilities"] = (
-                    self._capability_report.model_dump(mode="json")
-                )
+                runtime = await self._refresh_mcp_runtime_report()
                 await self._notify_tools_changed(ws)
-                await self._send_rpc_result(
-                    ws,
-                    msg_id,
-                    {
-                        "state": "applied",
-                        "runtime_state": self._runtime_state,
-                        "applied_version": self._config_version,
-                        "observed_tools": [
-                            tool.model_dump(mode="json")
-                            for tool in self._configured_tool_definitions
-                        ],
-                        "runtime_metadata": self._public_runtime_metadata(),
-                    },
-                )
+                await self._send_rpc_result(ws, msg_id, {"state": "applied", **runtime})
         finally:
             if clients:
                 await self._close_clients(clients, suppress_cancelled=True)
+
+    def _set_mcp_revision(self, server_id: str, revision: dict[str, Any] | None) -> None:
+        if revision is None:
+            self._mcp_credential_revisions.pop(server_id, None)
+        else:
+            self._mcp_credential_revisions[server_id] = dict(revision)
+        self._runtime_metadata["mcp_credential_revisions"] = dict(self._mcp_credential_revisions)
+
+    async def _refresh_mcp_runtime_report(self) -> dict[str, Any]:
+        """Recompute the runtime state after a change of MCP servers and describe it."""
+
+        self._runtime_state = "degraded" if self._runtime_metadata["warnings"] else "active"
+        report = self._capability_report
+        self._capability_report = (
+            report.model_copy(
+                update={
+                    "observed_tools": [tool.name for tool in self._configured_tool_definitions],
+                    "observed_at": datetime.now(UTC).isoformat(),
+                }
+            )
+            if report is not None
+            else await self._current_capability_report()
+        )
+        self._runtime_metadata["observed_capabilities"] = self._capability_report.model_dump(
+            mode="json"
+        )
+        return {
+            "runtime_state": self._runtime_state,
+            "applied_version": self._config_version,
+            "observed_tools": [
+                tool.model_dump(mode="json") for tool in self._configured_tool_definitions
+            ],
+            "runtime_metadata": self._public_runtime_metadata(),
+            "mcp_credential_revisions": dict(self._mcp_credential_revisions),
+        }
+
+    async def _handle_mcp_server_replace(
+        self, ws: Any, msg_id: str | None, params: dict[str, Any]
+    ) -> None:
+        """Make one MCP server run with the given configuration and values, or stop it.
+
+        Repeating a request is harmless: a server that already runs with the revision is left
+        alone. The runtime lock is held throughout, so this never overlaps with a configure.
+        """
+
+        server_id = str(params.get("server_id") or "")
+        server_raw = params.get("server")
+        revision = params.get("credential_revision")
+        server: MCPServerConfig | None = None
+        if server_raw is not None:
+            try:
+                server = MCPServerConfig.model_validate(server_raw)
+            except ValueError:
+                server_id = ""
+        if not server_id or (
+            server is not None
+            and (str(server.server_id or "") != server_id or not isinstance(revision, dict))
+        ):
+            await self._send_rpc_error(ws, msg_id, -32602, "Invalid MCP server replacement")
+            return
+        async with self._runtime_config_lock:
+            if params.get("config_version") != self._config_version or self._runtime_state not in {
+                "active",
+                "degraded",
+            }:
+                result: dict[str, Any] = {"state": "superseded"}
+            elif server is None:
+                result = await self._stop_mcp_server(server_id, str(params.get("message") or ""))
+            else:
+                secrets = {
+                    str(key): str(value) for key, value in (params.get("secrets") or {}).items()
+                }
+                result = await self._replace_mcp_server(
+                    server_id, server, secrets, dict(revision or {})
+                )
+            if result.pop("tools_changed", False):
+                await self._notify_tools_changed(ws)
+        logger.info(
+            "MCP: server replacement finished",
+            extra={"extra_data": {"server_id": server_id, "state": result["state"]}},
+        )
+        await self._send_rpc_result(ws, msg_id, result)
+
+    async def _replace_mcp_server(
+        self,
+        server_id: str,
+        server: MCPServerConfig,
+        secrets: dict[str, str],
+        revision: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Swap in a client with new values.
+
+        An HTTP client is connected and checked before the old one is dropped. A stdio server is
+        stopped first and started only after its process has exited, because it may hold a port,
+        a lock, a file or the only session its account allows. It is never started again with the
+        old values: if the new process does not come up, its tools say so.
+        """
+
+        current = self._mcp_clients.get(server_id)
+        if current is not None and self._mcp_credential_revisions.get(server_id) == revision:
+            # The controller may have missed the answer that said so.
+            return {
+                "state": "unchanged",
+                "running": True,
+                "credential_revision": revision,
+                **await self._refresh_mcp_runtime_report(),
+            }
+        staged: _StartedMCPServer | None = None
+        if server.transport != "stdio":
+            staged = await self._start_replacement_mcp_server(server, secrets)
+            if staged.client is None and current is not None:
+                return {
+                    "state": "failed",
+                    "running": True,
+                    "error_class": staged.status.get("error_class"),
+                    "message": staged.status.get("message"),
+                    **await self._refresh_mcp_runtime_report(),
+                }
+        gate = asyncio.Event()
+        self._mcp_replacements[server_id] = gate
+        try:
+            if current is not None:
+                if not await self._drain_mcp_calls(server_id, float(server.timeout_seconds)):
+                    if staged is not None and staged.client is not None:
+                        await self._close_clients(
+                            {server_id: staged.client}, suppress_cancelled=True
+                        )
+                    return {"state": "busy", "running": True}
+                await self._retire_mcp_client(server_id)
+            if staged is None:
+                staged = await self._start_replacement_mcp_server(server, secrets)
+            tools_changed = False
+            if staged.client is not None:
+                self._mcp_clients[server_id] = staged.client
+                self._set_mcp_revision(server_id, revision)
+                self._mcp_unavailable.pop(server_id, None)
+                tools_changed = self._set_mcp_server_tools(server_id, staged.tools)
+            else:
+                self._mcp_unavailable[server_id] = str(staged.status.get("message") or "")
+            self._set_mcp_server_status(server_id, server.name, staged.status, staged.warnings)
+            return {
+                "state": "applied" if staged.client is not None else "failed",
+                "running": staged.client is not None,
+                "credential_revision": revision if staged.client is not None else None,
+                "error_class": staged.status.get("error_class"),
+                "message": staged.status.get("message"),
+                "tools_changed": tools_changed,
+                **await self._refresh_mcp_runtime_report(),
+            }
+        finally:
+            self._mcp_replacements.pop(server_id, None)
+            gate.set()
+
+    async def _stop_mcp_server(self, server_id: str, message: str) -> dict[str, Any]:
+        """Stop a server that may no longer run, even when a call does not finish in time."""
+
+        gate = asyncio.Event()
+        self._mcp_replacements[server_id] = gate
+        try:
+            self._mcp_unavailable[server_id] = message
+            if server_id in self._mcp_clients:
+                await self._drain_mcp_calls(server_id, _MCP_CALL_DRAIN_SECONDS)
+                await self._retire_mcp_client(server_id)
+            tools_changed = self._set_mcp_server_tools(server_id, [])
+            self._set_mcp_server_status(server_id, None, None, [])
+            return {
+                "state": "stopped",
+                "running": False,
+                "tools_changed": tools_changed,
+                **await self._refresh_mcp_runtime_report(),
+            }
+        finally:
+            self._mcp_replacements.pop(server_id, None)
+            gate.set()
+
+    async def _drain_mcp_calls(self, server_key: str, timeout_seconds: float) -> bool:
+        """Wait for running calls of one server; whether none is left."""
+
+        deadline = asyncio.get_running_loop().time() + max(
+            1.0, min(timeout_seconds, _MCP_CALL_DRAIN_SECONDS)
+        )
+        while (
+            self._mcp_client_active_calls.get(server_key, 0) > 0
+            and asyncio.get_running_loop().time() < deadline
+        ):
+            await asyncio.sleep(0.05)
+        return self._mcp_client_active_calls.get(server_key, 0) == 0
+
+    async def _retire_mcp_client(self, server_key: str) -> None:
+        """Close a client; for stdio this returns only after the process has exited."""
+
+        client = self._mcp_clients.pop(server_key)
+        self._set_mcp_revision(server_key, None)
+        await self._close_clients({server_key: client}, suppress_cancelled=True)
+
+    async def _start_replacement_mcp_server(
+        self, server: MCPServerConfig, secrets: dict[str, str]
+    ) -> _StartedMCPServer:
+        try:
+            async with asyncio.timeout(_MCP_REPLACE_START_TIMEOUT_SECONDS):
+                clients, tools, statuses, warnings = await self._prepare_mcp_runtime(
+                    [server], secrets
+                )
+        except TimeoutError:
+            return _StartedMCPServer(
+                client=None,
+                tools=[],
+                status={
+                    "server_id": server.server_id,
+                    "name": server.name,
+                    "phase": "initialize",
+                    "status": "failed",
+                    "error_class": "timeout",
+                    "message": f"MCP server {server.name} did not start in time.",
+                },
+                warnings=[f"MCP server {server.name} failed during initialize."],
+            )
+        return _StartedMCPServer(
+            client=clients.get(runtime_mcp_server_key(server)),
+            tools=tools,
+            status=statuses[0],
+            warnings=warnings,
+        )
+
+    def _set_mcp_server_tools(self, server_id: str, tools: list[ToolDefinition]) -> bool:
+        """Publish the tools of one server in place of its previous ones; whether they changed.
+
+        The handler of a removed tool stays, so a call that is already on its way gets the reason
+        instead of "unknown tool".
+        """
+
+        definitions = self._configured_tool_definitions
+        previous = [tool for tool in definitions if tool.source.server_id == server_id]
+        if _mcp_tool_contracts(previous) == _mcp_tool_contracts(tools):
+            return False
+        position = next(
+            (index for index, tool in enumerate(definitions) if tool.source.server_id == server_id),
+            len(definitions),
+        )
+        others = [tool for tool in definitions if tool.source.server_id != server_id]
+        self._configured_tool_definitions = [*others[:position], *tools, *others[position:]]
+        for tool in tools:
+            self._tool_handlers[tool.name] = self._build_mcp_handler(tool)
+        return True
+
+    def _set_mcp_server_status(
+        self,
+        server_id: str,
+        name: str | None,
+        status: dict[str, Any] | None,
+        warnings: list[str],
+    ) -> None:
+        statuses = self._runtime_metadata.get("mcp_servers", [])
+        name = name or next(
+            (str(item.get("name")) for item in statuses if item.get("server_id") == server_id), None
+        )
+        self._runtime_metadata["mcp_servers"] = [
+            item for item in statuses if item.get("server_id") != server_id
+        ] + ([status] if status is not None else [])
+        self._runtime_metadata["warnings"] = [
+            warning
+            for warning in self._runtime_metadata.get("warnings", [])
+            if name is None or not warning.startswith(f"MCP server {name} ")
+        ] + warnings
 
     async def _handle_mcp_credential_reload_unlocked(
         self,
@@ -2632,15 +3068,7 @@ class ExecutorRunner:
             )
             return None
 
-        deadline = asyncio.get_running_loop().time() + max(
-            1.0, min(float(server.timeout_seconds), 10.0)
-        )
-        while (
-            self._mcp_client_active_calls.get(server_key, 0) > 0
-            and asyncio.get_running_loop().time() < deadline
-        ):
-            await asyncio.sleep(0.05)
-        if self._mcp_client_active_calls.get(server_key, 0) > 0:
+        if not await self._drain_mcp_calls(server_key, float(server.timeout_seconds)):
             await self._close_clients(staged_clients, suppress_cancelled=True)
             await _respond(
                 {
@@ -3011,6 +3439,14 @@ class ExecutorRunner:
         request_runtime_metadata = params.get("runtime_metadata")
         if not isinstance(request_runtime_metadata, dict):
             request_runtime_metadata = {}
+        # Values the controller resolved for this call. A result leaves this
+        # handler (to the controller, the receipt journal) only with them masked.
+        raw_secrets = request_runtime_metadata.get(SECRET_VALUES_KEY)
+        # A controller that predates masking sends no list, even for a call that
+        # carried a resolved credential, so its absence is not "no secrets". Only a
+        # call whose list was present (possibly empty) is marked as masked.
+        secrets_declared = isinstance(raw_secrets, list)
+        secret_values = ResolvedSecrets.from_dispatch(request_runtime_metadata)
         if str(call_id) not in self._call_records:
             self._register_call(
                 str(call_id),
@@ -3079,10 +3515,13 @@ class ExecutorRunner:
                     schema=tool_input_schema(definition) if definition is not None else None,
                 )
                 if validation_error is not None:
-                    result = ToolResult(
-                        output=json.dumps(validation_error.as_tool_result()),
-                        is_error=True,
-                        metadata={"code": "invalid_tool_arguments"},
+                    result = mask_tool_result(
+                        ToolResult(
+                            output=json.dumps(validation_error.as_tool_result()),
+                            is_error=True,
+                            metadata={"code": "invalid_tool_arguments"},
+                        ),
+                        secret_values,
                     )
                     await self._send_tool_execution_result(
                         ws,
@@ -3119,6 +3558,21 @@ class ExecutorRunner:
                     return await self._call_controller_program_tool(payload)
 
                 ctx.runtime_metadata["_program_rpc_call"] = _program_rpc_call
+                # A controller that may solve captchas for this call sends a binding
+                # token; it stays in this closure, tools get only the callable.
+                captcha_binding = ctx.runtime_metadata.pop(CAPTCHA_BINDING_KEY, None)
+                captcha_binding_id = (
+                    captcha_binding.get("binding_id") if isinstance(captcha_binding, dict) else None
+                )
+                if isinstance(captcha_binding_id, str) and captcha_binding_id:
+
+                    async def _captcha_solve_rpc(request: dict[str, Any]) -> dict[str, Any]:
+                        return await self._call_controller_captcha_solve(
+                            ws,
+                            {**request, "call_id": str(call_id), "binding_id": captcha_binding_id},
+                        )
+
+                    ctx.runtime_metadata[CAPTCHA_SOLVE_RPC_KEY] = _captcha_solve_rpc
 
                 async def _send_tool_chunk(delta: str, stream: str | None) -> None:
                     # Progress is advisory. Losing the socket mid-execution must
@@ -3251,6 +3705,7 @@ class ExecutorRunner:
             )
         finally:
             if result is not None:
+                result = mask_tool_result(result, secret_values)
                 result_payload = {
                     "call_id": call_id,
                     "output": result.output,
@@ -3259,6 +3714,8 @@ class ExecutorRunner:
                     "metadata": result.metadata,
                     "attachments": result.attachments,
                     "structured_content": result.structured_content,
+                    # Receipts carry it: a recovered result was masked here.
+                    **({MASKED_AT_SOURCE_KEY: True} if secrets_declared else {}),
                 }
             self._active_calls.pop(call_id, None)
             self._background_controls.pop(str(call_id), None)
@@ -4082,6 +4539,9 @@ class ExecutorRunner:
             record["turn_id"] = turn_id
         self._terminal_call_records.pop(call_id, None)
         self._call_records[call_id] = record
+        self._remember_accepted_call(call_id)
+
+    def _remember_accepted_call(self, call_id: str) -> None:
         self._accepted_call_ids.pop(call_id, None)
         self._accepted_call_ids[call_id] = None
         while len(self._accepted_call_ids) > _MAX_ACCEPTED_CALL_IDS:
@@ -4198,6 +4658,8 @@ class ExecutorRunner:
             "program_result_protocol": PROGRAM_FULL_RESULTS_PROTOCOL,
             "program_environment_protocol": PROGRAM_ENVIRONMENTS_PROTOCOL,
             "background_shell_stop_protocol": BACKGROUND_SHELL_STOP_PROTOCOL,
+            "mcp_server_replace_protocol": MCP_SERVER_REPLACE_PROTOCOL,
+            "credential_masking_protocol": CREDENTIAL_MASKING_PROTOCOL,
             "stt_protocol": STT_SEGMENTS_PROTOCOL,
             "token": self.config.controller_token,
             "environment": _build_environment_payload(),
@@ -4237,6 +4699,7 @@ class ExecutorRunner:
             active_calls=len(self._active_calls),
             configured=self._configured,
             state=self._runtime_state,
+            receipt_journal=self._call_journal.status() if self._call_journal else None,
         )
         if (
             not force
@@ -4398,6 +4861,7 @@ class ExecutorRunner:
                     tools,
                     timeout_seconds=server.timeout_seconds,
                     server_id=server.server_id,
+                    background_wait=not server.called_by_controller,
                 )
             )
         return clients, discovered, statuses, warnings
@@ -4424,30 +4888,143 @@ class ExecutorRunner:
                     tools,
                     timeout_seconds=server.timeout_seconds,
                     server_id=server.server_id,
+                    background_wait=not server.called_by_controller,
                 )
             )
         return discovered
 
-    def _build_mcp_handler(self, tool: ToolDefinition) -> Any:
-        async def _handler(arguments: dict[str, Any], context: Any) -> Any:
-            server_key = runtime_mcp_server_key(tool.source)
-            client = self._mcp_clients[server_key]
-            revision = self._mcp_credential_revisions.get(str(tool.source.server_id))
-            if (
-                isinstance(revision, dict)
-                and str(revision.get("token_id", "")).startswith("credential:")
-                and context.runtime_metadata.get("mcp_binding_revision") != revision
-            ):
+    async def _mcp_call_client(
+        self, tool: ToolDefinition, runtime_metadata: dict[str, Any]
+    ) -> MCPClient | ToolResult:
+        """Return the client this call may use now, or the error that refuses it."""
+
+        server_key = runtime_mcp_server_key(tool.source)
+        replacement = self._mcp_replacements.get(server_key)
+        if replacement is not None:
+            try:
+                await asyncio.wait_for(replacement.wait(), _MCP_REPLACE_CALL_WAIT_SECONDS)
+            except TimeoutError:
                 return ToolResult(
-                    output="MCP credential binding changed or is unauthorized; reconfigure the executor before retrying.",
+                    output=(
+                        f"MCP server {tool.source.server_name} is being restarted with a "
+                        "changed value. Try again shortly."
+                    ),
+                    is_error=True,
+                    metadata={"code": "mcp_server_restarting", "retryable": True},
+                )
+        client = self._mcp_clients.get(server_key)
+        if client is None:
+            reason = self._mcp_unavailable.get(server_key) or "it could not be started"
+            return ToolResult(
+                output=f"MCP server {tool.source.server_name} is not running: {reason}",
+                is_error=True,
+                metadata={"code": "mcp_server_not_running"},
+            )
+        revision = self._mcp_credential_revisions.get(str(tool.source.server_id))
+        if (
+            isinstance(revision, dict)
+            and str(revision.get("token_id", "")).startswith("credential:")
+            and runtime_metadata.get("mcp_binding_revision") != revision
+        ):
+            return ToolResult(
+                output="MCP credential binding changed or is unauthorized; reconfigure the executor before retrying.",
+                is_error=True,
+                metadata={"code": "mcp_credential_revision_mismatch"},
+            )
+        return client
+
+    async def _start_mcp_background_wait(
+        self,
+        tool: ToolDefinition,
+        parameter: WaitParameter,
+        arguments: dict[str, Any],
+        context: Any,
+        started_client: MCPClient,
+    ) -> ToolResult:
+        try:
+            timeout_seconds = background_timeout_seconds(arguments)
+        except ValueError as exc:
+            return ToolResult(
+                output=str(exc), is_error=True, metadata={"code": "invalid_arguments"}
+            )
+        raw_tool_name = tool.source.raw_tool_name or tool.name
+        runtime_metadata = dict(context.runtime_metadata)
+        call_arguments = without_background_arguments(arguments)
+        server_id = str(tool.source.server_id)
+        started_as = (
+            self._mcp_credential_revisions.get(server_id),
+            _mcp_connection_identity(started_client.config),
+        )
+
+        async def wait_once(attempt_arguments: dict[str, Any]) -> ToolResult:
+            # Not counted as an active call: a replacement of the server must not wait for it.
+            # The closed client ends this attempt and the next one uses the new client.
+            client = await self._mcp_call_client(tool, runtime_metadata)
+            if isinstance(client, ToolResult):
+                retryable = (client.metadata or {}).get("code") == "mcp_server_not_running"
+                if retryable:
+                    # A reconfigure takes the clients away while it starts the new ones.
+                    client = client.model_copy(
+                        update={"metadata": {**(client.metadata or {}), "retryable": True}}
+                    )
+                return client
+            if started_as != (
+                self._mcp_credential_revisions.get(server_id),
+                _mcp_connection_identity(client.config),
+            ):
+                # The connection may now belong to another account.
+                return ToolResult(
+                    output=(
+                        f"The credentials or settings of MCP server {tool.source.server_name} "
+                        "changed during the wait. Start a new one if it is still needed."
+                    ),
                     is_error=True,
                     metadata={"code": "mcp_credential_revision_mismatch"},
                 )
+            try:
+                return cast(
+                    ToolResult,
+                    await client.call_tool(raw_tool_name, attempt_arguments, waiting=True),
+                )
+            except (MCPClientError, RuntimeError) as exc:
+                auth_failed = bool(getattr(exc, "authorization_required", False))
+                return ToolResult(
+                    output=f"Waiting failed: {_safe_message(str(exc))}",
+                    is_error=True,
+                    metadata={"code": "mcp_wait_failed", "retryable": not auth_failed},
+                )
+
+        return await start_background_tool_call(
+            context,
+            tool_name=tool.name,
+            description=f"{tool.source.server_name}: {raw_tool_name}",
+            arguments=call_arguments,
+            call=lambda: run_background_wait(
+                parameter, call_arguments, wait_once, timeout_seconds=timeout_seconds
+            ),
+        )
+
+    def _build_mcp_handler(self, tool: ToolDefinition) -> Any:
+        wait_parameter = background_wait_parameter(tool)
+
+        async def _handler(arguments: dict[str, Any], context: Any) -> Any:
+            server_key = runtime_mcp_server_key(tool.source)
+            client = await self._mcp_call_client(tool, context.runtime_metadata)
+            if isinstance(client, ToolResult):
+                return client
+            if wait_parameter is not None:
+                if arguments.get(BACKGROUND_ARGUMENT) is True:
+                    return await self._start_mcp_background_wait(
+                        tool, wait_parameter, arguments, context, client
+                    )
+                arguments = without_background_arguments(arguments)
             raw_tool_name = tool.source.raw_tool_name or tool.name
             self._mcp_client_active_calls[server_key] = (
                 self._mcp_client_active_calls.get(server_key, 0) + 1
             )
             try:
+                if wait_parameter is not None:
+                    return await client.call_tool(raw_tool_name, arguments, waiting=True)
                 return await client.call_tool(raw_tool_name, arguments)
             finally:
                 remaining = self._mcp_client_active_calls.get(server_key, 1) - 1
@@ -4783,6 +5360,91 @@ class ExecutorRunner:
             if not done:
                 raise TimeoutError("Program child tool call timed out")
 
+    async def _call_controller_captcha_solve(
+        self, ws: Any, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Ask the controller connection that dispatched a call to solve its captcha.
+
+        The binding lives on that connection only, so a replaced or closed
+        connection fails the request instead of sending it elsewhere.
+        """
+        if id(ws) in self._retired_sender_ids:
+            raise ConnectionError("The controller connection of this call is closed.")
+        request_id = uuid.uuid4().hex
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending_captcha_rpcs[request_id] = (future, id(ws))
+        started = asyncio.Event()
+        request_send = asyncio.create_task(
+            self._send_ws(
+                ws,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": CAPTCHA_SOLVE_METHOD,
+                        "params": params,
+                        "id": request_id,
+                    }
+                ),
+                started=started,
+            )
+        )
+        del params
+        try:
+            async with asyncio.timeout(_CAPTCHA_RPC_TIMEOUT_SECONDS):
+                await asyncio.shield(request_send)
+                return await future
+        except (asyncio.CancelledError, TimeoutError):
+            if not started.is_set():
+                # Still queued behind other frames: drop it, nothing reached the controller.
+                request_send.cancel()
+            else:
+                # Cutting a started message retires the whole connection, so it
+                # gets a bounded time to finish before a cancel notice follows.
+                # The tool does not wait for either; the controller also cancels
+                # the solve when the tool call ends.
+                notice = asyncio.create_task(
+                    self._send_captcha_cancel(ws, request_id, request_send)
+                )
+                self._terminal_send_tasks.add(notice)
+                notice.add_done_callback(self._terminal_send_tasks.discard)
+            raise
+        finally:
+            self._pending_captcha_rpcs.pop(request_id, None)
+            if not future.done():
+                future.cancel()
+
+    async def _send_captcha_cancel(
+        self, ws: Any, request_id: str, request_send: asyncio.Task[None]
+    ) -> None:
+        # The cancel notice must follow the whole request frame. A transfer that
+        # cannot finish in time is cut, which retires its connection.
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(_CAPTCHA_ABANDONED_SEND_SECONDS):
+                await asyncio.shield(request_send)
+        if not request_send.done():
+            request_send.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await request_send
+            return
+        if request_send.cancelled() or request_send.exception() is not None:
+            return
+        with contextlib.suppress(Exception):
+            await self._send_ws(
+                ws,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": CAPTCHA_CANCEL_METHOD,
+                        "params": {"request_id": request_id},
+                    }
+                ),
+            )
+
+    def _fail_captcha_rpcs_for_connection(self, ws: Any) -> None:
+        for future, connection_id in tuple(self._pending_captcha_rpcs.values()):
+            if connection_id == id(ws) and not future.done():
+                future.set_exception(ConnectionError("Controller connection closed"))
+
     def _fail_program_rpcs_for_connection(self, ws: Any) -> None:
         for request_id, waiter in tuple(self._program_rpc_waiters.items()):
             if waiter.connection_id != id(ws):
@@ -4849,7 +5511,9 @@ class ExecutorRunner:
             self._unary_dedup.put(dedup[0], dedup[1], frame)
         await self._send_ws(ws, json.dumps(frame))
 
-    async def _send_ws(self, ws: Any, payload: str) -> None:
+    async def _send_ws(
+        self, ws: Any, payload: str, *, started: asyncio.Event | None = None
+    ) -> None:
         sender = self._connection_senders.get(id(ws))
         if sender is None:
             if id(ws) in self._retired_sender_ids:
@@ -4857,7 +5521,7 @@ class ExecutorRunner:
             sender = _ConnectionSender(ws)
             self._connection_senders[id(ws)] = sender
         try:
-            await sender.send(payload)
+            await sender.send(payload, started=started)
         except ConnectionClosed:
             logger.debug("Skipping websocket send because connection is closed")
             raise

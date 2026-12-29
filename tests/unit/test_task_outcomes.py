@@ -21,12 +21,19 @@ from cognis.core.agent_loop import PauseWaiter
 from cognis.core.events import EventBus, EventType
 from cognis.core.followups import FollowUpMode, FollowUpPolicy, render_follow_up_block
 from cognis.core.prompts import PromptContext, build_follow_up_guidance
+from cognis.core.session import SessionManager
 from cognis.core.task_outcomes import format_task_outcome, task_outcome_key
 from cognis.core.task_queue import TaskQueue
 from cognis.core.workflow_engine import WorkflowEngine
 from cognis.models.channel import ChannelCapabilities
 from cognis.models.session import EventAppendResult
-from cognis.models.task import TaskDelivery, TaskModel, TaskStatus, validate_task_delivery
+from cognis.models.task import (
+    TaskDelivery,
+    TaskModel,
+    TaskStatus,
+    WorkOrigin,
+    validate_task_delivery,
+)
 from cognis.models.workflow import (
     CompletionDeliveryPolicy,
     StepDefinition,
@@ -72,9 +79,10 @@ async def outcome_runtime(tmp_path: Path):
         await connection.run_sync(Base.metadata.create_all)
     factory = create_session_factory(engine)
     guardrails = SimpleNamespace(
+        create_session=AsyncMock(),
         record_events=AsyncMock(
             return_value=EventAppendResult(ok=True, count=2, first_seq=1, last_seq=2)
-        )
+        ),
     )
     channel = SimpleNamespace(
         deliver_task_to_conversation=AsyncMock(return_value=ChannelDeliveryStatus.SENT),
@@ -86,13 +94,14 @@ async def outcome_runtime(tmp_path: Path):
         events.append(event)
 
     bus.subscribe_all(capture)
+    providers = SimpleNamespace(guardrails=guardrails)
     workflow = WorkflowEngine(
         session_factory=factory,
-        providers=SimpleNamespace(guardrails=guardrails),
+        providers=providers,
         agent_loop=SimpleNamespace(),
         step_evaluator=SimpleNamespace(),
         workflow_registry=SimpleNamespace(),
-        session_manager=SimpleNamespace(),
+        session_manager=SessionManager(factory, providers, SimpleNamespace(), bus),
         event_bus=bus,
         pause_waiter=PauseWaiter(),
         channel_delivery=channel,
@@ -687,6 +696,42 @@ async def test_inbox_delivery_is_idempotent_and_never_starts_turn(outcome_runtim
 
 
 @pytest.mark.asyncio
+async def test_a_failed_document_button_says_where_its_details_are(outcome_runtime):
+    runtime = outcome_runtime
+    task = outcome_task(
+        mode="direct",
+        destination="in_app_notifications",
+        source_type="deliverable_action",
+        origin=WorkOrigin(type="document", id="dlv_" + "0" * 32, anchor="action:log"),
+    )
+    task.result_summary = "Structured analysis failed: $: failed required"
+    await runtime.workflow._deliver_task_result(task)
+    async with runtime.factory() as db:
+        row = (await db.scalars(select(InboxNotificationRow))).one()
+    assert row.title == "Restore service health didn't go through"
+    # The raw cause stays in the document's detail.
+    assert row.body == "Tap to see what happened and try again."
+    assert row.href == f"/d/dlv_{'0' * 32}?action=log"
+
+
+@pytest.mark.asyncio
+async def test_a_board_task_leaves_its_notice_to_the_finish_hook(outcome_runtime):
+    runtime = outcome_runtime
+    task = outcome_task(
+        status="completed",
+        mode="direct",
+        destination="in_app_notifications",
+        source_type="deliverable_work",
+        source_ref="dlv_board",
+    )
+    await runtime.workflow._deliver_task_result(task)
+    async with runtime.factory() as db:
+        assert (await db.scalars(select(InboxNotificationRow))).all() == []
+    # The task's end still reaches its other observers.
+    assert [event.type for event in runtime.events].count(EventType.TASK_COMPLETED) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["direct", "default"])
 async def test_task_created_by_a_task_step_delivers_to_preferred_channel(outcome_runtime, mode):
     runtime = outcome_runtime
@@ -958,13 +1003,19 @@ async def test_task_outcome_cannot_target_another_users_conversation(outcome_run
         mode="specific_conversation", target=runtime.external.conversation_id
     )
     await runtime.workflow._deliver_task_result(task)
-    runtime.guardrails.record_events.assert_not_called()
     runtime.channel.deliver_task_to_conversation.assert_not_called()
-    assert not any(event.type == EventType.FOLLOW_UP_TURN_REQUESTED for event in runtime.events)
+    follow_ups = [e for e in runtime.events if e.type == EventType.FOLLOW_UP_TURN_REQUESTED]
     async with runtime.factory() as db:
         rows = list((await db.scalars(select(InboxNotificationRow))).all())
         assert len(rows) == (1 if mode == "direct" else 0)
         assert all(row.user_email == "owner@example.com" for row in rows)
+        # Otherwise the failure goes to the agent in the owner's own main chat.
+        targets = [await get_conversation(db, e.data["conversation_id"]) for e in follow_ups]
+    assert [(t.user_email, t.context_ref) for t in targets] == (
+        []
+        if mode == "direct"
+        else [("owner@example.com", agent_direct_context_ref("owner@example.com", task.agent_id))]
+    )
 
 
 def test_delivery_policy_rejects_ambiguous_execution_and_formats_partial_failure():

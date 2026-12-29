@@ -5,8 +5,9 @@
   import HandoffCard from '$lib/components/chat-v2/HandoffCard.svelte';
   import HookCard from '$lib/components/chat-v2/HookCard.svelte';
   import ThinkingGroupBlock from '$lib/components/chat-v2/ThinkingGroupBlock.svelte';
+  import TimelineRowFrame from '$lib/components/chat-v2/TimelineRowFrame.svelte';
   import ToolCallGroupBlock from '$lib/components/chat-v2/ToolCallGroupBlock.svelte';
-  import { prepareTimelineRows } from '$lib/chat-v2/tool-groups';
+  import { keepUnchangedRows, prepareTimelineRows, type TimelineRow } from '$lib/chat-v2/tool-groups';
   import { activeActivityGroupId } from '$lib/chat-v2/activity-progress';
   import { TimelineDisclosureState, timelineDisclosureContext, timelineRowItemIds } from '$lib/chat-v2/presentation-state';
   import type { RuntimeOverlaySnapshot } from '$lib/chat-v2/types';
@@ -19,7 +20,7 @@
   import type { Agent, TaskDeliverableFreshness, UserPreferences } from '$lib/types/api';
   import { setContext, untrack } from 'svelte';
   import { chatArrivalContext, ChatArrivalRegistry } from '$lib/chat-v2/motion';
-  import { commentReplyPresentation } from '$lib/feedback/agent-replies';
+  import { commentReplyPresentation, type AgentCommentReply } from '$lib/feedback/agent-replies';
   import DeferredView from '$lib/components/DeferredView.svelte';
   import { getSideThreads } from '$lib/side-threads/context';
   import type { SideThread } from '$lib/side-threads/types';
@@ -112,8 +113,30 @@
     // Tool completion is canonical on every connected client, unlike browser-local mutations.
     if (commentCompletionKey !== '[]') window.dispatchEvent(new Event('feedback-changed'));
   });
-  const rows = $derived(prepareTimelineRows(renderableItems, preferences, cycleStates));
+  // Grouping builds new row objects on every frame. A row whose content did not change keeps its previous
+  // object, so a streamed frame updates the one changed row instead of every mounted row.
+  let previousRows = new Map<string, TimelineRow>();
+  const rows = $derived.by(() => {
+    const next = keepUnchangedRows(previousRows, prepareTimelineRows(renderableItems, preferences, cycleStates), rowRenderKey);
+    previousRows = next.byKey;
+    return next.rows;
+  });
   const activeGroupId = $derived(activeActivityGroupId(rows, runtime));
+  // Every row reads these. Each streaming frame brings a new runtime and a new item list, so rows read only
+  // values that keep their identity until they really change; otherwise every frame re-checks every row.
+  const runtimeKnown = $derived(runtime !== undefined);
+  let previousReplies = { key: '[]', byMessage: new Map<string, AgentCommentReply[]>() };
+  const repliesByMessage = $derived.by(() => {
+    const byMessage = commentReplies.byMessage;
+    const key = JSON.stringify([...byMessage]);
+    if (key !== previousReplies.key) previousReplies = { key, byMessage };
+    return previousReplies.byMessage;
+  });
+  const recoveryTurnId = $derived(onProviderSwitchResponse && scope?.conversation_id && runtime?.runtime_authority
+    && (!runtime.has_active_turn || runtime.active_turn?.status === 'waiting') ? runtime.runtime_authority.turn_id : null);
+  const providerRecovery = $derived(recoveryTurnId && scope?.conversation_id && onProviderSwitchResponse
+    ? { conversationId: scope.conversation_id, turnId: recoveryTurnId, onResponse: onProviderSwitchResponse }
+    : undefined);
 
   // /btw cards belong to the main conversation only, never to a child transcript.
   const sideThreads = getSideThreads();
@@ -160,9 +183,10 @@
 {#each rows as row (`${scope?.key ?? ''}:${rowRenderKey(row)}`)}
   <!-- Rows always render at their real size. Do not defer off-screen rows
        with placeholder heights: they resolve while scrolling up and shift the
-        content being read. Window changes preserve canonical item anchors. -->
-  <div class="mb-8 last:mb-0" data-timeline-row-key={rowRenderKey(row)}
-    data-timeline-item-ids={JSON.stringify(timelineRowItemIds(row))}>
+       content being read. A row only keeps the height it already settled at
+       while its late content arrives again. Window changes preserve canonical
+       item anchors. -->
+  <TimelineRowFrame rowKey={rowRenderKey(row)} itemIds={JSON.stringify(timelineRowItemIds(row))}>
     {#if row.kind === 'item'}
       {@const item = row.item}
       {@const searchMatched = searchMatchedIds.has(item.id)}
@@ -176,7 +200,7 @@
         <ChatV2TimelineItemRenderer
         {item}
         taskFreshness={item.kind === 'assistant_deliverable' ? deliverableFreshness?.[item.deliverable_id] : null}
-        commentReplies={commentReplies.byMessage.get(item.id)}
+        commentReplies={repliesByMessage.get(item.id)}
         {agent}
         {compact}
         {searchQuery}
@@ -185,18 +209,13 @@
         {getToolCall}
         {onViewSession}
         {scope}
-        providerRecovery={onProviderSwitchResponse && scope?.conversation_id && runtime?.runtime_authority &&
-          (!runtime.has_active_turn || runtime.active_turn?.status === 'waiting') ? {
-            conversationId: scope.conversation_id,
-            turnId: runtime.runtime_authority.turn_id,
-            onResponse: onProviderSwitchResponse
-          } : undefined}
+        {providerRecovery}
         />
       {/if}
     {:else if row.kind === 'activity_segment'}
       <ActivitySegmentBlock
         {row}
-        active={runtime === undefined ? undefined : activeGroupId === row.id}
+        active={runtimeKnown ? activeGroupId === row.id : undefined}
         {agent}
         {compact}
         {searchQuery}
@@ -209,7 +228,7 @@
     {:else if row.kind === 'tool_group'}
       <ToolCallGroupBlock
         {row}
-        active={runtime === undefined ? undefined : activeGroupId === row.id}
+        active={runtimeKnown ? activeGroupId === row.id : undefined}
         {agent}
         {compact}
         {searchQuery}
@@ -232,7 +251,7 @@
         {scope}
       />
     {/if}
-  </div>
+  </TimelineRowFrame>
   {#each cardsAfter(row) as thread (thread.thread_id)}
     {@render sideThreadCard(thread)}
   {/each}

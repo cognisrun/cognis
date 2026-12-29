@@ -1,18 +1,17 @@
 import { get } from 'svelte/store';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  applyUpdate,
   canAttemptPwaAuxiliaryWindow,
-  dismissUpdateBanner,
-  handleServiceWorkerClientMessage,
   installPromptAvailable,
   isIosStandalonePwa,
-  registerServiceWorker,
-  updateAvailable,
 } from './pwa';
 
-function workerWithVersion(version: string): ServiceWorker {
+vi.mock('$app/environment', () => ({ browser: true, building: false, dev: true, version: 'v-current' }));
+
+type PwaModule = typeof import('./pwa');
+
+function workerWithVersion(version: string): ServiceWorker & { postMessage: ReturnType<typeof vi.fn> } {
   return {
     postMessage: vi.fn((message: { type?: string }, transfer?: Transferable[]) => {
       if (message.type !== 'GET_VERSION') return;
@@ -20,7 +19,7 @@ function workerWithVersion(version: string): ServiceWorker {
       port?.start?.();
       port?.postMessage({ type: 'VERSION', version });
     }),
-  } as unknown as ServiceWorker;
+  } as unknown as ServiceWorker & { postMessage: ReturnType<typeof vi.fn> };
 }
 
 function installSynchronousMessageChannelMock(): void {
@@ -50,15 +49,7 @@ function installSynchronousMessageChannelMock(): void {
   vi.stubGlobal('MessageChannel', TestMessageChannel);
 }
 
-async function flushMicrotasks(count = 5): Promise<void> {
-  for (let index = 0; index < count; index += 1) {
-    await Promise.resolve();
-  }
-}
-
-
 afterEach(() => {
-  dismissUpdateBanner();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -67,10 +58,6 @@ afterEach(() => {
 describe('pwa stores', () => {
   it('installPromptAvailable defaults to false', () => {
     expect(get(installPromptAvailable)).toBe(false);
-  });
-
-  it('updateAvailable defaults to false', () => {
-    expect(get(updateAvailable)).toBe(false);
   });
 
   it('allows auxiliary windows outside iOS standalone PWAs', () => {
@@ -122,286 +109,459 @@ describe('pwa stores', () => {
     expect(isIosStandalonePwa()).toBe(true);
     expect(canAttemptPwaAuxiliaryWindow()).toBe(false);
   });
+});
 
-  it('does not show an update banner for first-install waiting workers', async () => {
-    const unregister = vi.fn().mockResolvedValue(true);
-    const getRegistrations = vi.fn().mockResolvedValue([{ unregister }]);
-    const register = vi.fn().mockResolvedValue({
-      waiting: {},
-      installing: null,
-      addEventListener: vi.fn(),
-      update: vi.fn().mockResolvedValue(undefined),
-    });
+describe('service worker update boundaries', () => {
+  const MINUTE = 60_000;
 
-    Object.defineProperty(globalThis.navigator, 'serviceWorker', {
-      configurable: true,
-      value: {
-        controller: null,
-        getRegistrations,
-        register,
-      },
-    });
+  let pwa: PwaModule;
+  let reloadApp: ReturnType<typeof vi.fn>;
+  let visibility: DocumentVisibilityState;
+  let serviceWorker: {
+    controller: ServiceWorker | null;
+    register: ReturnType<typeof vi.fn>;
+    getRegistration: ReturnType<typeof vi.fn>;
+    addEventListener: (event: string, handler: (event?: MessageEvent) => void) => void;
+    removeEventListener: ReturnType<typeof vi.fn>;
+  };
+  let swListeners: Map<string, Array<(event?: MessageEvent) => void>>;
+  let registration: {
+    waiting: ServiceWorker | null;
+    installing: ServiceWorker | null;
+    addEventListener: (event: string, handler: () => void) => void;
+    update: ReturnType<typeof vi.fn>;
+    unregister: ReturnType<typeof vi.fn>;
+  };
+  let updateFound: () => void;
+  const newWorker = () => workerWithVersion('v2');
 
-    await registerServiceWorker();
+  function setVisibility(state: DocumentVisibilityState): void {
+    visibility = state;
+    document.dispatchEvent(new Event('visibilitychange'));
+  }
 
-    expect(register).toHaveBeenCalledWith('/service-worker.js', {
-      type: 'module',
-      scope: '/',
-    });
-    expect(getRegistrations).not.toHaveBeenCalled();
-    expect(unregister).not.toHaveBeenCalled();
-    expect(get(updateAvailable)).toBe(false);
-  });
-
-  it('shows an update banner when a controlled page has a waiting worker', async () => {
-    const register = vi.fn().mockResolvedValue({
-      waiting: {},
-      installing: null,
-      addEventListener: vi.fn(),
-      update: vi.fn().mockResolvedValue(undefined),
-    });
-
-    Object.defineProperty(globalThis.navigator, 'serviceWorker', {
-      configurable: true,
-      value: {
-        controller: {},
-        register,
-      },
-    });
-
-    await registerServiceWorker();
-
-    expect(get(updateAvailable)).toBe(true);
-  });
-
-  it('shows an update banner when an installing worker becomes installed on a controlled page', async () => {
-    let stateChange: () => void = () => {
-      throw new Error('statechange listener was not registered');
+  /** The browser installs a new build: updatefound, then the worker reaches `installed`. */
+  function deliverUpdate(worker: ServiceWorker & { postMessage: ReturnType<typeof vi.fn> }) {
+    let stateChange = () => {};
+    (worker as unknown as { addEventListener: unknown }).addEventListener = (_: string, handler: () => void) => {
+      stateChange = handler;
     };
-    const installing = {
-      state: 'installing',
-      addEventListener: vi.fn((_event: string, handler: () => void) => {
-        stateChange = handler;
-      }),
-    };
-    const registration = {
-      waiting: null as typeof installing | null,
-      installing,
-      addEventListener: vi.fn(),
-      update: vi.fn().mockResolvedValue(undefined),
-    };
-    const register = vi.fn().mockResolvedValue(registration);
-
-    Object.defineProperty(globalThis.navigator, 'serviceWorker', {
-      configurable: true,
-      value: {
-        controller: {},
-        register,
-      },
-    });
-
-    await registerServiceWorker();
-    expect(get(updateAvailable)).toBe(false);
-
-    installing.state = 'installed';
-    registration.waiting = installing;
+    registration.installing = worker;
+    updateFound();
+    registration.installing = null;
+    registration.waiting = worker;
     stateChange();
+    return worker;
+  }
 
-    expect(get(updateAvailable)).toBe(true);
-  });
-
-  it('does not show an update banner for an installed worker unless it is registration.waiting', async () => {
-    let stateChange: () => void = () => {
-      throw new Error('statechange listener was not registered');
-    };
-    const installing = {
-      state: 'installing',
-      addEventListener: vi.fn((_event: string, handler: () => void) => {
-        stateChange = handler;
-      }),
-    };
-    const registration = {
-      waiting: null as typeof installing | null,
-      installing,
-      addEventListener: vi.fn(),
-      update: vi.fn().mockResolvedValue(undefined),
-    };
-    const register = vi.fn().mockResolvedValue(registration);
-
-    Object.defineProperty(globalThis.navigator, 'serviceWorker', {
-      configurable: true,
-      value: {
-        controller: {},
-        register,
-      },
-    });
-
-    await registerServiceWorker();
-    expect(get(updateAvailable)).toBe(false);
-
-    installing.state = 'installed';
-    stateChange();
-
-    expect(get(updateAvailable)).toBe(false);
-  });
-
-  it('clears the update banner when the observed waiting worker is no longer waiting', async () => {
-    let stateChange: () => void = () => {
-      throw new Error('statechange listener was not registered');
-    };
-    const installing = {
-      state: 'installing',
-      addEventListener: vi.fn((_event: string, handler: () => void) => {
-        stateChange = handler;
-      }),
-    };
-    const registration = {
-      waiting: null as typeof installing | null,
-      installing,
-      addEventListener: vi.fn(),
-      update: vi.fn().mockResolvedValue(undefined),
-    };
-    const register = vi.fn().mockResolvedValue(registration);
-
-    Object.defineProperty(globalThis.navigator, 'serviceWorker', {
-      configurable: true,
-      value: {
-        controller: {},
-        register,
-      },
-    });
-
-    await registerServiceWorker();
-
-    installing.state = 'installed';
-    registration.waiting = installing;
-    stateChange();
-    expect(get(updateAvailable)).toBe(true);
-
-    installing.state = 'activating';
+  /** The waiting worker took control after SKIP_WAITING. */
+  function activate(worker: ServiceWorker): void {
+    serviceWorker.controller = worker;
     registration.waiting = null;
-    stateChange();
+    for (const handler of swListeners.get('controllerchange') ?? []) handler();
+  }
 
-    expect(get(updateAvailable)).toBe(false);
+  async function boot(waiting: ServiceWorker | null = null): Promise<void> {
+    registration.waiting = waiting;
+    await pwa.registerServiceWorker();
+    await vi.advanceTimersByTimeAsync(0);
+  }
+
+  // Each test imports a fresh module; drop the page listeners the previous one installed.
+  const installedListeners: Array<() => void> = [];
+  afterEach(() => {
+    for (const remove of installedListeners.splice(0)) remove();
   });
 
-  it('activates the current waiting worker before reloading for an update', async () => {
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.resetModules();
+    for (const target of [window, document] as EventTarget[]) {
+      const add = target.addEventListener.bind(target);
+      vi.spyOn(target, 'addEventListener').mockImplementation((
+        type: string,
+        listener: EventListenerOrEventListenerObject | null,
+        options?: boolean | AddEventListenerOptions,
+      ) => {
+        installedListeners.push(() => target.removeEventListener(type, listener, options));
+        add(type, listener, options);
+      });
+    }
     installSynchronousMessageChannelMock();
-    const controllerChangeHandlers: Array<() => void> = [];
-    const waiting = workerWithVersion('v2');
-    const active = workerWithVersion('v2');
-    const registration = {
-      waiting,
+    document.body.innerHTML = '';
+    sessionStorage.clear();
+    window.history.replaceState(null, '', '/chat/conv_example');
+    visibility = 'visible';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+    reloadApp = vi.fn().mockResolvedValue('leaving');
+    vi.stubGlobal('__cognisReloadApp', reloadApp);
+
+    swListeners = new Map();
+    registration = {
+      waiting: null,
       installing: null,
-      addEventListener: vi.fn(),
+      addEventListener: (event, handler) => {
+        if (event === 'updatefound') updateFound = handler;
+      },
       update: vi.fn().mockResolvedValue(undefined),
       unregister: vi.fn().mockResolvedValue(true),
     };
-    const register = vi.fn().mockResolvedValue(registration);
-    const getRegistration = vi.fn().mockResolvedValue(registration);
-    const addEventListener = vi.fn((event: string, handler: () => void) => {
-      if (event === 'controllerchange') {
-        controllerChangeHandlers.push(handler);
-      }
-    });
-
-    const serviceWorker = {
+    serviceWorker = {
       controller: workerWithVersion('v1'),
-      register,
-      getRegistration,
-      addEventListener,
+      register: vi.fn(async () => registration),
+      getRegistration: vi.fn(async () => registration),
+      addEventListener: (event, handler) => {
+        swListeners.set(event, [...(swListeners.get(event) ?? []), handler]);
+      },
       removeEventListener: vi.fn(),
     };
+    Object.defineProperty(globalThis.navigator, 'serviceWorker', { configurable: true, value: serviceWorker });
 
-    Object.defineProperty(globalThis.navigator, 'serviceWorker', {
-      configurable: true,
-      value: serviceWorker,
-    });
+    pwa = await import('./pwa');
+  });
 
-    await registerServiceWorker();
-    expect(get(updateAvailable)).toBe(true);
+  it('does not reload when an update arrives while the app is briefly in the background', async () => {
+    await boot();
+    await vi.advanceTimersByTimeAsync(MINUTE);
 
-    const reload = vi.fn();
-    const updatePromise = applyUpdate(reload);
+    setVisibility('hidden');
+    const worker = deliverUpdate(newWorker());
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    setVisibility('visible');
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
 
-    await flushMicrotasks();
-    expect(getRegistration).toHaveBeenCalled();
-    expect(waiting.postMessage).toHaveBeenCalledWith({ type: 'GET_VERSION' }, expect.any(Array));
-    expect(waiting.postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
-    expect(reload).not.toHaveBeenCalled();
+    expect(get(pwa.updatePending)).toBe(true);
+    expect(worker.postMessage).not.toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+    expect(reloadApp).not.toHaveBeenCalled();
+    expect(registration.update).toHaveBeenCalled();
+  });
 
-    serviceWorker.controller = active;
-    for (const handler of controllerChangeHandlers) {
-      handler();
+  it('does not reload a visible window when the new worker was activated by another window', async () => {
+    await boot();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+
+    expect(pwa.handleServiceWorkerClientMessage({ type: 'COGNIS_SW_ACTIVATED', version: 'v2' })).toBe(true);
+    setVisibility('hidden');
+    setVisibility('visible');
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+
+    expect(get(pwa.updatePending)).toBe(true);
+    expect(reloadApp).not.toHaveBeenCalled();
+  });
+
+  it('ignores the activation notice when this page already runs the activated build', async () => {
+    await boot();
+
+    expect(pwa.handleServiceWorkerClientMessage({ type: 'COGNIS_SW_ACTIVATED', version: 'v-current' })).toBe(true);
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+
+    expect(get(pwa.updatePending)).toBe(false);
+    expect(reloadApp).not.toHaveBeenCalled();
+  });
+
+  it('applies the pending update when the app returns after more than 30 minutes', async () => {
+    await boot();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+
+    setVisibility('hidden');
+    const worker = deliverUpdate(newWorker());
+    await vi.advanceTimersByTimeAsync(31 * MINUTE);
+    setVisibility('visible');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(worker.postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+    expect(reloadApp).not.toHaveBeenCalled();
+    activate(worker);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reloadApp).toHaveBeenCalledOnce();
+    expect(registration.unregister).not.toHaveBeenCalled();
+  });
+
+  it('applies an update found by the check that a long-hidden return starts, before any input', async () => {
+    await boot();
+    setVisibility('hidden');
+    await vi.advanceTimersByTimeAsync(40 * MINUTE);
+    setVisibility('visible');
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    const worker = deliverUpdate(newWorker());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(worker.postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+  });
+
+  it('keeps the old build once the user interacts after a long-hidden return', async () => {
+    await boot();
+    setVisibility('hidden');
+    await vi.advanceTimersByTimeAsync(40 * MINUTE);
+    setVisibility('visible');
+    window.dispatchEvent(new Event('pointerdown'));
+
+    const worker = deliverUpdate(newWorker());
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(worker.postMessage).not.toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+    expect(reloadApp).not.toHaveBeenCalled();
+  });
+
+  it('never applies after a long-hidden return while the composer has text', async () => {
+    document.body.innerHTML = '<textarea aria-label="Message">half-written reply</textarea>';
+    await boot();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+
+    setVisibility('hidden');
+    const worker = deliverUpdate(newWorker());
+    await vi.advanceTimersByTimeAsync(45 * MINUTE);
+    setVisibility('visible');
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+
+    expect(worker.postMessage).not.toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+    expect(reloadApp).not.toHaveBeenCalled();
+  });
+
+  it('silently applies on the dashboard after two idle minutes without a draft', async () => {
+    window.history.replaceState(null, '', '/');
+    await boot();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    window.dispatchEvent(new Event('pointerdown'));
+
+    const worker = deliverUpdate(newWorker());
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(worker.postMessage).not.toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+
+    await vi.advanceTimersByTimeAsync(MINUTE + 15_000);
+    expect(worker.postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+    activate(worker);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reloadApp).toHaveBeenCalledOnce();
+  });
+
+  it('does not apply on an idle dashboard while composer text, a sheet or a recording is present', async () => {
+    window.history.replaceState(null, '', '/');
+    await boot();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    const worker = deliverUpdate(newWorker());
+
+    for (const markup of [
+      '<textarea>draft</textarea>',
+      '<div role="dialog" aria-modal="true"></div>',
+      '<span data-update-hold></span>',
+      '<div contenteditable="true">note</div>',
+    ]) {
+      document.body.innerHTML = markup;
+      await vi.advanceTimersByTimeAsync(5 * MINUTE);
+      expect(worker.postMessage).not.toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
     }
-    await updatePromise;
+    expect(reloadApp).not.toHaveBeenCalled();
 
-    expect(reload).toHaveBeenCalledOnce();
-    expect(registration.unregister).not.toHaveBeenCalled();
-    expect(get(updateAvailable)).toBe(false);
+    document.body.innerHTML = '<textarea></textarea>';
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(worker.postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
   });
 
-  it('reloads without unregistering (which would drop Web Push) when activation times out', async () => {
-    vi.useFakeTimers();
-    installSynchronousMessageChannelMock();
-    const waiting = workerWithVersion('v2');
-    const registration = {
-      waiting,
-      installing: null,
-      addEventListener: vi.fn(),
-      update: vi.fn().mockResolvedValue(undefined),
-      unregister: vi.fn().mockResolvedValue(true),
-    };
-    const register = vi.fn().mockResolvedValue(registration);
-    const getRegistration = vi.fn().mockResolvedValue(registration);
-    const cacheKeys = vi.fn().mockResolvedValue(['cognis-precache-old', 'other-cache', 'cognis-runtime-old']);
-    const cacheDelete = vi.fn().mockResolvedValue(true);
+  it('applies an update that is already waiting on a cold start', async () => {
+    const worker = workerWithVersion('v2');
+    await boot(worker);
 
-    Object.defineProperty(window, 'caches', {
-      configurable: true,
-      value: {
-        keys: cacheKeys,
-        delete: cacheDelete,
-      },
-    });
-    Object.defineProperty(globalThis.navigator, 'serviceWorker', {
-      configurable: true,
-      value: {
-        controller: workerWithVersion('v1'),
-        register,
-        getRegistration,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-      },
-    });
-
-    await registerServiceWorker();
-    expect(get(updateAvailable)).toBe(true);
-
-    const reload = vi.fn();
-    const updatePromise = applyUpdate(reload);
-
-    await flushMicrotasks();
-    expect(waiting.postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
-
-    await vi.advanceTimersByTimeAsync(5000);
-    await updatePromise;
-
-    expect(registration.unregister).not.toHaveBeenCalled();
-    expect(cacheDelete).not.toHaveBeenCalled();
-    expect(reload).toHaveBeenCalledOnce();
-    expect(get(updateAvailable)).toBe(false);
+    expect(worker.postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+    activate(worker);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reloadApp).toHaveBeenCalledOnce();
   });
 
-  it('reloads at most once when an activated service worker announces an update', () => {
-    updateAvailable.set(true);
-    const reload = vi.fn();
+  it('does not treat the first install as an update', async () => {
+    serviceWorker.controller = null;
+    const worker = workerWithVersion('v2');
+    await boot(worker);
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
 
-    expect(handleServiceWorkerClientMessage({ type: 'COGNIS_SW_UPDATED', version: 'v2' }, reload)).toBe(true);
-    expect(handleServiceWorkerClientMessage({ type: 'COGNIS_SW_UPDATED', version: 'v2' }, reload)).toBe(true);
-    expect(handleServiceWorkerClientMessage({ type: 'OTHER' }, reload)).toBe(false);
+    expect(get(pwa.updatePending)).toBe(false);
+    expect(reloadApp).not.toHaveBeenCalled();
+  });
 
-    expect(reload).toHaveBeenCalledOnce();
-    expect(get(updateAvailable)).toBe(false);
+  it('reloads once even when the activation notice arrives while the draft-saving reload is under way', async () => {
+    reloadApp.mockReturnValue(new Promise(() => {}));
+    const worker = workerWithVersion('v2');
+    await boot(worker);
+    activate(worker);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reloadApp).toHaveBeenCalledOnce();
+
+    pwa.handleServiceWorkerClientMessage({ type: 'COGNIS_SW_ACTIVATED', version: 'v2' });
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(reloadApp).toHaveBeenCalledOnce();
+  });
+
+  it('keeps running without unregistering (which would drop Web Push) when activation times out', async () => {
+    const worker = workerWithVersion('v2');
+    await boot(worker);
+    expect(worker.postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(reloadApp).not.toHaveBeenCalled();
+    expect(registration.unregister).not.toHaveBeenCalled();
+    expect(get(pwa.updatePending)).toBe(true);
+  });
+
+  it('does not reload when the user starts typing while the new worker takes over', async () => {
+    const worker = workerWithVersion('v2');
+    await boot(worker);
+    expect(worker.postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+
+    document.body.innerHTML = '<textarea>typed during activation</textarea>';
+    window.dispatchEvent(new Event('keydown'));
+    activate(worker);
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+
+    expect(reloadApp).not.toHaveBeenCalled();
+  });
+
+  it('does not apply over unsaved choices in an open form', async () => {
+    window.history.replaceState(null, '', '/');
+    document.body.innerHTML = `<form>
+      <select><option selected>None</option><option>Agent</option></select>
+      <input type="checkbox">
+    </form>`;
+    await boot();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    const worker = deliverUpdate(newWorker());
+
+    document.querySelector('select')!.selectedIndex = 1;
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(worker.postMessage).not.toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+
+    document.querySelector('select')!.selectedIndex = 0;
+    document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.checked = true;
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(worker.postMessage).not.toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+  });
+
+  it('is not held back by open dashboard windows, a saved draft or a search', async () => {
+    document.body.innerHTML = `<div role="dialog" aria-modal="false"></div>
+      <textarea data-draft-persisted="true">half-written reply</textarea><input type="search">`;
+    document.querySelector('input')!.value = 'invoice';
+    const worker = workerWithVersion('v2');
+    await boot(worker);
+    expect(worker.postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+  });
+
+  it('offers an update that has waited, can be put away, and applies on request over an open sheet', async () => {
+    document.body.innerHTML = '<div role="dialog" aria-modal="true"></div><textarea data-draft-persisted="true">draft</textarea>';
+    await boot();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    const worker = deliverUpdate(newWorker());
+    await vi.advanceTimersByTimeAsync(9 * MINUTE);
+    expect(get(pwa.updateOffered)).toBe(false);
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    expect(get(pwa.updateOffered)).toBe(true);
+    expect(reloadApp).not.toHaveBeenCalled();
+
+    pwa.snoozeUpdateOffer();
+    expect(get(pwa.updateOffered)).toBe(false);
+    await vi.advanceTimersByTimeAsync(4 * 60 * MINUTE + MINUTE);
+    expect(get(pwa.updateOffered)).toBe(true);
+
+    reloadApp.mockResolvedValue('leaving');
+    const outcome = pwa.applyUpdateNow();
+    await vi.advanceTimersByTimeAsync(0);
+    activate(worker);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await outcome).toBe('leaving');
+    expect(reloadApp).toHaveBeenCalledOnce();
+  });
+
+  it('asks before a requested update drops text that only the page has', async () => {
+    await boot();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    const worker = deliverUpdate(newWorker());
+    document.body.innerHTML = '<input value="a filled form"><textarea>unsaved note</textarea>';
+    expect(await pwa.applyUpdateNow()).toBe('unsaved');
+    expect(worker.postMessage).not.toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+
+    // Values nobody typed here are no reason to ask; typed ones are.
+    document.querySelector('textarea')!.value = '';
+    expect(pwa.updateWouldLoseInput()).toBe(false);
+    document.querySelector('input')!.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(pwa.updateWouldLoseInput()).toBe(true);
+
+    reloadApp.mockResolvedValue('leaving');
+    const outcome = pwa.applyUpdateNow(true);
+    await vi.advanceTimersByTimeAsync(0);
+    activate(worker);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await outcome).toBe('leaving');
+  });
+
+  it('asks again when text appears while the new worker takes over', async () => {
+    await boot();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    const worker = deliverUpdate(newWorker());
+    const outcome = pwa.applyUpdateNow();
+    await vi.advanceTimersByTimeAsync(0);
+    document.body.innerHTML = '<textarea>typed meanwhile</textarea>';
+    activate(worker);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await outcome).toBe('unsaved');
+    expect(reloadApp).not.toHaveBeenCalled();
+    expect(get(pwa.updatePending)).toBe(true);
+
+    expect(await pwa.applyUpdateNow(true)).toBe('leaving');
+    expect(reloadApp).toHaveBeenCalledOnce();
+  });
+
+  it('does not reload an idle dashboard under an open window, only one that is minimized', async () => {
+    window.history.replaceState(null, '', '/');
+    document.body.innerHTML = '<div role="dialog" aria-modal="false" data-minimized="false"></div>';
+    await boot();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    const worker = deliverUpdate(newWorker());
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    expect(worker.postMessage).not.toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+
+    document.querySelector('div')!.dataset.minimized = 'true';
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(worker.postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+  });
+
+  it('tries an automatic reload that stayed once, and a tap still works after it', async () => {
+    reloadApp.mockResolvedValue('draft');
+    const worker = workerWithVersion('v2');
+    await boot(worker);
+    activate(worker);
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(reloadApp).toHaveBeenCalledOnce();
+    expect(get(pwa.updatePending)).toBe(true);
+
+    // Nothing changed, so an idle dashboard leaves it alone too.
+    window.history.replaceState(null, '', '/');
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    setVisibility('hidden');
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    setVisibility('visible');
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    expect(reloadApp).toHaveBeenCalledOnce();
+
+    reloadApp.mockImplementation(async () => { expect(document.documentElement.inert).toBe(true); return 'leaving'; });
+    expect(await pwa.applyUpdateNow()).toBe('leaving');
+    expect(document.documentElement.inert).toBe(false);
+  });
+
+  it('keeps offering when a requested reload could not save the draft', async () => {
+    await boot();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    const worker = deliverUpdate(newWorker());
+    await vi.advanceTimersByTimeAsync(11 * MINUTE);
+    reloadApp.mockResolvedValue('draft');
+    const outcome = pwa.applyUpdateNow();
+    await vi.advanceTimersByTimeAsync(0);
+    activate(worker);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await outcome).toBe('failed');
+    expect(get(pwa.updatePending)).toBe(true);
+    expect(get(pwa.updateOffered)).toBe(true);
+  });
+
+  it('ignores the activation message of earlier builds', async () => {
+    await boot();
+    expect(pwa.handleServiceWorkerClientMessage({ type: 'COGNIS_SW_UPDATED', version: 'v2' })).toBe(false);
+    expect(get(pwa.updatePending)).toBe(false);
   });
 });

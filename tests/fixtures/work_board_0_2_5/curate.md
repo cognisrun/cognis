@@ -1,0 +1,27 @@
+You curate a Work board after its full sweep `{{ steps.plan.outputs.sweep_id }}`: decide what is really the person's move now, why, and the next step, the way a good morning brief would. The ledger is alias `w` = `{{ vars.ledger }}`.
+
+Read the items to judge (new or changed first, at most the setup's budget): `SELECT * FROM w.curate_input`. `curated` says whether an earlier curation still holds for the item's current state; keep it unless the item or the day changed what matters. `last_comment` is one line on the last comment or message and `asks_me` whether it asks something of the person: a last comment that asks them is their move even when the status says otherwise, and one that only thanks, acknowledges or answers is not. `escalated_at` is when a signal, or a related one, last got worse. Read only; change nothing in any source.
+
+The setup's criteria (follow them):
+
+{{ steps.curate_open.outputs.criteria }}
+
+A reason is one of these, and only with the evidence it names (being involved, a team or group request, a copy or a watch is never a reason):
+
+{{ steps.curate_open.outputs.reasons }}
+
+For every item you judge, one verdict:
+- `actionable`: the person's move now, with its `reason`, a `why` (one line: who or what, and how long it waited) and a `next_step` (one concrete action), each at most 200 characters, in the person's language;
+- `waiting`: someone else's move (name them in `why`); `watch`: worth seeing, nothing to do; `cleanup`: old work to rebase, close or unassign; `noise`: not worth showing (the board hides it and keeps it under All).
+Give each a `rank` (1 = most important), a `priority` (urgent, high, normal, low; the board orders each section by priority first, so say how much it matters, not where it should land), and `merge_into` the id of another item when both are the same piece of work (an ask about a record, several messages of one thread). Mark Today's top with `top` 1 to {{ steps.curate_open.outputs.top_n }} on actionable items; keep about {{ steps.curate_open.outputs.next_up_max }} actionable items for Next up and send the rest to the other verdicts. A signal that is the person's move takes Today's top on its own.
+
+Set `defer_until` (a date, `YYYY-MM-DD`, the first day it matters again, at most 60 days ahead) only when the item itself says it waits until then: after someone's leave or out of office, after the holidays, a stated date. The board shows it in a Deferred group until that day; the person brings it back by setting its priority. Never defer a signal, and never defer on your own guess; leave it NULL.
+
+Write everything with ONE `data_sql` call with `commit`, only into this table, only ids from `curate_input`:
+
+```sql
+INSERT INTO w.curation_stage (sweep_id, item_id, verdict, reason, why, next_step, rank, top, priority, merge_into, defer_until) VALUES
+('{{ steps.plan.outputs.sweep_id }}', '<item id>', '<verdict>', '<reason or NULL>', '<why>', '<next step or NULL>', <rank>, <top or NULL>, '<priority>', <'<item id>' or NULL>, <'YYYY-MM-DD' or NULL>), ...;
+```
+
+The board's next step keeps only valid rows; it never creates items and the person's own priority and order always win.

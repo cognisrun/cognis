@@ -11,14 +11,25 @@ import shutil
 import signal
 import sys
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from time import time
 from typing import Any, cast
 
+from cognis import json_codec as json
+from cognis.guardrails_redaction import SecretStreamRedactor
+from cognis.logging import get_logger
 from cognis.models.tool import ToolResult
+from cognis.tool_result_masking import (
+    SECRET_VALUES_KEY,
+    ResolvedSecrets,
+    mask_tool_result,
+    maskable_secrets,
+)
 from cognis.tools.executor.paths import resolve_path
 from cognis.tools.registry import ToolExecutionContext
+
+logger = get_logger(__name__)
 
 _DEFAULT_TIMEOUT_MS = 120_000
 _DEFAULT_BACKGROUND_TIMEOUT_MS = 5_000
@@ -33,6 +44,9 @@ _MAX_BACKGROUND_OUTPUT_CHARS = 200_000
 _SHELL_READ_CHUNK = 4096
 _PARTIAL_OUTPUT_MAX_WAIT_SECONDS = 0.2
 _MOVED_TO_BACKGROUND_PREVIEW_CHARS = 8_000
+# How long finalizing a job that holds secrets waits for its readers to reach
+# end of stream, so the redactors' held-back tails are released in order.
+_SECRET_STREAM_DRAIN_SECONDS = 1.0
 # Hard blocks are reserved for clearly unsafe shell patterns. Source-file rewrite
 # shortcuts are advisory so intentional commands can still run.
 _BLOCKED_EDIT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = ()
@@ -87,6 +101,52 @@ class _OutputLines:
         return text[:boundary]
 
 
+class _StreamMasks:
+    """One secret redactor per output stream, kept for the life of the process.
+
+    The state belongs to the process, not to the foreground or background phase
+    that reads it: a secret split across the hand-off to a background job is
+    still recognized, because the job continues with the same redactors.
+
+    A reader that stops is not proof the stream ended: it may have been
+    cancelled or failed. Only :meth:`end_of_stream`, called by a reader that
+    really read end of stream, marks a stream complete; :meth:`close` flushes
+    every other stream as truncated. Each stream is flushed once.
+    """
+
+    def __init__(self, secrets: Iterable[str]) -> None:
+        self.secrets = tuple(maskable_secrets(secrets))
+        self._redactors: dict[str, SecretStreamRedactor] = {}
+        self._flushed: set[str] = set()
+
+    def _redactor(self, stream_name: str) -> SecretStreamRedactor:
+        if stream_name not in self._redactors:
+            self._redactors[stream_name] = SecretStreamRedactor(self.secrets)
+        return self._redactors[stream_name]
+
+    def feed(self, stream_name: str, text: str) -> str:
+        """Return the text that is safe to release now; a possible secret prefix is held."""
+        if not self.secrets:
+            return text
+        if stream_name in self._flushed:
+            return ""
+        return self._redactor(stream_name).feed(text)
+
+    def end_of_stream(self, stream_name: str) -> str:
+        """Release the held tail of a stream that really reached end of stream."""
+        return self._flush(stream_name, truncated=False)
+
+    def close(self, stream_names: Iterable[str]) -> str:
+        """Flush the streams still open as truncated; a stream at its end releases nothing."""
+        return "".join(self._flush(name, truncated=True) for name in stream_names)
+
+    def _flush(self, stream_name: str, *, truncated: bool) -> str:
+        if not self.secrets or stream_name in self._flushed:
+            return ""
+        self._flushed.add(stream_name)
+        return self._redactor(stream_name).flush(truncated=truncated)
+
+
 @dataclass(slots=True)
 class _ForegroundOutputBuffer:
     head_limit: int = _FOREGROUND_OUTPUT_HEAD_CHARS
@@ -136,7 +196,9 @@ class _BackgroundShellSession:
     command: str
     description: str | None
     cwd: str
-    process: asyncio.subprocess.Process
+    # None for a tool call that runs as a task instead of a process.
+    process: asyncio.subprocess.Process | None
+    tool_name: str = "bash"
     executor_id: str | None = None
     executor_type: str | None = None
     user_email: str | None = None
@@ -151,6 +213,10 @@ class _BackgroundShellSession:
     incarnation: str = field(default_factory=lambda: uuid.uuid4().hex)
     advisory: str | None = None
     initiator: str = "agent"
+    # Redactors for the credential values the starting call resolved. The job
+    # owns them, so every later read (bash_output, completion notice, status)
+    # sees masked output: the buffer below only holds text that passed them.
+    masks: _StreamMasks = field(default_factory=lambda: _StreamMasks(()))
     completion_callback: BackgroundShellCompletionCallback | None = None
     created_at: float = field(default_factory=time)
     last_activity_at: float = field(default_factory=time)
@@ -166,6 +232,7 @@ class _BackgroundShellSession:
     stop_requested: bool = False
     done: asyncio.Event = field(default_factory=asyncio.Event)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    finalize_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     readers: list[asyncio.Task[Any]] = field(default_factory=list)
     output_lines: tuple[_OutputLines, _OutputLines] = field(
         default_factory=lambda: (_OutputLines(), _OutputLines())
@@ -205,7 +272,8 @@ class _BackgroundShellSession:
         current = now if now is not None else time()
         async with self.lock:
             output_chars = len(self.output)
-            tail = self.output[-1200:]
+            # A tool call has one result, which is understood from its start.
+            tail = self.output[:1200] if self.process is None else self.output[-1200:]
             cursor = self.base_offset + output_chars
             trimmed_chars = self.base_offset
         done = self.done.is_set()
@@ -216,10 +284,11 @@ class _BackgroundShellSession:
             status = "failed"
         return {
             "shell_id": self.shell_id,
+            "tool_name": self.tool_name,
             "command": self.command,
             "description": self.description,
             "cwd": self.cwd,
-            "pid": self.process.pid,
+            "pid": self.process.pid if self.process is not None else None,
             "executor_id": self.executor_id,
             "executor_type": self.executor_type,
             "user_email": self.user_email,
@@ -261,7 +330,9 @@ class _BackgroundShellManager:
         command: str,
         description: str | None,
         cwd: str,
-        process: asyncio.subprocess.Process,
+        process: asyncio.subprocess.Process | None,
+        call: Callable[[], Awaitable[ToolResult]] | None = None,
+        tool_name: str = "bash",
         executor_id: str | None = None,
         executor_type: str | None = None,
         user_email: str | None = None,
@@ -274,6 +345,7 @@ class _BackgroundShellManager:
         admission_session_id: str | None = None,
         execution_scope: str | None = None,
         advisory: str | None = None,
+        masks: _StreamMasks | None = None,
         completion_callback: BackgroundShellCompletionCallback | None = None,
         initial_output: _ForegroundOutputBuffer | None = None,
         output_lines: tuple[_OutputLines, _OutputLines] | None = None,
@@ -286,6 +358,7 @@ class _BackgroundShellManager:
             description=description,
             cwd=cwd,
             process=process,
+            tool_name=tool_name,
             executor_id=executor_id,
             executor_type=executor_type,
             user_email=user_email,
@@ -299,6 +372,7 @@ class _BackgroundShellManager:
             execution_scope=execution_scope,
             advisory=advisory,
             initiator=initiator,
+            masks=masks if masks is not None else _StreamMasks(()),
             completion_callback=completion_callback,
         )
         if created_at is not None:
@@ -309,10 +383,16 @@ class _BackgroundShellManager:
         # middle always lies before the earliest cursor and reads report it as
         # trimmed output.
         if initial_output is not None:
+            # Already masked: the foreground readers fed it through ``masks``.
             await session.append(initial_output.render())
             session.tail_stream = initial_output.tail_stream
         if output_lines is not None:
             session.output_lines = output_lines
+        self._sessions[shell_id] = session
+        if process is None:
+            assert call is not None
+            session.readers = [asyncio.create_task(self._run_call(session, call))]
+            return session
         stdout_lines, stderr_lines = session.output_lines
         session.readers = [
             asyncio.create_task(
@@ -321,9 +401,8 @@ class _BackgroundShellManager:
             asyncio.create_task(
                 self._consume_stream(session, process.stderr, stderr_lines, stream_name="stderr")
             ),
-            asyncio.create_task(self._wait_for_exit(session)),
+            asyncio.create_task(self._wait_for_exit(session, process)),
         ]
-        self._sessions[shell_id] = session
         return session
 
     async def read(self, shell_id: str, *, cursor: int) -> ToolResult:
@@ -401,13 +480,23 @@ class _BackgroundShellManager:
         # Set before the kill: the exit watcher can finalize first and must
         # record the stop rather than a plain non-zero exit.
         session.stop_requested = True
-        await _kill_process_tree(session.process)
+        await self._terminate(session)
         await self._finalize_session(session, reason="killed")
+
+    @staticmethod
+    async def _terminate(session: _BackgroundShellSession) -> None:
+        if session.process is not None:
+            await _kill_process_tree(session.process)
+        elif not session.done.is_set():
+            # A finished call may still be sending its notice; leave that alone.
+            for task in session.readers:
+                task.cancel()
+            await asyncio.wait(session.readers)
 
     async def cleanup(self) -> None:
         for session in list(self._sessions.values()):
             session.completion_notify_enabled = False
-            await _kill_process_tree(session.process)
+            await self._terminate(session)
             await self._finalize_session(session, reason="cleanup")
 
     def set_completion_callback(self, callback: BackgroundShellCompletionCallback | None) -> None:
@@ -447,12 +536,17 @@ class _BackgroundShellManager:
                     async with asyncio.timeout_at(deadline):
                         chunk = await stream.read(_SHELL_READ_CHUNK)
                 except TimeoutError:
-                    text = lines.take("", final=True)
+                    text = session.masks.feed(stream_name, lines.take("", final=True))
                     if text:
                         await session.append(text, stream_name=stream_name)
                     deadline = None
                     continue
-                text = lines.take(chunk.decode("utf-8", errors="replace"), final=not chunk)
+                text = session.masks.feed(
+                    stream_name,
+                    lines.take(chunk.decode("utf-8", errors="replace"), final=not chunk),
+                )
+                if not chunk:
+                    text += session.masks.end_of_stream(stream_name)
                 if text:
                     await session.append(text, stream_name=stream_name)
                 if not chunk:
@@ -466,25 +560,68 @@ class _BackgroundShellManager:
         except Exception:
             return
 
-    async def _wait_for_exit(self, session: _BackgroundShellSession) -> None:
+    async def _wait_for_exit(
+        self, session: _BackgroundShellSession, process: asyncio.subprocess.Process
+    ) -> None:
         try:
-            await session.process.wait()
+            await process.wait()
         finally:
             await self._finalize_session(session, reason="completed")
+
+    async def _run_call(
+        self, session: _BackgroundShellSession, call: Callable[[], Awaitable[ToolResult]]
+    ) -> None:
+        try:
+            try:
+                result = await call()
+            except Exception as exc:
+                logger.exception(
+                    "Background tool call failed", extra={"shell_id": session.shell_id}
+                )
+                result = ToolResult(
+                    output=f"Background tool call failed: {type(exc).__name__}", is_error=True
+                )
+            await session.append(result.output)
+            session.exit_code = 1 if result.is_error else 0
+            await self._finalize_session(session, reason="completed")
+        except asyncio.CancelledError:
+            # The request that stops this job can itself be cancelled by a disconnect.
+            await self._finalize_session(session, reason="cleanup")
+            raise
 
     async def _finalize_session(
         self, session: _BackgroundShellSession, *, reason: str = "completed"
     ) -> None:
-        async with session.lock:
+        # One finalizer at a time: a second one (the exit watcher racing a stop)
+        # must not see readers the first cancelled and flush as if they had ended.
+        async with session.finalize_lock:
             if session.done.is_set():
                 return
+            await self._finalize_locked(session, reason=reason)
+        await self._notify_completion(session)
+
+    async def _finalize_locked(self, session: _BackgroundShellSession, *, reason: str) -> None:
+        stream_readers = session.readers[:2]
+        if session.masks.secrets and stream_readers:
+            # Let the stream readers reach end of stream so their held-back
+            # tails are released in order. A reader that does not (a descendant
+            # keeps the pipe open) is stopped before the tails are flushed, so
+            # no reader appends after the flush.
+            _, pending = await asyncio.wait(stream_readers, timeout=_SECRET_STREAM_DRAIN_SECONDS)
+            for reader in pending:
+                reader.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        async with session.lock:
             for lines, stream_name in zip(session.output_lines, ("stdout", "stderr"), strict=True):
-                if lines.pending:
-                    session._append_locked(lines.take("", final=True), stream_name=stream_name)
-            session.exit_code = session.process.returncode
+                pending_line = session.masks.feed(stream_name, lines.take("", final=True))
+                tail = session.masks.close([stream_name])
+                if pending_line or tail:
+                    session._append_locked(pending_line + tail, stream_name=stream_name)
+            if session.process is not None:
+                session.exit_code = session.process.returncode
             session.completion_reason = "killed" if session.stop_requested else reason
             session.done.set()
-        await self._notify_completion(session)
 
     async def _notify_completion(self, session: _BackgroundShellSession) -> None:
         async with session.lock:
@@ -744,20 +881,36 @@ async def _read_process_stream(
     chunks: _ForegroundOutputBuffer,
     lines: _OutputLines,
     context: ToolExecutionContext,
+    masks: _StreamMasks,
+    live_masks: _StreamMasks,
     mirror_chunks: _ForegroundOutputBuffer | None = None,
 ) -> None:
+    """Read one stream into the foreground buffer and the live progress callback.
+
+    ``masks`` guards the buffer, which a background hand-off carries over, so it
+    outlives this reader. ``live_masks`` guards only the progress callback.
+    """
     if stream is None:
         return
+    callback = context.output_chunk_callback
     while True:
         data = await stream.read(_SHELL_READ_CHUNK)
         text = data.decode("utf-8", errors="replace")
-        chunks.append(lines.take(text, final=not data), stream_name=stream_name)
+        released = masks.feed(stream_name, lines.take(text, final=not data))
         if not data:
+            released += masks.end_of_stream(stream_name)
+        chunks.append(released, stream_name=stream_name)
+        if not data:
+            tail = live_masks.end_of_stream(stream_name)
+            if tail and callback is not None:
+                await callback(tail, stream_name)
             return
         if mirror_chunks is not None:
             mirror_chunks.append(text)
-        if context.output_chunk_callback is not None:
-            await context.output_chunk_callback(text, stream_name)
+        if callback is not None:
+            live = live_masks.feed(stream_name, text)
+            if live:
+                await callback(live, stream_name)
 
 
 async def _wait_foreground_or_background_request(
@@ -767,6 +920,8 @@ async def _wait_foreground_or_background_request(
     output_chunks: _ForegroundOutputBuffer,
     stderr_chunks: _ForegroundOutputBuffer,
     output_lines: tuple[_OutputLines, _OutputLines],
+    masks: _StreamMasks,
+    live_masks: _StreamMasks,
     timeout_seconds: int,
 ) -> bool:
     """Wait for a foreground command or a user request to move it to the background.
@@ -786,6 +941,8 @@ async def _wait_foreground_or_background_request(
                 chunks=output_chunks,
                 lines=output_lines[0],
                 context=context,
+                masks=masks,
+                live_masks=live_masks,
             ),
             _read_process_stream(
                 process.stderr,
@@ -793,6 +950,8 @@ async def _wait_foreground_or_background_request(
                 chunks=output_chunks,
                 lines=output_lines[1],
                 context=context,
+                masks=masks,
+                live_masks=live_masks,
                 mirror_chunks=stderr_chunks,
             ),
             process.wait(),
@@ -831,6 +990,11 @@ async def _wait_foreground_or_background_request(
             background_requested.cancel()
 
 
+def _call_secrets(context: ToolExecutionContext) -> list[str]:
+    raw = context.runtime_metadata.get(SECRET_VALUES_KEY)
+    return [item for item in raw if isinstance(item, str)] if isinstance(raw, list) else []
+
+
 def _runtime_access_str(runtime_access: dict[str, Any], key: str) -> str | None:
     value = runtime_access.get(key)
     return value if isinstance(value, str) else None
@@ -842,14 +1006,17 @@ async def _start_background_session(
     command: str,
     description: str | None,
     cwd: str,
-    process: asyncio.subprocess.Process,
-    advisory: str | None,
+    process: asyncio.subprocess.Process | None,
+    advisory: str | None = None,
+    call: Callable[[], Awaitable[ToolResult]] | None = None,
+    tool_name: str = "bash",
     initial_output: _ForegroundOutputBuffer | None = None,
     output_lines: tuple[_OutputLines, _OutputLines] | None = None,
+    masks: _StreamMasks | None = None,
     created_at: float | None = None,
     initiator: str = "agent",
 ) -> _BackgroundShellSession:
-    """Adopt a running process as a tracked background shell session."""
+    """Track a running process, or a tool call without one, as a background session."""
 
     manager = _background_shell_manager(context)
     runtime_access = context.runtime_metadata.get("runtime_access")
@@ -871,6 +1038,8 @@ async def _start_background_session(
         description=description,
         cwd=cwd,
         process=process,
+        call=call,
+        tool_name=tool_name,
         executor_id=context.executor_handle.executor_id,
         executor_type=context.executor_handle.executor_type,
         user_email=_runtime_access_str(runtime_access, "user_email"),
@@ -883,6 +1052,7 @@ async def _start_background_session(
         admission_session_id=_runtime_access_str(admission, "session_id"),
         execution_scope=_runtime_access_str(admission, "execution_scope"),
         advisory=advisory,
+        masks=masks if masks is not None else _StreamMasks(_call_secrets(context)),
         completion_callback=callback,
         initial_output=initial_output,
         output_lines=output_lines,
@@ -927,7 +1097,7 @@ async def _background_started_result(
         "status": status,
         "cursor": cursor,
         "description": session.description,
-        "pid": session.process.pid,
+        "pid": session.process.pid if session.process is not None else None,
         "executor_id": context.executor_handle.executor_id,
         "executor_type": context.executor_handle.executor_type,
         "advisory": session.advisory,
@@ -952,6 +1122,57 @@ async def _background_started_result(
         ),
         is_error=done and exit_code not in {None, 0},
         metadata=metadata,
+    )
+
+
+async def start_background_tool_call(
+    context: ToolExecutionContext,
+    *,
+    tool_name: str,
+    description: str,
+    arguments: dict[str, Any],
+    call: Callable[[], Awaitable[ToolResult]],
+) -> ToolResult:
+    """Run a tool call as a background job that resumes the conversation when it ends.
+
+    The job shares the registry of background shells, so its status, stop and completion
+    notice work the same way and survive a reconnect to the controller.
+    """
+
+    secrets = ResolvedSecrets.from_dispatch(context.runtime_metadata)
+    summary = json.dumps(arguments, ensure_ascii=False)
+
+    async def masked_call() -> ToolResult:
+        result = mask_tool_result(await call(), secrets)
+        if not result.attachments:
+            return result
+        # A job keeps text only.
+        note = f"[{len(result.attachments)} attachment(s) of this result were not kept.]"
+        return result.model_copy(update={"output": f"{note}\n{result.output}"})
+
+    session = await _start_background_session(
+        context,
+        command=f"{tool_name} {mask_tool_result(ToolResult(output=summary), secrets).output}",
+        description=description,
+        cwd="",
+        process=None,
+        call=masked_call,
+        tool_name=tool_name,
+        masks=_StreamMasks(()),
+    )
+    return ToolResult(
+        output=(
+            f"Started in the background as {session.shell_id}. This conversation is resumed with "
+            "the result. If nothing else is independently actionable, end this turn now; do not "
+            f"call {tool_name} again meanwhile. bash_kill with this shell_id stops it."
+        ),
+        metadata={
+            "shell_id": session.shell_id,
+            "status": "running",
+            "description": description,
+            "executor_id": context.executor_handle.executor_id,
+            "executor_type": context.executor_handle.executor_type,
+        },
     )
 
 
@@ -1023,6 +1244,8 @@ async def handle_bash(arguments: dict[str, Any], context: ToolExecutionContext) 
     started_at = time()
     output_chunks = _ForegroundOutputBuffer()
     stderr_chunks = _ForegroundOutputBuffer()
+    masks = _StreamMasks(_call_secrets(context))
+    live_masks = _StreamMasks(_call_secrets(context))
     try:
         if (
             not hasattr(process, "stdout")
@@ -1032,9 +1255,12 @@ async def handle_bash(arguments: dict[str, Any], context: ToolExecutionContext) 
             stdout_data, stderr_data = await asyncio.wait_for(
                 process.communicate(), timeout=timeout_seconds
             )
-            output_chunks.append(stdout_data.decode("utf-8", errors="replace"))
+            for name, data in (("stdout", stdout_data), ("stderr", stderr_data)):
+                output_chunks.append(
+                    masks.feed(name, data.decode("utf-8", errors="replace"))
+                    + masks.end_of_stream(name)
+                )
             stderr_text = stderr_data.decode("utf-8", errors="replace")
-            output_chunks.append(stderr_text)
             stderr_chunks.append(stderr_text)
         else:
             output_lines = (_OutputLines(), _OutputLines())
@@ -1044,6 +1270,8 @@ async def handle_bash(arguments: dict[str, Any], context: ToolExecutionContext) 
                 output_chunks=output_chunks,
                 stderr_chunks=stderr_chunks,
                 output_lines=output_lines,
+                masks=masks,
+                live_masks=live_masks,
                 timeout_seconds=timeout_seconds,
             )
             if moved:
@@ -1056,6 +1284,7 @@ async def handle_bash(arguments: dict[str, Any], context: ToolExecutionContext) 
                     advisory=advisory,
                     initial_output=output_chunks,
                     output_lines=output_lines,
+                    masks=masks,
                     created_at=started_at,
                     initiator="user",
                 )

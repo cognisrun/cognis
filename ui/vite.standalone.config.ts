@@ -47,8 +47,21 @@ function excludePrivateFavoriteControls(mode: string): Plugin {
       if (/\/stores\/workItems(?:\.ts)?$/.test(source)) {
         return fileURLToPath(new URL('./src/lib/stores/workItemsDisabled.ts', import.meta.url));
       }
-      if (source.endsWith('/work/WorkAnchor.svelte')) {
+      if (/\/deliverable-window(?:\.ts)?$/.test(source)) {
+        return fileURLToPath(new URL('./src/lib/deliverable-window-disabled.ts', import.meta.url));
+      }
+      if (/\/work\/live-work(?:\.ts)?$/.test(source)) {
+        return fileURLToPath(new URL('./src/lib/components/work/live-work-disabled.ts', import.meta.url));
+      }
+      if (/(?:^|\/)work-mini-chat(?:\.ts)?$/.test(source)) {
+        return fileURLToPath(new URL('./src/lib/components/work/work-mini-chat-disabled.ts', import.meta.url));
+      }
+      if (/\/work\/(?:WorkAnchor|WorkRowCard|WorkRuns)\.svelte$/.test(source) || source.endsWith('/WorkListBlock.svelte')) {
         return fileURLToPath(new URL('./src/lib/components/work/WorkAnchorDisabled.svelte', import.meta.url));
+      }
+      // The intake's chat composer, Library picker and speech-to-text need a signed-in session.
+      if (source.endsWith('/ActionIntakeInput.svelte')) {
+        return fileURLToPath(new URL('./src/lib/components/rich/ActionIntakeStandalone.svelte', import.meta.url));
       }
       if (source.endsWith('/DocumentFavoriteButton.svelte')) {
         return fileURLToPath(new URL('./src/lib/components/DocumentFavoriteButtonDisabled.svelte', import.meta.url));
@@ -90,6 +103,7 @@ export default defineConfig(({ mode }) => ({
   resolve: {
     alias: {
       '$app/paths': fileURLToPath(new URL('./src/standalone-paths.ts', import.meta.url)),
+      '$app/environment': fileURLToPath(new URL('./src/standalone-environment.ts', import.meta.url)),
       '$lib/config': fileURLToPath(new URL('./src/standalone-config.ts', import.meta.url)),
       $lib: fileURLToPath(new URL('./src/lib', import.meta.url)),
     },

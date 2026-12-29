@@ -69,7 +69,7 @@ the manifest are relative to that directory. Journal's package root is
   "name": "Journal",
   "version": "1.0.0",
   "publisher": "cognis",
-  "license": "BSL-1.1",
+  "license": "Apache-2.0",
   "summary": "Open loops (commitments, waiting-for, reminders, decisions) handled by your agents.",
   "description_asset": "README.md",            // optional, Markdown
   "requires_cognis": null,                      // reserved
@@ -81,7 +81,7 @@ the manifest are relative to that directory. Journal's package root is
     "entry": "dashboard"                        // resource key of the document the tile opens
   },
   "config_schema": { /* JSON Schema, see below */ },
-  "agent_brief_asset": "setup.md",              // optional, seeds "Continue with agent"
+  "agent_brief_asset": "setup.md",              // the setup guide, see Setup guide; seeds "Continue with agent"
   "adopt": {                                    // optional
     "inputs": {"journal": {"title": "Existing journal", "x-cognis": "artifact"}},
     "config": { /* config key -> expression over matched live resources */ }
@@ -91,6 +91,29 @@ the manifest are relative to that directory. Journal's package root is
   "badge": { /* optional "needs you" count, see Apps */ }
 }
 ```
+
+### Setup guide
+
+A package is a generic framework and its setup guide teaches the person's agent to
+build their setup on it: [Apps Are Frameworks](../../AGENTS.md#apps-are-frameworks).
+`agent_brief_asset` names the guide, `package_get` without a `configuration_id`
+returns it as `agent_brief`, and "Continue with agent" starts from it where offered. The manifest accepts a package without one, but
+an app should ship one. It covers, as briefly as the app allows:
+
+1. **Ask**: what the person needs and what they already use, before any setting; then
+   each setting that needs their answer, what cannot be changed later, and defaults.
+2. **Connect**: how to connect their sources, also one the app has no ready-made
+   support for, and what the agents need access to.
+3. **Check**: how to run it once with their data, what the result must show, and what
+   health does and does not prove.
+4. **Maintain**: how to change it, and what to look at when it gets noisy or misses
+   something.
+
+An app without sources or schedules skips what does not apply. The guide links to
+the `cognis-packages` skill for the mechanics and to the app's own skill for its rules
+instead of repeating them. Examples are synthetic and name no particular setup. The
+authoring skeleton (`cognis/system_skills/packages/templates/package-skeleton/`) starts
+with such a `setup.md`.
 
 ### Expressions
 
@@ -123,8 +146,13 @@ JSON Schema (draft 2020-12 subset: `object`, `array`, `string`, `integer`,
 `number`, `boolean`, `enum`, `default`, `minItems`, `maxLength`, `pattern`,
 `required`, `title`, `description`). Cognis extensions:
 
-- `x-cognis`: widget for a string: `agent`, `executor`, `artifact`, `timezone`,
+- `x-cognis`: widget for a string: `agent`, `agent_profile`, `executor`, `artifact`, `timezone`,
   `project`, `credential`, `cron`.
+- `x-cognis-profile-of`: required on an `agent_profile` field, the `agent` field next
+  to it whose profiles it offers. Empty means the agent's own setting. The planner
+  refuses a profile the agent does not have or has turned off (422 on the field). The
+  value goes to a schedule's `agent_profile_id` or, through workflow `overrides`, to a
+  step's (`/steps/<n>/agent_profile_id`, where an empty value is no override).
 - `x-cognis-filter`: widget filter, e.g. `{"mime_type": "application/x-duckdb"}`.
 - `x-cognis-agent: true`: the field needs judgment; the form offers
   "Continue with agent".
@@ -141,11 +169,11 @@ a `$eval` given in `for_each_key`). Kinds:
 
 | Kind | Desired fields | Identity / match | Apply via |
 |---|---|---|---|
-| `duckdb_artifact` | `create_sql` (asset paths and literal SQL), `create_params`; `maintain` list of `{name, sql, digest_row}`: idempotent statements (`CREATE OR REPLACE`) run when the digest of their SQL differs from the value stored in `digest_row` (a `meta` key) | adopt input or ledger | agentless human publication with `controller_sql` (`cognis/core/data_sql.py`): owner = configuration owner, `owner_agent_id` NULL, MIME `application/x-duckdb`, filename fixed by the publisher (`dataset.duckdb`) |
+| `duckdb_artifact` | `create_sql` (asset paths and literal SQL), `create_params`; `maintain` list of `{name, sql, digest_row}`: idempotent statements (`CREATE OR REPLACE`) run when the digest of their SQL differs from the value stored in `digest_row` (a `meta` key), and with every step after the first such step, in order (a later step's views may read what an earlier step replaces); `version` `{key, value, message, upgrade_from?}`: the stored version must equal `value`, except that a version listed in `upgrade_from` (explicit, never a range) plans an update that reruns every maintain step in order, and one step must set `key` to `value` in that same data commit (the applier refuses the commit otherwise), so a failed migration leaves the old version and data and can be planned again; any other version is refused with `message`; `health` `{sql}`: a read-only query on the file, which must not depend on the current time, for the health issue `data_stale`; `rehearse` list of `{name, title, sql, params?, agent?}`: the app's own work (a merge, say), which every plan of an existing ledger runs after the planned maintain steps on a throwaway copy of the data, as `agent` (an expression, else the owner), publishing nothing; an SQL failure becomes a plan warning before apply | adopt input or ledger | agentless human publication with `controller_sql` (`cognis/core/data_sql.py`): owner = configuration owner, `owner_agent_id` NULL, MIME `application/x-duckdb`, filename fixed by the publisher (`dataset.duckdb`) |
 | `duckdb_rows` | `artifact`, `table`, `key_column`, `value_column`, `rows` map; optional `event` row appended on change | ledger key | one `data_sql` commit with `expected` head; its precondition is the managed rows' current values, not the whole head |
 | `artifact_grant` | `artifact`, `agent_id`, `permission` | (artifact, agent) | `cognis/core/artifact_sharing.py`; the ledger records `created`, `upgraded` (with the prior permission) or `observed` (access already present: owner agent, inherited or explicit) |
 | `workflow` | `workflow_id`, `definition` (`$asset` json), `overrides` (JSON pointer → value), `derived` (JSON pointer → a named derivation evaluated at plan time and again at mutation time from current state, e.g. Journal's `check_tools`), `shared: true` when several configurations of one owner use it | `workflow_id` | `create_user_workflow` / `update_user_workflow` with a definition-digest CAS (new `expected_digest` parameter, also accepted by the `update_workflow` tool) |
-| `schedule` | `name`, `workflow_id`, `agent_id`, `cron_expr`, `timezone`, `vars` (stored as `task_template.vars`), `task_title`, `task_description`, `trigger_lineages`, `precheck`, `allow_silent_completion`, `enabled` | `match` over the owner's live schedules (Journal: `workflow_id`, `agent_id`, `task_template.vars.journal`) | schedule service functions; extract update/delete from `api/routes/schedules.py` into `core/schedule_management.py`. Unrelated `task_template` fields are preserved on update |
+| `schedule` | `name`, `workflow_id`, `agent_id`, `agent_profile_id` (optional; a package that leaves it out keeps the live schedule's profile while its agent stays), `cron_expr`, `timezone`, `vars` (stored as `task_template.vars`), `task_title`, `task_description`, `trigger_lineages`, `precheck`, `allow_silent_completion`, `enabled` | `match` over the owner's live schedules (Journal: `workflow_id`, `agent_id`, `task_template.vars.journal`) | schedule service functions; extract update/delete from `api/routes/schedules.py` into `core/schedule_management.py`. Unrelated `task_template` fields are preserved on update |
 | `rich_document` | `template` asset, `bindings` (`${name}` placeholders), `patches` (JSON Patch after filling), `execution_agent` | adopt by `match` expression (Journal: `meta.dashboard`) or ledger | a canonical Rich publication for a human author with an explicit, validated execution agent (see below) |
 
 Rich templates use the placeholder syntax Journal already uses:
@@ -349,7 +377,7 @@ its own mutation:
 | Kind | `expect` |
 |---|---|
 | `workflow` | `digest`: full digest of the live definition, used as the CAS value; the diff shown to the user compares a normalized definition with derived fields (below) masked; or `absent` |
-| `schedule` | digest of its configuration fields only (`name`, `workflow_id`, `agent_id`, `cron_expr`, `timezone`, `task_template`, `trigger_lineages`, `precheck`, `allow_silent_completion`, `enabled`); provenance is not configuration (a workflow edit earlier in the same apply re-derives it, and apply stamps its caller's on every schedule it creates or changes), and fire bookkeeping (`next_fire_at`, `last_*`, `updated_at`) is ignored; or `absent`. A `repair_provenance` update also expects the full digest of its workflow's definition as reviewed, so provenance is never granted to a workflow edited after review. Because the digest leaves provenance out, an `update` also expects `grants`: whether the schedule's approval was granting at review. Preflight and the update's own row-locked check compare it, so an apply never replaces an approval that was restored or removed after review. The one planned change is a workflow `update` earlier in the same apply by a caller that may not grant: it takes the approval of that workflow's schedules away (the plan warns so), and their later updates expect that. That workflow update first checks, under the workflow's and the schedules' locks, that the schedules the plan still updates have their reviewed approval, so it never takes one granted after the review |
+| `schedule` | digest of its configuration fields only (`name`, `workflow_id`, `agent_id`, `agent_profile_id` when set, `cron_expr`, `timezone`, `task_template`, `trigger_lineages`, `precheck`, `allow_silent_completion`, `enabled`); provenance is not configuration (a workflow edit earlier in the same apply re-derives it, and apply stamps its caller's on every schedule it creates or changes), and fire bookkeeping (`next_fire_at`, `last_*`, `updated_at`) is ignored; or `absent`. A `repair_provenance` update also expects the full digest of its workflow's definition as reviewed, so provenance is never granted to a workflow edited after review. Because the digest leaves provenance out, an `update` also expects `grants`: whether the schedule's approval was granting at review. Preflight and the update's own row-locked check compare it, so an apply never replaces an approval that was restored or removed after review. The one planned change is a workflow `update` earlier in the same apply by a caller that may not grant: it takes the approval of that workflow's schedules away (the plan warns so), and their later updates expect that. That workflow update first checks, under the workflow's and the schedules' locks, that the schedules the plan still updates have their reviewed approval, so it never takes one granted after the review |
 | `artifact_grant` | current permission of the agent on the artifact (or none) |
 | `duckdb_rows` | current values of the managed keys |
 | `duckdb_artifact` | `absent` for create; schema version and maintain digests for maintain |
@@ -455,8 +483,10 @@ upstream error.
 | `apply_failed` | error | The configuration is `needs_attention`; the message ends with its stored `status_detail`. |
 | `resource_missing` | error | A ledger resource is gone: a workflow or schedule deleted, a data file or document lineage deleted or in Trash, or a grant's agent has less access than the manifest's `permission` for it. Access is decided as the planner's `access_of` does: the file's own agent owns it; any other agent must be an active agent of the owner and has the higher of its explicit share and its inherited access (write in the file's project, read through another source). So health reports a grant missing exactly when a new plan would recreate or upgrade it. A missing data file of the configuration also stands for its rows and grants. |
 | `schedule_disabled` | warning | A managed schedule is off while the plan applied last for the configuration wants it on. "Last" is apply order (the newest `claimed_at`; applies of one configuration hold its claim one at a time), not the order plans were computed in. |
-| `task_failed` | error | The newest task (`source_type` `scheduler`) of a managed schedule failed. |
+| `task_failed` | error | The newest task (`source_type` `scheduler`) of a managed schedule failed, and no later completed task did the same work: the same workflow with the same `vars`, whatever started it. A workflow's `work` (`{"<var>": "<step>.<output>"}`) makes that step's completed output the run's value of the var, for a run that does other work than its vars say (a quick sweep that ran a requested full one). Also, without a task, when the schedule's precheck failed at least twice in a row, including when that turned the schedule off: such runs fail before a task exists. |
 | `task_waiting` | warning | That newest task is paused (a question, approval or gate). |
+| `data_stale` | warning | The app's own data says it has not read something for too long: a data file's `health.sql` returns `label`, `since` and `stale_at` per source. The rows are kept per revision of the file and compared with the current time on read. The app page, the list and the tools show it; it makes no notice on the dashboard. |
+| `profile_missing` | warning | A profile the configuration names is no longer one the agent can run with. The app goes on: work of an installed app falls back to the agent's own setting. |
 
 Issues are ordered errors first, then by resource key. The list computes all
 its configurations' health with a fixed number of queries (one ledger query,
@@ -533,11 +563,12 @@ agent in another person's chat acts for that person and sees only their plans.
 
 Config (defaults for a new journal in brackets; defaults never apply to a matched
 resource): `collector` {`agent_id`, `cron` [`*/30 7-21 * * *`], `enabled`
-[true]}, `handlers[]` {`agent_id`, `active_days` [1..7], `cron`
+[true]}, `handlers[]` {`agent_id`, `agent_profile_id` [empty], `active_days` [1..7], `cron`
 [`0 7-21 * * *`], `enabled` [true], `extra_vars` [{} — other `task_template.vars`
 kept as found]}, `timezone` [required; the form pre-fills the browser's zone, create-only], `language` [platform
 field from `locales/en.json`, `locales/cs.json`], `quiet_hours` [`22-7`, create-only],
-`triage_rules` [empty; `x-cognis-agent`], `review` [null] or {`agent_id`, `cron`
+`triage_rules` [empty; `x-cognis-agent`], `review` [null] or {`agent_id`,
+`agent_profile_id` [empty], `cron`
 [`0 18 * * 0`], `enabled`}, `export` [null] or {`target` (artifact), `cron`
 [`0 6 * * *`], `enabled`}, `dashboard` [true].
 

@@ -38,6 +38,7 @@ from cognis.api.executor_runtime import schedule_executor_reconfigure
 from cognis.api.mcp_reconfigure import (
     schedule_mcp_server_executor_reconfigure_for_app,
 )
+from cognis.api.mcp_value_watch import MCPValueWatcher
 from cognis.api.middleware import (
     AuthenticationMiddleware,
     KnowledgebaseDocumentUploadLimitMiddleware,
@@ -53,6 +54,7 @@ from cognis.api.routes.content_lifecycle_rules import (
     router as content_lifecycle_rules_router,
 )
 from cognis.api.routes.conversations import router as conversations_router
+from cognis.api.routes.credential_stores import router as credential_stores_router
 from cognis.api.routes.credentials import router as credentials_router
 from cognis.api.routes.dashboard import router as dashboard_router
 from cognis.api.routes.deliverables import router as deliverables_router
@@ -106,6 +108,7 @@ from cognis.core.chat_v2_runtime_relay import ChatV2RuntimeRedisRelay
 from cognis.core.compaction import CompactionStrategy
 from cognis.core.content_access import ContentAccessRecorder
 from cognis.core.context import ContextAssembler
+from cognis.core.credential_stores import CredentialStoreService
 from cognis.core.decision import DecisionEngine
 from cognis.core.event_append_invalidation import EventAppendInvalidationDispatcher
 from cognis.core.events import EventBus, EventType
@@ -134,6 +137,7 @@ from cognis.core.tool_classification_queue import ToolClassificationQueue
 from cognis.core.tool_output_store import ToolOutputStore
 from cognis.core.tool_router import ToolRouter
 from cognis.core.trusted_evidence import trusted_evidence_policy_fingerprint
+from cognis.core.value_references import ValueReferenceResolver
 from cognis.core.workflow_engine import WorkflowEngine
 from cognis.core.workflow_registry import WorkflowRegistry
 from cognis.logging import get_logger, setup_logging
@@ -165,6 +169,11 @@ def _configure_read_rate_limiters(app: FastAPI) -> None:
                 max_state_entries=10_000,
             ),
         )
+    # A connection test signs in to an external vault with the user's stored secrets: 5 per
+    # minute per user and replica keep it from being used to guess passwords.
+    app.state.credential_store_test_rate_limiter = RequestRateLimiter(
+        read_requests_per_minute=0, write_requests_per_minute=5, max_state_entries=10_000
+    )
     # Debounced composer calls each cost a classifier request; budget them per user.
     app.state.agent_routing_rate_limiter = RequestRateLimiter(
         read_requests_per_minute=0, write_requests_per_minute=30, max_state_entries=10_000
@@ -568,6 +577,12 @@ def create_app(
             redis_service=redis_service,
             usage_capture=app.state.usage_capture,
         )
+        # Registered for cleanup before anything can use it: accounted_lifespan closes it on
+        # every startup failure and on every shutdown.
+        app.state.vault_connections = providers.vault_connections
+        app.state.credential_stores = CredentialStoreService(
+            session_factory, connections=providers.vault_connections
+        )
         from cognis.providers.llm.inference_api import InferenceAPIService
 
         app.state.inference_api = InferenceAPIService(providers.llm, session_factory)
@@ -608,6 +623,11 @@ def create_app(
         user_preferences_service = UserPreferencesService(session_factory, event_bus)
         providers.user_preferences = user_preferences_service
         app.state.user_preferences = user_preferences_service
+        from cognis.core.dock_open_items import DockOpenItemsService
+
+        dock_open_items_service = DockOpenItemsService(session_factory, event_bus)
+        providers.dock_open_items = dock_open_items_service
+        app.state.dock_open_items = dock_open_items_service
         from cognis.core.executor_pin_notice_dispatch import ExecutorPinNoticeDispatcher
 
         executor_pin_notice_dispatcher = ExecutorPinNoticeDispatcher(
@@ -723,6 +743,12 @@ def create_app(
         providers.compaction_strategy = compaction_strategy  # type: ignore[attr-defined]
         if providers.executor.in_process is not None:
             providers.executor.in_process.compaction_strategy = compaction_strategy
+        from cognis.core.captcha_solving import CaptchaSolver
+
+        captcha_solver = CaptchaSolver(providers.llm, session_factory)
+        providers.executor.websocket.register_captcha_solver(captcha_solver)
+        if providers.executor.in_process is not None:
+            providers.executor.in_process.register_captcha_solver(captcha_solver)
         decision_engine = await DecisionEngine.from_session_factory(
             session_factory=session_factory,
             llm=providers.llm,
@@ -1289,6 +1315,9 @@ def create_app(
             notification_service=notification_service,
             on_authorization_completed=_on_mcp_oauth_completed,
             on_token_state_changed=_on_mcp_oauth_token_state_changed,
+            value_resolver=lambda: ValueReferenceResolver(
+                secrets=providers.secrets, credentials=providers.credentials
+            ),
             executor_provider=providers.executor.websocket
             if hasattr(providers.executor, "websocket")
             else None,
@@ -1403,6 +1432,11 @@ def create_app(
         blocked_pause_check = blocked_pause_follow_up_check(session_factory)
         for origin_kind in (FollowUpOriginKind.TASK_RESULT, FollowUpOriginKind.SCHEDULE):
             follow_up_currency.register(origin_kind, blocked_pause_check)
+        # A notice of a credential or sign-in request is dropped once it is answered.
+        follow_up_currency.register(
+            FollowUpOriginKind.OTHER,
+            notification_service.pending_request_follow_up_is_current,
+        )
         turn_scheduler = TurnScheduler(
             follow_up_currency=follow_up_currency,
             initial_profile_selector=InitialProfileSelector(
@@ -1442,6 +1476,7 @@ def create_app(
         )
 
         from cognis.channels.managed import ManagedChannelService
+        from cognis.core.managed_background_wait import ManagedBackgroundWaitReconciler
         from cognis.core.managed_conversation_maintenance import (
             ManagedConversationMaintenanceService,
         )
@@ -1456,6 +1491,11 @@ def create_app(
             session_factory=session_factory,
             turn_scheduler=turn_scheduler,
             managed_channel_service=managed_channel_service,
+        )
+        managed_background_waits = ManagedBackgroundWaitReconciler(
+            session_factory=session_factory,
+            turn_scheduler=turn_scheduler,
+            providers=providers,
         )
 
         # CommandDispatcher — transport-agnostic slash command handling.
@@ -1500,6 +1540,7 @@ def create_app(
             agent_registry=agent_registry,
             lease_store=maintenance_leases,
             event_bus=event_bus,
+            artifact_store=artifact_store,
             after_item_resolver=after_item_resolver(IntarisSessionEventStore(providers.guardrails)),
             delta_relay=side_thread_delta_relay,
         )
@@ -1657,6 +1698,32 @@ def create_app(
             interval_seconds=follow_up_recovery_interval_seconds
         )
         await managed_conversation_maintenance.start()
+        if runs_background_loops:
+            await managed_background_waits.start()
+            from cognis.core.chat_renewal import RENEWAL_SWEEP_INTERVAL_SECONDS, ChatRenewalSweep
+
+            chat_renewal = ChatRenewalSweep(
+                session_factory=session_factory, scheduler=turn_scheduler
+            )
+            start_periodic_loop(
+                chat_renewal.sweep,
+                interval_seconds=RENEWAL_SWEEP_INTERVAL_SECONDS,
+                resource_key="long-lived-chat-renewal",
+            )
+            from cognis.core.invariants import workflow_waits
+
+            start_periodic_loop(
+                workflow_waits.WorkflowWaitTimeouts(session_factory, task_queue).reconcile,
+                interval_seconds=workflow_waits.INTERVAL_SECONDS,
+                resource_key=workflow_waits.RESOURCE_KEY,
+            )
+            from cognis.core.invariants import work_slots
+
+            start_periodic_loop(
+                work_slots.WorkSlotAdmission(session_factory, task_queue).reconcile,
+                interval_seconds=work_slots.INTERVAL_SECONDS,
+                resource_key=work_slots.RESOURCE_KEY,
+            )
         from cognis.core.packages.catalog import StoreCatalogService
         from cognis.core.packages.service import PackageRuntime, PackageService
         from cognis.core.packages.store_client import OfficialStoreClient, StoreTransport
@@ -1753,6 +1820,9 @@ def create_app(
         app.state.inbox_service = inbox_service
         app.state.executor_pin_notice_dispatcher = executor_pin_notice_dispatcher
         app.state.mcp_oauth_service = mcp_oauth_service
+        # Built before executors may connect, because a connection asks for a check.
+        mcp_value_watcher = MCPValueWatcher(app)
+        app.state.mcp_value_watcher = mcp_value_watcher
         app.state.web_push_service = web_push_service
         app.state.turn_scheduler = turn_scheduler
         video_service.scheduler = turn_scheduler
@@ -1797,8 +1867,10 @@ def create_app(
 
         app.state.background_work_control.register("loop", LoopWorkHandler(conversation_drivers))
 
+        from cognis.api.executor_runtime import check_mcp_values_soon
         from cognis.api.routes.executors import management_dependencies
         from cognis.api.web_reconfigure import finalize_web_executor_reconfigure_for_app
+        from cognis.core.credential_management import CredentialManagement
         from cognis.core.settings_management import SettingsManagement
         from cognis.core.step_profile_management import StepProfileManagement
         from cognis.core.system_management import SystemManagementDependencies
@@ -1824,6 +1896,13 @@ def create_app(
             provider_test_results=app.state.provider_test_results,
             step_profiles=StepProfileManagement(session_factory, step_profile_registry),
             usage_price_publisher=app.state.usage_price_publisher,
+            stored_values=CredentialManagement(
+                session_factory,
+                providers.credentials,
+                values_changed=lambda owner_email: check_mcp_values_soon(
+                    app, owner_email=owner_email
+                ),
+            ),
         )
 
         ws_manager = WebSocketConnectionManager(app)
@@ -1942,9 +2021,32 @@ def create_app(
         )
         agent_loop.configure_document_chat(document_chat)
         app.state.document_chat = document_chat
+        from cognis.core.managed_conversations import ManagedWork
+
+        app.state.managed_work = ManagedWork(
+            session_factory=session_factory,
+            session_manager=session_manager,
+            turn_scheduler=turn_scheduler,
+            document_chat=document_chat,
+            guardrails=providers.guardrails,
+            session_cache=session_cache,
+        )
+        from cognis.core.rich_work import RichWork
+
+        app.state.rich_work = RichWork(actions=rich_actions, conversations=app.state.managed_work)
+        agent_loop.configure_rich_work(app.state.rich_work)
+        from cognis.api.document_chat_work import DocumentChatWork
+
+        document_chat.configure_work(DocumentChatWork(app))
+        from cognis.core.invariants.work_finish import WorkFinishReconciler
+        from cognis.core.work_finish_hooks import WorkFinishHooks
+
+        work_finish_hooks = WorkFinishHooks(actions=rich_actions, event_bus=event_bus)
+        work_finish_reconciler = WorkFinishReconciler(work_finish_hooks)
         notification_service.cluster_signals = cluster_signals
         inbox_service.cluster_signals = cluster_signals
         user_preferences_service.cluster_signals = cluster_signals
+        dock_open_items_service.cluster_signals = cluster_signals
         side_thread_service.cluster_signals = cluster_signals
         task_queue.cluster_signals = cluster_signals
         workflow_engine.cluster_signals = cluster_signals  # type: ignore[attr-defined]
@@ -2254,6 +2356,8 @@ def create_app(
         loop_watchdog.start()
         app.state.loop_watchdog = loop_watchdog
         mcp_oauth_service.start_refresh_maintenance()
+        # On every replica: each one watches the executors connected to it.
+        mcp_value_watcher.start()
         if runs_background_loops:
             await tool_output_maintenance.start()
             await provider_monitor.start()
@@ -2367,6 +2471,9 @@ def create_app(
         hook_runtime.start(scheduler=turn_scheduler, task_queue=task_queue, agent_loop=agent_loop)
         side_thread_service.start()
         feedback_reconciler.start()
+        work_finish_hooks.start()
+        if runs_background_loops:
+            work_finish_reconciler.start()
         await conversation_drivers.start()
         from cognis.providers.map_tiles import MapTileService
 
@@ -2385,6 +2492,8 @@ def create_app(
             # Goal evaluations publish follow-up turns; join them on every exit.
             await goal_service.stop()
             await feedback_reconciler.stop()
+            await work_finish_reconciler.stop()
+            await work_finish_hooks.stop()
 
         await hook_runtime.stop()
         await side_thread_service.stop()
@@ -2421,11 +2530,13 @@ def create_app(
         executor_pin_notice_worker_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await executor_pin_notice_worker_task
+        await mcp_value_watcher.stop()
         await local_model_reconciler.stop()
         await local_model_runtime_manager.stop()
         await tool_output_maintenance.stop()
         await provider_monitor.stop()
         await managed_conversation_maintenance.stop()
+        await managed_background_waits.stop()
         await content_access.stop()
         await official_store.aclose()
         for loop_stop, _ in periodic_loops:
@@ -2514,14 +2625,21 @@ def create_app(
             async with monitored_lifespan(app):
                 yield
         finally:
-            # Idempotent; also covers a startup abort after the goal service
-            # subscribed (it starts before the direct-turn runtime).
-            goal_service = getattr(app.state, "goal_service", None)
-            if goal_service is not None:
-                await goal_service.stop()
-            runtime = getattr(app.state, "usage_runtime", None)
-            if runtime is not None:
-                await runtime.aclose()
+            # The vault clients are closed by their own finally, so a failing or cancelled
+            # goal or usage teardown never leaves their background tasks running.
+            try:
+                # Idempotent; also covers a startup abort after the goal service
+                # subscribed (it starts before the direct-turn runtime).
+                goal_service = getattr(app.state, "goal_service", None)
+                if goal_service is not None:
+                    await goal_service.stop()
+                runtime = getattr(app.state, "usage_runtime", None)
+                if runtime is not None:
+                    await runtime.aclose()
+            finally:
+                vault_connections = getattr(app.state, "vault_connections", None)
+                if vault_connections is not None:
+                    await vault_connections.aclose()
 
     app = FastAPI(title="Cognis", version=__version__, lifespan=accounted_lifespan)
 
@@ -2647,6 +2765,7 @@ def create_app(
         app.include_router(chat_v2_e2e_control_router)
     app.include_router(conversations_router)
     app.include_router(credentials_router)
+    app.include_router(credential_stores_router)
     app.include_router(dashboard_router)
     app.include_router(deliverables_router)
     app.include_router(agents_router)

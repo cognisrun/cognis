@@ -273,6 +273,19 @@ class UsageAttemptRow(UsageTrafficDimensions, UsageCounts, UsageTiming, Base):
             sqlite_where=PENDING_PREDICATE,
             postgresql_where=PENDING_PREDICATE,
         ),
+        # A work item's cost (core/work_cost.py) sums its task's or conversation's attempts.
+        Index(
+            "ix_usage_attempt_task",
+            "task_id",
+            sqlite_where=text("task_id IS NOT NULL"),
+            postgresql_where=text("task_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_usage_attempt_conversation",
+            "conversation_id",
+            sqlite_where=text("conversation_id IS NOT NULL"),
+            postgresql_where=text("conversation_id IS NOT NULL"),
+        ),
     )
 
 

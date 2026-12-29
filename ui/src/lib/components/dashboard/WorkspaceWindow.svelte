@@ -1,18 +1,21 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack, type Snippet } from 'svelte';
-  import ExternalLink from 'lucide-svelte/icons/external-link';
+  import { writable } from 'svelte/store';
+  import { goto } from '$app/navigation';
   import FileText from 'lucide-svelte/icons/file-text';
-  import LayoutGrid from 'lucide-svelte/icons/layout-grid';
   import Minus from 'lucide-svelte/icons/minus';
   import PanelRightClose from 'lucide-svelte/icons/panel-right-close';
   import PanelRightOpen from 'lucide-svelte/icons/panel-right-open';
   import X from 'lucide-svelte/icons/x';
-  import { keepInViewport } from '$lib/actions/keep-in-viewport';
   import { workspaceWindowStatusLabel } from '$lib/dashboard/workspace-activity';
   import { motionAllowed, playGenie } from '$lib/dashboard/window-motion';
   import DeliverableIcon from '$lib/components/DeliverableIcon.svelte';
   import TopicIcon from '$lib/components/TopicIcon.svelte';
   import { provideHostedWindow } from '$lib/components/document/hosted-window';
+  import { provideChatHeaderHost, provideChatHeaderSlot } from '$lib/components/chat/chat-header-slot';
+  import ChatHeaderMenu from '$lib/components/chat/ChatHeaderMenu.svelte';
+  import type { ChatHeaderMenuItem } from '$lib/components/chat/header-menu-definition';
+  import Button from '$lib/components/ui/Button.svelte';
 
   import {
     type WorkspaceInteraction,
@@ -25,20 +28,20 @@
   let {
     window,
     manager,
-    largeControls = false,
     onSnapPreview,
     inspectorExpanded,
     inspectorControlsId,
-    inspectorName = 'conversation inspector',
+    inspectorName = 'document sidebar',
     onToggleInspector,
     parkWhenMinimized = false,
+    keepOpened = false,
     canPark = () => true,
+    holdsUnsentWork = () => Promise.resolve(false),
     topicIcon = undefined,
     children,
   } = $props<{
     window: WorkspaceWindowState;
     manager: WorkspaceManager;
-    largeControls?: boolean;
     onSnapPreview?: (target: WorkspaceSnapTarget | null) => void;
     inspectorExpanded?: boolean;
     inspectorControlsId?: string;
@@ -47,8 +50,12 @@
     onToggleInspector?: () => void;
     /** Unmount the body while minimized; the content must restore its own state. */
     parkWhenMinimized?: boolean;
+    /** Park only a body that has not been shown yet: once mounted, it stays mounted while minimized. */
+    keepOpened?: boolean;
     /** Asked when the park delay ends; false keeps the body for another delay. */
     canPark?: () => boolean;
+    /** Whether a window restored minimized holds a draft or a queued send, and so mounts to keep and send it. */
+    holdsUnsentWork?: () => Promise<boolean>;
     /** A topic chat's generated or chosen icon; undefined for windows that are not topic chats. */
     topicIcon?: string | null;
     children: Snippet;
@@ -59,6 +66,21 @@
   const hostsDocument = untrack(() => window.kind === 'artifact' || window.kind === 'deliverable');
   const hosted = hostsDocument ? provideHostedWindow(untrack(() => window.contentsOpen === true)) : null;
   const controlsSlot = hosted?.slot;
+  // A chat window lends its title bar to the chat's header actions, the inspector toggle among them.
+  const chatSlot = untrack(() => window.kind === 'conversation' || window.kind === 'agent') ? provideChatHeaderSlot() : null;
+  // The window's own items (full page, layout) go into the one "…" menu: the chat's when it has one, else the window's.
+  // A chat that has not mounted its header actions (still loading, or failed) leaves the window its own menu.
+  let chatMenuClaims = $state(0);
+  const hostItems = writable<ChatHeaderMenuItem[]>([]);
+  if (chatSlot) {
+    provideChatHeaderHost({
+      subscribe: hostItems.subscribe,
+      claimMenu: () => {
+        chatMenuClaims += 1;
+        return () => { chatMenuClaims -= 1; };
+      },
+    });
+  }
   const liveBadge = hosted?.badge;
   const openLive = hosted?.openLive;
   // The reader's Contents choice is kept with the window, so a reload reopens them.
@@ -97,9 +119,9 @@
   let lastPointer: { x: number; y: number } | null = null;
   let interactionFrame: number | null = null;
   let lastSnapTarget: WorkspaceSnapTarget | null = null;
-  let menuElement = $state<HTMLDetailsElement | null>(null);
+  /** Re-evaluates the snap once the pointer has rested at an edge long enough, though it no longer moves. */
+  let snapDwellTimer: ReturnType<typeof setTimeout> | null = null;
   let panelElement = $state<HTMLDivElement | null>(null);
-  let inspectorToggleElement = $state<HTMLButtonElement | null>(null);
   let opening = $state(true);
   let restoring = $state(false);
   let previousMinimized = false;
@@ -107,13 +129,59 @@
   let openingTimer: ReturnType<typeof setTimeout> | null = null;
   let restoreTimer: ReturnType<typeof setTimeout> | null = null;
   let parkTimer: ReturnType<typeof setTimeout> | null = null;
+  // Once the minimize animation has played, a minimized window moves off screen, where it costs no painting.
+  // Hiding it never changes a property the whole body inherits or matches (visibility, inert, pointer-events, a
+  // paused animation state): in WebKit each of those restyles every element of a long chat, on minimize and again
+  // on restore, which is what made switching windows slow. Instead a shield takes the pointer while the window
+  // folds away, and keyboard focus that reaches a minimized window moves on past it.
+  const DORMANT_AFTER_MS = 240;
+  const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  let dormant = $state(false);
+  let dormantTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function skipFocus(event: FocusEvent): void {
+    if (!current.minimized || !panelElement) return;
+    const panel = panelElement;
+    const from = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+    const forward = !from || Boolean(from.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const stops = [...document.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((element) =>
+      element.tabIndex >= 0 && !element.closest('.workspace-window[data-minimized="true"], [inert]'));
+    const next = forward
+      ? stops.find((element) => panel.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING)
+      : stops.findLast((element) => panel.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_PRECEDING);
+    if (next) next.focus();
+    else (event.target as HTMLElement).blur();
+  }
   // Quick dock switching keeps the live body (scroll, selection, open menus);
   // a window left minimized longer releases it. A window restored minimized
-  // still mounts first, so its content can finish work such as an outbox drain
-  // before it parks.
+  // mounts only when it holds unsent work (a draft or a queued send), so its
+  // content can send it before it parks; the others load when restored.
   const PARK_AFTER_MS = 30_000;
   const NON_VALUE_INPUT_TYPES = new Set(['file', 'hidden', 'button', 'submit', 'reset', 'image']);
-  let parked = $state(false);
+  let parked = $state(untrack(() => parkWhenMinimized && window.minimized));
+  function mountForUnsentWork(): void {
+    if (!parked || !untrack(() => current.minimized)) return;
+    parked = false;
+    if (!parkTimer && !keepOpened) schedulePark();
+  }
+  function checkUnsentWork(): void {
+    if (!parked) return;
+    // Unknown storage state mounts the body: it must never strand a message.
+    void holdsUnsentWork().then((holds: boolean) => { if (holds) mountForUnsentWork(); }, mountForUnsentWork);
+  }
+  checkUnsentWork();
+  // Another tab may queue a send for a parked window and close; the mounted body sends it once the
+  // network is back or the app is shown again.
+  $effect(() => {
+    if (!parked) return;
+    const onVisible = () => { if (document.visibilityState === 'visible') checkUnsentWork(); };
+    globalThis.addEventListener('online', checkUnsentWork);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      globalThis.removeEventListener('online', checkUnsentWork);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  });
   // Form fields the user changed; only their own component state holds the value.
   let editedFields = new WeakSet<Element>();
   let editedFieldList: WeakRef<Element>[] = [];
@@ -179,29 +247,65 @@
     });
   }
 
+  function parkNow(): boolean {
+    if (holdsUnsavedInput() || !canPark()) return false;
+    parked = true;
+    editedFields = new WeakSet();
+    editedFieldList = [];
+    return true;
+  }
+
   function schedulePark(): void {
     parkTimer = setTimeout(() => {
       parkTimer = null;
-      if (!holdsUnsavedInput() && canPark()) {
-        parked = true;
-        editedFields = new WeakSet();
-        editedFieldList = [];
-      }
-      else schedulePark();
+      if (keepOpened) return;
+      if (!parkNow()) schedulePark();
     }, PARK_AFTER_MS);
   }
+
+  // A page in the background is what iOS discards first when it needs memory, largest first: minimized windows
+  // release their body at once instead of after the park delay.
+  $effect(() => {
+    if (!parkWhenMinimized || keepOpened) return;
+    const release = () => {
+      if (parked || !untrack(() => current.minimized)) return;
+      if (parkTimer) clearTimeout(parkTimer);
+      parkTimer = null;
+      if (!parkNow()) schedulePark();
+    };
+    const onVisibility = () => { if (document.visibilityState === 'hidden') release(); };
+    document.addEventListener('visibilitychange', onVisibility);
+    globalThis.addEventListener('pagehide', release);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      globalThis.removeEventListener('pagehide', release);
+    };
+  });
 
   $effect(() => {
     const minimized = current.minimized;
     if (minimized) {
       // The window shrinks toward its dock tile while the plain minimize transition fades it out beneath.
       if (minimizationInitialized && !previousMinimized && panelElement) playGenie(panelElement, current.rect, current.key, 'to');
+      // Keyboard input must not go on into a window that is hidden, whichever way it was minimized.
+      if (panelElement?.contains(document.activeElement)) (document.activeElement as HTMLElement).blur();
       opening = false;
       restoring = false;
       if (restoreTimer) clearTimeout(restoreTimer);
       restoreTimer = null;
-      if (parkWhenMinimized && !parked && !parkTimer) schedulePark();
+      if (!untrack(() => dormant) && !dormantTimer && !(panelElement && motionAllowed(panelElement))) {
+        dormant = true;
+      } else if (!untrack(() => dormant) && !dormantTimer) {
+        dormantTimer = setTimeout(() => {
+          dormantTimer = null;
+          dormant = true;
+        }, DORMANT_AFTER_MS);
+      }
+      if (parkWhenMinimized && !keepOpened && !parked && !parkTimer) schedulePark();
     } else {
+      if (dormantTimer) clearTimeout(dormantTimer);
+      dormantTimer = null;
+      dormant = false;
       if (parkTimer) clearTimeout(parkTimer);
       parkTimer = null;
       parked = false;
@@ -232,6 +336,7 @@
     finishInteraction(false, true);
     if (openingTimer) clearTimeout(openingTimer);
     if (restoreTimer) clearTimeout(restoreTimer);
+    if (dormantTimer) clearTimeout(dormantTimer);
     if (parkTimer) clearTimeout(parkTimer);
   });
 
@@ -252,14 +357,7 @@
   });
 
   function minimize(): void {
-    if (panelElement?.contains(document.activeElement)) {
-      (document.activeElement as HTMLElement)?.blur();
-    }
     manager.minimize(current.key);
-  }
-
-  export function focusInspectorToggle(): void {
-    inspectorToggleElement?.focus({ preventScroll: true });
   }
 
   function startInteraction(event: PointerEvent, kind: 'move' | 'resize'): void {
@@ -301,6 +399,19 @@
       lastSnapTarget = preview.snapTarget;
       if (notify) onSnapPreview?.(lastSnapTarget);
     }
+    clearSnapDwellTimer();
+    if (notify && preview.snapPendingMs !== null) {
+      snapDwellTimer = setTimeout(() => {
+        snapDwellTimer = null;
+        pendingPointer = point;
+        flushPreview();
+      }, preview.snapPendingMs);
+    }
+  }
+
+  function clearSnapDwellTimer(): void {
+    if (snapDwellTimer !== null) clearTimeout(snapDwellTimer);
+    snapDwellTimer = null;
   }
 
   function moveInteraction(event: PointerEvent): void {
@@ -323,6 +434,7 @@
     if (!interaction) return;
     if (interactionFrame !== null) cancelAnimationFrame(interactionFrame);
     interactionFrame = null;
+    clearSnapDwellTimer();
     if (!abandon) flushPreview(false);
     const finished = interaction;
     // Clear ownership before release/callbacks: lostpointercapture can reenter.
@@ -341,8 +453,13 @@
 
   function applyPreset(preset: WorkspacePreset): void {
     manager.applyPreset(current.key, preset);
-    menuElement?.removeAttribute('open');
   }
+
+  const windowMenuItems = $derived<ChatHeaderMenuItem[]>([
+    { label: 'Open full page', icon: 'external', host: true, run: () => void goto(current.canonicalHref) },
+    ...presets.map(([preset, label]): ChatHeaderMenuItem => ({ label, icon: 'layout', host: true, run: () => applyPreset(preset) })),
+  ]);
+  $effect(() => hostItems.set(windowMenuItems));
 </script>
 
 <svelte:window
@@ -356,28 +473,35 @@
   bind:this={panelElement}
   aria-label={current.title}
   aria-modal="false"
-  class={`workspace-window pointer-events-auto fixed flex flex-col overflow-hidden rounded-2xl border bg-elevated ${focused ? 'border-control-border/60 shadow-card' : 'border-separator/60 shadow-card'}`}
+  class="workspace-window pointer-events-auto fixed flex flex-col overflow-hidden rounded-2xl bg-elevated shadow-card"
   data-focused={focused}
   data-interacting={interacting}
   data-testid={`workspace-window-${current.key}`}
   data-window-key={current.key}
   data-minimized={current.minimized}
+  data-dormant={dormant}
+  aria-hidden={current.minimized ? 'true' : undefined}
+  onfocusin={skipFocus}
   data-opening={opening}
   data-restoring={restoring}
   role="dialog"
   out:windowClose|global
-  style={`left:${displayedRect.x}px;top:${displayedRect.y}px;width:${displayedRect.width}px;height:${displayedRect.height}px;z-index:${70 + current.zOrder};pointer-events:${current.minimized ? 'none' : 'auto'};`}
+  style={`left:${displayedRect.x}px;top:${displayedRect.y}px;width:${displayedRect.width}px;height:${displayedRect.height}px;z-index:${70 + current.zOrder};`}
   tabindex="-1"
-  onpointerdown={() => manager.raise(current.key)}
+  onpointerdown={() => {
+    if (!current.minimized) manager.raise(current.key);
+  }}
   onanimationend={(event) => {
     if (event.animationName === 'workspace-window-open') opening = false;
     if (event.animationName === 'workspace-window-restore') restoring = false;
   }}
 >
   <span class="window-focus-flash" aria-hidden="true"></span>
+  <span class="window-shield" aria-hidden="true"></span>
   <header
     role="presentation"
-    class="window-title-bar app-keyboard-stable-header relative z-20 flex min-h-[40px] shrink-0 select-none items-center gap-1.5 border-b border-separator bg-chrome px-2.5"
+    class="window-title-bar app-keyboard-stable-header relative z-20 flex min-h-[44px] shrink-0 select-none items-center gap-1 border-b border-separator bg-chrome pl-2.5 pr-0.5"
+    data-header-width
     data-testid={`workspace-window-drag-${current.key}`}
     style="touch-action:none"
     onpointerdown={(event) => startInteraction(event, 'move')}
@@ -399,81 +523,48 @@
       {#if workspaceWindowStatusLabel(current)}<p class="truncate text-xs text-muted">{workspaceWindowStatusLabel(current)}</p>{/if}
     </div>
     {#if controlsSlot}<div bind:this={$controlsSlot} class="window-controls-slot flex min-w-0 items-center" data-testid={`workspace-window-controls-${current.key}`}></div>{/if}
+    {#if chatSlot}<div bind:this={$chatSlot} class="flex shrink-0 items-center" data-testid={`workspace-window-chat-controls-${current.key}`}></div>{/if}
     {#if onToggleInspector}
-      <button
-        bind:this={inspectorToggleElement}
+      <Button
+        variant="ghost"
+        size="glyph"
         aria-label={toggleLabel}
         aria-expanded={inspectorExpanded}
         aria-controls={inspectorControlsId}
-        class={`workspace-control relative grid shrink-0 place-items-center rounded-lg text-secondary hover:bg-raised hover:text-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${largeControls ? 'h-[40px] w-[40px]' : 'h-8 w-8'}`}
+        class={inspectorExpanded ? 'text-accent' : ''}
         data-testid={`workspace-window-inspector-${current.key}`}
-        type="button"
         title={toggleLabel}
         data-badge={$liveBadge ?? undefined}
         onclick={toggleInspector}
       >
-        {#if inspectorExpanded}<PanelRightClose class="h-4 w-4" />{:else}<PanelRightOpen class="h-4 w-4" />{/if}
+        {#if inspectorExpanded}<PanelRightClose />{:else}<PanelRightOpen />{/if}
         {#if $liveBadge}<i class="window-live-badge" aria-hidden="true"></i>{/if}
-      </button>
+      </Button>
     {/if}
-    <a
-      aria-label="Open full page"
-      class:window-document-optional={hostsDocument}
-      class={`grid shrink-0 place-items-center rounded-lg text-secondary hover:bg-raised hover:text-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 ${largeControls ? 'h-[40px] w-[40px]' : 'h-8 w-8'}`}
-      data-testid={`workspace-window-external-${current.key}`}
-      data-full-page
-      href={current.canonicalHref}
-      title="Open full page"
-    ><ExternalLink class="h-4 w-4" /></a>
-    <details bind:this={menuElement} class="relative" onpointerdown={(event) => event.stopPropagation()}>
-      <summary
-        aria-label="Window layout"
-        class={`workspace-control workspace-control-layout grid cursor-pointer list-none place-items-center rounded-lg border border-success-border bg-success-subtle text-success/80 hover:border-success-border hover:bg-success-subtle hover:text-success focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-success/60 ${largeControls ? 'h-[40px] w-[40px]' : 'h-8 w-8'}`}
-        data-testid={`workspace-window-menu-${current.key}`}
-        title="Window layout"
-      >
-        <LayoutGrid class="h-3.5 w-3.5" />
-      </summary>
-      <div class="absolute right-0 top-full z-10 mt-1 w-40 rounded-xl border border-control-border bg-surface p-1 shadow-xl" role="menu" use:keepInViewport>
-        {#if hostsDocument}
-          <!-- The title bar's own link gives way to the document controls in a narrow window; it moves here. -->
-          <a
-            class="window-narrow-only block w-full rounded-lg px-3 py-2 text-left text-sm text-foreground hover:bg-raised"
-            data-testid={`workspace-window-external-menu-${current.key}`}
-            data-full-page
-            href={current.canonicalHref}
-            role="menuitem"
-          >Open full page</a>
-        {/if}
-        {#each presets as item}
-          <button
-            class="block w-full rounded-lg px-3 py-2 text-left text-sm text-foreground hover:bg-raised"
-            role="menuitem"
-            type="button"
-            onclick={() => applyPreset(item[0])}
-          >{item[1]}</button>
-        {/each}
-      </div>
-    </details>
-    <button
-      aria-label="Minimize"
-      class={`workspace-control grid shrink-0 place-items-center rounded-lg border border-warning-border bg-warning-subtle text-warning/80 hover:border-warning-border hover:bg-warning-subtle hover:text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-warning/60 ${largeControls ? 'h-[40px] w-[40px]' : 'h-8 w-8'}`}
-      data-testid={`workspace-window-minimize-${current.key}`}
-      type="button"
-      title="Minimize"
-      onclick={minimize}
-    ><Minus class="h-4 w-4" /></button>
-    <button
-      aria-label="Close"
-      class={`workspace-control grid shrink-0 place-items-center rounded-lg border border-danger-border bg-danger-subtle text-danger/80 hover:border-danger-border hover:bg-danger-subtle hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger/60 ${largeControls ? 'h-[40px] w-[40px]' : 'h-8 w-8'}`}
-      data-testid={`workspace-window-close-${current.key}`}
-      type="button"
-      title="Close"
-      onclick={() => manager.close(current.key)}
-    ><X class="h-4 w-4" /></button>
+    <!-- A mounted chat's "…" menu is in its header actions and takes these items; otherwise the window has its own. -->
+    {#if chatMenuClaims === 0}<ChatHeaderMenu items={windowMenuItems} label="Window options" />{/if}
+    <div class="ml-1 flex shrink-0 items-center">
+      <Button
+        variant="ghost"
+        size="glyph"
+        aria-label="Minimize"
+        data-testid={`workspace-window-minimize-${current.key}`}
+        title="Minimize"
+        onclick={minimize}
+      ><Minus /></Button>
+      <Button
+        variant="ghost"
+        size="glyph"
+        class="button-glyph-destructive"
+        aria-label="Close"
+        data-testid={`workspace-window-close-${current.key}`}
+        title="Close"
+        onclick={() => manager.close(current.key)}
+      ><X /></Button>
+    </div>
   </header>
 
-  <div class="min-h-0 flex-1 overflow-hidden overscroll-contain" data-testid={`workspace-window-body-${current.key}`} oninput={recordEdit} onchange={recordEdit}>
+  <div class="window-body min-h-0 flex-1 overflow-hidden overscroll-contain" data-overlay-bounds data-testid={`workspace-window-body-${current.key}`} oninput={recordEdit} onchange={recordEdit}>
     {#if !(parkWhenMinimized && parked)}{@render children()}{/if}
   </div>
 
@@ -502,35 +593,44 @@
 <style>
   /* The title bar is the size container the document controls and the icon adapt to. */
   .window-title-bar { container-type: inline-size; }
-  /* A window this narrow cannot hold the document controls, the window's buttons and the icon (a tablet's 40px
-     buttons need about 520px with gaps and padding): the title gives way first (it truncates to nothing), then
-     the icon and the window's "Open full page" button below. */
+  /* A window this narrow cannot hold the document controls, the window's buttons and the icon: the title gives
+     way first (it truncates to nothing), then the icon. */
   @container (max-width: 540px) {
     .window-document-icon { display: none; }
-    /* "Open full page" gives its button to the document controls and moves into the layout menu. */
-    .window-document-optional { display: none; }
   }
   /* An open search takes the room the title leaves free; the title truncates first. */
   .window-controls-slot:has(:global([data-find-open])) { flex: 1 1 auto; }
   .window-live-badge {
-    position: absolute; top: 18%; right: 18%; width: .5rem; height: .5rem; border-radius: 9999px;
+    position: absolute; top: 9px; right: 9px; width: .5rem; height: .5rem; border-radius: 9999px;
     background: rgb(var(--color-warning)); box-shadow: 0 0 0 2px rgb(var(--color-surface));
   }
-  [data-badge='error'] > .window-live-badge { background: rgb(var(--color-danger)); }
-  .window-narrow-only { display: none; }
-  @container (max-width: 540px) {
-    .window-narrow-only { display: block; }
-  }
+  :global([data-badge='error']) > .window-live-badge { background: rgb(var(--color-danger)); }
 
   .window-focus-flash {
     position: absolute; inset: 0; z-index: 30; border-radius: inherit; pointer-events: none; opacity: 0;
     box-shadow: inset 0 0 0 2px rgb(var(--color-accent));
   }
 
+  /* The window is transformed, so fixed overlays inside it (sheets, dialogs) are laid out against its box, not the
+     viewport. Make the body, below the title bar, that box and tell Sheet to size itself to it. */
+  .window-body {
+    contain: layout;
+    --overlay-host-top: 0px;
+    --overlay-host-inset: 0px;
+    --overlay-host-height: 100%;
+    --overlay-host-bottom: 0px;
+  }
+  /* Focus shows in an attribute, never in the class list: a changed class restyles the window's whole body, because
+     the prose styles match descendants of any `[class~="not-prose"]` element. */
+  .workspace-window {
+    border: 1px solid rgb(var(--color-separator) / 0.6);
+  }
+  .workspace-window[data-focused='true'] {
+    border-color: rgb(var(--color-control-border) / 0.6);
+  }
   .workspace-window {
     opacity: 1;
     transform: translateY(0) scale(1);
-    visibility: visible;
     transition:
       left 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
       top 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
@@ -539,8 +639,7 @@
       opacity 200ms ease,
       transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
       border-color 150ms ease,
-      box-shadow 150ms ease,
-      visibility 0s linear;
+      box-shadow 150ms ease;
   }
 
   .workspace-window[data-opening='true'] {
@@ -552,28 +651,30 @@
       opacity 200ms ease,
       transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
       border-color 150ms ease,
-      box-shadow 150ms ease,
-      visibility 0s linear;
+      box-shadow 150ms ease;
   }
 
   .workspace-window[data-minimized='true'] {
     opacity: 0;
     transform: translateY(28px) scale(0.84);
-    visibility: hidden;
-    transition-delay: 0s, 0s, 0s, 0s, 0s, 0s, 0s, 0s, 220ms;
   }
 
-  /* A minimized window is hidden, not unmounted: its spinners and rings would keep running for no one. */
-  .workspace-window[data-minimized='true'] :global(*),
-  .workspace-window[data-minimized='true'] :global(*::before),
-  .workspace-window[data-minimized='true'] :global(*::after) {
-    animation-play-state: paused !important;
+  .workspace-window[data-dormant='true'] {
+    translate: -300vw 0;
+  }
+  .window-shield {
+    display: none;
+    position: absolute;
+    inset: 0;
+    z-index: 40;
+  }
+  .workspace-window[data-minimized='true'] > .window-shield {
+    display: block;
   }
 
   .workspace-window[data-restoring='true'] {
     animation: workspace-window-restore 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
     opacity: 1;
-    visibility: visible;
     transition:
       left 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
       top 220ms cubic-bezier(0.2, 0.8, 0.2, 1),

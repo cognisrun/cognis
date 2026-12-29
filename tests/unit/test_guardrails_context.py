@@ -13,6 +13,9 @@ from cognis.core.guardrails_context import (
     recent_outcomes,
 )
 from cognis.core.tool_router import ToolRouter
+from cognis.core.value_references import credential_reference_error
+from cognis.guardrails_redaction import redact_runtime_evidence
+from cognis.models.credential import CredentialAccessError
 from cognis.models.tool import (
     NativeToolDefinition,
     ToolCall,
@@ -20,6 +23,35 @@ from cognis.models.tool import (
     ToolResult,
     ToolSource,
 )
+from cognis.value_refs import ValueReference
+
+
+def _message(reference: ValueReference) -> str:
+    error = CredentialAccessError("credential_source_item_missing", "", credential_id="weather")
+    return credential_reference_error(error, what=reference.description).message
+
+
+@pytest.mark.parametrize(
+    ("text", "visible"),
+    [
+        (_message(ValueReference("credential", "weather", "password")), True),
+        (_message(ValueReference("credential", "oauth-token", "token")), True),
+        (_message(ValueReference("secret", "weather_api_key")), True),
+        ("$credential:weather.password is empty.", False),
+        ("$secret:weather_key is empty.", False),
+        ("credential: hunter2-synthetic", False),
+        ("secret=hunter2-synthetic", False),
+        ("API_KEY=$credential:weather.password", False),
+        ("$secret=hunter2-synthetic", False),
+        ("$secret: hunter2-synthetic", False),
+        ("$credential:hunter2-synthetic", False),
+        # A pasted key stays withheld whatever stands in front of it.
+        ("$secret:sk-synthetic0123456789abcdef", False),
+        ("$credential:weather.token and token: hunter2-synthetic", False),
+    ],
+)
+def test_the_reason_of_an_unusable_value_is_readable_and_a_value_is_not(text, visible):
+    assert (redact_runtime_evidence(text) == text) is visible
 
 
 def test_private_storage_operation_uses_real_descriptor():

@@ -33,7 +33,8 @@ _DEFAULT_COMPRESS_LEVEL = 5
 _THREAD_OFFLOAD_THRESHOLD = 256 * 1024
 
 
-def _accepts_gzip(accept_encoding: str) -> bool:
+def accepts_gzip(accept_encoding: str) -> bool:
+    """True when ``Accept-Encoding`` allows gzip."""
     for part in accept_encoding.split(","):
         token, _, params = part.strip().partition(";")
         if token.strip().lower() not in {"gzip", "*"}:
@@ -156,7 +157,7 @@ class BufferedGZipMiddleware:
             await self.app(scope, receive, send)
             return
         request_headers = Headers(scope=scope)
-        if request_headers.get("range") or not _accepts_gzip(
+        if request_headers.get("range") or not accepts_gzip(
             request_headers.get("accept-encoding", "")
         ):
             await self.app(scope, receive, send)

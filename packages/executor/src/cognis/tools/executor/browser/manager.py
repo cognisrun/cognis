@@ -11,6 +11,7 @@ import shutil
 import sys
 import time
 import uuid
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -56,6 +57,83 @@ BROWSER_DEFAULT_NATIVE_BOOTSTRAP_SECONDS = 15
 _NATIVE_BOOTSTRAP_MARKER = ".cognis-native-bootstrap-v1"
 SUPPORTED_HUMANIZE_INTENSITIES: tuple[str, ...] = ("off", "low", "medium", "high")
 SUPPORTED_AUTO_CONSENT_ACTIONS: tuple[str, ...] = ("accept", "reject", "off")
+# How long a failed or cancelled open waits for its teardown before its error
+# propagates; teardown still running then continues under the manager. Also
+# bounds each runtime teardown that runs under the manager lock.
+_OPEN_TEARDOWN_SECONDS = 15.0
+# How long one close attempt waits for Chrome to close a context.
+_CONTEXT_CLOSE_SECONDS = 15.0
+# How long a close waits for Chrome to finish creating the context of a
+# cancelled open; Playwright's own launch timeout is 30 s.
+_CONTEXT_CREATION_WAIT_SECONDS = 60.0
+# How long an open waits for a close that holds its session ID, profile or
+# slot: one context close and the runtime teardown that follows it.
+_CLOSE_WAIT_SECONDS = 20.0
+# How long native Chrome gets to exit after the profile warm-up before it is killed.
+_NATIVE_BOOTSTRAP_EXIT_SECONDS = 8.0
+
+
+async def _settle(task: asyncio.Future[Any], *, timeout: float) -> None:
+    """Wait up to ``timeout`` for ``task`` without cancelling it.
+
+    Cleanup that a cancelled caller must not cut short waits with this:
+    cancelling the waiter is absorbed until the deadline, which is fixed when
+    the wait starts, and re-raised afterwards. A task still running at the
+    deadline keeps running under its owner.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    cancelled = False
+    while not task.done() and (remaining := deadline - loop.time()) > 0:
+        try:
+            await asyncio.wait({task}, timeout=remaining)
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+def _observe_failure(task: asyncio.Future[Any]) -> None:
+    """Mark the expected failure of abandoned browser work as seen."""
+    if not task.cancelled():
+        task.exception()
+
+
+@dataclass
+class _CloseWaitBudget:
+    """How long one open may still wait for closes that hold what it needs.
+
+    Only time spent waiting for such closes is charged, not time spent
+    waiting for a free slot.
+    """
+
+    remaining: float = field(default_factory=lambda: _CLOSE_WAIT_SECONDS)
+    # Closing sessions whose failed close this open already restarted once.
+    retried: set[str] = field(default_factory=set)
+
+
+class _PendingContext:
+    """A context Chrome was still creating when its open was cancelled.
+
+    It stands in for the session's context until the session's close resolves
+    it to what Chrome created.
+    """
+
+    def __init__(self, creation: asyncio.Future[Any]) -> None:
+        self._creation = creation
+
+    async def created(self) -> Any | None:
+        """Wait for the creation; return its context, or ``None`` if it failed.
+
+        Raises ``TimeoutError`` while Chrome is still creating it after
+        ``_CONTEXT_CREATION_WAIT_SECONDS``; the creation keeps running.
+        """
+        await asyncio.wait({self._creation}, timeout=_CONTEXT_CREATION_WAIT_SECONDS)
+        if not self._creation.done():
+            raise TimeoutError("Browser context creation is still running")
+        if self._creation.cancelled() or self._creation.exception() is not None:
+            return None
+        return self._creation.result()
 
 
 def _parse_extra_args(value: Any) -> list[str]:
@@ -151,6 +229,7 @@ class BrowserSessionOwner:
 
 # Asset filenames (kept here so tests can monkey-patch the loader).
 _AUTOCONSENT_ASSET = "autoconsent.bundle.js"
+_AUTOCONSENT_CONFIG_SLOT = "__AUTOCONSENT_CONFIG__"
 _FP_AUDIO_ASSET = "fingerprint_audio.js"
 _FP_BATTERY_ASSET = "fingerprint_battery.js"
 _FP_VIEWPORT_ASSET = "fingerprint_viewport_jitter.js"
@@ -208,6 +287,8 @@ class BrowserSession:
     navigation_ok: bool | None = None
     # Whether the latest main-frame document was a Cloudflare challenge page.
     document_challenge: bool = False
+    # The latest main-frame document response; it owns the navigation fields.
+    document_response: Any = None
     pointer_position: tuple[float, float] | None = None
     input_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     site_route: asyncio.Task[None] | None = None
@@ -322,7 +403,7 @@ class BrowserManager:
 
         if fingerprint_hardening is None:
             fingerprint_hardening = self.stealth_enabled
-        self.fingerprint_hardening = bool(fingerprint_hardening)
+        self.fingerprint_hardening = self._applicable_fingerprint_hardening(fingerprint_hardening)
         self.navigation_timeout_seconds = max(1, int(navigation_timeout_seconds))
         wait_until_normalized = (wait_until or BROWSER_DEFAULT_WAIT_UNTIL).strip().lower()
         if wait_until_normalized not in {"commit", "domcontentloaded", "load", "networkidle"}:
@@ -371,7 +452,19 @@ class BrowserManager:
         self._opening_session_ids: set[str] = set()
         self._patchright_persistent_warning_emitted = False
         self._idle_reaper_task: asyncio.Task[None] | None = None
+        # Teardown of failed or cancelled opens that their caller stopped waiting for.
+        self._teardown_tasks: set[asyncio.Task[Any]] = set()
         self._reap_orphan_profile_locks()
+
+    def _applicable_fingerprint_hardening(self, requested: Any) -> bool:
+        """Whether the fingerprint override scripts are installed when requested.
+
+        A page can read them (functions that are no longer native, extra
+        globals, a viewport larger than the screen). Patchright is meant to look
+        like an ordinary browser, so as in ``_build_stealth`` nothing is added
+        to it.
+        """
+        return bool(requested) and self.runtime != RUNTIME_PATCHRIGHT
 
     @property
     def active_session_count(self) -> int:
@@ -644,7 +737,23 @@ class BrowserManager:
         browser_settings: dict[str, Any] | None = None,
         owner: BrowserSessionOwner | None = None,
     ) -> BrowserSession:
-        """Open or reuse a session after the site pacing gate admits it."""
+        """Open or reuse a session after the site pacing gate admits it.
+
+        An open that fails or is cancelled, at any point, is torn down before
+        its error propagates: whatever Chrome built for it is closed and its
+        slot and profile reservation are released. Chrome calls that create a
+        context or a runtime part are never interrupted, so a cancellation
+        cannot lose what they return; a runtime part started for a cancelled
+        open is disposed of where it was created, and the session's context
+        is closed as a closing session that holds the session's slot, ID and
+        profile until Chrome has exited. The caller waits for that teardown at
+        most ``_OPEN_TEARDOWN_SECONDS`` and absorbs further cancellation
+        meanwhile; whatever is still running then stays owned by the manager.
+        Cancellation always propagates.
+
+        An open waits, bounded, for closes still holding its session ID, its
+        persistent profile or (without ``wait_for_slot``) the last free slot.
+        """
         # A session counts as working on its site from admission on, so a
         # concurrent open cannot take the site while this one starts Chrome.
         self._site_opening.add(session_id)
@@ -731,6 +840,14 @@ class BrowserManager:
             url=url,
         )
         self._maybe_emit_patchright_persistent_warning(profile_mode=resolved_mode)
+        close_wait = _CloseWaitBudget()
+        await self._wait_for_blocking_closes(
+            session_id=session_id,
+            profile_id=resolved_profile_id if resolved_mode == "persistent_local" else None,
+            # A waiting reservation polls for a slot on its own.
+            need_free_slot=not wait_for_slot,
+            budget=close_wait,
+        )
         await self._reserve_open_slot(
             session_id=session_id,
             headless=headless,
@@ -738,167 +855,258 @@ class BrowserManager:
             wait_timeout_seconds=wait_timeout_seconds,
             owner=owner,
         )
-        profile_reserved = False
+        # The session exists before Chrome builds anything for it, so a failed
+        # or cancelled open always knows what it has to close.
+        session = BrowserSession(
+            session_id=session_id,
+            context=None,
+            page=None,
+            auth_origin=url,
+            profile_mode=resolved_mode,
+            profile_id=resolved_profile_id,
+            headless=headless,
+            lifecycle=self._normalize_lifecycle(lifecycle),
+            idle_timeout_seconds=session_idle_seconds,
+            browser_settings=resolved_settings,
+            owner=owner,
+        )
+        reserved_profile_id: str | None = None
+        released = False
         try:
             if resolved_mode == "persistent_local":
                 if owner is None:
-                    await self._reserve_profile_id(str(resolved_profile_id))
+                    await self._reserve_profile_id(str(resolved_profile_id), budget=close_wait)
+                    reserved_profile_id = str(resolved_profile_id)
                 else:
-                    await self._reserve_profile_id(str(resolved_profile_id), owner=owner)
-                    profile_reserved = True
+                    await self._reserve_profile_id(
+                        str(resolved_profile_id), owner=owner, budget=close_wait
+                    )
+                    reserved_profile_id = str(resolved_profile_id)
                     self._ensure_profile_owner(str(resolved_profile_id), owner)
-                profile_reserved = True
                 (
-                    context,
-                    page,
+                    session.context,
+                    session.page,
                     user_data_dir,
-                    display,
-                    runtime_generation,
+                    session.display,
+                    session.runtime_generation,
                 ) = await self._open_persistent_context(
+                    session=session,
                     url=url,
                     headless=headless,
                     auth_state=auth_state,
                     profile_id=resolved_profile_id,
                     settings=resolved_settings,
                 )
-                session = BrowserSession(
-                    session_id=session_id,
-                    context=context,
-                    page=page,
-                    auth_origin=url,
-                    profile_mode=resolved_mode,
-                    profile_id=resolved_profile_id,
-                    user_data_dir=str(user_data_dir),
-                    headless=headless,
-                    display=display,
-                    lifecycle=self._normalize_lifecycle(lifecycle),
-                    idle_timeout_seconds=session_idle_seconds,
-                    runtime_generation=runtime_generation,
-                    browser_settings=resolved_settings,
-                    owner=owner,
-                )
-                try:
-                    async with self._lock:
-                        self._register_session_locked(session)
-                        self._reserved_profile_ids.pop(str(resolved_profile_id), None)
-                        profile_reserved = False
-                except Exception:
-                    await self._close_unregistered_context(session)
-                    raise
-                self._log_lifecycle(
-                    "browser_session_open",
-                    outcome="success",
-                    session=session,
-                )
-                try:
-                    await self._attach_session_observers(session)
-                    await self.ensure_site_route(session, url)
-                    response = await self._goto(
-                        page,
-                        url,
-                        navigation_timeout_seconds=navigation_timeout_seconds,
-                        wait_until=wait_until,
-                        network_idle_after_dom_seconds=network_idle_after_dom_seconds,
-                    )
-                    self.record_navigation_response(session, response, requested_url=url)
-                except Exception:
-                    await self.close_session(session_id)
-                    raise
+                session.user_data_dir = str(user_data_dir)
             else:
                 await self.ensure_runtime(headless=headless)
                 browser = self._browsers[headless]
-                runtime_generation = self._browser_generations.get(
+                session.runtime_generation = self._browser_generations.get(
                     headless, self._runtime_generation
                 )
-                display = self._active_display(headless=headless)
-                context = await browser.new_context(
-                    **self._context_kwargs(
-                        auth_state=auth_state,
-                        settings=resolved_settings,
-                        headless=headless,
-                    )
+                session.display = self._active_display(headless=headless)
+                context = await self._create_context(
+                    session,
+                    browser.new_context(
+                        **self._context_kwargs(
+                            auth_state=auth_state,
+                            settings=resolved_settings,
+                            headless=headless,
+                        )
+                    ),
                 )
                 await self._apply_context_defaults(context, settings=resolved_settings)
-                page = await context.new_page()
-                session = BrowserSession(
-                    session_id=session_id,
-                    context=context,
-                    page=page,
-                    auth_origin=url,
-                    profile_mode=resolved_mode,
-                    profile_id=resolved_profile_id,
-                    headless=headless,
-                    display=display,
-                    lifecycle=self._normalize_lifecycle(lifecycle),
-                    idle_timeout_seconds=session_idle_seconds,
-                    runtime_generation=runtime_generation,
-                    browser_settings=resolved_settings,
-                    owner=owner,
+                session.page = await context.new_page()
+            async with self._lock:
+                self._register_session_locked(session)
+                # Idle time starts now, not when the setup started.
+                session.last_used_at = datetime.now(UTC)
+                if reserved_profile_id is not None:
+                    self._reserved_profile_ids.pop(reserved_profile_id, None)
+                    reserved_profile_id = None
+            self._log_lifecycle(
+                "browser_session_open",
+                outcome="success",
+                session=session,
+            )
+            await self._attach_session_observers(session)
+            await self.ensure_site_route(session, url)
+            navigation = asyncio.ensure_future(
+                self._goto(
+                    session.page,
+                    url,
+                    navigation_timeout_seconds=navigation_timeout_seconds,
+                    wait_until=wait_until,
+                    network_idle_after_dom_seconds=network_idle_after_dom_seconds,
                 )
-                try:
-                    async with self._lock:
-                        self._register_session_locked(session)
-                    self._log_lifecycle(
-                        "browser_session_open",
-                        outcome="success",
-                        session=session,
-                    )
-                except Exception:
-                    await self._close_unregistered_context(session)
-                    raise
-                try:
-                    await self._attach_session_observers(session)
-                    await self.ensure_site_route(session, url)
-                    response = await self._goto(
-                        page,
-                        url,
-                        navigation_timeout_seconds=navigation_timeout_seconds,
-                        wait_until=wait_until,
-                        network_idle_after_dom_seconds=network_idle_after_dom_seconds,
-                    )
-                    self.record_navigation_response(session, response, requested_url=url)
-                except Exception:
-                    await self.close_session(session_id)
-                    raise
-        finally:
+            )
             try:
-                async with self._lock:
-                    if resolved_mode == "persistent_local" and profile_reserved:
-                        self._reserved_profile_ids.pop(str(resolved_profile_id), None)
-                    self._open_in_flight -= 1
-                    self._open_in_flight_by_mode[headless] = max(
-                        0, self._open_in_flight_by_mode.get(headless, 0) - 1
-                    )
-                    self._opening_session_ids.discard(session_id)
-                    if owner is not None:
-                        remaining = self._open_in_flight_owners.get(owner.execution_scope_id, 1) - 1
-                        if remaining > 0:
-                            self._open_in_flight_owners[owner.execution_scope_id] = remaining
-                        else:
-                            self._open_in_flight_owners.pop(owner.execution_scope_id, None)
-                    if not headless:
-                        self._headed_open_in_flight -= 1
-                    # Tear down the per-mode runtime if no sessions of that
-                    # mode remain and no concurrent open is in flight.
-                    if (
-                        self._open_in_flight_by_mode.get(headless, 0) == 0
-                        and not self._has_live_sessions_for_mode_locked(headless)
-                        and (
-                            self._browsers.get(headless) is not None
-                            or self._playwrights.get(headless) is not None
-                        )
-                    ):
-                        await self._stop_playwright_locked(headless=headless)
-                    if (
-                        not headless
-                        and self._headed_open_in_flight == 0
-                        and not self._has_live_headed_sessions_locked()
-                        and not self._has_live_headed_runtime_locked()
-                    ):
-                        await self._stop_virtual_display_locked()
-            except RuntimeError:
-                pass
+                response = await asyncio.shield(navigation)
+            except asyncio.CancelledError:
+                # The teardown's context close ends the navigation. Interrupting
+                # it inside Playwright instead would leave Playwright's own
+                # request future to fail unobserved.
+                navigation.add_done_callback(_observe_failure)
+                raise
+            self.record_navigation_response(session, response, requested_url=url)
+        except BaseException:
+            # Retain before releasing: the closing session keeps the profile
+            # and its capacity counted from the moment the open lets go.
+            close_task = self._retain_failed_open(session)
+            self._release_open_reservation(
+                session_id=session_id,
+                headless=headless,
+                owner=owner,
+                profile_id=reserved_profile_id,
+            )
+            released = True
+            if close_task is None:
+                # Nothing of the session to close. Runtime parts started for it
+                # were disposed of where they were created; stopping a runtime
+                # nobody uses any more is shared housekeeping.
+                self._own(self._stop_unused_runtime(headless=headless))
+            else:
+                # The close stops the unused runtime itself once it is done.
+                await _settle(close_task, timeout=_OPEN_TEARDOWN_SECONDS)
+            raise
+        finally:
+            if not released:
+                self._release_open_reservation(
+                    session_id=session_id,
+                    headless=headless,
+                    owner=owner,
+                    profile_id=reserved_profile_id,
+                )
         return session
+
+    def _retain_failed_open(self, session: BrowserSession) -> asyncio.Task[bool] | None:
+        """Hand what a failed open built to the retained close.
+
+        Returns the close task, or ``None`` when Chrome built nothing. This
+        runs without awaiting ``self._lock``, so a repeated cancellation cannot
+        lose the session between failing and retaining it. The move is
+        synchronous, and the open's in-flight reservation, released only
+        after it, keeps every runtime teardown of this mode away meanwhile.
+        """
+        if session.context is None:
+            return None
+        if self._closing_sessions.get(session.session_id) is session:
+            # Registration rejected it and already retained it.
+            return self._session_close_tasks.get(session.session_id)
+        return self._retain_session_for_cleanup_locked(session)
+
+    def _release_open_reservation(
+        self,
+        *,
+        session_id: str,
+        headless: bool,
+        owner: BrowserSessionOwner | None,
+        profile_id: str | None,
+    ) -> None:
+        """Return an open's slot and profile reservation.
+
+        Synchronous, so a repeated cancellation cannot skip it.
+        """
+        if profile_id is not None:
+            self._reserved_profile_ids.pop(profile_id, None)
+        self._open_in_flight -= 1
+        self._open_in_flight_by_mode[headless] = max(
+            0, self._open_in_flight_by_mode.get(headless, 0) - 1
+        )
+        self._opening_session_ids.discard(session_id)
+        if owner is not None:
+            remaining = self._open_in_flight_owners.get(owner.execution_scope_id, 1) - 1
+            if remaining > 0:
+                self._open_in_flight_owners[owner.execution_scope_id] = remaining
+            else:
+                self._open_in_flight_owners.pop(owner.execution_scope_id, None)
+        if not headless:
+            self._headed_open_in_flight -= 1
+
+    async def _stop_unused_runtime(self, *, headless: bool) -> None:
+        # Only the stop is bounded: this owned task may wait for the lock as
+        # long as other work holds it, and must not give up the stop meanwhile.
+        async with self._lock, asyncio.timeout(_OPEN_TEARDOWN_SECONDS):
+            await self._stop_unused_runtime_locked(headless=headless)
+
+    async def _stop_unused_runtime_locked(self, *, headless: bool) -> None:
+        """Stop the mode's runtime and the virtual display once nothing uses them."""
+        if (
+            self._open_in_flight_by_mode.get(headless, 0) == 0
+            and not self._has_live_sessions_for_mode_locked(headless)
+            and (
+                self._browsers.get(headless) is not None
+                or self._playwrights.get(headless) is not None
+            )
+        ):
+            await self._stop_playwright_locked(headless=headless)
+        if (
+            not headless
+            and self._headed_open_in_flight == 0
+            and not self._has_live_headed_sessions_locked()
+            and not self._has_live_headed_runtime_locked()
+        ):
+            await self._stop_virtual_display_locked()
+
+    async def _create_context(self, session: BrowserSession, creation: Awaitable[Any]) -> Any:
+        """Create ``session``'s context without losing it to a cancellation.
+
+        If the open is cancelled while Chrome creates the context, the
+        creation keeps running and the session's close closes its result.
+        """
+        task = asyncio.ensure_future(creation)
+        try:
+            session.context = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            session.context = _PendingContext(task)
+            raise
+        return session.context
+
+    async def _await_creation[T](
+        self, creation: Awaitable[T], dispose: Callable[[T], Awaitable[object]]
+    ) -> T:
+        """Await a shared runtime object without losing it to a cancellation.
+
+        If the caller is cancelled, the creation keeps running and ``dispose``
+        releases its result once it lands; the caller waits for that up to
+        ``_OPEN_TEARDOWN_SECONDS`` before the cancellation propagates. In an
+        open this runs only before anything of the session is built, so it is
+        that open's only teardown wait.
+        """
+        task = asyncio.ensure_future(creation)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await _settle(
+                self._own(self._dispose_creation(task, dispose)),
+                timeout=_OPEN_TEARDOWN_SECONDS,
+            )
+            raise
+
+    @staticmethod
+    async def _dispose_creation[T](
+        creation: asyncio.Future[T], dispose: Callable[[T], Awaitable[object]]
+    ) -> None:
+        try:
+            created = await creation
+        except Exception:
+            return  # Nothing was created.
+        await dispose(created)
+
+    def _own(self, teardown: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        """Run teardown as a task the manager keeps until it ends."""
+        task = asyncio.create_task(teardown, name="browser-open-teardown")
+        self._teardown_tasks.add(task)
+        task.add_done_callback(self._forget_teardown)
+        return task
+
+    def _forget_teardown(self, task: asyncio.Task[Any]) -> None:
+        self._teardown_tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.warning(
+                "browser: open teardown failed",
+                extra={"extra_data": {"error": type(error).__name__}},
+            )
 
     def session_active_on_site(self, session_id: str, site: str) -> bool:
         """Return whether a session is opening or still has a page on a paced site."""
@@ -995,7 +1203,8 @@ class BrowserManager:
         self,
         session: BrowserSession,
     ) -> asyncio.Task[bool]:
-        self._sessions.pop(session.session_id, None)
+        if self._sessions.get(session.session_id) is session:
+            del self._sessions[session.session_id]
         self._closing_sessions[session.session_id] = session
         self.site_guard.release(session.session_id)
         task = asyncio.create_task(
@@ -1010,32 +1219,13 @@ class BrowserManager:
         task.add_done_callback(forget_close_task)
         return task
 
-    async def _close_unregistered_context(self, session: BrowserSession) -> None:
-        async with self._lock:
-            retained = self._closing_sessions.get(session.session_id) is session
-            task = self._session_close_tasks.get(session.session_id) if retained else None
-        if task is not None:
-            with contextlib.suppress(BrowserLifecycleError):
-                await asyncio.shield(task)
-            return
-        try:
-            await asyncio.wait_for(session.context.close(), timeout=15.0)
-        except Exception as exc:
-            async with self._lock:
-                if session.session_id not in self._closing_sessions:
-                    task = self._retain_session_for_cleanup_locked(session)
-                else:
-                    task = self._session_close_tasks[session.session_id]
-            with contextlib.suppress(BrowserLifecycleError):
-                await asyncio.shield(task)
-            raise BrowserLifecycleError(
-                "browser_session_close_failed",
-                "Rejected browser context cleanup failed and remains retained.",
-            ) from exc
-
     async def _close_session_once(self, session: BrowserSession) -> bool:
         try:
-            await asyncio.wait_for(session.context.close(), timeout=15.0)
+            context = session.context
+            if isinstance(context, _PendingContext):
+                context = await context.created()
+            if context is not None:
+                await asyncio.wait_for(context.close(), timeout=_CONTEXT_CLOSE_SECONDS)
         except Exception as exc:
             logger.warning(
                 "browser: session close failed; retaining for retry",
@@ -1049,20 +1239,29 @@ class BrowserManager:
         async with self._lock:
             self._closing_sessions.pop(session.session_id, None)
         self._log_lifecycle("browser_session_close", outcome="success", session=session)
-        async with self._lock:
-            # Tear down the per-mode browser once all sessions of that mode
-            # are gone and no open is in flight for that mode.
-            was_headless = session.headless
-            live_same_mode = self._has_live_sessions_for_mode_locked(was_headless)
-            in_flight_same_mode = self._open_in_flight_by_mode.get(was_headless, 0) > 0
-            if not live_same_mode and not in_flight_same_mode:
-                await self._stop_playwright_locked(headless=was_headless)
-            if (
-                self._headed_open_in_flight == 0
-                and not self._has_live_headed_sessions_locked()
-                and not self._has_live_headed_runtime_locked()
-            ):
-                await self._stop_virtual_display_locked()
+        try:
+            # A stuck runtime stop must not hold the manager lock for good; a
+            # runtime it leaves behind is stopped by a later close or cleanup.
+            # Waiting for the lock is not bounded, so a busy lock cannot skip it.
+            async with self._lock, asyncio.timeout(_OPEN_TEARDOWN_SECONDS):
+                # Tear down the per-mode browser once all sessions of that mode
+                # are gone and no open is in flight for that mode.
+                was_headless = session.headless
+                live_same_mode = self._has_live_sessions_for_mode_locked(was_headless)
+                in_flight_same_mode = self._open_in_flight_by_mode.get(was_headless, 0) > 0
+                if not live_same_mode and not in_flight_same_mode:
+                    await self._stop_playwright_locked(headless=was_headless)
+                if (
+                    self._headed_open_in_flight == 0
+                    and not self._has_live_headed_sessions_locked()
+                    and not self._has_live_headed_runtime_locked()
+                ):
+                    await self._stop_virtual_display_locked()
+        except TimeoutError:
+            logger.warning(
+                "browser: runtime teardown after session close timed out",
+                extra={"extra_data": {"session_id": session.session_id}},
+            )
         return True
 
     async def _forget_close_task(
@@ -1130,6 +1329,9 @@ class BrowserManager:
                     "browser_cleanup_failed",
                     "Browser manager cleanup could not stop in-progress opens.",
                 )
+        if self._teardown_tasks:
+            # Failed opens release their reservation before their teardown ends.
+            await asyncio.wait(set(self._teardown_tasks), timeout=_OPEN_TEARDOWN_SECONDS)
         async with self._lock:
             session_ids = list(dict.fromkeys([*self._sessions, *self._closing_sessions]))
         close_results = await asyncio.gather(
@@ -1236,33 +1438,20 @@ class BrowserManager:
         return events[-max(1, limit) :]
 
     async def _cleanup_idle_sessions(self) -> None:
+        # Idle sessions close like any other: as closing sessions, so their
+        # profile and capacity stay held until Chrome has exited.
         async with self._lock:
             stale = [
                 session for session in self._sessions.values() if self._session_is_idle(session)
             ]
-        await asyncio.sleep(0)
-        for session in stale:
-            async with self._lock:
-                if self._sessions.get(session.session_id) is not session:
-                    continue
-                self._sessions.pop(session.session_id)
+            closes = []
+            for session in stale:
                 self._record_expired_session(session.session_id)
-            await session.context.close()
-            self._log_lifecycle("browser_session_close", outcome="success", session=session)
-            async with self._lock:
-                was_headless = session.headless
-                live_same_mode = any(
-                    item.headless == was_headless for item in self._sessions.values()
-                )
-                in_flight_same_mode = self._open_in_flight_by_mode.get(was_headless, 0) > 0
-                if not live_same_mode and not in_flight_same_mode:
-                    await self._stop_playwright_locked(headless=was_headless)
-                if (
-                    self._headed_open_in_flight == 0
-                    and not self._has_live_headed_sessions_locked()
-                    and not self._has_live_headed_runtime_locked()
-                ):
-                    await self._stop_virtual_display_locked()
+                closes.append(self._retain_session_for_cleanup_locked(session))
+        for close in closes:
+            # A failed close stays retained and visible for the next close.
+            with contextlib.suppress(BrowserLifecycleError):
+                await asyncio.shield(close)
 
     def _record_expired_session(self, session_id: str) -> None:
         self._expired_session_ids[session_id] = time.monotonic()
@@ -1367,18 +1556,98 @@ class BrowserManager:
             await asyncio.sleep(0.05)
 
     async def _reserve_profile_id(
-        self, profile_id: str, *, owner: BrowserSessionOwner | None = None
+        self,
+        profile_id: str,
+        *,
+        owner: BrowserSessionOwner | None = None,
+        budget: _CloseWaitBudget | None = None,
     ) -> None:
-        async with self._lock:
-            if profile_id in self._reserved_profile_ids or any(
-                session.profile_mode == "persistent_local" and session.profile_id == profile_id
-                for session in [*self._sessions.values(), *self._closing_sessions.values()]
-            ):
-                raise BrowserLifecycleError(
-                    "browser_profile_locked",
-                    "Browser profile is locked and already in use by another active session.",
+        """Reserve a persistent profile for one open.
+
+        A session of the profile that is closing, also one that started
+        closing after the open's first check, is waited for once like in
+        ``_wait_for_blocking_closes``, within the open's ``budget``.
+        """
+        for attempt in range(2):
+            async with self._lock:
+                if profile_id in self._reserved_profile_ids or any(
+                    session.profile_mode == "persistent_local" and session.profile_id == profile_id
+                    for session in self._sessions.values()
+                ):
+                    break
+                if not any(
+                    session.profile_mode == "persistent_local" and session.profile_id == profile_id
+                    for session in self._closing_sessions.values()
+                ):
+                    self._reserved_profile_ids[profile_id] = owner
+                    return
+            if attempt == 0:
+                await self._wait_for_blocking_closes(
+                    session_id=None,
+                    profile_id=profile_id,
+                    need_free_slot=False,
+                    budget=budget or _CloseWaitBudget(),
                 )
-            self._reserved_profile_ids[profile_id] = owner
+        raise BrowserLifecycleError(
+            "browser_profile_locked",
+            "Browser profile is locked and already in use by another active session.",
+        )
+
+    async def _wait_for_blocking_closes(
+        self,
+        *,
+        session_id: str | None,
+        profile_id: str | None,
+        need_free_slot: bool,
+        budget: _CloseWaitBudget,
+    ) -> None:
+        """Wait, bounded, for closes that hold what a new open needs.
+
+        A closing session keeps its session ID, its persistent profile (Chrome
+        holds the profile lock until it has exited) and its slot until its
+        close ends. An open waits for those closes as long as its ``budget``
+        (``_CLOSE_WAIT_SECONDS`` of waiting, shared by all of its checks)
+        lasts, restarting once a close of its ID or profile that already
+        failed; anything still held afterwards fails the reservation as before.
+        """
+        loop = asyncio.get_running_loop()
+        retried = budget.retried
+        while budget.remaining > 0:
+            async with self._lock:
+                running: set[asyncio.Task[bool]] = set()
+                waits: set[asyncio.Task[bool]] = set()
+                for closing in list(self._closing_sessions.values()):
+                    close = self._session_close_tasks.get(closing.session_id)
+                    blocks = closing.session_id == session_id or (
+                        profile_id is not None
+                        and closing.profile_mode == "persistent_local"
+                        and closing.profile_id == profile_id
+                    )
+                    if (close is None or close.done()) and blocks:
+                        if closing.session_id in retried:
+                            continue
+                        retried.add(closing.session_id)
+                        close = self._retain_session_for_cleanup_locked(closing)
+                    if close is None or close.done():
+                        continue
+                    running.add(close)
+                    if blocks:
+                        waits.add(close)
+                if (
+                    need_free_slot
+                    and len(self._sessions) + len(self._closing_sessions) + self._open_in_flight
+                    >= self.max_sessions
+                ):
+                    waits |= running
+            if not waits:
+                return
+            started = loop.time()
+            try:
+                await asyncio.wait(
+                    waits, timeout=budget.remaining, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                budget.remaining -= loop.time() - started
 
     def _session_is_idle(self, session: BrowserSession | Any) -> bool:
         timeout_seconds = self._session_idle_timeout_seconds(session)
@@ -1514,7 +1783,7 @@ class BrowserManager:
         return BrowserSessionSettings(
             auto_consent=auto_consent,
             stealth_enabled=bool(overrides.get("stealth_enabled", self.stealth_enabled)),
-            fingerprint_hardening=bool(
+            fingerprint_hardening=self._applicable_fingerprint_hardening(
                 overrides.get("fingerprint_hardening", self.fingerprint_hardening)
             ),
             humanize_input=bool(overrides.get("humanize_input", self.humanize_input)),
@@ -1636,6 +1905,11 @@ class BrowserManager:
         *,
         requested_url: str,
     ) -> None:
+        latest = getattr(session, "document_response", None)
+        if response is not None and latest is not None:
+            # A navigation call returns its own response after its load waits;
+            # a challenge or script may have shown a newer document meanwhile.
+            response = latest
         session.navigation_url = str(getattr(response, "url", "") or requested_url)
         status = getattr(response, "status", None)
         session.navigation_status = int(status) if isinstance(status, int) else None
@@ -1883,7 +2157,10 @@ class BrowserManager:
             playwright = None
         if playwright is None:
             async_playwright = self._resolve_async_playwright()
-            playwright = await async_playwright().start()
+            started: Any = await self._await_creation(
+                async_playwright().start(), lambda runtime: runtime.stop()
+            )
+            playwright = started
             self._playwrights[headless] = playwright
             self._playwright_displays[headless] = display
             self._playwright = playwright
@@ -1941,7 +2218,11 @@ class BrowserManager:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        await self._wait_for_virtual_display_ready(display=display, proc=proc)
+        try:
+            await self._wait_for_virtual_display_ready(display=display, proc=proc)
+        except BaseException:
+            await _settle(self._own(self._terminate_process(proc)), timeout=_OPEN_TEARDOWN_SECONDS)
+            raise
         self._xvfb_process = proc
         self._xvfb_display = display
         self._claimed_displays.add(display)
@@ -1979,16 +2260,23 @@ class BrowserManager:
         proc = self._xvfb_process
         self._xvfb_process = None
         if proc is not None:
-            proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2)
-            except TimeoutError:
-                proc.kill()
-                await proc.wait()
+            await self._terminate_process(proc)
         if self._xvfb_display is not None:
             self._claimed_displays.discard(self._xvfb_display)
             self._log_lifecycle("xvfb_stop", outcome="success", display=self._xvfb_display)
             self._xvfb_display = None
+
+    @staticmethod
+    async def _terminate_process(
+        process: asyncio.subprocess.Process, *, grace_seconds: float = 2.0
+    ) -> None:
+        if process.returncode is None:
+            process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), timeout=grace_seconds)
+        except TimeoutError:
+            process.kill()
+            await process.wait()
 
     def _allocate_display(self) -> str:
         x11_dir = Path("/tmp/.X11-unix")
@@ -2114,14 +2402,21 @@ class BrowserManager:
             except TimeoutError:
                 warmed = True
         finally:
-            if process is not None and process.returncode is None:
-                process.terminate()
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=8)
-                except TimeoutError:
-                    process.kill()
-                    await process.wait()
-            bootstrap_page.unlink(missing_ok=True)
+            try:
+                if process is not None and process.returncode is None:
+                    # Owned and waited for, so a repeated cancellation can
+                    # neither skip the kill nor release the profile while this
+                    # Chrome still holds its lock.
+                    await _settle(
+                        self._own(
+                            self._terminate_process(
+                                process, grace_seconds=_NATIVE_BOOTSTRAP_EXIT_SECONDS
+                            )
+                        ),
+                        timeout=_OPEN_TEARDOWN_SECONDS,
+                    )
+            finally:
+                bootstrap_page.unlink(missing_ok=True)
         if warmed:
             marker.touch(exist_ok=True)
 
@@ -2244,10 +2539,14 @@ class BrowserManager:
             "action": settings.auto_consent,
             "delayMs": self.auto_consent_delay_ms,
             "disabledHosts": self.auto_consent_disabled_domains,
+            # Replaces a native function; see ``_applicable_fingerprint_hardening``.
+            "openShadowRoots": self.runtime != RUNTIME_PATCHRIGHT,
         }
-        prefix = f"window.__cognis_autoconsent = {json.dumps(config)};"
+        # The config is written into the script itself: a global would be
+        # readable by every page.
+        script = bundle.replace(_AUTOCONSENT_CONFIG_SLOT, json.dumps(config))
         try:
-            await context.add_init_script(prefix + "\n" + bundle)
+            await context.add_init_script(script)
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning(
                 "browser: failed to install autoconsent init script (%s); continuing without",
@@ -2298,6 +2597,7 @@ class BrowserManager:
     async def _open_persistent_context(
         self,
         *,
+        session: BrowserSession,
         url: str,
         headless: bool,
         auth_state: dict[str, Any] | None,
@@ -2332,15 +2632,18 @@ class BrowserManager:
                 if user_agent:
                     self._browser_user_agents[headless] = user_agent
             try:
-                context = await browser_launcher.launch_persistent_context(
-                    str(user_data_dir),
-                    **launch_kwargs,
-                    **self._context_kwargs(
-                        settings=settings,
-                        # A configured browser channel may select a different executable
-                        # than Playwright's bundled path. Preserve that browser's native,
-                        # internally coherent UA instead of guessing its identity.
-                        headless=headless if self.channel is None else None,
+                context = await self._create_context(
+                    session,
+                    browser_launcher.launch_persistent_context(
+                        str(user_data_dir),
+                        **launch_kwargs,
+                        **self._context_kwargs(
+                            settings=settings,
+                            # A configured browser channel may select a different executable
+                            # than Playwright's bundled path. Preserve that browser's native,
+                            # internally coherent UA instead of guessing its identity.
+                            headless=headless if self.channel is None else None,
+                        ),
                     ),
                 )
                 break
@@ -2368,8 +2671,8 @@ class BrowserManager:
                         retry_count=retry_count,
                     )
         await self._apply_context_defaults(context, profile_id=profile_id, settings=settings)
-        if auth_state and isinstance(auth_state.get("cookies"), list):
-            await context.add_cookies(auth_state["cookies"])
+        if auth_state:
+            await self._restore_persistent_auth_state(context, auth_state)
         page = context.pages[0] if context.pages else await context.new_page()
         self._log_lifecycle(
             "browser_launch",
@@ -2378,6 +2681,50 @@ class BrowserManager:
             retry_count=retry_count,
         )
         return context, page, user_data_dir, display, runtime_generation
+
+    @staticmethod
+    async def _restore_persistent_auth_state(context: Any, auth_state: dict[str, Any]) -> None:
+        """Merge a storage state (cookies and per-origin localStorage) into a persistent profile.
+
+        ``set_storage_state`` would first clear every site's data in the profile,
+        so cookies are added and each origin's localStorage is written in a
+        throwaway page whose document is served locally: nothing reaches the site.
+        """
+        cookies = auth_state.get("cookies")
+        if isinstance(cookies, list) and cookies:
+            await context.add_cookies(cookies)
+        origins = auth_state.get("origins")
+        for entry in origins if isinstance(origins, list) else []:
+            origin = entry.get("origin") if isinstance(entry, dict) else None
+            items = entry.get("localStorage") if isinstance(entry, dict) else None
+            if not isinstance(origin, str) or not isinstance(items, list) or not items:
+                continue
+            parsed = urlparse(origin)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                continue
+            pairs = [
+                [item["name"], item["value"]]
+                for item in items
+                if isinstance(item, dict)
+                and isinstance(item.get("name"), str)
+                and isinstance(item.get("value"), str)
+            ]
+            document_url = f"{parsed.scheme}://{parsed.netloc}/"
+            page = await context.new_page()
+            try:
+                await page.route(
+                    document_url,
+                    lambda route: route.fulfill(
+                        status=200, content_type="text/html", body="<!doctype html>"
+                    ),
+                )
+                await page.goto(document_url, wait_until="domcontentloaded")
+                await page.evaluate(
+                    "pairs => { for (const [k, v] of pairs) localStorage.setItem(k, v); }",
+                    pairs,
+                )
+            finally:
+                await page.close()
 
     @staticmethod
     def _persistent_profile_is_locked(exc: Exception) -> bool:
@@ -2508,8 +2855,11 @@ class BrowserManager:
             display = await self._ensure_playwright_ready_locked(headless=headless)
             browser_launcher = getattr(self._playwrights[headless], self.engine)
             try:
-                browser = await browser_launcher.launch(
-                    **self._launch_kwargs(headless=headless, display=display)
+                browser = await self._await_creation(
+                    browser_launcher.launch(
+                        **self._launch_kwargs(headless=headless, display=display)
+                    ),
+                    lambda launched: launched.close(),
                 )
                 self._browsers[headless] = browser
                 self._cache_browser_user_agent(headless=headless, browser=browser)
@@ -2745,6 +3095,14 @@ class BrowserManager:
                 session.document_challenge = (
                     str(headers.get("cf-mitigated") or "").lower() == "challenge"
                 )
+                # A challenge or script can replace the document after goto
+                # returned; the page shown is the last main-frame document.
+                # Redirect hops are not shown, so they never become the status.
+                if not 300 <= int(response.status) < 400:
+                    session.document_response = response
+                    self.record_navigation_response(
+                        session, response, requested_url=str(response.url)
+                    )
             self.site_guard.observe_response(
                 url=str(response.url),
                 status=int(response.status),

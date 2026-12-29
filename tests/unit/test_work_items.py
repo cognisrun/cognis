@@ -46,6 +46,7 @@ from tests.unit.test_api_stage7 import _auth_headers, _create_test_client
 
 OWNER = "owner@example.com"
 OTHER = "other@example.com"
+TOOL_LINE = "Tool 'data_sql' completed."
 NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
 
 
@@ -100,43 +101,44 @@ def _link(conversation: str, turn: str, **values: Any) -> ManagedConversationLin
 @pytest.mark.parametrize(
     "task,pending,state,waiting,actions",
     [
-        (_task("queued"), [], "queued", None, ["open", "cancel", "send"]),
-        (_task("ready"), [], "queued", None, ["open", "cancel", "send"]),
-        (_task("running"), [], "running", None, ["open", "cancel", "send"]),
+        (_task("queued"), [], "queued", None, ["open", "cancel"]),
+        (_task("ready"), [], "queued", None, ["open", "cancel"]),
+        (_task("running"), [], "running", None, ["open", "cancel"]),
         (
             _task("paused", pause="gate"),
             [],
             "waiting_for_you",
             ("gate", ["continue", "cancel"]),
-            ["open", "approve", "deny", "cancel", "send"],
+            ["open", "approve", "deny", "cancel"],
         ),
         (
             _task("paused", pause="step_input"),
             [_notice("step_question", questions=[{"question": "Which repo?"}])],
             "waiting_for_you",
             ("question", []),
-            ["open", "answer", "cancel", "send"],
+            ["open", "answer", "cancel"],
         ),
         (
             _task("paused", pause="agent_question"),
+            # Its agent answers; the owner may, but nothing waits for them.
             [_notice("agent_question", questions=[{"question": "Which branch?"}])],
-            "waiting_for_you",
+            "paused",
             ("question", []),
-            ["open", "answer", "cancel", "send"],
+            ["open", "answer", "cancel"],
         ),
         (
             _task("paused", pause="credential_request"),
             [],
             "waiting_for_you",
             ("credential", []),
-            ["open", "cancel", "send"],
+            ["open", "cancel"],
         ),
         (
             _task("paused", pause="auth_challenge"),
             [],
             "waiting_for_you",
             ("credential", []),
-            ["open", "cancel", "send"],
+            ["open", "cancel"],
         ),
         (
             # A pending Intaris escalation in the task's session.
@@ -144,7 +146,7 @@ def _link(conversation: str, turn: str, **values: Any) -> ManagedConversationLin
             [_notice("escalation", tool_name="bash")],
             "waiting_for_you",
             ("approval", ["approve", "deny"]),
-            ["open", "approve", "deny", "cancel", "send"],
+            ["open", "approve", "deny", "cancel"],
         ),
         (
             # Owner pause or blocked recovery: nothing for a person to answer.
@@ -152,11 +154,11 @@ def _link(conversation: str, turn: str, **values: Any) -> ManagedConversationLin
             [],
             "paused",
             None,
-            ["open", "cancel", "send"],
+            ["open", "cancel"],
         ),
-        (_task("completed"), [], "done", None, ["open", "send"]),
-        (_task("failed"), [], "failed", None, ["open", "retry", "send"]),
-        (_task("cancelled"), [], "cancelled", None, ["open", "send"]),
+        (_task("completed"), [], "done", None, ["open", "continue"]),
+        (_task("failed"), [], "failed", None, ["open", "retry", "continue"]),
+        (_task("cancelled"), [], "cancelled", None, ["open"]),
     ],
 )
 def test_task_state_mapping(task, pending, state, waiting, actions) -> None:
@@ -172,6 +174,8 @@ def test_failed_task_reports_its_reason_and_readers_get_no_actions() -> None:
     item = task_work_item(task, controllable=False)
     assert item.failure is not None and item.failure.reason == "Executor offline"
     assert item.actions == ["open"]
+    # A finished task is continued in a task chat by its owner only.
+    assert task_work_item(_task("completed"), controllable=False).actions == ["open"]
 
 
 def test_project_readers_see_that_work_waits_but_not_the_owners_prompt() -> None:
@@ -184,38 +188,54 @@ def test_project_readers_see_that_work_waits_but_not_the_owners_prompt() -> None
 @pytest.mark.parametrize(
     "link,pending,state,actions",
     [
-        (_link("open", "queued"), [], "queued", ["open", "cancel", "send"]),
-        (_link("open", "running"), [], "running", ["open", "cancel", "send"]),
+        (_link("open", "queued"), [], "queued", ["open", "cancel"]),
+        (_link("open", "running"), [], "running", ["open", "cancel"]),
         (
             _link("open", "running"),
             [_notice("agent_question", questions=[{"question": "Which branch?"}])],
+            "running",
+            ["open", "answer", "cancel"],
+        ),
+        (
+            # A person's question next to an agent's still waits for the person.
+            _link("open", "running"),
+            [
+                _notice("agent_question", questions=[{"question": "Which branch?"}]),
+                _notice("escalation", tool_name="bash"),
+            ],
             "waiting_for_you",
-            ["open", "answer", "cancel", "send"],
+            ["open", "approve", "deny", "cancel"],
+        ),
+        (
+            _link("open", "running"),
+            [_notice("step_question", questions=[{"question": "Which branch?"}])],
+            "waiting_for_you",
+            ["open", "answer", "cancel"],
         ),
         (
             _link("open", "running"),
             [_notice("escalation", tool_name="bash")],
             "waiting_for_you",
-            ["open", "approve", "deny", "cancel", "send"],
+            ["open", "approve", "deny", "cancel"],
         ),
         (
             _link("open", "waiting_controller", kind="channel"),
             [],
             "paused",
-            ["open", "cancel", "send"],
+            ["open", "cancel"],
         ),
         (_link("completed", "completed"), [], "done", ["open"]),
         (_link("closed", "completed"), [], "done", ["open"]),
         # Idle after a completed turn: done, and it can continue.
-        (_link("open", "completed"), [], "done", ["open", "cancel", "send"]),
-        (_link("open", "idle"), [], "done", ["open", "cancel", "send"]),
+        (_link("open", "completed"), [], "done", ["open", "cancel"]),
+        (_link("open", "idle"), [], "done", ["open", "cancel"]),
         (
             _link("open", "failed", last_error="Model unavailable"),
             [],
             "failed",
-            ["open", "retry", "cancel", "send"],
+            ["open", "retry", "cancel"],
         ),
-        (_link("open", "interrupted"), [], "failed", ["open", "retry", "cancel", "send"]),
+        (_link("open", "interrupted"), [], "failed", ["open", "retry", "cancel"]),
         (_link("closed", "interrupted"), [], "cancelled", ["open"]),
         (
             _link("closed", "completed", control_metadata={"cancelled_by_user": True}),
@@ -233,6 +253,84 @@ def test_conversation_state_mapping(link, pending, state, actions) -> None:
     assert (item.origin.type, item.origin.id) == ("chat", "conv-controller")
     if state == "failed" and link.last_error:
         assert item.failure.reason == "Model unavailable"
+
+
+_BOARD = {"origin_type": "app", "origin_id": "pcfg_board", "origin_anchor": "work:ask:k1"}
+
+
+@pytest.mark.parametrize(
+    "link,actions",
+    [
+        # The owner writes to board work only while its agent is idle.
+        (_link("open", "completed", **_BOARD), ["open", "cancel", "send"]),
+        (_link("open", "failed", **_BOARD), ["open", "retry", "cancel", "send"]),
+        (_link("open", "running", active_turn_id="turn-1", **_BOARD), ["open", "cancel"]),
+        (_link("open", "queued", **_BOARD), ["open", "cancel"]),
+        (_link("closed", "completed", **_BOARD), ["open"]),
+    ],
+)
+def test_board_work_shows_its_document_origin_and_takes_messages_when_idle(link, actions) -> None:
+    item = conversation_work_item(link, [], controllable=True)
+    assert item.actions == actions
+    assert (item.origin.type, item.origin.id, item.origin.anchor) == (
+        "app",
+        "pcfg_board",
+        "work:ask:k1",
+    )
+
+
+def test_conversation_result_splits_the_deliverable_from_the_agents_message() -> None:
+    with_deliverable = _link(
+        "open",
+        "completed",
+        last_result_summary="Deliverable: dlv_abc123 (Disk report)\n\nFound **two** causes.",
+        **_BOARD,
+    )
+    result = conversation_work_item(with_deliverable, [], controllable=True).last_result
+    assert (result.summary, result.deliverable_id, result.deliverable_title) == (
+        "Found **two** causes.",
+        "dlv_abc123",
+        "Disk report",
+    )
+
+    only_deliverable = _link(
+        "open", "completed", last_result_summary="Deliverable: dlv_abc123", **_BOARD
+    )
+    result = conversation_work_item(only_deliverable, [], controllable=True).last_result
+    assert (result.summary, result.deliverable_id, result.deliverable_title) == (
+        None,
+        "dlv_abc123",
+        None,
+    )
+
+    plain = _link("open", "completed", last_result_summary="Deliverable: not a lead", **_BOARD)
+    assert conversation_work_item(plain, [], controllable=True).last_result.summary == (
+        "Deliverable: not a lead"
+    )
+
+
+def test_task_result_lists_the_files_it_produced() -> None:
+    task = _task(
+        "completed",
+        result_summary="Done.",
+        result_data={
+            "final_deliverable_id": "dlv_final",
+            "attachments": [
+                {
+                    "artifact_id": "art_1",
+                    "filename": "plot.png",
+                    "mime_type": "image/png",
+                    "size_bytes": 12,
+                },
+                {"url": "https://example.org/x.pdf"},
+            ],
+        },
+    )
+    result = task_work_item(task, controllable=True).last_result
+    assert result.deliverable_id == "dlv_final"
+    assert [(a.artifact_id, a.filename, a.mime_type, a.size_bytes) for a in result.attachments] == [
+        ("art_1", "plot.png", "image/png", 12)
+    ]
 
 
 def test_access_missing_and_forbidden_look_the_same(monkeypatch: object, tmp_path: Path) -> None:
@@ -539,6 +637,53 @@ def test_paging_merges_tasks_and_conversations_newest_first(
         assert seen == expected
 
 
+def test_managed_conversation_lists_its_agents_todos(monkeypatch: object, tmp_path: Path) -> None:
+    from cognis.store.queries import replace_conversation_todos
+
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        app = client.app
+
+        async def seed() -> str:
+            async with app.state.session_factory() as db:
+                await create_user(db, email=OWNER, name="Owner", password_hash="x", role="user")
+                await create_agent(db, agent_id="agent-1", owner_email=OWNER, name="A")
+                controller = await create_conversation(db, OWNER, "agent-1", "web")
+                child = await create_conversation(db, OWNER, "agent-1", "agent_work")
+                link = await create_managed_conversation_link(
+                    db,
+                    user_email=OWNER,
+                    controller_agent_id="agent-1",
+                    controller_conversation_id=controller.conversation_id,
+                    controller_session_id="session-controller",
+                    target_agent_id="agent-1",
+                    target_conversation_id=child.conversation_id,
+                    target_session_id="session-child",
+                    title="Child work",
+                )
+                await replace_conversation_todos(
+                    db,
+                    child.conversation_id,
+                    [
+                        {"content": "Read", "status": "completed"},
+                        {"content": "Fix", "status": "in_progress"},
+                    ],
+                )
+                await db.commit()
+                return f"conv:{link.link_id}"
+
+        item_id = client.portal.call(seed)
+        listed = client.get("/api/v1/work-items", headers=_auth_headers(app, email=OWNER)).json()
+        assert [(item["id"], item["todos"]) for item in listed["items"]] == [
+            (
+                item_id,
+                [
+                    {"content": "Read", "status": "completed"},
+                    {"content": "Fix", "status": "in_progress"},
+                ],
+            )
+        ]
+
+
 def test_draft_task_is_not_listed_until_started(monkeypatch: object, tmp_path: Path) -> None:
     with _create_test_client(monkeypatch, tmp_path) as client:
         app = client.app
@@ -744,3 +889,65 @@ def test_failed_work_is_recent_and_not_replaced(monkeypatch: object, tmp_path: P
             return {item.id for item in page.items}
 
         assert client.portal.call(from_core) == shown
+
+
+def test_a_tool_line_is_no_result_and_no_reason() -> None:
+    done = task_work_item(
+        _task("completed", result_summary="Tool 'data_sql' completed."), controllable=True
+    )
+    assert done.last_result is None
+    for stored, shown in (
+        ("Tool 'data_sql' failed.", None),
+        ("Tool 'data_sql' failed: The file is locked.", "The file is locked."),
+        ("No answer in time.", "No answer in time."),
+    ):
+        failed = task_work_item(_task("failed", result_summary=stored), controllable=True)
+        assert failed.failure is not None and failed.failure.reason == shown
+
+
+def test_a_finished_button_with_nothing_to_show_is_no_work(
+    monkeypatch: object, tmp_path: Path
+) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        app = client.app
+
+        async def seed() -> dict[str, str]:
+            async with app.state.session_factory() as db:
+                await create_user(db, email=OWNER, name="Owner", password_hash="x", role="user")
+                await create_agent(db, agent_id="agent-1", owner_email=OWNER, name="A")
+                ids = {}
+                for name, source, anchor, status, summary in (
+                    ("sweep", "deliverable_action", "action:sweep_now", "completed", TOOL_LINE),
+                    ("drop", "deliverable_action", "action:drop:t:1", "completed", TOOL_LINE),
+                    ("going", "deliverable_action", "action:sweep_now", "running", None),
+                    ("told", "deliverable_action", "action:order", "completed", "Two ordered."),
+                    ("work", "deliverable_work", "work:plan:t:1", "completed", TOOL_LINE),
+                ):
+                    task = await create_task(
+                        db,
+                        created_by=OWNER,
+                        agent_id="agent-1",
+                        title=name,
+                        status=status,
+                        source_type=source,
+                    )
+                    task.origin_type, task.origin_id, task.origin_anchor = "document", "d1", anchor
+                    task.result_summary = summary
+                    ids[f"task:{task.task_id}"] = name
+                await db.commit()
+                return ids
+
+        ids = client.portal.call(seed)
+        headers = _auth_headers(app, email=OWNER)
+
+        def listed(**params: str) -> set[str]:
+            page = client.get(
+                "/api/v1/work-items",
+                headers=headers,
+                params={"origin_type": "document", "origin_id": "d1", **params},
+            )
+            assert TOOL_LINE not in page.text
+            return {ids[item["id"]] for item in page.json()["items"]}
+
+        assert listed() == {"going", "told", "work"}
+        assert listed(include_history="true") == {"sweep", "drop", "going", "told", "work"}

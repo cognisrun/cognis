@@ -269,6 +269,65 @@ describe('canonical timeline ownership', () => {
     trusted.release();
   });
 
+  it('drops unused timelines in the background only after the device holds them', async () => {
+    let hidden = false;
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => (hidden ? 'hidden' : 'visible'));
+    try {
+      const client = api();
+      client.snapshot.mockResolvedValue(snapshot());
+      const view = acquireTimeline(scope, client);
+      await view.controller.load();
+      view.release();
+      expect(timelineResourceCounts()).toMatchObject({ entries: 1, retained: 0 });
+
+      // A page shown again right away keeps everything.
+      hidden = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+      hidden = false;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(timelineResourceCounts().entries).toBe(1);
+
+      // The device cache evicted the saved copy while the unchanged timeline stayed in memory: it is kept.
+      await vi.waitFor(() => expect(device.rows.has(`timeline:${scope.key}`)).toBe(true));
+      const saved = device.rows.get(`timeline:${scope.key}`);
+      device.rows.delete(`timeline:${scope.key}`);
+      hidden = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(timelineResourceCounts().entries).toBe(1);
+
+      hidden = false;
+      device.rows.set(`timeline:${scope.key}`, saved);
+      hidden = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.waitFor(() => expect(timelineResourceCounts().entries).toBe(0));
+      expect(device.rows.get(`timeline:${scope.key}`)).toBe(saved);
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
+  it('keeps a newer device copy another tab saved when it drops an unused timeline in the background', async () => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    try {
+      const client = api();
+      client.snapshot.mockResolvedValue(snapshot());
+      const view = acquireTimeline(scope, client);
+      await view.controller.load();
+      view.release();
+      await vi.waitFor(() => expect(device.rows.has(`timeline:${scope.key}`)).toBe(true));
+      const newer = { state: { saved: 'by another tab' } };
+      device.rows.set(`timeline:${scope.key}`, newer);
+
+      visibility.mockReturnValue('hidden');
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.waitFor(() => expect(timelineResourceCounts().entries).toBe(0));
+      expect(device.rows.get(`timeline:${scope.key}`)).toBe(newer);
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
   it('reloads again after a rolling upgrade until an exact controller confirms the start', async () => {
     await offlineCache.put('timeline', scope.key, { state: orphanState() }, device.owner);
     const client = api();

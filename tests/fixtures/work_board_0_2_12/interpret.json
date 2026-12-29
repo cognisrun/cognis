@@ -1,0 +1,79 @@
+{
+  "workflow_id": "work-board-interpret",
+  "name": "Work board interpret",
+  "description": "Turns one quick input or meeting of a Work board into a proposal of actions (docs/specs/work-board-v2.md §2–§4). Deterministic and silent when nothing waits. vars: ledger (lineage ID). The setup agent writes the actions; their modes come from the setup's authorize rules, and actions that may run without asking are marked to run.",
+  "tags": ["work-board", "deterministic"],
+  "interaction": {"mode": "none"},
+  "steps": [
+    {
+      "name": "plan",
+      "type": "tool_call",
+      "tool_call": {
+        "tool": "data_sql",
+        "allow_side_effects": true,
+        "args": {
+          "sources": {"w": "{{ vars.ledger }}"},
+          "sql": "SELECT count(*) OVER () AS due, id, origin, input_ref, input_text, CAST(coalesce(input_links, '[]') AS VARCHAR) AS input_links FROM w.proposals WHERE state = 'open' AND interpreted_at IS NULL AND origin IN ('quick_input', 'meeting') ORDER BY created_at, id LIMIT 1"
+        },
+        "outputs": {
+          "due": "{{ result.value.rows[0].due if result.value.rows else 0 }}",
+          "id": "{{ result.value.rows[0].id if result.value.rows else '' }}",
+          "origin": "{{ result.value.rows[0].origin if result.value.rows else '' }}",
+          "input_ref": "{{ result.value.rows[0].input_ref if result.value.rows else '' }}",
+          "input_text": "{{ result.value.rows[0].input_text if result.value.rows else '' }}",
+          "input_links": "{{ result.value.rows[0].input_links if result.value.rows else '[]' }}"
+        },
+        "fail_on_error": true
+      }
+    },
+    {
+      "name": "has_input",
+      "type": "condition",
+      "condition": {"if": "{{ steps.plan.outputs.due > 0 }}", "then": "interpret", "else": "idle"}
+    },
+    {
+      "name": "idle",
+      "type": "complete",
+      "complete": {
+        "status": "completed",
+        "summary": "Nothing to interpret.",
+        "outputs": {},
+        "notification": {"mode": "silent", "reason": "nothing due"}
+      }
+    },
+    {
+      "name": "interpret",
+      "type": "run",
+      "objective": "Propose the actions this input asks for on the Work board.",
+      "prompt": "",
+      "completion": {"evaluate": false, "max_attempts": 1, "on_exhausted": "continue"},
+      "require_deliverable": false
+    },
+    {
+      "name": "settle",
+      "type": "tool_call",
+      "tool_call": {
+        "tool": "data_sql",
+        "allow_side_effects": true,
+        "args": {
+          "sources": {"w": "{{ vars.ledger }}"},
+          "params": {"id": "{{ steps.plan.outputs.id }}"},
+          "sql": [],
+          "commit": "work board: settle proposal"
+        },
+        "outputs": {"actions": "{{ result.value.rows[0].actions }}", "auto": "{{ result.value.rows[0].auto }}"},
+        "fail_on_error": true
+      }
+    },
+    {
+      "name": "done",
+      "type": "complete",
+      "complete": {
+        "status": "completed",
+        "summary": "Proposal ready: {{ steps.settle.outputs.actions }} actions, {{ steps.settle.outputs.auto }} run without asking.",
+        "outputs": {},
+        "notification": {"mode": "silent", "reason": "the board shows it"}
+      }
+    }
+  ]
+}

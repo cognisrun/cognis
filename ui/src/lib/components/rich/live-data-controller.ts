@@ -1,4 +1,5 @@
 import { get } from 'svelte/store';
+import { accountConfirmed } from '$lib/document-coordination';
 import { resolveDataResponse, type RichDataResponse, type RichPage, type RichParameter } from '$lib/rich-deliverable';
 import type { RichDetails } from './details';
 import type { DocumentChange, DocumentDataClient, LiveContext } from './live-data';
@@ -22,8 +23,8 @@ export function startLiveData(options: {
   /** The `pages` page the view shows; ignored for a document without pages. */
   page?: () => string;
   /**
-   * The owner's conversation the document is read in. A managed child's output is readable
-   * only in its conversation until a regular chat publishes it.
+   * The reader's conversation the document is read in, which authorizes a reference to a
+   * document the reader does not own (a task or managed-work output shown in that chat).
    */
   accessorConversationId?: string;
 }): () => void {
@@ -86,6 +87,25 @@ export function startLiveData(options: {
   }
   const storageKey = `cognis-rich-params:${options.id}`;
   let params: Record<string, unknown> = {};
+  /** The page whose values the page-scoped params in `params` are; null for a document without pages. */
+  let paramsPage: string | null = activePage();
+  const pageScoped = (name: string) => get(context.state)?.definitions?.[name]?.scope === 'page';
+  /** The remembered values of a page's page-scoped params (`cognis-rich-params:<document>:<page>`). */
+  function storedPageValues(page: string | null): Record<string, unknown> {
+    if (page === null) return {};
+    const declared = get(context.state).definitions;
+    try {
+      const values: unknown = JSON.parse(localStorage.getItem(`${storageKey}:${page}`) ?? '{}');
+      if (!values || typeof values !== 'object' || Array.isArray(values)) return {};
+      return Object.fromEntries(Object.entries(values).filter(([name]) =>
+        declared[name]?.scope === 'page' && !transientParam(declared, name)));
+    } catch { return {}; }
+  }
+  /** `values` with the page-scoped params replaced by what `page` remembers, then `explicit`. */
+  function onPage(page: string | null, values: Record<string, unknown>, explicit: Record<string, unknown> = {}) {
+    const shared = Object.fromEntries(Object.entries(values).filter(([name]) => !pageScoped(name)));
+    return { ...shared, ...storedPageValues(page), ...explicit };
+  }
   /**
    * This document's values in the page address. In the app one address serves every document a
    * page shows (a dashboard's workspace windows, a chat), so the values a document writes there
@@ -121,6 +141,16 @@ export function startLiveData(options: {
       params = Object.fromEntries(Object.entries(values).filter(([name]) =>
         Object.hasOwn(declared, name) && (linked !== null || !transientParam(declared, name))));
     }
+    // A link carries the shown page's values; otherwise that page's own remembered ones apply.
+    if (linked === null && paramsPage !== null) {
+      const remembered = localStorage.getItem(`${storageKey}:${paramsPage}`);
+      const pageValues: unknown = remembered ? JSON.parse(remembered) : {};
+      params = Object.fromEntries(Object.entries(params).filter(([name]) => declared[name]?.scope !== 'page'));
+      if (pageValues && typeof pageValues === 'object' && !Array.isArray(pageValues)) {
+        Object.assign(params, Object.fromEntries(Object.entries(pageValues).filter(([name]) =>
+          declared[name]?.scope === 'page' && !transientParam(declared, name))));
+      }
+    }
   } catch { /* Corrupt or unavailable optional view preferences do not grant access. */ }
   linkedTab(payload);
   // Load sequence numbers outlive a restart of this view so pending actions keep comparing against them.
@@ -143,7 +173,31 @@ export function startLiveData(options: {
       options.onStep?.();
     }
     else history.replaceState(history.state, '', url);
-    try { localStorage.setItem(storageKey, JSON.stringify(remembered(params))); } catch { /* Optional persistence. */ }
+    const kept = remembered(params);
+    try {
+      if (paramsPage === null) localStorage.setItem(storageKey, JSON.stringify(kept));
+      else {
+        // Each page remembers its own page-scoped values; the rest belong to the document.
+        const own = Object.entries(kept);
+        localStorage.setItem(storageKey, JSON.stringify(Object.fromEntries(own.filter(([name]) => !pageScoped(name)))));
+        localStorage.setItem(`${storageKey}:${paramsPage}`, JSON.stringify(Object.fromEntries(own.filter(([name]) => pageScoped(name)))));
+      }
+    } catch { /* Optional persistence. */ }
+  }
+  /**
+   * The reader is on another page than the one the params hold values for: its page-scoped
+   * params take that page's remembered values. A loaded page was evaluated with its own values,
+   * so its data stays current.
+   */
+  function enterShownPage() {
+    const page = activePage();
+    if (page === paramsPage) return;
+    paramsPage = page;
+    const next = onPage(page, params);
+    if (Object.keys({ ...params, ...next }).every(name => params[name] === next[name])) return;
+    params = next;
+    persist(false);
+    context.state.update(state => ({ ...state, params }));
   }
   async function load(followed?: string, corrected = false) {
     const headId = followed ?? pendingHead;
@@ -198,6 +252,7 @@ export function startLiveData(options: {
         if (options.embedded || named) endpoint = `/api/v1/deliverables/${encodeURIComponent(revisionId)}`;
       }
       pendingHead = undefined;
+      enterShownPage();
       page = activePage();
       const key = page ?? '';
       const cached = pages.get(key);
@@ -207,6 +262,7 @@ export function startLiveData(options: {
       else {
         // A live app has a data client and may have no origin (file:// in Firefox).
         const url = scoped(`${endpoint}/data`, { params: JSON.stringify(params), ...(page ? { page } : {}) });
+        await accountConfirmed();
         response = await fetch(url, {
           credentials: 'same-origin', signal, headers: cached?.etag ? { 'If-None-Match': cached.etag } : {},
         });
@@ -331,13 +387,20 @@ export function startLiveData(options: {
   // Keep unrelated pages warm. A name anywhere in the definition counts as a
   // possible dependency, including shared options and the hoisted header.
   function update(values: Record<string, unknown>, push: boolean, corrected = false, page?: string) {
-    const changed = Object.keys({ ...params, ...values }).filter(key => params[key] !== values[key]);
+    // A page-scoped value belongs to the page it was set on: other pages keep theirs.
+    const sameValue = (key: string) => params[key] === values[key];
+    const changed = Object.keys({ ...params, ...values }).filter(key => !sameValue(key) && !pageScoped(key));
+    const changedHere = Object.keys({ ...params, ...values }).some(key => !sameValue(key) && pageScoped(key));
     params = values;
     for (const [id, entry] of pages) {
       const inputs = pageInputs.get(id);
-      if (!inputs || id === activePage() || !entry.current ||
+      const target = page ?? activePage();
+      if (!inputs || id === activePage() || !entry.current || (changedHere && id === target) ||
           changed.some(key => inputs.includes(key.toLowerCase()))) pages.delete(id);
-      else entry.result = { ...entry.result, params: { ...values } };
+      else {
+        const own = Object.fromEntries(Object.entries(entry.result.params ?? {}).filter(([key]) => pageScoped(key)));
+        entry.result = { ...entry.result, params: { ...values, ...own } };
+      }
     }
     const state = get(context.state);
     const keep = Object.keys({ ...state.params, ...params }).every(name =>
@@ -359,6 +422,12 @@ export function startLiveData(options: {
     });
     if (push) history.replaceState({ ...history.state, richOwner: scope,
       richTop: destination?.top, richValues: params }, '', location.href);
+    // Values sent to another page are that page's; its other page-scoped params keep its own.
+    if (destination?.page && destination.page !== paramsPage && definitionPages.includes(destination.page)) {
+      paramsPage = destination.page;
+      update(onPage(destination.page, params, values), push, false, destination.page);
+      return;
+    }
     update({ ...params, ...values }, push, false, destination?.page);
   };
   context.change = (name, value) => context.changeMany?.({ [name]: value });
@@ -366,8 +435,10 @@ export function startLiveData(options: {
     if (location.pathname !== path || disposed || event.state?.richOwner !== scope) return;
     const next = { ...params };
     const saved = event.state.richValues;
-    for (const [name, def] of Object.entries(get(context.state).definitions)) {
-      if (def.type !== 'enum' || !def.history) continue;
+    // History enums and transient values (an opened item, a selected person) come back as they were.
+    const definitions = get(context.state).definitions;
+    for (const name of Object.keys(definitions)) {
+      if (!transientParam(definitions, name)) continue;
       if (Object.hasOwn(saved, name)) next[name] = saved[name];
       else delete next[name];
     }
@@ -380,6 +451,7 @@ export function startLiveData(options: {
   };
   context.showPage = () => {
     if (disposed) return;
+    enterShownPage();
     const page = activePage();
     const cached = pages.get(page ?? '');
     if (pendingHead !== undefined || !cached?.current) {
@@ -460,6 +532,7 @@ export function startLiveData(options: {
     const saved = Object.fromEntries(names.map(name => [name, get(context.state).result?.params[name]]));
     context.state.update(state => ({ ...state, savingDefaults: true }));
     try {
+      await accountConfirmed();
       const response = await fetch(scoped(`${endpoint}/defaults`), {
         method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ params: saved }),
@@ -528,7 +601,7 @@ export function startLiveData(options: {
 
 function transientParam(definitions: Record<string, RichParameter>, name: string): boolean {
   const definition = definitions[name];
-  return ((definition?.type === 'text' || definition?.type === 'date_range') && definition.transient === true)
+  return ((definition?.type === 'text' || definition?.type === 'date_range' || definition?.type === 'enum') && definition.transient === true)
     || (definition?.type === 'enum' && definition.history === true);
 }
 

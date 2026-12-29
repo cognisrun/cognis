@@ -585,7 +585,11 @@ async def test_the_store_counts_the_configurations_a_user_can_read(
             listings = (await catalog.catalog(email)).listings
             assert {
                 item.package_id: (item.configuration_count, item.health_status) for item in listings
-            } == {JOURNAL: (count, status), "cognis.my-day": (0, None)}
+            } == {
+                JOURNAL: (count, status),
+                "cognis.my-day": (0, None),
+                "cognis.work-board": (0, None),
+            }
             product = await catalog.product(email, JOURNAL)
             assert product is not None
             assert [item.id for item in product.configurations] == (

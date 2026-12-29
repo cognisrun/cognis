@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
@@ -251,6 +251,39 @@ describe('WorkspaceWindow pointer controls', () => {
     }
   });
 
+  it('releases minimized bodies as soon as the page goes to the background and keeps shown ones', async () => {
+    let hidden = false;
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => (hidden ? 'hidden' : 'visible'));
+    try {
+      const manager = new WorkspaceManager('desktop', safe);
+      manager.open({ kind: 'conversation', entityId: 'conversation-1', title: 'Shown', canonicalHref: '/chat/conversation-1' });
+      manager.open({ kind: 'deliverable', entityId: 'dlv_1', title: 'Minimized', canonicalHref: '/d/dlv_1' });
+      const [shown, minimized] = get(manager);
+      const shownView = render(WorkspaceWindowFixture, { window: shown, manager, parkWhenMinimized: true });
+      const minimizedView = render(WorkspaceWindowFixture, { window: minimized, manager, parkWhenMinimized: true });
+      manager.minimize(minimized.key);
+      await minimizedView.rerender({ window: get(manager)[1], manager, parkWhenMinimized: true });
+      const shownBody = () => within(shownView.container).queryByTestId('workspace-child-state');
+      const minimizedBody = () => within(minimizedView.container).queryByTestId('workspace-child-state');
+      expect(shownBody()).not.toBeNull();
+      expect(minimizedBody()).not.toBeNull();
+
+      hidden = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+      await tick();
+      expect(shownBody()).not.toBeNull();
+      expect(minimizedBody()).toBeNull();
+
+      hidden = false;
+      document.dispatchEvent(new Event('visibilitychange'));
+      await tick();
+      expect(shownBody()).not.toBeNull();
+      expect(minimizedBody()).toBeNull();
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
   it('keeps a minimized body while its content vetoes parking', async () => {
     vi.useFakeTimers();
     try {
@@ -272,21 +305,69 @@ describe('WorkspaceWindow pointer controls', () => {
     }
   });
 
-  it('mounts a window restored minimized, then parks it after the delay', async () => {
+  it('mounts a window restored minimized that holds unsent work, then parks it after the delay', async () => {
     vi.useFakeTimers();
     try {
       const manager = new WorkspaceManager('desktop', safe);
       manager.open({ kind: 'conversation', entityId: 'conversation-1', title: 'Conversation', canonicalHref: '/chat/conversation-1' });
       const key = get(manager)[0].key;
       manager.minimize(key);
-      render(WorkspaceWindowFixture, { window: get(manager)[0], manager, parkWhenMinimized: true });
+      render(WorkspaceWindowFixture, {
+        window: get(manager)[0], manager, parkWhenMinimized: true, holdsUnsentWork: () => Promise.resolve(true),
+      });
 
+      await vi.advanceTimersByTimeAsync(0);
       expect(screen.getByTestId('workspace-child-state')).toBeInTheDocument();
       await vi.advanceTimersByTimeAsync(30_000);
       expect(screen.queryByTestId('workspace-child-state')).toBeNull();
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('mounts a window restored minimized when its unsent work cannot be checked', async () => {
+    const manager = new WorkspaceManager('desktop', safe);
+    manager.open({ kind: 'conversation', entityId: 'conversation-1', title: 'Conversation', canonicalHref: '/chat/conversation-1' });
+    manager.minimize(get(manager)[0].key);
+    render(WorkspaceWindowFixture, {
+      window: get(manager)[0], manager, parkWhenMinimized: true, holdsUnsentWork: () => Promise.reject(new Error('storage lost')),
+    });
+
+    expect(await screen.findByTestId('workspace-child-state')).toBeInTheDocument();
+  });
+
+  it('mounts a parked window when a send was queued for it while it was parked and the network returns', async () => {
+    const manager = new WorkspaceManager('desktop', safe);
+    manager.open({ kind: 'conversation', entityId: 'conversation-1', title: 'Conversation', canonicalHref: '/chat/conversation-1' });
+    manager.minimize(get(manager)[0].key);
+    let queued = false;
+    render(WorkspaceWindowFixture, {
+      window: get(manager)[0], manager, parkWhenMinimized: true, holdsUnsentWork: () => Promise.resolve(queued),
+    });
+    await tick();
+    await Promise.resolve();
+    expect(screen.queryByTestId('workspace-child-state')).toBeNull();
+
+    queued = true;
+    window.dispatchEvent(new Event('online'));
+
+    expect(await screen.findByTestId('workspace-child-state')).toBeInTheDocument();
+  });
+
+  it('loads a window restored minimized without unsent work only when it is restored', async () => {
+    const manager = new WorkspaceManager('desktop', safe);
+    manager.open({ kind: 'conversation', entityId: 'conversation-1', title: 'Conversation', canonicalHref: '/chat/conversation-1' });
+    const key = get(manager)[0].key;
+    manager.minimize(key);
+    render(WorkspaceWindowFixture, {
+      window: get(manager)[0], manager, parkWhenMinimized: true, holdsUnsentWork: () => Promise.resolve(false),
+    });
+
+    await tick();
+    await Promise.resolve();
+    expect(screen.queryByTestId('workspace-child-state')).toBeNull();
+    manager.restore(key);
+    expect(await screen.findByTestId('workspace-child-state')).toBeInTheDocument();
   });
 
   it('keeps a minimized body that holds text typed into a form field', async () => {
@@ -328,30 +409,68 @@ describe('WorkspaceWindow pointer controls', () => {
       expect(windowElement).toHaveAttribute('data-opening', 'false');
       expect(windowElement).toHaveAttribute('data-restoring', 'false');
     });
-    expect(windowElement).toHaveStyle({ pointerEvents: 'none' });
+    await waitFor(() => expect(windowElement).toHaveAttribute('data-dormant', 'true'));
   });
 
-  it('keeps the full-page link before compact square controls with close at the edge', () => {
+  it('moves keyboard focus past a minimized window in the direction it travels', async () => {
+    const { manager, windowState } = setup();
+    const before = document.createElement('button');
+    const after = document.createElement('button');
+    document.body.prepend(before);
+    document.body.append(after);
+    try {
+      manager.minimize(windowState.key);
+      await tick();
+      const inside = screen.getByTestId(`workspace-window-close-${windowState.key}`);
+
+      before.focus();
+      inside.focus();
+      expect(document.activeElement).toBe(after);
+
+      after.focus();
+      inside.focus();
+      expect(document.activeElement).toBe(before);
+
+      manager.restore(windowState.key);
+      await tick();
+      inside.focus();
+      expect(document.activeElement).toBe(inside);
+    } finally {
+      before.remove();
+      after.remove();
+    }
+  });
+
+  it('ends with plain minimise and close glyphs at the trailing edge', () => {
     const { windowState } = setup();
     const header = screen.getByTestId(`workspace-window-drag-${windowState.key}`);
-    const external = screen.getByTestId(`workspace-window-external-${windowState.key}`);
-    const layout = screen.getByTestId(`workspace-window-menu-${windowState.key}`);
     const minimize = screen.getByTestId(`workspace-window-minimize-${windowState.key}`);
     const close = screen.getByTestId(`workspace-window-close-${windowState.key}`);
 
-    expect([...header.children].slice(-4)).toEqual([
-      external,
-      layout.parentElement,
-      minimize,
-      close,
-    ]);
-    expect(layout).toHaveClass('rounded-lg', 'h-8', 'w-8', 'bg-success-subtle');
-    expect(layout).not.toHaveClass('rounded-full');
-    expect(minimize).toHaveClass('rounded-lg', 'bg-warning-subtle');
-    expect(close).toHaveClass('rounded-lg', 'bg-danger-subtle');
+    expect(header.lastElementChild).toBe(minimize.parentElement);
+    expect([...minimize.parentElement!.children]).toEqual([minimize, close]);
+    for (const control of [minimize, close]) {
+      expect(control).toHaveClass('button-glyph', 'h-11', 'w-11');
+      expect(control.className).not.toMatch(/\bbg-|border/);
+    }
   });
 
-  it('places the conversation inspector control before the full-page action', async () => {
+  it('folds the full page and the layout presets into one … menu on a window without a chat', async () => {
+    const manager = new WorkspaceManager('desktop', safe);
+    manager.open({ kind: 'deliverable', entityId: 'dlv_menu', title: 'Doc', canonicalHref: '/library/deliverable/dlv_menu' });
+    const windowState = get(manager)[0];
+    render(WorkspaceWindowFixture, { window: windowState, manager });
+    expect(screen.queryByRole('link', { name: 'Open full page' })).not.toBeInTheDocument();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'More window options' }));
+    const items = (await screen.findAllByRole('menuitem')).map((item) => item.textContent?.trim());
+    expect(items).toEqual(['Open full page', 'Center / default', 'Left 50%', 'Right 50%', 'Maximize', 'Restore']);
+
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Left 50%' }));
+    expect(get(manager)[0].rect.x).toBe(safe.x);
+  });
+
+  it('places the conversation inspector control before the window buttons', async () => {
     const manager = new WorkspaceManager('desktop', safe);
     manager.open({
       kind: 'conversation',
@@ -371,8 +490,8 @@ describe('WorkspaceWindow pointer controls', () => {
 
     const header = screen.getByTestId(`workspace-window-drag-${windowState.key}`);
     const inspector = screen.getByTestId(`workspace-window-inspector-${windowState.key}`);
-    const external = screen.getByTestId(`workspace-window-external-${windowState.key}`);
-    expect([...header.children].indexOf(inspector)).toBe([...header.children].indexOf(external) - 1);
+    const minimize = screen.getByTestId(`workspace-window-minimize-${windowState.key}`);
+    expect([...header.children].indexOf(inspector)).toBeLessThan([...header.children].indexOf(minimize.parentElement!));
     expect(inspector).toHaveAttribute('aria-expanded', 'true');
     expect(inspector).toHaveAttribute('aria-controls', 'dashboard-conversation-inspector-header-inspector');
     await fireEvent.click(inspector);
@@ -384,27 +503,6 @@ describe('WorkspaceWindow pointer controls', () => {
     expect(screen.queryByTestId(`workspace-window-inspector-${windowState.key}`)).not.toBeInTheDocument();
   });
 
-  it('uses compact 40px tablet window controls', () => {
-    const manager = new WorkspaceManager('tablet', safe);
-    manager.open({
-      kind: 'conversation',
-      entityId: 'tablet',
-      title: 'Tablet',
-      canonicalHref: '/chat/tablet',
-    });
-    const windowState = get(manager)[0];
-    render(WorkspaceWindowFixture, { window: windowState, manager, largeControls: true });
-
-    expect(screen.getByTestId(`workspace-window-menu-${windowState.key}`))
-      .toHaveClass('h-[40px]', 'w-[40px]', 'rounded-lg');
-    expect(screen.getByTestId(`workspace-window-close-${windowState.key}`))
-      .toHaveClass('h-[40px]', 'w-[40px]', 'rounded-lg');
-    expect(screen.getByTestId(`workspace-window-drag-${windowState.key}`))
-      .toHaveClass('min-h-[40px]');
-    expect(screen.getByTestId(`workspace-window-drag-${windowState.key}`))
-      .not.toHaveClass('min-h-14');
-  });
-
   it('applies an edge snap on pointer release', async () => {
     const { manager, windowState } = setup();
     const handle = screen.getByTestId(`workspace-window-drag-${windowState.key}`);
@@ -412,7 +510,7 @@ describe('WorkspaceWindow pointer controls', () => {
       pointerId: 12, pointerType: 'mouse', button: 0, clientX: 400, clientY: 200,
     });
     await fireEvent.pointerMove(handle, {
-      pointerId: 12, pointerType: 'mouse', clientX: safe.x + 10, clientY: safe.y + 100,
+      pointerId: 12, pointerType: 'mouse', clientX: safe.x, clientY: safe.y + 100,
     });
     await fireEvent.pointerUp(handle, { pointerId: 12, pointerType: 'mouse' });
     expect(get(manager)[0].rect).toEqual({

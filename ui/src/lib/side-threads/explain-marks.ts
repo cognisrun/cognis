@@ -59,7 +59,7 @@ export function explainMarks(root: HTMLElement, initial: ExplainMarksOptions) {
     // A drag that ends inside a mark is a new selection, not a click on the mark.
     if (!root.ownerDocument.getSelection()?.isCollapsed) return;
     const id = hit(event);
-    if (id) options.store?.openPanel(id);
+    if (id) options.store?.open(id);
   }
 
   let frame = 0;

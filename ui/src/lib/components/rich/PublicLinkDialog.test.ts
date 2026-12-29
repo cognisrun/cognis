@@ -121,3 +121,26 @@ it('does not offer comment sharing without disclosure permission', () => {
   expect(screen.queryByRole('checkbox', { name: 'Allow comments' })).toBeNull();
   expect(screen.queryByText('Manage links and access')).toBeNull();
 });
+
+it('confirms every copy of a created link, also after the automatic copy failed', async () => {
+  const writeText = vi.fn().mockRejectedValueOnce(new Error('Not allowed')).mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+  const createLink = vi.fn().mockResolvedValue('https://feedback.test/review');
+  renderOwned({ createLink, feedbackSource: source(), onClose: vi.fn() });
+  await publicLinks();
+  await fireEvent.click(screen.getByRole('button', { name: 'Create public link' }));
+  // A phone browser refuses the copy that follows the network request.
+  expect(await screen.findByText('Select the link below and copy it manually.')).toBeVisible();
+  expect(screen.queryByText('Link copied.')).toBeNull();
+  const copy = screen.getByRole('button', { name: 'Copy public link' });
+  await fireEvent.click(copy);
+  expect(await screen.findByText('Link copied.')).toBeVisible();
+  expect(screen.getByTestId('public-link-copied-icon')).toBeInTheDocument();
+  expect(screen.queryByText('Select the link below and copy it manually.')).toBeNull();
+  // A second tap is confirmed again, not left looking like nothing happened.
+  await waitFor(() => expect(screen.queryByText('Link copied.')).toBeNull(), { timeout: 3000 });
+  await fireEvent.click(copy);
+  expect(await screen.findByText('Link copied.')).toBeVisible();
+  expect(writeText).toHaveBeenLastCalledWith('https://feedback.test/review');
+  expect(writeText).toHaveBeenCalledTimes(3);
+}, 15_000);

@@ -112,17 +112,17 @@ describe('AgentForm sections', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Create agent' }));
     expect(form.maximumOutcome).toBe('approve');
   });
-  it('keeps analytics editable without guardrails and serializes false', async () => {
+  it('keeps analytics editable without guardrails and serializes the choice', async () => {
     const { onSave } = setup();
     await fireEvent.click(screen.getByRole('tab', { name: 'Providers & models' }));
     const analytics = screen.getByRole('checkbox', { name: /Session analytics/ });
-    expect(analytics).toBeChecked();
+    expect(analytics).not.toBeChecked();
     await fireEvent.change(screen.getByRole('combobox', { name: /^Guardrails backend/ }), { target: { value: 'none' } });
     expect(analytics).toBeEnabled();
     await fireEvent.click(analytics);
     await fireEvent.click(screen.getByRole('button', { name: 'Create agent' }));
     expect(onSave.mock.calls[0][0].capabilities).toMatchObject({
-      analytics_enabled: false, guardrails_backend: 'none'
+      analytics_enabled: true, guardrails_backend: 'none'
     });
   });
   it('hides guardrail-only controls under None and restores draft values when re-enabled', async () => {
@@ -152,7 +152,7 @@ describe('AgentForm sections', () => {
     await fireEvent.click(analytics);
     await fireEvent.click(screen.getByRole('button', { name: 'Create agent' }));
     const disabled = onSave.mock.calls[0][0];
-    expect(disabled.capabilities).toMatchObject({ guardrails_backend: 'none', analytics_enabled: false });
+    expect(disabled.capabilities).toMatchObject({ guardrails_backend: 'none', analytics_enabled: true });
     for (const key of ['minimum_outcome', 'maximum_outcome', 'escalation_timeout_seconds']) {
       expect(disabled.capabilities).not.toHaveProperty(key);
     }
@@ -164,10 +164,10 @@ describe('AgentForm sections', () => {
     expect(screen.getByRole('combobox', { name: /^Minimum evaluation outcome/ })).toHaveValue('escalate');
     expect(screen.getByRole('combobox', { name: /^Maximum evaluation outcome/ })).toHaveValue('approve');
     expect(screen.getByRole('spinbutton', { name: /^Escalation timeout/ })).toHaveValue(120);
-    expect(analytics).not.toBeChecked();
+    expect(analytics).toBeChecked();
     await fireEvent.click(screen.getByRole('button', { name: 'Create agent' }));
     expect(onSave.mock.calls[1][0].capabilities).toMatchObject({
-      guardrails_backend: 'intaris', analytics_enabled: false, intaris_evaluation: 'strict',
+      guardrails_backend: 'intaris', analytics_enabled: true, intaris_evaluation: 'strict',
       approval_mode: 'unattended', minimum_outcome: 'escalate', maximum_outcome: 'approve',
       escalation_timeout_seconds: 120
     });
@@ -295,6 +295,21 @@ describe('AgentForm sections', () => {
     expect(onSave.mock.calls[0][0].tools.disabled_tools).toEqual(['read']);
   });
 
+  it('offers no revoked secret, but lets an agent that lists one drop it', async () => {
+    const form = createReactiveAgentForm();
+    form.name = 'Research assistant';
+    form.allowedSecrets = ['listed'];
+    const secret = (name: string, revoked: boolean) => ({ name, revoked, scope: 'user', agent_id: null, description: null });
+    render(AgentForm, {
+      mode: 'create', form, tools: [], workflows: [], providers: [], agents: [], onSave: vi.fn(),
+      secrets: [secret('usable', false), secret('revoked', true), secret('listed', true)]
+    });
+    await fireEvent.click(screen.getByRole('tab', { name: 'Access & delegation' }));
+    expect(screen.getByRole('checkbox', { name: /usable/ })).not.toBeChecked();
+    expect(screen.queryByRole('checkbox', { name: /revoked/ })).not.toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('checkbox', { name: /listed/ }));
+    expect(form.allowedSecrets).toEqual([]);
+  });
   it('uses agent pickers for delegation and keeps self implicitly allowed', async () => {
     const { form } = setup(false, [
       { agent_id: 'worker', name: 'Worker', agent_type: 'primary', status: 'active' },

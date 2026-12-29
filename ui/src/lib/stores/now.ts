@@ -9,7 +9,7 @@ import { readable } from 'svelte/store';
  *
  * With this store there is exactly one timer for the whole app. Components
  * subscribe and Svelte 5 fine-grained reactivity re-renders only the text that
- * actually uses the value.
+ * actually uses the value. Relative times show minutes at most, so it ticks once a minute.
  */
 export const now = readable(Date.now(), (set) => {
   // Module import and the previous subscription may be much older than this view.
@@ -21,7 +21,7 @@ export const now = readable(Date.now(), (set) => {
   const tick = () => set(Date.now());
   const start = () => {
     stop();
-    timer = setInterval(tick, 30_000);
+    timer = setInterval(tick, 60_000);
   };
   const stop = () => {
     if (timer !== null) {

@@ -26,4 +26,4 @@
     {@render children()}
   </FeedbackWorkspace>
 </FeedbackSourceProvider>
-{#if $active && !workspace}{#key $active}<FeedbackChromeMount definition={inlineChrome} viewProps={{ controller: $active, comments: panel }} />{/key}{/if}
+{#if $active && !workspace}{#key $active}<FeedbackChromeMount quiet definition={inlineChrome} viewProps={{ controller: $active, comments: panel }} />{/key}{/if}

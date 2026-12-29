@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from cognis.api.app import create_app
 from cognis.api.routes.agents import _validate_agent_definition_payload
+from cognis.models.agent import AgentDefinition
 from cognis.store.queries import create_agent, create_user
 
 
@@ -246,6 +247,74 @@ def test_analytics_agent_api_create_update_roundtrip(monkeypatch, tmp_path, back
         payload["capabilities"]["analytics_enabled"] = "false"
         rejected = client.put("/api/v1/agents/analytics-agent", headers=headers, json=payload)
         assert rejected.status_code in {400, 422}
+
+
+@pytest.mark.parametrize("capabilities", [None, {"memory_backend": "none"}])
+def test_new_agent_starts_without_analytics(monkeypatch, tmp_path, capabilities) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        client.portal.call(_seed_user, client.app)
+        headers = _auth_headers(client.app, email="user@example.com")
+        monkeypatch.setattr(
+            client.app.state.providers.memory, "replace_bootstrap_identity", AsyncMock()
+        )
+        payload = {"agent_id": "new-agent", "name": "New", "capabilities": capabilities}
+        created = client.post("/api/v1/agents", headers=headers, json=payload)
+        assert created.status_code == 200, created.text
+        loaded = client.get("/api/v1/agents/new-agent", headers=headers).json()
+        assert loaded["capabilities"]["analytics_enabled"] is False
+
+        copied = client.post("/api/v1/agents/system:implement/duplicate", headers=headers)
+        assert copied.status_code == 200, copied.text
+        assert copied.json()["capabilities"]["analytics_enabled"] is False
+
+
+@pytest.mark.parametrize("stored", [None, {}, {"guardrails_backend": "none"}])
+def test_agent_stored_without_analytics_value_keeps_analytics(
+    monkeypatch, tmp_path, stored
+) -> None:
+    async def seed(app) -> None:
+        async with app.state.session_factory() as session:
+            await create_agent(
+                session,
+                agent_id="stored-agent",
+                owner_email="user@example.com",
+                name="Stored",
+                capabilities=stored,
+                status="draft",
+            )
+            await session.commit()
+
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        client.portal.call(_seed_user, client.app)
+        client.portal.call(seed, client.app)
+        headers = _auth_headers(client.app, email="user@example.com")
+        url = "/api/v1/agents/stored-agent"
+
+        loaded = AgentDefinition.model_validate(client.get(url, headers=headers).json())
+        assert loaded.capabilities.analytics_enabled is True
+        copied = client.post(f"{url}/duplicate", headers=headers)
+        assert copied.json()["capabilities"]["analytics_enabled"] is True
+        updated = client.put(
+            url, headers=headers, json={"capabilities": {"memory_backend": "none"}}
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["capabilities"]["analytics_enabled"] is True
+
+
+def test_partial_capabilities_update_keeps_analytics_off(monkeypatch, tmp_path) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        client.portal.call(_seed_user, client.app)
+        headers = _auth_headers(client.app, email="user@example.com")
+        monkeypatch.setattr(
+            client.app.state.providers.memory, "replace_bootstrap_identity", AsyncMock()
+        )
+        client.post("/api/v1/agents", headers=headers, json={"agent_id": "a1", "name": "A"})
+        updated = client.put(
+            "/api/v1/agents/a1",
+            headers=headers,
+            json={"capabilities": {"memory_backend": "none"}},
+        )
+        assert updated.json()["capabilities"]["analytics_enabled"] is False
 
 
 def test_system_agent_detail_includes_default_skills(monkeypatch: object, tmp_path: Path) -> None:

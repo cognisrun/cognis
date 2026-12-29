@@ -1,0 +1,20 @@
+# Changelog
+
+## [0.1.1] - 2026-12-24
+
+### Fixed
+- Sweeps run again: the planning step and the quick-sweep check were refused before they read any source.
+- Sweep now and refreshing one item were refused when saved.
+- Staged values that arrive as JSON text match their items instead of being merged as nothing.
+- Items seeded or written under another fingerprint are not reported as changed by the first sweep after the update.
+
+### Added
+- `sweep_now` takes an optional seed ID, so the board agent can stage rows and have the next sweep merge them; the setup guide documents the stage and the fingerprint.
+- Program sources can turn any read-only tool's result into board rows with a SQL `transform`.
+- Each source has a key prefix and an optional key rule; rows with another prefix are refused.
+- The setup can add or override the kind/status lanes (`lanes`) and name the person's IDs in the sources (`owners`): their items waiting on others need them.
+- A note can be about the whole board, without an item.
+
+## [0.1.0] - 2026-12-23
+
+First release: a project board with a ledger that sweeps sources and merges them by key, the Overview, Sources and Activity pages, and done, drop, snooze, decide, note, sweep now, refresh item and Journal link actions.

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from typing import Any
 
 from cognis.logging import get_logger
+from cognis.store.models import MANAGED_BUSY_TURN_STATES
 from cognis.store.queries import (
     list_active_delegation_sessions,
     list_active_tasks_by_source_conversation,
@@ -14,6 +16,68 @@ from cognis.store.queries import (
 
 logger = get_logger(__name__)
 _LINK_PAGE = 501
+# Bounds executor discovery and every status read together.
+_SHELL_STATUS_TIMEOUT_SECONDS = 3.0
+
+
+@dataclass(frozen=True)
+class BackgroundShellSnapshot:
+    """Background shell jobs of every connected executor, read at one time."""
+
+    shells: tuple[dict[str, Any], ...]
+    executor_ids: frozenset[str]
+
+    def for_conversation(self, *, user_email: str, conversation_id: str) -> list[dict[str, Any]]:
+        """Return the shells a conversation of this user started."""
+        return [
+            shell
+            for shell in self.shells
+            if shell.get("user_email") == user_email
+            and shell.get("conversation_id") == conversation_id
+        ]
+
+
+async def read_background_shells(providers: Any) -> BackgroundShellSnapshot | None:
+    """Read the background shell jobs of all connected executors.
+
+    Shell jobs can survive their turn and controller session, so callers match
+    them by owner and conversation, not session. Returns ``None`` when any
+    executor could not be read in time: running work cannot be ruled out then.
+    """
+
+    async def read_all() -> BackgroundShellSnapshot | None:
+        handles = await providers.executor.list_active()
+
+        async def read(handle: Any) -> tuple[str, list[dict[str, Any]]] | None:
+            executor_id = str(getattr(handle, "executor_id", "") or "")
+            connection = await providers.executor.get_executor(handle)
+            payload = await connection.background_shell_status(include_completed=False)
+            if not isinstance(payload, dict) or not isinstance(payload.get("shells"), list):
+                return None
+            return executor_id, [
+                {**shell, "executor_id": executor_id}
+                for shell in payload["shells"]
+                if isinstance(shell, dict)
+            ]
+
+        groups = await asyncio.gather(*(read(handle) for handle in handles))
+        if any(group is None for group in groups):
+            return None
+        return BackgroundShellSnapshot(
+            shells=tuple(shell for group in groups if group is not None for shell in group[1]),
+            executor_ids=frozenset(group[0] for group in groups if group is not None),
+        )
+
+    try:
+        return await asyncio.wait_for(read_all(), timeout=_SHELL_STATUS_TIMEOUT_SECONDS)
+    except Exception:
+        logger.debug("Background shell status unavailable", exc_info=True)
+        return None
+
+
+def running_background_shells(shells: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the shells that have not finished yet."""
+    return [shell for shell in shells if shell.get("status", "running") in {"running", "queued"}]
 
 
 async def has_ongoing_work(
@@ -53,36 +117,14 @@ async def has_ongoing_work(
         return True
     for link in links:
         if (
-            link.turn_state in {"queued", "running"}
+            link.turn_state in MANAGED_BUSY_TURN_STATES
             or await scheduler.durable_running_turn_state(link.target_conversation_id) is not None
             or await scheduler.get_queued_messages(link.target_conversation_id)
         ):
             return True
-    # Shell jobs can survive their turn and controller session. Query all
-    # connected executors, and filter by owner plus conversation, not session.
-    try:
-        handles = await providers.executor.list_active()
-
-        async def has_shell(handle: Any) -> bool:
-            connection = await providers.executor.get_executor(handle)
-            payload = await asyncio.wait_for(
-                connection.background_shell_status(include_completed=False), timeout=2.0
-            )
-            if not isinstance(payload, dict) or not isinstance(payload.get("shells"), list):
-                return True
-            return any(
-                isinstance(shell, dict)
-                and shell.get("user_email") == user_email
-                and shell.get("conversation_id") == conversation_id
-                and shell.get("status", "running") in {"running", "queued"}
-                for shell in payload["shells"]
-            )
-
-        return any(await asyncio.gather(*(has_shell(handle) for handle in handles)))
-    except Exception:
-        logger.debug(
-            "Ongoing-work check: background status unavailable",
-            extra={"extra_data": {"conversation_id": conversation_id}},
-            exc_info=True,
+    snapshot = await read_background_shells(providers)
+    return snapshot is None or bool(
+        running_background_shells(
+            snapshot.for_conversation(user_email=user_email, conversation_id=conversation_id)
         )
-        return True
+    )

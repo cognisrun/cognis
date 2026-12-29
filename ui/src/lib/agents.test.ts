@@ -33,7 +33,7 @@ describe('agent payload mapping', () => {
     });
   });
   it.each(['intaris', 'none'] as const)('round-trips analytics independently of %s', (backend) => {
-    expect(createEmptyAgentForm().analyticsEnabled).toBe(true);
+    expect(createEmptyAgentForm().analyticsEnabled).toBe(false);
     expect(agentToFormState({ agent_id: 'legacy-agent', name: 'Legacy' } as never).analyticsEnabled).toBe(true);
     for (const enabled of [true, false]) {
       const form = agentToFormState({

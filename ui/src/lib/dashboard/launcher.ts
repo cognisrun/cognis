@@ -1,5 +1,6 @@
 import { goto } from '$app/navigation';
 import { documentRevisionRef } from '$lib/document-links';
+import { ACTION_LINK } from '$lib/share-links';
 
 export interface DashboardLaunchInput {
   kind: 'conversation' | 'task' | 'schedule' | 'artifact' | 'deliverable';
@@ -78,6 +79,17 @@ export async function openHrefInWorkspace(href: string): Promise<void> {
     return;
   }
   await launchLink(launcher, { href: `${url.pathname}${url.search}${url.hash}`, hash: url.hash, target });
+}
+
+/**
+ * Opens a notification's address. Notifications never authorize access; destination routes check
+ * current grants. A link to a document's button is a page navigation (the page scrolls to the button
+ * and opens its detail); what a window can show opens in the workspace.
+ */
+export async function openNotificationHref(href: string): Promise<void> {
+  if (!href.startsWith('/') || href.startsWith('//') || href.includes('\\')) return;
+  if (ACTION_LINK.test(href)) await goto(href);
+  else await openHrefInWorkspace(href);
 }
 
 /** What an in-app address opens in a workspace window, or null when it is not a window's entity. */

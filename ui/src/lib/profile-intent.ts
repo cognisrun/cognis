@@ -14,6 +14,9 @@ export class CoordinationUnavailableError extends Error {
   }
 }
 
+/** The database could not be opened or its connection was closed before a transaction began. */
+class ConnectionLost extends Error {}
+
 export function validIntent(value: unknown): value is ProfileIntent {
   if (!value || typeof value !== 'object') return false;
   const v = value as ProfileIntent;
@@ -57,10 +60,25 @@ export class ProfileIntentStore {
   }
 
   async transact(profile: string, change: (raw: unknown) => ProfileIntent): Promise<ProfileIntent> {
-    const db = await this.open();
+    try {
+      return await this.transactOnce(profile, change);
+    } catch (error) {
+      // WebKit drops the IndexedDB connection of a suspended Home Screen app, and its first reopen after the
+      // resume can fail. A failure before the transaction started changed nothing: try one fresh connection.
+      if (!(error instanceof ConnectionLost)) throw error;
+      return this.transactOnce(profile, change).catch((retry: unknown) => {
+        throw retry instanceof ConnectionLost ? new CoordinationUnavailableError() : retry;
+      });
+    }
+  }
+
+  private async transactOnce(profile: string, change: (raw: unknown) => ProfileIntent): Promise<ProfileIntent> {
+    const db = await this.open().catch(() => { throw new ConnectionLost(); });
     try {
       return await new Promise<ProfileIntent>((resolve, reject) => {
-        const tx = db.transaction('profiles', 'readwrite');
+        let tx: IDBTransaction;
+        try { tx = db.transaction('profiles', 'readwrite'); }
+        catch { reject(new ConnectionLost()); return; }
         const store = tx.objectStore('profiles');
         let result: ProfileIntent;
         let failure: unknown;

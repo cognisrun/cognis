@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import html
+import math
 import os
 import re
 import shutil
@@ -14,7 +15,7 @@ import subprocess
 import tempfile
 import time
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cache
@@ -44,6 +45,7 @@ from cognis.rendering.rich_step_timer import describe_step_timer
 from cognis.rendering.rich_video import parse_video_source, video_empty_note, video_link_label
 from cognis.rendering.rich_visuals import (
     DEFAULT_CHART_WIDTH,
+    ITEM_PRIORITY_BARS,
     RICH_ICON_SYMBOLS,
     MediaResolver,
     RenderTarget,
@@ -80,7 +82,7 @@ from cognis.rendering.value_format import (
 )
 from cognis.ui_assets import resolve_standalone_manifest, standalone_asset_url
 
-RENDERER_VERSION = "standalone-deliverable-v47"
+RENDERER_VERSION = "standalone-deliverable-v53"
 HTML_CACHE_FILENAME = "render.html"
 PDF_CACHE_FILENAME = "render.pdf"
 PDF_INPUT_MAX_BYTES = 20 * 1024 * 1024
@@ -339,6 +341,37 @@ def _html_lang(rich_payload: object) -> str:
     return html.escape(resolve_number_format(layer).locale.split("-")[0].lower(), quote=True)
 
 
+_EXTERNAL_LINK = re.compile(
+    r'(<a\b(?=[^>]*\bhref="(?:https?:|mailto:|tel:))[^>]*>)((?:(?!</a>).)*?)(</a>)',
+    re.DOTALL | re.IGNORECASE,
+)
+_EXTERNAL_LINK_LABELS = {"cs": "(otevře externí web)"}
+_EXTERNAL_LINK_ICON = (
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/>'
+    '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>'
+)
+
+
+def _mark_external_links(markup: str, lang: str) -> str:
+    """Add the external-link icon after the text of every absolute link.
+
+    A static document has no Cognis origin, so every absolute http(s), mailto and tel link
+    leaves it; relative and fragment links stay unmarked. Image-only links get no icon.
+    The viewer's `external-link.ts` applies the same rule with the real origin.
+    """
+
+    label = _EXTERNAL_LINK_LABELS.get(lang, "(opens external site)")
+    mark = f'<span class="external-link-mark" role="img" aria-label="{label}">{_EXTERNAL_LINK_ICON}</span>'
+
+    def add(match: re.Match[str]) -> str:
+        opening, inner, closing = match.groups()
+        if not re.sub(r"<[^>]*>", "", inner).strip():
+            return match.group(0)
+        return f"{opening}{inner}{mark}{closing}"
+
+    return _EXTERNAL_LINK.sub(add, markup)
+
+
 def _tone_marker(tone: str, locale: str) -> str:
     """Icon and accessible name for a status tone; never the raw enum as visible text."""
 
@@ -383,6 +416,9 @@ class PublicationContext:
         self.assets = _object_list(payload.get("assets"))
         manifest = payload.get("media_manifest")
         self.media_manifest: dict[str, Any] = manifest if isinstance(manifest, dict) else {}
+        # Embedded raster images a document repeats (a source's icon on every row): the
+        # first use defines a class with the image, later uses only name it.
+        self.repeated_media: dict[str, str] = {}
         actions = payload.get("actions")
         self.actions: dict[str, Any] = actions if isinstance(actions, dict) else {}
         number_format = payload.get("number_format")
@@ -696,8 +732,11 @@ def render_standalone_html(
         if has_toc
         else ""
     )
-    body = _substitute_emoji(body)
-    intro = _substitute_emoji(intro)
+    lang = _html_lang(rich_payload)
+    authored_language = rich_payload.get("language") if isinstance(rich_payload, dict) else None
+    link_language = authored_language if isinstance(authored_language, str) else lang
+    body = _mark_external_links(_substitute_emoji(body), link_language)
+    intro = _mark_external_links(_substitute_emoji(intro), link_language)
     stylesheet = _CSS.replace(
         "__EMOJI_FONT_SOURCE__",
         (
@@ -739,7 +778,7 @@ def render_standalone_html(
         else ""
     )
     return f"""<!doctype html>
-<html lang="{_html_lang(rich_payload)}">
+<html lang="{lang}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1556,6 +1595,30 @@ def _render_block_content(
             f'<section class="block block-action-history">{_eyebrow(block)}{heading}'
             f'<p class="action-note">{html.escape(note)}</p></section>'
         )
+    if block_type == "proposal":
+        return _render_proposal(block, heading=heading, context=context)
+    if block_type == "item_filter":
+        # A copy has every row; the reader's choices live in the document's viewer.
+        note = _localized(
+            context,
+            "Filters and search work only in the live document.",
+            "Filtry a hledání fungují jen v živém dokumentu.",
+        )
+        return f'<p class="action-note item-filter-note">{html.escape(note)}</p>'
+    if block_type == "work_list":
+        # Live work is the owner's private state; exports never carry it, and a block that
+        # hides when empty prints nothing.
+        if block.get("hide_when_empty") is True:
+            return ""
+        note = _localized(
+            context,
+            "Live work for this document is listed in the live document.",
+            "Rozpracovaná práce tohoto dokumentu je v živém dokumentu.",
+        )
+        return (
+            f'<section class="block block-work-list">{heading}'
+            f'<p class="action-note">{html.escape(note)}</p></section>'
+        )
     if block_type == "actions":
         definitions = context.actions if context else {}
         names = []
@@ -1567,9 +1630,24 @@ def _render_block_content(
                 label = _text(definition, "label")
             if label:
                 names.append(f"<li>{html.escape(label)}</li>")
+        if not names and block.get("copy_text") is not None:
+            return ""  # Only a Copy button: nothing to print.
         return (
             f'<section class="block block-actions">{_eyebrow(block)}{heading}'
             f"{f'<ul class="action-list">{"".join(names)}</ul>' if names else ''}"
+            '<p class="action-note">Available in the live document.</p></section>'
+        )
+    if block_type == "action" and _is_bare_action(block):
+        definition = context.actions.get(block["run"]) if context else None
+        definition = definition if isinstance(definition, dict) else {}
+        label = _text(definition, "label") or block["run"]
+        description = _text(definition, "description")
+        description_html = (
+            f'<p class="action-description">{html.escape(description)}</p>' if description else ""
+        )
+        return (
+            f'<section class="block block-action-option">{description_html}'
+            f'<span class="action-pill{"" if definition.get("group") else " primary"}">{html.escape(label)}</span>'
             '<p class="action-note">Available in the live document.</p></section>'
         )
     if block_type in {"card", "callout", "action"}:
@@ -2320,7 +2398,7 @@ def _render_product_comparison(block: dict[str, Any], *, context: PublicationCon
             f'<ul class="product-pros">{pros}</ul>' if pros else "",
             f'<ul class="product-cons">{cons}</ul>' if cons else "",
             f'<a class="product-link" href="{html.escape(href, quote=True)}">'
-            f"{html.escape(shop or 'Shop')} ↗</a>"
+            f"{html.escape(shop or 'Shop')}</a>"
             if href
             else "",
         ]
@@ -3279,6 +3357,87 @@ def _render_step_timer(
     )
 
 
+_PROPOSAL_COPY = {
+    "en": {
+        "action": "Action",
+        "when": "When",
+        "result": "Result",
+        "auto": "Runs now",
+        "ask": "After your OK",
+        "off": "Not selected",
+        "pending": "Pending",
+        "done": "Done",
+        "failed": "Failed",
+        "waiting": "Waiting",
+    },
+    "cs": {
+        "action": "Akce",
+        "when": "Kdy",
+        "result": "Výsledek",
+        "auto": "Proběhne hned",
+        "ask": "Po tvém potvrzení",
+        "off": "Nevybráno",
+        "pending": "Čeká na spuštění",
+        "done": "Hotovo",
+        "failed": "Selhalo",
+        "waiting": "Čeká",
+    },
+}
+
+
+def _render_proposal(
+    block: dict[str, Any], *, heading: str, context: PublicationContext | None
+) -> str:
+    """Exports cannot apply a proposal: its rows as a table, grouped, with mode and result."""
+    copy = _PROPOSAL_COPY[_localized(context, "en", "cs")]
+    description = _text(block, "description")
+    intro = f"<p>{html.escape(description)}</p>" if description else ""
+    rows = block.get("rows")
+    if not isinstance(rows, list):
+        return (
+            f'<section class="block block-proposal">{heading}{intro}'
+            f"{_action_note(block.get('apply'), context)}</section>"
+        )
+    rows = [row for row in rows if isinstance(row, dict)]
+    if not rows:
+        return (
+            f'<section class="block block-proposal">{heading}{intro}'
+            f"{_render_empty_state(block.get('empty'), context)}</section>"
+        )
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        group = row.get("group")
+        groups.setdefault(group if isinstance(group, str) else "", []).append(row)
+    body = ""
+    for group, members in groups.items():
+        if group:
+            body += f'<tr class="proposal-group"><th colspan="3">{html.escape(group)}</th></tr>'
+        for row in members:
+            meta = _text(row, "meta")
+            title = f"<strong>{html.escape(_text(row, 'title'))}</strong>"
+            if meta:
+                title += f"<br><small>{html.escape(meta)}</small>"
+            when = (
+                copy["off"]
+                if row.get("selected") is False
+                else copy["auto" if row.get("mode") == "auto" else "ask"]
+            )
+            result = row.get("result")
+            outcome = copy[result] if result in {"pending", "done", "failed", "waiting"} else ""
+            reason = _text(row, "reason")
+            if reason:
+                outcome = f"{outcome}: {reason}" if outcome else reason
+            body += (
+                f"<tr><td>{title}</td><td>{html.escape(when)}</td>"
+                f"<td>{html.escape(outcome) if outcome else '–'}</td></tr>"
+            )
+    return (
+        f'<section class="block block-proposal">{heading}{intro}<table>'
+        f"<thead><tr><th>{copy['action']}</th><th>{copy['when']}</th>"
+        f"<th>{copy['result']}</th></tr></thead><tbody>{body}</tbody></table></section>"
+    )
+
+
 def _eyebrow(block: dict[str, Any]) -> str:
     eyebrow = _text(block, "eyebrow")
     return f'<p class="eyebrow">{html.escape(eyebrow)}</p>' if eyebrow else ""
@@ -3639,6 +3798,38 @@ def _render_key_values(block: dict[str, Any]) -> str:
     return f"<table>{''.join(rows)}</table>" if rows else ""
 
 
+# Mirrors ACTION_CARD_CONTENT in ui/src/lib/components/rich/block-helpers.ts.
+_ACTION_CARD_CONTENT = (
+    "title",
+    "label",
+    "name",
+    "heading",
+    "eyebrow",
+    "summary",
+    "dek",
+    "description",
+    "content",
+    "text",
+    "body",
+    "href",
+    "icon",
+    "emoji",
+    "media",
+    "blocks",
+    "children",
+    "citations",
+    "source_ids",
+    "sources",
+)
+
+
+def _is_bare_action(block: dict[str, Any]) -> bool:
+    """An `action` block that is only its button, with no heading, text, media or children."""
+    return isinstance(block.get("run"), str) and all(
+        block.get(key) in (None, "") for key in _ACTION_CARD_CONTENT
+    )
+
+
 def _static_run_action(
     block: dict[str, Any],
     *,
@@ -3679,11 +3870,30 @@ def _render_table_image(
         if not source:
             return ""
         alt = _scalar_text(image.get("alt")) or _scalar_text(column.get("label")) or "Image"
+        if class_name == "rich-item-source-image" and _EMBEDDED_RASTER.fullmatch(source):
+            # A source's icon repeats on every row: embedded once per document, it keeps
+            # a long board's static copy within the PDF's input limit.
+            known = source in context.repeated_media
+            media_class = context.repeated_media.setdefault(
+                source, f"rich-media-{len(context.repeated_media) + 1}"
+            )
+            rule = (
+                ""
+                if known
+                else f'<style>.{media_class} {{ background-image: url("{source}"); }}</style>'
+            )
+            return (
+                f'{rule}<span class="{class_name} {media_class}" role="img" '
+                f'aria-label="{html.escape(alt, quote=True)}"></span>'
+            )
         return (
             f'<img class="{class_name}" src="{html.escape(source, quote=True)}" '
             f'alt="{html.escape(alt, quote=True)}" loading="eager" decoding="sync">'
         )
     return ""
+
+
+_EMBEDDED_RASTER = re.compile(r"data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+")
 
 
 # Lucide "inbox", stroked with explicit attributes: WeasyPrint ignores CSS colours in inline SVG.
@@ -4088,7 +4298,14 @@ def _brief_conditions(raw: str, cs: bool) -> str:
                 if isinstance(fact.get(key), int | float):
                     parts.append(f"{number(fact[key])} {unit}")
         elif isinstance(fact.get("value"), int | float):
-            parts.append(f"{names.get(symbol, symbol)} {number(fact['value'])}")
+            value = fact["value"]
+            if 0 < value < 1:
+                # Four significant digits: two decimals would show a small rate as zero.
+                shown = f"{value:.{3 - math.floor(math.log10(value))}f}"
+                shown = shown.replace(".", ",") if cs else shown
+            else:
+                shown = number(value)
+            parts.append(f"{names.get(symbol, symbol)} {shown}")
     return " · ".join(parts)
 
 
@@ -4151,7 +4368,7 @@ def _render_data_table(
         return _render_empty_state(block.get("empty"), context)
     layout = block.get("layout")
     if layout == "items" and isinstance(rows, list) and isinstance(block.get("item"), dict):
-        return _render_item_list(block["item"], rows, context)
+        return _render_item_list(block["item"], rows, context, columns=block.get("columns"))
     if (
         isinstance(rows, list)
         and all(isinstance(row, dict) for row in rows)
@@ -4163,6 +4380,8 @@ def _render_data_table(
             )
         )
     ):
+        if layout == "news" and block.get("size_column"):
+            return _render_sized_news(block, rows, context)
         cs = _document_locale(context).startswith("cs")
         return "".join(_brief_line(row, cs) for row in rows)
     table = _render_table(block, number=number, context=context)
@@ -4189,6 +4408,78 @@ def _render_data_table(
     )
 
 
+_NEWS_SIZE_CLASSES = {"hero": "lead", "large": "secondary", "compact": "row"}
+
+
+def _render_sized_news(
+    block: dict[str, Any], rows: list[dict[str, Any]], context: PublicationContext | None
+) -> str:
+    """A `news` data_table with `size_column`: one story article per row, sized by its value.
+
+    hero and large keep the image on top; compact is a one-line row with a small
+    thumbnail, or the outlet's initial without an image. Unknown values print as large.
+    """
+
+    size_key = str(block["size_column"])
+    columns = block.get("columns")
+    image_column = (
+        next(
+            (
+                column
+                for column in columns
+                if isinstance(column, dict) and column.get("format") == "image"
+            ),
+            None,
+        )
+        if isinstance(columns, list)
+        else None
+    )
+    stories = []
+    for row in rows:
+        size = _scalar_text(row.get(size_key)).strip().lower()
+        style = _NEWS_SIZE_CLASSES.get(size, "secondary")
+        compact = style == "row"
+        image = (
+            _render_table_image(
+                row.get(_scalar_text(image_column.get("key"))),
+                image_column,
+                context,
+                class_name="story-image",
+            )
+            if image_column
+            else ""
+        )
+        title = html.escape(_scalar_text(row.get("title")))
+        url = _scalar_text(row.get("url")).strip()
+        if title and url.lower().startswith(("http://", "https://")):
+            title = f'<a href="{html.escape(url, quote=True)}">{title}</a>'
+        outlet = _scalar_text(row.get("outlet")).strip()
+        initial = outlet[:1].upper() if compact and not image else ""
+        lead = (
+            f'<span class="story-initial" aria-hidden="true">{html.escape(initial)}</span>'
+            if initial
+            else f'<figure class="card-media">{image}</figure>'
+            if image
+            else ""
+        )
+        byline = " · ".join(
+            html.escape(part)
+            for part in (
+                outlet,
+                _scalar_text(row.get("published_at")),
+                _scalar_text(row.get("topic")),
+            )
+            if part
+        )
+        consequence = _scalar_text(row.get("consequence"))
+        body = f"<p>{html.escape(consequence)}</p>" if consequence and not compact else ""
+        stories.append(
+            f'<article class="block block-card story {style} sized">{lead}'
+            f"<div><small>{byline}</small><h3>{title}</h3>{body}</div></article>"
+        )
+    return f'<div class="news-stories">{"".join(stories)}</div>'
+
+
 def _item_due_text(value: Any, zone: str) -> str:
     """A due cell as the document zone's date and time; other text as written."""
     if not isinstance(value, str) or not value.strip():
@@ -4206,26 +4497,128 @@ def _item_due_text(value: Any, zone: str) -> str:
     return parsed.astimezone(ZoneInfo(zone)).strftime("%Y-%m-%d %H:%M")
 
 
+_ITEM_PRIORITY_LABELS = {
+    "en": {"urgent": "Urgent", "high": "High", "normal": "Normal", "low": "Low"},
+    "cs": {"urgent": "Urgentní", "high": "Vysoká", "normal": "Běžná", "low": "Nízká"},
+}
+
+
+def _item_priority_svg(priority: str) -> str:
+    """The live viewer's priority glyph as inline SVG: three bars filled by level, a
+    filled square with an exclamation mark for urgent. The bar characters are in no
+    bundled font, so drawn as text they print as empty boxes. Fills are presentation
+    attributes for WeasyPrint; screen CSS recolours them per theme."""
+
+    if priority == "urgent":
+        shapes = (
+            '<rect x="1.5" y="1.5" width="13" height="13" rx="3" fill="#b42318"/>'
+            '<rect class="mark" x="7.1" y="4" width="1.8" height="5" rx=".9" fill="#ffffff"/>'
+            '<circle class="mark" cx="8" cy="11.4" r="1" fill="#ffffff"/>'
+        )
+    else:
+        filled = {"high": 3, "normal": 2, "low": 1}[priority]
+        shapes = "".join(
+            f'<rect x="{2 + bar * 4.5:g}" y="{10 - bar * 3.5:g}" width="3" '
+            f'height="{4 + bar * 3.5:g}" rx="1" fill="#18212f" '
+            f'fill-opacity="{1 if bar < filled else 0.28:g}"/>'
+            for bar in range(3)
+        )
+    return (
+        '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" '
+        f'focusable="false">{shapes}</svg>'
+    )
+
+
 def _render_item_list(
-    item: dict[str, Any], rows: list[Any], context: PublicationContext | None
+    item: dict[str, Any],
+    rows: list[Any],
+    context: PublicationContext | None,
+    *,
+    columns: Any = None,
 ) -> str:
-    """`layout: "items"` outside the live viewer: a plain list of titles and their facts."""
+    """`layout: "items"` outside the live viewer: what each row says, without its controls.
+
+    A row shows what the live list shows: its priority, kind or state icon, title, note,
+    the verbs it offers (as labels: nothing starts from an export), then its badge, kind,
+    due time and source (with the source's icon, or its picture when the list's image
+    column declares it, embedded through the media resolver). A grouped list
+    shows each group as a section that opens on tap with its count in the header;
+    collapsed groups start closed, as they do live. Print does not fold sections, so a
+    PDF lists every group's rows under its header.
+    A board (`group.layout: "columns"`) lists each column as a headed section instead.
+    """
     zone = context.timezone if context else "UTC"
+    language = "cs" if _document_locale(context).startswith("cs") else "en"
     kinds: dict[str, Any] = item["kinds"] if isinstance(item.get("kinds"), dict) else {}
     source: dict[str, Any] = item["source"] if isinstance(item.get("source"), dict) else {}
+    image_columns = [
+        column
+        for column in (columns if isinstance(columns, list) else [])
+        if isinstance(column, dict) and column.get("format") == "image"
+    ]
+    work: dict[str, Any] = item["work"] if isinstance(item.get("work"), dict) else {}
+    verbs = [verb for verb in work.get("verbs") or [] if isinstance(verb, dict)]
+    shown_verbs = work.get("inline") if isinstance(work.get("inline"), int) else 0
+
+    def same(a: Any, b: Any) -> bool:
+        # Like the viewer's ===: True is not 1, while 1 and 1.0 are one number.
+        return isinstance(a, bool) == isinstance(b, bool) and a == b
+
+    def offered(row: dict[str, Any]) -> list[str]:
+        """The labels of the verbs the live row shows as buttons (`ui/src/lib/items/view.ts`)."""
+        shown = []
+        for verb in verbs:
+            when = verb.get("when") if isinstance(verb.get("when"), dict) else None
+            if when:
+                value = row.get(when.get("column"))
+                listed = when.get("in")
+                if not (
+                    any(same(value, entry) for entry in listed)
+                    if isinstance(listed, list)
+                    else same(value, when.get("equals"))
+                ):
+                    continue
+            shown.append(verb)
+        order_column = work.get("verbs_column")
+        order = row.get(order_column) if isinstance(order_column, str) else None
+        if isinstance(order, str) and order.strip().startswith("["):
+            try:
+                order = json.loads(order)
+            except ValueError:
+                order = None
+        ranks = [str(entry) for entry in order] if isinstance(order, list) else []
+        if ranks:
+            shown.sort(
+                key=lambda verb: ranks.index(verb["id"]) if verb.get("id") in ranks else len(ranks)
+            )
+        labels = [str(verb.get("label") or verb.get("id") or "") for verb in shown]
+        return [label for label in labels if label][:shown_verbs]
+
+    def picture(value: str) -> str:
+        for column in image_columns:
+            image = _render_table_image(value, column, context, class_name="rich-item-source-image")
+            if image:
+                return image
+        return ""
 
     def cell(row: dict[str, Any], key: Any) -> str:
         value = row.get(key) if isinstance(key, str) else None
         return str(value).strip() if isinstance(value, str | int | float) else ""
 
-    entries = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
+    def glyph(value: Any) -> str:
+        # An image icon (an https URL) has no glyph here: static output never fetches
+        # remote images outside the media resolver, so the row keeps its label alone.
+        text = value.strip() if isinstance(value, str) else ""
+        return "" if "://" in text else icon_symbol(text)
+
+    def entry(row: dict[str, Any]) -> str:
         facts = []
+        badge = cell(row, item.get("badge_column"))
+        if badge:
+            facts.append(f'<strong class="rich-item-badge">{html.escape(badge)}</strong>')
         kind = cell(row, item.get("kind_column"))
+        declared = kinds.get(kind) if kind else None
         if kind:
-            declared = kinds.get(kind)
             label = declared.get("label") if isinstance(declared, dict) else None
             facts.append(html.escape(str(label or kind)))
         due_column = item.get("due_column")
@@ -4234,14 +4627,147 @@ def _render_item_list(
             facts.append(f"<time>{html.escape(due)}</time>")
         label = cell(row, source.get("label_column"))
         url = cell(row, source.get("url_column"))
+        icon_value = cell(row, source.get("icon_column"))
+        shows_source = bool(label) or url.lower().startswith(("https://", "http://"))
+        # Only a shown source draws its picture: the first drawing embeds it once.
+        mark_html = picture(icon_value) if shows_source and icon_value.startswith("art_") else ""
+        mark = "" if mark_html else glyph(icon_value)
+        if mark:
+            mark_html = (
+                f'<span class="rich-item-source-icon" aria-hidden="true">{html.escape(mark)}</span>'
+            )
         if url.lower().startswith(("https://", "http://")):
-            facts.append(f'<a href="{html.escape(url)}">{html.escape(label or url)}</a>')
+            facts.append(f'<a href="{html.escape(url)}">{mark_html}{html.escape(label or url)}</a>')
         elif label:
-            facts.append(html.escape(label))
+            facts.append(f"{mark_html}{html.escape(label)}")
         meta = f'<span class="rich-item-meta">{" · ".join(facts)}</span>' if facts else ""
+        head = ""
+        priority = cell(row, item.get("priority_column"))
+        if priority in ITEM_PRIORITY_BARS:
+            name = _ITEM_PRIORITY_LABELS[language][priority]
+            head += (
+                f'<span class="rich-item-priority priority-{priority}" title="{name}">'
+                f"{_item_priority_svg(priority)}"
+                f'<span class="sr-only">{name}</span></span>'
+            )
+        symbol = glyph(cell(row, item.get("icon_column"))) or glyph(
+            declared.get("icon") if isinstance(declared, dict) else None
+        )
+        if symbol:
+            head += f'<span class="rich-item-icon" aria-hidden="true">{html.escape(symbol)}</span>'
         title = html.escape(cell(row, item.get("title_column")))
-        entries.append(f'<li><span class="rich-item-title">{title}</span>{meta}</li>')
-    return f'<ul class="rich-item-list">{"".join(entries)}</ul>'
+        note = cell(row, item.get("note_column"))
+        note_html = f'<span class="rich-item-note">{html.escape(note)}</span>' if note else ""
+        labels = offered(row)
+        if labels:
+            note_html += (
+                '<span class="rich-item-verbs">'
+                + "".join(
+                    f'<span class="rich-item-verb">{html.escape(label)}</span>' for label in labels
+                )
+                + "</span>"
+            )
+        muted_column = item.get("muted_column")
+        muted = isinstance(muted_column, str) and row.get(muted_column) is True
+        return (
+            f"<li{' class="rich-item-muted"' if muted else ''}>"
+            f'<span class="rich-item-head">{head}<span class="rich-item-title">{title}</span></span>'
+            f"{note_html}{meta}</li>"
+        )
+
+    listed = [row for row in rows if isinstance(row, dict)]
+    group = item.get("group") if isinstance(item.get("group"), dict) else None
+    if not group or not isinstance(group.get("column"), str):
+        return f'<ul class="rich-item-list">{"".join(entry(row) for row in listed)}</ul>'
+    if group.get("layout") == "columns":
+        return _render_item_board(group, listed, cell, entry)
+    # Groups in the order their first row arrives, as the live list groups them.
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in listed:
+        groups.setdefault(cell(row, group["column"]), []).append(row)
+    sections = []
+    for value, members in groups.items():
+        extra = [
+            cell(members[0], column)
+            for column in group.get("header_columns") or []
+            if cell(members[0], column)
+        ]
+        header = " · ".join(html.escape(text) for text in [value, *extra] if text)
+        summary_column = group.get("summary_column")
+        if isinstance(summary_column, str) and members[0].get(summary_column) is True:
+            sections.append(
+                f'<div class="rich-item-group rich-item-group-summary">'
+                f'<span class="rich-item-group-name">{header}</span>'
+                f'<span class="rich-item-group-count">{len(members)}</span></div>'
+            )
+            continue
+        sections.append(
+            f'<details class="rich-item-group"{"" if group.get("collapsed") else " open"}>'
+            f'<summary><span class="rich-item-group-name">{header}</span>'
+            f'<span class="rich-item-group-count">{len(members)}</span></summary>'
+            f'<ul class="rich-item-list">{"".join(entry(row) for row in members)}</ul></details>'
+        )
+    return f'<div class="rich-item-groups">{"".join(sections)}</div>'
+
+
+def _render_item_board(
+    group: dict[str, Any],
+    rows: list[dict[str, Any]],
+    cell: Callable[[dict[str, Any], Any], str],
+    entry: Callable[[dict[str, Any]], str],
+) -> str:
+    """A board (`group.layout: "columns"`) outside the live viewer: one headed section per column.
+
+    Columns follow the live board: the group's move targets first, with their labels and
+    empty ones kept, then any other group value in row order. A lane column splits the rows
+    into outer sections that each hold every column. Everything is a block box (WeasyPrint
+    does not lay out a flex row across page breaks), so the columns stack in reading order.
+    """
+    labels: dict[str, str] = {}
+    move = group.get("move")
+    for target in (move.get("targets") if isinstance(move, dict) else None) or []:
+        if isinstance(target, dict) and isinstance(target.get("value"), str):
+            labels.setdefault(target["value"], str(target.get("label") or target["value"]))
+    values = list(labels)
+    for row in rows:
+        value = cell(row, group["column"])
+        if value not in labels and value not in values:
+            values.append(value)
+
+    def columns(members: list[dict[str, Any]]) -> str:
+        sections = []
+        for value in values:
+            column_rows = [row for row in members if cell(row, group["column"]) == value]
+            name = html.escape(labels.get(value, value))
+            body = (
+                f'<ul class="rich-item-list">{"".join(entry(row) for row in column_rows)}</ul>'
+                if column_rows
+                else ""
+            )
+            sections.append(
+                f'<section class="rich-item-column"><div class="rich-item-column-head">'
+                f'<span class="rich-item-group-name">{name}</span>'
+                f'<span class="rich-item-group-count">{len(column_rows)}</span></div>{body}</section>'
+            )
+        return "".join(sections)
+
+    lane_column = group.get("lane_column")
+    if not isinstance(lane_column, str) or not rows:
+        return f'<div class="rich-item-board">{columns(rows)}</div>'
+    lanes: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        lanes.setdefault(cell(row, lane_column), []).append(row)
+    return (
+        '<div class="rich-item-board">'
+        + "".join(
+            f'<details class="rich-item-lane" open><summary>'
+            f'<span class="rich-item-group-name">{html.escape(value)}</span>'
+            f'<span class="rich-item-group-count">{len(members)}</span></summary>'
+            f"{columns(members)}</details>"
+            for value, members in lanes.items()
+        )
+        + "</div>"
+    )
 
 
 def _render_table(
@@ -5033,6 +5559,8 @@ _PDF_ICON_CSS = """
 
 
 _CSS = """
+.external-link-mark { display: inline-block; width: .75em; height: .75em; margin-inline-start: .2em; opacity: .6; vertical-align: baseline; }
+.external-link-mark svg { display: block; width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 @font-face { font-family: "Archivo Print"; src: url('cognis-asset:archivo'); font-weight: 400; }
 @font-face { font-family: "JetBrains Print"; src: url('cognis-asset:jetbrains-mono'); font-weight: 400; }
 @font-face { font-family: "Noto Emoji Vendored"; src: __EMOJI_FONT_SOURCE__; font-style: normal; font-weight: 400; font-display: block; }
@@ -5289,6 +5817,15 @@ tfoot td { border-top: 2px solid var(--strong-line); font-weight: var(--rich-fw-
 .table-badge { display: inline-block; border: 1px solid var(--badge-line); border-radius: var(--rich-radius-pill); padding: .1rem .45rem; }
 .table-image { display: block; width: 3.5rem; height: 3.5rem; object-fit: cover; border-radius: var(--rich-radius-xs); }
 .table-image-missing, .action-note { color: var(--subtle); font-size: var(--rich-fs-xs); }
+/* A bare action is a button the static page cannot press: it keeps the live button's look (a flat
+   filled or gray button on screen, outlined in print) and its options sit close together as one set. */
+.action-pill { display: inline-flex; align-items: center; min-height: 44px; box-sizing: border-box; padding: .55rem 1.15rem; border: 0; border-radius: 11px; background: color-mix(in srgb, var(--text) 9%, transparent); color: var(--text); font-size: 1rem; font-weight: 500; line-height: 1.25; }
+.block-action-option .action-note { margin: .35rem 0 0; }
+.action-description { margin: 0 0 .5rem; color: var(--muted); font-size: var(--rich-fs-sm); }
+.block-action-option + .block-action-option { margin-top: calc(var(--rich-density-block-gap) * -.5); }
+@media screen {
+  .action-pill.primary { background: var(--accent); color: var(--surface); }
+}
 /* Picture cards, list rows, empty states and the focus callout (data_table layouts). */
 .table-badge-pill, .layout-tile, .block-callout.card-variant-focus { --tone-fg: var(--label); --tone-bg: var(--soft); }
 :is(.table-badge-pill, .layout-tile, .block-callout.card-variant-focus).tone-positive { --tone-fg: var(--positive); --tone-bg: color-mix(in srgb, var(--positive) 14%, var(--surface-raised)); }
@@ -5298,10 +5835,46 @@ tfoot td { border-top: 2px solid var(--strong-line); font-weight: var(--rich-fw-
 .table-cards, .table-list { margin: 0; padding: 0; list-style: none; }
 .table-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr)); gap: var(--rich-space-4); }
 .rich-item-list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: var(--rich-radius-sm-plus); background: var(--surface-raised); }
-.rich-item-list li { display: flex; flex-direction: column; gap: .15rem; padding: .7rem 1rem; border-top: 1px solid var(--rich-line); }
+/* Rows and groups are block boxes: WeasyPrint lays out a flex container that spans
+   pages again at every page break, which made a board of ~120 rows exceed the PDF
+   render deadline. */
+.rich-item-list li { display: block; padding: .7rem 1rem; border-top: 1px solid var(--rich-line); }
 .rich-item-list li:first-child { border-top: 0; }
+.rich-item-head, .rich-item-note, .rich-item-meta { display: block; }
+.rich-item-note, .rich-item-meta { margin-top: .15rem; }
+.rich-item-head > span + span { margin-left: .4rem; }
 .rich-item-title { font-weight: 550; }
+.rich-item-priority { display: inline-block; width: 14px; height: 14px; vertical-align: -2px; }
+.rich-item-priority svg { display: block; }
+@media screen {
+  .rich-item-priority svg rect, .rich-item-priority svg circle { fill: var(--text); }
+  .rich-item-priority.priority-urgent svg rect, .rich-item-priority.priority-urgent svg circle { fill: var(--danger); }
+  .rich-item-priority.priority-urgent svg .mark { fill: var(--surface); }
+}
+.rich-item-source-icon { margin-right: .25em; }
+/* A service's own mark is drawn for a light ground: a white tile in every theme. */
+.rich-item-source-image { width: 16px; height: 16px; padding: 1px; margin-right: .3em; vertical-align: -3px; border-radius: 4px; background: white; object-fit: contain; }
+span.rich-item-source-image { display: inline-block; box-sizing: border-box; background-size: contain; background-repeat: no-repeat; background-position: center; background-origin: content-box; }
+.rich-item-note { font-size: var(--rich-fs-sm); opacity: .85; }
+.rich-item-verbs { display: block; margin-top: .35rem; }
+.rich-item-verb { display: inline-block; margin-right: .35rem; padding: .1rem .55rem; border-radius: 999px; background: var(--surface-muted, var(--rich-line)); font-size: var(--rich-fs-xs); font-weight: 600; }
+.rich-item-badge { color: var(--text); font-weight: 600; }
 .rich-item-meta { color: var(--rich-muted); font-size: var(--rich-fs-sm); }
+.rich-item-muted { opacity: .6; }
+.rich-item-group + .rich-item-group { margin-top: .5rem; }
+.rich-item-column { margin-top: .75rem; }
+.rich-item-column-head { display: block; padding: .35rem .25rem; font-weight: 600; }
+.rich-item-column-head .rich-item-group-count { margin-left: .5rem; }
+.rich-item-lane + .rich-item-lane { margin-top: 1rem; }
+.rich-item-lane > summary { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .55rem .25rem; min-height: 44px; cursor: pointer; font-weight: 650; border-bottom: 1px solid var(--rich-line); }
+.rich-item-lane > summary::-webkit-details-marker { display: none; }
+.rich-item-group > summary { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .55rem .25rem; min-height: 44px; cursor: pointer; font-weight: 600; }
+.rich-item-group > summary::-webkit-details-marker { display: none; }
+.rich-item-group-count { flex: none; white-space: nowrap; color: var(--rich-muted); font-weight: 500; font-variant-numeric: tabular-nums; }
+.rich-item-group-count::after { content: "›"; display: inline-block; margin-left: .5em; transition: transform .15s; }
+.rich-item-group[open] .rich-item-group-count::after { transform: rotate(90deg); }
+.rich-item-group-summary { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .55rem .25rem; min-height: 44px; font-weight: 600; }
+.rich-item-group-summary .rich-item-group-count::after { content: none; }
 .table-card, .table-list, .empty-state { border: 1px solid var(--line); border-radius: var(--rich-radius-sm-plus); background: var(--surface-raised); box-shadow: 0 1px 3px var(--shadow); }
 .table-card { overflow: hidden; break-inside: avoid; }
 .table-card-cover { position: relative; aspect-ratio: 16 / 8.5; background: var(--soft); }
@@ -5406,6 +5979,8 @@ td.emphasis-muted { color: var(--muted); }
 .incident-checklist ul { margin: 0; padding: 0; list-style: none; }
 .incident-checklist li { display: grid; grid-template-columns: auto 1fr; gap: .4rem; padding: .25rem 0; }
 .incident-checklist small { display: block; grid-column: 2; color: var(--subtle); }
+/* Fine print in prose, as in the live viewer. */
+.block-markdown small { color: var(--muted); font-size: var(--rich-fs-sm); }
 .container-item { margin-top: .8rem; padding-top: .65rem; }
 .container-item > .block { margin-bottom: 0; }
 .accordion-item { border-bottom: 1px solid var(--row-line); padding: .5rem 0 .75rem; }
@@ -5550,6 +6125,14 @@ img, svg { max-width: 100%; height: auto; }
 .story :is(h2,h3,h4) { text-wrap:balance; margin:.4rem 0; font-size:1.4rem; }
 .story.lead :is(h2,h3,h4) { font-size:1.85rem; }
 .story.row, .block-timeline { max-width:48rem; }
+.story.row.sized { display:flex; align-items:center; gap:.8rem; }
+.story.row.sized > div { min-width:0; flex:1; }
+.story.row.sized .card-media { flex:none; width:3.5rem; margin:0; }
+.story.row.sized .story-image { width:3.5rem; height:3.5rem; object-fit:cover; border-radius:.5rem; }
+.story-initial { flex:none; width:3.5rem; height:3.5rem; line-height:3.5rem; text-align:center; font-size:1.5rem; font-weight:650; border-radius:.5rem; background:var(--surface-raised); color:var(--muted); }
+.story.sized:not(.row) .story-image { width:100%; max-height:18rem; object-fit:cover; }
+.story.lead.sized :is(h2,h3,h4) { font-size:2.1rem; }
+@media screen and (min-width:701px) { .story.lead.sized:has(.card-media) { display:block; } }
 .deadline { display:block; font-size:1.2em; }
 .deadline time { color:var(--tone-fg); font-size:1.45em; font-weight:700; }
 @media screen and (min-width:701px) {
@@ -5674,6 +6257,10 @@ img, svg { max-width: 100%; height: auto; }
   .block > h2, h2, h3, h4 { break-after: avoid; page-break-after: avoid; orphans: 3; widows: 3; }
   .block-callout, .block-status { break-inside: avoid; border-left-color: #555; background: #f2f2f2; }
   .block-card { break-inside: avoid; }
+  .action-pill { display: inline-block; padding: .5rem 1.15rem; border: 1pt solid #555; background: white; color: #111; box-shadow: none; }
+  .action-pill.primary { border-width: 1.5pt; border-color: #111; background: #ececec; }
+  .block-action-option { break-inside: avoid; }
+  .block-action-option + .block-action-option { margin-top: -2.25mm; }
   /* WeasyPrint cannot compute a nested min() inside a track list and aborts the whole PDF. */
   .product-cards, .table-cards { grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr)); }
   .block-code { break-inside: avoid; }
@@ -5711,6 +6298,7 @@ img, svg { max-width: 100%; height: auto; }
   tfoot { display: table-footer-group; }
   tr { break-inside: avoid; page-break-inside: avoid; }
   .rich-item-list li { break-inside: avoid; }
+  .rich-item-column-head, .rich-item-lane > summary { break-after: avoid; }
   .table-heading { break-after: avoid; }
   caption, figcaption { break-before: avoid; }
   .bibliography li { break-inside: avoid; font-size: 7.7pt; }
@@ -5788,6 +6376,10 @@ img, svg { max-width: 100%; height: auto; }
   .block-card.story.secondary .card-media { flex:none; width:45mm; margin:0 4mm 0 0; }
   .block-card.story.secondary .card-media img { height:30mm; }
   .block-card.story.secondary > div:last-child { min-width:0; flex:1; }
+  .block-card.story.row.sized { display:flex; margin:0 0 2mm; }
+  .block-card.story.row.sized .card-media { width:12mm; margin:0 3mm 0 0; }
+  .block-card.story.row.sized .story-image { width:12mm; height:12mm; }
+  .story-initial { width:12mm; height:12mm; line-height:12mm; margin-right:3mm; font-size:12pt; }
   .block-card.story :is(h2,h3,h4) { font-size:13pt; }
   .story small { font-size:9pt; }
   .block, .block a, .bibliography a { overflow-wrap:anywhere; }

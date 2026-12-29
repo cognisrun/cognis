@@ -10,7 +10,8 @@ from fastapi.testclient import TestClient
 import cognis.api.routes.secrets as secrets_routes
 from cognis.api.app import create_app
 from cognis.api.models import SecretUpsertRequest
-from cognis.store.queries import create_user
+from cognis.ownership import SYSTEM_USER_EMAIL
+from cognis.store.queries import create_agent, create_user
 
 
 class _SessionContext:
@@ -66,6 +67,81 @@ def test_regular_user_can_create_user_secret(monkeypatch: object, tmp_path: Path
 
         assert user_response.status_code == 200
         assert system_response.status_code == 403
+
+
+def test_a_secret_nothing_could_read_is_refused(monkeypatch: object, tmp_path: Path) -> None:
+    """A lookup uses an agent ID only in the agent scope, so any other combination is dead."""
+
+    with _create_test_client(monkeypatch, tmp_path) as client:
+
+        async def _seed() -> None:
+            async with client.app.state.session_factory() as session:
+                await create_user(
+                    session,
+                    email="user@example.com",
+                    name="User",
+                    password_hash=client.app.state.password_hasher.hash("password123"),
+                    role="user",
+                )
+                await create_agent(
+                    session, agent_id="research", owner_email="user@example.com", name="Research"
+                )
+                await session.commit()
+
+        client.portal.call(_seed)
+        headers = _auth_headers(client.app, email="user@example.com", role="user")
+
+        for scope, agent_id, status in (
+            ("user", "research", 400),
+            ("agent", None, 400),
+            ("agent", "research", 200),
+        ):
+            response = client.post(
+                "/api/v1/secrets",
+                headers=headers,
+                json={
+                    "name": "api_key",
+                    "value": "synthetic-value",
+                    "scope": scope,
+                    "agent_id": agent_id,
+                },
+            )
+            assert response.status_code == status, (scope, agent_id)
+            assert "synthetic-value" not in response.text
+
+        listed = client.get("/api/v1/secrets", headers=headers).json()
+        assert [(item["scope"], item["agent_id"]) for item in listed] == [("agent", "research")]
+
+
+def test_admin_list_includes_only_addressable_system_secrets(
+    monkeypatch: object, tmp_path: Path
+) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        secrets = client.app.state.providers.secrets
+
+        async def _seed() -> None:
+            async with client.app.state.session_factory() as session:
+                await create_user(
+                    session,
+                    email="admin@example.com",
+                    name="Admin",
+                    password_hash=client.app.state.password_hasher.hash("password123"),
+                    role="admin",
+                )
+                await session.commit()
+            await secrets.set_secret("oauth_token", "mine", "admin@example.com", scope="user")
+            # Provider-owned state of a shared provider: same name and scope, system owner.
+            await secrets.set_secret("oauth_token", "shared", SYSTEM_USER_EMAIL, scope="user")
+            await secrets.set_secret("search_key", "shared", SYSTEM_USER_EMAIL, scope="system")
+
+        client.portal.call(_seed)
+        headers = _auth_headers(client.app, email="admin@example.com", role="admin")
+
+        response = client.get("/api/v1/secrets", headers=headers)
+
+        assert response.status_code == 200
+        listed = sorted((item["scope"], item["name"]) for item in response.json())
+        assert listed == [("system", "search_key"), ("user", "oauth_token")]
 
 
 @pytest.mark.asyncio

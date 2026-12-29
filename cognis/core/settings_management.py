@@ -17,12 +17,11 @@ from cognis.api.web_reconfigure import (
     web_settings_distributed_lock,
 )
 from cognis.core.management_access import updated_at_matches
-from cognis.core.web_management import validate_web_setting
 from cognis.logging import get_logger
 from cognis.settings_schema import get_setting_spec, validate_setting_value
 from cognis.store.local_models import lock_local_model_dispatch_guard
 from cognis.store.models import Setting
-from cognis.store.queries import get_setting, get_setting_value, upsert_setting
+from cognis.store.queries import get_setting, upsert_setting
 
 logger = get_logger(__name__)
 
@@ -94,8 +93,6 @@ class SettingsManagement:
                     raise api_exception(409, "settings_conflict", "Setting changed; read it again")
                 previous_value = previous.value if previous is not None else spec.default
                 previous_updated_by = previous.updated_by if previous is not None else None
-                if key.startswith("web."):
-                    await validate_web_setting(session, self.secrets, key, value)
                 if preview:
                     return {
                         "preview": True,
@@ -111,23 +108,6 @@ class SettingsManagement:
                     category=spec.category,
                     updated_by=updated_by,
                 )
-                disabled = (
-                    key.removeprefix("web.").removesuffix("_enabled")
-                    if (key.endswith("_enabled") and value is False)
-                    else "searxng"
-                    if key == "web.searxng_url" and not value
-                    else None
-                )
-                if disabled in {"tavily", "brave", "searxng"}:
-                    for default_key in ("web.backend", "web.search_backend", "web.fetch_backend"):
-                        if await get_setting_value(session, default_key, "direct") == disabled:
-                            await upsert_setting(
-                                session,
-                                key=default_key,
-                                value="direct",
-                                category="web",
-                                updated_by=updated_by,
-                            )
                 if key.startswith("usage.") and self.notify_usage_settings is not None:
                     await self.notify_usage_settings(session)
                 await session.commit()

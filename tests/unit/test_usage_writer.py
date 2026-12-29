@@ -143,6 +143,10 @@ async def test_no_idle_sql_and_no_sql_in_try_emit(storage: Any) -> None:
         sessions, controller_owner_id="writer", projection_waker=lambda: None
     )
     await service.start()
+    assert statements == []
+    # The writer records its own coverage epoch in the background.
+    await service.drain()
+    statements.clear()
     for _ in range(5):
         await asyncio.sleep(0)
     assert statements == []

@@ -11,10 +11,10 @@ import {
   WorkspaceManager,
   MAX_RETAINED_WORKSPACE_WINDOWS,
   WORKSPACE_DOCK_GAP,
-  workspaceCapacity,
+  visibleWindowLimit,
   workspaceDeviceClass,
   workspacePresetRect,
-  workspaceSnapTarget,
+  workspaceSnapZone,
   workspaceSafeRectAboveDock,
   workspaceSafeRectFromContent,
   workspaceSafeRectWithDock,
@@ -162,7 +162,7 @@ describe('workspace geometry interaction sessions', () => {
 
   it('recomputes obsolete snap and unclamped geometry when safe bounds change before finish', () => {
     const { manager, original, token } = setup();
-    const x = safe.x + safe.width - 10;
+    const x = safe.x + safe.width;
     expect(manager.previewInteraction(token, x, 250)?.snapTarget).toBe('right');
     const wider = { ...safe, width: safe.width + 600 };
     manager.setSafeRect(wider);
@@ -185,7 +185,7 @@ describe('workspace geometry interaction sessions', () => {
     expect(get(manager)[0].rect).toEqual(preview.rect);
     expect(get(manager)[0].restoreRect).toBeNull();
     const next = manager.beginInteraction(token.key, 'move', 500, 250)!;
-    const snapped = manager.previewInteraction(next, safe.x + 10, 250)!;
+    const snapped = manager.previewInteraction(next, safe.x, 250)!;
     manager.finishInteraction(next);
     expect(get(manager)[0].rect).toEqual(workspacePresetRect('left', safe, 'desktop'));
     expect(get(manager)[0].restoreRect).toEqual(snapped.rect);
@@ -406,7 +406,7 @@ describe('window placement', () => {
     manager.setSidebar('conversation:c', 352);
     manager.move('conversation:c', 300, 300);
     const drag = manager.beginInteraction('conversation:c', 'move', 400, 310)!;
-    expect(manager.previewInteraction(drag, 400, safe1440.y + 5)?.snapTarget).toBe('maximize');
+    expect(manager.previewInteraction(drag, 400, safe1440.y)?.snapTarget).toBe('maximize');
     manager.finishInteraction(drag);
     expect(state(manager, 'conversation:c')).toMatchObject({ maximized: true, sidebar: { open: true, extraWidth: 0 } });
     expect(state(manager, 'conversation:c').restoreRect?.width).toBe(688);
@@ -438,7 +438,7 @@ describe('window placement', () => {
     manager.setSidebar('conversation:c', 352);
     manager.applyPreset('conversation:c', 'maximize');
     const drag = manager.beginInteraction('conversation:c', 'move', 800, safe1440.y + 10)!;
-    expect(manager.previewInteraction(drag, safe1440.x + 2, 400)?.snapTarget).toBe('left');
+    expect(manager.previewInteraction(drag, safe1440.x, 400)?.snapTarget).toBe('left');
     manager.finishInteraction(drag);
     expect(state(manager, 'conversation:c').snap).toBe('left');
     manager.setSidebar('conversation:c', 352, false);
@@ -521,7 +521,55 @@ describe('window placement', () => {
     expect(state(manager, 'conversation:c').maximized).toBe(false);
     manager.move('conversation:c', 400, 300);
     const upward = manager.beginInteraction('conversation:c', 'move', 500, 310)!;
-    expect(manager.previewInteraction(upward, 500, safe1440.y + 5)?.snapTarget).toBe('maximize');
+    expect(manager.previewInteraction(upward, 500, safe1440.y)?.snapTarget).toBe('maximize');
+  });
+
+  it('snaps to a side only when the pointer rests within 8px of the edge for 250 ms, or reaches it', () => {
+    vi.useFakeTimers();
+    try {
+      const manager = new WorkspaceManager('desktop', safe1440);
+      manager.open(chat('c'));
+      manager.move('conversation:c', 400, 300);
+      const drag = manager.beginInteraction('conversation:c', 'move', 500, 310)!;
+      const at = (x: number) => manager.previewInteraction(drag, x, 400)!;
+
+      // 20 px from the edge is just placing the window: no snap and no preview, however long it stays.
+      expect(at(safe1440.x + 20)).toMatchObject({ snapTarget: null, snapPendingMs: null });
+      vi.advanceTimersByTime(300);
+      expect(at(safe1440.x + 20)).toMatchObject({ snapTarget: null, snapPendingMs: null });
+
+      // Within 8 px the snap waits for the dwell.
+      expect(at(safe1440.x + 6)).toMatchObject({ snapTarget: null, snapPendingMs: 250 });
+      vi.advanceTimersByTime(249);
+      expect(at(safe1440.x + 6)).toMatchObject({ snapTarget: null, snapPendingMs: 1 });
+      vi.advanceTimersByTime(1);
+      expect(at(safe1440.x + 6)).toMatchObject({ snapTarget: 'left', snapPendingMs: null });
+
+      // Leaving the zone starts the dwell over; reaching the edge itself snaps at once.
+      at(safe1440.x + 20);
+      expect(at(safe1440.x + 6).snapPendingMs).toBe(250);
+      expect(at(safe1440.x).snapTarget).toBe('left');
+      manager.finishInteraction(drag);
+      expect(state(manager, 'conversation:c').snap).toBe('left');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not snap a window released before the dwell is met', () => {
+    vi.useFakeTimers();
+    try {
+      const manager = new WorkspaceManager('desktop', safe1440);
+      manager.open(chat('c'));
+      manager.move('conversation:c', 400, 300);
+      const drag = manager.beginInteraction('conversation:c', 'move', 500, 310)!;
+      manager.previewInteraction(drag, safe1440.x + 6, 400);
+      vi.advanceTimersByTime(100);
+      manager.finishInteraction(drag);
+      expect(state(manager, 'conversation:c').snap).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('moves a window the screen narrowed mid-drag at its new width, and its side panel closes back to the user\'s', () => {
@@ -604,18 +652,21 @@ describe('window placement', () => {
 });
 
 describe('workspace geometry', () => {
-  it('classifies devices and enforces their caps', () => {
+  it('classifies devices', () => {
     expect(workspaceDeviceClass(767, false)).toBe('phone');
     expect(workspaceDeviceClass(1024, true)).toBe('tablet');
     expect(workspaceDeviceClass(1440, false)).toBe('desktop');
-    expect((['phone', 'tablet', 'desktop'] as const).map(workspaceCapacity)).toEqual([1, 2, 5]);
   });
 
-  it('detects magnetic snap targets inside the safe workspace threshold', () => {
-    expect(workspaceSnapTarget(safe.x + 100, safe.y + 20, safe)).toBe('maximize');
-    expect(workspaceSnapTarget(safe.x + 20, safe.y + 100, safe)).toBe('left');
-    expect(workspaceSnapTarget(safe.x + safe.width - 20, safe.y + 100, safe)).toBe('right');
-    expect(workspaceSnapTarget(safe.x + 100, safe.y + 100, safe)).toBeNull();
+  it('puts the pointer in a snap zone only within a few px of the edge, and flags it pushed once it reaches the edge', () => {
+    expect(workspaceSnapZone(safe.x + 100, safe.y + 5, safe)).toEqual({ target: 'maximize', pushed: false });
+    expect(workspaceSnapZone(safe.x + 100, safe.y, safe)).toEqual({ target: 'maximize', pushed: true });
+    expect(workspaceSnapZone(safe.x + 5, safe.y + 100, safe)).toEqual({ target: 'left', pushed: false });
+    expect(workspaceSnapZone(safe.x - 3, safe.y + 100, safe)).toEqual({ target: 'left', pushed: true });
+    expect(workspaceSnapZone(safe.x + safe.width - 5, safe.y + 100, safe)).toEqual({ target: 'right', pushed: false });
+    expect(workspaceSnapZone(safe.x + 20, safe.y + 100, safe)).toBeNull();
+    expect(workspaceSnapZone(safe.x + safe.width - 20, safe.y + 100, safe)).toBeNull();
+    expect(workspaceSnapZone(safe.x + 100, safe.y + 20, safe)).toBeNull();
   });
 
   it('clamps position and min/max dimensions to the safe workspace', () => {
@@ -694,7 +745,7 @@ it('excludes ephemeral attention windows from serialization and hydration', () =
 });
 
 describe('WorkspaceManager', () => {
-  it('deduplicates, focuses, caps without eviction, and closes explicitly', () => {
+  it('deduplicates, focuses, and closes explicitly', () => {
     const closed = vi.fn();
     const manager = new WorkspaceManager('desktop', safe, closed);
     expect(manager.open(input('one')).status).toBe('opened');
@@ -703,8 +754,6 @@ describe('WorkspaceManager', () => {
     manager.open(input('three', 'agent'));
     manager.open(input('four'));
     manager.open(input('five'));
-    expect(manager.open(input('six'))).toEqual({ status: 'capped', limit: 5 });
-    expect(get(manager).map((window) => window.entityId)).toEqual(['one', 'two', 'three', 'four', 'five']);
     manager.close('task:two');
     expect(closed).toHaveBeenCalledWith(expect.objectContaining({ entityId: 'two' }));
     expect(get(manager)).toHaveLength(4);
@@ -810,24 +859,87 @@ describe('WorkspaceManager', () => {
       .map((window) => window.key)).toEqual(['conversation:b', 'conversation:a', 'conversation:c']);
   });
 
-  it('retains ten total windows while minimized windows do not use visible capacity', () => {
+  it.each([
+    ['desktop', { x: 0, y: 0, width: 1024, height: 768 }],
+    ['desktop', { x: 0, y: 0, width: 1366, height: 1024 }],
+    ['tablet', { x: 0, y: 0, width: 1024, height: 768 }],
+  ] as const)('opens six %s windows one after another, the latest focused and on screen (%o)', (device, area) => {
+    const manager = new WorkspaceManager(device, area);
+    for (let index = 0; index < 6; index += 1) {
+      expect(manager.open(input(String(index)))).toEqual({ status: 'opened', key: `conversation:${index}` });
+    }
+    const windows = get(manager);
+    expect(windows.filter((window) => !window.minimized)).toHaveLength(6);
+    expect(manager.focusedTopVisibleKey()).toBe('conversation:5');
+    const latest = windows.find((window) => window.key === 'conversation:5')!;
+    expect(latest.rect.x).toBeGreaterThanOrEqual(area.x);
+    expect(latest.rect.y).toBeGreaterThanOrEqual(area.y);
+    expect(latest.rect.x + latest.rect.width).toBeLessThanOrEqual(area.x + area.width);
+    expect(latest.rect.y + latest.rect.height).toBeLessThanOrEqual(area.y + area.height);
+  });
+
+  it('never refuses to open: a full set drops its least recently used minimized window, never a guarded one', () => {
     const manager = new WorkspaceManager('desktop', safe);
     for (let index = 0; index < MAX_RETAINED_WORKSPACE_WINDOWS; index += 1) {
       expect(manager.open(input(String(index))).status).toBe('opened');
       manager.minimize(`conversation:${index}`);
     }
-    expect(get(manager)).toHaveLength(10);
-    expect(manager.open(input('overflow'))).toEqual({ status: 'capped', limit: 10 });
+    expect(get(manager)).toHaveLength(MAX_RETAINED_WORKSPACE_WINDOWS);
+    manager.registerCloseGuard('conversation:0', () => false);
+    expect(manager.open(input('overflow'))).toEqual({ status: 'opened', key: 'conversation:overflow' });
+    const keys = get(manager).map((window) => window.key);
+    expect(keys).toHaveLength(MAX_RETAINED_WORKSPACE_WINDOWS);
+    expect(keys).toContain('conversation:0');
+    expect(keys).not.toContain('conversation:1');
   });
 
-  it('caps restore by visible capacity without changing minimization', () => {
+  it('adds a window to a full set of shown windows rather than refusing', () => {
+    const manager = new WorkspaceManager('desktop', safe);
+    for (let index = 0; index < MAX_RETAINED_WORKSPACE_WINDOWS; index += 1) manager.open(input(String(index)));
+    expect(manager.open(input('overflow')).status).toBe('opened');
+    expect(get(manager)).toHaveLength(MAX_RETAINED_WORKSPACE_WINDOWS + 1);
+  });
+
+  it('shows about one window per 220 px, between 3 and 8', () => {
+    expect([1366, 1440, 1024, 768, 3000].map(visibleWindowLimit)).toEqual([6, 6, 4, 3, 8]);
+  });
+
+  it('minimizes the least recently used shown windows beyond the limit, sparing the front one and unsent work', async () => {
+    const manager = new WorkspaceManager('desktop', safe);
+    for (let index = 0; index < 8; index += 1) manager.open(input(String(index)));
+    manager.focus('conversation:0');
+    const holding = new Set(['conversation:1']);
+    await manager.limitVisible(6, async (window) => holding.has(window.key));
+    const shown = get(manager).filter((window) => !window.minimized).map((window) => window.key);
+    // 1 has gone longest unused but holds a draft; 2 and 3 give way, the front window 0 stays.
+    expect(shown.sort()).toEqual(['conversation:0', 'conversation:1', 'conversation:4', 'conversation:5', 'conversation:6', 'conversation:7']);
+    expect(get(manager)).toHaveLength(8);
+  });
+
+  it('leaves the shown windows alone when every candidate holds unsent work', async () => {
+    const manager = new WorkspaceManager('desktop', safe);
+    for (let index = 0; index < 4; index += 1) manager.open(input(String(index)));
+    await manager.limitVisible(2, async () => true);
+    expect(get(manager).filter((window) => !window.minimized)).toHaveLength(4);
+  });
+
+  it('limits nothing on a phone', async () => {
+    const manager = new WorkspaceManager('desktop', safe);
+    for (let index = 0; index < 4; index += 1) manager.open(input(String(index)));
+    manager.setDevice('phone');
+    await manager.limitVisible(2, async () => false);
+    expect(get(manager).filter((window) => !window.minimized)).toHaveLength(4);
+  });
+
+  it('restores a minimized window while five others are visible', () => {
     const manager = new WorkspaceManager('desktop', safe);
     manager.open(input('minimized'));
     manager.minimize('conversation:minimized');
     for (let index = 0; index < 5; index += 1) manager.open(input(`visible-${index}`));
 
-    expect(manager.restore('conversation:minimized')).toEqual({ status: 'capped', limit: 5 });
-    expect(get(manager).find((window) => window.key === 'conversation:minimized')?.minimized).toBe(true);
+    expect(manager.restore('conversation:minimized')).toEqual({ status: 'restored', key: 'conversation:minimized' });
+    expect(get(manager).filter((window) => !window.minimized)).toHaveLength(6);
+    expect(manager.focusedTopVisibleKey()).toBe('conversation:minimized');
   });
 
   it('keeps minimized windows mounted and preserves identity through restore', () => {
@@ -858,7 +970,7 @@ describe('WorkspaceManager', () => {
     expect(manager.showDashboard()).toEqual({ status: 'minimized', count: 3 });
     expect(manager.hasDashboardSnapshot()).toBe(true);
     expect(get(manager).every((window) => window.minimized)).toBe(true);
-    expect(manager.restoreDashboard()).toEqual({ status: 'restored', count: 3, capped: false, limit: 5 });
+    expect(manager.restoreDashboard()).toEqual({ status: 'restored', count: 3 });
     expect(manager.hasDashboardSnapshot()).toBe(false);
     expect(manager.snapshot().map((window) => ({
       key: window.key,
@@ -892,7 +1004,7 @@ describe('WorkspaceManager', () => {
 
     manager.showDashboard();
     expect(manager.hasDashboardSnapshot()).toBe(true);
-    expect(manager.restoreDashboard()).toEqual({ status: 'restored', count: 2, capped: false, limit: 5 });
+    expect(manager.restoreDashboard()).toEqual({ status: 'restored', count: 2 });
     expect(get(manager).find((window) => window.key === 'conversation:already-minimized')?.minimized).toBe(true);
 
     manager.showDashboard();
@@ -910,7 +1022,7 @@ describe('WorkspaceManager', () => {
     expect(get(manager).find((window) => window.key === 'conversation:b')).toBeUndefined();
   });
 
-  it('restores the focused snapshot window first when capacity decreases', () => {
+  it('restores every snapshot window and keeps the focused one on top after a device change', () => {
     const manager = new WorkspaceManager('desktop', safe);
     manager.open(input('a'));
     manager.open(input('b'));
@@ -919,7 +1031,7 @@ describe('WorkspaceManager', () => {
     manager.showDashboard();
     manager.setDevice('tablet');
 
-    expect(manager.restoreDashboard()).toEqual({ status: 'restored', count: 2, capped: true, limit: 2 });
+    expect(manager.restoreDashboard()).toEqual({ status: 'restored', count: 3 });
     expect(manager.focusedTopVisibleKey()).toBe('conversation:b');
   });
 
@@ -980,17 +1092,6 @@ describe('WorkspaceManager', () => {
       expect.objectContaining({ key: 'agent:agent-one' }),
       true,
     );
-  });
-
-  it('keeps the highest-z visible windows when hydration exceeds device capacity', () => {
-    const desktop = new WorkspaceManager('desktop', safe);
-    for (let index = 0; index < 5; index += 1) desktop.open(input(String(index)));
-    const tablet = new WorkspaceManager('tablet', safe);
-
-    tablet.hydrate(serializeWorkspaceWindows(desktop.snapshot()));
-
-    expect(get(tablet).filter((window) => !window.minimized).map((window) => window.key))
-      .toEqual(['conversation:3', 'conversation:4']);
   });
 
   it('invalidates agent windows through their resolved conversation', () => {

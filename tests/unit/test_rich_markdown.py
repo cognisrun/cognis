@@ -426,6 +426,31 @@ def test_canonical_markdown_preserves_unicode() -> None:
     assert "18 °C — stabilní ✓" in rendered
 
 
+def test_projection_keeps_the_text_of_inline_styling_tags_and_escapes_other_html() -> None:
+    chunks = _project(
+        {
+            "blocks": [
+                {
+                    "type": "markdown",
+                    "content": "**Ship it.**\n\n<small>3 to do</small> and <kbd>j</kbd><br>"
+                    "<span>x</span>\n\nWrite `<small>` or ``a <sub>`` or \\<u> for fine print, "
+                    "[a](<small>javascript:alert(1)</small>)\n\n~~~\n<kbd>k</kbd>\n~~~",
+                }
+            ]
+        },
+        limit=400,
+    )
+    rendered = "\n".join(chunks)
+
+    assert "**Ship it.**" in rendered
+    assert "3 to do and j  \n&lt;span>x&lt;/span>" in rendered
+    # Code and an escaped tag keep their tag (as the channel's escaped `<`); a link revealed
+    # by removing tags is still checked.
+    assert "`&lt;small>`" in rendered and "``a &lt;sub>``" in rendered
+    assert "\\&lt;u>" in rendered and "&lt;kbd>k&lt;/kbd>" in rendered
+    assert "javascript:" not in rendered
+
+
 def test_projection_rejects_unsafe_urls_and_escapes_markdown_labels_and_html() -> None:
     chunks = _project(
         {
@@ -1266,3 +1291,27 @@ def test_channel_chart_trend_marks_degraded_single_point_series_without_directio
     assert "up" not in rendered
     assert "down" not in rendered
     assert "| Label |" not in rendered
+
+
+def test_a_work_list_that_hides_when_empty_prints_nothing() -> None:
+    """Live work never reaches a copy, so its heading alone would be an empty section."""
+    payload = {
+        "type": "report",
+        "blocks": [
+            {"type": "markdown", "content": "Body"},
+            {"type": "work_list", "title": "Agents now", "hide_when_empty": True},
+            {"type": "work_list", "title": "Running here"},
+        ],
+    }
+    text = "\n".join(_project(payload))
+    assert "Agents now" not in text
+    assert "Running here" in text
+
+
+def test_a_filter_bar_says_in_a_copy_that_it_works_only_live() -> None:
+    payload = {
+        "type": "report",
+        "blocks": [{"type": "item_filter", "search_columns": ["title"]}],
+    }
+    text = "\n".join(_project(payload))
+    assert "Filters and search work only in the live document." in text

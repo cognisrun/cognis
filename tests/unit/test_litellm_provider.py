@@ -3704,9 +3704,16 @@ async def test_litellm_provider_does_not_infer_native_apply_patch_for_compatible
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_id",
-    ["gpt-5.5", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"],
+    [
+        "gpt-5.5",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6.2-cyber",
+    ],
 )
-async def test_litellm_provider_infers_native_apply_patch_for_direct_openai(
+async def test_litellm_provider_infers_capabilities_for_direct_openai_models(
     tmp_path: object,
     model_id: str,
 ) -> None:
@@ -3728,8 +3735,22 @@ async def test_litellm_provider_infers_native_apply_patch_for_direct_openai(
     model_info = await provider.get_model_info(model_id, provider_id="openai")
 
     assert model_info.supports_responses_api is True
-    assert model_info.supports_openai_apply_patch is True
-    if model_id in {"gpt-6.1-sol", "gpt-6.1-terra"}:
+    if model_id == "gpt-6.2-cyber":
+        assert model_info.context_window == 1_050_000
+        assert model_info.max_input_tokens == 922_000
+        assert model_info.max_context_window == 1_050_000
+        assert model_info.max_output_tokens == 128_000
+        assert model_info.supports_vision is False
+        assert model_info.supports_pdf_input is False
+        assert model_info.supports_file_input is False
+        assert model_info.supports_reasoning is True
+        assert model_info.reasoning_efforts == ["default"]
+        assert model_info.supports_tools is False
+        assert model_info.supports_tool_search is False
+        assert model_info.supports_openai_apply_patch is False
+        assert model_info.supports_streaming is False
+    elif model_id in {"gpt-6.1-sol", "gpt-6.1-terra"}:
+        assert model_info.supports_openai_apply_patch is True
         assert model_info.context_window == 1_050_000
         assert model_info.max_input_tokens == 922_000
         assert model_info.max_context_window == 1_050_000
@@ -3739,6 +3760,7 @@ async def test_litellm_provider_infers_native_apply_patch_for_direct_openai(
         assert model_info.supports_tool_search is True
         assert model_info.openai_apply_patch_tool_type == "freeform"
     elif model_id.startswith("gpt-6-"):
+        assert model_info.supports_openai_apply_patch is True
         assert model_info.context_window == 400_000
         assert model_info.max_input_tokens == 272_000
         assert model_info.max_context_window == 1_000_000
@@ -5245,6 +5267,250 @@ async def test_litellm_provider_generate_uses_responses_bridge_for_supported_mod
     ]
     assert captured["max_output_tokens"] == 123
     assert result["choices"][0]["message"]["content"] == "hello"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("location", ["controller", "executor"])
+async def test_gpt_62_cyber_responses_requests_select_daybreak_red(
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    location: str,
+) -> None:
+    engine, session_factory = await _session_factory(tmp_path)
+    async with session_factory() as session:
+        session.add(
+            LLMProvider(
+                provider_id="openai",
+                display_name="OpenAI",
+                location=location,
+                backend="litellm",
+                config={"preset": "openai", "default_model": "gpt-6.2-cyber"},
+                status="active",
+            )
+        )
+        await session.commit()
+
+    captured: dict[str, object] = {}
+
+    class _Response:
+        def model_dump(self) -> dict[str, object]:
+            return {
+                "status": "completed",
+                "output": [
+                    {"type": "message", "content": [{"type": "output_text", "text": "ready"}]}
+                ],
+                "usage": {"total_tokens": 1},
+            }
+
+    async def _fake_stream() -> object:
+        yield {"type": "response.output_text.delta", "delta": "ready"}
+        yield {
+            "type": "response.completed",
+            "response": {"status": "completed", "usage": {"total_tokens": 1}},
+        }
+
+    async def _fake_aresponses(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return _fake_stream() if kwargs.get("stream") is True else _Response()
+
+    monkeypatch.setenv("COGNIS_OPENAI_RESPONSES_MODE", "on")
+
+    if location == "executor":
+        from cognis.executor.inference import InferenceHandler
+        from cognis.providers.llm.inference_router import InferenceRouter
+
+        executor_inference = InferenceHandler()
+
+        class _Connection:
+            async def rpc_call(
+                self, method: str, params: dict[str, Any], timeout: float | None = None
+            ) -> dict[str, Any]:
+                # The real executor runner dispatches stream=False to generate().
+                del timeout
+                assert method == "llm.complete"
+                assert params["stream"] is False
+                return await executor_inference.generate(
+                    model=params["model"],
+                    messages=params["messages"],
+                    request_kwargs=params["request_kwargs"],
+                    backend=params["backend"],
+                )
+
+            async def llm_complete_stream(self, **_kwargs: object) -> Any:
+                raise AssertionError("GPT-6.2 Cyber must not use streamed executor inference")
+                yield {}
+
+        class _Executors:
+            async def list_active(self) -> list[SimpleNamespace]:
+                return [
+                    SimpleNamespace(
+                        executor_id="exec-1",
+                        metadata={},
+                        capabilities=SimpleNamespace(local_inference=True),
+                    )
+                ]
+
+            async def get_executor(self, _handle: SimpleNamespace) -> _Connection:
+                return _Connection()
+
+        async def _executor_aresponses(**kwargs: object) -> object:
+            captured.update(kwargs)
+            captured["model"] = str(kwargs["model"]).removeprefix("openai/")
+            return _fake_stream() if kwargs.get("stream") is True else _Response()
+
+        monkeypatch.setattr(
+            "cognis.executor.backends.litellm.litellm.aresponses", _executor_aresponses
+        )
+        provider = LiteLLMProvider(session_factory, inference_router=InferenceRouter(_Executors()))
+        monkeypatch.setattr(provider, "_should_route_to_executor", lambda *_args: True)
+    else:
+        provider = LiteLLMProvider(session_factory)
+        monkeypatch.setattr("cognis.providers.llm.litellm.litellm.aresponses", _fake_aresponses)
+
+    chunks: list[dict[str, object]] = []
+    if stream:
+        chunks = [
+            chunk
+            async for chunk in provider.stream_generate(
+                messages=[{"role": "user", "content": "Review this security patch."}],
+                model="gpt-6.2-cyber",
+            )
+        ]
+    else:
+        await provider.generate(
+            messages=[{"role": "user", "content": "Review this security patch."}],
+            model="gpt-6.2-cyber",
+        )
+
+    assert captured["model"] == "gpt-6.2-cyber"
+    assert captured["extra_body"] == {"access_programs": {"cyber": "daybreak_red"}}
+    assert captured["stream"] is False
+    if stream:
+        assert chunks[0]["choices"][0]["delta"]["content"] == "ready"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gpt_62_cyber_never_falls_back_to_chat_completions(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, session_factory = await _session_factory(tmp_path)
+    async with session_factory() as session:
+        session.add(
+            LLMProvider(
+                provider_id="openai",
+                display_name="OpenAI",
+                location="controller",
+                backend="litellm",
+                config={"preset": "openai", "default_model": "gpt-6.2-cyber"},
+                status="active",
+            )
+        )
+        await session.commit()
+
+    responses_calls = 0
+
+    class _EmptyResponse:
+        def model_dump(self) -> dict[str, object]:
+            return {"status": "completed", "output": [], "usage": {"total_tokens": 1}}
+
+    async def _fake_aresponses(**_kwargs: object) -> object:
+        nonlocal responses_calls
+        responses_calls += 1
+        return _EmptyResponse()
+
+    async def _forbidden_acompletion(**_kwargs: object) -> object:
+        raise AssertionError("GPT-6.2 Cyber must not use Chat Completions")
+
+    monkeypatch.setattr("cognis.providers.llm.litellm.litellm.aresponses", _fake_aresponses)
+    monkeypatch.setattr("cognis.providers.llm.litellm.litellm.acompletion", _forbidden_acompletion)
+    monkeypatch.setenv("COGNIS_OPENAI_RESPONSES_MODE", "off")
+    provider = LiteLLMProvider(session_factory)
+    messages = [{"role": "user", "content": "Classify this finding."}]
+
+    with pytest.raises(ValueError, match="only through the Responses API"):
+        await provider.generate(
+            messages=messages, model="gpt-6.2-cyber", cognis_llm_api="chat_completions"
+        )
+    with pytest.raises(litellm_provider_module.JSONModeGenerationError):
+        await provider.generate(
+            messages=messages,
+            model="gpt-6.2-cyber",
+            response_format={"type": "json_object"},
+        )
+    await provider.generate(messages=messages, model="gpt-6.2-cyber")
+    assert responses_calls == 2
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gpt_62_cyber_provider_test_and_failed_stream_use_responses_contract(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, session_factory = await _session_factory(tmp_path)
+    async with session_factory() as session:
+        session.add(
+            LLMProvider(
+                provider_id="openai",
+                display_name="OpenAI",
+                location="controller",
+                backend="litellm",
+                config={"preset": "openai", "default_model": "gpt-6.2-cyber"},
+                status="active",
+            )
+        )
+        await session.commit()
+
+    captured: list[dict[str, object]] = []
+    status = "completed"
+
+    class _Response:
+        def model_dump(self) -> dict[str, object]:
+            return {
+                "status": status,
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "hi"}]}],
+                "usage": {"total_tokens": 1},
+            }
+
+    async def _fake_aresponses(**kwargs: object) -> object:
+        captured.append(kwargs)
+        return _Response()
+
+    async def _forbidden_acompletion(**_kwargs: object) -> object:
+        raise AssertionError("GPT-6.2 Cyber must not use Chat Completions")
+
+    monkeypatch.setattr("cognis.providers.llm.litellm.litellm.aresponses", _fake_aresponses)
+    monkeypatch.setattr("cognis.providers.llm.litellm.litellm.acompletion", _forbidden_acompletion)
+    provider = LiteLLMProvider(session_factory)
+
+    result = await provider.test_provider("openai")
+    assert result["ok"] is True
+    assert captured[-1]["stream"] is False
+    assert captured[-1]["extra_body"] == {"access_programs": {"cyber": "daybreak_red"}}
+    assert "reasoning" not in captured[-1]
+
+    status = "failed"
+    assert (await provider.test_provider("openai"))["ok"] is False
+    with pytest.raises(litellm_provider_module.LLMStreamProviderError):
+        await provider.generate(
+            messages=[{"role": "user", "content": "Classify this finding."}],
+            model="gpt-6.2-cyber",
+            response_format={"type": "json_object"},
+        )
+    chunks = [
+        chunk
+        async for chunk in provider.stream_generate(
+            messages=[{"role": "user", "content": "Classify this finding."}],
+            model="gpt-6.2-cyber",
+        )
+    ]
+    assert len(chunks) == 1
+    assert chunks[0]["mid_stream_failure"] is True
+    assert chunks[0]["response_error"]["response_status"] == "failed"
+    assert "choices" not in chunks[0]
     await engine.dispose()
 
 

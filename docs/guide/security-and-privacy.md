@@ -105,6 +105,52 @@ Approvals are important for:
 - browser actions that submit forms or mutate remote state
 - skill or tool mutations
 
+### When to turn guardrails on
+
+Decide for each agent. Guardrails check what an agent is about to do, often with a
+model, so they add cost and waiting time to its work. They are worth it when someone
+other than you can influence what the agent does.
+
+**Turn them on** for an agent that:
+
+- deals with the outside world: writes to other people, answers in a channel, or
+  publishes and orders things for you
+- handles untrusted input: incoming mail, web pages, or issues and files from
+  strangers
+
+**You can usually leave them off** for:
+
+- a coding agent that works in your own repositories
+- an agent that has little contact with the outside, such as one that works only with
+  your own notes and data
+- an agent with its own executor, when nothing on that machine is private or hard to
+  replace
+
+When an agent fits both lists, keep guardrails on. A coding agent that picks up public
+issues reads untrusted input.
+
+With guardrails off, Cognis runs the agent's tool calls without asking you, including
+destructive ones. Only the tools you deny are refused, and the agent still needs your
+approval to change its own settings. Something else has to contain a mistake:
+
+- **Its own executor.** Use a container, a virtual machine or a separate computer,
+  connected as a WebSocket executor. Keep personal files and signed-in browser profiles
+  off it, and limit which networks it can reach. In-process and subprocess executors
+  run on the Cognis host and do not isolate the agent.
+- **Few tools.** Assign only what the job needs and set the rest to **Deny**. Tools set
+  to **Evaluate** run without a check.
+- **Narrow credentials.** Give it a token for one repository rather than your whole
+  account, without the right to push to the main branch or deploy.
+- **A way back.** Keep its work in version control, keep backups, and review changes
+  before they are merged or released.
+
+An executor of its own limits the damage on that machine. It does not limit what the
+agent can do elsewhere with its credentials, MCP servers and network access. If you
+cannot limit those, turn guardrails on.
+
+Session events and the tool audit are recorded either way, so you can see afterwards
+what the agent did.
+
 ### Guardrails, analytics, and cost
 
 The agent's guardrails backend and **Session analytics** toggle are independent:
@@ -142,19 +188,35 @@ conversation titles use `auxiliary_generation` separately; agent inference,
 other auxiliary jobs, and optional vector-search embeddings can also have costs.
 Do not interpret this combination as zero total inference or infrastructure cost.
 
-Keep both controls on as the usual baseline for personal assistants and
-autonomous/public-facing agents exposed to untrusted inputs. For isolated coding
-agents, analytics can be off, and None may be appropriate when isolation and
-scoped capabilities adequately contain the risk. Trusted lower-risk automation
-can keep guardrails on while choosing analytics independently. Delegation inherits
+Choose guardrails by what the agent deals with (see "When to turn guardrails on" above), and
+analytics separately: turn them on for an agent whose behavior you want to review over
+time. Delegation inherits
 the parent's effective configuration; managed conversations use the target's
-configuration even for a same-agent target. Defaults remain unchanged, and Cognis
-does not automatically toggle existing agents.
+configuration even for a same-agent target. Cognis does not automatically toggle
+existing agents.
 
-**None is not an authorization bypass.** Explicit mandatory Cognis constraints
-and mandatory evaluation remain in force. Calling Intaris directly, including
-`evaluate`, does not grant tool access or override Cognis authorization, ownership,
-or approval requirements.
+**None is not an authorization bypass.** Tools you deny, access checks and ownership
+stay in force. Calling Intaris directly, including `evaluate`, does not grant tool
+access or override Cognis authorization, ownership, or approval requirements.
+
+#### Without session analytics
+
+New agents start with guardrails on and session analytics off. Existing agents keep
+their setting, and an agent stored without a value keeps analytics on.
+
+Without analytics, an agent's new sessions have:
+
+- no Intaris summary in the session details, and nothing for conversation search to
+  match in summaries; search by intention and reasoning still works
+- no assessment of a finished stretch of work, so no warning about a session that
+  drifted from its task
+- no behavior profile across sessions, so a slow pattern that looks harmless in each
+  single session is not reported, and the reviewer of risky actions does not see
+  earlier warnings about the agent
+
+Guardrail checks, approvals, session history, the tool audit, chat titles and context
+compaction do not depend on analytics. If you turn analytics on later, sessions that
+ran without it may stay without a summary.
 
 ## Channel pairing
 

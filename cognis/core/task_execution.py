@@ -18,6 +18,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cognis import json_codec as json
+from cognis.core import work_slots
 from cognis.core.followups import (
     LLM_CYCLE_CEILING_CONTINUATION_REASON,
     TOOL_CALL_CEILING_CONTINUATION_REASON,
@@ -213,6 +214,7 @@ class TaskExecutionStore:
                     Task.status == "ready",
                     Task.queue_name == queue_name,
                     sa.or_(Task.scheduled_for.is_(None), Task.scheduled_for <= now),
+                    work_slots.runnable(),
                 )
                 .order_by(Task.priority.desc(), Task.created_at.asc())
                 .limit(1)
@@ -220,7 +222,7 @@ class TaskExecutionStore:
             if session.bind is not None and session.bind.dialect.name == "postgresql":
                 candidate_stmt = candidate_stmt.with_for_update(skip_locked=True)
             task = (await session.execute(candidate_stmt)).scalar_one_or_none()
-            if task is None:
+            if task is None or not await work_slots.may_start(session, task.task_id):
                 await session.rollback()
                 return None
             claim_owner_id = f"{self.owner_id}:task:{task.task_id}:{uuid.uuid4().hex}"
@@ -295,7 +297,10 @@ class TaskExecutionStore:
             if session.bind is not None and session.bind.dialect.name == "postgresql":
                 stmt = stmt.with_for_update(skip_locked=True)
             task = (await session.execute(stmt)).scalar_one_or_none()
-            if task is None:
+            if task is None or (
+                task.status == "paused" and not await work_slots.may_start(session, task.task_id)
+            ):
+                # A resumed slotted task waits while its slot is full (core/work_slots.py).
                 await session.rollback()
                 return None
             claim_owner_id = f"{self.owner_id}:task:{task.task_id}:{uuid.uuid4().hex}"
@@ -699,8 +704,13 @@ class TaskExecutionFence:
         turn_id: str | None,
         dispatch_state: str,
         executor_retry_attempt: int = 0,
+        credential_owner_email: str | None = None,
     ) -> None:
-        """Commit dispatch identity or proven non-delivery within the current call scope."""
+        """Commit dispatch identity or proven non-delivery within the current call scope.
+
+        A ``dispatching`` binding also records whose credentials the attempt was
+        sent under, so settling its receipt later never uses a later scope.
+        """
         async with self._claim_lock, self.store._session_factory() as db:
             await self.assert_current(db)
             task = await db.get(Task, self.claim.task_id, with_for_update=True)
@@ -723,6 +733,12 @@ class TaskExecutionFence:
                 executor_instance_id=executor_instance_id,
                 dispatch_state=dispatch_state,
             )
+            if dispatch_state == "dispatching":
+                # Each attempt records its own owner; none never inherits one.
+                if credential_owner_email is None:
+                    descriptor.pop("credential_owner_email", None)
+                else:
+                    descriptor["credential_owner_email"] = credential_owner_email
             if executor_retry_attempt:
                 descriptor["executor_retry_attempt"] = executor_retry_attempt
             if descriptor.get("reserved_executor_attempt") == executor_retry_attempt:
@@ -774,6 +790,7 @@ class TaskExecutionFence:
         session_id: str,
         turn_id: str | None,
         call_id: str,
+        starts_unbound_dispatch: bool = False,
     ) -> int:
         """Reserve a fresh admission attempt for a replay that reconciliation allowed.
 
@@ -781,6 +798,10 @@ class TaskExecutionFence:
         The attempt is committed before admission: a crash after Intaris admits it
         can never reuse it, and the next replay must reconcile again. Descriptors
         written before this field existed may already have admitted attempt 0.
+
+        ``starts_unbound_dispatch`` marks a replay that may take effect without
+        another descriptor write. The proof that the earlier attempt never ran
+        ends with this commit, so an interrupted replay is an unknown outcome.
         """
         async with self._claim_lock, self.store._session_factory() as db:
             await self.assert_current(db)
@@ -796,6 +817,11 @@ class TaskExecutionFence:
                 raise StaleTaskExecutionOwner("Missing durable task dispatch descriptor")
             attempt = int(descriptor.get("admission_attempt", 0)) + 1
             descriptor["admission_attempt"] = attempt
+            if starts_unbound_dispatch:
+                # An earlier attempt may have used a transport with a send fence.
+                descriptor.pop("send_fence", None)
+                if descriptor.get("dispatch_state") == "not_sent":
+                    descriptor["dispatch_state"] = "pending"
             batches[key] = {**batch, "tool_calls": calls}
             task.result_data = {**data, "execution_recovery": batches}
             await db.commit()
@@ -1095,6 +1121,28 @@ class TaskExecutionFence:
             if cursor is None:
                 return False
         return False
+
+    async def interrupted_by_controller(self) -> bool:
+        """Whether this run ends only because its controller stops or lost the task.
+
+        The same attempt then continues elsewhere, so work it waits for must go on.
+        A person's cancellation, a pause, a revision and a step timeout are not
+        such an interruption.
+        """
+        if not self.cancel_event.is_set():
+            return False
+        try:
+            async with self.store._session_factory() as db:
+                task = await db.get(Task, self.claim.task_id)
+        except Exception:
+            # Unknown state cannot authorize stopping work; an explicit
+            # cancellation stops the task's work through the queue as well.
+            return True
+        return (
+            task is not None
+            and task.attempt_number == self.claim.attempt_number
+            and task.status in {"running", "ready"}
+        )
 
     async def cancel_child_if_requested(
         self, session_id: str, *, explicit_cancel: bool = False

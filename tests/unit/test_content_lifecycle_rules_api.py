@@ -254,8 +254,7 @@ async def test_invalid_rules_and_viewers_are_refused_with_a_reason(api):
 
 
 async def _tool(api, arguments: dict[str, Any], *, turn: str = "turn_1", user: str = OWNER) -> Any:
-    # Called past the router, as after an Intaris approval of a write (the router records
-    # it); test_instance_rules_change_only_after_an_intaris_decision covers the router.
+    # Called past the router, as after its approval of a write.
     return await handle_artifact_tool(
         ARTIFACT_LIFECYCLE_RULE_TOOL.name,
         arguments,
@@ -268,7 +267,6 @@ async def _tool(api, arguments: dict[str, Any], *, turn: str = "turn_1", user: s
             "agent_id": AGENT,
             "session_id": "sess_1",
             "turn_id": turn,
-            "intaris_decided": True,
         },
         content_tools=api.tools,
     )
@@ -591,41 +589,16 @@ async def test_intaris_decides_rule_writes_but_not_reads(api, decision):
         assert rules == []
 
 
-async def test_instance_rules_change_only_after_an_intaris_decision(api):
+async def test_an_admins_agent_without_guardrails_changes_instance_rules(api):
     await _role(api, MANAGER, "admin")
     instance = draft(level="instance", mode="default")
-    # An admin's agent with guardrails off is approved without Intaris: refused here.
     call, guardrails = _routed(api, "approve", user=MANAGER, guardrails_backend="none")
-    assert not (await call({"action": "preview", "rule": instance})).is_error
-    refused = await call({"action": "create", "rule": instance})
-    assert (refused.is_error, refused.metadata.get("error")) == (True, "evaluation_required"), (
-        refused.output
-    )
-    saved = await _create(api.client, instance, ADMIN)
-    for arguments in (
-        {
-            "action": "update",
-            "rule_id": saved["rule_id"],
-            "rule": {**instance, "name": "Renamed"},
-            "expected_revision": 1,
-        },
-        {"action": "delete", "rule_id": saved["rule_id"], "expected_revision": 1},
-        {"action": "reorder", "level": "instance", "rule_ids": [saved["rule_id"]]},
-    ):
-        result = await call(arguments)
-        assert result.metadata.get("error") == "evaluation_required", result.output
-    guardrails.evaluate.assert_not_awaited()
-    listed = await api.client.get("/api/v1/content-lifecycle/rules?level=instance", headers=ADMIN)
-    assert [(rule["rule_id"], rule["revision"]) for rule in listed.json()] == [
-        (saved["rule_id"], 1)
-    ]
-
-    # With Intaris deciding, the same admin's agent changes instance rules.
-    call, guardrails = _routed(api, "approve", user=MANAGER)
     await call({"action": "preview", "rule": instance})
     created = await call({"action": "create", "rule": instance})
     assert not created.is_error, created.output
-    guardrails.evaluate.assert_awaited_once()
+    guardrails.evaluate.assert_not_awaited()
+    listed = await api.client.get("/api/v1/content-lifecycle/rules?level=instance", headers=ADMIN)
+    assert [rule["name"] for rule in listed.json()] == [instance["name"]]
 
 
 def test_the_rule_tool_is_classified_and_shaped_from_the_service_model() -> None:

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { PublicFeedbackClient, type PublicFeedbackExchange } from './public-api';
+import { richMediaDisplayUrl } from '$lib/rich-deliverable';
 
 const exchange: PublicFeedbackExchange = {
   share_id: 'share-guest-review', capability: 'bounded-share-capability', expires_at: '2099-01-01T00:00:00Z',
@@ -26,6 +27,17 @@ describe('public feedback capability transport', () => {
     expect(fetcher.mock.calls[1][0]).toBe('/api/v1/public/feedback/events');
     expect(new Headers(fetcher.mock.calls[1][1]?.headers).get('X-Cognis-Feedback-Capability')).toBe(exchange.capability);
     stop(); client.close();
+  });
+  it('gives document images a capability URL that the media route can size', async () => {
+    const client = new PublicFeedbackClient(vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(exchange)));
+    const key = `media_${'b'.repeat(24)}`;
+    expect(client.mediaUrl(key)).toBe('');
+    await client.open('share-review-token');
+    const url = `/api/v1/public/feedback/media/${key}?capability=bounded-share-capability`;
+    expect(client.mediaUrl(key)).toBe(url);
+    expect(richMediaDisplayUrl(url, 320)).toBe(`${url}&w=320`);
+    client.close();
+    expect(client.mediaUrl(key)).toBe('');
   });
   it('attaches verified explicit bearer identity without sending cookies to public routes', async () => {
     const fetcher = vi.fn<typeof fetch>()

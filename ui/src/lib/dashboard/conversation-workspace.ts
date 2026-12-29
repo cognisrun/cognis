@@ -1,10 +1,11 @@
 import { get, writable } from 'svelte/store';
 import type { Conversation } from '$lib/types/api';
-import { workspaceCapacityReason, workspaceOpenFailure, workspaceOpenErrorReason } from './workspace-open-result';
+import { isAgentMainChat } from './dock';
+import { workspaceOpenFailure, workspaceOpenErrorReason } from './workspace-open-result';
 import {
-  WorkspaceManager, parseWorkspaceWindows, serializeWorkspaceWindows, newWorkspaceWindow, workspaceWindowAtRest,
+  WorkspaceManager, parseWorkspaceWindows, serializeWorkspaceWindows, newWorkspaceWindow, workspaceWindowAtRest, workspaceKey,
   dashboardWorkspaceStorageKey, MAX_RETAINED_WORKSPACE_WINDOWS, DEFAULT_WORKSPACE_CONTENT_WIDTHS,
-  type WorkspaceWindowState, type WorkspaceWindowInput, type WorkspaceOpenResult,
+  type WorkspaceAdmission, type WorkspaceWindowState, type WorkspaceWindowInput, type WorkspaceOpenResult,
 } from './workspace';
 
 /**
@@ -24,9 +25,14 @@ export interface ConversationWorkspaceState {
 }
 
 export type WorkspaceIntent =
-  | { type: 'pin'; conversationId: string; select: boolean; replaceKey?: string }
+  | {
+    type: 'pin'; conversationId: string; select: boolean; replaceKey?: string; admission?: WorkspaceAdmission;
+    /** What the chat shows until its own read succeeds: an open chat joins even while the network fails. */
+    fallback?: WorkspaceWindowInput;
+  }
+  | { type: 'adopt'; input: WorkspaceWindowInput }
   | { type: 'unpin'; key: string }
-  | { type: 'open-agent'; agentId: string; title: string; projectId: string | null }
+  | { type: 'open-agent'; agentId: string; title: string; projectId: string | null; admission?: WorkspaceAdmission }
   | { type: 'resolve'; key: string; conversationId: string }
   | { type: 'migrate'; key: string; projectId: string | null };
 export interface WorkspaceResult { ok: boolean; key?: string; reason?: string }
@@ -103,21 +109,48 @@ export class ConversationWorkspace {
           && retainedConversationId(item.window) === intent.conversationId);
         if (retained) return { ok: true, key: retained.window.key };
       }
-      const conversation = await resolve(intent.conversationId);
+      let conversation: Conversation | null = null;
+      try {
+        conversation = await resolve(intent.conversationId);
+      } catch (error) {
+        if (intent.type !== 'pin' || !intent.fallback) throw error;
+      }
       if (scope !== this.scope || owner !== this.snapshot().owner) return { ok: false, reason: 'scope-changed' };
-      if (intent.type === 'resolve') return this.resolveAgentNow(intent.key, conversation);
+      if (intent.type === 'resolve') return this.resolveAgentNow(intent.key, conversation!);
       return this.retainNow(intent, conversation);
     }
     switch (intent.type) {
+      case 'adopt': {
+        const { input } = intent;
+        const key = workspaceKey(input.kind, input.entityId);
+        const entries = this.snapshot().entries;
+        const existing = entries.find((entry) => entry.window.key === key
+          || (input.kind === 'conversation' && retainedConversationId(entry.window) === input.entityId));
+        if (existing) {
+          // What the shared list knows that this device did not (a chat read that failed here) fills in.
+          const known = { mainChat: existing.window.mainChat || input.mainChat, agentId: existing.window.agentId ?? input.agentId ?? null };
+          if (known.mainChat !== existing.window.mainChat || known.agentId !== (existing.window.agentId ?? null)) {
+            this.publish(entries.map((entry) => entry === existing ? { ...entry, window: { ...entry.window, ...known } } : entry));
+          }
+          return { ok: true, key: existing.window.key };
+        }
+        // The shared list holds the cap itself; an arrival it has room for but this device has not stays out.
+        if (entries.length >= MAX_RETAINED_WORKSPACE_WINDOWS) return { ok: false, reason: 'full' };
+        const window = { ...newWorkspaceWindow(input, unplaced, 1, 1), minimized: true };
+        this.publish([...entries, { window, projectId: null, layouts: {} }]);
+        return { ok: true, key };
+      }
       case 'unpin': this.unpinNow(intent.key); break;
       case 'migrate': this.migrateNow(intent.key, intent.projectId); break;
       case 'open-agent': {
         const key = `agent:${intent.agentId}`;
         if (this.snapshot().entries.some((entry) => entry.window.key === key)) return { ok: true, key };
-        if (this.snapshot().entries.length >= MAX_RETAINED_WORKSPACE_WINDOWS) return { ok: false, reason: workspaceCapacityReason.retained };
+        if (intent.admission && !intent.admission.current()) return { ok: false, reason: 'superseded' };
+        const evict = this.roomFor(intent.admission);
         const window = newWorkspaceWindow({ kind: 'agent', entityId: intent.agentId, title: intent.title,
           canonicalHref: `/chat/new?agent=${encodeURIComponent(intent.agentId)}` }, unplaced, 1, 1);
-        this.publish([...this.snapshot().entries, { window, projectId: intent.projectId, layouts: {} }]);
+        this.publish([...this.snapshot().entries.filter((entry) => entry.window.key !== evict),
+          { window, projectId: intent.projectId, layouts: {} }]);
         return { ok: true, key };
       }
     }
@@ -130,16 +163,30 @@ export class ConversationWorkspace {
     };
     return this.execute(intent, async () => conversation);
   }
-  private retainNow(intent: Extract<WorkspaceIntent, { type: 'pin' }>, conversation: Conversation): WorkspaceResult {
-    if (!this.snapshot().owner || conversation.conversation_id !== intent.conversationId) return { ok: false, reason: 'scope-changed' };
+  /**
+   * The kept chat that gives up its place for one more: null when there is room or nothing makes room (the chat is
+   * added all the same; opening never fails for a full set). The caller publishes its removal together with the add.
+   */
+  private roomFor(admission: WorkspaceAdmission | undefined): string | null {
+    const entries = this.snapshot().entries;
+    if (entries.length < MAX_RETAINED_WORKSPACE_WINDOWS) return null;
+    const room = admission?.makeRoom(entries.map((entry) => entry.window)) ?? null;
+    return room && entries.some((entry) => entry.window.key === room) ? room : null;
+  }
+  private retainNow(intent: Extract<WorkspaceIntent, { type: 'pin' }>, conversation: Conversation | null): WorkspaceResult {
+    if (!this.snapshot().owner || (conversation && conversation.conversation_id !== intent.conversationId)) return { ok: false, reason: 'scope-changed' };
     // Validate capacity before replacing anything. The owner serializes the whole operation.
     const entries = this.snapshot().entries;
     const replace = entries.find((entry) => entry.window.key === intent.replaceKey);
-    if (!entries.some((entry) => retainedConversationId(entry.window) === conversation.conversation_id)
-        && entries.length >= MAX_RETAINED_WORKSPACE_WINDOWS && !replace) return { ok: false, reason: workspaceCapacityReason.retained };
+    const added = !entries.some((entry) => retainedConversationId(entry.window) === intent.conversationId);
+    // A page that asked to be added after its navigation was superseded adds nothing and makes no room.
+    if (added && intent.admission && !intent.admission.current()) return { ok: false, reason: 'superseded' };
+    const evict = added && !replace ? this.roomFor(intent.admission) : null;
     if (replace) this.unpinNow(replace.window.key);
-    if (!this.pinNow(conversation)) return { ok: false, reason: workspaceCapacityReason.retained };
-    const key = this.snapshot().entries.find((entry) => retainedConversationId(entry.window) === conversation.conversation_id)?.window.key;
+    if (conversation ? !this.pinNow(conversation, evict) : !this.pinWindowNow(intent.fallback!, evict)) {
+      return { ok: false, reason: 'scope-changed' };
+    }
+    const key = this.snapshot().entries.find((entry) => retainedConversationId(entry.window) === intent.conversationId)?.window.key;
     return { ok: !!key, key };
   }
   private store = writable<ConversationWorkspaceState>({ entries: [], owner: null });
@@ -232,11 +279,11 @@ export class ConversationWorkspace {
   }
 
   async pin(conversation: Conversation): Promise<boolean> { return (await this.pinAndSelect(conversation, false)).ok; }
-  private pinNow(conversation: Conversation): boolean {
+  /** `evict` leaves the set in the same publish as the chat joins it. */
+  private pinNow(conversation: Conversation, evict: string | null = null): boolean {
     if (!this.snapshot().owner) return false;
-    const entries = this.snapshot().entries;
+    const entries = this.snapshot().entries.filter((entry) => entry.window.key !== evict);
     const existing = entries.find((entry) => retainedConversationId(entry.window) === conversation.conversation_id);
-    if (!existing && entries.length >= MAX_RETAINED_WORKSPACE_WINDOWS) return false;
     if (!existing) {
       const window = newWorkspaceWindow({
         kind: 'conversation', entityId: conversation.conversation_id,
@@ -246,6 +293,14 @@ export class ConversationWorkspace {
       this.publish([...entries, { window, projectId: conversation.project_id ?? null, layouts: {} }]);
     }
     this.updateConversation(conversation);
+    return true;
+  }
+
+  /** A chat whose own read failed joins with what its opener knew; its read later fills in the rest. */
+  private pinWindowNow(input: WorkspaceWindowInput, evict: string | null): boolean {
+    const entries = this.snapshot().entries.filter((entry) => entry.window.key !== evict);
+    if (entries.some((entry) => retainedConversationId(entry.window) === input.entityId)) return true;
+    this.publish([...entries, { window: newWorkspaceWindow(input, unplaced, 1, 1), projectId: null, layouts: {} }]);
     return true;
   }
 
@@ -260,11 +315,13 @@ export class ConversationWorkspace {
     const next = entries.map((entry) => {
       if (retainedConversationId(entry.window) !== conversation.conversation_id) return entry;
       const title = conversation.title || entry.window.title;
+      const mainChat = isAgentMainChat(conversation) || undefined;
       if (entry.projectId === (conversation.project_id ?? null) && entry.window.title === title
-        && entry.window.agentId === conversation.agent_id && entry.window.status === conversation.status) return entry;
+        && entry.window.agentId === conversation.agent_id && entry.window.status === conversation.status
+        && entry.window.mainChat === mainChat) return entry;
       changed = true;
       return { ...entry, projectId: conversation.project_id ?? null, window: {
-        ...entry.window, title, agentId: conversation.agent_id, status: conversation.status,
+        ...entry.window, title, agentId: conversation.agent_id, status: conversation.status, mainChat,
       } };
     });
     if (changed) this.publish(next);
@@ -290,6 +347,24 @@ export class ConversationWorkspace {
     return { ok: true, key: existing?.window.key ?? key };
   }
 
+  /**
+   * With the kept chats full, an admission that drops the least recently used minimized chat, never one that holds a
+   * draft or a queued send. Nothing to drop adds the chat all the same.
+   */
+  private async roomWithoutUnsentWork(manager: WorkspaceManager): Promise<WorkspaceAdmission | undefined> {
+    if (this.snapshot().entries.length < MAX_RETAINED_WORKSPACE_WINDOWS) return undefined;
+    const { conversationHoldsUnsentWork } = await import('$lib/chat-v2/unsent-work');
+    const kept = new Set(this.snapshot().entries.map((entry) => entry.window.key));
+    const minimized = manager.snapshot().filter((window) => window.minimized && kept.has(window.key))
+      .sort((a, b) => a.zOrder - b.zOrder);
+    for (const window of minimized) {
+      const id = retainedConversationId(window);
+      if (id && await conversationHoldsUnsentWork(id)) continue;
+      return { current: () => true, makeRoom: () => window.key };
+    }
+    return undefined;
+  }
+
   /** Closing a filtered projection never removes another project's retained chat. */
   bind(manager: WorkspaceManager, projectId: string | null, legacyKey: string): () => void {
     void this.migrate(legacyKey, projectId);
@@ -301,25 +376,24 @@ export class ConversationWorkspace {
     const pending = new Map<string, Promise<WorkspaceOpenResult>>();
     const project = scopeKey(projectId);
     const matches = (entry: RetainedConversation) => !projectId || entry.projectId === projectId;
-    const open = async (input: WorkspaceWindowInput): Promise<WorkspaceOpenResult> => {
+    const open = async (input: WorkspaceWindowInput, admission?: WorkspaceAdmission): Promise<WorkspaceOpenResult> => {
       const scope = this.scope;
       const existing = manager.snapshot().some((window) => input.kind === 'conversation'
         ? retainedConversationId(window) === input.entityId : window.key === `agent:${input.entityId}`);
       try {
+        const room = admission ?? await this.roomWithoutUnsentWork(manager);
         const result = await this.execute(input.kind === 'agent'
-          ? { type: 'open-agent', agentId: input.entityId, title: input.title, projectId }
-          : { type: 'pin', conversationId: input.entityId, select: true });
+          ? { type: 'open-agent', agentId: input.entityId, title: input.title, projectId, admission: room }
+          : { type: 'pin', conversationId: input.entityId, select: true, admission: room, fallback: input });
         if (!live() || scope !== this.scope) return { status: 'failed', reason: 'scope-changed' };
+        if (admission && !admission.current()) return { status: 'failed', reason: 'superseded' };
         if (!result.ok) return workspaceOpenFailure(result.reason ?? 'open-failed');
         if (!result.key) return { status: 'failed', reason: 'missing-key' };
         const projected = manager.snapshot().find((window) => window.key === result.key
           && (input.kind === 'conversation' ? retainedConversationId(window) === input.entityId
             : window.kind === 'agent' && window.entityId === input.entityId));
         if (!projected) return { status: 'failed', reason: 'not-projected' };
-        if (projected.minimized) {
-          const restored = manager.restore(result.key);
-          if (restored.status === 'capped') return { ...restored, scope: 'visible' };
-        }
+        if (projected.minimized) manager.restore(result.key);
         manager.focus(result.key);
         return { status: existing ? 'focused' : 'opened', key: result.key };
       } catch (error) {
@@ -327,7 +401,9 @@ export class ConversationWorkspace {
       }
     };
     manager.setMembershipActions({
-      open: (input) => {
+      open: (input, admission) => {
+        // A page's admission is its own navigation's: it never joins another request for the same chat.
+        if (admission) return open(input, admission);
         const id = `${this.scope}:${input.kind}:${input.entityId}`;
         const current = pending.get(id);
         if (current) return current;
@@ -337,6 +413,7 @@ export class ConversationWorkspace {
       },
       close: async (key) => { await this.execute({ type: 'unpin', key }); },
       resolve: async (key, conversationId) => { await this.execute({ type: 'resolve', key, conversationId }); },
+      adopt: async (input) => { await this.execute({ type: 'adopt', input }); },
     });
     const apply = () => {
       if (applying || !live()) return;

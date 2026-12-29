@@ -98,7 +98,6 @@ async def test_guardrail_create_update_roundtrip_and_validation(deps: Any) -> No
     assert {key: actual[key] for key in settings} == settings
     assert actual["analytics_enabled"] is False
     for patch in (
-        {"guardrails_backend": "none"},
         {"intaris_evaluation": "unsupported"},
         {"approval_mode": "unsupported"},
     ):

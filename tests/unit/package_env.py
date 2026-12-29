@@ -117,7 +117,8 @@ async def package_env(tmp_path: Path, backend: str = "sqlite") -> AsyncIterator[
                 signing_secret=uuid.uuid4().hex,
             )
         )
-        factory.configure(info={"rich_data_service": RichDataService(factory, store, runtime)})
+        rich_data = RichDataService(factory, store, runtime)
+        factory.configure(info={"rich_data_service": rich_data})
         conversations = {}
         async with factory() as db:
             await create_user(db, OWNER, "Alice", "!")
@@ -141,6 +142,7 @@ async def package_env(tmp_path: Path, backend: str = "sqlite") -> AsyncIterator[
             yield PackageEnv(engine, factory, store, runtime, conversations, official_store)
         finally:
             await official_store.aclose()
+            await rich_data.close()
     finally:
         await runtime.close()
         await engine.dispose()

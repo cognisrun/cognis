@@ -363,13 +363,6 @@ class AppContactService:
                         attachment=attachment,
                         artifact=artifact,
                         owner_email=sender_email,
-                        # The route check above bound this channel to its participant.
-                        channel_participant=(
-                            recipient_email
-                            if binding is not None
-                            and outbox.source_type == MANAGED_CHANNEL_FINAL_SOURCE
-                            else None
-                        ),
                     ):
                         raise ValueError("App attachment is no longer available")
                 # Refusal is possible only before the projection exists: from then on a

@@ -1,6 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
+import { get } from 'svelte/store';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { closeMiniChat, miniChatRequest } from '$lib/chat/mini-chat';
 import { SideThreadStore } from './store.svelte';
-import type { SideThread, SideThreadDeltaEvent } from './types';
+import type { SideThread } from './types';
 
 function thread(overrides: Partial<SideThread> = {}): SideThread {
   return {
@@ -27,14 +29,12 @@ function harness(listed: SideThread[] = []) {
     state: { subscribe: (fn: typeof status) => { status = fn; fn({ status: 'connected' }); return () => {}; } },
   };
   const store = new SideThreadStore(api, realtime);
-  return { store, api, emit: (event: { type: string; thread?: SideThread } | SideThreadDeltaEvent) => listener(event), connection: (s: string) => status({ status: s }) };
+  return { store, api, emit: (event: { type: string; thread?: SideThread }) => listener(event), connection: (s: string) => status({ status: s }) };
 }
 
-const delta = (seq: number, text: string, over: Partial<SideThreadDeltaEvent> = {}): SideThreadDeltaEvent => ({
-  type: 'side_thread_delta', thread_id: 't1', conversation_id: 'c1', turn_id: 'turn-1', cycle: 0, text, seq, ...over,
-});
-
 describe('SideThreadStore', () => {
+  afterEach(() => closeMiniChat());
+
   it('loads the caller threads and groups them by anchor item and kind', async () => {
     const { store } = harness([explain('e1', 'm1'), explain('e2', 'm2'), thread()]);
     store.bind('c1', true);
@@ -63,15 +63,6 @@ describe('SideThreadStore', () => {
     expect(store.threads.t1.question).toBe('Edited?');
   });
 
-  it('counts every update event of a thread, including ones with an unchanged updated_at', () => {
-    const { store, emit } = harness();
-    store.bind('c1', true);
-    emit({ type: 'side_thread_updated', thread: thread() });
-    emit({ type: 'side_thread_updated', thread: thread() });
-    emit({ type: 'side_thread_updated', thread: thread({ conversation_id: 'other' }) });
-    expect(store.updateTicks.t1).toBe(2);
-  });
-
   it('drops updates for another conversation and clears state when the conversation changes', async () => {
     const { store, emit } = harness();
     store.bind('c1', true);
@@ -91,116 +82,25 @@ describe('SideThreadStore', () => {
     await vi.waitFor(() => expect(api.listSideThreads).toHaveBeenCalledTimes(2));
   });
 
-  it('creates an Explain thread and opens its panel', async () => {
+  it('creates an Explain thread and opens it in the mini chat with the quote', async () => {
     const { store, api } = harness();
     store.bind('c1', true);
     await store.createExplain({ anchor: explain('x', 'm1').anchor!, quote: 'quote' });
     expect(api.createSideThread).toHaveBeenCalledWith('c1', expect.objectContaining({ kind: 'explain', quote: 'quote' }));
-    expect(store.openPanelId).toBe('new');
-    expect(store.quotes.new).toBe('quote');
+    expect(get(miniChatRequest)).toMatchObject({ conversationId: 'c1', sideThreadId: 'new', title: 'Explanation', context: 'quote' });
     expect(store.explainFor('m1')).toHaveLength(1);
+  });
+
+  it('opens a /btw question in the mini chat with its question', () => {
+    const { store } = harness();
+    store.bind('c1', true);
+    store.startBtw(thread({ question: 'Why Postgres?' }));
+    expect(get(miniChatRequest)).toMatchObject({ conversationId: 'c1', sideThreadId: 't1', title: 'Side question', context: 'Why Postgres?' });
   });
 
   it('is disabled where side threads may not be started', () => {
     const { store } = harness();
     store.bind('c1', false);
     expect(store.enabled).toBe(false);
-  });
-
-  describe('streamed answer text', () => {
-    it('replaces the text of a cycle and ignores deltas at or below the last seen seq', () => {
-      const { store, emit } = harness();
-      store.bind('c1', true);
-      emit(delta(1, 'Post'));
-      emit(delta(2, 'Postgres has'));
-      emit(delta(2, 'duplicate seq'));
-      emit(delta(1, 'late and stale'));
-      expect(store.liveText('t1')?.text).toBe('Postgres has');
-      expect(store.live.t1).toHaveLength(1);
-      emit(delta(5, 'Postgres has JSONB'));
-      expect(store.liveText('t1')?.text).toBe('Postgres has JSONB');
-    });
-
-    it('keeps each thread apart and drops deltas of other conversations', () => {
-      const { store, emit } = harness();
-      store.bind('c1', true);
-      emit(delta(1, 'first thread'));
-      emit(delta(1, 'second thread', { thread_id: 't2' }));
-      emit(delta(9, 'elsewhere', { conversation_id: 'other' }));
-      expect(store.liveText('t1')?.text).toBe('first thread');
-      expect(store.liveText('t2')?.text).toBe('second thread');
-      store.bind('c2', true);
-      expect(store.liveText('t1')).toBeUndefined();
-      emit(delta(1, 'old conversation'));
-      expect(store.liveText('t1')).toBeUndefined();
-    });
-
-    it('starts a fresh text for a new cycle and for a new turn', () => {
-      const { store, emit } = harness();
-      store.bind('c1', true);
-      emit(delta(1, 'cycle zero'));
-      emit(delta(2, 'cycle one', { cycle: 1 }));
-      expect(store.liveText('t1')).toMatchObject({ cycle: 1, text: 'cycle one' });
-      emit(delta(3, 'next turn', { turn_id: 'turn-2' }));
-      expect(store.liveText('t1')).toMatchObject({ turn_id: 'turn-2', cycle: 0, text: 'next turn' });
-      expect(store.live.t1.map((entry) => entry.text)).toEqual(['cycle zero', 'cycle one', 'next turn']);
-    });
-
-    it('hands over after the resync: saved cycles go, a cycle streaming since stays', () => {
-      const { store, emit } = harness();
-      store.bind('c1', true);
-      store.startBtw(thread());
-      emit(delta(1, 'cycle zero'));
-      emit(delta(2, 'cycle zero, saved'));
-      // The segment is saved, then the update arrives; the next cycle starts before the resync ends.
-      emit({ type: 'side_thread_updated', thread: thread({ updated_at: '2026-11-22T10:00:05Z' }) });
-      const saved = store.savedLiveSeq('t1');
-      emit(delta(3, 'cycle one', { cycle: 1 }));
-      store.dropLive('t1', saved);
-      expect(store.live.t1).toEqual([{ turn_id: 'turn-1', cycle: 1, text: 'cycle one', seq: 3 }]);
-      store.dropLive('t1', saved);
-      expect(store.liveText('t1')?.text).toBe('cycle one');
-    });
-
-    it('drops saved live text at once when no panel or card is open to show the saved message', () => {
-      const { store, emit } = harness();
-      store.bind('c1', true);
-      store.upsert(thread());
-      emit(delta(1, 'streamed while collapsed'));
-      expect(store.liveText('t1')?.text).toBe('streamed while collapsed');
-      emit({ type: 'side_thread_updated', thread: thread({ status: 'completed', updated_at: '2026-11-22T10:00:05Z' }) });
-      expect(store.liveText('t1')).toBeUndefined();
-    });
-
-    it('keeps live text through the update while the card is open, until the transcript hands it over', () => {
-      const { store, emit } = harness();
-      store.bind('c1', true);
-      store.startBtw(thread());
-      emit(delta(1, 'streamed while open'));
-      emit({ type: 'side_thread_updated', thread: thread({ updated_at: '2026-11-22T10:00:05Z' }) });
-      expect(store.liveText('t1')?.text).toBe('streamed while open');
-    });
-  });
-
-  describe('btw cards', () => {
-    it('starts expanded, keeps the user choice, and folds only untouched cards on the next message', () => {
-      const { store } = harness();
-      store.bind('c1', true);
-      store.startBtw(thread({ thread_id: 'a' }));
-      store.startBtw(thread({ thread_id: 'b' }));
-      expect(store.isCardOpen('a')).toBe(true);
-      store.toggleCard('b'); // user closes
-      store.toggleCard('b'); // and reopens: explicit now
-      store.noteNormalMessageSent();
-      expect(store.isCardOpen('a')).toBe(false);
-      expect(store.isCardOpen('b')).toBe(true);
-    });
-
-    it('loaded cards start collapsed', async () => {
-      const { store } = harness([thread()]);
-      store.bind('c1', true);
-      await vi.waitFor(() => expect(store.threads.t1).toBeDefined());
-      expect(store.isCardOpen('t1')).toBe(false);
-    });
   });
 });

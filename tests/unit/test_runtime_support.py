@@ -51,6 +51,7 @@ from cognis.store.models import (
     User,
 )
 from cognis.tools.builtin.agent_management import MANAGE_AGENTS_TOOL
+from cognis.tools.executor.web.definitions import WEB_KNOB_METADATA_KEYS
 from cognis.tools.registry import RegisteredTool, ToolExecutionContext, ToolRegistry
 from cognis.tools.skills import ResolvedSkillSet
 
@@ -1839,13 +1840,12 @@ async def test_reused_catalog_rechecks_mcp_credentials_and_intaris_tools(
 
     granted = [True]
 
-    async def resolve(**_):
+    async def authorize(**_):
         if not granted[0]:
             raise CredentialAccessError("mcp_credential_denied", "Revoked.")
-        return "token"
 
     monkeypatch.setattr(queries, "get_mcp_server", get_server)
-    monkeypatch.setattr(mcp_credentials, "resolve_mcp_credential", resolve)
+    monkeypatch.setattr(mcp_credentials, "authorize_mcp_binding", authorize)
     providers.guardrails = _Guardrails(
         aggregated=[{"server": "github", "tool": "search", "description": "v1"}]
     )
@@ -2317,10 +2317,7 @@ async def test_resolve_web_config_excludes_disabled_backends_and_normalizes_defa
         "web.searxng_url": "https://search.example.com",
     }
 
-    async def _get_setting_value(_session: object, key: str, default: object = None) -> object:
-        return values.get(key, default)
-
-    monkeypatch.setattr(store_queries, "get_setting_value", _get_setting_value)
+    _patch_web_settings(monkeypatch, values)
     providers = SimpleNamespace(
         _session_factory=_runtime_session_factory,
         secrets=_WebSecretsProvider(),
@@ -2328,10 +2325,13 @@ async def test_resolve_web_config_excludes_disabled_backends_and_normalizes_defa
 
     config = await runtime_support._resolve_web_config(providers, "user@example.com")
 
-    assert config["web_search_backend"] == "direct"
+    # Legacy brave/tavily choices lead the derived order but are disabled.
+    assert config["web_search_backends"] == ["browser", "direct"]
+    assert config["web_fetch_backends"] == ["direct", "browser"]
+    assert config["web_search_backend"] == "browser"
     assert config["web_fetch_backend"] == "direct"
-    assert config["web_backend"] == "direct"
-    assert config["web_available_search_backends"] == ["direct"]
+    assert config["web_backend"] == "browser"
+    assert config["web_available_search_backends"] == ["browser", "direct"]
     assert config["web_available_fetch_backends"] == ["direct", "browser"]
     assert config["web_searxng_url"] == ""
     assert config["web_secrets"] == {}
@@ -2347,10 +2347,7 @@ async def test_resolve_web_config_keeps_configured_backends_enabled_by_default(
         "web.searxng_url": "https://search.example.com",
     }
 
-    async def _get_setting_value(_session: object, key: str, default: object = None) -> object:
-        return values.get(key, default)
-
-    monkeypatch.setattr(store_queries, "get_setting_value", _get_setting_value)
+    _patch_web_settings(monkeypatch, values)
     providers = SimpleNamespace(
         _session_factory=_runtime_session_factory,
         secrets=_WebSecretsProvider(),
@@ -2358,15 +2355,89 @@ async def test_resolve_web_config_keeps_configured_backends_enabled_by_default(
 
     config = await runtime_support._resolve_web_config(providers, "user@example.com")
 
+    assert config["web_search_backends"] == ["searxng", "browser", "brave", "tavily", "direct"]
+    assert config["web_fetch_backends"] == ["tavily", "direct", "browser"]
     assert config["web_search_backend"] == "searxng"
     assert config["web_fetch_backend"] == "tavily"
-    assert config["web_available_search_backends"] == [
-        "direct",
-        "tavily",
-        "brave",
-        "searxng",
-    ]
-    assert config["web_available_fetch_backends"] == ["direct", "tavily", "browser"]
+
+
+@pytest.mark.asyncio
+async def test_resolve_web_config_uses_written_order_and_browser_search_toggle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    values: dict[str, object] = {
+        "web.search_backend": "tavily",
+        "web.search_backends": ["direct", "searxng", "browser"],
+        "web.fetch_backends": ["browser", "tavily", "direct"],
+        "web.browser_search_enabled": False,
+        "web.searxng_url": "https://search.example.com",
+    }
+    _patch_web_settings(monkeypatch, values, written={"web.search_backends", "web.fetch_backends"})
+    providers = SimpleNamespace(
+        _session_factory=_runtime_session_factory,
+        secrets=_WebSecretsProvider(),
+    )
+
+    config = await runtime_support._resolve_web_config(providers, "user@example.com")
+
+    assert config["web_search_backends"] == ["direct", "searxng"]
+    assert config["web_fetch_backends"] == ["browser", "tavily", "direct"]
+    assert config["web_search_backend"] == "direct"
+    assert config["web_fetch_backend"] == "browser"
+
+
+@pytest.mark.asyncio
+async def test_resolve_web_config_never_adds_backends_left_out_of_the_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    values: dict[str, object] = {
+        "web.search_backends": ["searxng"],
+        "web.searxng_enabled": False,
+        "web.searxng_url": "https://search.example.com",
+    }
+    _patch_web_settings(monkeypatch, values, written={"web.search_backends"})
+    providers = SimpleNamespace(
+        _session_factory=_runtime_session_factory,
+        secrets=_WebSecretsProvider(),
+    )
+
+    config = await runtime_support._resolve_web_config(providers, "user@example.com")
+
+    assert config["web_search_backends"] == []
+    assert config["web_available_search_backends"] == []
+
+
+@pytest.mark.asyncio
+async def test_resolve_web_config_passes_browser_knobs_and_drops_invalid_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    values: dict[str, object] = {
+        "web.browser_search.engines": ["startpage", "google"],
+        "web.browser_search.parallel": 9,  # above the 1-4 range: default applies
+        "web.browser_search.min_interval_seconds": 10,
+        "web.browser.human_timing": "high",
+        "web.search_browser_budget_seconds": 60,
+        "web.fetch_primary_budget_ratio": 0.3,
+    }
+    _patch_web_settings(monkeypatch, values)
+    providers = SimpleNamespace(
+        _session_factory=_runtime_session_factory,
+        secrets=_WebSecretsProvider(),
+    )
+
+    config = await runtime_support._resolve_web_config(providers, "user@example.com")
+
+    assert {key: config[key] for key in WEB_KNOB_METADATA_KEYS} == {
+        "web_browser_search_engines": ["startpage", "google"],
+        "web_browser_search_parallel": 2,
+        "web_browser_search_max_sessions_per_user": 4,
+        "web_browser_search_session_idle_seconds": 900,
+        "web_browser_search_min_interval_seconds": 10,
+        "web_browser_search_captcha_cooldown_seconds": 1800,
+        "web_browser_human_timing": "high",
+        "web_search_browser_budget_seconds": 60,
+        "web_fetch_primary_budget_ratio": 0.3,
+    }
 
 
 @pytest.mark.asyncio
@@ -2377,6 +2448,7 @@ async def test_resolve_web_config_fails_closed_when_settings_cannot_be_read(
         raise RuntimeError("database unavailable")
 
     monkeypatch.setattr(store_queries, "get_setting_value", _get_setting_value)
+    monkeypatch.setattr(store_queries, "get_setting", _get_setting_value)
     providers = SimpleNamespace(
         _session_factory=_runtime_session_factory,
         secrets=_WebSecretsProvider(),
@@ -2384,12 +2456,30 @@ async def test_resolve_web_config_fails_closed_when_settings_cannot_be_read(
 
     config = await runtime_support._resolve_web_config(providers, "user@example.com")
 
-    assert config["web_backend"] == "direct"
-    assert config["web_search_backend"] == "direct"
-    assert config["web_fetch_backend"] == "direct"
-    assert config["web_available_search_backends"] == ["direct"]
-    assert config["web_available_fetch_backends"] == ["direct", "browser"]
+    # No keyed backend is enabled without settings; local backends keep the default order.
+    assert config["web_search_backends"] == ["browser", "direct"]
+    assert config["web_fetch_backends"] == ["direct", "browser"]
     assert config["web_secrets"] == {}
+
+
+def _patch_web_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    values: dict[str, object],
+    *,
+    written: frozenset[str] | set[str] = frozenset(),
+) -> None:
+    async def _get_setting_value(_session: object, key: str, default: object = None) -> object:
+        return values.get(key, default)
+
+    async def _get_setting(_session: object, key: str) -> object:
+        if key not in values:
+            return None
+        return SimpleNamespace(
+            value=values[key], updated_by="admin@example.com" if key in written else None
+        )
+
+    monkeypatch.setattr(store_queries, "get_setting_value", _get_setting_value)
+    monkeypatch.setattr(store_queries, "get_setting", _get_setting)
 
 
 def _shared_in_process_connection() -> InProcessExecutorConnection:

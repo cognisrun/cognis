@@ -151,6 +151,9 @@ test.describe('ScopedChatV2Timeline', () => {
     await emit([parent, child], 1);
     const execution = shell.locator('[data-kind="python_execution"]');
     await expect(execution).toBeVisible();
+    const disclosure = execution.locator('button[aria-expanded]').first();
+    await expect(disclosure).toHaveAttribute('aria-expanded', 'false');
+    await disclosure.click();
     await expect(execution).toHaveAttribute('data-python-execution-status', 'running');
     await expect(execution).not.toContainText('Python source and activity');
     await expect(execution.getByTestId('python-execution-code')).toContainText('cognis.tools.read');

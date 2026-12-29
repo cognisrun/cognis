@@ -25,6 +25,7 @@ from cognis.models.tool import (
     ToolValueSemantics,
 )
 from cognis.providers.llm.recovery_policy import NamedRouteConfig
+from cognis.tools.builtin.credential_management import MANAGE_CREDENTIALS_TOOL
 
 SYSTEM_MANAGEMENT_TOOLS = frozenset(
     {
@@ -32,6 +33,7 @@ SYSTEM_MANAGEMENT_TOOLS = frozenset(
         "manage_routes",
         "manage_settings",
         "manage_executors",
+        MANAGE_CREDENTIALS_TOOL.name,
     }
 )
 
@@ -516,4 +518,5 @@ def _system_management_tools() -> tuple[ToolDefinition, ...]:
                 ),
             ],
         ),
+        MANAGE_CREDENTIALS_TOOL,
     )

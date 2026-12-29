@@ -73,6 +73,38 @@ database. A stale timer cannot consume the next occurrence early. Completion of
 an older task does not replace the visible status of a newer occurrence; failure
 counts and automatic disabling still apply to task outcomes.
 
+## When a scheduled run fails
+
+Unless the schedule's completion delivery is **Direct**, a failure goes to the
+schedule's agent first, never straight to you:
+
+- The agent gets one turn per incident. An incident starts with the first
+  failure after a success (or after you turned the schedule back on) and ends
+  with the next success. Later failures of the same incident do not start
+  another turn.
+- In that turn the agent looks for the cause, fixes what it owns (the schedule,
+  its workflow, an app it configured, its own data) and runs the work again
+  when that is safe. When a failed run may already have changed something
+  outside Cognis, it waits for the next scheduled run or asks you first.
+- You hear about it only when the agent needs your decision or cannot resolve
+  it: through its own message and its question in **Needs you**. There is no
+  separate system push, notification or dashboard issue for the failure.
+- While the agent's turn is pending or running, the failed run shows in
+  **Work** as "‹agent› is on it" instead of in Needs you.
+- In a messaging channel, you get one plain message only when the agent cannot
+  get to the failure (its turn fails or does not finish within 30 minutes).
+- When a schedule keeps failing and switches itself off, you always get a
+  notification, whatever its completion delivery.
+- A failure that reaches you (its notification or its Needs you row) offers
+  **Ask ‹agent› to fix it**, which sends one message with the task reference to
+  the conversation where the agent already handles the incident (else its main
+  chat), and **Discuss with ‹agent›**, which opens that conversation as a mini
+  chat. Asking again about the same failed task does not send another message.
+
+With **Direct** completion delivery you are notified of each failure, as
+before. A one-off task that failed is handled the same way, but the agent asks
+you before it retries work that changes something outside Cognis.
+
 ## Checking before a task starts (precheck)
 
 For a practical use of prechecks, wake times and schedule variables, see
@@ -97,8 +129,9 @@ or notification is created.
   the schedule's agent, which gets a turn in the chat that receives the
   schedule's results and decides what you need to hear. A run that cannot
   start at all is reported the same way.
-- Every call is still evaluated by Intaris as a declared workflow step. Checks
-  of one schedule share one hidden session per day.
+- Every call is still evaluated by Intaris as a declared workflow step, unless
+  the agent's guardrails are **None**. Checks of one schedule share one hidden
+  session per day.
 - A check that stops before a write can run again after a restart; a check
   interrupted after a write started fails instead of repeating the write.
 - Prechecks need a stored workflow and a schedule set up by the owner or the

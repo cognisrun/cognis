@@ -44,6 +44,7 @@ from cognis.tools.builtin.orchestration import (
     enrich_orchestration_target_catalog,
 )
 from cognis.tools.builtin.schedule import MANAGE_SCHEDULES_TOOL
+from cognis.tools.builtin.tool_search import DESCRIBE_TOOL_TOOL
 from cognis.tools.builtin.workflow import WRITE_DELIVERABLE_TOOL
 from cognis.tools.introspection import (
     audit_tool_descriptors,
@@ -120,29 +121,58 @@ def test_describe_tool_resolves_every_available_static_tool() -> None:
         assert result["descriptor"]["schema_hash"] == tool.descriptor.schema_hash
 
 
-def test_describe_tool_without_operation_preserves_full_descriptor_shape() -> None:
-    result = describe_available_tool([MANAGE_AGENTS_TOOL], MANAGE_AGENTS_TOOL.name)
+def _small_multi_operation_tool() -> ToolDefinition:
+    operations = [
+        _operation_with_definition("first", "firstPayload", {"type": "string"}),
+        _operation_with_definition("second", "secondPayload", {"type": "integer"}),
+    ]
+    return ToolDefinition(
+        name="small_tool",
+        description="Two small operations.",
+        parameters=derive_native_input_schema(operations),
+        native_operations=operations,
+        source=ToolSource(type="builtin"),
+    )
 
-    assert result == {
-        "valid": True,
-        "tool_id": stable_tool_id(MANAGE_AGENTS_TOOL),
-        "name": MANAGE_AGENTS_TOOL.name,
-        "callable_name": MANAGE_AGENTS_TOOL.name,
-        "description": MANAGE_AGENTS_TOOL.description,
-        "source": MANAGE_AGENTS_TOOL.source.model_dump(mode="json"),
-        "category": MANAGE_AGENTS_TOOL.category,
-        "read_only": MANAGE_AGENTS_TOOL.read_only,
-        "descriptor": MANAGE_AGENTS_TOOL.descriptor.model_dump(mode="json"),
+
+# About 5k tokens, plus the tool's own description and the last opened level.
+DESCRIPTION_LIMIT = 26_000
+
+
+def test_describe_tool_returns_a_small_multi_operation_contract_whole() -> None:
+    tool = _small_multi_operation_tool()
+
+    result = describe_available_tool([tool], tool.name)
+
+    assert result["descriptor"] == tool.descriptor.model_dump(mode="json")
+    assert result["description"] == tool.description
+    assert "operation_required" not in result
+
+
+def test_describe_tool_sends_a_single_operation_schema_once() -> None:
+    result = describe_available_tool([DESCRIBE_TOOL_TOOL], "describe_tool")
+
+    assert "tool" in result["descriptor"]["input_schema"]["properties"]
+    assert "input_schema" not in result["descriptor"]["operations"][0]
+
+
+def test_describe_tool_output_is_bounded_for_every_static_tool_and_operation() -> None:
+    tools = static_tool_definitions(knowledgebase_enabled=True)
+
+    oversized = {
+        (tool.name, operation): size
+        for tool in tools
+        for operation in [None, *(item.operation for item in tool.descriptor.operations)]
+        if (size := len(json.dumps(describe_available_tool(tools, tool.name, operation))))
+        > DESCRIPTION_LIMIT
     }
 
+    assert oversized == {}
 
-def test_describe_tool_without_operation_fits_an_intaris_event_for_huge_descriptors() -> None:
-    # Intaris rejects event data above 1 MiB; the full write_deliverable union
-    # used to exceed it and blocked the task that described it.
+
+def test_describe_tool_without_operation_indexes_the_operations_of_a_large_tool() -> None:
     result = describe_available_tool([WRITE_DELIVERABLE_TOOL], "write_deliverable")
 
-    assert len(json.dumps({"result": json.dumps(result)})) < 1_048_576
-    assert result["valid"] is True
     assert result["operation_required"] is True
     assert {item["operation"] for item in result["operations"]} == {
         "write_deliverable",
@@ -151,9 +181,67 @@ def test_describe_tool_without_operation_fits_an_intaris_event_for_huge_descript
         "rich:pulse",
         "rich:explainer",
     }
-    assert "rich:pulse" in result["descriptor"]["extensions"]["presentation_contracts"]
-    pulse = describe_available_tool([WRITE_DELIVERABLE_TOOL], "write_deliverable", "rich:pulse")
-    assert pulse["descriptor"]["operation"]["operation"] == "rich:pulse"
+
+
+@pytest.mark.parametrize("operation", ["rich", "rich:dashboard", "rich:pulse", "rich:explainer"])
+def test_every_part_of_an_outlined_schema_can_be_opened(operation: str) -> None:
+    """Following the outline's references reproduces the complete contract."""
+
+    selected = next(
+        item for item in WRITE_DELIVERABLE_TOOL.descriptor.operations if item.operation == operation
+    )
+    original = selected.model_dump(mode="json")["input_schema"]
+    described = describe_available_tool([WRITE_DELIVERABLE_TOOL], "write_deliverable", operation)
+    assert "refs" in described["descriptor"]["outline"]
+    opened: dict[str, object] = {}
+    pending = [(described["descriptor"]["operation"]["input_schema"], original)]
+    while pending:
+        shown, expected = pending.pop()
+        if shown == expected:
+            continue
+        if isinstance(shown, dict) and "$ref" in shown:
+            ref = shown["$ref"]
+            if ref in opened:
+                assert opened[ref] == expected
+                continue
+            part = describe_available_tool(
+                [WRITE_DELIVERABLE_TOOL], "write_deliverable", operation, [ref]
+            )
+            assert part["valid"] is True, ref
+            assert len(json.dumps(part)) <= DESCRIPTION_LIMIT
+            opened[ref] = expected
+            shown = part["parts"][ref]
+        assert type(shown) is type(expected)
+        if isinstance(shown, dict):
+            assert shown.keys() == expected.keys()
+            pending.extend((shown[key], expected[key]) for key in shown)
+        elif isinstance(shown, list):
+            assert len(shown) == len(expected)
+            pending.extend(zip(shown, expected, strict=True))
+        else:
+            assert shown == expected
+    assert opened
+
+
+def test_describe_tool_opens_tool_wide_guides_by_reference() -> None:
+    result = describe_available_tool([WRITE_DELIVERABLE_TOOL], "write_deliverable", "rich")
+    ref = result["descriptor"]["extensions"]["rich_value_format"]["$ref"]
+
+    parts = describe_available_tool([WRITE_DELIVERABLE_TOOL], "write_deliverable", "rich", [ref])
+
+    assert parts["parts"][ref].keys() == (
+        WRITE_DELIVERABLE_TOOL.descriptor.extensions["rich_value_format"].keys()
+    )
+
+
+def test_describe_tool_reports_unknown_references() -> None:
+    result = describe_available_tool(
+        [WRITE_DELIVERABLE_TOOL], "write_deliverable", "rich", ["#/properties/payload", "#/nope"]
+    )
+
+    assert result["valid"] is False
+    assert result["error"] == "schema_ref_not_found"
+    assert result["unknown_refs"] == ["#/nope"]
 
 
 @pytest.mark.parametrize("tool", [MANAGE_AGENTS_TOOL, MANAGE_SCHEDULES_TOOL])
@@ -163,7 +251,7 @@ def test_describe_tool_operation_returns_one_materially_smaller_schema(
     assert tool.descriptor is not None
     selected = tool.descriptor.operations[0]
 
-    full = describe_available_tool([tool], tool.name)
+    full = tool.descriptor.model_dump(mode="json")
     projected = describe_available_tool([tool], tool.name, selected.operation)
 
     assert projected["valid"] is True
@@ -680,17 +768,10 @@ def test_write_deliverable_guides_substantial_payloads_through_artifacts() -> No
     "operation_name",
     ["write_deliverable", "rich", "rich:dashboard", "rich:pulse"],
 )
-def test_write_deliverable_operation_projection_excludes_tool_wide_extensions(
+def test_write_deliverable_operation_description_only_references_tool_wide_extensions(
     operation_name: str,
 ) -> None:
     assert WRITE_DELIVERABLE_TOOL.descriptor is not None
-    selected = next(
-        operation
-        for operation in WRITE_DELIVERABLE_TOOL.descriptor.operations
-        if operation.operation == operation_name
-    )
-
-    full = describe_available_tool([WRITE_DELIVERABLE_TOOL], "write_deliverable")
     projected = describe_available_tool(
         [WRITE_DELIVERABLE_TOOL],
         "write_deliverable",
@@ -698,28 +779,25 @@ def test_write_deliverable_operation_projection_excludes_tool_wide_extensions(
     )
 
     assert projected["valid"] is True
-    assert projected["descriptor"]["operation"] == selected.model_dump(mode="json")
+    assert projected["descriptor"]["operation"]["operation"] == operation_name
     assert "operations" not in projected["descriptor"]
     assert "input_schema" not in projected["descriptor"]
-    assert "extensions" not in projected["descriptor"]
-    assert full["descriptor"]["extensions"] == WRITE_DELIVERABLE_TOOL.descriptor.extensions
-    assert len(json.dumps(projected)) < (
-        len(json.dumps(WRITE_DELIVERABLE_TOOL.descriptor.model_dump(mode="json"))) * 0.75
-    )
+    assert projected["descriptor"]["extensions"] == {
+        name: {"$ref": f"#/extensions/{name}"}
+        for name in WRITE_DELIVERABLE_TOOL.descriptor.extensions
+    }
 
 
 @pytest.mark.asyncio
 async def test_write_deliverable_generic_block_types_match_runtime_validation() -> None:
-    generic, pulse = (
-        describe_available_tool([WRITE_DELIVERABLE_TOOL], "write_deliverable", operation)[
-            "descriptor"
-        ]["operation"]
-        for operation in ("rich", "rich:pulse")
+    generic_ref = "#/definitions/genericRichBlock/properties/type"
+    pulse_ref = "#/properties/payload/properties/blocks/items/properties/type"
+    generic_type, pulse_type = (
+        describe_available_tool([WRITE_DELIVERABLE_TOOL], "write_deliverable", operation, [ref])[
+            "parts"
+        ][ref]
+        for operation, ref in (("rich", generic_ref), ("rich:pulse", pulse_ref))
     )
-    generic_type = generic["input_schema"]["definitions"]["genericRichBlock"]["properties"]["type"]
-    pulse_type = pulse["input_schema"]["properties"]["payload"]["properties"]["blocks"]["items"][
-        "properties"
-    ]["type"]
     supported_types = generic_type["enum"]
 
     assert isinstance(supported_types, list)
@@ -833,9 +911,9 @@ async def test_agent_loop_dynamic_options_use_restricted_effective_inventory(
         ),
         [MANAGE_AGENTS_TOOL, allowed],
     )
-    described = describe_available_tool(resolved, "manage_agents")
-    operations = described["descriptor"]["operations"]
-    tools_set = next(item for item in operations if item["operation"] == "tools_set")
+    tools_set = describe_available_tool(resolved, "manage_agents", "tools_set")["descriptor"][
+        "operation"
+    ]
     by_source = {option["source"]: option["values"] for option in tools_set["dynamic_options"]}
 
     assert stable_tool_id(allowed) in by_source["agent_management.assignable_tools"]

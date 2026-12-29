@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Collection, Mapping
+from dataclasses import asdict
 from datetime import datetime
 from typing import Any
 
@@ -12,6 +13,9 @@ from cognis.api.models import (
     ConversationContextModel,
     ConversationResponse,
     CredentialResponse,
+    CredentialStoreResponse,
+    CredentialStoreServerResponse,
+    CredentialStoreTestResponse,
     DeliverableResponse,
     DependencyResponse,
     EscalationResponse,
@@ -39,6 +43,7 @@ from cognis.api.models import (
 )
 from cognis.api.package_models import ProjectApp
 from cognis.core.anchored_output import markdown_heading_anchors
+from cognis.core.credential_stores import CredentialStoreConnection
 from cognis.core.event_timestamps import history_event_timestamp
 from cognis.core.image_variants import avatar_image_url
 from cognis.core.managed_conversations import project_managed_conversation_state
@@ -50,10 +55,12 @@ from cognis.models.agent import strip_retired_execution_settings
 from cognis.models.conversation_state import ConversationStateEnvelope
 from cognis.models.deliverable import TaskDeliverableFreshness, TaskOutputPresentation
 from cognis.models.skill import ProjectSkill
-from cognis.models.task import TaskModel
+from cognis.models.task import TaskModel, board_controlled
 from cognis.models.tool import stable_tool_id
 from cognis.models.workflow import Workflow, canonical_workflow_digest
 from cognis.ownership import normalize_executor_scope
+from cognis.providers.credentials.vaultwarden_connection import ConnectionTestResult
+from cognis.providers.credentials.vaultwarden_servers import VaultwardenServer
 from cognis.providers.llm.fast_mode import enrich_fast_mode
 from cognis.providers.llm.reasoning import enrich_model_entry
 
@@ -201,6 +208,12 @@ def conversation_to_response(
                     or "agent"
                 ),
                 "link_id": getattr(managed_link, "link_id", None) or platform_data.get("link_id"),
+                # Set only when the owner writes to the agent through the work item.
+                "work_item_id": (
+                    f"conv:{managed_link.link_id}"
+                    if managed_link is not None and board_controlled(managed_link)
+                    else None
+                ),
                 "controller_agent_id": platform_data.get("controller_agent_id"),
                 "controller_conversation_id": platform_data.get("controller_conversation_id"),
                 "controller_session_id": platform_data.get("controller_session_id"),
@@ -850,6 +863,7 @@ def workflow_to_response(row: Any) -> WorkflowResponse:
             if isinstance(definition.get("presentation"), Mapping)
             else None
         ),
+        work=dict(definition["work"]) if isinstance(definition.get("work"), Mapping) else None,
         is_system=row.is_system,
         owner_email=row.owner_email,
         lifecycle=getattr(row, "lifecycle", str(definition.get("lifecycle", "persistent"))),
@@ -891,6 +905,7 @@ def secret_to_response(row: dict[str, Any]) -> SecretResponse:
         scope=str(row.get("scope", "user")),
         agent_id=row.get("agent_id"),
         description=row.get("description"),
+        revoked=bool(row.get("revoked")),
     )
 
 
@@ -902,6 +917,8 @@ def credential_to_response(row: Any) -> CredentialResponse:
         label=row.label,
         metadata=metadata or {},
         field_names=list(getattr(row, "field_names", []) or []),
+        source=row.source,
+        connection_id=getattr(row, "connection_id", None),
         scope=row.scope,
         agent_id=row.agent_id,
         description=row.description,
@@ -913,6 +930,18 @@ def credential_to_response(row: Any) -> CredentialResponse:
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
+
+
+def credential_store_to_response(connection: CredentialStoreConnection) -> CredentialStoreResponse:
+    return CredentialStoreResponse.model_validate(asdict(connection))
+
+
+def credential_store_server_to_response(server: VaultwardenServer) -> CredentialStoreServerResponse:
+    return CredentialStoreServerResponse.model_validate(asdict(server))
+
+
+def credential_store_test_to_response(result: ConnectionTestResult) -> CredentialStoreTestResponse:
+    return CredentialStoreTestResponse.model_validate(asdict(result))
 
 
 def tool_to_response(row: Any) -> ToolResponse:

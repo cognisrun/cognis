@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import 'fake-indexeddb/auto';
 
@@ -463,10 +463,8 @@ describe('DashboardEntityModal', () => {
     });
 
     const workspace = await screen.findByTestId('conversation-modal-workspace');
-    expect(screen.getByTestId('dashboard-entity-modal-inspector')).toBeInTheDocument();
-    expect(workspace).toHaveAttribute('data-inspector-control-in-header', 'true');
-    expect(screen.queryByTestId('conversation-mobile-inspector-control')).not.toBeInTheDocument();
-    const inspectorButton = screen.getByTestId('dashboard-entity-modal-inspector');
+    // The chat's inspector toggle sits in the dialog's own header row.
+    const inspectorButton = within(screen.getByTestId('dashboard-entity-modal')).getByTestId('chat-header-info');
     // The inspector starts collapsed.
     expect(workspace).toHaveAttribute('data-inspector-open', 'false');
     expect(inspectorButton).toHaveAttribute('aria-expanded', 'false');

@@ -64,6 +64,8 @@ def test_navigation_summary_is_complete_owner_scoped_and_live(
                                 created_by=email,
                                 last_run_status="failed",
                                 enabled=True,
+                                # Other failures go to the schedule's agent, not to the person.
+                                completion_mode_family="direct",
                             )
                         )
                 db.add(

@@ -63,6 +63,18 @@
     untrack(() => void current.sync());
   });
 
+  // Work the owner's chat started ends later, and a turn of its own tells the result.
+  const ownsChat = $derived(!!chat?.conversation_id);
+  $effect(() => {
+    if (!ownsChat) return;
+    let stop: (() => void) | null = null;
+    let gone = false;
+    void import('$lib/stores/workItems').then(({ onWorkChanged }) => {
+      if (!gone) stop = onWorkChanged(() => { if (!view.waiting) void view.refresh(); });
+    });
+    return () => { gone = true; stop?.(); };
+  });
+
   // Follow new messages while the reader is at the bottom; scrollback stays put.
   let pinned = true;
   $effect(() => {

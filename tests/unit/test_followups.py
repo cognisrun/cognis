@@ -107,6 +107,44 @@ async def test_follow_up_policy_handles_cross_conversation_task_result_neutrally
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_type", "may_repeat_effects", "expected", "absent"),
+    [
+        # One-off work that may have changed something outside Cognis: ask first.
+        ("chat", True, "Ask the person before you retry", "retry_failed_task"),
+        # One-off work that only touches the agent's own data may be retried.
+        ("chat", False, "Retry it yourself (retry_failed_task)", None),
+        # Scheduled, idempotent work: fix it and run it again.
+        ("scheduler", False, "run it again now", "Ask the person before you retry"),
+        # Scheduled work that may have written: wait for its next run.
+        ("scheduler", True, "do not run it again early", "run it again now"),
+    ],
+)
+async def test_a_failed_outcome_tells_the_agent_how_to_handle_it(
+    source_type: str, may_repeat_effects: bool, expected: str, absent: str | None
+) -> None:
+    follow_up = await FollowUpPolicy().build_task_result_follow_up(
+        conversation_id="conv-1",
+        task_id="task-1",
+        task_title="Send the weekly invoice",
+        status="failed",
+        source_type=source_type,
+        delivery_mode="latest_active_for_agent",
+        result_summary="Upstream returned 502",
+        description=None,
+        outcome_context={"may_repeat_effects": may_repeat_effects},
+    )
+
+    rendered = render_follow_up_block(follow_up)
+
+    assert expected in rendered
+    if absent is not None:
+        assert absent not in rendered
+    assert "without raw errors" in rendered
+    assert "Do not attempt to retry" not in rendered
+
+
+@pytest.mark.asyncio
 async def test_follow_up_policy_leaves_same_conversation_outcome_decision_to_agent() -> None:
     policy = FollowUpPolicy()
 

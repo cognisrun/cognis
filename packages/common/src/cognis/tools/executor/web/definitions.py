@@ -13,69 +13,65 @@ from cognis.models.tool import ToolSource
 
 _EXECUTOR_SOURCE = ToolSource(type="executor")
 
+# Runtime metadata keys the controller sends from validated web settings and
+# the executor reads with its own defaults; a missing key means the default.
+WEB_KNOB_METADATA_KEYS: tuple[str, ...] = (
+    "web_browser_search_engines",
+    "web_browser_search_parallel",
+    "web_browser_search_max_sessions_per_user",
+    "web_browser_search_session_idle_seconds",
+    "web_browser_search_min_interval_seconds",
+    "web_browser_search_captcha_cooldown_seconds",
+    "web_browser_human_timing",
+    "web_search_browser_budget_seconds",
+    "web_fetch_primary_budget_ratio",
+)
+
+DEFAULT_WEB_TIMEOUT_SECONDS = 120
+MAX_WEB_TIMEOUT_SECONDS = 300
+# The router's hard limit sits above the longest budget a call may ask for,
+# with room for a browser open cancelled at that budget to tear down (the
+# browser manager allows it 15 seconds) and still return a structured result.
+_TOOL_TIMEOUT_SECONDS = MAX_WEB_TIMEOUT_SECONDS + 30
+
+
+_SEARCH_BACKEND_DESCRIPTIONS: dict[str, str] = {
+    "browser": (
+        "real Chrome on the executor querying Google/DuckDuckGo/Brave/Startpage; "
+        "best relevance and site: support, a few seconds slower"
+    ),
+    "searxng": "fast self-hosted metasearch, strong for Czech",
+    "brave": "Brave Search API",
+    "tavily": "Tavily search API",
+    "direct": "DDGS scraping, last resort",
+}
+
+_FETCH_BACKEND_DESCRIPTIONS: dict[str, str] = {
+    "direct": "plain HTTP fetch; retries through a browser when the page is blocked or empty",
+    "browser": "real browser on the executor; renders JavaScript and passes bot checks, slower",
+    "tavily": "Tavily extract API",
+}
+
 
 def web_tool_definitions(
-    available_backends: list[str],
-    *,
-    default_backend: str | None = None,
-    available_search_backends: list[str] | None = None,
-    available_fetch_backends: list[str] | None = None,
-    default_search_backend: str | None = None,
-    default_fetch_backend: str | None = None,
+    search_backends: list[str],
+    fetch_backends: list[str],
 ) -> list[ToolDefinition]:
-    """Generate web tool definitions based on configured backends.
-
-    Search and fetch backends are selected independently. The legacy
-    ``available_backends`` list is honoured when the per-axis lists are
-    not supplied (existing callers).
+    """Generate web tool definitions for the active backends.
 
     Args:
-        available_backends: Union of search + fetch backends (legacy).
-        available_search_backends: Search-capable backends only.
-        available_fetch_backends: Fetch-capable backends only.
-        default_backend: Legacy single-axis default.
-        default_search_backend: Default for ``web_search``.
-        default_fetch_backend: Default for ``web_fetch``.
+        search_backends: Active ``web_search`` backends in priority order.
+        fetch_backends: Active ``web_fetch`` backends in priority order.
     """
-    search_backends = (
-        available_search_backends or [b for b in available_backends if b != "browser"] or ["direct"]
-    )
-    fetch_backends = (
-        available_fetch_backends
-        or [b for b in available_backends if b != "brave" and b != "searxng"]
-        or ["direct"]
-    )
+    search_backends = list(search_backends)
+    fetch_backends = list(fetch_backends)
 
     has_tavily_search = "tavily" in search_backends
     has_tavily_fetch = "tavily" in fetch_backends
-    has_browser_fetch = "browser" in fetch_backends
-
-    legacy_default = default_backend or available_backends[0] if available_backends else "direct"
-    if legacy_default not in available_backends and available_backends:
-        legacy_default = available_backends[0]
-
-    resolved_search_default = (
-        default_search_backend
-        or (legacy_default if legacy_default in search_backends else None)
-        or search_backends[0]
-    )
-    resolved_fetch_default = (
-        default_fetch_backend
-        or (legacy_default if legacy_default in fetch_backends else None)
-        or fetch_backends[0]
-    )
 
     tools: list[ToolDefinition] = [
-        _build_web_fetch(
-            has_browser_fetch,
-            default_backend=resolved_fetch_default,
-        ),
-        _build_web_search(
-            resolved_search_default == "tavily",
-            resolved_search_default == "brave",
-            resolved_search_default == "searxng",
-            default_backend=resolved_search_default,
-        ),
+        _build_web_fetch(fetch_backends),
+        _build_web_search(search_backends),
         # Crawl + map are always available — implementation auto-selects
         # the Tavily-native engine when fetch_backend=tavily, otherwise the
         # in-tree DIY orchestrator is used.
@@ -91,11 +87,16 @@ def web_tool_definitions(
     return tools
 
 
-def _resolve_capable_default_backend(default_backend: str, supported_backends: list[str]) -> str:
-    """Return the effective default backend for a tool with limited backend support."""
-    if default_backend in supported_backends:
-        return default_backend
-    return supported_backends[0]
+def _backend_property(backends: list[str], descriptions: dict[str, str]) -> dict[str, object]:
+    lines = [f"{name}: {descriptions.get(name, name)}" for name in backends]
+    return {
+        "type": "string",
+        "enum": list(backends),
+        "description": (
+            "Backend to use first. Omit to use the configured priority order; "
+            "results report which backend answered.\n" + "\n".join(lines)
+        ),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -103,11 +104,7 @@ def _resolve_capable_default_backend(default_backend: str, supported_backends: l
 # ---------------------------------------------------------------------------
 
 
-def _build_web_fetch(
-    has_browser: bool,
-    *,
-    default_backend: str,
-) -> ToolDefinition:
+def _build_web_fetch(backends: list[str]) -> ToolDefinition:
     properties: dict[str, object] = {
         "url": {"type": "string", "description": "URL to fetch"},
         "format": {
@@ -118,8 +115,8 @@ def _build_web_fetch(
         "timeout": {
             "type": "integer",
             "description": (
-                "Timeout in seconds (default: 60, max 120). "
-                "Use 90 or more for sites that can require browser fallback."
+                f"Timeout in seconds for the whole fetch including the browser fallback "
+                f"(default: {DEFAULT_WEB_TIMEOUT_SECONDS}, max {MAX_WEB_TIMEOUT_SECONDS})."
             ),
         },
         "include_media": {
@@ -133,20 +130,38 @@ def _build_web_fetch(
             "maximum": 50,
             "description": "Maximum media references to include (default: 10, max 50)",
         },
+        "credential_ref": {
+            "type": "string",
+            "description": (
+                "Only for pages that need a login: $credential:<id> of a username_password "
+                "or browser_storage_state credential bound to the site. Find one with "
+                "list_credentials(domain=...). The fetch then runs in the executor browser "
+                "with a profile kept for that credential."
+            ),
+        },
+        "totp_ref": {
+            "type": "string",
+            "description": (
+                "$credential:<id>.otp for a login that asks for a one-time code; "
+                "needs a username_password credential_ref."
+            ),
+        },
     }
+
+    if len(backends) >= 2:
+        properties["backend"] = _backend_property(backends, _FETCH_BACKEND_DESCRIPTIONS)
 
     desc = (
         "Fetch content from a URL and return it as text or markdown. "
-        f"Uses the configured {default_backend} fetch backend. "
-        "Direct fetches automatically retry through a headed browser when "
+        + (
+            f"Backends in priority order: {', '.join(backends)}. "
+            if backends
+            else "No fetch backend is active; calls report an error. "
+        )
+        + "Direct fetches automatically retry through a headed browser when "
         "available, otherwise through a headless browser, when the controller "
-        "is configured to do so."
+        "is configured to do so; a backend the executor cannot run is skipped."
     )
-    extras: list[str] = []
-    if has_browser:
-        extras.append("Browser rendering is selected automatically by the fallback policy.")
-    if extras:
-        desc += " " + " ".join(extras)
 
     return ToolDefinition(
         name="web_fetch",
@@ -156,7 +171,7 @@ def _build_web_fetch(
         category="web",
         read_only=True,
         content_trust="untrusted",
-        timeout_seconds=130,
+        timeout_seconds=_TOOL_TIMEOUT_SECONDS,
     )
 
 
@@ -165,18 +180,21 @@ def _build_web_fetch(
 # ---------------------------------------------------------------------------
 
 
-def _build_web_search(
-    has_tavily: bool,
-    has_brave: bool,
-    has_searxng: bool,
-    *,
-    default_backend: str,
-) -> ToolDefinition:
+def _build_web_search(backends: list[str]) -> ToolDefinition:
+    has_tavily = "tavily" in backends
+    has_brave = "brave" in backends
     properties: dict[str, object] = {
         "query": {"type": "string", "description": "Search query"},
         "num_results": {
             "type": "integer",
             "description": "Number of results (default: 8, max varies by backend)",
+        },
+        "timeout": {
+            "type": "integer",
+            "description": (
+                "Timeout in seconds for the whole search including fallbacks "
+                f"(default: {DEFAULT_WEB_TIMEOUT_SECONDS}, max {MAX_WEB_TIMEOUT_SECONDS})."
+            ),
         },
         "include_images": {
             "type": "boolean",
@@ -315,19 +333,18 @@ def _build_web_search(
             ),
         }
 
-    desc = _search_description(
-        default_backend=default_backend,
-    )
+    if len(backends) >= 2:
+        properties["backend"] = _backend_property(backends, _SEARCH_BACKEND_DESCRIPTIONS)
 
     return ToolDefinition(
         name="web_search",
-        description=desc,
+        description=_search_description(backends),
         parameters={"type": "object", "properties": properties, "required": ["query"]},
         source=_EXECUTOR_SOURCE,
         category="web",
         read_only=True,
         content_trust="untrusted",
-        timeout_seconds=60,
+        timeout_seconds=_TOOL_TIMEOUT_SECONDS,
     )
 
 
@@ -458,19 +475,21 @@ def _build_web_research() -> ToolDefinition:
 # ---------------------------------------------------------------------------
 
 
-def _search_description(
-    *,
-    default_backend: str,
-) -> str:
-    descriptions = {
-        "direct": "DDGS metasearch",
-        "tavily": "Tavily",
-        "brave": "Brave Search",
-        "searxng": "the configured self-hosted SearXNG instance",
-    }
-    backend_label = descriptions.get(default_backend, default_backend)
-    description = f"Search the web for information using {backend_label}."
-    if default_backend == "tavily":
+def _search_description(backends: list[str]) -> str:
+    if not backends:
+        return "Search the web. No search backend is active; calls report an error."
+    if len(backends) == 1:
+        description = (
+            "Search the web for information using the "
+            f"{backends[0]} backend ({_SEARCH_BACKEND_DESCRIPTIONS.get(backends[0], backends[0])})."
+        )
+    else:
+        description = (
+            "Search the web for information. Backends are tried in priority order "
+            f"({', '.join(backends)}); the next one answers when a backend fails, "
+            "finds nothing or cannot run on the executor."
+        )
+    if "tavily" in backends:
         description += (
             " For Tavily, prefer include_domains/exclude_domains over site: operators in the query."
             " Keep the query focused on the subject itself rather than search syntax."

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { blockText, blockTitle, richMediaDisplayUrl, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
   import Button from '../../ui/Button.svelte';
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import { LIGHTBOX_LOAD_ERROR, lightboxOwner } from '../lightbox';
   import { formatPrice, productCriteria, productsOf, type Product, type ProductCriterion } from './product-comparison';
   const openLightbox = lightboxOwner();
@@ -125,7 +126,7 @@
             {/if}
             {#if product.href}
               <a class="rich-product-link" href={product.href} target="_blank" rel="noopener noreferrer"
-                aria-label={`${ctaLabel}: ${product.title}${product.shop ? ` (${product.shop})` : ''}`}>{ctaLabel} <span aria-hidden="true">↗</span></a>
+                aria-label={`${ctaLabel}: ${product.title}${product.shop ? ` (${product.shop})` : ''}`}>{ctaLabel}<ExternalLinkMark href={product.href} /></a>
             {/if}
           </div>
         </article>

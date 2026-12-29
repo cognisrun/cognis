@@ -68,7 +68,10 @@ class FeedbackAgents:
     """Grants are exact execution references; session/conversation membership is insufficient."""
 
     def __init__(
-        self, sources: Sources, payloads: Payloads, tool_provenance: ToolProvenance
+        self,
+        sources: Sources,
+        payloads: Payloads,
+        tool_provenance: ToolProvenance,
     ) -> None:
         self.sources, self.payloads, self.prove_tool = sources, payloads, tool_provenance
         self.factory = sources.factory

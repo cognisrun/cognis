@@ -44,7 +44,12 @@ def _recovery():
     registry.register(RegisteredTool(definition=DELEGATE_TOOL))
     ctx = SimpleNamespace(
         turn_id=turn_id,
-        session=SimpleNamespace(session_id=session_id, intaris_session_id=session_id),
+        session=SimpleNamespace(
+            session_id=session_id,
+            intaris_session_id=session_id,
+            user_email="user@example.com",
+        ),
+        runtime_info={},
         tool_registry=registry,
         same_turn_tool_call_ledger=SameTurnToolCallLedger(),
         tool_call_ledger_candidates={},
@@ -584,6 +589,35 @@ async def test_takeover_settles_real_result_without_executing_tool(monkeypatch) 
     assert loop._reconcile_accepted_tool_call.await_args.kwargs["single_attempt"]
     assert append.await_args.kwargs["event"].data["output"] == "real outcome"
     ctx.execution_fence.complete_tool_dispatch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recorded", ["alice@example.com", None])
+async def test_receipt_settles_under_the_credential_owner_its_dispatch_recorded(
+    monkeypatch, recorded: str | None
+) -> None:
+    loop, ctx, batches, pairs = _recovery()
+    # The grant changed since the dispatch: the current turn uses bob's credentials.
+    ctx.runtime_info = {"executor_owner_email": "bob@example.com"}
+    if recorded is not None:
+        next(iter(batches.values()))["tool_calls"][0]["credential_owner_email"] = recorded
+    monkeypatch.setattr(
+        "cognis.core.task_tool_recovery.read_canonical_tool_pairs", AsyncMock(return_value=pairs)
+    )
+    monkeypatch.setattr(
+        "cognis.core.task_tool_recovery.append_tool_result_once",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                event={"type": "tool_result", "data": {"output": "real outcome"}},
+                append_result=object(),
+            )
+        ),
+    )
+
+    await recover_task_tools(loop, ctx, batches)
+
+    settled = loop._reconcile_accepted_tool_call.await_args.kwargs["tc"]
+    assert settled.runtime_metadata.get("credential_owner_email") == recorded
 
 
 @pytest.mark.asyncio

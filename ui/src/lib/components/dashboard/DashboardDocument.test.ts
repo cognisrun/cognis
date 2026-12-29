@@ -105,6 +105,120 @@ describe('dashboard canonical document reader', () => {
     } finally { confirm.mockRestore(); }
   });
 
+  it('releases a minimized document in the background on a tablet and restores it at the same reading position', async () => {
+    let hidden = false;
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => (hidden ? 'hidden' : 'visible'));
+    try {
+      const manager = new WorkspaceManager('desktop', { x: 0, y: 0, width: 1200, height: 800 });
+      manager.open({ kind: 'artifact', entityId: item.id, title: 'Document', canonicalHref: `/library/artifact/${item.id}` });
+      const key = manager.snapshot()[0].key;
+      render(WorkspaceLayer, { manager, deviceClass: 'tablet' });
+      await screen.findByText('Canonical revision body');
+      const preview = screen.getByRole('main', { name: 'Document preview' });
+      Object.defineProperty(preview, 'scrollHeight', { configurable: true, value: 4000 });
+      preview.scrollTop = 900;
+      await fireEvent.scroll(preview);
+
+      manager.minimize(key);
+      hidden = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => expect(screen.queryByTestId('resource-reader')).toBeNull());
+
+      hidden = false;
+      document.dispatchEvent(new Event('visibilitychange'));
+      manager.restore(key);
+      await screen.findByText('Canonical revision body');
+      const restored = screen.getByRole('main', { name: 'Document preview' });
+      expect(restored).not.toBe(preview);
+      Object.defineProperty(restored, 'scrollHeight', { configurable: true, value: 4000 });
+      await waitFor(() => expect(restored.scrollTop).toBe(900));
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
+  it('keeps a minimized document mounted on a desktop, rendering nothing until it is restored as it was', async () => {
+    vi.useFakeTimers();
+    let hidden = false;
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => (hidden ? 'hidden' : 'visible'));
+    try {
+      const manager = new WorkspaceManager('desktop', { x: 0, y: 0, width: 1200, height: 800 });
+      manager.open({ kind: 'artifact', entityId: item.id, title: 'Document', canonicalHref: `/library/artifact/${item.id}` });
+      const key = manager.snapshot()[0].key;
+      render(WorkspaceLayer, { manager, deviceClass: 'desktop' });
+      await vi.waitFor(() => screen.getByText('Canonical revision body'));
+      const reader = screen.getByTestId('resource-reader');
+      const panel = screen.getByTestId(`workspace-window-${key}`);
+
+      manager.minimize(key);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(panel).toHaveAttribute('data-dormant', 'true');
+      hidden = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(screen.getByTestId('resource-reader')).toBe(reader);
+
+      hidden = false;
+      manager.restore(key);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(panel).toHaveAttribute('data-dormant', 'false');
+      expect(screen.getByTestId('resource-reader')).toBe(reader);
+      expect(mocks.item).toHaveBeenCalledTimes(1);
+    } finally {
+      visibility.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a minimized document with unsaved edits mounted in the background on a tablet', async () => {
+    let hidden = false;
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => (hidden ? 'hidden' : 'visible'));
+    try {
+      mocks.item.mockResolvedValue({ ...item, is_readonly: false });
+      const manager = new WorkspaceManager('desktop', { x: 0, y: 0, width: 1200, height: 800 });
+      manager.open({ kind: 'artifact', entityId: item.id, title: 'Document', canonicalHref: `/library/artifact/${item.id}` });
+      const key = manager.snapshot()[0].key;
+      render(WorkspaceLayer, { manager, deviceClass: 'tablet' });
+      await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+      await fireEvent.input(await screen.findByRole('textbox', { name: 'Artifact name' }), { target: { value: 'Unsaved name.txt' } });
+
+      manager.minimize(key);
+      hidden = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(screen.getByRole('textbox', { name: 'Artifact name', hidden: true })).toHaveValue('Unsaved name.txt');
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
+  it('mounts no document window on a phone that was not mounted on a larger screen first', async () => {
+    // The saved workspace (shared with a larger screen) has the app open and focused.
+    const manager = new WorkspaceManager('desktop', { x: 0, y: 0, width: 1200, height: 800 });
+    manager.open({ kind: 'deliverable', entityId: 'dlv_app_entry', title: 'App', canonicalHref: '/d/dlv_app_entry' });
+    expect(manager.snapshot()[0].minimized).toBe(false);
+    const view = render(WorkspaceLayer, { manager, deviceClass: 'phone' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByTestId('dashboard-document')).toBeNull();
+    expect(mocks.item).not.toHaveBeenCalled();
+    // The same workspace on a larger screen shows it.
+    await view.rerender({ manager, deviceClass: 'desktop' });
+    expect(await screen.findByTestId('dashboard-document')).toBeInTheDocument();
+  });
+
+  it('loads a document saved minimized on a desktop only when it is restored', async () => {
+    const manager = new WorkspaceManager('desktop', { x: 0, y: 0, width: 1200, height: 800 });
+    manager.open({ kind: 'artifact', entityId: item.id, title: 'Document', canonicalHref: `/library/artifact/${item.id}` });
+    const key = manager.snapshot()[0].key;
+    manager.minimize(key);
+    render(WorkspaceLayer, { manager, deviceClass: 'desktop' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(mocks.item).not.toHaveBeenCalled();
+
+    manager.restore(key);
+    expect(await screen.findByText('Canonical revision body')).toBeInTheDocument();
+  });
+
   it('retargets the workspace identity when the Library reader selects a revision', async () => {
     mocks.revisions.mockResolvedValue({ revisions: [
       { artifact_id: item.id, revision: 2, is_latest: true },

@@ -9,10 +9,11 @@
   import { actOnWorkItem, workClock, type ShownWorkItem } from '$lib/stores/workItems';
   import { goto } from '$app/navigation';
   import { asApiError } from '$lib/api/client';
-  import { openWorkInWorkspace } from '$lib/components/work/work-opener';
+  import { opensInWorkspace } from '$lib/components/work/work-opener';
   import { confirmAction } from '$lib/stores/confirm';
   import { addToast } from '$lib/stores/toasts';
   import RowMenuSheet, { type RowMenuOption } from './RowMenuSheet.svelte';
+  import RowMoreButton from './RowMoreButton.svelte';
   import SwipeRow from './SwipeRow.svelte';
   import { finishedToday, nextScheduledRun, WORK_IN_FLIGHT_LIMIT, workInFlightItems, workSummaryLine } from '$lib/dashboard/home';
   import { desktopLists } from '$lib/dashboard/desktop-lists';
@@ -56,18 +57,21 @@
   const extra = $derived(flight.rows.length - WORK_IN_FLIGHT_LIMIT);
   const dot: Record<string, string> = { paused: 'bg-warning', running: 'bg-info', queued: 'bg-info', failed: 'bg-danger' };
 
-  // Swipe right opens the work; swipe left (or a long press) offers retry and cancel. Cancel is never a
-  // direct swipe: it asks first.
+  // The row opens the work. What is left are the secondary actions, only those that apply: Open full page
+  // (when the row opens a window or modal instead), Retry (failed work) and Cancel, which always asks first.
+  // Swipe left, a long press or the ⋯ on a pointer device opens them; one action runs at once (RowMenuSheet).
   let menuItem = $state<ShownWorkItem | null>(null);
-  const menuOptions = $derived<RowMenuOption[]>([
-    ...(menuItem?.actions.includes('retry') ? [{ id: 'retry', label: 'Retry this work' }] : []),
-    ...(menuItem?.actions.includes('cancel') ? [{ id: 'cancel', label: 'Stop this work…', tone: 'danger' as const }] : []),
-  ]);
-  const hasMenu = (item: ShownWorkItem) => item.actions.includes('retry') || item.actions.includes('cancel');
-  const open = (item: ShownWorkItem) => { if (!openWorkInWorkspace(item.open_url)) void goto(item.open_url); };
+  const optionsOf = (item: ShownWorkItem | null): RowMenuOption[] => !item ? [] : [
+    ...(opensInWorkspace(item.open_url) ? [{ id: 'page', label: 'Open full page' }] : []),
+    ...(item.actions.includes('retry') ? [{ id: 'retry', label: 'Retry' }] : []),
+    ...(item.actions.includes('cancel') ? [{ id: 'cancel', label: 'Cancel…', tone: 'danger' as const }] : []),
+  ];
+  const menuOptions = $derived(optionsOf(menuItem));
+  const hasMenu = (item: ShownWorkItem) => optionsOf(item).length > 0;
   async function choose(id: string): Promise<void> {
     const item = menuItem;
     if (!item) return;
+    if (id === 'page') { void goto(item.open_url); return; }
     try {
       if (id === 'cancel') {
         const confirmed = await confirmAction({
@@ -91,11 +95,14 @@
       testId="dashboard-tasks-more" rows={DESKTOP_ROWS} moreLabel={`Show ${extra} more`}>
       <ul class="divide-y divide-separator" data-testid="dashboard-tasks-running-list" aria-label="Work in flight">
         {#each rows as item (item.id)}
-          <li class="min-w-0" data-testid={`dashboard-task-row-${item.id}`}>
-            <SwipeRow right={{ label: 'Open work', tone: 'accent' }} left={hasMenu(item) ? { label: 'Work actions', tone: 'warning' } : null}
-              onright={() => open(item)} onleft={() => { menuItem = item; }} onmenu={hasMenu(item) ? () => { menuItem = item; } : undefined}>
-              <WorkItemCard {item} now={$workClock} row agentLabel />
-            </SwipeRow>
+          <li class="group/row flex min-w-0 items-center bg-surface" data-testid={`dashboard-task-row-${item.id}`}>
+            <div class="min-w-0 flex-1">
+              <SwipeRow left={hasMenu(item) ? { label: 'Work actions', tone: 'warning' } : null}
+                onleft={() => { menuItem = item; }} onmenu={hasMenu(item) ? () => { menuItem = item; } : undefined}>
+                <WorkItemCard {item} now={$workClock} row agentLabel />
+              </SwipeRow>
+            </div>
+            {#if hasMenu(item)}<RowMoreButton label={`More actions for ${item.title}`} onclick={() => { menuItem = item; }} />{/if}
           </li>
         {/each}
       </ul>
@@ -108,7 +115,7 @@
   {/if}
 {/snippet}
 
-<RowMenuSheet open={menuItem !== null && menuOptions.length > 0} label="Work actions" subtitle={menuItem?.title ?? null}
+<RowMenuSheet open={menuItem !== null && menuOptions.length > 0} label="More actions" subtitle={menuItem?.title ?? null}
   options={menuOptions} onSelect={(id) => void choose(id)} onClose={() => { menuItem = null; }} />
 
 <section class={`min-w-0 ${className}`} aria-label="Work in flight" data-testid="dashboard-tasks-section">

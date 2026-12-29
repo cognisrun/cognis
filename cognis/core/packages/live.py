@@ -7,18 +7,24 @@ transaction across each other.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
-from collections.abc import Collection
+import re
+import uuid
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import sqlalchemy as sa
 
-from cognis.core.artifact_revisions import ContentActor
+from cognis.artifacts.store import ArtifactStore
+from cognis.core.artifact_revisions import ARTIFACT_DOCUMENT_NAMESPACE, ContentActor
 from cognis.core.data_sql import controller_sql
 from cognis.core.workflow_management import workflow_definition_digest
+from cognis.models.deliverable import ArtifactRevisionError
 from cognis.store.models import (
     ArtifactRecordRow,
     DeliverableRow,
@@ -29,6 +35,7 @@ from cognis.store.models import (
     Task,
     WorkflowRow,
 )
+from cognis.store.queries import create_artifact_record, delete_artifact_record
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +49,11 @@ _READ_FAILED = "The app cannot open its data right now. Try again."
 # moved between pages.
 _TABLE_PAGE = 100
 _TABLE_ATTEMPTS = 3
+# A binding check's data copy outlives its check only after a crash; the expiry sweep
+# then removes it.
+_COPY_LIFETIME = timedelta(hours=1)
+# An evaluator or engine code shown in a plan: never text from the data.
+_SAFE_CODE = re.compile(r"[a-z][a-z_]{0,39}")
 
 
 async def people_shared_with(db: Any, owner: str, kind: str, lineage: str) -> int:
@@ -62,6 +74,54 @@ async def people_shared_with(db: Any, owner: str, kind: str, lineage: str) -> in
         )
         or 0
     )
+
+
+def rejected_text(error: Mapping[str, Any]) -> str:
+    """What people read when the app's data checks refuse a write: the check's rule ID
+    and how many rows break it when the guard names its rules, never the rows."""
+    rule, rows = error.get("rule"), error.get("rows")
+    if (
+        isinstance(rule, str)
+        and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", rule)
+        and isinstance(rows, int)
+        and not isinstance(rows, bool)
+    ):
+        noun = "row breaks" if rows == 1 else "rows break"
+        return f"The change did not pass the app’s data checks: {rows} {noun} the rule {rule}."
+    return "The change did not pass the app’s data checks."
+
+
+def maintain_batch(
+    alias: str,
+    meta: Mapping[str, str],
+    steps: list[dict[str, Any]],
+    upgrade: tuple[str, str] | None,
+) -> tuple[list[str], dict[str, Any]]:
+    """The one batch that runs stale maintain steps and stores their digests.
+
+    ``upgrade`` names the version row and the version the steps must leave in it.
+    Apply commits it; a plan rehearses the same batch without publishing.
+    """
+    table, key_column, value_column = meta["table"], meta["key_column"], meta["value_column"]
+    statements: list[str] = []
+    params: dict[str, Any] = {}
+    for number, step in enumerate(steps):
+        statements += step["sql"]
+        params[f"k{number}"], params[f"v{number}"] = step["digest_row"], step["digest"]
+        statements += [
+            f"UPDATE {alias}.{table} SET {value_column} = $v{number} "
+            f"WHERE {key_column} = $k{number}",
+            f"INSERT INTO {alias}.{table} SELECT $k{number}, $v{number} "
+            f"WHERE NOT EXISTS (SELECT 1 FROM {alias}.{table} WHERE {key_column} = $k{number})",
+        ]
+    if upgrade is not None:
+        params["upgrade_key"], params["upgrade_to"] = upgrade
+        statements.append(
+            f"SELECT CASE WHEN (SELECT max({value_column}) FROM {alias}.{table} "
+            f"WHERE {key_column} = $upgrade_key) IS DISTINCT FROM $upgrade_to "
+            "THEN error('the data upgrade did not set its version') END"
+        )
+    return statements, params
 
 
 class PackageFailure(RuntimeError):
@@ -103,6 +163,7 @@ def schedule_view(row: Schedule) -> dict[str, Any]:
         "name": row.name,
         "workflow_id": row.workflow_id,
         "agent_id": row.agent_id,
+        "agent_profile_id": row.agent_profile_id,
         "schedule_type": row.schedule_type,
         "cron_expr": row.cron_expr,
         "timezone": row.timezone,
@@ -139,6 +200,8 @@ def schedule_digest(row: Schedule) -> str:
         "allow_silent_completion": bool(row.allow_silent_completion),
         "enabled": bool(row.enabled),
         "project_id": row.project_id,
+        # Left out when unset, so digests recorded before the field existed still match.
+        **({"agent_profile_id": row.agent_profile_id} if row.agent_profile_id else {}),
     }
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -350,7 +413,12 @@ class LiveReader:
         self._schedules: list[Schedule] | None = None
 
     async def sql(
-        self, sources: dict[str, str], sql: str, params: dict[str, Any] | None = None
+        self,
+        sources: dict[str, str],
+        sql: str,
+        params: dict[str, Any] | None = None,
+        *,
+        read_only: bool = False,
     ) -> dict[str, Any]:
         """Run one read-only query over the owner's artifacts.
 
@@ -358,6 +426,8 @@ class LiveReader:
         the data is not what the package reads (``data_invalid``). Everything else,
         including a source that could not be loaded or staged (storage and attach
         failures look alike there), may pass when tried again.
+
+        ``read_only`` runs one SELECT on exactly the named revisions.
         """
         try:
             result = await controller_sql(
@@ -365,6 +435,7 @@ class LiveReader:
                 factory=self.factory,
                 store=self.store,
                 actor=owner_actor(self.owner),
+                read_only=read_only,
             )
         except Exception as exc:
             # Storage can fail before the engine runs; its text is never shown or logged.
@@ -381,6 +452,227 @@ class LiveReader:
                 )
             raise LiveReadError(_READ_FAILED)
         return dict(value)
+
+    async def rehearse(
+        self, sources: dict[str, str], sql: list[str], params: dict[str, Any]
+    ) -> str | None:
+        """Run a write batch on a throwaway copy of the owner's data and publish nothing.
+
+        Returns what people read when the data's own checks refuse the batch (the rule
+        and its row count when the checks name them), else None. A batch that fails for
+        any other reason is not a verdict on the data: apply reports it.
+        """
+        try:
+            result = await controller_sql(
+                {"sources": sources, "sql": sql, "params": params},
+                factory=self.factory,
+                store=self.store,
+                actor=owner_actor(self.owner),
+                rehearsal=True,
+            )
+        except Exception as exc:
+            self._log_failure(sources, "raised", type(exc).__name__)
+            return None
+        if not result.is_error:
+            return None
+        value = json.loads(result.output)
+        upstream = str(value.get("code") or "unknown")
+        self._log_failure(sources, upstream, value.get("error_class"))
+        return rejected_text(value) if upstream in {"sql_user_error", "sql_invalid_guard"} else None
+
+    async def rehearse_work(
+        self,
+        sources: dict[str, str],
+        sql: list[str],
+        params: dict[str, Any],
+        agent_id: str | None,
+    ) -> tuple[bool, str] | None:
+        """Run the app's own work, as the agent that does it, on a throwaway copy of the
+        owner's data, publishing nothing.
+
+        Unlike ``rehearse`` every SQL failure is the verdict: the work stops on the
+        updated data. Returns ``(True, reason)`` for such a failure, with a short,
+        data-free reason (the data's check, or the engine's error class);
+        ``(False, code)`` when the rehearsal could not run to its end (a timeout, the
+        engine unavailable), so the update is unverified; else None. Access to the data
+        (an agent not granted yet) is apply's to settle, not a verdict.
+        """
+        actor = (
+            ContentActor(self.owner, agent_id, None, None) if agent_id else owner_actor(self.owner)
+        )
+        result = await controller_sql(
+            {"sources": sources, "sql": sql, "params": params},
+            factory=self.factory,
+            store=self.store,
+            actor=actor,
+            rehearsal=True,
+        )
+        if not result.is_error:
+            return None
+        value = json.loads(result.output)
+        upstream = str(value.get("code") or "unknown")
+        self._log_failure(sources, upstream, value.get("error_class"))
+        if upstream in {"sql_user_error", "sql_invalid_guard"}:
+            return True, rejected_text(value)
+        if upstream == "access_denied":
+            return None
+        if not upstream.startswith("sql_"):
+            return False, upstream
+        return True, f"it fails with {value.get('error_class') or upstream}."
+
+    async def check_bindings(
+        self,
+        document: dict[str, Any],
+        agent_id: str | None,
+        copies: dict[str, tuple[str, list[str], dict[str, Any]]],
+        configuration_id: str | None,
+    ) -> tuple[bool, str | None, str] | None:
+        """Evaluate a document's data bindings as its write does: strict, with the
+        runtime's evaluator, limits and time budget, as the agent that writes it.
+
+        Data files in ``copies`` (by lineage: alias, statements, params) are read as
+        those statements leave them: they run on a copy saved as a temporary private
+        file, deleted afterwards (the expiry sweep removes one a crash leaves). The
+        owner's data is never written. Returns ``(True, path, code)`` for a binding
+        that fails (the block's path and the evaluator's error code), ``(False, None,
+        code)`` when the check could not run, else None.
+        """
+        from types import SimpleNamespace
+
+        from cognis.core.evaluation_runtime import EvaluationError
+        from cognis.core.packages.applier import structural_path
+        from cognis.core.rich_data import DOCUMENT_EVALUATION_TIMEOUT_SECONDS, data_service
+        from cognis.models.deliverable import (
+            RichPayloadValidationError,
+            normalize_required_rich_payload,
+        )
+
+        actor = (
+            ContentActor(self.owner, agent_id, None, None) if agent_id else owner_actor(self.owner)
+        )
+        payload = copy.deepcopy(document)
+        made: list[str] = []
+        try:
+            for declaration in payload["data_sources"].values():
+                lineage = declaration.get("artifact")
+                if declaration.get("pinned") or lineage not in copies:
+                    continue
+                declaration["artifact"] = await self._saved_copy(
+                    actor, lineage, copies[lineage], made
+                )
+            normalized, _ = normalize_required_rich_payload(payload)
+            await data_service(self.factory).evaluate(
+                SimpleNamespace(
+                    deliverable_id=f"package-preflight:{uuid.uuid4().hex}",
+                    rich_payload=normalized,
+                    configuration_id=configuration_id,
+                    author_email=self.owner,
+                    owner_email=self.owner,
+                    author_agent_id=agent_id,
+                    owner_agent_id=agent_id,
+                    conversation_id=None,
+                ),
+                {},
+                strict=True,
+                timeout=DOCUMENT_EVALUATION_TIMEOUT_SECONDS,
+            )
+        except RichPayloadValidationError as exc:
+            issue = exc.issues[0]
+            error = issue.get("error")
+            code = error if isinstance(error, str) and _SAFE_CODE.fullmatch(error) else exc.reason
+            if exc.reason == "rich_source_unavailable":
+                # The agent's access to its data as it is now, not as this plan leaves it
+                # (a grant of the same plan applies before the document).
+                self._log_check(payload, "not_run", code)
+                return False, None, code
+            self._log_check(payload, "binding_failed", code)
+            return True, structural_path(str(issue.get("path") or "")) or "$", code
+        except (EvaluationError, ArtifactRevisionError) as exc:
+            code = str(exc) if _SAFE_CODE.fullmatch(str(exc)) else type(exc).__name__
+            self._log_check(payload, "not_run", code)
+            return False, None, code
+        finally:
+            if made:
+                # Nothing refers to a copy: its row and bytes go. One a crash leaves
+                # behind is temporary and expires.
+                async with self.factory() as db:
+                    for artifact_id in made:
+                        await delete_artifact_record(db, artifact_id)
+                    await db.commit()
+                for artifact_id in made:
+                    await self.store.async_delete_object(ARTIFACT_DOCUMENT_NAMESPACE, artifact_id)
+        return None
+
+    async def _saved_copy(
+        self,
+        actor: ContentActor,
+        lineage: str,
+        work: tuple[str, list[str], dict[str, Any]],
+        made: list[str],
+    ) -> str:
+        """Run statements on a copy of a data file's head and save the result as a
+        temporary private file of the owner and agent; its ID is added to ``made``."""
+        from cognis.core.data_sql import source_vector, sql_actor
+        from cognis.core.rich_data import data_service
+
+        alias, statements, params = work
+        async with self.factory() as db:
+            # The owner's file: the agent may get its access only from this plan.
+            bases = await source_vector(db, owner_actor(self.owner), {alias: lineage})
+        _, written, _ = await data_service(self.factory).sql_job(
+            bases,
+            {"sql": statements, "params": params, "commit": True, "actor": sql_actor(actor)},
+        )
+        base = bases[alias]
+        content = written.get(alias)
+        if content is None:
+            # The statements changed nothing: the file itself is the copy.
+            return base.artifact_id
+        artifact_id = ArtifactStore.generate_id("art")
+        async with self.factory() as db:
+            await create_artifact_record(
+                db,
+                artifact_id=artifact_id,
+                namespace=ARTIFACT_DOCUMENT_NAMESPACE,
+                object_id=artifact_id,
+                filename=base.filename,
+                owner_email=self.owner,
+                owner_agent_id=actor.agent_id,
+                purpose="package_preflight",
+                kind=base.kind,
+                mime_type=base.mime_type,
+                size_bytes=len(content),
+                status="temporary",
+                expires_at=datetime.now(UTC) + _COPY_LIFETIME,
+                content_hash=hashlib.sha256(content).hexdigest(),
+            )
+            await db.commit()
+        made.append(artifact_id)
+        await self.store.async_save(
+            ARTIFACT_DOCUMENT_NAMESPACE,
+            artifact_id,
+            base.filename,
+            content,
+            base.mime_type,
+            owner_email=self.owner,
+        )
+        return artifact_id
+
+    @staticmethod
+    def _log_check(payload: dict[str, Any], outcome: str, code: str) -> None:
+        logger.warning(
+            "package binding check failed",
+            extra={
+                "extra_data": {
+                    "sources": sorted(
+                        str(source.get("artifact"))
+                        for source in payload.get("data_sources", {}).values()
+                    ),
+                    "outcome": outcome,
+                    "code": code,
+                }
+            },
+        )
 
     @staticmethod
     def _log_failure(sources: dict[str, str], upstream: str, error_class: Any) -> None:
@@ -479,6 +771,27 @@ class LiveReader:
                 )
             )
             return live
+
+    async def agent_reads(self, lineage: str, agent_id: str | None) -> bool:
+        """Whether a document of this agent may use the lineage as a data source.
+
+        The rule its write and every later read apply (``rich_sources.resolve_sources``).
+        """
+        from cognis.core.rich_sources import resolve_sources
+        from cognis.models.deliverable import RichPayloadValidationError
+
+        async with self.factory() as db:
+            try:
+                await resolve_sources(
+                    db,
+                    {"source": {"artifact": lineage}},
+                    owner_email=self.owner,
+                    agent_id=agent_id,
+                    conversation_id=None,
+                )
+            except RichPayloadValidationError:
+                return False
+        return True
 
     async def artifact_revision_live(self, ref: str) -> bool:
         """Whether this exact revision of one of the owner's files is still live."""

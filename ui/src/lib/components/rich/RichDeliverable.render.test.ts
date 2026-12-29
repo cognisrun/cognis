@@ -309,7 +309,7 @@ describe('RichDeliverable component rendering', () => {
     expect(screen.getByLabelText('Todoist úkoly')).toHaveTextContent('Vybrat demonstrační popisek');
     expect(screen.getByText('Fiktivní den předvádí přípravu a jednu bodovou kontrolu.')).toBeTruthy();
     expect((await screen.findAllByText('Chart data table')).length).toBeGreaterThan(0);
-    expect(screen.getAllByRole('link', { name: 'Syntetický průběh teplot' })).toSatisfy(
+    expect(screen.getAllByRole('link', { name: /^Syntetický průběh teplot/ })).toSatisfy(
       (links: HTMLElement[]) => links.every((link) => link.getAttribute('href') === 'https://example.org/pulse/weather'),
     );
   });
@@ -410,7 +410,7 @@ describe('RichDeliverable component rendering', () => {
       'src',
       'http://localhost:3000/api/v1/deliverables/share/public-token/media/media_0123456789abcdef01234567?w=1280',
     );
-    expect(within(publicView.container).getByRole('link', { name: 'Media source' })).toHaveAttribute(
+    expect(within(publicView.container).getByRole('link', { name: /^Media source/ })).toHaveAttribute(
       'href',
       'https://example.org/source',
     );
@@ -479,7 +479,7 @@ describe('RichDeliverable component rendering', () => {
       expect(screen.getByText('Fixture publisher')).not.toBeVisible();
       expect(screen.getByRole('link', { name: 'Authorized article media', hidden: true }))
         .toHaveAttribute('href', 'https://example.org/image-source');
-      expect(screen.getByRole('link', { name: 'Open source', hidden: true }))
+      expect(screen.getByRole('link', { name: /^Open source/, hidden: true }))
         .toHaveAttribute('href', 'https://example.org/article');
 
       await fireEvent.click(summary as HTMLElement);
@@ -609,7 +609,7 @@ describe('RichDeliverable component rendering', () => {
       },
     });
 
-    expect(screen.getByRole('link', { name: 'Linked card' })).toHaveAttribute('href', 'https://example.org/card');
+    expect(screen.getByRole('link', { name: /^Linked card/ })).toHaveAttribute('href', 'https://example.org/card');
     expect(screen.getByRole('img', { name: 'Card media' })).toBeTruthy();
     expect(screen.getByText('Example')).toBeTruthy();
     await screen.findByText('Safe icon');
@@ -619,7 +619,7 @@ describe('RichDeliverable component rendering', () => {
     expect(screen.getByText('Expanded context appears only once.')).not.toBeVisible();
     await fireEvent.click(screen.getByText('Editorial story'));
     expect(screen.getByText('Expanded context appears only once.')).toBeTruthy();
-    expect(screen.getByTestId('rich-chart-baseline')).toBeTruthy();
+    expect((await screen.findAllByRole('img', { name: 'Chart area' })).length).toBeGreaterThan(0);
   });
 
   it('renders card variant "visual" with a cover image above the text', () => {
@@ -991,7 +991,7 @@ describe('RichDeliverable component rendering', () => {
 
     expect(container.querySelector('[data-mermaid-source]')?.textContent)
       .toContain('Air --> Whiskers');
-    const source = screen.getByRole('link', { name: 'Why cats do not taste sweetness' });
+    const source = screen.getByRole('link', { name: /^Why cats do not taste sweetness/ });
     expect(source.getAttribute('href')).toBe('https://doi.org/10.1371/journal.pgen.0010003');
     expect(screen.queryByText('Source 1')).toBeNull();
   });
@@ -1460,10 +1460,10 @@ describe('RichDeliverable component rendering', () => {
       },
     });
 
-    expect(screen.getByRole('link', { name: 'ČTK' })).toHaveAttribute('href', 'https://example.com/ctk');
+    expect(screen.getByRole('link', { name: /^ČTK/ })).toHaveAttribute('href', 'https://example.com/ctk');
     expect(screen.queryByText('[ČTK](https://example.com/ctk)')).toBeNull();
-    expect(screen.getByRole('link', { name: 'link' })).toHaveAttribute('href', 'https://example.com/q');
-    expect(screen.getByRole('link', { name: 'source' })).toHaveAttribute('href', 'https://example.com/cell');
+    expect(screen.getByRole('link', { name: /^link/ })).toHaveAttribute('href', 'https://example.com/q');
+    expect(screen.getByRole('link', { name: /^source/ })).toHaveAttribute('href', 'https://example.com/cell');
     expect(screen.queryByText(/\[source\]/)).toBeNull();
   });
 

@@ -29,6 +29,13 @@ export interface AuthState {
    * the server was unreachable. Re-verified as soon as the network returns.
    */
   offline?: boolean;
+  /**
+   * True while the screen shows the last verified account before the server confirmed it again: a cold start
+   * paints from local data at once, and a resume that lost local storage keeps everything mounted. Network
+   * requests wait for the confirmation (document-coordination leases); a different account or a rejected
+   * session ends it quietly.
+   */
+  provisional?: boolean;
   /** Why a signed-out session ended, when it ended through `setAnonymous`. */
   ended?: AnonymousReason;
 }
@@ -76,16 +83,28 @@ function coordination() {
       if (reason === 'unavailable') markCoordinationUnavailable(!localRevocation);
       else if (!localRevocation) void setAnonymous(null, 'changed', false);
     });
+    // Storage lost with an account shown: everything stays mounted, the account is verified again.
+    owner.onSuspended(() => markCoordinationUnavailable(!localRevocation));
   }
   return owner;
 }
 
 class AuthNetworkError extends Error {}
 
+function sameAccount(user: UserSummary, other: UserSummary | null): boolean {
+  return !!other && user.email.trim().toLowerCase() === other.email.trim().toLowerCase();
+}
+
 function markCoordinationUnavailable(recover = true): void {
   coordinationUnavailable = true;
   stopOfflineRevalidation();
-  store.set({ ...initialState, initialized: true,
+  const current = get(store);
+  // A resumed app whose storage connection dropped keeps its screen: the same account is verified again in the
+  // background, and only a different one ends it.
+  if (current.status === 'authenticated' && current.user) {
+    if (!current.provisional) store.set({ ...current, provisional: true });
+  }
+  else store.set({ ...initialState, initialized: true,
     error: 'Local account coordination is unavailable. Reconnecting safely; your local data is preserved.' });
   installRecoveryListeners();
   if (recover) recoverCoordination();
@@ -202,9 +221,13 @@ async function setAuthenticated(user: UserSummary, expiresAt: number | null, lea
   });
 }
 
+/**
+ * Show the last verified account from the device while the server cannot confirm it. Its account leases stay
+ * held (`provisional`): nothing is sent for it until a server response names this account again.
+ */
 async function setOfflineAuthenticated(user: UserSummary): Promise<void> {
   if (automaticAuthenticationBlocked) { await setAnonymous(null, 'logout', false); return; }
-  if (!await coordination().resumeCachedAccount(user.email)) {
+  if (!await coordination().resumeCachedAccount(user.email, true)) {
     store.set({ status: 'anonymous', initialized: true, user: null, expiresAt: null,
       error: 'Reconnect to verify this account. Unverified local data remains preserved.' });
     return;
@@ -216,7 +239,8 @@ async function setOfflineAuthenticated(user: UserSummary): Promise<void> {
     expiresAt: null,
     user,
     error: null,
-    offline: true
+    offline: true,
+    provisional: true
   });
   startOfflineRevalidation();
 }
@@ -300,9 +324,11 @@ async function revalidateOfflineSession(): Promise<void> {
     try {
       const user = await fetchMe(lease);
       await lease.validate();
-      if (!get(store).offline) return;
-      if (!user) {
-        await setAnonymous('Your session has expired. Please log in again.', 'expired', true, lease);
+      const shown = get(store);
+      if (!shown.offline) return;
+      if (!user || !sameAccount(user, shown.user)) {
+        // The session ended or belongs to another account: leave quietly, nothing the user did failed.
+        await setAnonymous(null, user ? 'changed' : 'expired', true, lease);
         return;
       }
       await setAuthenticated(user, null, lease);
@@ -386,7 +412,7 @@ async function parseAuthSessionResponse(response: Response): Promise<AuthSession
   return (await response.json()) as AuthSessionResponse;
 }
 
-async function refreshBrowserSession(lease: DocumentLease): Promise<boolean> {
+async function refreshBrowserSession(lease: DocumentLease, quiet = false): Promise<boolean> {
   await lease.validate();
   let response: Response;
   let payload: AuthSessionResponse | null;
@@ -412,7 +438,8 @@ async function refreshBrowserSession(lease: DocumentLease): Promise<boolean> {
   await lease.validate();
 
   if (response.status === 401) {
-    await setAnonymous('Your session has expired. Please log in again.', 'expired', true, lease);
+    // A provisional screen goes to sign-in without an error: nothing the user did failed.
+    await setAnonymous(quiet ? null : 'Your session has expired. Please log in again.', 'expired', true, lease);
     return false;
   }
 
@@ -423,7 +450,7 @@ async function refreshBrowserSession(lease: DocumentLease): Promise<boolean> {
 
   await lease.validate();
   if (lease.owner && payload.user.email !== get(store).user?.email) {
-    await setAnonymous('The signed-in account changed. Please verify your session.', 'expired', true, lease);
+    await setAnonymous(quiet ? null : 'The signed-in account changed. Please verify your session.', quiet ? 'changed' : 'expired', true, lease);
     return false;
   }
   await setAuthenticated(payload.user, Date.parse(payload.expires_at), lease);
@@ -457,27 +484,50 @@ export const auth = {
         return;
       }
       if (owner.blocked) { await setAnonymous(null, 'expired', false); return; }
-      const lease = owner.capture(false);
       const current = get(store);
-      if (!current.initialized) {
-        store.set({ ...initialState });
+      try {
+        if (!current.initialized) {
+          // Cold start: show the last verified account's local state now and confirm it with the server below.
+          const lastUser = readLastVerifiedUser();
+          if (lastUser && await owner.resumeCachedAccount(lastUser.email, true) && !automaticAuthenticationBlocked) {
+            store.set({ status: 'authenticated', initialized: true, expiresAt: null, user: lastUser, error: null,
+              offline: false, provisional: true });
+          } else {
+            store.set({ ...initialState });
+          }
+        } else if (current.provisional && current.user
+          && !await owner.resumeCachedAccount(current.user.email, true)) {
+          // Storage came back with another account or none (a sign-in or sign-out elsewhere): leave quietly.
+          await setAnonymous(null, 'changed', false);
+          return;
+        }
+      } catch {
+        return; // Storage failed again: coordination reported it, and recovery retries.
       }
+      // Captured after a cached resume, so a rejected session revokes that account in every window.
+      const lease = owner.capture(false);
+      const shown = get(store).provisional ? get(store).user : null;
 
       try {
         await owner.run('session', lease, async () => {
           const user = await fetchMe(lease);
           await lease.validate();
-          if (user) {
+          if (user && shown && !sameAccount(user, shown)) {
+            // The server's session belongs to another account than the one on screen: end it quietly.
+            await setAnonymous(null, 'changed', true, lease);
+          } else if (user) {
             await setAuthenticated(user, current.expiresAt, lease);
-          } else if (!await refreshBrowserSession(lease) && get(store).status !== 'anonymous') {
+          } else if (!await refreshBrowserSession(lease, shown !== null) && get(store).status !== 'anonymous') {
             throw new AuthNetworkError('Unable to refresh your session.');
           }
         });
       } catch (error) {
         if (error instanceof StaleDocumentError || lease.signal.aborted) return;
         // Unreachable server: start with the last verified user so the
-        // locally cached workspace stays usable offline.
-        const lastUser = error instanceof AuthNetworkError ? readLastVerifiedUser() : null;
+        // locally cached workspace stays usable offline. A screen already shown from it stays for any other
+        // failure too, its requests still held: only a server response naming this account releases them,
+        // and only the server rejecting the session or naming another account ends it.
+        const lastUser = error instanceof AuthNetworkError || shown ? readLastVerifiedUser() : null;
         if (lastUser) {
           await setOfflineAuthenticated(lastUser);
           return;

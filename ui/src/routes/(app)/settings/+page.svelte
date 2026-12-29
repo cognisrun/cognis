@@ -4,7 +4,6 @@
   import { beforeNavigate, goto } from '$app/navigation';
   import { onMount, tick, untrack } from 'svelte';
 
-  import type { MCPEnvVar } from '$lib/agents';
   import { api, asApiError } from '$lib/api/client';
   import { THEME_FAMILIES, type ThemeFamily } from '$lib/theme/catalog';
   import { deriveGettingStartedSteps } from '$lib/getting-started';
@@ -14,6 +13,19 @@
   import Pencil from 'lucide-svelte/icons/pencil';
   import Server from 'lucide-svelte/icons/server';
   import Trash2 from 'lucide-svelte/icons/trash-2';
+  import ChevronUp from 'lucide-svelte/icons/chevron-up';
+  import ChevronDown from 'lucide-svelte/icons/chevron-down';
+  import CircleMinus from 'lucide-svelte/icons/circle-minus';
+  import CirclePlus from 'lucide-svelte/icons/circle-plus';
+  import CredentialListItem from '$lib/components/credentials/CredentialListItem.svelte';
+  import VaultConnections from '$lib/components/credentials/VaultConnections.svelte';
+  import {
+    allowedCredentialsOf,
+    credentialRemovalError,
+    credentialUsers,
+    linkedConnectionName,
+    type VaultAgent
+  } from '$lib/credential-store';
   import { applyProviderPresetDefaults, PROVIDER_PRESETS, collectModelOptions, createProviderForm, deriveProviderId, isChatModel, isSpeechModelForRoute, modelEntryFromMetadata, parseExecutorSelector, presetHasBaseUrl, presetNeedsAuth, PRESET_LABELS, providerExecutorTargetError, providerFormToPayload, providerFormToUpdatePayload, providerRequiresExecutorLocation, type ProviderFormState, type ProviderModelOption, type ProviderPreset } from '$lib/providers';
   import { defaultModelEntry, type LocalModelDeployment, type LocalModelTargetStatus, type ModelEntry } from '$lib/types/api';
   import LoadingState from '$lib/components/LoadingState.svelte';
@@ -21,6 +33,9 @@
   import ProviderHealthLine from '$lib/components/ProviderHealthLine.svelte';
   import { invalidateProviderMonitor, loadProviderMonitor, providerMonitoring } from '$lib/provider-monitor';
   import EnvVarEditor from '$lib/components/settings/EnvVarEditor.svelte';
+  import McpValueIssues from '$lib/components/settings/McpValueIssues.svelte';
+  import StoredValueField from '$lib/components/settings/StoredValueField.svelte';
+  import { hasOpenChoice, parseEntries, parseStoredReference, serializeEntries, type ConfigEntry, type StoredValueCatalog } from '$lib/stored-values';
   import ExecutorHealthPanel from '$lib/components/executors/ExecutorHealthPanel.svelte';
   import ExecutorCard from '$lib/components/executors/ExecutorCard.svelte';
   import { ageExecutor, appendResourceSample, type ResourceSample } from '$lib/executor-monitor';
@@ -58,11 +73,26 @@
   import { loadUserPreferences, saveUserPreferences, userPreferences } from '$lib/stores/userPreferences';
   import { wsClient, wsState } from '$lib/ws/client';
   import {
+    BROWSER_SEARCH_ENGINE_NAMES,
+    browserSearchKnobSettings,
+    browserSearchKnobsFrom,
     createWebBackendEditValue,
+    defaultBrowserSearchKnobs,
+    excludedWebBackends,
+    HUMAN_TIMING_INTENSITIES,
+    knownWebBackendOrder,
+    moveWebBackend,
+    WEB_FETCH_BACKEND_NAMES,
+    WEB_SEARCH_BACKEND_NAMES,
     webBackendConfigured,
+    webBackendOrderStatus,
     webBackendStatusLabel,
+    type BrowserSearchKnobs,
     type EditableWebBackend,
-    type WebBackendEditValue
+    type WebBackendAxis,
+    type WebBackendEditValue,
+    type WebFetchBackendName,
+    type WebSearchBackendName
   } from '$lib/web-backends';
   import {
     disableWebPushForCurrentDevice,
@@ -102,6 +132,7 @@
     ApiKeyCreateResponse,
     ApiKeyMetadata,
     CredentialMetadata,
+    CredentialStoreConnection,
     ExecutorBrowserConfig,
     ExecutorConfig,
     ExecutorStatus,
@@ -131,7 +162,7 @@
   } from '$lib/types/api';
 
   type CredentialKind = 'token' | 'text' | 'username_password' | 'totp_seed' | 'recovery_codes' | 'browser_storage_state';
-  type MCPAuthType = 'none' | 'static_headers' | 'oauth2';
+  type MCPAuthType = MCPAuthConfig['type'];
   type MCPOAuthCallbackMode = 'auto' | 'controller_public' | 'executor_loopback' | 'loopback_manual';
   type MCPServerFormState = {
     name: string;
@@ -139,12 +170,14 @@
     command: string;
     url: string;
     args: string;
-    envVars: MCPEnvVar[];
-    headers: MCPEnvVar[];
+    envVars: ConfigEntry[];
+    headers: ConfigEntry[];
     timeout_seconds: number;
     description: string;
     shared: boolean;
     authType: MCPAuthType;
+    bearerRef: string;
+    bearerAgentId: string;
     oauthIssuer: string;
     oauthAuthorizationServer: string;
     oauthResource: string;
@@ -156,7 +189,7 @@
     oauthExecutorId: string;
     oauthDynamicClientRegistration: boolean;
     oauthClientMetadataDocumentUrl: string;
-    oauthAuthorizationParams: MCPEnvVar[];
+    oauthAuthorizationParams: ConfigEntry[];
   };
   const CREDENTIAL_PAYLOAD_TEMPLATES: Record<CredentialKind, string> = {
     token: '{\n  "token": ""\n}',
@@ -189,7 +222,7 @@
     system: 'system',
     account: 'account'
   };
-  const ROUTING_KEYS = ['default', 'classifier', 'auxiliary_generation', 'compaction', 'evaluator', 'audio_narrative', 'speech_to_text', 'recording_transcription', 'text_to_speech', 'image_generation', 'video_generation', 'video_editing', 'video_analysis', 'attachment_analysis', 'embedding'] as const;
+  const ROUTING_KEYS = ['default', 'classifier', 'auxiliary_generation', 'compaction', 'evaluator', 'audio_narrative', 'speech_to_text', 'recording_transcription', 'text_to_speech', 'image_generation', 'video_generation', 'video_editing', 'video_analysis', 'attachment_analysis', 'captcha_solving', 'embedding'] as const;
   const TEXT_ROUTING_KEYS = ['default', 'classifier', 'auxiliary_generation', 'compaction', 'evaluator', 'audio_narrative'] as const;
   const SAME_SESSION_MODEL_SENTINEL = '__same_session_model__';
   type RoutingKey = (typeof ROUTING_KEYS)[number];
@@ -214,6 +247,7 @@
     { key: 'video_editing', label: 'video_editing', description: 'Optional edit/extension model; inherits video_generation when unset. Source-provider continuity is required.', supportsThinking: false },
     { key: 'video_analysis', label: 'video_analysis', description: 'Verified native video-input model, without frame extraction. Inherits attachment_analysis only if native input is enabled.', supportsThinking: false },
     { key: 'attachment_analysis', label: 'attachment_analysis', description: 'Fallback model for artifact_read and binary read analysis when the main chat model lacks image/PDF/file capabilities.', supportsThinking: false },
+    { key: 'captcha_solving', label: 'Captchas (captcha_solving)', description: 'Vision model that solves image captchas met by web and browser tools. Falls back to attachment_analysis when unset.', supportsThinking: false },
     { key: 'embedding', label: 'embedding', description: 'Embedding model route for Knowledgebase indexing and vector search. Use models like text-embedding-3-small, bge, e5, or gte.', supportsThinking: false }
   ];
 
@@ -237,6 +271,7 @@
       video_editing: { model: null, reasoning_effort: null },
       video_analysis: { model: null, reasoning_effort: null },
       attachment_analysis: { model: null, reasoning_effort: null },
+      captcha_solving: { model: null, reasoning_effort: null },
       embedding: { model: null, reasoning_effort: null }
     };
   }
@@ -257,6 +292,7 @@
       video_editing: emptyRoutingEntry(),
       video_analysis: emptyRoutingEntry(),
       attachment_analysis: emptyRoutingEntry(),
+      captcha_solving: emptyRoutingEntry(),
       embedding: emptyRoutingEntry()
     };
   }
@@ -290,6 +326,11 @@
     backend: 'direct',
     search_backend: 'direct',
     fetch_backend: 'direct',
+    search_backends: ['direct'],
+    fetch_backends: ['direct'],
+    active_search_backends: ['direct'],
+    active_fetch_backends: ['direct'],
+    browser_search_enabled: true,
     fetch_fallback_browser: true,
     browser_fetch_session_idle_seconds: 60,
     browser_fetch_wait_timeout_seconds: 30,
@@ -297,6 +338,15 @@
     browser_fetch_wait_until: 'domcontentloaded',
     browser_fetch_network_idle_after_dom_seconds: 3,
     browser_fetch_headed_fallback_enabled: true,
+    browser_search_engines: ['google', 'duckduckgo', 'brave', 'startpage'],
+    browser_search_parallel: 2,
+    browser_search_max_sessions_per_user: 4,
+    browser_search_session_idle_seconds: 900,
+    browser_search_min_interval_seconds: 3,
+    browser_search_captcha_cooldown_seconds: 1800,
+    browser_human_timing: 'normal',
+    search_browser_budget_seconds: 75,
+    fetch_primary_budget_ratio: 0.4,
     tavily_configured: false,
     tavily_enabled: true,
     brave_configured: false,
@@ -312,8 +362,9 @@
     available_fetch_backends: ['direct'],
   });
   let webBackendForm = $state('direct');
-  let webSearchBackendForm = $state('direct');
-  let webFetchBackendForm = $state('direct');
+  let webSearchOrderForm = $state<WebSearchBackendName[]>(['direct']);
+  let webFetchOrderForm = $state<WebFetchBackendName[]>(['direct']);
+  let webBrowserSearchForm = $state(true);
   let webFetchFallbackBrowserForm = $state(true);
   let webBrowserFetchSessionIdleForm = $state(60);
   let webBrowserFetchWaitTimeoutForm = $state(30);
@@ -321,6 +372,7 @@
   let webBrowserFetchWaitUntilForm = $state('domcontentloaded');
   let webBrowserFetchNetworkIdleForm = $state(3);
   let webBrowserFetchHeadedFallbackForm = $state(false);
+  let webBrowserKnobsForm = $state<BrowserSearchKnobs>(defaultBrowserSearchKnobs());
   let editingWebBackend = $state<WebBackendEditValue | null>(null);
   let showExecutorForm = $state(false);
   let executorForm = $state({ executor_id: '', name: '', executor_type: 'websocket', labels: '', status: 'active', shared: false, is_default: false });
@@ -453,11 +505,10 @@
   let addModelId = $state('');
   let showAdvancedSettings = $state(false);
   let showSecretModal = $state(false);
-  let secretModalTarget = $state<'provider' | 'mcp'>('provider');
-  let mcpSecretTargetKey = $state('');
   let secretModalName = $state('');
   let secretModalValue = $state('');
-  let agents = $state<Array<{ agent_id: string; name: string; is_system?: boolean }>>([]);
+  let agents = $state<VaultAgent[]>([]);
+  let vaultConnections = $state<CredentialStoreConnection[]>([]);
   let apiKeys = $state<ApiKeyMetadata[]>([]);
   let createdApiKey = $state<ApiKeyCreateResponse | null>(null);
   let newApiKeyName = $state('');
@@ -606,6 +657,36 @@
     if (request === credentialsReload) credentials = next;
   }
 
+  async function loadVaultAgents(): Promise<VaultAgent[]> {
+    return (await api.agents.listAll()).map((agent) => ({
+      agent_id: agent.agent_id, name: agent.name, is_system: agent.is_system,
+      is_shared_with_me: agent.is_shared_with_me,
+      allowed_credentials: allowedCredentialsOf(agent.permissions)
+    }));
+  }
+
+  let choicesReload = 0;
+
+  /** What the MCP server form offers. The server list neither waits for it nor fails with it. */
+  async function loadStoredValueChoices(): Promise<void> {
+    const request = ++choicesReload;
+    // The tab of secrets loads and edits the same lists itself.
+    const wanted = () => request === choicesReload && activeTab === 'tools';
+    try {
+      await Promise.all([
+        reloadCredentials(),
+        api.credentialStores.list().then((next) => { if (wanted()) vaultConnections = next; }),
+        loadVaultAgents().then((next) => { if (wanted()) agents = next; })
+      ]);
+    } catch (caughtError) {
+      reportStoredValuesFailure(caughtError);
+    }
+  }
+
+  function reportStoredValuesFailure(caughtError: unknown): void {
+    if (activeTab === 'tools') addToast(asApiError(caughtError).message, 'error', 6_000, 'Unable to load stored values');
+  }
+
   function openCredentialDialog(): void {
     credentialForm = emptyCredentialForm();
     storedFormBaseline = JSON.stringify(credentialForm);
@@ -646,10 +727,10 @@
         passwordForm, newApiKeyName, newApiKeyExpiresInDays
       });
       case 'web': return JSON.stringify({
-        webSearchBackendForm, webFetchBackendForm, webFetchFallbackBrowserForm,
+        webSearchOrderForm, webFetchOrderForm, webBrowserSearchForm, webFetchFallbackBrowserForm,
         webBrowserFetchSessionIdleForm, webBrowserFetchWaitTimeoutForm,
         webBrowserFetchNavigationTimeoutForm, webBrowserFetchWaitUntilForm,
-        webBrowserFetchNetworkIdleForm, webBrowserFetchHeadedFallbackForm
+        webBrowserFetchNetworkIdleForm, webBrowserFetchHeadedFallbackForm, webBrowserKnobsForm
       });
       default: return '';
     }
@@ -901,6 +982,12 @@
           entry?.supports_audio_input ||
           entry?.supports_file_input
         );
+      });
+    }
+    if (routeKey === 'captcha_solving') {
+      return options.filter((option) => {
+        const entry = findModelEntry(option.value);
+        return isChatModel(entry ?? { model_id: option.value }) && Boolean(entry?.supports_vision);
       });
     }
     if (routeKey === 'embedding') {
@@ -1318,35 +1405,40 @@
   }
 
   function openSecretModal(): void {
-    secretModalTarget = 'provider';
     secretModalName = providerForm.auth_secret_name || `${providerForm.preset}_api_key`;
     secretModalValue = '';
     showSecretModal = true;
   }
 
-  function openMcpSecretModal(key: string): void {
-    secretModalTarget = 'mcp';
-    mcpSecretTargetKey = key;
-    secretModalName = key ? key.toLowerCase() : 'mcp_secret';
-    secretModalValue = '';
-    showSecretModal = true;
-  }
-
-  function parseMcpEntries(values: Record<string, string>): MCPEnvVar[] {
-    return Object.entries(values).map(([key, value]) => ({
-      key,
-      value: value.startsWith('$secret:') ? value.slice('$secret:'.length) : value,
-      type: value.startsWith('$secret:') ? 'secret' : 'literal'
-    }));
-  }
-
-  function serializeMcpEntries(entries: MCPEnvVar[]): Record<string, string> {
-    return Object.fromEntries(
-      entries
-        .filter((entry) => entry.key.trim() && entry.value.trim())
-        .map((entry) => [entry.key.trim(), entry.type === 'secret' ? `$secret:${entry.value.trim()}` : entry.value.trim()])
-    );
-  }
+  const storedValues = $derived<StoredValueCatalog>({
+    credentials, secrets, connections: vaultConnections,
+    update: (change) => {
+      if (change.secrets) secrets = change.secrets;
+      if (!change.credentials) return;
+      credentials = change.credentials;
+      // The list it was added to may have been incomplete, and an older one may still arrive.
+      void reloadCredentials().catch(reportStoredValuesFailure);
+    }
+  });
+  /** Agents whose access can stand behind a private server's bearer token. */
+  const bearerAgents = $derived(agents.filter((agent) => !agent.is_system && !agent.is_shared_with_me));
+  const bearerAgentLacksAccess = $derived.by(() => {
+    const reference = parseStoredReference(mcpForm.bearerRef);
+    const agent = bearerAgents.find((item) => item.agent_id === mcpForm.bearerAgentId);
+    return !!reference && !!agent && !agent.allowed_credentials?.includes(reference.name);
+  });
+  /** What is still missing before the server can be saved; null when nothing is. */
+  const mcpFormProblem = $derived.by((): string | null => {
+    if (!mcpForm.name.trim()) return 'Enter a name.';
+    if (mcpForm.transport === 'stdio') {
+      if (hasOpenChoice(mcpForm.envVars)) return 'Choose the stored value of every variable.';
+      return validateStdioCommand(mcpForm.command);
+    }
+    if (hasOpenChoice(mcpForm.headers)) return 'Choose the stored value of every header.';
+    if (mcpForm.authType !== 'credential_bearer') return null;
+    if (!mcpForm.bearerRef) return 'Choose the token.';
+    return mcpForm.bearerAgentId ? null : 'Choose the agent.';
+  });
 
   function defaultOAuthExecutorLabel(): string {
     const candidates = executorConfigs.filter((executor) => executor.executor_type !== 'in_process');
@@ -1370,6 +1462,8 @@
       description: '',
       shared: false,
       authType: 'none',
+      bearerRef: '',
+      bearerAgentId: '',
       oauthIssuer: '',
       oauthAuthorizationServer: '',
       oauthResource: '',
@@ -1385,11 +1479,6 @@
     };
   }
 
-  function mcpAuthType(config: MCPAuthConfig | null | undefined): MCPAuthType {
-    const type = config?.type;
-    return type === 'static_headers' || type === 'oauth2' ? type : 'none';
-  }
-
   function mcpFormFromServer(server: MCPServerConfigResponse): MCPServerFormState {
     const authConfig = server.auth_config;
     return {
@@ -1399,35 +1488,37 @@
       command: server.command || '',
       url: server.url || '',
       args: (server.args || []).join('\n'),
-      envVars: parseMcpEntries(server.env || {}),
-      headers: parseMcpEntries(server.headers || {}),
+      envVars: parseEntries(server.env),
+      headers: parseEntries(server.headers),
       timeout_seconds: server.timeout_seconds,
       description: server.description || '',
       shared: !!server.shared,
-      authType: mcpAuthType(authConfig),
+      authType: authConfig?.type ?? 'none',
+      bearerRef: authConfig?.credential_ref || '',
+      bearerAgentId: authConfig?.credential_agent_id || '',
       oauthIssuer: authConfig?.issuer || '',
       oauthAuthorizationServer: authConfig?.authorization_server || '',
       oauthResource: authConfig?.resource || '',
       oauthScopes: (authConfig?.scopes || []).join(' '),
       oauthClientId: authConfig?.client_id || '',
-      oauthClientSecretRef: authConfig?.client_secret_ref?.startsWith('$secret:')
-        ? authConfig.client_secret_ref.slice('$secret:'.length)
-        : authConfig?.client_secret_ref || '',
+      oauthClientSecretRef: authConfig?.client_secret_ref || '',
       oauthRedirectUri: authConfig?.redirect_uri || '',
       oauthCallbackMode: authConfig?.callback_mode || 'auto',
       oauthExecutorId: authConfig?.oauth_executor_id || '',
       oauthDynamicClientRegistration: authConfig?.dynamic_client_registration === true,
       oauthClientMetadataDocumentUrl: authConfig?.client_metadata_document_url || '',
-      oauthAuthorizationParams: parseMcpEntries(authConfig?.authorization_params || {})
+      oauthAuthorizationParams: parseEntries(authConfig?.authorization_params)
     };
   }
 
   function mcpAuthConfigFromForm(): MCPAuthConfig {
+    if (mcpForm.authType === 'credential_bearer') {
+      return { type: 'credential_bearer', credential_ref: mcpForm.bearerRef, credential_agent_id: mcpForm.bearerAgentId };
+    }
     if (mcpForm.authType !== 'oauth2') {
       return { type: mcpForm.authType };
     }
     const scopes = mcpForm.oauthScopes.split(/\s+/).map((scope) => scope.trim()).filter(Boolean);
-    const clientSecretRef = mcpForm.oauthClientSecretRef.trim();
     return {
       type: 'oauth2',
       issuer: mcpForm.oauthIssuer.trim() || null,
@@ -1435,15 +1526,13 @@
       resource: mcpForm.oauthResource.trim() || null,
       scopes,
       client_id: mcpForm.oauthClientId.trim() || null,
-      client_secret_ref: clientSecretRef
-        ? (clientSecretRef.startsWith('$secret:') ? clientSecretRef : `$secret:${clientSecretRef}`)
-        : null,
+      client_secret_ref: mcpForm.oauthClientSecretRef || null,
       redirect_uri: mcpForm.oauthRedirectUri.trim() || null,
       callback_mode: mcpForm.oauthCallbackMode,
       oauth_executor_id: mcpForm.oauthExecutorId.trim() || null,
       dynamic_client_registration: mcpForm.oauthDynamicClientRegistration,
       client_metadata_document_url: mcpForm.oauthClientMetadataDocumentUrl.trim() || null,
-      authorization_params: serializeMcpEntries(mcpForm.oauthAuthorizationParams)
+      authorization_params: serializeEntries(mcpForm.oauthAuthorizationParams)
     };
   }
 
@@ -1458,25 +1547,11 @@
       await api.secrets.upsert({
         name: secretModalName,
         value: secretModalValue,
-        scope: secretModalTarget === 'provider' ? 'system' : 'user',
+        scope: 'system',
         agent_id: null,
-        description: secretModalTarget === 'provider'
-          ? `API key for provider ${providerForm.display_name || providerForm.provider_id}`
-          : `MCP config secret for ${mcpSecretTargetKey || 'entry'}`
+        description: `API key for provider ${providerForm.display_name || providerForm.provider_id}`
       });
-      if (secretModalTarget === 'provider') {
-        providerForm.auth_secret_name = secretModalName;
-      } else {
-        const targetEntries = mcpForm.transport === 'stdio' ? mcpForm.envVars : mcpForm.headers;
-        const nextEntries: MCPEnvVar[] = targetEntries.map((entry) =>
-          entry.key === mcpSecretTargetKey ? { ...entry, type: 'secret', value: secretModalName } : entry
-        );
-        if (mcpForm.transport === 'stdio') {
-          mcpForm.envVars = nextEntries;
-        } else {
-          mcpForm.headers = nextEntries;
-        }
-      }
+      providerForm.auth_secret_name = secretModalName;
       secretModalValue = '';
       showSecretModal = false;
       // Refresh secrets list
@@ -1535,9 +1610,7 @@
         [secrets, credentials, agents] = await Promise.all([
           api.secrets.list(),
           api.credentials.list(),
-          api.agents.list().then((page) => page.items.map((a) => ({
-            agent_id: a.agent_id, name: a.name, is_system: a.is_system
-          })))
+          loadVaultAgents()
         ]);
         break;
       case 'executors':
@@ -1550,6 +1623,7 @@
         [health, diagnostics] = await Promise.all([api.system.health(), api.system.diagnostics()]);
         break;
       case 'tools':
+        void loadStoredValueChoices();
         [mcpServerConfigs, secrets, executorConfigs, executorTools] = await Promise.all([
           api.tools.listMcpServerConfigs(), api.secrets.list(), api.executor.list(), api.tools.executorTools()
         ]);
@@ -1634,6 +1708,9 @@
         model: modelRouting.attachment_analysis.model ?? '',
         reasoningEffort: ''
       },
+      captcha_solving: {
+        model: modelRouting.captcha_solving?.model ?? '', reasoningEffort: ''
+      },
       embedding: {
         model: modelRouting.embedding?.model ?? '',
         reasoningEffort: ''
@@ -1644,8 +1721,9 @@
     if (activeTab === 'web') {
     webConfig = await api.webConfig.status();
     webBackendForm = webConfig.backend;
-    webSearchBackendForm = webConfig.search_backend ?? webConfig.backend;
-    webFetchBackendForm = webConfig.fetch_backend ?? webConfig.backend;
+    webSearchOrderForm = knownWebBackendOrder(webConfig.search_backends, WEB_SEARCH_BACKEND_NAMES);
+    webFetchOrderForm = knownWebBackendOrder(webConfig.fetch_backends, WEB_FETCH_BACKEND_NAMES);
+    webBrowserSearchForm = webConfig.browser_search_enabled;
     webFetchFallbackBrowserForm = webConfig.fetch_fallback_browser ?? true;
     webBrowserFetchSessionIdleForm = webConfig.browser_fetch_session_idle_seconds ?? 60;
     webBrowserFetchWaitTimeoutForm = webConfig.browser_fetch_wait_timeout_seconds ?? 30;
@@ -1653,6 +1731,7 @@
     webBrowserFetchWaitUntilForm = webConfig.browser_fetch_wait_until ?? 'domcontentloaded';
     webBrowserFetchNetworkIdleForm = webConfig.browser_fetch_network_idle_after_dom_seconds ?? 3;
     webBrowserFetchHeadedFallbackForm = webConfig.browser_fetch_headed_fallback_enabled ?? true;
+    webBrowserKnobsForm = browserSearchKnobsFrom(webConfig);
     }
 
     if (activeTab === 'providers') {
@@ -1830,8 +1909,8 @@
   async function saveMcpForm(): Promise<void> {
     if (mcpFormSaving) return;
     const args = mcpForm.args.split('\n').flatMap((s) => s.trim().split(/\s+/)).filter(Boolean);
-    const env = serializeMcpEntries(mcpForm.envVars);
-    const headers = serializeMcpEntries(mcpForm.headers);
+    const env = serializeEntries(mcpForm.envVars);
+    const headers = serializeEntries(mcpForm.headers);
     const stdio = mcpForm.transport === 'stdio';
     const editing = editingMcpServer;
     mcpFormSaving = true;
@@ -2331,6 +2410,9 @@
           model: routingForm.attachment_analysis.model || null,
           reasoning_effort: null
         },
+        captcha_solving: {
+          model: routingForm.captcha_solving.model || null, reasoning_effort: null
+        },
         embedding: {
           model: routingForm.embedding.model || null,
           reasoning_effort: null
@@ -2363,7 +2445,8 @@
         name: secretForm.name,
         value: secretForm.value,
         scope: secretForm.scope,
-        agent_id: secretForm.agent_id || null,
+        // The form keeps the chosen agent while the scope changes.
+        agent_id: secretForm.scope === 'agent' ? secretForm.agent_id : null,
         description: secretForm.description || null
       });
     } catch (caughtError) {
@@ -2457,7 +2540,9 @@
   async function deleteCredential(credential: CredentialMetadata): Promise<void> {
     const confirmed = await confirmAction({
       title: 'Delete credential?',
-      message: `Delete ${credential.label}? Stored credential material cannot be recovered after deletion.`,
+      message: credential.source === 'builtin'
+        ? `Delete ${credential.label}? Stored credential material cannot be recovered after deletion.`
+        : `Delete ${credential.label}? Only the link is removed; the item stays in its source.`,
       confirmLabel: 'Delete credential'
     });
     if (!confirmed) return;
@@ -2469,8 +2554,9 @@
       addToast('Credential deleted.', 'success');
       initialSnapshot = snapshotState();
     } catch (caughtError) {
-      error = asApiError(caughtError).message;
-      addToast(error, 'error', 4_000, 'Unable to delete credential');
+      const failure = credentialRemovalError(credential, asApiError(caughtError), vaultConnections);
+      error = failure.message;
+      addToast(failure.message, 'error', 6_000, failure.title);
     } finally {
       busy = false;
     }
@@ -2529,32 +2615,42 @@
     }
   };
 
-  function searchBackendDescription(backend: string): string {
-    if (backend === 'direct') {
-      return 'Direct search uses DDGS metasearch. Free and zero-setup, but community-maintained and occasionally less reliable than Brave, Tavily, or your own SearXNG instance.';
-    }
-    return WEB_BACKEND_INFO[backend]?.description ?? '';
-  }
+  const WEB_SEARCH_ORDER_LABELS: Record<string, string> = {
+    browser: 'Browser',
+    searxng: 'SearXNG',
+    brave: 'Brave Search',
+    tavily: 'Tavily',
+    direct: 'Direct (DDGS)'
+  };
 
-  function fetchBackendDescription(backend: string): string {
-    if (backend === 'direct') {
-      return webFetchFallbackBrowserForm
-        ? 'Direct fetch uses httpx + trafilatura for clean extraction, then automatically retries through the executor browser on Cloudflare/JS-required failures.'
-        : 'Direct fetch uses httpx + trafilatura for clean extraction. Browser fallback is disabled, so blocked or JS-required pages return the direct error.';
-    }
-    if (backend === 'tavily') {
-      return 'Tavily extract API for every fetch. Also enables Tavily-native web_crawl, web_map, and web_research.';
-    }
-    return WEB_BACKEND_INFO[backend]?.description ?? '';
-  }
+  const WEB_FETCH_ORDER_LABELS: Record<string, string> = {
+    direct: 'Direct extraction',
+    browser: 'Browser',
+    tavily: 'Tavily extract'
+  };
+
+  const BROWSER_SEARCH_ENGINE_LABELS: Record<string, string> = {
+    google: 'Google',
+    duckduckgo: 'DuckDuckGo',
+    brave: 'Brave',
+    startpage: 'Startpage'
+  };
+
+  const HUMAN_TIMING_LABELS: Record<string, string> = {
+    off: 'Off (fixed pauses)',
+    low: 'Low',
+    normal: 'Normal',
+    high: 'High (slowest)'
+  };
 
   async function saveWebBackend(): Promise<void> {
     busy = true;
     error = '';
     try {
       webConfig = await api.webConfig.updateDefaults({
-        search_backend: webSearchBackendForm as 'direct' | 'tavily' | 'brave' | 'searxng',
-        fetch_backend: webFetchBackendForm as 'direct' | 'tavily' | 'browser'
+        search_backends: webSearchOrderForm,
+        fetch_backends: webFetchOrderForm,
+        browser_search_enabled: webBrowserSearchForm
       });
       webBackendForm = webConfig.backend;
       await api.settings.update('web.fetch_fallback_browser', webFetchFallbackBrowserForm);
@@ -2564,9 +2660,13 @@
       await api.settings.update('web.browser_fetch.wait_until', webBrowserFetchWaitUntilForm);
       await api.settings.update('web.browser_fetch.network_idle_after_dom_seconds', Number(webBrowserFetchNetworkIdleForm));
       await api.settings.update('web.browser_fetch.headed_fallback_enabled', webBrowserFetchHeadedFallbackForm);
+      for (const [key, value] of browserSearchKnobSettings(webBrowserKnobsForm, browserSearchKnobsFrom(webConfig))) {
+        await api.settings.update(key, value);
+      }
       webConfig = await api.webConfig.status();
-      webSearchBackendForm = webConfig.search_backend ?? 'direct';
-      webFetchBackendForm = webConfig.fetch_backend ?? 'direct';
+      webSearchOrderForm = knownWebBackendOrder(webConfig.search_backends, WEB_SEARCH_BACKEND_NAMES);
+      webFetchOrderForm = knownWebBackendOrder(webConfig.fetch_backends, WEB_FETCH_BACKEND_NAMES);
+      webBrowserSearchForm = webConfig.browser_search_enabled;
       webFetchFallbackBrowserForm = webConfig.fetch_fallback_browser ?? true;
       webBrowserFetchSessionIdleForm = webConfig.browser_fetch_session_idle_seconds ?? 60;
       webBrowserFetchWaitTimeoutForm = webConfig.browser_fetch_wait_timeout_seconds ?? 30;
@@ -2574,6 +2674,7 @@
       webBrowserFetchWaitUntilForm = webConfig.browser_fetch_wait_until ?? 'domcontentloaded';
       webBrowserFetchNetworkIdleForm = webConfig.browser_fetch_network_idle_after_dom_seconds ?? 3;
       webBrowserFetchHeadedFallbackForm = webConfig.browser_fetch_headed_fallback_enabled ?? true;
+    webBrowserKnobsForm = browserSearchKnobsFrom(webConfig);
       notice = 'Web backend updated.';
       addToast('Web backend updated.', 'success');
       initialSnapshot = snapshotState();
@@ -2589,27 +2690,10 @@
     editingWebBackend = createWebBackendEditValue(backend, webConfig);
   }
 
-  function resetDisabledBackendSelections(backend: EditableWebBackend): void {
-    if (webSearchBackendForm === backend || webConfig.search_backend === backend) {
-      webSearchBackendForm = 'direct';
-    }
-    if (webFetchBackendForm === backend || webConfig.fetch_backend === backend) {
-      webFetchBackendForm = 'direct';
-    }
-    if (webBackendForm === backend || webConfig.backend === backend) {
-      webBackendForm = 'direct';
-    }
-  }
-
   async function refreshWebBackendAfterFailure(backend: EditableWebBackend): Promise<void> {
     try {
       webConfig = await api.webConfig.status();
       [settings, secrets] = await Promise.all([api.settings.list(), api.secrets.list()]);
-      const isAvailable = webConfig.available_search_backends.includes(backend)
-        || webConfig.available_fetch_backends.includes(backend);
-      if (!isAvailable) {
-        resetDisabledBackendSelections(backend);
-      }
       if (editingWebBackend?.backend === backend) {
         editingWebBackend = createWebBackendEditValue(backend, webConfig);
       }
@@ -2631,9 +2715,6 @@
         searxng_categories: value.searxngCategories.trim(),
         searxng_language: value.searxngLanguage.trim()
       });
-      if (!value.enabled) {
-        resetDisabledBackendSelections(value.backend);
-      }
       [settings, secrets] = await Promise.all([api.settings.list(), api.secrets.list()]);
       if (editingWebBackend?.backend === value.backend) {
         editingWebBackend = null;
@@ -2668,7 +2749,6 @@
         enabled: false,
         remove_configuration: true
       });
-      resetDisabledBackendSelections(backend);
       [settings, secrets] = await Promise.all([api.settings.list(), api.secrets.list()]);
       if (editingWebBackend?.backend === backend) {
         editingWebBackend = null;
@@ -3323,7 +3403,7 @@
                     <div class="flex gap-2">
                       <select bind:value={providerForm.auth_secret_name} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
                         <option value="">Select credential...</option>
-                        {#each secrets.filter((s) => s.scope === 'global' || s.scope === 'user') as secret}
+                        {#each secrets.filter((s) => !s.revoked && (s.scope === 'global' || s.scope === 'user')) as secret}
                           <option value={secret.name}>{secret.name}{secret.description ? ` — ${secret.description}` : ''}</option>
                         {/each}
                       </select>
@@ -3844,7 +3924,7 @@
               <li class="flex items-center justify-between gap-3 rounded-2xl border border-separator bg-canvas/70 px-4 py-3">
                 <div class="min-w-0">
                   <p class="truncate font-mono text-sm text-strong">{secret.name}</p>
-                  <p class="truncate text-xs text-muted">{secret.scope}{secret.agent_id ? ` · ${secret.agent_id}` : ''}{secret.description ? ` · ${secret.description}` : ''}</p>
+                  <p class="truncate text-xs text-muted">{secret.revoked ? 'Revoked · ' : ''}{secret.scope}{secret.agent_id ? ` · ${secret.agent_id}` : ''}{secret.description ? ` · ${secret.description}` : ''}</p>
                 </div>
                 <Button size="icon" variant="danger" title="Delete secret" aria-label={`Delete secret ${secret.name}`} onclick={() => deleteSecret(secret)} disabled={busy}>
                   <Trash2 class="h-4 w-4" aria-hidden="true" />
@@ -3923,6 +4003,8 @@
         </BlockingDialog>
       {/if}
 
+      <VaultConnections {agents} {credentials} bind:connections={vaultConnections} onCredentialsChanged={reloadCredentials} />
+
       <Card class="mt-5 space-y-4 p-5">
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -3936,15 +4018,13 @@
         {:else}
           <ul class="space-y-2">
             {#each credentials as credential (credential.credential_id)}
-              <li class="flex items-center justify-between gap-3 rounded-2xl border border-separator bg-canvas/70 px-4 py-3">
-                <div class="min-w-0">
-                  <p class="truncate font-medium text-strong">{credential.label}</p>
-                  <p class="truncate text-xs text-muted">{credential.credential_id} · {credential.kind} · {credential.status}</p>
-                </div>
-                <Button size="icon" variant="danger" title="Delete credential" aria-label={`Delete credential ${credential.label}`} onclick={() => deleteCredential(credential)} disabled={busy}>
-                  <Trash2 class="h-4 w-4" aria-hidden="true" />
-                </Button>
-              </li>
+              <CredentialListItem
+                {credential}
+                {busy}
+                connectionName={linkedConnectionName(credential, vaultConnections)}
+                usedBy={credential.source !== 'builtin' ? credentialUsers(credential.credential_id, agents) : null}
+                onDelete={deleteCredential}
+              />
             {/each}
           </ul>
         {/if}
@@ -4149,6 +4229,16 @@
               </label>
             {/each}
 
+            <label class="flex items-center justify-between gap-3 rounded-2xl border border-separator bg-canvas/70 px-4 py-3 text-sm" data-setting="keymap">
+              Keyboard shortcuts in apps
+              <select
+                class="rounded-lg border border-control-border bg-surface px-2 py-1"
+                value={$userPreferences.display.keymap} disabled={busy}
+                onchange={(event) => void updateDisplayPreference('keymap', event.currentTarget.value as 'standard' | 'vim')}
+              >
+                <option value="standard">Standard</option><option value="vim">Vim</option>
+              </select>
+            </label>
             <label class="flex items-center justify-between gap-3 rounded-2xl border border-separator bg-canvas/70 px-4 py-3 text-sm">
               Project badge in conversations
               <select
@@ -4295,29 +4385,108 @@
               <h2 class="mt-1 text-lg font-semibold text-strong">Search and fetch backends</h2>
             </div>
             <p class="text-sm leading-6 text-muted">
-              Search and fetch are independent. Each agent's <code>web_search</code> uses the search backend. <code>web_fetch</code> should usually stay on direct extraction so browser fallback can rescue Cloudflare-blocked or JS-required pages automatically.
+              Backends run in this order. When one fails, finds nothing or cannot run on the executor, the next one answers. Agents can pick any active backend for a single call. Removed backends are never used.
             </p>
-            <label class="space-y-2 text-sm font-medium text-foreground">
-              <span>Search backend</span>
-              <select bind:value={webSearchBackendForm} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
-                <option value="direct">Direct (DDGS metasearch)</option>
-                <option value="tavily" disabled={!webConfig.available_search_backends.includes('tavily')}>{WEB_BACKEND_INFO.tavily.label}{webConfig.available_search_backends.includes('tavily') ? '' : ' (unavailable)'}</option>
-                <option value="brave" disabled={!webConfig.available_search_backends.includes('brave')}>{WEB_BACKEND_INFO.brave.label}{webConfig.available_search_backends.includes('brave') ? '' : ' (unavailable)'}</option>
-                <option value="searxng" disabled={!webConfig.available_search_backends.includes('searxng')}>{WEB_BACKEND_INFO.searxng.label}{webConfig.available_search_backends.includes('searxng') ? '' : ' (unavailable)'}</option>
-              </select>
-            </label>
-            <p class="text-sm leading-6 text-muted">{searchBackendDescription(webSearchBackendForm)}</p>
-            <label class="space-y-2 text-sm font-medium text-foreground">
-              <span>Fetch backend</span>
-              <select bind:value={webFetchBackendForm} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
-                <option value="direct">Direct extraction (httpx + trafilatura)</option>
-                <option value="tavily" disabled={!webConfig.available_fetch_backends.includes('tavily')}>{WEB_BACKEND_INFO.tavily.label}{webConfig.available_fetch_backends.includes('tavily') ? '' : ' (unavailable)'}</option>
-                <option value="browser">{WEB_BACKEND_INFO.browser.label}</option>
-              </select>
-            </label>
-            <p class="text-sm leading-6 text-muted">{fetchBackendDescription(webFetchBackendForm)}</p>
+            {#snippet backendOrder(listLabel: string, axis: WebBackendAxis | null, order: string[], names: readonly string[], labels: Record<string, string>, onChange: (order: string[]) => void)}
+              <ol class="divide-y divide-separator overflow-hidden rounded-2xl border border-separator bg-canvas/50" aria-label={listLabel}>
+                {#each order as backend, index (backend)}
+                  {@const status = axis ? webBackendOrderStatus(backend, axis, webConfig) : 'Active'}
+                  <li class="flex items-center gap-3 px-4 py-2 text-sm">
+                    <span class="w-4 text-xs tabular-nums text-quiet">{index + 1}</span>
+                    <span class="min-w-0 flex-1">
+                      <span class="block font-medium {status === 'Active' ? 'text-foreground' : 'text-muted'}">{labels[backend] ?? backend}</span>
+                      {#if status !== 'Active'}
+                        <span class="block text-xs text-quiet">{status}, skipped</span>
+                      {/if}
+                    </span>
+                    <Button variant="ghost" size="icon" disabled={index === 0} aria-label={`Move ${labels[backend] ?? backend} up`} onclick={() => onChange(moveWebBackend(order, index, -1))}>
+                      <ChevronUp class="h-4 w-4" />
+                    </Button>
+                    <Button variant="ghost" size="icon" disabled={index === order.length - 1} aria-label={`Move ${labels[backend] ?? backend} down`} onclick={() => onChange(moveWebBackend(order, index, 1))}>
+                      <ChevronDown class="h-4 w-4" />
+                    </Button>
+                    <Button variant="ghost" size="icon" disabled={order.length === 1} aria-label={`Remove ${labels[backend] ?? backend}`} onclick={() => onChange(order.filter((name) => name !== backend))}>
+                      <CircleMinus class="h-4 w-4" />
+                    </Button>
+                  </li>
+                {/each}
+                {#each excludedWebBackends(order, names) as backend (backend)}
+                  <li class="flex items-center gap-3 px-4 py-2 text-sm">
+                    <span class="w-4"></span>
+                    <span class="min-w-0 flex-1">
+                      <span class="block font-medium text-muted">{labels[backend] ?? backend}</span>
+                      <span class="block text-xs text-quiet">Not used</span>
+                    </span>
+                    <Button variant="ghost" size="icon" aria-label={`Add ${labels[backend] ?? backend}`} onclick={() => onChange([...order, backend])}>
+                      <CirclePlus class="h-4 w-4" />
+                    </Button>
+                  </li>
+                {/each}
+              </ol>
+            {/snippet}
+            <div class="space-y-2">
+              <p class="text-sm font-medium text-foreground">Search order</p>
+              {@render backendOrder('Search backend order', 'search', webSearchOrderForm, WEB_SEARCH_BACKEND_NAMES, WEB_SEARCH_ORDER_LABELS, (order) => { webSearchOrderForm = order as WebSearchBackendName[]; })}
+            </div>
             <label class="flex items-start gap-3 rounded-2xl border border-separator bg-canvas/50 px-4 py-3 text-sm text-foreground">
-              <input bind:checked={webFetchFallbackBrowserForm} type="checkbox" class="mt-1 rounded border-control-border bg-canvas text-accent focus:ring-accent" disabled={webFetchBackendForm === 'browser'} />
+              <input bind:checked={webBrowserSearchForm} type="checkbox" class="mt-1 rounded border-control-border bg-canvas text-accent focus:ring-accent" />
+              <span class="space-y-1">
+                <span class="block font-medium text-foreground">Browser search</span>
+                <span class="block text-xs leading-5 text-muted">Search through the executor's real browser (Google, DuckDuckGo, Brave, Startpage). Best relevance, a few seconds slower. Executors without a browser skip it.</span>
+              </span>
+            </label>
+            <div class="space-y-3 rounded-2xl border border-separator bg-canvas/50 px-4 py-3">
+                <p class="text-sm font-medium text-foreground">Browser search</p>
+                <p class="text-xs leading-5 text-muted">Human timing and the fetch share also apply to browser fetch.</p>
+                <div class="space-y-1">
+                  <p class="text-xs text-muted">Search engines</p>
+                  {@render backendOrder('Browser search engine order', null, webBrowserKnobsForm.engines, BROWSER_SEARCH_ENGINE_NAMES, BROWSER_SEARCH_ENGINE_LABELS, (order) => { webBrowserKnobsForm.engines = order as BrowserSearchKnobs['engines']; })}
+                </div>
+                <div class="grid gap-3 md:grid-cols-2">
+                  <label class="space-y-1 text-sm text-secondary">
+                    <span class="text-xs text-muted">Engines queried at once</span>
+                    <Input bind:value={webBrowserKnobsForm.parallel} type="number" min="1" max="4" step="1" />
+                  </label>
+                  <label class="space-y-1 text-sm text-secondary">
+                    <span class="text-xs text-muted">Human timing</span>
+                    <select bind:value={webBrowserKnobsForm.humanTiming} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
+                      {#each HUMAN_TIMING_INTENSITIES as intensity (intensity)}
+                        <option value={intensity}>{HUMAN_TIMING_LABELS[intensity]}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <label class="space-y-1 text-sm text-secondary">
+                    <span class="text-xs text-muted">Sessions per person (one per engine, so at most 4 open)</span>
+                    <Input bind:value={webBrowserKnobsForm.maxSessionsPerUser} type="number" min="1" max="8" step="1" />
+                  </label>
+                  <label class="space-y-1 text-sm text-secondary">
+                    <span class="text-xs text-muted">Session idle (seconds)</span>
+                    <Input bind:value={webBrowserKnobsForm.sessionIdleSeconds} type="number" min="60" max="3600" step="60" />
+                  </label>
+                  <label class="space-y-1 text-sm text-secondary">
+                    <span class="text-xs text-muted">Gap between queries to one engine (seconds)</span>
+                    <Input bind:value={webBrowserKnobsForm.minIntervalSeconds} type="number" min="1" max="60" step="1" />
+                  </label>
+                  <label class="space-y-1 text-sm text-secondary">
+                    <span class="text-xs text-muted">Pause an engine after a captcha (seconds)</span>
+                    <Input bind:value={webBrowserKnobsForm.captchaCooldownSeconds} type="number" min="60" max="86400" step="60" />
+                  </label>
+                  <label class="space-y-1 text-sm text-secondary">
+                    <span class="text-xs text-muted">Most a search spends in the browser (seconds)</span>
+                    <Input bind:value={webBrowserKnobsForm.searchBrowserBudgetSeconds} type="number" min="10" max="300" step="5" />
+                  </label>
+                  <label class="space-y-1 text-sm text-secondary">
+                    <span class="text-xs text-muted">Share of a fetch for the first attempt</span>
+                    <Input bind:value={webBrowserKnobsForm.fetchPrimaryBudgetRatio} type="number" min="0.1" max="0.9" step="0.05" />
+                  </label>
+                </div>
+              </div>
+            <div class="space-y-2">
+              <p class="text-sm font-medium text-foreground">Fetch order</p>
+              {@render backendOrder('Fetch backend order', 'fetch', webFetchOrderForm, WEB_FETCH_BACKEND_NAMES, WEB_FETCH_ORDER_LABELS, (order) => { webFetchOrderForm = order as WebFetchBackendName[]; })}
+            </div>
+            <label class="flex items-start gap-3 rounded-2xl border border-separator bg-canvas/50 px-4 py-3 text-sm text-foreground">
+              <input bind:checked={webFetchFallbackBrowserForm} type="checkbox" class="mt-1 rounded border-control-border bg-canvas text-accent focus:ring-accent" disabled={webFetchOrderForm[0] === 'browser'} />
               <span class="space-y-1">
                 <span class="block font-medium text-foreground">Browser fallback</span>
                 <span class="block text-xs leading-5 text-muted">Retry direct fetch failures through the executor browser on Cloudflare/JS-required pages. This is recommended for normal direct fetch usage and ignored when fetch backend is set to always use the browser.</span>
@@ -5007,9 +5176,10 @@
               : browserHumanizeInputRaw !== false}
             {@const browserHumanizeIntensity = String(browserConfig.humanize_intensity ?? 'low')}
             {@const browserFingerprintHardeningRaw = browserConfig.fingerprint_hardening}
-            {@const browserFingerprintHardening = browserFingerprintHardeningRaw === undefined
+            {@const browserFingerprintHardeningApplies = String(browserConfig.runtime ?? 'patchright') !== 'patchright'}
+            {@const browserFingerprintHardening = browserFingerprintHardeningApplies && (browserFingerprintHardeningRaw === undefined
               ? browserStealthEnabled
-              : browserFingerprintHardeningRaw !== false}
+              : browserFingerprintHardeningRaw !== false)}
             <details class="group">
               <summary class="cursor-pointer text-xs uppercase tracking-wider text-muted hover:text-secondary select-none">
                 Browser Automation
@@ -5369,7 +5539,7 @@
                     </label>
                   </div>
                   <label class="flex items-center gap-2 text-sm text-secondary">
-                    <input type="checkbox" checked={browserFingerprintHardening} disabled={!browserEnabled}
+                    <input type="checkbox" checked={browserFingerprintHardening} disabled={!browserEnabled || !browserFingerprintHardeningApplies}
                       class="rounded border-control-border bg-raised text-success focus:ring-success/30 disabled:opacity-40"
                       onchange={async (e) => {
                         const checked = e.currentTarget.checked;
@@ -5377,7 +5547,7 @@
                         stageExecutorChange(exec, { config: cfg });
                       }}
                     />
-                    Inject AudioContext / Battery / viewport-jitter fingerprint hardening
+                    Inject AudioContext / Battery / viewport-jitter fingerprint hardening (Playwright runtime only)
                   </label>
                   <label class="space-y-1 text-sm text-secondary">
                     <span class="text-xs text-muted">Site pacing (JSON)</span>
@@ -5676,9 +5846,10 @@
             <h3 class="text-lg font-semibold text-strong">{editingMcpServer ? 'Edit MCP server' : 'New MCP server'}</h3>
           {/snippet}
           {#snippet mcpFormFooter()}
-            <div class="flex justify-end gap-2">
+            <div class="flex flex-wrap items-center justify-end gap-2">
+              {#if mcpFormProblem}<p class="mr-auto basis-full text-xs text-muted sm:basis-auto" role="status">{mcpFormProblem}</p>{/if}
               <Button variant="secondary" size="sm" disabled={mcpFormSaving} onclick={() => showMcpForm = false}>Cancel</Button>
-              <Button variant="primary" size="sm" disabled={mcpFormSaving || !mcpForm.name.trim() || (mcpForm.transport === 'stdio' && !!validateStdioCommand(mcpForm.command))} onclick={saveMcpForm}>
+              <Button variant="primary" size="sm" disabled={mcpFormSaving || !!mcpFormProblem} onclick={saveMcpForm}>
                 {mcpFormSaving ? 'Saving…' : editingMcpServer ? 'Save' : 'Create'}
               </Button>
             </div>
@@ -5736,8 +5907,10 @@
             {/if}
             <div class="space-y-1 text-sm text-foreground">
               <EnvVarEditor
-                envVars={mcpForm.transport === 'stdio' ? mcpForm.envVars : mcpForm.headers}
-                {secrets}
+                entries={mcpForm.transport === 'stdio' ? mcpForm.envVars : mcpForm.headers}
+                catalog={storedValues}
+                shared={isAdmin && mcpForm.shared}
+                prefixes={mcpForm.transport !== 'stdio'}
                 title={mcpForm.transport === 'stdio' ? 'Environment variables' : 'HTTP headers'}
                 emptyMessage={mcpForm.transport === 'stdio' ? 'No environment variables configured.' : 'No HTTP headers configured.'}
                 addLabel={mcpForm.transport === 'stdio' ? 'Add variable' : 'Add header'}
@@ -5750,7 +5923,6 @@
                     mcpForm.headers = next;
                   }
                 }}
-                onCreateSecret={openMcpSecretModal}
               />
             </div>
             {#if mcpForm.transport !== 'stdio'}
@@ -5762,6 +5934,7 @@
                       <option value="none">None</option>
                       <option value="static_headers">Static headers</option>
                       <option value="oauth2">OAuth 2.1 / MCP authorization</option>
+                      <option value="credential_bearer" disabled={isAdmin && mcpForm.shared}>Bearer token of one agent</option>
                     </select>
                   </label>
                   <div class="text-xs text-quiet">
@@ -5769,11 +5942,34 @@
                       Cognis will open a browser authorization URL when this MCP server needs access and store OAuth tokens encrypted per user.
                     {:else if mcpForm.authType === 'static_headers'}
                       Use HTTP headers above for manually managed tokens.
+                    {:else if mcpForm.authType === 'credential_bearer'}
+                      Only the chosen agent can use this server, and only while it has access to the token.
                     {:else}
                       No MCP authentication metadata will be configured.
                     {/if}
                   </div>
                 </div>
+                {#if mcpForm.authType === 'credential_bearer'}
+                  <div class="grid gap-4 md:grid-cols-2">
+                    <div class="space-y-1 text-sm text-foreground">
+                      <span>Token</span>
+                      <StoredValueField value={mcpForm.bearerRef} label="Token" catalog={storedValues} secrets="none"
+                        suggestedName={mcpForm.name} onchange={(next) => { mcpForm.bearerRef = next; }} />
+                    </div>
+                    <label class="space-y-1 text-sm text-foreground">
+                      <span>Agent</span>
+                      <select bind:value={mcpForm.bearerAgentId} class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground">
+                        <option value="">Choose an agent</option>
+                        {#each bearerAgents as agent (agent.agent_id)}
+                          <option value={agent.agent_id}>{agent.name}</option>
+                        {/each}
+                      </select>
+                      {#if bearerAgentLacksAccess}
+                        <span class="block text-xs text-warning">This agent has no access to the token yet. Allow it in the agent's settings.</span>
+                      {/if}
+                    </label>
+                  </div>
+                {/if}
                 {#if mcpForm.authType === 'oauth2'}
                   <div class="grid gap-4 md:grid-cols-2">
                     <label class="space-y-1 text-sm text-foreground">
@@ -5802,10 +5998,18 @@
                         <span>Client ID</span>
                         <Input bind:value={mcpForm.oauthClientId} placeholder="Optional static client ID" />
                       </label>
-                      <label class="space-y-1 text-sm text-foreground">
-                        <span>Client secret reference</span>
-                        <Input bind:value={mcpForm.oauthClientSecretRef} placeholder="secret name or $secret:name" />
-                      </label>
+                      <div class="space-y-1 text-sm text-foreground">
+                        <div class="flex items-center justify-between gap-2">
+                          <span>Client secret</span>
+                          {#if mcpForm.oauthClientSecretRef}
+                            <Button variant="link" size="inline" type="button" aria-label="Remove the client secret" onclick={() => { mcpForm.oauthClientSecretRef = ''; }}>Remove</Button>
+                          {/if}
+                        </div>
+                        <StoredValueField value={mcpForm.oauthClientSecretRef} label="Client secret" catalog={storedValues}
+                          shared={isAdmin && mcpForm.shared} secrets={isAdmin && mcpForm.shared ? 'system' : 'all'}
+                          suggestedName={mcpForm.name ? `${mcpForm.name} client secret` : ''}
+                          onchange={(next) => { mcpForm.oauthClientSecretRef = next; }} />
+                      </div>
                       <label class="space-y-1 text-sm text-foreground">
                         <span>Redirect URI</span>
                         <Input bind:value={mcpForm.oauthRedirectUri} placeholder="Optional override" />
@@ -5844,8 +6048,7 @@
                     </div>
                     <div class="mt-4">
                       <EnvVarEditor
-                        envVars={mcpForm.oauthAuthorizationParams}
-                        {secrets}
+                        entries={mcpForm.oauthAuthorizationParams}
                         title="Extra authorization parameters"
                         emptyMessage="No extra authorization parameters configured."
                         addLabel="Add parameter"
@@ -5854,7 +6057,6 @@
                         onChange={(next) => {
                           mcpForm.oauthAuthorizationParams = next;
                         }}
-                        onCreateSecret={openMcpSecretModal}
                       />
                     </div>
                   </details>
@@ -5951,6 +6153,7 @@
             {#if srv.invalid_reason}
               <p class="text-sm text-accent">{srv.invalid_reason}</p>
             {/if}
+            <McpValueIssues issues={srv.value_issues} />
             <div class="text-xs text-quiet font-mono">ID: {srv.server_id}</div>
             {#if !canManageMcp}
               <p class="text-xs text-quiet">Only an administrator can edit this shared MCP server. You can assign it to your executors.</p>
@@ -6213,7 +6416,7 @@
       <div class="flex items-start justify-between gap-3">
         <div>
           <p class="text-xs uppercase tracking-[0.25em] text-muted">New credential</p>
-          <h3 class="mt-1 text-lg font-semibold text-strong" id="secret-modal-title">{secretModalTarget === 'provider' ? 'Create API key secret' : 'Create environment secret'}</h3>
+          <h3 class="mt-1 text-lg font-semibold text-strong" id="secret-modal-title">Create API key secret</h3>
         </div>
         <Button aria-label="Close credential dialog" size="icon" variant="secondary" onclick={() => (showSecretModal = false)}>&times;</Button>
       </div>
@@ -6226,8 +6429,8 @@
           <Input bind:value={secretModalName} placeholder="openai_api_key" />
         </label>
         <label class="space-y-2 text-sm font-medium text-foreground">
-          <span>{secretModalTarget === 'provider' ? 'API key value' : 'Secret value'}</span>
-          <Input bind:value={secretModalValue} type="password" placeholder={secretModalTarget === 'provider' ? 'sk-...' : 'secret-value'} />
+          <span>API key value</span>
+          <Input bind:value={secretModalValue} type="password" placeholder="sk-..." />
         </label>
       </div>
     {/snippet}

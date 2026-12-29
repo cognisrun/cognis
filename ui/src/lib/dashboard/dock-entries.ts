@@ -2,7 +2,7 @@
  * The dock's agent and app entries, built the same way for the main dashboard and a project dashboard;
  * each passes only the conversations and work of its own scope.
  */
-import { conversationActivityState, type ActivityAvatarState } from '$lib/conversation-activity';
+import { conversationActivityState } from '$lib/conversation-activity';
 import {
   agentLastActivity,
   appLastActivity,
@@ -11,6 +11,7 @@ import {
   dockChatPinIds,
   dockAppKey,
   dockProjectKey,
+  isAgentMainChat,
   type DockAgentEntry,
   type DockAppEntry,
   type DockChatEntry,
@@ -36,9 +37,10 @@ export interface ProjectDockInput {
 }
 
 /**
- * One agent with the most urgent state of its chats and of the background work it runs. `directActivity`
- * is its main chat's last message (0 where the scope has none); `chats` are its main and waiting chats,
- * `topics` its topic chats, `work` the background work of the scope.
+ * One agent's tile. The tile is the agent's main chat, so all it shows (running ring, approval, failure,
+ * unread) follows `chats` (the chat the tile opens) only. The agent's `topics` count for its last activity,
+ * which orders the tiles; their state shows on their own rows, tiles and windows. `directActivity` is the
+ * main chat's last message (0 where the scope has none), `work` the background work of the scope.
  */
 export function dockAgentEntry(
   input: {
@@ -53,17 +55,13 @@ export function dockAgentEntry(
 ): DockAgentEntry {
   const agentId = input.agent.agent_id;
   const running = input.work.filter((item) => item.agent_id === agentId && backgroundWorkItemIsRunning(item));
-  const states: ActivityAvatarState[] = [...input.chats, ...input.topics].map((conversation) => conversationActivityState(conversation, {
+  const stateOf = (conversation: Conversation) => conversationActivityState(conversation, {
     open: input.openConversationIds.includes(conversation.conversation_id),
     backgroundWork: input.work,
-  }));
-  if (running.length) {
-    states.push({
-      active: false, background: true, attention: false, unread: false, error: false, tone: 'default',
-      label: `${running.length} ${running.length === 1 ? 'worker' : 'workers'} running`,
-    });
-  }
-  const state = aggregatePinnedActivity(states);
+  });
+  const topicStates = input.topics.map(stateOf);
+  const state = aggregatePinnedActivity(input.chats.map(stateOf));
+  const topicsRunning = running.length > 0 || topicStates.some((topic) => topic.active || topic.background);
   return {
     key: dockAgentKey(agentId),
     agent: input.agent,
@@ -71,9 +69,10 @@ export function dockAgentEntry(
     lastActivity: agentLastActivity({
       directChat: input.directActivity,
       topicChats: input.topics.map(pinnedMessageActivityAt),
-      busy: state.active || state.background,
-      waiting: state.attention || state.error,
+      busy: state.active || state.background || topicsRunning,
+      waiting: [state, ...topicStates].some((chat) => chat.attention || chat.error),
     }, now),
+    mainConversationId: input.chats[0]?.conversation_id ?? null,
     runningWorkConversationId: running[0]?.controller_conversation_id ?? null,
   };
 }
@@ -92,7 +91,8 @@ export function dockChatEntries(input: {
 }): DockChatEntry[] {
   return dockChatPinIds(input.pins).flatMap((id) => {
     const conversation = input.summaries[id];
-    if (!conversation) return [];
+    // A main chat pinned before it became its agent's tile stays out of the chats group.
+    if (!conversation || isAgentMainChat(conversation)) return [];
     if (input.projectId !== undefined && conversation.project_id !== input.projectId) return [];
     return [{
       key: dockChatKey(id),

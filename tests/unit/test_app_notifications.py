@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +20,7 @@ from cognis.api.routes.dashboard import router
 from cognis.core.artifact_sharing import manage_document_shares
 from cognis.core.schedule_management import delete_user_schedule
 from cognis.core.user_preferences import UserPreferencesService
-from cognis.store.models import Schedule
+from cognis.store.models import Schedule, Task
 from cognis.store.queries import create_schedule
 from tests.unit.package_env import (
     ATLAS,
@@ -111,7 +113,12 @@ async def test_an_unhealthy_app_is_one_notification_that_can_be_dismissed(
                             [ledger["schedule.handler[atlas]"], unmanaged.schedule_id]
                         )
                     )
-                    .values(last_run_status="failed", consecutive_errors=3)
+                    .values(
+                        # Direct delivery: the person, not the agent, handles the failure.
+                        last_run_status="failed",
+                        consecutive_errors=3,
+                        completion_mode_family="direct",
+                    )
                 )
                 await db.commit()
 
@@ -167,7 +174,12 @@ async def test_a_schedule_failure_the_app_does_not_report_is_still_shown(tmp_pat
             await db.execute(
                 sa.update(Schedule)
                 .where(Schedule.schedule_id == ledger["schedule.collect"])
-                .values(last_run_status="failed", consecutive_errors=3)
+                .values(
+                    # Direct delivery: the person, not the agent, handles the failure.
+                    last_run_status="failed",
+                    consecutive_errors=3,
+                    completion_mode_family="direct",
+                )
             )
             await db.commit()
 
@@ -206,7 +218,12 @@ async def test_a_schedule_failure_shows_while_an_unrelated_app_finding_is_dismis
                 await db.execute(
                     sa.update(Schedule)
                     .where(Schedule.schedule_id == ledger["schedule.collect"])
-                    .values(last_run_status="failed", consecutive_errors=3)
+                    .values(
+                        # Direct delivery: the person, not the agent, handles the failure.
+                        last_run_status="failed",
+                        consecutive_errors=3,
+                        completion_mode_family="direct",
+                    )
                 )
                 await db.commit()
             found = await issues(client)
@@ -232,3 +249,55 @@ async def test_only_the_owner_sees_and_dismisses_an_apps_issue(tmp_path: Path) -
             assert (await dismiss(client, configuration, COLLECT_MISSING)).status_code == 404
         async with dashboard_client(env, OWNER) as client:
             assert len(await issues(client)) == 1
+
+
+async def test_a_failed_run_repaired_by_another_trigger_leaves_no_notification(
+    tmp_path: Path,
+) -> None:
+    async with package_env(tmp_path) as env:
+        configuration, ledger = await configured(env)
+        schedule_id = ledger["schedule.collect"]
+        now = datetime.now(UTC)
+
+        async def run(status: str, source_type: str, age: int, source_ref: str | None) -> str:
+            task_id = f"task_{uuid.uuid4().hex}"
+            async with env.factory() as db:
+                db.add(
+                    Task(
+                        task_id=task_id,
+                        title="Run",
+                        status=status,
+                        created_by=OWNER,
+                        agent_id=ATLAS,
+                        source_type=source_type,
+                        source_ref=source_ref,
+                        workflow_id="wf_sweep",
+                        result_data={"vars": {"mode": "full"}},
+                        created_at=now - timedelta(hours=age),
+                        updated_at=now - timedelta(hours=age),
+                    )
+                )
+                await db.commit()
+            return task_id
+
+        failed = await run("failed", "scheduler", 5, schedule_id)
+        async with env.factory() as db:
+            await db.execute(
+                sa.update(Schedule)
+                .where(Schedule.schedule_id == schedule_id)
+                .values(
+                    last_run_status="failed",
+                    last_terminal_task_id=failed,
+                    completion_mode_family="direct",
+                )
+            )
+            await db.commit()
+        async with dashboard_client(env, OWNER) as client:
+            (app,) = await issues(client)
+            assert app["resource"]["id"] == configuration
+            assert app["detail"] == "Scheduled run failed"
+
+            # The board's own action ran the same sweep fine; the schedule still says failed.
+            await run("completed", "deliverable_action", 1, None)
+
+            assert await issues(client) == []

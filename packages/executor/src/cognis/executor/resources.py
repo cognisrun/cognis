@@ -31,6 +31,7 @@ _COMMAND_TIMEOUT_SECONDS = 3.0
 _OLLAMA_TIMEOUT_SECONDS = 2.0
 _OLLAMA_STORE_TIMEOUT_SECONDS = 1.0
 _MAX_RUNNING_MODEL_NAMES = 20
+_SHARED_MEMORY_PATH = Path("/dev/shm")
 
 
 class ExecutorResourceCollector:
@@ -93,6 +94,7 @@ class ExecutorResourceCollector:
             memory=common["memory"],
             accelerators=accelerators,
             ollama_model_store=ollama_store,
+            shared_memory=common["shared_memory"],
             ollama=ollama,
             runtime=runtime,
         )
@@ -157,6 +159,7 @@ def _collect_common_resources() -> dict[str, Any]:
         "arch": arch,
         "cpu": cpu,
         "memory": memory,
+        "shared_memory": _collect_shared_memory(),
     }
 
 
@@ -358,6 +361,19 @@ def _collect_ollama_model_store(model_store_path: str | None = None) -> DiskReso
         return None
     try:
         usage = psutil.disk_usage(str(models_path))
+    except (OSError, RuntimeError, psutil.Error):
+        return None
+    return DiskResourceSnapshot(
+        total_bytes=_nonnegative_int_or_none(usage.total),
+        free_bytes=_nonnegative_int_or_none(usage.free),
+    )
+
+
+def _collect_shared_memory() -> DiskResourceSnapshot | None:
+    if not _SHARED_MEMORY_PATH.is_dir():
+        return None
+    try:
+        usage = psutil.disk_usage(str(_SHARED_MEMORY_PATH))
     except (OSError, RuntimeError, psutil.Error):
         return None
     return DiskResourceSnapshot(

@@ -10,6 +10,7 @@
     type RichMediaUrlFor,
   } from '$lib/rich-deliverable';
   import { blockSpan, blockSurface, blockTone } from '../block-helpers';
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import RichBlockList from '../RichBlockList.svelte';
   import RichIcon from '../RichIcon.svelte';
   import RichMedia from '../RichMedia.svelte';
@@ -57,10 +58,11 @@
 </script>
 
 {#if block.variant === 'news'}
-  <article use:fitPicture class="story" class:lead={!!block.lead} class:row={!!block.compact} class:bare={!mediaVisible} data-rich-block-type="card" data-rich-card-variant="news">
+  <article use:fitPicture class="story" class:lead={!!block.lead} class:hero={block.size === 'hero'} class:row={!!block.compact} class:bare={!mediaVisible} data-rich-block-type="card" data-rich-card-variant="news">
     <RichMedia {media} {mediaUrlFor} fallbackAlt={blockTitle(block)} placementOverride="cover" displayWidth={960} bind:hasVisibleMedia={mediaVisible} />
+    {#if block.initial && !mediaVisible}<span class="masthead" aria-hidden="true">{block.initial}</span>{/if}
     <div>
-      <small>{byline(block, cs())}</small>
+      <small>{byline(block, cs())}<ExternalLinkMark {href} language={cs()} /></small>
       <h3><a href={href || undefined} target="_blank" rel="noreferrer">{blockTitle(block)}</a></h3>
       {#if block.content}<p>{blockText(block)}</p>{/if}
     </div>
@@ -90,7 +92,7 @@
       <div>
         {#if blockText(block, 'eyebrow')}<span class="rich-eyebrow">{@html renderInlineMarkdown(blockText(block, 'eyebrow'))}</span>{/if}
         {#if blockTitle(block)}
-          {#if href}<h4><a href={href} target="_blank" rel="noreferrer">{@html renderInlineMarkdownNoLinks(blockTitle(block))}</a></h4>
+          {#if href}<h4><a href={href} target="_blank" rel="noreferrer">{@html renderInlineMarkdownNoLinks(blockTitle(block))}<ExternalLinkMark {href} language={cs()} /></a></h4>
           {:else}<h4>{@html renderInlineMarkdown(blockTitle(block))}</h4>{/if}
         {/if}
       </div>
@@ -124,6 +126,9 @@
   .lead { display:grid; grid-template-columns:42% 1fr; align-items:center; }
   .lead :global(.rich-media img) { aspect-ratio:1.6; }
   .lead h3 { font-size:1.9rem; }
+  .hero :global(.rich-media img) { aspect-ratio:2.2; max-height:26rem; }
+  .hero h3 { font-size:2.1rem; }
+  .masthead { flex:0 0 3.5rem; height:3.5rem; display:grid; place-items:center; border-radius:.65rem; background:color-mix(in srgb,var(--rich-text) 9%,transparent); color:var(--rich-text-secondary); font-size:1.5rem; font-weight:650; }
   .story.row { background:none; max-width:48rem; }
   .row > div { padding:0; display:flex; flex-wrap:wrap; align-items:center; gap:.75rem; }
   .row h3 { order:-1; font-size:1.125rem; margin:0; }

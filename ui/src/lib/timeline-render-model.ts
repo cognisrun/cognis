@@ -36,6 +36,8 @@ export interface AssistantDeliverableTimelineItem {
   format: string;
   title?: string | null;
   content?: string | null;
+  /** The revision's content-free render metadata, including the layout hint a loading card reserves. */
+  renderMetadata?: Record<string, unknown> | null;
 }
 
 export interface UserInteractionTimelineItem {
@@ -94,6 +96,8 @@ export interface MessageTimelineItem {
   role: 'user' | 'assistant' | 'system';
   content: string;
   html: string;
+  /** While the body streams: `html` split into finished blocks and the unfinished tail. */
+  htmlBlocks?: readonly string[];
   seq: number | null;
   timestamp: string | null;
   turnId?: string | null;

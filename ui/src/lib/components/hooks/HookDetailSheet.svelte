@@ -229,7 +229,7 @@
     {#snippet footer()}
       <div class="flex justify-end gap-2">
         <Button variant="secondary" onclick={() => finishConfirmation(false)}>Cancel</Button>
-        <Button variant="danger" onclick={() => finishConfirmation(true)}>{confirmation?.accept}</Button>
+        <Button variant="danger-solid" onclick={() => finishConfirmation(true)}>{confirmation?.accept}</Button>
       </div>
     {/snippet}
   </BlockingDialog>

@@ -132,7 +132,11 @@ async def test_tools_act_for_the_runtime_user(tmp_path: Path) -> None:
         handlers = tools_for(service, agent=BROOK)
 
         listed = await handlers["package_list"]({}, None)
-        assert [item["id"] for item in listed["packages"]] == ["cognis.journal", "cognis.my-day"]
+        assert [item["id"] for item in listed["packages"]] == [
+            "cognis.journal",
+            "cognis.my-day",
+            "cognis.work-board",
+        ]
         detail = await handlers["package_get"]({"package_id": "cognis.journal"}, None)
         assert "collector" in detail["config_schema"]["properties"]
         assert detail["agent_brief"].startswith("# Setting up the Journal")

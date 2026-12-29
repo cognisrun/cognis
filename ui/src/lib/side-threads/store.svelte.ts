@@ -1,48 +1,31 @@
 import { wsClient } from '$lib/ws/client';
+import { openMiniChat } from '$lib/chat/mini-chat';
 import { sideThreadApi, type SideThreadApi } from './api';
-import type { CreateExplainRequest, SideThread, SideThreadDeltaEvent, SideThreadUpdatedEvent } from './types';
+import type { CreateExplainRequest, SideThread, SideThreadUpdatedEvent } from './types';
 
 interface Realtime {
   subscribe(listener: (event: { type: string }) => void): () => void;
   state: { subscribe(run: (value: { status: string }) => void): () => void };
 }
 
-interface CardState { open: boolean; explicit: boolean }
-
-/** The streamed text of one model response (cycle) of a thread's running turn. */
-export interface LiveText { turn_id: string; cycle: number; text: string; seq: number }
+/** Where focus returns when a side thread's mini chat closes. */
+type FocusTarget = () => HTMLElement | null;
 
 /**
- * Side threads of the open conversation, private to the requester.
- * Owns thread state, card expansion and which Explain panel is open; the
- * transcript of a thread lives in its child session, not here.
+ * Side threads of the open conversation, private to the requester: the list
+ * and where each Explain thread is anchored. A thread's transcript, its
+ * streaming answer and its follow-ups belong to the mini chat that shows it.
  */
 export class SideThreadStore {
   threads = $state<Record<string, SideThread>>({});
-  openPanelId = $state<string | null>(null);
   /** Selected text per Explain thread; the thread itself carries only offsets. */
   quotes = $state<Record<string, string>>({});
   /** Explain is offered only where the user may start side threads. */
   enabled = $state(false);
-  /**
-   * Counts the side_thread_updated events received per thread. The backend announces each saved
-   * answer segment without changing updated_at, so the open transcript resyncs on this, not on the timestamp.
-   */
-  updateTicks = $state<Record<string, number>>({});
-  /**
-   * Streamed answer text per thread, latest cycle text last. It is shown until the saved message
-   * reaches the transcript; see dropLive.
-   */
-  live = $state<Record<string, LiveText[]>>({});
-  /** Bumped when a mark registers or drops its geometry, so the panel can re-anchor. */
+  /** Bumped when a mark registers or drops its geometry, so an open mini chat can re-anchor. */
   markRevision = $state(0);
 
-  private cards = $state<Record<string, CardState>>({});
   private geometry = new Map<string, () => DOMRect[]>();
-  // Highest delta seq seen per thread (stale ones are ignored), and the seq already covered by
-  // saved messages when the thread's latest update arrived (what a finished resync may drop).
-  private lastSeq = new Map<string, number>();
-  private savedSeq = new Map<string, number>();
   private conversationId: string | null = null;
   private generation = 0;
   private unsubscribers: Array<() => void> = [];
@@ -60,12 +43,6 @@ export class SideThreadStore {
     this.generation += 1;
     this.threads = {};
     this.quotes = {};
-    this.updateTicks = {};
-    this.live = {};
-    this.lastSeq.clear();
-    this.savedSeq.clear();
-    this.cards = {};
-    this.openPanelId = null;
     this.connect();
     if (conversationId) void this.load();
   }
@@ -80,12 +57,8 @@ export class SideThreadStore {
     if (this.unsubscribers.length) return;
     this.unsubscribers.push(
       this.realtime.subscribe((event) => {
-        if (event.type === 'side_thread_delta') { this.applyDelta(event as SideThreadDeltaEvent); return; }
         const { thread } = event as Partial<SideThreadUpdatedEvent>;
-        if (event.type !== 'side_thread_updated' || !thread) return;
-        this.upsert(thread);
-        // upsert drops other conversations' threads; only count updates this store owns.
-        if (thread.conversation_id === this.conversationId) this.noteUpdate(thread.thread_id);
+        if (event.type === 'side_thread_updated' && thread) this.upsert(thread);
       }),
       this.realtime.state.subscribe((value) => {
         const connected = value.status === 'connected';
@@ -110,60 +83,7 @@ export class SideThreadStore {
       return;
     }
     if (generation !== this.generation) return;
-    for (const thread of threads) {
-      this.upsert(thread);
-      // Updates sent while the socket was down are gone: resync open transcripts, and settle
-      // the live text of a thread that has stopped running (its answer is saved).
-      this.noteUpdate(thread.thread_id, thread.status !== 'running');
-    }
-  }
-
-  /**
-   * A side_thread_updated means every cycle streamed so far is saved (deltas, then the saved
-   * segment, then the update). The open transcript resyncs and then drops that live text; with
-   * nothing open to show the saved message, it is dropped right away. `covered` is false for a
-   * reread of a thread that may still be streaming, where nothing is known to be saved yet.
-   */
-  private noteUpdate(threadId: string, covered = true): void {
-    this.updateTicks = { ...this.updateTicks, [threadId]: (this.updateTicks[threadId] ?? 0) + 1 };
-    const saved = covered ? this.lastSeq.get(threadId) ?? 0 : 0;
-    this.savedSeq.set(threadId, saved);
-    if (!this.isOpen(threadId)) this.dropLive(threadId, saved);
-  }
-
-  /** Keep the latest text per (turn, cycle); deltas at or below the last seen seq are stale. */
-  applyDelta(message: SideThreadDeltaEvent): void {
-    if (message.conversation_id !== this.conversationId) return;
-    const id = message.thread_id;
-    if (message.seq <= (this.lastSeq.get(id) ?? 0)) return;
-    this.lastSeq.set(id, message.seq);
-    const rest = (this.live[id] ?? []).filter((entry) => entry.turn_id !== message.turn_id || entry.cycle !== message.cycle);
-    const entry: LiveText = { turn_id: message.turn_id, cycle: message.cycle, text: message.text, seq: message.seq };
-    this.live = { ...this.live, [id]: [...rest, entry] };
-  }
-
-  /** The text being streamed now: the newest cycle that has not been handed over to a saved message. */
-  liveText(threadId: string): LiveText | undefined {
-    return this.live[threadId]?.at(-1);
-  }
-
-  /** Seq up to which the thread's streamed text is saved, as of its latest update. */
-  savedLiveSeq(threadId: string): number {
-    return this.savedSeq.get(threadId) ?? 0;
-  }
-
-  /** Hand over: drop live text up to a seq; a cycle that started streaming after it stays. */
-  dropLive(threadId: string, upToSeq: number): void {
-    const entries = this.live[threadId];
-    if (!entries) return;
-    const rest = entries.filter((entry) => entry.seq > upToSeq);
-    if (rest.length === entries.length) return;
-    const { [threadId]: _dropped, ...others } = this.live;
-    this.live = rest.length ? { ...others, [threadId]: rest } : others;
-  }
-
-  private isOpen(threadId: string): boolean {
-    return this.openPanelId === threadId || this.isCardOpen(threadId);
+    for (const thread of threads) this.upsert(thread);
   }
 
   /** Apply a server snapshot; an older snapshot never overwrites a newer one. */
@@ -176,45 +96,49 @@ export class SideThreadStore {
     this.threads = { ...this.threads, [thread.thread_id]: next };
   }
 
-  /** A `/btw` card opens while its first answer streams. */
+  /** A `/btw` question opens in a mini chat by its card while its first answer streams. */
   startBtw(thread: SideThread): void {
     this.upsert(thread);
-    this.cards = { ...this.cards, [thread.thread_id]: { open: true, explicit: false } };
+    this.open(thread.thread_id);
   }
 
-  async createExplain(request: Omit<CreateExplainRequest, 'kind'>): Promise<SideThread> {
+  async createExplain(request: Omit<CreateExplainRequest, 'kind'>, focus?: FocusTarget): Promise<SideThread> {
     if (!this.conversationId) throw new Error('No conversation is open.');
     const thread = await this.api.createSideThread(this.conversationId, { kind: 'explain', ...request });
     this.upsert(thread);
     this.setQuote(thread.thread_id, request.quote);
-    this.openPanelId = thread.thread_id;
+    this.open(thread.thread_id, focus);
     return thread;
   }
 
-  async sendFollowUp(threadId: string, content: string): Promise<SideThread> {
-    const thread = await this.api.sendSideThreadMessage(threadId, content);
-    this.upsert(thread);
-    return thread;
+  /**
+   * Show a thread in the mini chat, pointing at its mark (Explain) or its card (`/btw`). Focus returns
+   * to `focus`, else to the thread's own way back (its explanation link or card), else where it was.
+   * `from` is the control that opened it, so a card shown by two hosts anchors to the one used.
+   */
+  open(threadId: string, focus?: FocusTarget, from?: HTMLElement): void {
+    const thread = this.threads[threadId];
+    if (!thread) return;
+    const card = () => from?.closest<HTMLElement>('[data-side-thread-card]')
+      ?? document.querySelector<HTMLElement>(`[data-side-thread-card="${CSS.escape(threadId)}"]`);
+    focus ??= from ? () => (from.isConnected ? from : null) : undefined;
+    const link = () => document.querySelector<HTMLElement>(`[data-explanation-link="${CSS.escape(threadId)}"]`);
+    const explain = thread.kind === 'explain';
+    openMiniChat({
+      href: `/chat/${encodeURIComponent(thread.conversation_id)}`,
+      sideThreadId: threadId,
+      title: explain ? 'Explanation' : 'Side question',
+      context: explain ? this.quotes[threadId] ?? '' : thread.question,
+      anchor: {
+        rects: () => explain ? this.rectsOf(threadId)
+          : Array.from(card()?.getClientRects() ?? []),
+        focus: () => focus?.() ?? (explain ? link() : card()?.querySelector<HTMLElement>('button')) ?? null,
+      },
+    });
   }
 
   setQuote(threadId: string, quote: string): void {
     if (this.quotes[threadId] !== quote) this.quotes = { ...this.quotes, [threadId]: quote };
-  }
-
-  openPanel(threadId: string): void { this.openPanelId = threadId; }
-  closePanel(): void { this.openPanelId = null; }
-
-  isCardOpen(threadId: string): boolean { return this.cards[threadId]?.open ?? false; }
-
-  toggleCard(threadId: string): void {
-    this.cards = { ...this.cards, [threadId]: { open: !this.isCardOpen(threadId), explicit: true } };
-  }
-
-  /** Sending the next normal message folds cards the user never opened themselves. */
-  noteNormalMessageSent(): void {
-    const next = { ...this.cards };
-    for (const [id, card] of Object.entries(next)) if (card.open && !card.explicit) next[id] = { ...card, open: false };
-    this.cards = next;
   }
 
   explainFor(itemId: string): SideThread[] {

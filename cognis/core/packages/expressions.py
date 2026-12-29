@@ -1,7 +1,8 @@
 """Manifest values: JSON literals, ``$eval``, ``$text``, ``$asset`` and ``$map``.
 
 Expressions run in the workflow sandbox (:mod:`cognis.core.workflow_rendering`)
-with two extra filters, ``sha256_12`` and ``digest12``. Asset content is loaded
+with the extra filters ``sha256_12`` and ``digest12`` and Jinja's ``map``,
+``selectattr``, ``rejectattr``, ``unique`` and ``list``. Asset content is loaded
 verbatim and never rendered. ``$map`` evaluates ``as`` once per element of a
 list expression, with the element bound to ``item``.
 
@@ -17,6 +18,8 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping
 from typing import Any
+
+from jinja2.filters import do_list, do_map, do_rejectattr, do_selectattr, do_unique
 
 from cognis.core.workflow_rendering import WorkflowRenderer, WorkflowRenderError
 
@@ -44,7 +47,19 @@ class ManifestRenderer(WorkflowRenderer):
 
     def __init__(self) -> None:
         super().__init__()
-        self._environment.filters.update({"sha256_12": sha256_12, "digest12": digest12})
+        self._environment.filters.update(
+            {
+                "sha256_12": sha256_12,
+                "digest12": digest12,
+                # Jinja's list filters, so a manifest can derive one list from
+                # config lists (attribute access stays sandboxed).
+                "map": do_map,
+                "selectattr": do_selectattr,
+                "rejectattr": do_rejectattr,
+                "unique": do_unique,
+                "list": do_list,
+            }
+        )
 
 
 class Evaluator:

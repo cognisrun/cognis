@@ -1,4 +1,5 @@
 @import './lib/theme/tokens.css';
+@import './lib/theme/button-tokens.css';
 @import './lib/theme/document-toc.css';
 @import './lib/markdown.css';
 
@@ -272,7 +273,6 @@ textarea:focus-visible,
 }
 
 .chat-markdown pre {
-  position: relative;
   padding-top: 3rem;
 }
 
@@ -429,9 +429,13 @@ img.markdown-content-image {
   overflow-x: auto;
 }
 
-.docs-markdown .markdown-code-wrap pre,
-.docs-markdown .markdown-table-wrap table {
+.docs-markdown .markdown-code-wrap pre {
   min-width: max-content;
+}
+
+/* Cells wrap; a table scrolls only when its columns do not fit at a readable width. */
+.docs-markdown .markdown-table-wrap :is(th, td) {
+  min-width: 5rem;
 }
 
 .markdown-youtube-embed {
@@ -489,9 +493,23 @@ img.markdown-content-image {
   height: 0.875rem;
 }
 
+/* An inline SVG clips to its box by default, and in WebKit that clip gives every icon its own render layer.
+   Icons draw inside their box, so they need no clip. */
+.copy-icon-button svg,
+svg.lucide {
+  overflow: visible;
+}
+
+/* The code and its actions share one grid cell, so only the actions are positioned (to stay above a scrolling
+   block); the wrapper itself needs no layer. */
 .chat-code-wrap {
-  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   max-width: 100%;
+}
+
+.chat-code-wrap > * {
+  grid-area: 1 / 1;
 }
 
 .chat-markdown .chat-code-wrap {
@@ -516,14 +534,18 @@ img.markdown-content-image {
   gap: 0.5rem;
 }
 
+.chat-code-wrap > .chat-code-actions {
+  position: relative;
+  top: auto;
+  right: auto;
+  justify-self: end;
+  align-self: start;
+  margin: 0.5rem;
+}
+
 @media (max-width: 640px) {
   .chat-markdown .chat-code-wrap pre {
     padding-top: 2.75rem;
-  }
-
-  .chat-code-actions {
-    top: 0.5rem;
-    right: 0.5rem;
   }
 }
 

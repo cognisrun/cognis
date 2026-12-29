@@ -90,6 +90,40 @@ describe('package config schema form', () => {
     expect((last().collector as Record<string, unknown>).agent_id).toBe('agt_2');
   });
 
+  it('offers the chosen agent’s profiles, and clears the choice with another agent', async () => {
+    listAll.mockResolvedValue([
+      { ...agent('agt_1', 'Alice'), agent_profiles: { light: {}, off: { enabled: false } } },
+      { ...agent('agt_2', 'Bob'), agent_profiles: { other: {} } },
+    ]);
+    const withProfile: PackageConfigSchema = {
+      type: 'object',
+      properties: {
+        handlers: {
+          type: 'array', title: 'Handlers',
+          items: {
+            type: 'object',
+            properties: {
+              agent_id: { type: 'string', title: 'Agent', 'x-cognis': 'agent' },
+              agent_profile_id: { type: 'string', title: 'Profile', default: '', 'x-cognis': 'agent_profile', 'x-cognis-profile-of': 'agent_id' },
+            },
+          },
+        },
+      },
+    };
+    const onvalue = vi.fn();
+    render(Fixture, { schema: withProfile, onvalue, current: { handlers: [{ agent_id: 'agt_1' }] } });
+    const last = () => (onvalue.mock.calls.at(-1)![0] as { handlers: unknown[] }).handlers[0];
+    await screen.findByRole('option', { name: 'light' });
+    const names = within(screen.getByLabelText('Profile')).getAllByRole('option').map((option) => option.textContent);
+    expect(names).toEqual(['The agent’s own setting', 'light']);
+    await fireEvent.change(screen.getByLabelText('Profile'), { target: { value: 'light' } });
+    expect(last()).toEqual({ agent_id: 'agt_1', agent_profile_id: 'light' });
+    await fireEvent.click(screen.getByLabelText(/^Agent/, { selector: 'button' }));
+    await fireEvent.click(await screen.findByRole('option', { name: /Bob/ }));
+    expect(last()).toEqual({ agent_id: 'agt_2', agent_profile_id: '' });
+    expect(await screen.findByRole('option', { name: 'other' })).toBeInTheDocument();
+  });
+
   it('adds and removes array items with their own defaults', async () => {
     const { last } = mount();
     await fireEvent.click(screen.getByRole('button', { name: /Add Handler/ }));

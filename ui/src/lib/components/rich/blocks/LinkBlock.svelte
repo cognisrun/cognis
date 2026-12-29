@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import { renderInlineMarkdownNoLinks } from '$lib/markdown';
   import { blockText, blockTitle, safeImageUrl, safeUrl, type RichBlock } from '$lib/rich-deliverable';
 
@@ -31,7 +32,7 @@
        inline renderer so authored markdown links in these fields never
        produce an invalid nested <a>, which would also hijack the click
        away from this block's own href. -->
-  <span>{@html renderInlineMarkdownNoLinks(blockText(block, 'site') || blockText(block, 'domain') || 'Source')}</span>
+  <span>{@html renderInlineMarkdownNoLinks(blockText(block, 'site') || blockText(block, 'domain') || 'Source')}{#if !internal}<ExternalLinkMark {href} />{/if}</span>
    <strong>{@html renderInlineMarkdownNoLinks(blockTitle(block) || href || 'Unsafe link')}</strong>
    {#if blockText(block, 'description')}<small>{@html renderInlineMarkdownNoLinks(blockText(block, 'description'))}</small>{/if}
   </span>

@@ -54,6 +54,31 @@ def test_common_resources_collect_cpu_and_memory(
     }
 
 
+def test_common_resources_report_shared_memory_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(resources, "_SHARED_MEMORY_PATH", tmp_path)
+    monkeypatch.setattr(
+        resources.psutil,
+        "disk_usage",
+        lambda path: SimpleNamespace(total=8_000, free=12) if path == str(tmp_path) else None,
+    )
+
+    shared = resources._collect_common_resources()["shared_memory"]
+
+    assert shared.model_dump() == {"total_bytes": 8_000, "free_bytes": 12}
+
+
+def test_shared_memory_is_unknown_without_dev_shm(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(resources, "_SHARED_MEMORY_PATH", tmp_path / "missing")
+
+    assert resources._collect_common_resources()["shared_memory"] is None
+
+
 def test_common_resources_leave_unavailable_values_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -188,7 +213,13 @@ async def test_ollama_collector_reports_version_and_model_state(
     monkeypatch.setattr(
         resources,
         "_collect_common_resources",
-        lambda: {"os": "linux", "arch": "x86_64", "cpu": None, "memory": None},
+        lambda: {
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu": None,
+            "memory": None,
+            "shared_memory": None,
+        },
     )
     monkeypatch.setattr(resources, "_collect_accelerators", lambda *_: None)
     monkeypatch.setattr(resources, "_collect_ollama_model_store", lambda _path: None)

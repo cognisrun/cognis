@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import httpx
 from fastapi.testclient import TestClient
 
 from cognis.api.app import create_app
@@ -1135,3 +1137,268 @@ def test_credential_request_accepts_response_payload(monkeypatch: object, tmp_pa
             },
         )
         assert response.status_code == 200
+
+
+def test_linked_credential_request_approval_links_without_a_value_and_grants_the_agent(
+    monkeypatch: object, tmp_path: Path
+) -> None:
+
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        notification_id, item_id = client.portal.call(_seed_link_request, client)
+
+        response = client.post(
+            f"/api/v1/notifications/{notification_id}/resolve",
+            headers=_auth_headers(client.app, email="user@example.com"),
+            json={"decision": "approve"},
+        )
+
+        assert response.status_code == 200, response.text
+        listed = client.get(
+            "/api/v1/credentials", headers=_auth_headers(client.app, email="user@example.com")
+        )
+        assert [
+            (c["credential_id"], c["source"])
+            for c in listed.json()
+            if c["kind"] != "bitwarden_account"
+        ] == [("mail", "vaultwarden")]
+        assert "pw" not in listed.text and item_id not in listed.text
+
+        async def _agent_permissions(agent_id: str) -> dict:
+            async with client.app.state.session_factory() as session:
+                agent = await get_agent(session, agent_id)
+                assert agent is not None
+                return agent.permissions or {}
+
+        assert client.portal.call(_agent_permissions, "agent-1")["allowed_credentials"] == ["mail"]
+        assert "allowed_credentials" not in client.portal.call(_agent_permissions, "agent-2")
+        rows = client.get(
+            "/api/v1/credentials", headers=_auth_headers(client.app, email="user@example.com")
+        ).json()
+        assert [(r["scope"], r["agent_id"]) for r in rows if r["kind"] != "bitwarden_account"] == [
+            ("user", None)
+        ]
+
+
+async def _seed_link_request(client: TestClient) -> tuple[str, str]:
+
+    from cognis.providers.credentials.external import VaultwardenCredentialSource
+    from cognis.providers.credentials.vaultwarden_connection import VaultwardenConnections
+    from tests.unit.store_connections import add_store_connection
+    from tests.unit.vaultwarden_fake import FakeServer
+
+    server = FakeServer()
+    item_id = server.add(
+        server.item_key_cipher(name="Mail", login={"username": "alice", "password": "pw"})
+    )
+    credentials = client.app.state.providers.credentials
+    connections = VaultwardenConnections(
+        session_factory=client.app.state.session_factory,
+        read_account=credentials.read_owner_credential,
+        replica_id="unit-replica",
+        http_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(server.handler)
+        ),
+    )
+    credentials.register_external_source("vaultwarden", VaultwardenCredentialSource(connections))
+    # The application's lifespan closes whatever is registered here.
+    client.app.state.vault_connections = connections
+    async with client.app.state.session_factory() as session:
+        await create_user(
+            session,
+            email="user@example.com",
+            name="User",
+            password_hash=client.app.state.password_hasher.hash("password123"),
+            role="user",
+        )
+        for seeded_agent in ("agent-1", "agent-2"):
+            await create_agent(
+                session,
+                agent_id=seeded_agent,
+                owner_email="user@example.com",
+                name="Agent",
+                permissions={},
+                status="active",
+            )
+        await session.commit()
+    await add_store_connection(
+        client.app.state.providers.credentials,
+        client.app.state.session_factory,
+        "user@example.com",
+        "home",
+    )
+    notification = await client.app.state.notification_service.create(
+        notification_type="credential_request",
+        user_email="user@example.com",
+        conversation_id="conv-1",
+        payload={
+            "credential_id": "mail",
+            "kind": "username_password",
+            "label": "Mail",
+            "scope": "user",
+            # The controller records the requester; a forged agent_id is never read.
+            "origin_agent_id": "agent-1",
+            "agent_id": "agent-2",
+            "required_fields": [],
+            "link": {
+                "connection_id": "home",
+                "item_id": item_id,
+                "item_name": "Mail",
+                "item_type": "login",
+                "field_names": ["password", "username"],
+            },
+        },
+    )
+    return notification.notification_id, item_id
+
+
+def test_a_failed_grant_rolls_back_the_link_and_a_retried_approval_links_and_grants(
+    monkeypatch: object, tmp_path: Path
+) -> None:
+    import pytest
+
+    from cognis.core import notification_resolution
+
+    real_grant = notification_resolution.grant_credential_to_agent
+    calls: list[str] = []
+
+    async def failing_once(*args: object, **kwargs: object) -> bool:
+        calls.append("grant")
+        if len(calls) == 1:
+            raise RuntimeError("grant failed inside the resolved transaction")
+        return await real_grant(*args, **kwargs)  # type: ignore[arg-type]
+
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        notification_id, _ = client.portal.call(_seed_link_request, client)
+        headers = _auth_headers(client.app, email="user@example.com")
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(notification_resolution, "grant_credential_to_agent", failing_once)
+            with pytest.raises(RuntimeError):
+                client.post(
+                    f"/api/v1/notifications/{notification_id}/resolve",
+                    headers=headers,
+                    json={"decision": "approve"},
+                )
+            # The link row and the grant share the resolved transaction: nothing was linked.
+            assert [
+                row
+                for row in client.get("/api/v1/credentials", headers=headers).json()
+                if row["kind"] != "bitwarden_account"
+            ] == []
+
+            retry = client.post(
+                f"/api/v1/notifications/{notification_id}/resolve",
+                headers=headers,
+                json={"decision": "approve"},
+            )
+
+        assert retry.status_code == 200, retry.text
+        assert len(calls) == 2
+
+        async def _permissions() -> dict:
+            async with client.app.state.session_factory() as session:
+                agent = await get_agent(session, "agent-1")
+                assert agent is not None
+                return agent.permissions or {}
+
+        assert client.portal.call(_permissions)["allowed_credentials"] == ["mail"]
+        listed = client.get("/api/v1/credentials", headers=headers).json()
+        assert [row["credential_id"] for row in listed if row["kind"] != "bitwarden_account"] == [
+            "mail"
+        ]
+
+
+def test_replaying_an_approved_link_does_not_grant_the_credential_again(
+    monkeypatch: object, tmp_path: Path
+) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        notification_id, _ = client.portal.call(_seed_link_request, client)
+        headers = _auth_headers(client.app, email="user@example.com")
+        url = f"/api/v1/notifications/{notification_id}/resolve"
+        first = client.post(url, headers=headers, json={"decision": "approve"})
+        assert first.status_code == 200, first.text
+
+        async def permissions() -> dict:
+            async with client.app.state.session_factory() as session:
+                agent = await get_agent(session, "agent-1")
+                assert agent is not None
+                return agent.permissions or {}
+
+        async def remove_grant() -> None:
+            from cognis.store.queries import update_agent
+
+            async with client.app.state.session_factory() as session:
+                await update_agent(
+                    session, "agent-1", updates={"permissions": {"allowed_credentials": []}}
+                )
+                await session.commit()
+
+        assert client.portal.call(permissions)["allowed_credentials"] == ["mail"]
+        client.portal.call(remove_grant)
+
+        replay = client.post(url, headers=headers, json={"decision": "approve"})
+
+        assert replay.status_code == 200, replay.text
+        assert replay.json() == first.json()
+        # The recorded outcome is returned and nothing is granted again.
+        assert client.portal.call(permissions)["allowed_credentials"] == []
+        conflicting = client.post(url, headers=headers, json={"decision": "deny"})
+        assert conflicting.status_code == 409
+        assert client.portal.call(permissions)["allowed_credentials"] == []
+
+
+def test_a_builtin_credential_value_is_never_kept_in_the_notification(
+    monkeypatch: object, tmp_path: Path
+) -> None:
+    secret = "typed-secret-value-6f2a"
+    with _create_test_client(monkeypatch, tmp_path) as client:
+
+        async def seed() -> str:
+            async with client.app.state.session_factory() as session:
+                await create_user(
+                    session,
+                    email="user@example.com",
+                    name="User",
+                    password_hash=client.app.state.password_hasher.hash("password123"),
+                    role="user",
+                )
+                await session.commit()
+            notification = await client.app.state.notification_service.create(
+                notification_type="credential_request",
+                user_email="user@example.com",
+                conversation_id="conv-1",
+                payload={
+                    "credential_id": "service_token",
+                    "kind": "token",
+                    "label": "Service token",
+                    "required_fields": ["token"],
+                },
+            )
+            return notification.notification_id
+
+        notification_id = client.portal.call(seed)
+        headers = _auth_headers(client.app, email="user@example.com")
+
+        approved = client.post(
+            f"/api/v1/notifications/{notification_id}/resolve",
+            headers=headers,
+            json={"decision": "approve", "response_payload": {"token": secret}},
+        )
+
+        assert approved.status_code == 200, approved.text
+        assert secret not in approved.text
+        fetched = client.get(f"/api/v1/notifications/{notification_id}", headers=headers)
+        assert fetched.status_code == 200, fetched.text
+        assert secret not in fetched.text
+
+        async def stored_resolution() -> str:
+            row = await client.app.state.notification_service.get(notification_id)
+            assert row is not None
+            return json.dumps(row.resolution)
+
+        assert secret not in client.portal.call(stored_resolution)
+        record = client.portal.call(
+            client.app.state.providers.credentials.get_credential,
+            "service_token",
+            "user@example.com",
+        )
+        assert record is not None and record.field_names == ["token"]

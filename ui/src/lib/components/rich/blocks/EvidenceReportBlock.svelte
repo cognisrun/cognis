@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import { renderInlineMarkdown, renderInlineMarkdownNoLinks, renderMarkdown } from '$lib/markdown';
   import { blockText, blockTitle, blockType, type RichBlock } from '$lib/rich-deliverable';
   import { stringList, valueText } from '../block-helpers';
@@ -66,7 +67,7 @@
           <div class="rich-claim-sources">
             {#each claimSources as source}
               {#if source.url}
-                <a href={source.url} target="_blank" rel="noreferrer">[{citationNumber(citationRegistry, source)}] {@html renderInlineMarkdownNoLinks(source.title)}</a>
+                <a href={source.url} target="_blank" rel="noreferrer">[{citationNumber(citationRegistry, source)}] {@html renderInlineMarkdownNoLinks(source.title)}<ExternalLinkMark href={source.url} /></a>
               {:else}
                 <span>[{citationNumber(citationRegistry, source)}] {@html renderInlineMarkdown(source.title)}</span>
               {/if}

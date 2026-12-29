@@ -200,6 +200,100 @@ async def _resolved_question_answer(
     return None
 
 
+async def _interrupted_managed_join(
+    loop: AgentLoop, ctx: StepContext, call: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Return the worker turn an interrupted managed-conversation call was joining.
+
+    A call that never admitted its turn, or whose result the durable fallback has
+    already delivered, has nothing to join and keeps its unknown outcome.
+    """
+    from sqlalchemy import or_, select
+
+    from cognis.store.models import DirectTurnRequestRow, ManagedConversationLink
+
+    async with loop._session_factory() as db:
+        link = (
+            await db.execute(
+                select(
+                    ManagedConversationLink.target_conversation_id,
+                    ManagedConversationLink.handoff_target_turn_id,
+                )
+                .join(
+                    DirectTurnRequestRow,
+                    (DirectTurnRequestRow.turn_id == ManagedConversationLink.handoff_target_turn_id)
+                    & (
+                        DirectTurnRequestRow.conversation_id
+                        == ManagedConversationLink.target_conversation_id
+                    ),
+                )
+                .where(
+                    ManagedConversationLink.handoff_tool_call_id == call["call_id"],
+                    ManagedConversationLink.handoff_controller_session_id == ctx.session.session_id,
+                    ManagedConversationLink.handoff_controller_turn_id == ctx.turn_id,
+                    or_(
+                        ManagedConversationLink.handoff_state == "pending",
+                        ManagedConversationLink.notify_on_completion.is_(True),
+                    ),
+                )
+            )
+        ).first()
+    if link is None:
+        return None
+    arguments = call.get("arguments")
+    timeout = arguments.get("timeout_seconds") if isinstance(arguments, dict) else None
+    return {
+        "conversation_id": link.target_conversation_id,
+        "turn_id": link.handoff_target_turn_id,
+        "timeout_seconds": timeout if isinstance(timeout, int) and timeout > 0 else None,
+    }
+
+
+async def _rejoin_managed_worker(
+    loop: AgentLoop, ctx: StepContext, call: dict[str, Any], tool_name: str
+) -> ToolResult | None:
+    """Wait for the worker of an interrupted managed-conversation call and return its result.
+
+    Meanwhile the worker can move on to a continuation turn, and an earlier owner that
+    still unwinds, or a starting controller, can claim the durable follow-up. So the join
+    is read again after a conflict and once more after the worker settled. None means
+    that this call no longer owns a result: the follow-up delivers it, exactly once.
+    """
+    fence = ctx.execution_fence
+    assert fence is not None
+    settled = False
+    for _ in range(5):
+        join = await _interrupted_managed_join(loop, ctx, call)
+        if join is None:
+            return None
+        await fence.assert_current()
+        joined = await loop._handle_orchestration_tool(
+            # Joining an admitted turn again repeats none of the call's input.
+            ToolCall(
+                call_id=call["call_id"],
+                name=tool_name,
+                arguments={},
+                runtime_metadata={"managed_rejoin": join},
+            ),
+            ctx=ctx,
+            events_to_record=[],
+        )
+        payload = json.loads(joined.output)
+        if payload.get("status") == "conflict":
+            settled = False
+            continue
+        if settled or not payload.get("waited"):
+            return joined.model_copy(
+                update={
+                    "output": frame_tool_result(
+                        joined.output, tool_name=tool_name, call_id=call["call_id"]
+                    ).text
+                }
+            )
+        settled = True
+    return None
+
+
 async def _recover_reserved_child(
     loop: AgentLoop,
     ctx: StepContext,
@@ -450,9 +544,16 @@ async def recover_task_tools(
                 raise RuntimeError(
                     "Interrupted task tool is no longer available; it was not replayed"
                 )
+            rejoined = (
+                await _rejoin_managed_worker(loop, ctx, data, descriptor["tool_name"])
+                if not collect_results and descriptor["tool_name"].startswith("agent_conversation_")
+                else None
+            )
             arguments = (
                 exact_calls[call_id].arguments
                 if exact_calls is not None and call_id in exact_calls
+                else {}
+                if rejoined is not None
                 else data.get("recovery_arguments", data.get("arguments", {}))
             )
             if isinstance(arguments, str):
@@ -501,6 +602,14 @@ async def recover_task_tools(
                     "executor_retry_attempt": descriptor.get("executor_retry_attempt", 0),
                     # The interrupted dispatch may already hold the call's admission.
                     "admission_replay": True,
+                    # The owner the interrupted attempt was sent under; settling its
+                    # receipt compares it with the current one. Legacy descriptors
+                    # have none. A replay is a new dispatch under the current owner.
+                    **(
+                        {"credential_owner_email": descriptor["credential_owner_email"]}
+                        if isinstance(descriptor.get("credential_owner_email"), str)
+                        else {}
+                    ),
                 },
             )
             executor_id = descriptor.get("executor_id")
@@ -529,6 +638,8 @@ async def recover_task_tools(
                     metadata={"recovery": "controller_discovery", "retryable": True},
                 )
                 state, reason = "terminal", "controller_discovery"
+            elif rejoined is not None:
+                state, recovered, reason = "terminal", rejoined, "managed_join"
             elif (
                 descriptor.get("dispatch_state") == "not_sent"
                 # The prior owner committed that the first attempt could reach
@@ -737,6 +848,10 @@ async def recover_task_tools(
                 [SessionEvent.model_validate(settlement.event)],
                 settlement.append_result,
             )
+            if rejoined is not None:
+                # As on the live path: the worker takes its next message only
+                # once this join is acknowledged.
+                await loop._acknowledge_managed_join_handoffs_for_call(ctx, call_id)
             if not collect_results:
                 _record_tool_call_ledger_events(
                     ctx,

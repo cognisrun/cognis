@@ -197,14 +197,55 @@ class VersionSpec(_Model):
     key: str
     value: str
     message: str
+    # Older versions an update may move to ``value``: the planner then reruns every
+    # maintain step, and one of them must set ``key`` to ``value`` in the same commit,
+    # so a failed migration leaves the old version and can be planned again. With
+    # upgrades, versions are integers and only move up.
+    upgrade_from: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _distinct_upgrades(self) -> VersionSpec:
+        if len(set(self.upgrade_from)) != len(self.upgrade_from):
+            raise ValueError("version.upgrade_from lists distinct versions")
+        if self.upgrade_from and not all(v.isdigit() for v in [self.value, *self.upgrade_from]):
+            raise ValueError("version.upgrade_from needs integer versions")
+        if any(int(v) >= int(self.value) for v in self.upgrade_from):
+            raise ValueError("version.upgrade_from lists only versions lower than value")
+        return self
 
 
 class MaintainSpec(_Model):
-    """Idempotent SQL run when its digest differs from the one stored in ``digest_row``."""
+    """Idempotent SQL run when its digest differs from the one stored in ``digest_row``,
+    or when an earlier step of the resource runs (its views may read what that step defines)."""
 
     name: str
     sql: Any
     digest_row: str
+
+
+class RehearseSpec(_Model):
+    """Work the app runs on its data (a merge, say) that a plan tries on a throwaway copy
+    of the existing data after its maintain steps, so an update that would break it
+    shows as a plan warning before apply. Its statements run in order with ``params``,
+    as the agent ``agent`` names (the one that does this work), else as the owner."""
+
+    name: str
+    title: str
+    sql: Any
+    params: dict[str, Any] = Field(default_factory=dict)
+    agent: Any = None
+
+
+class DataHealthSpec(_Model):
+    """What an app's health reads in its data: one row per thing the app should keep
+    reading (a source), as ``label``, ``since`` (when it was last read, as text) and
+    ``stale_at`` (a timestamp from which that is too long ago, or NULL).
+
+    The answer is kept for the data file's revision, so the query must not depend on the
+    current time or on who asks.
+    """
+
+    sql: str
 
 
 class DuckDBArtifactSpec(_Resource):
@@ -220,6 +261,8 @@ class DuckDBArtifactSpec(_Resource):
     meta: KeyValueTable
     version: VersionSpec
     maintain: list[MaintainSpec] = Field(default_factory=list)
+    rehearse: list[RehearseSpec] = Field(default_factory=list)
+    health: DataHealthSpec | None = None
 
 
 class DuckDBRowsSpec(_Resource):
@@ -232,8 +275,8 @@ class DuckDBRowsSpec(_Resource):
     key_column: Annotated[str, Field(pattern=r"^[a-z_][a-z0-9_]*$")]
     value_column: Annotated[str, Field(pattern=r"^[a-z_][a-z0-9_]*$")]
     rows: dict[str, Any]
-    # Appended in the same commit when rows change.
-    event_sql: str | None = None
+    # Appended in the same commit when rows change, in order.
+    event_sql: str | list[str] | None = None
 
 
 class ArtifactGrantSpec(_Resource):
@@ -272,6 +315,9 @@ class ScheduleSpec(_Resource):
     name: Any
     workflow_id: Any
     agent_id: Any
+    # One of the agent's profiles; empty means the agent's own setting. A package that
+    # does not declare it leaves the live schedule's profile alone.
+    agent_profile_id: Any = None
     cron_expr: Any
     timezone: Any
     vars: Any = Field(default_factory=dict)

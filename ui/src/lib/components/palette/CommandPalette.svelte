@@ -26,7 +26,8 @@
   import { PaletteHistory } from '$lib/palette/history';
   import { isQuickChatShortcut, numberedResultIndex, quickChatShortcutLabel } from '$lib/palette/shortcuts';
   import type { Agent, ConversationAgentRoute, PackageConfigurationSummary, Project } from '$lib/types/api';
-  import { appItems, identity, labels, localItems, highlighted, destinationLabel, shouldOpenWindow, normalize, offersQuickChat, resultTypes, isEntityKind, isWindowKind, looksLikeSentence, quickChatItem, type PaletteItem } from '$lib/palette/model';
+  import { appItems, contributedMatches, identity, labels, localItems, highlighted, destinationLabel, shouldOpenWindow, matches, normalize, offersQuickChat, resultTypes, isEntityKind, isWindowKind, looksLikeSentence, quickChatItem, type PaletteItem } from '$lib/palette/model';
+  import { contributedPaletteItems } from '$lib/palette/contributions';
   import QuickChatAgentPicker from '$lib/components/chat/QuickChatAgentPicker.svelte';
   import ChevronDown from 'lucide-svelte/icons/chevron-down';
   import Button from '$lib/components/ui/Button.svelte';
@@ -140,7 +141,10 @@
     ...appItems(apps, query),
   ].filter(item => selectedTypes.includes(item.kind) && (!projectFilter || item.kind === 'action')));
   const metadataItems = $derived($search.items);
-  const items = $derived.by(() => {
+  // Actions the mounted page contributes lead, while that page is mounted.
+  const contributed = $derived(selectedTypes.includes('action') ? contributedMatches($contributedPaletteItems, query) : []);
+  const items = $derived.by(() => [...contributed, ...found]);
+  const found = $derived.by(() => {
     const needle = normalize(query.trim());
     const exact: PaletteItem[] = [], settings: PaletteItem[] = [], actions: PaletteItem[] = [], pages: PaletteItem[] = [];
     // SQL owns the entire metadata order, including exact-title matches and
@@ -239,6 +243,12 @@
     const windowed = shouldOpenWindow(item, launcher, forceRoute);
     const draft = query.trim();
     close(false);
+    if (item.run) {
+      try { await item.run(); } catch (error) {
+        addToast(error instanceof Error ? error.message : 'Could not run the action.', 'error');
+      } finally { activating = false; }
+      return;
+    }
     if (item.kind === 'action' && item.id === 'quick-chat') {
       startChat(draft);
       activating = false;

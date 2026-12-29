@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import { renderInlineMarkdown, renderInlineMarkdownNoLinks } from '$lib/markdown';
   import { blockTitle, type RichBlock } from '$lib/rich-deliverable';
   import { resolveSourceRefs } from '../evidence-helpers';
@@ -41,7 +42,7 @@
         </span>
         <div class="rich-source-body">
           {#if href}
-            <a {href} target="_blank" rel="noreferrer" title={href}>{@html renderInlineMarkdownNoLinks(source.title)}</a>
+            <a {href} target="_blank" rel="noreferrer" title={href}>{@html renderInlineMarkdownNoLinks(source.title)}<ExternalLinkMark {href} /></a>
           {:else}
             <strong>{@html renderInlineMarkdownNoLinks(source.title)}</strong>
           {/if}

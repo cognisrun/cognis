@@ -5,17 +5,17 @@
   /**
    * Compact timeline card: heading row, one-line summary, optional details.
    * Shared by background hooks and side threads; the owner decides what the
-   * heading, summary and details say.
+   * heading, summary and details say. Without details it offers no Expand.
    */
-  let { label, expanded, ontoggle, heading, status, summary, actions, details }: {
+  let { label, expanded = false, ontoggle, heading, status, summary, actions, details }: {
     label: string;
-    expanded: boolean;
-    ontoggle: () => void;
+    expanded?: boolean;
+    ontoggle?: () => void;
     heading: Snippet;
     status?: Snippet;
     summary: Snippet;
     actions?: Snippet;
-    details: Snippet;
+    details?: Snippet;
   } = $props();
   const detailsId = $props.id();
 </script>
@@ -28,11 +28,13 @@
   <div class="summary-row text-muted">
     <span class="summary">{@render summary()}</span>
     {@render actions?.()}
-    <Button variant="link" size="inline" class="legacy-hook-link hover:text-accent-hover hover:no-underline"
-      aria-expanded={expanded} aria-controls={detailsId}
-      onclick={ontoggle}>{expanded ? 'Collapse' : 'Expand'}</Button>
+    {#if details}
+      <Button variant="link" size="inline" class="legacy-hook-link hover:text-accent-hover hover:no-underline"
+        aria-expanded={expanded} aria-controls={detailsId}
+        onclick={ontoggle}>{expanded ? 'Collapse' : 'Expand'}</Button>
+    {/if}
   </div>
-  {#if expanded}
+  {#if details && expanded}
     <div id={detailsId}>{@render details()}</div>
   {/if}
 </section>

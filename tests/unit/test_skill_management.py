@@ -7,6 +7,7 @@ import pytest
 import cognis.store.queries as skill_queries
 from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
 from cognis.bootstrap import run_schema_bootstrap
+from cognis.core.skill_context import deduplicate_skill_instructions
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.queries import create_skill, create_user, get_skill_scoped
 from cognis.tools.builtin.skill_management import (
@@ -127,6 +128,82 @@ async def test_skill_load_accepts_claude_native_skill_argument_by_name(tmp_path)
     assert load_result.is_error is False
     payload = json.loads(load_result.output)
     assert payload["skill_id"] == "skill_sample_catalog_ops"
+
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_large_skill_templates_are_listed_and_loaded_one_at_a_time(tmp_path):
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/skills.db")
+    await run_schema_bootstrap(engine)
+    session_factory = create_session_factory(engine)
+    templates = {
+        f"case_{index}": f"Case {index} summary. " + "detail " * 1_500 + f"end-{index}"
+        for index in range(30)
+    }
+    async with session_factory() as session:
+        await create_user(session, email="user@example.com", name="User", password_hash="hashed")
+        await session.commit()
+    artifact_store = ArtifactStore(
+        ArtifactStoreConfig(backend="filesystem", path=str(tmp_path / "artifacts"))
+    )
+    written = await _handle_skill_write(
+        session_factory,
+        "user@example.com",
+        {
+            "name": "catalog",
+            "instructions": "Inspect the fictional museum catalog.",
+            "prompt_templates": templates,
+        },
+        llm=None,
+        artifact_store=artifact_store,
+    )
+    skill_id = json.loads(written.output)["skill_id"]
+
+    async def load(**arguments):
+        return await _handle_skill_load(
+            session_factory, "user@example.com", {"skill_id": skill_id, **arguments}
+        )
+
+    whole = (await load()).metadata["protected_context"]
+    assert "Inspect the fictional museum catalog." in whole
+    assert all(f"- {name} (" in whole for name in templates)
+    assert "Case 7 summary." in whole
+    assert "end-7" not in whole
+    assert len(whole) < 15_000
+
+    one = await load(template="case_7")
+    assert one.is_error is False
+    assert templates["case_7"] in one.metadata["protected_context"]
+    assert "Case 8 summary." not in one.metadata["protected_context"]
+    assert "skill_activation" not in one.metadata
+
+    in_context = [{"role": "system", "content": one.metadata["protected_context"]}]
+    first = deduplicate_skill_instructions(one, [])
+    assert templates["case_7"] in first.metadata["protected_context"]
+    again = deduplicate_skill_instructions(await load(template="case_7"), in_context)
+    assert json.loads(again.output)["status"] == "already_loaded"
+    assert "protected_context" not in again.metadata
+
+    assert (await load(template="case_7", require_assets_ready=True)).is_error is True
+
+    missing = await load(template="case_99")
+    assert missing.is_error is True
+    assert "case_7" in missing.output
+
+    # The new version differs only behind the preview and has the same length.
+    edited = await _handle_skill_patch(
+        session_factory,
+        "user@example.com",
+        {
+            "skill_id": skill_id,
+            "prompt_templates": {"set": {"case_7": templates["case_7"].replace("end-7", "END-7")}},
+        },
+        artifact_store=artifact_store,
+    )
+    assert edited.is_error is False, edited.output
+    reloaded = deduplicate_skill_instructions(await load(), [{"role": "system", "content": whole}])
+    assert json.loads(reloaded.output)["status"] == "loaded"
 
     await engine.dispose()
 

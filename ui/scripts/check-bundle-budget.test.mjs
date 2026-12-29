@@ -14,7 +14,7 @@ const components = [
   'src/routes/(app)/chat/[conversationId]/+page.svelte',
 ];
 
-function runFixture(t, { sizes = Array(5).fill(97280), css = 0, child = 0, dynamic = 0, sidecars = true } = {}) {
+function runFixture(t, { sizes = Array(5).fill(97280), css = 0, children = [], dynamic = 0, sidecars = true } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'cognis-bundle-budget-test-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const client = join(cwd, '.svelte-kit/output/client');
@@ -40,12 +40,12 @@ function runFixture(t, { sizes = Array(5).fill(97280), css = 0, child = 0, dynam
     asset('style.css', css);
   }
   for (const [key, size, field] of [
-    ['child', child, 'imports'],
+    ...children.map((size, index) => [`child-${index}`, size, 'imports']),
     ['dynamic', dynamic, 'dynamicImports'],
   ]) {
     if (!size) continue;
     manifest[key] = { file: `${key}.js` };
-    manifest['entry-0'][field] = [key];
+    manifest['entry-0'][field] = [...(manifest['entry-0'][field] ?? []), key];
     asset(`${key}.js`, size);
   }
   mkdirSync(join(client, '.vite'), { recursive: true });
@@ -53,16 +53,16 @@ function runFixture(t, { sizes = Array(5).fill(97280), css = 0, child = 0, dynam
   return spawnSync(process.execPath, [checker], { cwd, encoding: 'utf8' });
 }
 
-test('accepts exactly 583680 bytes of critical JavaScript', (t) => {
-  const result = runFixture(t, { child: 97280 });
+test('accepts exactly 614400 bytes of critical JavaScript', (t) => {
+  const result = runFixture(t, { children: [98304, 29696] });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /6 JS files 570\.0 KB br/);
+  assert.match(result.stdout, /7 JS files 600\.0 KB br/);
 });
 
-test('rejects one byte above 583680 through a static import', (t) => {
-  const result = runFixture(t, { child: 97281 });
+test('rejects one byte above 614400 through a static import', (t) => {
+  const result = runFixture(t, { children: [98304, 29697] });
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /chatCriticalJsBrotli .* exceeds budget 570\.0 KB/);
+  assert.match(result.stderr, /chatCriticalJsBrotli .* exceeds budget 600\.0 KB/);
 });
 
 test('does not count dynamic imports in the static critical closure', (t) => {

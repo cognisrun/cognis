@@ -251,3 +251,11 @@ export function isGroupBlock(block: RichBlock): boolean {
   const type = blockType(block);
   return type === 'columns' || type === 'grid' || type === 'card_grid';
 }
+
+const ACTION_CARD_CONTENT = ['title', 'label', 'name', 'heading', 'eyebrow', 'summary', 'dek', 'description', 'content', 'text', 'body',
+  'href', 'icon', 'emoji', 'media', 'blocks', 'children', 'citations', 'source_ids', 'sources'];
+/** An `action` block that is only its button: no heading, text, media or children to put in a card. */
+export function isBareAction(block: RichBlock): boolean {
+  return blockType(block) === 'action' && typeof block.run === 'string'
+    && !ACTION_CARD_CONTENT.some(key => block[key] !== undefined && block[key] !== null && block[key] !== '');
+}

@@ -27,7 +27,12 @@ from cognis.core.feedback.sources import CONTEXT_ADAPTER, SOURCE_ADAPTER, Source
 from cognis.core.feedback.staging import delivered_versions, stage_entry
 from cognis.models import feedback as dto
 from cognis.store import feedback_models as rows
-from cognis.store.models import Agent, ArtifactRecordRow, DeliverableRow, User
+from cognis.store.models import (
+    Agent,
+    ArtifactRecordRow,
+    DeliverableRow,
+    User,
+)
 
 logger = logging.getLogger(__name__)
 

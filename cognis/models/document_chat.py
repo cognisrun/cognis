@@ -90,12 +90,29 @@ class DocumentReadArguments(Definition):
         pattern=NAME_PATTERN,
         description="Declared data source name, required for part=source.",
     )
+    page: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="Page ID, only for part=data; omitted: every page, which is slow in a "
+        "large document.",
+    )
+    find: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description="Only for part=data: return only the rows that contain all these words, "
+        "for example part of a title; empty values are left out. Blocks in not_current could not be read now: their rows "
+        "are missing or old.",
+    )
     offset: int = Field(default=0, ge=0, description="Character offset into the text.")
 
     @model_validator(mode="after")
     def source_part(self) -> DocumentReadArguments:
         if (self.part == "source") != (self.source is not None):
             raise ValueError("source is required for part=source and only there")
+        if self.part != "data" and (self.page is not None or self.find is not None):
+            raise ValueError("page and find are only for part=data")
         return self
 
 
@@ -111,6 +128,56 @@ class DocumentActionRunArguments(Definition):
         max_length=24,
         description="Document params for the run; omitted: the reader's current params.",
     )
+
+
+class DocumentWorkArguments(Definition):
+    """Start, list and steer agents' work on the rows of the document, as its owner."""
+
+    operation: Literal["list", "start", "send", "answer", "retry", "stop"]
+    list_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="start: the item list that shows the row (list_id of a found row).",
+    )
+    key: str | None = Field(
+        default=None, min_length=1, max_length=512, description="start: the row's key."
+    )
+    verb: str | None = Field(
+        default=None, pattern=r"^[a-z][a-z0-9_]{0,31}$", description="start: the declared verb."
+    )
+    work_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="send, answer, retry, stop: the work. list: this work with its whole result.",
+    )
+    text: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=4000,
+        description="start (optional except for a verb that takes a request), send, answer: the "
+        "owner's own words, copied word for word from their message in this turn.",
+    )
+    option: str | None = Field(
+        default=None, max_length=500, description="answer: the label of an offered option."
+    )
+
+    @model_validator(mode="after")
+    def operation_fields(self) -> DocumentWorkArguments:
+        required = {
+            "start": ("list_id", "key", "verb"),
+            "send": ("work_id", "text"),
+            "answer": ("work_id",),
+            "retry": ("work_id",),
+            "stop": ("work_id",),
+        }.get(self.operation, ())
+        missing = [name for name in required if getattr(self, name) is None]
+        if missing:
+            raise ValueError(f"{self.operation} needs {', '.join(missing)}")
+        if self.operation == "answer" and self.text is None and self.option is None:
+            raise ValueError("answer needs text or option")
+        return self
 
 
 class LiteralEdit(Definition):

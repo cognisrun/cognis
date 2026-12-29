@@ -1,6 +1,9 @@
 <script lang="ts">
   import Button from '$lib/components/ui/Button.svelte';
+  import Card from '$lib/components/ui/Card.svelte';
   import Input from '$lib/components/ui/Input.svelte';
+  import CredentialLinkSummary from '$lib/components/credentials/CredentialLinkSummary.svelte';
+  import { credentialLinkOf } from '$lib/credential-link';
   import { api, asApiError } from '$lib/api/client';
   import { decidePending } from '$lib/chat-v2/pending-interactions.svelte';
   import type { Notification } from '$lib/types/api';
@@ -25,6 +28,7 @@
   let error = $state('');
 
   const payload = $derived(notification.payload ?? {});
+  const link = $derived(credentialLinkOf(payload));
   const credentialId = $derived(typeof payload.credential_id === 'string' ? payload.credential_id : '');
   const kind = $derived(typeof payload.kind === 'string' ? payload.kind : 'text');
   const label = $derived(typeof payload.label === 'string' ? payload.label : 'Credential required');
@@ -76,7 +80,9 @@
     try {
       let body: DecisionPayload;
       if (decision === 'approve') {
-        if (useCustomInput) {
+        if (link) {
+          body = { decision };
+        } else if (useCustomInput) {
           body = { decision, response: customInput };
         } else {
           const credentialPayload = Object.fromEntries(fields.map((field) => [field, values[field] ?? '']));
@@ -109,6 +115,18 @@
   }
 </script>
 
+{#if link}
+  <Card class="space-y-3 border-warning-border bg-warning-subtle p-4 text-foreground">
+    <CredentialLinkSummary {link} />
+    {#if error}
+      <p class="text-sm text-danger" role="alert">{error}</p>
+    {/if}
+    <div class="flex flex-wrap gap-2">
+      <Button size="sm" disabled={submitting} onclick={() => resolve('approve')}>Approve</Button>
+      <Button size="sm" variant="danger" disabled={submitting} onclick={() => resolve('deny')}>Deny</Button>
+    </div>
+  </Card>
+{:else}
 <article class={`rounded-3xl border border-warning-border bg-warning-subtle text-foreground shadow-card ${compact ? 'px-4 py-3' : 'px-5 py-5'}`}>
   <div class="flex flex-wrap items-start justify-between gap-3">
     <div>
@@ -157,3 +175,4 @@
     <Button size="sm" variant="danger" disabled={submitting} onclick={() => resolve('deny')}>Deny</Button>
   </div>
 </article>
+{/if}

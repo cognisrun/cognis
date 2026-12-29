@@ -1,0 +1,31 @@
+{
+  "kinds": [
+    {"kind": "issue", "family": "task", "verbs": ["implement", "plan", "investigate"], "icon": "issue", "label": {"en": "Issue", "cs": "Issue"}, "statuses": [
+      {"status": "open", "column": "ready", "lane": "watch", "tint": "green", "label": {"en": "Open", "cs": "Otevřeno"}, "definition": "open and not assigned to the person; evidence: the state and assignees"},
+      {"status": "assigned_me", "column": "ready", "lane": "needs_you", "reason": "assigned_to_me", "tint": "green", "label": {"en": "Assigned to you", "cs": "Přiřazeno vám"}, "definition": "open and assigned to the person; evidence: the assignees"},
+      {"status": "stale", "column": "backlog", "lane": "needs_you", "reason": "assigned_to_me", "tint": "gray", "label": {"en": "Stale", "cs": "Bez pohybu"}, "definition": "assigned to the person with no recent activity; evidence: the last activity date"},
+      {"status": "in_progress", "column": "in_progress", "lane": "waiting", "tint": "amber", "label": {"en": "In progress", "cs": "Rozpracováno"}, "definition": "someone else is working on it; evidence: an in-progress state, assignee or linked work"},
+      {"status": "closed", "column": "done", "lane": "done", "icon": "issue_closed", "tint": "violet", "label": {"en": "Closed", "cs": "Zavřeno"}, "definition": "closed; evidence: the closed state"}
+    ]},
+    {"kind": "ask", "family": "request", "verbs": ["reply", "track", "explain"], "icon": "message", "label": {"en": "Ask", "cs": "Dotaz"}, "statuses": [
+      {"status": "unanswered", "column": "inbox", "lane": "needs_you", "reason": "asked_me", "tint": "blue", "label": {"en": "Unanswered", "cs": "Bez odpovědi"}, "definition": "someone asked the person directly, who has not replied; several messages of one thread are one ask; evidence: the ask names or addresses the person and no later reply from them"},
+      {"status": "waiting_reply", "column": "in_progress", "lane": "waiting", "label": {"en": "Waiting for a reply", "cs": "Čeká na odpověď"}, "definition": "the person wrote last and waits for an answer; waiting_on names who should answer; evidence: the person's message is the latest"},
+      {"status": "answered", "column": "done", "lane": "done", "label": {"en": "Answered", "cs": "Zodpovězeno"}, "definition": "answered; evidence: the reply"},
+      {"status": "dropped", "column": "done", "lane": "done", "label": {"en": "Dropped", "cs": "Zahozeno"}, "definition": "no longer needed; evidence: the thread was closed or withdrawn"}
+    ]},
+    {"kind": "alert", "family": "signal", "verbs": ["investigate", "explain"], "icon": "alert", "label": {"en": "Alert", "cs": "Alert"}, "statuses": [
+      {"status": "firing_critical", "lane": "needs_you", "reason": "high_severity_signal", "severity": "high", "tint": "red", "label": {"en": "Firing · critical", "cs": "Hoří · kritické"}, "definition": "firing at critical severity; evidence: the alert state, severity and when it started"},
+      {"status": "firing_warning", "lane": "watch", "severity": "medium", "tint": "amber", "label": {"en": "Firing · warning", "cs": "Hoří · varování"}, "definition": "firing below critical severity; evidence: the alert state and severity"},
+      {"status": "resolved", "lane": "done", "tint": "green", "label": {"en": "Resolved", "cs": "Vyřešeno"}, "definition": "no longer firing; evidence: the resolved state"}
+    ]},
+    {"kind": "meeting", "family": "meeting", "verbs": ["plan"], "icon": "calendar", "label": {"en": "Meeting", "cs": "Schůzka"}, "statuses": [
+      {"status": "prep_needed", "lane": "needs_you", "reason": "due", "tint": "sky", "label": {"en": "Prep needed", "cs": "Potřebuje přípravu"}, "definition": "an upcoming meeting the person must prepare for; evidence: the invite and an open preparation ask"},
+      {"status": "scheduled", "lane": "watch", "label": {"en": "Scheduled", "cs": "Naplánováno"}, "definition": "an upcoming meeting with nothing to prepare; evidence: the invite"},
+      {"status": "done", "lane": "done", "label": {"en": "Done", "cs": "Hotovo"}, "definition": "the meeting is over; evidence: its end time has passed"}
+    ]},
+    {"kind": "deploy", "family": "signal", "verbs": ["investigate", "explain"], "icon": "deploy", "label": {"en": "Deploy", "cs": "Nasazení"}, "statuses": [
+      {"status": "failed", "lane": "needs_you", "reason": "high_severity_signal", "severity": "high", "tint": "red", "label": {"en": "Failed", "cs": "Selhalo"}, "definition": "a deployment failed; evidence: its failed status"},
+      {"status": "succeeded", "lane": "watch", "severity": "low", "tint": "green", "label": {"en": "Succeeded", "cs": "Proběhlo"}, "definition": "a deployment succeeded; evidence: its succeeded status"}
+    ]}
+  ]
+}

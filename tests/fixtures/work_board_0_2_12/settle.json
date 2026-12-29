@@ -1,0 +1,8 @@
+[
+  "SELECT CASE WHEN coalesce((SELECT value FROM w.meta WHERE key = 'authorize'), '[]') IS DISTINCT FROM $authorize OR coalesce((SELECT value FROM w.meta WHERE key = 'targets'), '[]') IS DISTINCT FROM $targets THEN error('The board settings changed outside its setup. Apply the setup again.') END",
+  "UPDATE w.proposals SET interpreted_at = now() WHERE id = $id AND interpreted_at IS NULL",
+  "UPDATE w.proposal_actions SET authorized = 'pre', authorized_at = now(), result = 'pending' FROM w.action_policy p WHERE w.proposal_actions.proposal_id = $id AND p.kind = w.proposal_actions.kind AND p.target = w.proposal_actions.target AND p.mode = 'auto' AND w.proposal_actions.mode = 'auto' AND w.proposal_actions.selected AND w.proposal_actions.result IS NULL",
+  "INSERT INTO w.log SELECT now(), 'action:' || proposal_id || ':' || n, current_actor(), 'authorized', authorized || ':' || md5(concat_ws('|', kind, target, title, CAST(params AS VARCHAR))) FROM w.proposal_actions WHERE authorized_at = now() AND proposal_id = $id",
+  "INSERT INTO w.log SELECT now(), NULL, current_actor(), 'proposal', count(*) || ' actions, ' || count(*) FILTER (WHERE authorized_at = now()) || ' without asking' FROM w.proposal_actions WHERE proposal_id = $id HAVING count(*) > 0",
+  "SELECT count(*) AS actions, count(*) FILTER (WHERE authorized_at = now()) AS auto FROM w.proposal_actions WHERE proposal_id = $id"
+]

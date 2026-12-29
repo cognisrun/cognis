@@ -3,8 +3,10 @@
 import contextlib
 
 from fastapi import APIRouter, Request
+from fastapi.responses import StreamingResponse
 
 from cognis.api.common import api_exception, forbid_mutation_for_viewer, require_current_user
+from cognis.api.compression import accepts_gzip
 from cognis.api.dashboard_issues import collect_dashboard_issues, dismiss_app_issue
 from cognis.api.models import (
     DashboardIssueDismissRequest,
@@ -15,6 +17,12 @@ from cognis.api.navigation_summary import collect_navigation_summary
 from cognis.api.routes.conversations import (
     _active_background_shells,
     sidebar_active_conversation_ids,
+)
+from cognis.api.startup_reads import (
+    StartupReadItem,
+    StartupReadsRequest,
+    gzip_lines,
+    stream_startup_reads,
 )
 from cognis.core.user_preferences import UserPreferencesService
 
@@ -44,6 +52,29 @@ async def navigation_summary(request: Request) -> NavigationSummaryResponse:
             resolve_active_ids=resolve_active_ids,
             dismissed=dismissed,
         )
+
+
+@router.post(
+    "/startup-reads",
+    response_class=StreamingResponse,
+    responses={
+        200: {
+            "description": "One JSON StartupReadItem per line, in completion order.",
+            "content": {"application/x-ndjson": {"schema": StartupReadItem.model_json_schema()}},
+        }
+    },
+)
+async def startup_reads(request: Request, payload: StartupReadsRequest) -> StreamingResponse:
+    """Answer several read paths at once, each exactly as its own GET would."""
+    require_current_user(request)
+    lines = stream_startup_reads(request, payload.paths)
+    if not accepts_gzip(request.headers.get("accept-encoding", "")):
+        return StreamingResponse(lines, media_type="application/x-ndjson")
+    return StreamingResponse(
+        gzip_lines(lines),
+        media_type="application/x-ndjson",
+        headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+    )
 
 
 @router.get("/issues", response_model=DashboardIssuesResponse)

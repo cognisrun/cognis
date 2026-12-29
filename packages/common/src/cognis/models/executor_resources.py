@@ -85,6 +85,18 @@ class OllamaResourceSnapshot(BaseModel):
     )
 
 
+class ReceiptJournalSnapshot(BaseModel):
+    """Health of the executor's tool-call receipt journal, without its content."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    # "unavailable": the executor refuses new tool calls until it can record them.
+    state: Literal["ok", "unavailable"]
+    # When this executor process last replaced a damaged journal, and why.
+    set_aside_at: datetime | None = None
+    set_aside_reason: str | None = Field(default=None, max_length=64)
+
+
 class ExecutorRuntimeResourceSnapshot(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -92,6 +104,7 @@ class ExecutorRuntimeResourceSnapshot(BaseModel):
     active_calls: int | None = Field(default=None, ge=0)
     configured: bool | None = None
     state: str | None = Field(default=None, max_length=64)
+    receipt_journal: ReceiptJournalSnapshot | None = None
 
 
 class ExecutorResourceSnapshot(BaseModel):
@@ -111,6 +124,9 @@ class ExecutorResourceSnapshot(BaseModel):
         max_length=RESOURCE_SNAPSHOT_MAX_ACCELERATORS,
     )
     ollama_model_store: DiskResourceSnapshot | None = None
+    # POSIX shared memory (/dev/shm on Linux). When it is full the executor cannot
+    # start worker processes, so web extraction and similar tools fail.
+    shared_memory: DiskResourceSnapshot | None = None
     ollama: OllamaResourceSnapshot | None = None
     runtime: ExecutorRuntimeResourceSnapshot | None = None
 

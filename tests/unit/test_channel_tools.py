@@ -1656,3 +1656,160 @@ async def test_one_shot_refuses_active_binding_then_sends_after_close(tmp_path) 
         assert sent["active_binding"] is None
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_app_topic_channels_never_block_a_one_shot_to_the_participant(tmp_path) -> None:
+    from cognis.channels.managed import managed_route_key
+    from cognis.store.app_channels import app_channel_id
+
+    engine, factory, _handlers = await _setup(tmp_path)
+    account_id = app_channel_id("owner@example.com", "agent-owner")
+    try:
+        handlers = build_channel_tool_handlers(
+            factory,
+            application_secret="stable-application-secret",
+            binding_lookup=DatabaseManagedChannelBindingLookup(factory),
+        )
+        accounts = await handlers["list_channel_accounts"]({}, _context())
+        app_account = next(row for row in accounts if row["channel_type"] == "web")
+        target_ref = (
+            await handlers["search_channel_targets"](
+                {"query": "other@example.com", "account_ref": app_account["account_ref"]},
+                _context(),
+            )
+        )["targets"][0]["target_ref"]
+        async with factory() as session:
+            controller = await create_conversation(
+                session, "owner@example.com", "agent-owner", "web"
+            )
+            topics = []
+            # One exchange from before topic-scoped route keys, and one after.
+            for index, topic_link in enumerate((False, True)):
+                binding_id = f"mcb_topic_{index}"
+                target = await create_conversation(
+                    session,
+                    "owner@example.com",
+                    "agent-owner",
+                    "agent_work",
+                    context_data={
+                        "managed_conversation_kind": "channel",
+                        "managed_binding_id": binding_id,
+                    },
+                )
+                link = await create_managed_conversation_link(
+                    session,
+                    user_email="owner@example.com",
+                    controller_agent_id="agent-owner",
+                    controller_conversation_id=controller.conversation_id,
+                    controller_session_id="controller-session",
+                    target_agent_id="agent-owner",
+                    target_conversation_id=target.conversation_id,
+                    target_session_id=f"target-session-{index}",
+                    title=f"Topic {index}",
+                    kind="channel",
+                    completion_policy="explicit",
+                )
+                session.add(
+                    ManagedChannelBinding(
+                        binding_id=binding_id,
+                        link_id=link.link_id,
+                        user_email="owner@example.com",
+                        account_id=account_id,
+                        channel_type="web",
+                        chat_id="other@example.com",
+                        thread_key="",
+                        sender_id="other@example.com",
+                        active_route_key=managed_route_key(
+                            "owner@example.com",
+                            account_id,
+                            "other@example.com",
+                            None,
+                            topic_link_id=link.link_id if topic_link else None,
+                        ),
+                        state="waiting_external",
+                        expires_at=datetime.now(UTC) + timedelta(hours=1),
+                        objective="Ask one question.",
+                    )
+                )
+                await session.flush()
+                session.add(
+                    ChannelInboundLedgerRow(
+                        user_email="owner@example.com",
+                        account_id=account_id,
+                        binding_id=binding_id,
+                        channel_type="web",
+                        chat_id="other@example.com",
+                        message_id=f"reply-{index}",
+                        sender_id="other@example.com",
+                        occurred_at=datetime.now(UTC),
+                        observed_at=datetime.now(UTC),
+                        ordering_key=f"{index}",
+                        content=f"Reply to topic {index}",
+                        disposition="admitted",
+                    )
+                )
+                session.add(
+                    ChannelDeliveryOutboxRow(
+                        delivery_id=f"delivery-topic-{index}",
+                        user_email="owner@example.com",
+                        conversation_id=target.conversation_id,
+                        source_type="managed_channel_final",
+                        channel_type="web",
+                        account_id=account_id,
+                        chat_id="other@example.com",
+                        managed_binding_id=binding_id,
+                        status="pending",
+                        fallback_text=f"Question for topic {index}",
+                    )
+                )
+                topics.append(target.conversation_id)
+            await session.commit()
+
+        # A topic's channel agent reads only its own exchange.
+        transcript_ref = ChannelTargetRefCodec("stable-application-secret").encode(
+            ChannelTargetRef(
+                kind="transcript",
+                user_email="owner@example.com",
+                account_id=account_id,
+                channel_type="web",
+                chat_id="other@example.com",
+                chat_kind="direct",
+                sender_id="other@example.com",
+                scope_conversation_id=topics[0],
+            )
+        )
+        transcript = await handlers["read_channel_messages"](
+            {"target_ref": transcript_ref}, _context(conversation_id=topics[0])
+        )
+        assert [message["content"] for message in json.loads(transcript.output)["messages"]] == [
+            "Reply to topic 0"
+        ]
+        attempts = await handlers["read_channel_messages"](
+            {"target_ref": transcript_ref, "status": "pending"},
+            _context(conversation_id=topics[0]),
+        )
+        assert [message["content"] for message in json.loads(attempts.output)["messages"]] == [
+            "Question for topic 0"
+        ]
+
+        found = (
+            await handlers["search_channel_targets"](
+                {"query": "other@example.com", "account_ref": app_account["account_ref"]},
+                _context(),
+            )
+        )["targets"][0]
+        assert found["managed_route_exclusive"] is False
+        assert found["active_managed_conversation"] is None
+        assert sorted(
+            item["conversation_id"] for item in found["active_managed_conversations"]
+        ) == sorted(topics)
+
+        sent = await handlers["send_channel_message"](
+            {"target_ref": target_ref, "content": "Hello", "idempotency_key": "app-one-shot"},
+            _context(),
+        )
+        assert isinstance(sent, dict), sent
+        assert sent["created"] is True
+    finally:
+        await engine.dispose()

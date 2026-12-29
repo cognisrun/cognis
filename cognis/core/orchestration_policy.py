@@ -56,8 +56,7 @@ behavior, authority, and completion checks; let the implementer choose the
 approach. Start an initial independent review in a fresh child, and give the
 reviewer the original objective and acceptance criteria, the exact diff or
 artifact, verification evidence, and relevant invariants, never an
-implementation reasoning transcript. You keep complex diagnosis, trade-offs, and
-final decisions. Describe a required method positively, for example "collect the
+implementation reasoning transcript. <ownership> Describe a required method positively, for example "collect the
 data with nested calls inside python_execute"; do not forbid a tool the method
 still uses, because policy review applies the prohibition to nested calls too.
 
@@ -66,6 +65,14 @@ with short Markdown headings only for multi-part handoffs. Preserve identifiers,
 numbers, paths, quoted text, and restrictions exactly. Ask for the result, its
 evidence, and any blocker, not a report form. Check consequential claims before
 building on them, and do not expand the assignment into unrelated work."""
+
+
+_PARENT_KEEPS_DIAGNOSIS = "You keep complex diagnosis, trade-offs, and\nfinal decisions."
+# Main and channel chats hand substantive diagnosis to a worker.
+_PARENT_KEEPS_DECISIONS = (
+    "Hand substantive diagnosis to the worker; you keep triage, verification, "
+    "trade-offs, and final decisions."
+)
 
 
 class OrchestrationSurface(StrEnum):
@@ -207,11 +214,14 @@ def build_orchestration_capability_guidance(
     async_delegate_visible: bool = False,
     async_managed_visible: bool = False,
     searchable_tool_names: set[str] | frozenset[str] = frozenset(),
+    background_work_status_shown: bool = False,
 ) -> str | None:
     """Describe only orchestration actions exposed for the current model call.
 
     ``searchable_tool_names`` are authorized controller tools reachable through
     tool search; only primary task steps describe them.
+    ``background_work_status_shown`` is set where the agent loop adds the
+    background work status reminder whenever this chat has such work.
     """
 
     if orchestration_mode is OrchestrationMode.NONE:
@@ -248,9 +258,73 @@ def build_orchestration_capability_guidance(
             async_managed_visible=async_managed_visible,
         )
     )
+    hands_off = False
+    if orchestration_mode is OrchestrationMode.FULL and policy.surface in {
+        OrchestrationSurface.WEB_MAIN_CHAT,
+        OrchestrationSurface.CHANNEL,
+    }:
+        handoff_lines = _main_chat_handoff_lines(
+            frozenset(visible_tool_names),
+            async_delegate_visible=has_delegate and async_delegate_visible,
+            async_managed_visible=has_managed and async_managed_visible,
+        )
+        hands_off = bool(handoff_lines)
+        lines.extend(handoff_lines)
+    if background_work_status_shown and (has_delegate or has_managed):
+        lines.append(_background_work_status_line(frozenset(visible_tool_names)))
     if has_delegate or has_managed:
-        lines.extend(["", _AGENT_BRIEFING_GUIDANCE])
+        ownership = _PARENT_KEEPS_DECISIONS if hands_off else _PARENT_KEEPS_DIAGNOSIS
+        lines.extend(["", _AGENT_BRIEFING_GUIDANCE.replace("<ownership>", ownership)])
     return "\n".join(lines)
+
+
+def _background_work_status_line(visible: frozenset[str]) -> str:
+    """Say where existing children are listed, so no listing call precedes each handoff."""
+
+    line = (
+        "- Each turn, the background work status lists this chat's running, failed, and "
+        "reusable open managed conversations and its running or failed sub-sessions; "
+        "when it is absent, there are none. Finished sub-sessions are not listed."
+    )
+    listing = [name for name in ("agent_conversation_list", "list_subsessions") if name in visible]
+    if listing:
+        line += (
+            f" Call {' or '.join(listing)} only for items it omits or when the user asks "
+            "for an inventory."
+        )
+    return line
+
+
+def _main_chat_handoff_lines(
+    visible: frozenset[str], *, async_delegate_visible: bool, async_managed_visible: bool
+) -> list[str]:
+    """Name the asynchronous handoffs a main or channel chat coordinates through."""
+
+    lines: list[str] = []
+    if async_managed_visible:
+        handoffs = []
+        if "agent_conversation_create" in visible:
+            handoffs.append("start a topic's worker with agent_conversation_create(wait=false)")
+        if "agent_conversation_send" in visible:
+            # The per-turn background work status already lists this chat's
+            # workers; a listing call would only repeat it.
+            handoffs.append(
+                "continue that topic's existing worker, as listed in the background work "
+                "status, with agent_conversation_send(wait=false)"
+            )
+        if handoffs:
+            lines.append(f"- Hand off work to primary agents: {', and '.join(handoffs)}.")
+    if async_delegate_visible:
+        lines.append(
+            "- Use delegate(wait=false) for a bounded one-shot lookup, research, or review "
+            "that needs no back-and-forth."
+        )
+    if lines:
+        lines.append(
+            "- A worker started with wait=false resumes this chat with its result; do not "
+            "wait for it, poll it, or repeat its work meanwhile."
+        )
+    return lines
 
 
 def _capability_lines(

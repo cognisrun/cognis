@@ -10,7 +10,7 @@
   import RichBlockList from '$lib/components/rich/RichBlockList.svelte';
   import HtmlPreview from '$lib/components/HtmlPreview.svelte';
   import ImageAnnotations from '$lib/components/feedback/annotations/ImageAnnotations.svelte';
-  let BottomTabBar = $state<typeof import('$lib/components/BottomTabBar.svelte').default>();
+  let PhoneDockBar = $state<typeof import('$lib/components/PhoneDockBar.svelte').default>();
   let NativeFixture = $state<typeof import('$lib/components/feedback/FeedbackNativeFixture.svelte').default>();
   let PdfFixture = $state<typeof import('$lib/components/feedback/FeedbackPdfFixture.svelte').default>();
   import { documentCoordination } from '$lib/document-coordination';
@@ -29,7 +29,8 @@
   const html = '<h1>Observed source</h1><p>Repeated text. Repeated text.</p><table><tr><td>Alpha</td><td>4</td></tr></table><a href="#destination">Follow link</a><div style="height:900px"></div><p id="destination">Destination</p>';
   // Prune dev-only chrome before production chunk planning, not after import resolution.
   onMount(() => { if (import.meta.env.DEV && dev) void (async () => {
-    BottomTabBar = (await import('$lib/components/BottomTabBar.svelte')).default;
+    PhoneDockBar = (await import('$lib/components/PhoneDockBar.svelte')).default;
+    if (shell) (await import('$lib/components/feedback/phone-dock-fixture')).publishEmptyPhoneDock();
     if (page.url.searchParams.has('native-layout')) NativeFixture = (await import('$lib/components/feedback/FeedbackNativeFixture.svelte')).default;
     if (page.url.searchParams.get('surface') === 'pdf') PdfFixture = (await import('$lib/components/feedback/FeedbackPdfFixture.svelte')).default;
     await auth.bootstrap(); ready = true;
@@ -58,7 +59,7 @@
     </FeedbackHost>
     </div>
   </main>
-  {#if shell && BottomTabBar}<BottomTabBar />{/if}
+  {#if shell && PhoneDockBar}<PhoneDockBar />{/if}
   </div>
   {/if}
 {:else}<p>Development-only source-first feedback fixture.</p>{/if}

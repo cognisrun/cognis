@@ -722,6 +722,7 @@ class WebPushService:
 
     async def _event_payload(self, event: Event) -> dict[str, Any] | None:
         if event.type == EventType.INBOX_CREATED:
+            from cognis.core.action_outcomes import is_action_href
             from cognis.store.models import InboxNotificationRow
 
             async with self._session_factory() as session:
@@ -733,7 +734,11 @@ class WebPushService:
                     "title": item.title,
                     "body": item.body,
                     "fallback_body": "You have a new notification.",
-                    "url": "/notifications",
+                    # Finished board work opens at its result (core/work_finish_hooks.py), a
+                    # failed document button at the button; the rest open the inbox.
+                    "url": item.href
+                    if item.kind.startswith("work.") or is_action_href(item.href)
+                    else "/notifications",
                     "tag": item.notification_id,
                     "kind": "inbox",
                 }
@@ -813,6 +818,10 @@ class WebPushService:
             conversation_id = event.data.get("conversation_id")
             if not isinstance(conversation_id, str):
                 return None
+            if event.type == EventType.TASK_FAILED and event.data.get("agent_handled") is True:
+                # The task's agent handles the failure in a turn; the person
+                # hears from the agent when it needs them, not before it looked.
+                return None
             async with self._session_factory() as session:
                 conversation = await get_conversation(session, conversation_id)
                 agent = await get_agent(session, conversation.agent_id) if conversation else None
@@ -847,7 +856,11 @@ class WebPushService:
         if event.type in {EventType.SCHEDULE_ERROR, EventType.SCHEDULE_DISABLED}:
             # The schedule's completion policy decides: unless it delivers a
             # failure directly, the schedule's agent handles it in a turn.
-            if event.data.get("completion_mode") != "direct":
+            # A schedule that switched itself off always reaches the person.
+            if (
+                event.type == EventType.SCHEDULE_ERROR
+                and event.data.get("completion_mode") != "direct"
+            ):
                 return None
             schedule_owner_email = event.data.get("created_by")
             if not isinstance(schedule_owner_email, str) or not schedule_owner_email:

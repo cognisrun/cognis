@@ -22,6 +22,9 @@ from cognis.executor.config import (
     save_config,
 )
 
+# The identity a standalone executor runs under; its receipts are kept per identity.
+_STANDALONE_EXECUTOR_ID = "remote"
+
 
 def _setup_logging(level_name: str) -> None:
     """Configure logging for the executor process."""
@@ -270,10 +273,19 @@ def _configure(args: argparse.Namespace) -> int:
 
 
 def _doctor(args: argparse.Namespace) -> int:
+    from cognis.executor.call_journal import receipt_journal_path
     from cognis.executor.diagnostics import run_doctor
 
     settings = _settings_from_args(args, _read_file_settings())
-    results = asyncio.run(run_doctor(settings, test_connection=args.test_connection))
+    results = asyncio.run(
+        run_doctor(
+            settings,
+            test_connection=args.test_connection,
+            receipt_journal=receipt_journal_path(
+                get_config_paths().data_dir, settings.controller_url, _STANDALONE_EXECUTOR_ID
+            ),
+        )
+    )
     for result in results:
         sys.stdout.write(f"{result.name}: {result.status} ({result.category}) - {result.message}\n")
     return 1 if any(result.status == "fail" for result in results) else 0
@@ -413,7 +425,7 @@ def _run(args: argparse.Namespace) -> int:
 
     runner = ExecutorRunner(
         ExecutorConfig(
-            executor_id="remote",
+            executor_id=_STANDALONE_EXECUTOR_ID,
             controller_url=settings.controller_url,
             controller_token=settings.token,
         )

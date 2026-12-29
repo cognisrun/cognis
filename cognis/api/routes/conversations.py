@@ -104,11 +104,13 @@ from cognis.core.work_items import WorkItemFilters, list_work_items
 from cognis.logging import get_logger
 from cognis.models.agent import AgentDefinition
 from cognis.models.session import ConversationContext, SessionEvent, SessionModel
-from cognis.models.task import work_external_of
+from cognis.models.task import board_controlled, work_external_of, work_origin_of
 from cognis.store.conversation_reads import mark_shared_conversation_read
 from cognis.store.database import read_snapshot
+from cognis.store.models import MANAGED_BUSY_TURN_STATES
 from cognis.store.queries import (
     admit_managed_conversation_turn,
+    close_idle_managed_conversation_link,
     create_managed_conversation_link,
     get_agent,
     get_conversation,
@@ -699,7 +701,7 @@ async def sidebar_active_conversation_ids(
         projection = project_managed_conversation_state(
             link, scheduler_active_turn_id=(states.get(conversation_id) or {}).get("turn_id")
         )
-        if projection.turn_state in {"running", "queued", "waiting"}:
+        if projection.turn_state in {*MANAGED_BUSY_TURN_STATES, "waiting"}:
             active_ids.add(conversation_id)
 
     background = await _background_work_projection(
@@ -2134,7 +2136,7 @@ async def update_conversation(
 
 
 @router.post("/{conversation_id}/read", response_model=dict)
-async def mark_read(request: Request, conversation_id: str) -> dict[str, bool]:
+async def mark_read(request: Request, conversation_id: str) -> dict[str, Any]:
     """Acknowledge only the caller's read state, including authorized project readers."""
     user = require_current_user(request)
     payload: dict[str, Any] | None = None
@@ -2150,7 +2152,14 @@ async def mark_read(request: Request, conversation_id: str) -> dict[str, bool]:
             await mark_conversation_read(session, conversation_id)
             read_at = row.last_read_at
         else:
-            read_at = await mark_shared_conversation_read(session, conversation_id, user.email)
+            read_at = await mark_shared_conversation_read(
+                session,
+                conversation_id,
+                user.email,
+                read_at=max(datetime.now(UTC), utc_datetime(row.last_message_at))
+                if row.last_message_at is not None
+                else None,
+            )
         payload = {
             "type": "conversation_updated",
             "conversation_id": row.conversation_id,
@@ -2180,7 +2189,20 @@ async def mark_read(request: Request, conversation_id: str) -> dict[str, bool]:
                     },
                     exc_info=True,
                 )
-    return {"ok": True}
+        # The reader's clients can be connected to another replica.
+        cluster_signals = getattr(request.app.state, "cluster_signals", None)
+        if cluster_signals is not None and read_at is not None:
+            from cognis.core.cluster_signals import ClusterSignalKind, ClusterSignalScope
+
+            await cluster_signals.publish(
+                ClusterSignalKind.CONVERSATION_READ_CHANGED,
+                scope=ClusterSignalScope(
+                    conversation_id=conversation_id,
+                    owner_token=cluster_signals.owner_token(user_email),
+                ),
+                revision=utc_datetime(read_at),
+            )
+    return {"ok": True, "last_read_at": payload["last_read_at"]}
 
 
 async def _apply_conversation_project_change(
@@ -2677,6 +2699,10 @@ async def managed_conversation_send(
     message = (payload.message or "").strip()
     if not message:
         raise api_exception(400, "invalid_request", "Message is required")
+    if board_controlled(link):
+        # Board work's turns are the owner's own messages, admitted under its fence.
+        await request.app.state.managed_work.submit(link, user_email=user.email, text=message)
+        return await _managed_action_response(request, conversation_id, "sent")
     return await _send_managed_conversation_message(
         request,
         conversation_id=conversation_id,
@@ -2802,6 +2828,9 @@ async def managed_conversation_retry(
     if link.conversation_state == "closed":
         raise api_exception(409, "closed", "Agent work is closed")
     _require_inactive_managed_conversation(request, link, conversation_id)
+    if board_controlled(link):
+        await request.app.state.managed_work.retry(link, user_email=link.user_email)
+        return await _managed_action_response(request, conversation_id, "sent")
     retry_message = await _last_agent_work_user_message(request, link)
     if retry_message is None:
         raise api_exception(409, "not_retryable", "No previous user message is available to retry")
@@ -2823,6 +2852,10 @@ async def managed_conversation_close(
     payload: ManagedConversationActionRequest,
 ) -> ManagedConversationActionResponse:
     _, link = await _require_managed_conversation(request, conversation_id, action="close")
+    if payload.only_when_idle and link.kind == "channel":
+        raise api_exception(
+            422, "unsupported", "Closing only when idle is not available for channel conversations"
+        )
     if link.kind == "channel":
         service = getattr(request.app.state.providers, "managed_channel_service", None)
         if service is None:
@@ -2835,6 +2868,23 @@ async def managed_conversation_close(
             )
         except ValueError as exc:
             raise api_exception(409, "managed_channel_close_conflict", str(exc)) from exc
+        return await _managed_action_response(request, conversation_id, "closed")
+    if payload.only_when_idle:
+        # A caller replacing finished work must not cancel a turn another device just started.
+        # Nothing is cancelled: the close is one conditional update that holds only while the link
+        # is still idle, so a turn admitted after the first read wins and this answers 409.
+        _require_inactive_managed_conversation(request, link, conversation_id)
+        async with request.app.state.session_factory() as session:
+            closed = await close_idle_managed_conversation_link(
+                session, link.link_id, reason=payload.reason or "Closed from web UI"
+            )
+            await session.commit()
+        if not closed:
+            raise api_exception(
+                409,
+                "active_turn_running",
+                "Stop the active managed turn before using this action.",
+            )
         return await _managed_action_response(request, conversation_id, "closed")
     await request.app.state.turn_scheduler.cancel_turn(conversation_id)
     async with request.app.state.session_factory() as session:
@@ -2935,6 +2985,8 @@ async def managed_conversation_fork(
             target_session_id=new_session.session_id,
             title=fork_title,
             external=work_external_of(link),
+            # A fork of board work stays controlled from its document.
+            origin=work_origin_of(link),
         )
         await update_conversation_context_data(
             session,
@@ -2942,14 +2994,17 @@ async def managed_conversation_fork(
             context_data={**managed_context_data, "link_id": new_link.link_id},
         )
         await session.commit()
-    await _record_agent_work_context(
-        request,
-        session_model=new_session,
-        controller_agent_id=link.controller_agent_id,
-        controller_conversation_id=link.controller_conversation_id,
-        controller_session_id=link.controller_session_id,
-        target_agent_id=link.target_agent_id,
-    )
+    if board_controlled(link):
+        await request.app.state.managed_work.record_board_context(new_session, link.target_agent_id)
+    else:
+        await _record_agent_work_context(
+            request,
+            session_model=new_session,
+            controller_agent_id=link.controller_agent_id,
+            controller_conversation_id=link.controller_conversation_id,
+            controller_session_id=link.controller_session_id,
+            target_agent_id=link.target_agent_id,
+        )
     await _emit_sidebar_conversation_upsert(request, new_conversation.conversation_id)
     if payload.message:
         error = await request.app.state.turn_scheduler.submit_turn(

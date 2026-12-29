@@ -19,15 +19,19 @@ from cognis.core.agent_loop import (
     _replayed_write_deliverable_validation_receipts,
     _resolve_call_tool_envelope,
 )
+from cognis.core.tool_router import ToolRouter
 from cognis.models.agent import AgentDefinition, AgentPermissions
 from cognis.models.deliverable import Deliverable
 from cognis.models.session import ConversationContext, ConversationModel
-from cognis.models.tool import ToolCall
+from cognis.models.tool import ToolCall, ToolDefinition, ToolResult, ToolSource
 from cognis.models.workflow import StepDefinition
+from cognis.tools.builtin.skill_management import SKILL_LOAD_TOOL, _load_skill_template
 from cognis.tools.builtin.tool_search import VALIDATE_TOOL_CALL_TOOL, search_inventory
 from cognis.tools.introspection import describe_available_tool
-from cognis.tools.registry import ToolRegistry
+from cognis.tools.registry import RegisteredTool, ToolRegistry
+from tests.unit.conftest import add_tool_output_conversation, make_tool_output_store
 from tests.unit.test_agent_loop import (
+    _AnswerableCommentsAgents,
     _FakeContextAssembler,
     _NoopEventBus,
     _NoopGuardrails,
@@ -137,6 +141,16 @@ class _ProtocolLLM(_SingleTextLLM):
             if message.get("role") == "tool":
                 self.results[message["tool_call_id"]] = json.loads(message["content"])
         self.schemas.append(tools)
+        call = next(self.calls, None)
+        delta = {"tool_calls": [{"index": 0, **call}]} if call else {"content": "Done."}
+        yield {"choices": [{"delta": delta}]}
+
+
+class _RawResultLLM(_ProtocolLLM):
+    async def stream_generate(self, messages, tools=None, **kwargs):
+        for message in messages:
+            if message.get("role") == "tool":
+                self.results[message["tool_call_id"]] = message["content"]
         call = next(self.calls, None)
         delta = {"tool_calls": [{"index": 0, **call}]} if call else {"content": "Done."}
         yield {"choices": [{"delta": delta}]}
@@ -266,6 +280,175 @@ async def test_unavailable_validator_cannot_be_described_or_called_in_loop(restr
     assert llm.results["describe"]["error"] == "tool_not_available"
     assert llm.results["invoke"]["reason"] == "tool_not_available"
     assert not ctx.validated_write_deliverable_states
+
+
+@pytest.mark.asyncio
+async def test_a_description_part_that_cannot_be_split_is_capped_and_recoverable(tmp_path):
+    values = [f"synthetic-value-{index}" for index in range(12_000)]
+    ctx = _context()
+    ctx.tool_registry.register(
+        RegisteredTool(
+            definition=ToolDefinition(
+                name="pick_value",
+                description="Pick one value.",
+                parameters={
+                    "type": "object",
+                    "properties": {"value": {"type": "string", "enum": values}},
+                },
+                source=ToolSource(type="intaris_mcp", server_name="synthetic"),
+            )
+        )
+    )
+    llm = _RawResultLLM(
+        [
+            _call("outline", "describe_tool", {"tool": "pick_value"}),
+            _call(
+                "part",
+                "describe_tool",
+                {"tool": "pick_value", "refs": ["#/properties/value"]},
+            ),
+        ]
+    )
+    loop = _loop(llm)
+    loop.tool_output_store = store = await make_tool_output_store(tmp_path)
+    await add_tool_output_conversation(
+        store._session_factory, "conversation-protocol", "user@example.com"
+    )
+
+    output = await loop.run_step(ctx)
+
+    assert output is not None and output.error is None
+    assert '{"$ref":"#/properties/value"}' in llm.results["outline"]
+    assert len(llm.results["part"]) <= 50_000
+    assert "read_tool_output" in llm.results["part"]
+    saved = await store.read("part", conversation_id="conversation-protocol", limit=20_000)
+    assert saved is not None and not saved.has_more
+    text = "\n".join(line.split(": ", 1)[1] for line in saved.content.splitlines())
+    assert json.loads(text)["parts"]["#/properties/value"]["enum"] == values
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name",
+    ["search_tools", "list_credentials", "agent_conversation_get", "feedback_submission_read"],
+)
+async def test_results_answered_by_the_loop_are_capped_and_recoverable(tmp_path, monkeypatch, name):
+    """These tools never pass the router, which caps every other result."""
+
+    rows = [f"synthetic-row-{index} " + "x" * 80 for index in range(1_500)]
+    rows[700] = "long-row-start " + "y" * 5_000 + " long-row-end"
+    ctx = _context()
+    ctx.agent.tools["builtin_tools"].append(name)
+    arguments = {
+        "search_tools": {"query": "synthetic"},
+        "list_credentials": {},
+        "agent_conversation_get": {"conversation_id": "conv_child"},
+        "feedback_submission_read": {"submission_id": "fbsu_one", "manifest_hash": "a" * 64},
+    }[name]
+    llm = _RawResultLLM([_call("big", name, arguments)])
+    loop = _loop(llm)
+    loop.tool_output_store = store = await make_tool_output_store(tmp_path)
+    await add_tool_output_conversation(
+        store._session_factory, "conversation-protocol", "user@example.com"
+    )
+    answer = ToolResult(call_id="big", output=json.dumps({"rows": rows}))
+    if name == "search_tools":
+        monkeypatch.setattr(
+            "cognis.core.agent_loop.search_inventory",
+            lambda *_args, **_kwargs: [{"tool_id": row, "description": row} for row in rows],
+        )
+    elif name == "list_credentials":
+        ctx.runtime_info = {"executor_owner_email": "user@example.com"}
+        loop.providers.credentials = SimpleNamespace(
+            list_credentials_for_agent=AsyncMock(
+                return_value=[
+                    SimpleNamespace(
+                        credential_id=f"credential-{index}",
+                        kind="token",
+                        label=row,
+                        description=None,
+                        metadata={},
+                        source="builtin",
+                        field_names=["token"],
+                        status="active",
+                        expires_at=None,
+                    )
+                    for index, row in enumerate(rows)
+                ]
+            )
+        )
+    elif name == "feedback_submission_read":
+        agents = _AnswerableCommentsAgents()
+        agents.handle = AsyncMock(return_value=answer)
+        loop.configure_feedback_tools(agents)
+    else:
+        loop._handle_orchestration_tool = AsyncMock(return_value=answer)
+
+    output = await loop.run_step(ctx)
+
+    assert output is not None and output.error is None
+    assert rows[0] in llm.results["big"]
+    assert len(llm.results["big"]) <= 50_000
+    assert "read_tool_output" in llm.results["big"]
+    saved = await store.read("big", conversation_id="conversation-protocol", limit=50_000)
+    assert saved is not None and not saved.has_more
+    text = "".join(line.split(": ", 1)[1] for line in saved.content.splitlines())
+    assert [row for row in rows if row not in text] == []
+
+
+class _TranscriptLLM(_RawResultLLM):
+    async def stream_generate(self, messages, tools=None, **kwargs):
+        self.messages = [dict(message) for message in messages]
+        async for chunk in super().stream_generate(messages, tools, **kwargs):
+            yield chunk
+
+
+@pytest.mark.asyncio
+async def test_a_skill_template_opened_twice_stays_in_context_once():
+    ctx = _context()
+    ctx.tool_registry.register(RegisteredTool(definition=SKILL_LOAD_TOOL, handler=None))
+    llm = _TranscriptLLM(
+        [
+            _call("first", "skill_load", {"skill_id": "skill_catalog", "template": "audit"}),
+            _call("second", "skill_load", {"skill": "skill_catalog", "template": "audit"}),
+        ]
+    )
+    loop = _loop(llm)
+    router = ToolRouter(guardrails=None)
+    result = _load_skill_template(
+        "skill_catalog", {"audit": "Count every synthetic exhibit."}, "audit", "version-1"
+    )
+    loop.tool_router = SimpleNamespace(
+        execute=AsyncMock(
+            side_effect=lambda *_args, **_kwargs: router._sanitize_result(
+                "skill_load", result, 50_000
+            )
+        ),
+        finalize_skill_result=router.finalize_skill_result,
+    )
+
+    output = await loop.run_step(ctx)
+
+    assert output is not None and output.error is None
+    assert "template_loaded" in llm.results["first"]
+    assert "already_loaded" in llm.results["second"]
+    transcript = json.dumps([message.get("content") for message in llm.messages])
+    assert transcript.count("Count every synthetic exhibit.") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_schema_outline_stays_whole_when_the_result_limit_is_small(monkeypatch):
+    """A small window limits other results to 8,000 characters; half a schema is useless."""
+
+    monkeypatch.setattr("cognis.core.agent_loop._tool_result_ingestion_cap", lambda _ctx: 8_000)
+    arguments = {"tool": "write_deliverable", "operation": "rich"}
+    llm = _RawResultLLM([_call("outline", "describe_tool", arguments)])
+
+    output = await _loop(llm).run_step(_context())
+
+    assert output is not None and output.error is None
+    described = json.loads(llm.results["outline"])
+    assert described["descriptor"]["operation"]["operation"] == "rich"
 
 
 @pytest.mark.parametrize("target", ["builtin:validate_tool_call", "validate_tool_call", {}])

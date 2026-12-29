@@ -20,6 +20,7 @@ from sqlalchemy import (
     CheckConstraint,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
@@ -474,6 +475,42 @@ class UserUiState(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
+class DockOpenItemRow(Base):
+    """One item a person has open in a dashboard dock, shared by all their devices.
+
+    ``scope`` is ``dashboard`` for the main dashboard or ``project:<project_id>``.
+    Window layout stays on each device; only membership and recency live here.
+    """
+
+    __tablename__ = "dock_open_items"
+    __table_args__ = (
+        Index("ix_dock_open_items_scope_recency", "user_email", "scope", "last_active_at"),
+    )
+
+    user_email: Mapped[str] = mapped_column(
+        String, ForeignKey("users.email", ondelete="CASCADE"), primary_key=True
+    )
+    scope: Mapped[str] = mapped_column(String, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), primary_key=True)
+    item_id: Mapped[str] = mapped_column(String(500), primary_key=True)
+    opened_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    last_active_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+
+
+class DockOpenItemScopeRow(Base):
+    """One dock scope's list head: the row its operations lock and the revision every change bumps."""
+
+    __tablename__ = "dock_open_item_scopes"
+
+    user_email: Mapped[str] = mapped_column(
+        String, ForeignKey("users.email", ondelete="CASCADE"), primary_key=True
+    )
+    scope: Mapped[str] = mapped_column(String, primary_key=True)
+    revision: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
     )
 
 
@@ -1776,6 +1813,11 @@ class SessionTodo(Base):
 
 
 MANAGED_CONVERSATION_LINK_ID_PREFIX = "mconv_"
+# An open agent link whose worker has no turn running but still runs background
+# commands it started; their results resume the worker on its own.
+MANAGED_BACKGROUND_TURN_STATE = "background"
+# Link turn states in which the worker still has work in flight.
+MANAGED_BUSY_TURN_STATES = frozenset({"queued", "running", MANAGED_BACKGROUND_TURN_STATE})
 
 
 class ManagedConversationLink(Base):
@@ -1819,6 +1861,12 @@ class ManagedConversationLink(Base):
             "handoff_controller_turn_id",
         ),
         Index("ix_managed_conversation_links_owner_external_key", "user_email", "external_key"),
+        Index(
+            "ix_managed_conversation_links_owner_origin",
+            "user_email",
+            "origin_type",
+            "origin_id",
+        ),
     )
 
     link_id: Mapped[str] = mapped_column(
@@ -1885,6 +1933,11 @@ class ManagedConversationLink(Base):
     external_key: Mapped[str | None] = mapped_column(String, nullable=True)
     external_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     external_title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Set only for work a person started from a document or app (a work board row):
+    # the person controls it there, and its controller chat is told nothing.
+    origin_type: Mapped[str | None] = mapped_column(String, nullable=True)
+    origin_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    origin_anchor: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, default=_utcnow
     )
@@ -2182,6 +2235,26 @@ class DocumentUserGrant(Base):
     __table_args__ = (Index("ix_document_user_grants_principal", "principal_email", "revoked"),)
 
 
+class RichWorkStartRow(Base):
+    """An idempotency key of a board work start bound to work it did not create.
+
+    A start that found the row's work already in progress returns that work; this
+    row makes a retry with the same key return it too, even after it finished.
+    """
+
+    __tablename__ = "rich_work_starts"
+
+    # Digest of owner, document lineage and idempotency key.
+    start_id: Mapped[str] = mapped_column(String, primary_key=True)
+    owner_email: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    lineage_id: Mapped[str] = mapped_column(String, nullable=False)
+    # Work item ID (``task:<id>`` or ``conv:<link id>``).
+    work_item_id: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+
+
 class DeliverableActionRun(Base):
     """Small retained audit record, independent of execution history retention."""
 
@@ -2367,6 +2440,17 @@ class Secret(Base):
         UniqueConstraint("user_email", "name", "scope", "agent_id", name="uq_secret"),
     )
 
+    @property
+    def revoked(self) -> bool:
+        """A revoked secret keeps its record without a value, so no release can read one."""
+
+        return not self.encrypted_value
+
+    def revoke(self) -> None:
+        """Remove the value. Storing a new one makes the secret usable again."""
+
+        self.encrypted_value = b""
+
 
 class CredentialRow(Base):
     """Encrypted credential records for agent-facing authentication."""
@@ -2382,7 +2466,13 @@ class CredentialRow(Base):
     label: Mapped[str] = mapped_column(String, nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     metadata_json: Mapped[dict[str, Any] | None] = mapped_column("metadata", JSON, nullable=True)
+    # Linked rows keep an encrypted empty payload; the value lives in the external source.
     encrypted_payload: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    source: Mapped[str] = mapped_column(
+        String, nullable=False, default="builtin", server_default=text("'builtin'")
+    )
+    # Source-specific locator, never shown to the model (unlike ``metadata``).
+    external_ref: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     status: Mapped[str] = mapped_column(String, nullable=False, default="active")
     created_at: Mapped[datetime] = mapped_column(
@@ -2400,6 +2490,89 @@ class CredentialRow(Base):
     __table_args__ = (
         UniqueConstraint("user_email", "credential_id", name="uq_credentials_user_id"),
         Index("ix_credentials_user_label", "user_email", "label"),
+    )
+
+
+class CredentialStoreConnectionRow(Base):
+    """A user's connection to a Bitwarden-compatible vault.
+
+    The account secrets live in the referenced ``bitwarden_account`` credential, never here.
+    """
+
+    __tablename__ = "credential_store_connections"
+
+    connection_id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_email: Mapped[str] = mapped_column(String, ForeignKey("users.email"), nullable=False)
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    provider: Mapped[str] = mapped_column(String, nullable=False)
+    server: Mapped[str] = mapped_column(String, nullable=False)
+    base_url: Mapped[str | None] = mapped_column(String, nullable=True)
+    credential_id: Mapped[str] = mapped_column(String, nullable=False)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=true()
+    )
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    last_ok_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    last_error_code: Mapped[str | None] = mapped_column(String, nullable=True)
+    last_error_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["user_email", "credential_id"],
+            ["credentials.user_email", "credentials.credential_id"],
+            name="fk_credential_store_connections_credential",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint("user_email", "name", name="uq_credential_store_connections_name"),
+        CheckConstraint(
+            "provider IN ('bitwarden')", name="ck_credential_store_connections_provider"
+        ),
+        CheckConstraint(
+            "server IN ('bitwarden_us', 'bitwarden_eu', 'custom')",
+            name="ck_credential_store_connections_server",
+        ),
+        CheckConstraint(
+            "(server = 'custom') = (base_url IS NOT NULL)",
+            name="ck_credential_store_connections_base_url",
+        ),
+        Index("ix_credential_store_connections_credential", "user_email", "credential_id"),
+    )
+
+
+class CredentialStoreOperatorRow(Base):
+    """An agent allowed to link items of a vault connection without a per-item approval.
+
+    Only the connection owner's own agents can be operators (checked by the service). ``read``
+    links existing items; ``read_write`` is reserved for a later release and not accepted yet.
+    """
+
+    __tablename__ = "credential_store_operators"
+
+    connection_id: Mapped[str] = mapped_column(
+        String,
+        ForeignKey("credential_store_connections.connection_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    agent_id: Mapped[str] = mapped_column(
+        String, ForeignKey("agents.agent_id", ondelete="CASCADE"), primary_key=True
+    )
+    mode: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    created_by: Mapped[str] = mapped_column(String, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "mode IN ('read', 'read_write')", name="ck_credential_store_operators_mode"
+        ),
+        Index("ix_credential_store_operators_agent", "agent_id"),
     )
 
 
@@ -2483,6 +2656,7 @@ class Task(Base):
         ),
         Index("ix_tasks_owner_origin", "created_by", "origin_type", "origin_id"),
         Index("ix_tasks_owner_external_key", "created_by", "external_key"),
+        Index("ix_tasks_work_slot", "work_slot", "status"),
     )
 
     task_id: Mapped[str] = mapped_column(String, primary_key=True)
@@ -2510,6 +2684,12 @@ class Task(Base):
     external_key: Mapped[str | None] = mapped_column(String, nullable=True)
     external_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     external_title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Board work (docs/specs/work-board-v2.md §4, §9): what the person allowed at the
+    # start ({stages, by, at, text, pipeline}); the engine reads only its stages.
+    work_authorization: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    # The per-agent slot a board task waits for while queued, and the slot's size.
+    work_slot: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    work_slot_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
     delivery_mode: Mapped[str] = mapped_column(
         String,
         nullable=False,

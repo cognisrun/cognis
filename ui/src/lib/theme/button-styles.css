@@ -1,0 +1,80 @@
+/* Cognis buttons follow the Apple Human Interface Guidelines button styles (ui/DESIGN.md, "Buttons").
+   Button.svelte puts `button-style` and one style class on the variants, and nothing else paints a button:
+   filled   (primary)    a flat tint fill, no border, no shadow
+   gray     (secondary)  a translucent neutral fill
+   plain    (ghost)      text only, defined in Button.svelte
+   Destructive is a gray button with a red label; only the button that confirms a deletion is a red filled one.
+   Pressed dims the button; nothing moves. Colours and the radius come from button-tokens.css. */
+.primitive-button.button-style {
+  --tb-bg: var(--button-gray-bg);
+  --tb-bg-hover: var(--button-gray-bg-hover);
+  --tb-fg: var(--button-gray-fg);
+  gap: .5rem;
+  border: 0;
+  border-radius: var(--button-radius);
+  background-color: var(--tb-bg);
+  color: var(--tb-fg);
+  font-weight: 500;
+  line-height: 1.25;
+  transition: background-color var(--button-press-ms) ease-out, opacity var(--button-press-ms) ease-out;
+}
+.primitive-button.button-style.button-filled {
+  --tb-bg: var(--button-primary-bg);
+  --tb-bg-hover: color-mix(in srgb, var(--button-primary-bg), var(--button-hover-tint) 10%);
+  --tb-fg: var(--button-primary-fg);
+}
+.primitive-button.button-style.button-destructive { --tb-fg: var(--button-destructive-fg); }
+/* Confirming a deletion is the one place a destructive button is filled. */
+.primitive-button.button-style.button-destructive-solid {
+  --tb-bg: var(--button-destructive-solid-bg);
+  --tb-bg-hover: color-mix(in srgb, var(--button-destructive-solid-bg), var(--button-hover-tint) 10%);
+  --tb-fg: rgb(var(--color-on-accent));
+}
+@media (hover: hover) {
+  .primitive-button.button-style:hover:not(:disabled, [data-chosen]) { background-color: var(--tb-bg-hover); }
+}
+.primitive-button.button-style:active:not(:disabled) { opacity: var(--button-pressed-opacity); }
+/* The chosen option of a decision: the primary colour as a tint, with its check mark in that colour. */
+.primitive-button.button-style[data-chosen] {
+  background-color: color-mix(in srgb, var(--button-primary-bg) 18%, transparent);
+  color: var(--button-gray-fg);
+}
+.primitive-button.button-style[data-chosen] > svg { color: var(--button-primary-bg); }
+.primitive-button.button-style[data-chosen]:disabled { opacity: 1; }
+/* A finger needs 44 points (Apple HIG); a pointer keeps the dense size. */
+@media (pointer: coarse) {
+  .primitive-button.button-style:not(.min-h-0) { min-height: 44px; }
+  .primitive-button.button-style.button-icon { min-width: 44px; }
+}
+/* Glyph (plain toolbar icon): the button is the 44x44 hit area; the glyph and a 30px tint are drawn inside it.
+   No fill, border or shadow at rest; hover (pointer only) and focus tint, press dims. */
+.primitive-button.primitive-ghost.button-glyph {
+  position: relative;
+  background: transparent;
+  border: 0;
+  border-radius: var(--button-radius);
+  min-width: 44px;
+  min-height: 44px;
+  transition: opacity var(--button-press-ms) ease-out;
+}
+.primitive-button.button-glyph::before {
+  content: '';
+  position: absolute;
+  inset: 7px;
+  border-radius: 9px;
+  background: transparent;
+  transition: background-color var(--button-press-ms) ease-out;
+}
+.primitive-button.button-glyph > svg { position: relative; width: 17px; height: 17px; }
+@media (hover: hover) {
+  .primitive-button.primitive-ghost.button-glyph:hover:not(:disabled) { background: transparent; color: rgb(var(--color-foreground)); }
+  .primitive-button.button-glyph:hover:not(:disabled)::before { background-color: var(--button-gray-bg); }
+  .primitive-button.primitive-ghost.button-glyph.button-glyph-destructive:hover:not(:disabled) { color: var(--button-destructive-fg); }
+}
+.primitive-button.button-glyph:active:not(:disabled) { opacity: var(--button-pressed-opacity); }
+/* The focus ring wraps the 30px tint, not the invisible hit area. */
+.primitive-button.button-glyph:focus-visible { box-shadow: none; }
+.primitive-button.button-glyph:focus-visible::before { background-color: var(--button-gray-bg-hover); outline: 2px solid rgb(var(--color-accent)); }
+@media print {
+  .primitive-button.button-style { background-color: transparent; border: 1px solid currentColor; color: inherit; opacity: 1; }
+}

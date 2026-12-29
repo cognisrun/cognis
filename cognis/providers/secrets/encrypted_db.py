@@ -8,7 +8,7 @@ import uuid
 from typing import Any, cast
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from cognis.logging import get_logger
@@ -57,6 +57,9 @@ class EncryptedDBSecretsProvider:
                 result = await session.execute(stmt)
                 secret = result.scalar_one_or_none()
                 if secret is not None:
+                    # Never fall back to another scope: the caller would get a different value.
+                    if secret.revoked:
+                        raise KeyError(f"Secret is revoked: {name}")
                     return self._decrypt(secret.encrypted_value)
         raise KeyError(f"Secret not found: {name}")
 
@@ -69,33 +72,67 @@ class EncryptedDBSecretsProvider:
         agent_id: str | None = None,
         description: str | None = None,
     ) -> None:
-        async with self.session_factory() as session:
-            stmt = select(Secret).where(
-                Secret.user_email == user_id, Secret.name == name, Secret.scope == scope
+        async with self.session_factory() as session, session.begin():
+            await self.store_secret_in(
+                session,
+                name=name,
+                value=value,
+                user_id=user_id,
+                scope=scope,
+                agent_id=agent_id,
+                description=description,
             )
-            if agent_id is not None:
-                stmt = stmt.where(Secret.agent_id == agent_id)
-            else:
-                stmt = stmt.where(Secret.agent_id.is_(None))
-            result = await session.execute(stmt)
-            existing = result.scalar_one_or_none()
-            encrypted = self._encrypt(value)
-            if existing is not None:
-                existing.encrypted_value = encrypted
-                existing.description = description
-            else:
-                session.add(
-                    Secret(
-                        secret_id=f"secret_{uuid.uuid4().hex[:12]}",
-                        user_email=user_id,
-                        name=name,
-                        scope=scope,
-                        agent_id=agent_id,
-                        encrypted_value=encrypted,
-                        description=description,
-                    )
+
+    async def store_secret_in(
+        self,
+        session: Any,
+        *,
+        name: str,
+        value: str,
+        user_id: str,
+        scope: str,
+        agent_id: str | None,
+        description: str | None,
+    ) -> None:
+        """``set_secret`` in the caller's transaction; the caller owns commit and rollback."""
+
+        # Two first writes of one name must not both insert: the unique constraint does not see
+        # them, because their agent_id is NULL, and there is no row to lock yet.
+        if session.get_bind().dialect.name == "postgresql":
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                {"key": f"secret:{user_id}:{name}"},
+            )
+        else:
+            # On SQLite any write statement takes the database write lock.
+            await session.execute(
+                update(Secret).where(Secret.name == name).values(updated_at=Secret.updated_at)
+            )
+        stmt = select(Secret).where(
+            Secret.user_email == user_id, Secret.name == name, Secret.scope == scope
+        )
+        if agent_id is not None:
+            stmt = stmt.where(Secret.agent_id == agent_id)
+        else:
+            stmt = stmt.where(Secret.agent_id.is_(None))
+        existing = (await session.execute(stmt)).scalar_one_or_none()
+        encrypted = self._encrypt(value)
+        if existing is not None:
+            existing.encrypted_value = encrypted
+            existing.description = description
+        else:
+            session.add(
+                Secret(
+                    secret_id=f"secret_{uuid.uuid4().hex[:12]}",
+                    user_email=user_id,
+                    name=name,
+                    scope=scope,
+                    agent_id=agent_id,
+                    encrypted_value=encrypted,
+                    description=description,
                 )
-            await session.commit()
+            )
+        await session.flush()
 
     async def delete_secret(
         self, name: str, user_id: str, scope: str = "user", agent_id: str | None = None
@@ -121,6 +158,7 @@ class EncryptedDBSecretsProvider:
                     "scope": item.scope,
                     "agent_id": item.agent_id,
                     "description": item.description,
+                    "revoked": item.revoked,
                 }
                 for item in result.scalars().all()
             ]

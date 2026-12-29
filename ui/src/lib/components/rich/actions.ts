@@ -84,7 +84,19 @@ export type ActionInput = ActionInputPresentation & (
     required?: boolean; placeholder?: string | null; display?: 'stars' | null; integer?: boolean;
   }
   | { type: 'text'; max_length: number; default?: Bound<string>; required?: boolean; placeholder?: string | null }
-  | { type: 'datetime'; default?: string } | FileActionInput | ImageCropActionInput);
+  | { type: 'datetime'; default?: string } | FileActionInput | ImageCropActionInput | IntakeActionInput);
+/** Free-form intake: text, links, uploaded files, Library recordings and voice (`IntakeInput`). */
+export interface IntakeActionInput {
+  type: 'intake'; required?: boolean; placeholder?: string | null;
+  accept?: string[]; max_files?: number; max_bytes?: number;
+}
+/** Submitted intake value; mirrors `intake_value` on the server. */
+export interface IntakeValue { text?: string; links?: string[]; files?: string[]; recordings?: string[]; voice_text?: string }
+/** What the intake form holds until submit: files upload then, recordings are Library references. */
+export interface IntakeDraft {
+  text: string; links: string[]; files: File[];
+  recordings: { id: string; title: string }[]; voice_text: string;
+}
 /** A square crop of a row's photo, submitted as `[x1, y1, x2, y2]` in percent (`ImageCropInput`). */
 export interface ImageCropActionInput { type: 'image_crop'; required?: boolean }
 /** Row prefill of an `image_crop` input: the photo artifact and the row's current crop. */
@@ -160,6 +172,9 @@ export interface ActionRun {
   undo_of?: string | null;
   /** Only in a history page (`limit`), on a completed run of an action that declares undo. */
   undo?: ActionRunUndo | null;
+  /** On an unsuccessful run: whether the reader may try it again with what they entered, and the run that did. */
+  can_retry?: boolean;
+  retried_by?: string | null;
 }
 export interface ActionRuns {
   items: ActionRun[]; agent_name?: string | null; can_act: boolean; can_inspect: boolean;
@@ -176,6 +191,10 @@ export function actionRunsParams(query: ActionRunsQuery | undefined): [string, s
 }
 /** Run statuses that ended without doing what was asked. */
 export const FAILED_RUN_STATUSES: ReadonlySet<string> = new Set(['failed', 'cancelled', 'rejected', 'denied', 'error']);
+/** What to ask before a failed run is repeated although part of it may already be done; '' for any other error. */
+export function repeatQuestion(error: unknown): string {
+  return error instanceof Error && (error as { code?: string }).code === 'repeat_unconfirmed' ? error.message : '';
+}
 export function actionRunFinished(status: string): boolean {
   return status === 'completed' || FAILED_RUN_STATUSES.has(status);
 }
@@ -230,7 +249,7 @@ export interface DocumentActionClient {
   file(id: string, run: string, artifact: string): Promise<{ url: string }>;
   run(id: string, action: string, input: {
     inputs: Record<string, unknown>; params: Record<string, unknown>; idempotency_key: string;
-    item_label?: string; undo_of?: string;
+    item_label?: string; undo_of?: string; retry_of?: string; confirm_repeat?: boolean;
   }): Promise<ActionRun>;
 }
 export const DOCUMENT_ACTION_CLIENT = Symbol('document-actions-client');
@@ -262,6 +281,8 @@ export interface ActionState {
   definitions: Record<string, ActionDefinition>; items: ActionRun[]; pending: PendingAction[];
   canAct: boolean; canInspect: boolean; interactive: boolean; open: boolean;
   selected: string | null; error: string; agentName: string | null;
+  /** A failed run whose data the action's form opens with; its button takes it. */
+  edit?: { run: ActionRun; reason: string } | null;
   /** Owner only: the work-items origin of this document's action runs. */
   workOrigin: { type: WorkOriginType; id: string } | null;
 }

@@ -104,6 +104,46 @@ describe('live app evaluation', () => {
     expect(invalid.blocks[address]).toMatchObject({ status: 'failed', error: 'binding_failed' });
   }, 60_000);
 
+  it('takes a hero dek and markdown text from one text value, as the server does', async () => {
+    const text = { query: '' };
+    const payload = {
+      blocks: [
+        { type: 'hero', title: 'Day', dek: { query: "SELECT '3 to do' AS value" } },
+        { type: 'markdown', content: text },
+      ],
+    };
+    const manifest: LiveManifest = {
+      exported_at: expected.now, frozen: true, timezone: 'UTC', viewer_param: 'viewer_email',
+      blocks: {
+        '$.blocks[0]': { queries: { dek: [] }, binds: [], depends: [] },
+        '$.blocks[1]': { queries: { content: [] }, binds: [], depends: [] },
+      },
+      pages: null,
+      snapshot: {
+        deliverable_id: 'dlv_parity', source_vector: {}, params: {}, options: {}, invalid_params: [],
+        default_params: {}, blocks: {}, evaluated_at: expected.now, evaluator_version: 'rich-data-2',
+      },
+      media: { purpose: {}, documents: {}, uploads: {} }, tiles: null,
+    };
+    const queries = await engine();
+    const cases: [string, unknown][] = [
+      ["SELECT '**Ship it.** Today.' AS value", '**Ship it.** Today.'],
+      ['SELECT CAST(NULL AS VARCHAR) AS value', null],
+      ['SELECT 1 AS value WHERE false', null],
+    ];
+    for (const [query, content] of cases) {
+      text.query = query;
+      const result = await evaluateLive(payload, manifest, queries, {}, undefined, Date.parse(expected.now));
+      expect(result.blocks['$.blocks[0]'].fields).toEqual({ dek: '3 to do' });
+      expect(result.blocks['$.blocks[1]'].fields).toEqual({ content });
+    }
+    for (const query of ["SELECT 'a' AS text", 'SELECT 1 AS value', "SELECT 'a' AS value UNION ALL SELECT 'b'"]) {
+      text.query = query;
+      const result = await evaluateLive(payload, manifest, queries, {}, undefined, Date.parse(expected.now));
+      expect(result.blocks['$.blocks[1]']).toMatchObject({ status: 'failed', error: 'binding_failed' });
+    }
+  }, 60_000);
+
   it('keeps images the export authorized for literal table rows', async () => {
     const photo = `art_${'e'.repeat(32)}`;
     const key = `media_${'e'.repeat(32)}`;

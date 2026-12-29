@@ -165,13 +165,13 @@ describe('shared retained conversations', () => {
     expect(restored.snapshot().entries).toEqual([]);
   });
 
-  it('minimizes excess dashboard projections instead of losing pins', async () => {
+  it('projects every pin as a visible window without losing pins', async () => {
     const workspace = setup();
     for (let index = 0; index < 7; index++) await workspace.pin(conversation(`chat-${index}`));
     const main = manager();
     const stop = workspace.bind(main, null, 'main-layout');
     expect(main.snapshot()).toHaveLength(7);
-    expect(main.snapshot().filter((window) => !window.minimized)).toHaveLength(5);
+    expect(main.snapshot().filter((window) => !window.minimized)).toHaveLength(7);
     main.minimize(main.snapshot()[0].key);
     expect(workspace.snapshot().entries).toHaveLength(7);
     stop();

@@ -11,6 +11,7 @@ from cognis.api.serializers import (
     workflow_to_response,
 )
 from cognis.core.agent_loop import PauseResolution, PendingPause
+from cognis.core.gate_drafts import draft_resolution_data, gate_draft_view
 from cognis.core.notifications import NotificationService
 from cognis.core.question_sets import (
     normalize_context,
@@ -79,12 +80,13 @@ def task_pending_pause_response(pause_waiter: Any, task: TaskModel) -> PendingPa
             context=normalize_context(payload.get("context")),
         )
     response = pending_pause_to_response(live_pause)
-    if (
-        response is not None
-        and response.pause_type == "gate"
-        and isinstance(response.options, list)
-    ):
-        response.options = effective_gate_options(response.options)
+    if response is not None and response.pause_type == "gate":
+        if isinstance(response.options, list):
+            response.options = effective_gate_options(response.options)
+        if state is not None and payload.get("pause_id") == response.pause_id:
+            response.draft = gate_draft_view(payload)
+            detail = payload.get("detail")
+            response.detail = detail if isinstance(detail, str) and detail.strip() else None
     return response
 
 
@@ -171,8 +173,16 @@ async def resolve_task_pause_action(
     notification_id: str | None = None,
     expected_revision: int | None = None,
     submission_id: str | None = None,
+    draft_text: str | None = None,
+    draft_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve a paused task gate using the shared API/tool semantics."""
+    """Resolve a paused task gate using the shared API/tool semantics.
+
+    ``draft_text`` replaces the gate's draft; it raises ``GateDraftError`` unless
+    the chosen option has ``edit: true`` and the text fits the draft's limit.
+    ``draft_sha256`` names the draft the caller saw and raises
+    ``GateDraftConflict`` when another draft is waiting.
+    """
 
     pause = task_pending_pause_response(pause_waiter, task)
     if pause is None or pause.pause_type != "gate":
@@ -188,6 +198,15 @@ async def resolve_task_pause_action(
         if not _pause_offers_action(pause, requested_action):
             raise ValueError(f"This paused gate does not offer a {requested_action} action.")
         decision = requested_action
+    pause_payload = (
+        task.workflow_state.pending_pause_payload
+        if task.workflow_state is not None
+        and (task.workflow_state.pending_pause_payload or {}).get("pause_id") == pause.pause_id
+        else None
+    )
+    draft_data = draft_resolution_data(
+        pause_payload, pause.options or [], decision, draft_text, draft_sha256
+    )
 
     resolved = False
     if notification_service is not None:
@@ -201,7 +220,7 @@ async def resolve_task_pause_action(
                 or (notif.step_name and pause.step_name and notif.step_name != pause.step_name)
             ):
                 raise ValueError("The gate notification does not match the current task pause")
-            resolution_data = {"note": note}
+            resolution_data: dict[str, Any] = {"note": note, **draft_data}
             if submission_id is not None:
                 resolution_data["submission_id"] = submission_id
             resolved = await notification_service.resolve(
@@ -220,7 +239,7 @@ async def resolve_task_pause_action(
             raise ValueError("No pending gate for task")
         ok = pause_waiter.resolve(
             raw_pause.pause_id,
-            PauseResolution(decision=decision, data={"note": note}),
+            PauseResolution(decision=decision, data={"note": note, **draft_data}),
         )
         if not ok:
             raise RuntimeError("Pause has already been resolved")

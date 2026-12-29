@@ -9,6 +9,9 @@ from pydantic import BaseModel, field_serializer
 
 from cognis.core.agent_loop import StreamAccumulator
 from cognis.executor.providers.llm.responses_bridge import (
+    responses_request_kwargs as executor_responses_request_kwargs,
+)
+from cognis.executor.providers.llm.responses_bridge import (
     responses_stream_to_chat_chunks as executor_responses_stream_to_chat_chunks,
 )
 from cognis.executor.providers.llm.responses_bridge import (
@@ -1722,6 +1725,27 @@ def test_responses_request_kwargs_ignores_unsupported_string_response_format() -
     result = responses_request_kwargs({"response_format": "xml"})
 
     assert "text" not in result
+
+
+@pytest.mark.parametrize(
+    "request_kwargs", [responses_request_kwargs, executor_responses_request_kwargs]
+)
+def test_responses_request_kwargs_sends_a_json_schema_in_the_responses_shape(
+    request_kwargs,
+) -> None:
+    schema = {"type": "object", "properties": {"total": {"type": "number"}}}
+    result = request_kwargs(
+        {
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "receipt", "schema": schema, "strict": False},
+            }
+        }
+    )
+
+    assert result["text"] == {
+        "format": {"type": "json_schema", "name": "receipt", "schema": schema, "strict": False}
+    }
 
 
 def test_responses_request_kwargs_sends_function_tools_non_strict_by_default() -> None:

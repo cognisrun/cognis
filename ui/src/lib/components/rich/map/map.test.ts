@@ -104,6 +104,10 @@ describe('map tiles', () => {
     expect(tileUrlTemplate(key => `/api/v1/deliverables/share/tok_abc/media/${key}`))
       .toBe('/api/v1/deliverables/share/tok_abc/map-tiles/{z}/{x}/{y}.png');
   });
+  it('derives the comment-link tile route, keeping the capability', () => {
+    expect(tileUrlTemplate(key => `/api/v1/public/feedback/media/${key}?capability=cap`))
+      .toBe('/api/v1/public/feedback/map-tiles/{z}/{x}/{y}.png?capability=cap');
+  });
   it('has no tiles for offline copies or foreign URLs', () => {
     expect(tileUrlTemplate(() => '')).toBe('');
     expect(tileUrlTemplate(() => 'data:image/png;base64,AAAA')).toBe('');

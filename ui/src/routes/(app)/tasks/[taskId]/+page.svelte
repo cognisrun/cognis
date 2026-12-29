@@ -1,7 +1,7 @@
 <script lang="ts">
   import TaskFinishInstructions from '$lib/components/tasks/TaskFinishInstructions.svelte';
   import { COMPLETION_MODE_OPTIONS, completionModeLabel as completionFamilyName } from '$lib/task-delivery';
-  import type { CompletionModeFamily } from '$lib/types/api';
+  import type { CompletionModeFamily, GateDraftResponse } from '$lib/types/api';
   import ConversationPendingInteractions from '$lib/components/chat-v2/ConversationPendingInteractions.svelte';
 import { DEFAULT_INTARIS_EVALUATION } from '$lib/session-policy';
 import { goto } from '$app/navigation';
@@ -1650,14 +1650,15 @@ import Info from 'lucide-svelte/icons/info';
     }
   }
 
-  async function respondToGate(action: string): Promise<boolean> {
+  async function respondToGate(action: string, draft?: GateDraftResponse): Promise<boolean> {
     if (!task) return false;
     try {
       await api.tasks.gateResponse(task.task_id, {
         pause_id: task.pending_pause?.pause_id,
         step_name: task.pending_pause?.step_name,
         action,
-        feedback: gateFeedback || undefined
+        feedback: gateFeedback || undefined,
+        ...draft
       });
       gateFeedback = '';
       await refreshTaskOnly({ force: true });
@@ -1915,7 +1916,7 @@ import Info from 'lucide-svelte/icons/info';
     {#if activePause && taskAgentDock.state === 'minimized'}
       <AttentionPanel
         pause={activePause}
-        onGate={(action, instruction) => { gateFeedback = instruction; return respondToGate(action); }}
+        onGate={(action, instruction, draft) => { gateFeedback = instruction; return respondToGate(action, draft); }}
         onQuestion={(answers) => respondToStepQuestion(answers)}
       />
     {:else if showStoppedPanel && stoppedSummary}
@@ -3046,7 +3047,7 @@ import Info from 'lucide-svelte/icons/info';
   <TaskAgentDock
     {task}
     agent={taskAgent}
-    onGate={(action, instruction) => { gateFeedback = instruction; return respondToGate(action); }}
+    onGate={(action, instruction, draft) => { gateFeedback = instruction; return respondToGate(action, draft); }}
     onQuestion={(answers) => respondToStepQuestion(answers)}
   />
 

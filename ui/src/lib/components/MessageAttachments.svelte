@@ -11,6 +11,7 @@
   import { documentCoordination, type DocumentLease } from '$lib/document-coordination';
   import { onDestroy } from 'svelte';
   import { previewKind } from '$lib/attachments/preview';
+  import { recordRecentItem } from '$lib/dashboard/recent-items';
   import { attachmentUploads } from '$lib/chat-v2/attachment-uploads';
   import DeferredPrivateView from './ui/DeferredPrivateView.svelte';
   import { imageLightbox } from './ui/private-view-definitions';
@@ -109,29 +110,30 @@
   let previewController: AbortController | null = null;
   onDestroy(() => { previewRequest += 1; previewController?.abort(); });
   let resolvedUrls = $state<Record<string, string>>({});
+  // Images whose address could not be had: they show as a named file row instead of an empty tile.
+  let unresolvable = $state<Record<string, true>>({});
 
   function urlKey(attachment: AttachmentRef, mode: 'download' | 'view'): string {
     return `${attachment.artifact_id}:${mode}`;
   }
 
+  function isLocal(attachment: AttachmentRef): boolean {
+    return Boolean(attachment.local_id) || attachment.artifact_id.startsWith('local:');
+  }
+
+  // A stored file's `url` was signed when the message was sent and stops working once it expires,
+  // so it is signed again for display; only a local upload's own preview URL is used as given.
   function resolvedUrl(attachment: AttachmentRef, mode: 'download' | 'view' = 'view'): string | null {
-    if (mode === 'download') return attachment.url ?? resolvedUrls[urlKey(attachment, mode)] ?? null;
+    if (mode === 'download' && isLocal(attachment)) return attachment.url ?? null;
     return resolvedUrls[urlKey(attachment, mode)] ?? null;
   }
 
-  const imageAttachments = $derived(
-    attachments.filter(
-      (a: AttachmentRef) =>
-        Boolean(resolvedUrl(a, 'download')) && typeof a.mime_type === 'string' && a.mime_type.startsWith('image/'),
-    ),
-  );
-
-  const otherAttachments = $derived(
-    attachments.filter(
-      (a: AttachmentRef) =>
-        !(typeof a.mime_type === 'string' && a.mime_type.startsWith('image/') && Boolean(resolvedUrl(a, 'download'))),
-    ),
-  );
+  // An image shows as its thumbnail tile from the first frame; the picture fills it once its address is
+  // known, so the message never swaps a file row for a tile. An image still uploading has no server copy yet.
+  const isImage = (a: AttachmentRef) => typeof a.mime_type === 'string' && a.mime_type.startsWith('image/')
+    && Boolean(resolvedUrl(a, 'download') || !(isLocal(a) || unresolvable[urlKey(a, 'download')]));
+  const imageAttachments = $derived(attachments.filter(isImage));
+  const otherAttachments = $derived(attachments.filter((a: AttachmentRef) => !isImage(a)));
 
   const lightboxImages = $derived(
     imageAttachments.map((image: AttachmentRef) => ({
@@ -146,7 +148,7 @@
     const existing = resolvedUrl(attachment, mode);
     if (existing) return existing;
     // Still uploading in the background: there is no server artifact yet.
-    if (attachment.local_id || attachment.artifact_id.startsWith('local:')) return null;
+    if (isLocal(attachment)) return null;
     try {
       const url = deliveryAttachmentHref(attachment.artifact_id)
         ? (await access.signedUrl(attachment.artifact_id, 3600, mode)).url
@@ -155,13 +157,14 @@
       return url;
     } catch (error) {
       console.error('Failed to resolve artifact URL', error);
+      if (mode === 'download') unresolvable = { ...unresolvable, [urlKey(attachment, mode)]: true };
       return null;
     }
   }
 
   $effect(() => {
     for (const attachment of attachments) {
-      if (attachment.url || resolvedUrls[urlKey(attachment, 'download')]) continue;
+      if (resolvedUrl(attachment, 'download')) continue;
       if (
         typeof attachment.mime_type === 'string'
         && (attachment.mime_type.startsWith('image/') || attachment.mime_type.startsWith('audio/'))
@@ -173,6 +176,8 @@
 
   function openLightbox(index: number): void {
     lightboxIndex = index;
+    const opened = imageAttachments[index];
+    if (opened) recordRecentItem(`/d/${opened.artifact_id}`);
   }
 
   function closeLightbox(): void {
@@ -208,6 +213,7 @@
     previewHtmlSource = htmlSource;
     previewMediaUrl = mediaUrl;
     previewAttachment = attachment;
+    recordRecentItem(`/d/${attachment.artifact_id}`);
   }
 
   function formatBytes(value: number | null | undefined): string {
@@ -222,19 +228,21 @@
 {#if imageAttachments.length > 0}
   <div class="mt-3 flex flex-wrap gap-2">
     {#each imageAttachments as image, index (image.artifact_id)}
-      <div class="flex shrink-0 flex-col items-center gap-1">
+      <div class="relative shrink-0">
       <button
         type="button"
         class="group relative h-24 w-24 shrink-0 overflow-hidden rounded-2xl border border-separator bg-inset transition hover:border-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent sm:h-28 sm:w-28"
         onclick={() => openLightbox(index)}
         aria-label={`View ${image.filename}`}
       >
-        <img
-          src={resolvedUrl(image, 'download') ?? ''}
-          alt={image.filename}
-          class="h-full w-full object-cover transition group-hover:scale-105"
-          loading="lazy"
-        />
+        {#if resolvedUrl(image, 'download')}
+          <img
+            src={resolvedUrl(image, 'download')}
+            alt={image.filename}
+            class="h-full w-full object-cover transition group-hover:scale-105"
+            loading="lazy"
+          />
+        {/if}
         {#if isUploading(image)}
           <span
             class="pointer-events-none absolute inset-x-0 bottom-0 bg-scrim/70 px-1 py-0.5 text-center text-[10px] font-medium tabular-nums text-white"
@@ -255,7 +263,10 @@
           </span>
         {/if}
       </button>
-      <DocumentCommentCount id={image.artifact_id} />
+      <!-- Over the tile, so a count that arrives later does not make the message taller. -->
+      <span class="pointer-events-none absolute left-1 top-1 rounded-md bg-surface/90 px-1 empty:hidden">
+        <DocumentCommentCount id={image.artifact_id} />
+      </span>
       </div>
     {/each}
   </div>
@@ -293,8 +304,9 @@
             {:else if uploadFailed(attachment)}
               <span class="text-danger"> · {attachment.upload_error ?? 'Upload failed'}</span>
             {/if}
+            <!-- On the same line, so a count that arrives later does not add one. -->
+            {#if documentAccess}<DocumentCommentCount id={attachment.artifact_id} />{/if}
           </p>
-          {#if documentAccess}<DocumentCommentCount id={attachment.artifact_id} />{/if}
           {#if isUploading(attachment)}
             <span class="mt-1 block h-0.5 w-full overflow-hidden rounded bg-raised">
               <span class="block h-full bg-info transition-[width]" style={`width: ${uploadPercent(attachment)}%`}></span>

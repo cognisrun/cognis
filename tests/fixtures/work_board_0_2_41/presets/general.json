@@ -1,0 +1,26 @@
+{
+  "id": "general",
+  "label": {"en": "General work", "cs": "Obecná práce"},
+  "version": 1,
+  "families": {
+    "update": {"one": {"en": "update", "cs": "novinka"}, "many": {"en": "updates", "cs": "novinky"}, "collect": "only what other people did: never collect bot or automation authors, CI or notification mail, calendar replies, newsletters, warning or flapping signals, replies inside threads, or anything the person did themselves. When the update has an image you can capture once (an announcement image, a link preview, an attachment thumbnail), save it once as an image file with purpose work_board_story and put its ID into attrs.image; never a web address. attrs.group: where it happened (a repository, a channel), so the curation can merge a day's updates of one place"},
+    "signal": {"one": {"en": "notification", "cs": "oznámení"}, "many": {"en": "notifications", "cs": "oznámení"}}
+  },
+  "curation": "Put on Next up only what is the person's move now: a request or approval addressed to them by name with no answer, a document they must sign or read, a commitment due within a working day, and an urgent notification. A conversation where they wrote last or that only copies them is not their move: waiting or watch. Merge several messages of one conversation into one ask, and an ask about a record into that record. Old items with no activity for the cleanup age go to cleanup. Top 3, in order: what someone is blocked on, then what is due soonest, then the oldest direct ask. The why names the person and how long it has waited; the next step is one concrete action (answer, approve, sign, decline, delegate). Updates (the update family) are never Next up or Top 3: judge them only by importance with the priority field (urgent for a hero story such as a company announcement or a resolved incident, high for a release or deploy, normal for the rest, low for what barely matters) and merge several changes merged or issues closed in one repository on one day into the first of them (merge_into), so the day has 5 to 12 stories. Releases and deploys always stay their own story.",
+  "link_roles": {"request": "thread", "approval": "record", "commitment": "related", "thread": "thread", "meeting": "event", "document": "document", "notification": "signal"},
+  "severity_map": {"urgent": "high", "high": "high", "normal": "medium", "low": "low"},
+  "pipelines": [
+    {"id": "reply", "label": {"en": "Reply", "cs": "Odpovědět"}, "applies_to": {"kinds": ["request", "thread"]}, "stages": [
+      {"id": "reply", "kind": "communication", "label": {"en": "Write and send the reply", "cs": "Napsat a odeslat odpověď"}}
+    ]},
+    {"id": "follow_up", "label": {"en": "Follow up", "cs": "Připomenout"}, "applies_to": {"kinds": ["request", "approval", "commitment", "thread"]}, "stages": [
+      {"id": "nudge", "kind": "communication", "label": {"en": "Send a follow-up", "cs": "Poslat připomínku"}},
+      {"id": "await_answer", "kind": "watch", "label": {"en": "Wait for the answer", "cs": "Počkat na odpověď"},
+       "until": {"status_in": ["answered", "approved", "kept"]}, "fail_on": [], "timeout_hours": 72, "on_timeout": "gate"}
+    ]},
+    {"id": "prepare_meeting", "label": {"en": "Prepare the meeting", "cs": "Připravit schůzku"}, "applies_to": {"kinds": ["meeting"]}, "stages": [
+      {"id": "brief", "kind": "agent", "label": {"en": "Gather what the meeting needs", "cs": "Shromáždit podklady"}},
+      {"id": "check", "kind": "gate", "label": {"en": "Check the brief", "cs": "Zkontrolovat podklady"}}
+    ]}
+  ]
+}

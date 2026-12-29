@@ -24,9 +24,10 @@
   import { sameSubmissionInput } from '$lib/chat-v2/submission-input';
   import { COMPOSER_FEEDBACK_EVENT, type ComposerFeedbackDetail } from '$lib/feedback/staging';
   import { documentCoordination, isCancellation } from '$lib/document-coordination';
-  import { AttachmentPreparationError, ComposerSubmission, hasSendableInput, partitionExcluded, unsendableAttachments } from '$lib/chat-v2/composer-submission';
+  import { AttachmentPreparationError, ComposerSubmission, DraftConflictError, hasSendableInput, partitionExcluded, unsendableAttachments } from '$lib/chat-v2/composer-submission';
+  import Button from '$lib/components/ui/Button.svelte';
   import { confirmAction } from '$lib/stores/confirm';
-  import { hydrateComposer, selectLegacyInput, canSelectRecovery, type RecoveryScope, type LegacyComposerInput } from '$lib/chat-v2/composer-hydration';
+  import { emptyComposerInput, hydrateComposer, selectLegacyInput, canSelectRecovery, type RecoveryScope, type LegacyComposerInput } from '$lib/chat-v2/composer-hydration';
   import LegacyComposerRecovery from '$lib/components/chat-v2/LegacyComposerRecovery.svelte';
   import {
     dispatchChatComposerMessage,
@@ -48,11 +49,12 @@
    */
 
   let {
-    conversationId,
+    conversationId: parentConversationId,
+    sideThreadId = null,
+    workItemId = null,
     controller,
     loadController,
     agent = null,
-    element = $bindable(null),
     class: className = '',
     focusRequest = null,
     runtimeActive = false,
@@ -73,11 +75,20 @@
     onRefresh,
   } = $props<{
     conversationId: string;
+    /**
+     * Follow-ups go to this side thread of the conversation instead: messages with attachments only (no
+     * slash commands, feedback, answers or queue), sent directly; the thread's turn streams into its timeline.
+     */
+    sideThreadId?: string | null;
+    /**
+     * Messages go to the agent through this work item (`POST /work-items/{id}/send`) instead: text only,
+     * sent directly; the conversation itself stays read-only to the caller.
+     */
+    workItemId?: string | null;
     /** Null while the host is still loading it; a send waits for `loadController`. */
     controller: ConversationController | null;
     loadController?: () => Promise<ConversationController | null>;
     agent?: Agent | null;
-    element?: HTMLElement | null;
     class?: string;
     focusRequest?: string | null;
     /** A turn is running: the send button queues and Stop is offered. */
@@ -103,6 +114,7 @@
     onRefresh?: () => Promise<void>;
   }>();
 
+  let element = $state<HTMLElement | null>(null);
   let message = $state('');
   let sending = $state(false);
   let error = $state('');
@@ -121,10 +133,26 @@
   let recoveryScope = $state.raw<RecoveryScope | null>(null);
   let inputMode = $state<'default' | 'plan' | 'build' | null>(null);
   let includedFeedback = $state<IncludedFeedback | null>(null);
+  /** Another window changed this conversation's draft; the user keeps this input or takes the other. */
+  let draftConflict = $state(false);
   let transcribing = $state(false);
   /** The newest message until the drain admits or fails it. */
   let latestSubmissionId: string | null = null;
+  // Drafts, recovery and identity are kept per side thread, apart from the conversation's own draft.
+  const conversationId = $derived(sideThreadId ? `side-thread:${sideThreadId}` : workItemId ? `work-item:${workItemId}` : parentConversationId);
+  /** Sends straight to a target other than the conversation: no slash commands, queue, Stop or profile. */
+  const direct = $derived(Boolean(sideThreadId || workItemId));
   function editInput(): void { composerRevision++; inputRevision = crypto.randomUUID(); }
+  /**
+   * Text from the field. An input event is not always an edit: a keyboard can commit a pending
+   * autocorrection with unchanged text, or into the field a running send has disabled. Taking that
+   * as new input would keep the sent text in the composer, and sending it again would duplicate it.
+   */
+  function typeText(value: string): void {
+    if (sending || value === message) return;
+    editInput();
+    message = value;
+  }
   function compositeInput() {
     return { input_revision: inputRevision, text: message,
       attachments: $state.snapshot(attachments) as AttachmentRef[],
@@ -136,7 +164,7 @@
 
   /** True when unmounting this composer loses no input. Queued sends belong to the conversation controller. */
   export function canPark(): boolean {
-    return !legacyRecovery && !sending && !controller?.send.profileBusy && (composer?.canPark() ?? true);
+    return !legacyRecovery && !sending && !transcribing && !controller?.send.profileBusy && (composer?.canPark() ?? true);
   }
 
   /** Add files dropped on the host (the page's drop zone). */
@@ -260,7 +288,9 @@
   $effect(() => {
     const id = conversationId;
     if (!liveComposer) return;
-    return untrack(() => liveComposer.subscribe(id, (input) => {
+    untrack(() => { draftConflict = false; });
+    return untrack(() => liveComposer.subscribe(id, (input, conflict) => {
+      draftConflict = conflict;
       if (inputRevision === input.input_revision && sameSubmissionInput(compositeInput(), input)) return;
       message = input.text; attachments = input.attachments; inputMode = input.chat_mode;
       includedFeedback = input.feedback ?? null;
@@ -306,7 +336,7 @@
     // and composer; only the outgoing message leaves them out.
     let exclude = new Set<string>();
     // Slash commands take no attachments; they never ask to send without any.
-    const isCommand = normalizeChatComposerInput({ content: message.trim() }).kind === 'command';
+    const isCommand = !direct && normalizeChatComposerInput({ content: message.trim() }).kind === 'command';
     let candidates = isCommand ? [] : unsendableAttachments(attachments);
     while (true) {
       if (candidates.length > 0) {
@@ -354,20 +384,24 @@
     }
     const content = message.trim();
     if (!content && attachments.length === 0 && !includedFeedback) return;
-    if (!owner || owner.closed) {
+    // A message to a task's work item (steering) has no conversation to hold: it goes through the item.
+    if ((!owner && !workItemId) || owner?.closed) {
       // Keep the input; the timeline above offers the recovery.
       error = new TimelineOwnershipError().message;
       return;
     }
     // The conversation, not this view, sends what this submission activates:
     // closing the view mid-submission must not strand it.
-    owner.retain();
+    owner?.retain();
     try {
       return await submitTo(owner, currentId, exclude, content);
     } finally {
-      owner.release();
+      owner?.release();
     }
   }
+
+  /** The words a draft's recordings became: work sent again must say the same, as another transcript would be another message. */
+  let transcribedDraft: { revision: string; content: string } | null = null;
 
   /** Speech first: recordings become text in the message, like a channel's inbound voice. Null when nothing is left to send. */
   async function transcribeRecordings(recordings: AttachmentRef[], content: string, hasOther: boolean): Promise<string | null> {
@@ -402,16 +436,16 @@
   }
 
   async function submitTo(
-    owner: ConversationController,
+    owner: ConversationController | null,
     currentId: string,
     exclude: ReadonlySet<string>,
     typed: string,
   ): Promise<AttachmentRef[] | void> {
-    const commandSessionId = owner.summary?.active_session_id ?? null;
+    const commandSessionId = owner?.summary?.active_session_id ?? null;
     const generation = ++sendGeneration;
     let clientMessageId: string = crypto.randomUUID();
     error = '';
-    owner.send.error = '';
+    if (owner) owner.send.error = '';
     const composerView = () => ({
       input_revision: inputRevision, chat_mode: compositeInput().chat_mode,
       conversationId, generation: destroyed ? -1 : sendGeneration,
@@ -425,10 +459,15 @@
     const sentAttachments = outgoing.filter((item) => !item.voice_recording);
     let content = typed;
     if (recordings.length > 0) {
-      const transcribed = await transcribeRecordings(recordings, typed, sentAttachments.length > 0 || Boolean(submittedView.feedback));
+      const again = workItemId && transcribedDraft?.revision === submittedView.input_revision ? transcribedDraft.content : null;
+      const transcribed = again ?? await transcribeRecordings(recordings, typed, sentAttachments.length > 0 || Boolean(submittedView.feedback));
       if (transcribed === null || generation !== sendGeneration || currentId !== conversationId) return;
+      transcribedDraft = { revision: submittedView.input_revision, content: transcribed };
       content = transcribed;
     }
+    if (sideThreadId) return sendToSideThread(sideThreadId, currentId, generation, submittedView, content, sentAttachments, heldAttachments, recordings);
+    if (workItemId) return sendToWorkItem(workItemId, currentId, generation, submittedView, content, sentAttachments, recordings);
+    if (!owner) return;
     sending = true;
     onCommandResult?.(null);
     const normalized = normalizeChatComposerInput({ content });
@@ -510,26 +549,30 @@
       if (submission.isCurrentView(composerView())) {
         sending = false;
         if (caught instanceof AttachmentPreparationError) return caught.failed.map((item) => item.ref);
-        error = caught instanceof Error ? caught.message : 'Could not queue the message.';
+        if (caught instanceof DraftConflictError && liveComposer) liveComposer.conflicted(currentId);
+        else error = caught instanceof Error ? caught.message : 'Could not queue the message.';
       }
       return;
     }
-    let consumed = false;
+    // The conversation's input decides, not this view: a send still in flight when the user
+    // switches chats or closes the view must not leave the sent text behind.
+    const holds = liveComposer ? () => liveComposer.holds(currentId, submittedView) : undefined;
+    // Held chips are new input: the consumed draft stores them as its next input in the same write.
+    const next = heldAttachments.length > 0 ? { ...emptyComposerInput(), attachments: heldAttachments } : null;
     try {
-      consumed = await submission.consume(composerDrafts, composerView, () => {
-        liveComposer?.consumed(currentId, submittedView.input_revision);
+      await submission.consume(composerDrafts, composerView, (showing) => {
+        liveComposer?.consumed(currentId, submittedView.input_revision, next);
+        for (const recording of recordings) {
+          if (recording.blob_url) URL.revokeObjectURL(recording.blob_url);
+        }
+        if (!showing) return;
         message = '';
         attachments = heldAttachments;
         inputMode = null;
         includedFeedback = null;
         composerRevision += 1;
-        // Held chips are new input: the consumed revision cannot carry them.
-        if (heldAttachments.length > 0) inputRevision = crypto.randomUUID();
-        for (const recording of recordings) {
-          if (recording.blob_url) URL.revokeObjectURL(recording.blob_url);
-        }
-      });
-      if (consumed && heldAttachments.length > 0) updateDraft();
+        if (next) inputRevision = next.input_revision;
+      }, { holds, next });
     } catch (caught) {
       // The original entry now owns admission; never manufacture a replacement.
       if (submission.isCurrentView(composerView())) {
@@ -553,6 +596,95 @@
     onSubmitted?.({ kind: 'message', clientMessageId, content: normalized.content, chatMode: entry.chat_mode ?? null, settled });
     onFollowTail?.();
     sending = false;
+  }
+
+  /** A side thread's follow-up: sent once, directly; the input stays until the thread accepted it. */
+  async function sendToSideThread(
+    threadId: string,
+    currentId: string,
+    generation: number,
+    submitted: { input_revision: string; text: string },
+    content: string,
+    sentAttachments: AttachmentRef[],
+    heldAttachments: AttachmentRef[],
+    recordings: AttachmentRef[],
+  ): Promise<AttachmentRef[] | void> {
+    const current = () => !destroyed && generation === sendGeneration && currentId === conversationId;
+    if (!content) return;
+    sending = true;
+    try {
+      // Sent directly, not through the outbox: uploads still in this browser finish first.
+      const settled = await attachmentUploads.settleAll(sentAttachments);
+      const failed = settled.find((item) => item.error || !item.server);
+      if (failed) {
+        const reason = failed.error instanceof Error ? failed.error.message : 'unavailable';
+        throw new Error(`"${failed.ref.filename}" cannot be sent: ${reason}. Remove it or try again.`);
+      }
+      if (!current()) return;
+      const { sideThreadApi } = await import('$lib/side-threads/api');
+      await sideThreadApi.sendSideThreadMessage(threadId, content, settled.map((item) => item.server!));
+      if (!current()) return;
+      if (inputRevision === submitted.input_revision && message === submitted.text) {
+        message = '';
+        attachments = heldAttachments;
+        editInput();
+        updateDraft();
+        for (const recording of recordings) {
+          if (recording.blob_url) URL.revokeObjectURL(recording.blob_url);
+        }
+      }
+      onSubmitted?.({ kind: 'message', clientMessageId: null, content, chatMode: null, settled: true });
+      onFollowTail?.();
+      await onSent?.();
+    } catch (caught) {
+      if (!current()) return;
+      const { sideThreadErrorMessage } = await import('$lib/side-threads/errors');
+      if (current()) error = sideThreadErrorMessage(caught, caught instanceof Error ? caught.message : 'Could not send the follow-up.');
+    } finally {
+      if (current()) sending = false;
+    }
+  }
+
+  /** A message to work its item controls: text only, sent once, directly; the input stays until it was accepted. */
+  async function sendToWorkItem(
+    itemId: string,
+    currentId: string,
+    generation: number,
+    submitted: { input_revision: string; text: string },
+    content: string,
+    sentAttachments: AttachmentRef[],
+    recordings: AttachmentRef[],
+  ): Promise<void> {
+    const current = () => !destroyed && generation === sendGeneration && currentId === conversationId;
+    if (sentAttachments.length > 0) { error = 'Only text can be sent to this work. Remove the attachments.'; return; }
+    if (!content) return;
+    sending = true;
+    error = '';
+    try {
+      // The draft's own revision is the submission's identity: sending the unchanged draft again after a
+      // lost reply delivers nothing twice. A reopened view transcribes a recording anew, so only typed text is covered there.
+      const item = await api.workItems.send(itemId, content, submitted.input_revision);
+      // Loaded on demand: only a board's work sends here, and plain chats never need the store.
+      void import('$lib/stores/workItems').then(({ upsertWorkItem }) => upsertWorkItem(item));
+      if (!current()) return;
+      if (inputRevision === submitted.input_revision && message === submitted.text) {
+        message = '';
+        // The recordings were sent as their text.
+        attachments = attachments.filter((item) => !recordings.some((sent) => sent.artifact_id === item.artifact_id));
+        editInput();
+        updateDraft();
+        for (const recording of recordings) {
+          if (recording.blob_url) URL.revokeObjectURL(recording.blob_url);
+        }
+      }
+      onSubmitted?.({ kind: 'message', clientMessageId: null, content, chatMode: null, settled: true });
+      onFollowTail?.();
+      await onSent?.();
+    } catch (caught) {
+      if (current()) error = caught instanceof Error ? caught.message : 'Could not send the message.';
+    } finally {
+      if (current()) sending = false;
+    }
   }
 
   function updateDraft(): void {
@@ -640,7 +772,13 @@
 </script>
 
 <div bind:this={element} class={className}>
-  {#if sendError}<p class="mb-2 text-xs text-danger" role="alert">{sendError}</p>
+  {#if draftConflict}
+    <div class="mb-2 flex flex-wrap items-center gap-2 text-xs" role="alert" data-testid="composer-draft-conflict">
+      <span class="text-danger">This draft changed in another window.</span>
+      <Button size="sm" variant="secondary" onclick={() => liveComposer?.keepLocal(conversationId)}>Use this text</Button>
+      <Button size="sm" variant="ghost" onclick={() => liveComposer?.useOther(conversationId)}>Use the other</Button>
+    </div>
+  {:else if sendError}<p class="mb-2 text-xs text-danger" role="alert">{sendError}</p>
   {:else if sendNotice}<p class="mb-2 text-xs text-secondary" role="status" data-testid="compact-chat-send-notice">{sendNotice}</p>{/if}
   {#if transcribing}
     <p class="mb-2 flex items-center gap-2 text-xs text-info" aria-live="polite">
@@ -663,10 +801,10 @@
       draftPersisted={Boolean(liveComposer) && !legacyRecovery}
       {focusRequest}
       feedback={includedFeedback}
-      bind:value={() => message, (value) => { editInput(); message = value; }}
+      bind:value={() => message, typeText}
       bind:attachments={() => attachments, (value) => { editInput(); attachments = value; }}
       bind:textarea={composerTextarea}
-      {conversationId}
+      conversationId={direct ? undefined : parentConversationId}
       {placeholder}
       ariaLabel={composerAriaLabel}
       textareaTestId={composerTestId}
@@ -675,7 +813,7 @@
       {disabled}
       busy={sending || profileBusy || transcribing}
       {uploading}
-      active={runtimeActive}
+      active={runtimeActive && !direct}
       {stopping}
       {compact}
       settings={profileSettings}
@@ -683,10 +821,10 @@
       allowQueue
       onSend={send}
       onStop={stop}
-      onFiles={uploadFiles}
+      onFiles={workItemId ? undefined : uploadFiles}
       onRemoveAttachment={cancelAttachment}
       onRetryAttachment={retryAttachment}
-      onPaste={handlePaste}
+      onPaste={workItemId ? undefined : handlePaste}
       onInput={updateDraft}
       onRecorded={(attachment: AttachmentRef) => {
         if (recorderConversationId !== conversationId) {
@@ -699,8 +837,8 @@
 </div>
 
 {#snippet profileSettings()}
-  {#if agent && controller}
-    <AgentQuickProfileSwitcher {agent} {conversationId} {profileId} runtimeSelection={profileRuntime}
+  {#if agent && controller && !direct}
+    <AgentQuickProfileSwitcher {agent} conversationId={parentConversationId} {profileId} runtimeSelection={profileRuntime}
       iconOnly
       busy={profileBusy} disabled={sending || turnActive}
       hasDraft={!!message.trim() || !!attachments.length} onSelect={(id) => void selectProfile(id)} />

@@ -262,35 +262,66 @@ describe('selection copy event handling', () => {
     expect(event.preventDefault).not.toHaveBeenCalled();
   });
 
-  it('allows native copy for multiple selection ranges', () => {
-    const { event } = clipboardEvent();
+  it('copies plain text, never the styled native copy, for multiple selection ranges', () => {
+    const { event, data } = clipboardEvent();
     const selection = {
       isCollapsed: false,
       rangeCount: 2,
-    } as Selection;
-
-    expect(handleSelectionCopy(event, selection)).toBe(false);
-    expect(event.preventDefault).not.toHaveBeenCalled();
-  });
-
-  it('does not intercept copy events from explicit copy buttons', () => {
-    document.body.innerHTML = '<button type="button">Copy</button>';
-    const button = document.querySelector('button')!;
-    const { event } = clipboardEvent(button);
-    const selection = {
-      isCollapsed: false,
-      rangeCount: 1,
-      anchorNode: button,
-      focusNode: button,
-      getRangeAt: vi.fn(),
+      anchorNode: document.body,
+      focusNode: document.body,
+      toString: () => 'first second',
     } as unknown as Selection;
 
-    expect(handleSelectionCopy(event, selection)).toBe(false);
-    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(handleSelectionCopy(event, selection)).toBe(true);
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    expect(data.get('text/plain')).toBe('first second');
+    expect(data.has('text/html')).toBe(false);
   });
 
-  it('allows native copy when range serialization fails', () => {
-    const { event } = clipboardEvent();
+  // WebKit fires copy on the element where the selection starts; on a phone, dragging the
+  // handle over a whole reply often starts it in the previous message's footer or the avatar.
+  it.each([
+    ['a message footer', '<div data-copy-exclude id="start">Agent · 10:30</div>'],
+    ['an avatar button', '<div data-copy-exclude><button type="button" id="start">A</button></div>'],
+  ])('copies clean HTML when the selection starts in %s', (_name, chrome) => {
+    document.body.innerHTML = `<main>${chrome}<article style="color:#f5f5f5;background:#111">`
+      + '<p id="end">Reply <strong>text</strong></p></article></main>';
+    const start = document.querySelector('#start')!;
+    const range = document.createRange();
+    range.setStart(start.firstChild!, 0);
+    range.setEnd(document.querySelector('#end')!.lastChild!, 1);
+    const selection = document.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const { event, data } = clipboardEvent(start);
+
+    expect(handleSelectionCopy(event, selection)).toBe(true);
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    expect(data.get('text/html')).toContain('<strong>text</strong>');
+    expect(data.get('text/html')).not.toMatch(/style|color|10:30/);
+    expect(data.get('text/plain')).toBe('Reply text');
+  });
+
+  it('copies the selected text when the selection holds only message chrome', () => {
+    document.body.innerHTML = '<main><div><div data-copy-exclude id="start">Agent · 10:30</div></div>'
+      + '<div><div data-copy-exclude id="end">Avatar</div></div></main>';
+    const range = document.createRange();
+    range.setStart(document.querySelector('#start')!.firstChild!, 0);
+    range.setEnd(document.querySelector('#end')!.firstChild!, 6);
+    const selection = document.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const { event, data } = clipboardEvent(document.querySelector('#start')!);
+
+    expect(handleSelectionCopy(event, selection)).toBe(true);
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    expect(data.get('text/plain')).toBe(selection.toString());
+    expect(data.get('text/plain')).toContain('10:30');
+    expect(data.has('text/html')).toBe(false);
+  });
+
+  it('copies plain text when range serialization fails', () => {
+    const { event, data } = clipboardEvent();
     const selection = {
       isCollapsed: false,
       rangeCount: 1,
@@ -299,10 +330,13 @@ describe('selection copy event handling', () => {
       getRangeAt: () => {
         throw new Error('selection changed');
       },
+      toString: () => 'selected text',
     } as unknown as Selection;
 
-    expect(handleSelectionCopy(event, selection)).toBe(false);
-    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(handleSelectionCopy(event, selection)).toBe(true);
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    expect(data.get('text/plain')).toBe('selected text');
+    expect(data.has('text/html')).toBe(false);
   });
 
   it('installs one listener and removes the same listener', () => {

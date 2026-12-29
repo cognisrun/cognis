@@ -914,13 +914,9 @@ async def test_contact_receipt_for_a_document_mirror_closes_with_the_document(
 
 async def test_managed_channel_final_deliverable_reaches_the_app_participant(contact_env):
     from cognis.channels.managed import managed_final_outbox_content
-    from cognis.core.artifact_inputs import (
-        authorize_channel_final_deliverable,
-        resolve_outbound_content_refs,
-    )
     from cognis.core.deliverable_reads import readable_deliverables
     from cognis.store.document_people import person_may_read_document
-    from cognis.store.models import DeliverableRow, DocumentUserGrant, ManagedConversationLink
+    from cognis.store.models import DeliverableRow, ManagedConversationLink
 
     env = contact_env
     project_reader = "other@example.com"
@@ -951,30 +947,11 @@ async def test_managed_channel_final_deliverable_reaches_the_app_participant(con
         )
         db.add(document)
         await db.commit()
-    # Only the channel's final delivery to its own participant may send the output:
-    # not an explicit send from the channel (any recipient), not the controller.
-    with pytest.raises(ValueError, match="Deliverable is unavailable"):
-        await resolve_outbound_content_refs(
-            env.factory,
-            [document.deliverable_id],
-            user_email=OWNER,
-            conversation_id=target_conversation_id,
-        )
     async with env.factory() as db:
-        for conversation_id, participant in (
-            (env.source.conversation_id, RECIPIENT),
-            (target_conversation_id, project_reader),
-        ):
-            with pytest.raises(ValueError, match="Deliverable is unavailable"):
-                await authorize_channel_final_deliverable(
-                    db,
-                    document.deliverable_id,
-                    user_email=OWNER,
-                    conversation_id=conversation_id,
-                    participant_email=participant,
-                )
-        for person in (RECIPIENT, project_reader):
-            assert not await person_may_read_document(db, document, person)
+        # The channel's document is a project document like any other; the participant
+        # gets it only with the delivery.
+        assert await person_may_read_document(db, document, project_reader)
+        assert not await person_may_read_document(db, document, RECIPIENT)
         content = await managed_final_outbox_content(
             db,
             binding=await db.get(ManagedChannelBinding, binding.binding_id),
@@ -1009,19 +986,6 @@ async def test_managed_channel_final_deliverable_reaches_the_app_participant(con
         assert set(await readable_deliverables(db, [stored.deliverable_id], RECIPIENT)) == {
             stored.deliverable_id
         }
-        # Delivery shares the document with its participant only: not with the
-        # project, nor through a lineage grant the owner gives anyone else.
-        db.add(
-            DocumentUserGrant(
-                kind="deliverable",
-                lineage_id=stored.deliverable_id,
-                principal_email=project_reader,
-                owner_email=OWNER,
-            )
-        )
-        await db.flush()
-        assert not await person_may_read_document(db, stored, project_reader)
-        assert not await readable_deliverables(db, [stored.deliverable_id], project_reader)
 
 
 async def _start_answering(env, binding_id: str) -> None:

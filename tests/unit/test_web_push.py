@@ -552,6 +552,68 @@ def test_agent_notifications_use_agent_branding_and_system_alerts_do_not(
     )
 
 
+def test_failed_task_push_waits_for_the_agent_unless_failures_go_direct(
+    monkeypatch: object,
+) -> None:
+    agent = SimpleNamespace(
+        display_name="Atlas",
+        name="atlas",
+        avatar_image_id=None,
+        avatar_url=None,
+        owner_email="user@example.com",
+    )
+    service = _branding_service(monkeypatch, agent)
+    failed = {"task_id": "task-1", "conversation_id": "conversation-a", "title": "Sync"}
+
+    handled = asyncio.run(
+        service._event_payload(  # type: ignore[attr-defined]
+            Event(type=EventType.TASK_FAILED, data={**failed, "agent_handled": True})
+        )
+    )
+    direct = asyncio.run(
+        service._event_payload(  # type: ignore[attr-defined]
+            Event(type=EventType.TASK_FAILED, data=failed)
+        )
+    )
+
+    assert handled is None
+    assert direct is not None
+    assert direct["body"] == "Task failed in Branding."
+
+
+def test_schedule_alerts_only_for_direct_failures_or_self_disable(monkeypatch: object) -> None:
+    agent = SimpleNamespace(
+        display_name="Atlas",
+        name="atlas",
+        avatar_image_id=None,
+        avatar_url=None,
+        owner_email="user@example.com",
+    )
+    service = _branding_service(monkeypatch, agent)
+    schedule = {
+        "schedule_id": "sched_1",
+        "schedule_name": "Daily check",
+        "created_by": "user@example.com",
+        "agent_id": "agent-a",
+        "completion_mode": "auto",
+    }
+
+    error = asyncio.run(
+        service._event_payload(  # type: ignore[attr-defined]
+            Event(type=EventType.SCHEDULE_ERROR, data=schedule)
+        )
+    )
+    disabled = asyncio.run(
+        service._event_payload(  # type: ignore[attr-defined]
+            Event(type=EventType.SCHEDULE_DISABLED, data=schedule)
+        )
+    )
+
+    assert error is None
+    assert disabled is not None
+    assert "disabled after repeated failures" in disabled["body"]
+
+
 def test_turn_completed_payload_correlates_push_with_observed_completion(
     monkeypatch: object,
 ) -> None:

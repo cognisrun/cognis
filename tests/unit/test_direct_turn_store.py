@@ -2731,3 +2731,113 @@ async def test_get_cancel_state_and_checkpoint_skip_payload(tmp_path: Path) -> N
         assert materialized.content == "payload body"
     finally:
         await harness.engine.dispose()
+
+
+async def _settle_at(harness: _Harness, request_id: str, settled_at: datetime) -> None:
+    async with harness.session_factory() as session:
+        model = type(await harness.store.get(request_id, session=session))
+        row = (
+            await session.execute(select(model).where(model.request_id == request_id))
+        ).scalar_one()
+        row.status = DirectTurnStatus.COMPLETED.value
+        row.terminal_at = settled_at
+        await session.commit()
+
+
+class _RenewingAgentLoop:
+    def __init__(self) -> None:
+        self.renewed: list[str] = []
+
+    def session_is_locked(self, session_id: str) -> bool:
+        return False
+
+    async def run_idle_checkpoint_compaction(self, **kwargs: object):
+        from cognis.models.session import SessionModel
+
+        session = kwargs["session"]
+        assert isinstance(session, SessionModel)
+        self.renewed.append(session.session_id)
+        return session.model_copy(update={"session_id": "session-renewed"})
+
+
+def _turn_scheduler_on(harness: _Harness, agent_loop: object):
+    from types import SimpleNamespace
+
+    from cognis.core.agent_loop import PauseWaiter
+    from cognis.core.events import EventBus
+    from cognis.core.turn_scheduler import TurnScheduler
+
+    scheduler = TurnScheduler(
+        session_factory=harness.session_factory,
+        workflow_engine=SimpleNamespace(),
+        decision_engine=SimpleNamespace(),
+        task_queue=SimpleNamespace(),
+        session_manager=SimpleNamespace(),
+        session_cache=SimpleNamespace(),
+        compaction_strategy=SimpleNamespace(),
+        agent_loop=agent_loop,
+        pause_waiter=PauseWaiter(),
+        notification_service=SimpleNamespace(),
+        providers=SimpleNamespace(),
+        artifact_store=SimpleNamespace(),
+        workflow_registry=SimpleNamespace(),
+        event_bus=EventBus(),
+    )
+    scheduler._direct_turn_store = harness.store
+    return scheduler
+
+
+def _main_chat_runtime(*, last_message_at: datetime, session_started_at: datetime):
+    from cognis.models.agent import AgentDefinition
+    from cognis.models.session import ConversationContext, ConversationModel, SessionModel
+
+    conversation = ConversationModel(
+        conversation_id="conv-a",
+        user_email="user@example.com",
+        agent_id="agent-1",
+        context=ConversationContext(type="web", ref="web:agent_direct:user@example.com:agent-1"),
+        active_session_id="session-1",
+        last_message_at=last_message_at,
+    )
+    session = SessionModel(
+        session_id="session-1",
+        conversation_id="conv-a",
+        user_email="user@example.com",
+        agent_id="agent-1",
+        intaris_session_id="session-1",
+        started_at=session_started_at,
+    )
+    agent = AgentDefinition(agent_id="agent-1", name="Agent", owner_email="user@example.com")
+    return conversation, session, agent
+
+
+@pytest.mark.asyncio
+async def test_idle_checkpoint_measures_quiet_time_before_durable_admission(
+    tmp_path: Path,
+) -> None:
+    # Durable admission stamps last_message_at with the new message before the
+    # turn runs. The quiet period before it ends with the previous turn.
+    harness = await _harness(tmp_path)
+    try:
+        now = datetime.now(UTC)
+        evening = (await _admit(harness, key="evening", content="good night")).request
+        await _settle_at(harness, evening.request_id, now - timedelta(hours=9))
+        await _admit(harness, key="morning", content="good morning")
+        agent_loop = _RenewingAgentLoop()
+        scheduler = _turn_scheduler_on(harness, agent_loop)
+        conversation, session, agent = _main_chat_runtime(
+            last_message_at=now, session_started_at=now - timedelta(days=2)
+        )
+
+        _, renewed = await scheduler._prepare_idle_checkpoint_turn(
+            conversation=conversation,
+            session=session,
+            agent=agent,
+            checkpoint_conversation=conversation.model_copy(),
+            checkpoint_session=session.model_copy(),
+        )
+
+        assert agent_loop.renewed == ["session-1"]
+        assert renewed.session_id == "session-renewed"
+    finally:
+        await harness.engine.dispose()

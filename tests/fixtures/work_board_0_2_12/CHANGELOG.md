@@ -1,0 +1,183 @@
+# Changelog
+
+## [0.2.12] - 2026-12-26
+
+### Fixed
+- A seed staged under the ID of a sweep that already merged is refused (`staged_sweep_merged`, and **Sweep now** says so) instead of reopening that sweep and overwriting what it recorded.
+- A sweep request written into the ledger by hand that is not well formed is dropped and logged as a check (`request_invalid`, or `request_sweep_merged` for a seed of a merged sweep); quick sweeps run as if there were none.
+
+### Changed
+- Reviewing an update now also tries a sweep's merge on a copy of the board's data, so an update that would stop sweeps shows as a warning before it is applied; so does a merge that could not be tried to its end.
+
+## [0.2.11] - 2026-12-26
+
+### Fixed
+- Your day puts the first decision on its own line in bold, with the counts and what was read as a quiet line below it.
+- Empty sections, proposals and an idle Agents now show nothing, so Top 3 today is on the first screen of a phone; Add work moves to the side rail.
+- Requests and Resolved since yesterday come before Everything else; Your work holds what you move next, your waiting items are under Everything else.
+- Every row says how long it has been quiet the same way (`3 d idle`).
+- The printed and shared board shows the services' icons, the verbs each row offers, and each group of Everything else (Waiting, Deferred, Watch, Cleanup) as a line that opens in place.
+
+## [0.2.10] - 2026-12-25
+
+### Fixed
+- A sweep that stopped before its merge and was closed later no longer counts as a failed read: the board no longer dims every row as "source unavailable" after a good full sweep. Such sweeps are marked `abandoned`, and source health orders reads by when they started.
+
+## [0.2.9] - 2026-12-25
+
+### Added
+- Today reads like a morning brief and opens on Your day: one interpreted line on the first decision, what else waits and which sources were not read in full, then Top 3 today, Next up, Your work (your own items, grouped by who moves next), numbered Requests, Everything else and Resolved since yesterday. Everything else is one folded line with a count per group (needs you and alerts per area, waiting, deferred, watch, cleanup) that opens in place. On a wide screen a rail shows the calendar, the agents at work and promises.
+- Every row offers what can be started on it in your words: Review, Reply, Implement, Plan, Investigate, Follow up, Track or Explain, from the preset's kinds (`kinds[].verbs`). The first two are buttons on the row.
+- Sources can show the service's own icon: `sources[].image` is an image file of yours; the setup saves the icon once, and the board never loads images from the web. The Sources page lists each source with its icon, when it was read, how often, what it covers and what it holds.
+
+### Changed
+- Rows say where an item lives and how long it has been quiet (`Code · web#300 · 3 d`) and who has it (`alice → You`); the read time shows only when a source is out. Every row has a next step: a waiting row says to follow up with whoever it waits on.
+- The two-choice decision buttons are gone; starting work is the row's verbs.
+
+## [0.2.8] - 2026-12-25
+
+### Fixed
+- After the update to 0.2.7 every sweep with staged rows failed at its merge: the ledger views are now rebuilt with the tables they read, so the next sweep merges again.
+- **Sweep now** is no longer lost when the sweep it started fails before its merge: the next quick sweep runs it again, once.
+
+## [0.2.7] - 2026-12-25
+
+### Added
+- A kind can say how a collector reads it (`evidence`) and whether the person is its `owner` or its `waiting_on` (`person_is`); collectors get that line before the kind's statuses.
+- Engineering preset: review requests the person must look at again (`rereview`) and ones waiting for the author after the person asked for changes (`reviewed_waiting_author`).
+- A status can mark old work (`cleanup`); the preset's old review requests now show under cleanup.
+- Row action **Tracked** (with undo): an item the person already tracks elsewhere moves to watch with "Tracked in …" until it changes. A journal link, or a journal entry or todo the curation finds (`tracked_in`), counts the same; the curation also defers an item the person deferred there.
+
+### Changed
+- The summary line also counts collapsed signals and watch.
+- Engineering preset: a pull request's required checks are read before its review state, so a change with failing checks is never shown as waiting for review.
+- A sweep is refused when an item has its owner and waiting_on swapped, with how to fix it, so a request of the person is never shown as the person's own item or the other way round.
+
+## [0.2.6] - 2026-12-25
+
+### Fixed
+- A full sweep no longer fails with a ledger conflict when a quick sweep commits while it runs: every ledger write of a sweep re-reads the latest ledger and applies again.
+- A curation judgement of an item that changed while the curation ran is not applied; the next full sweep judges it again (logged as `curation_stale`).
+- Rows staged by a sweep that failed or was abandoned are cleaned by the next sweep of the same schedule (and by any sweep after six hours).
+- The coverage line no longer lists a source with a declared `scope` that was read in full; it names only sources read partly, not read yet or that could not be read. Only the rows of a source that could not be read at all are dimmed.
+
+### Changed
+- A signal reaches Today's top only with the reason `high_severity_signal`, from the curation or the escalation rule; any other signal has no priority of its own, never ranks above what needs the person and stays in its area's collapsed line, also in previews and exports.
+
+### Added
+- `signals.promote_only` (`{attribute, values}` and/or `labels`): only signals that match may ever be promoted, for example only production.
+
+## [0.2.5] - 2026-12-25
+
+### Added
+- Deferral: the curation can defer an item until a date the item itself names (after a leave, after the holidays). It waits in a Deferred group with its date until then; setting its priority brings it back. Signals are never deferred.
+- Collectors record one line on the last comment or message and whether it asks something of the person (`last_comment`, `asks_me`); the curation reads them.
+
+### Changed
+- Today's top and Next up put priority first: the person's priority, else urgent for a signal that is their move, else the curation's, then the curation's order. A signal that is the person's move competes for Today's top.
+- Outside the working days in `working_hours`, Today's top and Next up keep only signals, urgent items and what is due before the next working day.
+- The coverage line names only exceptions: "All 5 sources read 03:14", then any source that was partial, not read or of limited scope.
+- A signal whose severity rises gets `attrs.escalated_at` (its start time stays) and comes back to Today's top for 24 hours, together with related signals of the same group.
+
+## [0.2.4] - 2026-12-25
+
+### Fixed
+- Previews, PDF exports and other renderings outside the live viewer now show what the curation wrote: each Today's top and Next up row has its reason, why and next step, priority, kind or status icon and source icon, and the rest of the board is groups that open on tap (one line per area for signals, Waiting and Cleanup with their counts).
+- The board no longer opens with a contents list.
+
+## [0.2.3] - 2026-12-24
+
+### Added
+- Curation: after each full sweep the board agent judges the open items by the setup's `curation.criteria` (or the presets' default criteria) and gives each a verdict, a reason, why and the next step. The Overview leads with Today's top (3) and Next up (at most 7); everything else is grouped and collapsed below. Quick sweeps never call a model, and the agent can neither add items nor override the person's own priority and order.
+- The `curation` setting: `criteria`, `top_n`, `next_up_max`, `stale_days`, `request_reviewer_after_days`, `cleanup_after_days` and `budget`.
+- Priority: every open item has one (urgent for Today's top and new high-severity signals, high for Next up, normal for items waiting on a named person, low for watch and cleanup); the person sets their own from the row menu, the `P` key or in bulk, and it always wins.
+- Reasons: an item needs the person only with a reason from a closed set (requested of me, asked me, assigned to me, my item is blocked, due, ready, decision pending, chase, high-severity signal); a status without one goes to Watch.
+- Kind and status icons: presets declare an icon per kind and an icon and tint per status; sources take an `icon` (a named icon or an https image) and a `scope`.
+- Collectors record when an object last changed, when someone last acted on it and who (`updated_at`, `last_activity_at`, `last_actor`). Ranking and stale detection use them; a source whose rows lack both times gets a `gap` log entry.
+
+### Changed
+- The Overview's first line summarises what to do, what is next, what waits and what is old, and how well each source was read (read, partial, in scope); the stat tiles are gone.
+- Your own item waiting on nobody needs you only after `curation.request_reviewer_after_days` working days without activity (reason: chase); one waiting on a named person stays in Waiting.
+- A monitoring signal reaches Next up only when it is new at high severity or tied to something you own; long-running signals show as one line per area with how long they have been firing.
+- Items without activity for `curation.cleanup_after_days` collapse into one cleanup line ("N old items: rebase, close or unassign?").
+- The engineering preset splits review requests into individual and team requests, marks requests others already approved and requests older than 90 days, and puts failing checks before review state.
+
+### Fixed
+- Program and feed sources keep their cadence outside working hours, and every source read keeps its items' "checked" time current, so the board no longer looks hours old in the evening.
+
+## [0.2.2] - 2026-12-24
+
+### Fixed
+- Updating a 0.1 board no longer fails the data checks: rows a sweep staged before the update wait for the presets, keys that start with `manual:` are accepted for every source, and a hand-written sweep row whose sources are a JSON string is converted to a list.
+- Removing a source's last action, or a target, fails the actions still waiting for it instead of leaving them pending forever.
+- Every ledger write checks the data about twice as fast again.
+
+### Changed
+- When the data checks refuse a change, the setup shows the rule and how many rows break it.
+- A plan tries a ledger update on a copy first and warns about rows that would stop it.
+- A plan shows when and as which agent each new workflow runs.
+
+## [0.2.1] - 2026-12-24
+
+### Added
+- Presets: the board knows no domain by itself. `engineering` brings code changes, review requests, reported problems, asks, monitoring signals, releases and meetings; `general` brings requests, approvals, commitments, threads, meetings, documents and notifications. A setup can add its own kinds or use no preset.
+- Every kind belongs to one family (task, request, commitment, thread, meeting, signal or document). Items carry their family, area, labels, attributes, severity and group, computed at each sweep.
+- Areas: the setup or the presets decide where items show; anything unmatched is in Other.
+- Source actions: a source can offer verbs such as acknowledge or silence, which proposals run through `source.action`.
+- A failed source transform leaves a `gap` entry in the log with the error class and line, and the setup guide shows how to test a transform on a sample first.
+
+### Changed
+- Ticket actions are now record actions (`record.create`, `record.update` with `record_key`) and the target type `tickets` is `records`. Link roles are origin, record, thread, message, signal, event, document and related.
+- An item counts as changed only when its kind, status, owner, waiting on or URL changes; a reworded title or summary updates it silently.
+- Updating a board waits up to two minutes for a running sweep instead of refusing.
+- The ledger moves to version 4. Updating from 0.1 or 0.2.0 converts it in place and keeps the vocabulary a 0.1 board had through the engineering preset.
+
+## [0.2.0] - 2026-12-24
+
+### Added
+- Items made of links: one piece of work can hold its pull request, ticket, threads and alerts. The sweep links new objects to existing items by URL, thread and what a pull request closes.
+- Quick input: write what needs doing in a sentence or paste links, and the board proposes actions (create, link, plan, promises, watches, tickets, notes, messages, Journal) for you to apply or dismiss.
+- Meetings from a calendar source: preparation before and a processing proposal after, grouped into decisions, your work, work for agents, others' promises and tickets and messages.
+- Targets and authorization rules in the setup: which actions run without asking in which target. A message in your name waits for your approval on a draft you can edit unless a rule says otherwise.
+- Promises and watches: what you promised and what others promised you, and a note when a watched link reaches its state.
+
+### Changed
+- The ledger moves to version 3. Updating converts it in place: every item keeps its key, lane, your state, snooze and history and gets one link.
+- Pipelines can be set up already; starting them is available after the next board update.
+
+## [0.1.3] - 2026-12-24
+
+### Fixed
+- A program source whose tool refuses unknown arguments works: the sweep passes only the `mode`, `since` and `key` the tool's schema declares.
+- An item you own that waits on someone else, such as your pull request waiting for a review, stays in Waiting on others instead of Needs you.
+- Agents collecting a skill source get the vocabulary with what each status means and the evidence it needs, including statuses the setup adds, and mark an item `unknown` instead of guessing.
+- Rows show when they were last checked; rows of a source the last sweep could not read are dimmed and say since when it is unavailable.
+
+### Added
+- `collect.args`: fixed arguments for a program source's tool, such as a server-side filter.
+- `owner_statuses`: statuses in which your own item is your move although it waits on someone.
+- A lane override can carry a `definition`; every kind has the status `unknown` in Watch.
+
+## [0.1.2] - 2026-12-24
+
+### Added
+- Work on it, Investigate and Ask on the Overview lanes, and a Record work result action that Cognis runs when such work finishes: it records the run in the ledger and adds the result to Activity. Updating keeps the ledger.
+
+## [0.1.1] - 2026-12-24
+
+### Fixed
+- Sweeps run again: the planning step and the quick-sweep check were refused before they read any source.
+- Sweep now and refreshing one item were refused when saved.
+- Staged values that arrive as JSON text match their items instead of being merged as nothing.
+- Items seeded or written under another fingerprint are not reported as changed by the first sweep after the update.
+
+### Added
+- `sweep_now` takes an optional seed ID, so the board agent can stage rows and have the next sweep merge them; the setup guide documents the stage and the fingerprint.
+- Program sources can turn any read-only tool's result into board rows with a SQL `transform`.
+- Each source has a key prefix and an optional key rule; rows with another prefix are refused.
+- The setup can add or override the kind/status lanes (`lanes`) and name the person's IDs in the sources (`owners`): their items waiting on others need them.
+- A note can be about the whole board, without an item.
+
+## [0.1.0] - 2026-12-23
+
+First release: a project board with a ledger that sweeps sources and merges them by key, the Overview, Sources and Activity pages, and done, drop, snooze, decide, note, sweep now, refresh item and Journal link actions.

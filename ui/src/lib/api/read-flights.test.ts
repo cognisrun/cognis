@@ -43,32 +43,57 @@ describe('metadata read flights', () => {
     await expect(second).resolves.toBe('fresh');
   });
 
-  it('fences late invalidated results and cannot remove a replacement flight', async () => {
+  it('fences late invalidated results for every waiting consumer and lets them share one new read', async () => {
     const flights = new ReadFlights();
     const old = deferred<string>();
     const fresh = deferred<string>();
     const first = flights.run('same', () => old.promise);
     flights.invalidate();
-    const second = flights.run('same', () => fresh.promise);
+    const second = flights.run('same', () => { throw new Error('duplicate'); });
     old.resolve('stale');
     await expect(first).rejects.toBeInstanceOf(MetadataReadInvalidatedError);
-    const third = flights.run('same', () => { throw new Error('duplicate'); });
+    await expect(second).rejects.toBeInstanceOf(MetadataReadInvalidatedError);
+    const third = flights.run('same', () => fresh.promise);
+    const fourth = flights.run('same', () => { throw new Error('duplicate'); });
     fresh.resolve('fresh');
-    await expect(second).resolves.toBe('fresh');
     await expect(third).resolves.toBe('fresh');
+    await expect(fourth).resolves.toBe('fresh');
   });
 
-  it('lets a sealed read finish while later reads see newer state', async () => {
+  it('turns a burst of invalidations during one request into one trailing read, never a restart', async () => {
     const flights = new ReadFlights();
     const old = deferred<string>();
-    const fresh = deferred<string>();
+    let transport!: AbortSignal;
+    const load = vi.fn((signal: AbortSignal) => { transport = signal; return old.promise; });
+    const consumers = [flights.run('same', load), flights.run('same', load)];
+    await Promise.resolve();
+    for (let i = 0; i < 50; i++) {
+      flights.invalidate({ preserveRefreshOwned: true });
+      consumers.push(flights.run('same', load));
+    }
+    expect(transport.aborted).toBe(false);
+    expect(load).toHaveBeenCalledTimes(1);
+    old.resolve('before the burst');
+    const outcomes = await Promise.allSettled(consumers);
+    expect(outcomes.every((outcome) => (
+      outcome.status === 'rejected' && outcome.reason instanceof MetadataReadInvalidatedError
+    ))).toBe(true);
+    const fresh = vi.fn(async () => 'after the burst');
+    await expect(Promise.all(consumers.map(() => flights.run('same', fresh))))
+      .resolves.toEqual(consumers.map(() => 'after the burst'));
+    expect(fresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets a sealed read finish while later reads read again after it', async () => {
+    const flights = new ReadFlights();
+    const old = deferred<string>();
     const first = flights.run('same', () => old.promise);
     flights.seal();
-    const second = flights.run('same', () => fresh.promise);
+    const second = flights.run('same', () => { throw new Error('parallel duplicate'); });
     old.resolve('before hint');
-    fresh.resolve('after hint');
     await expect(first).resolves.toBe('before hint');
-    await expect(second).resolves.toBe('after hint');
+    await expect(second).rejects.toBeInstanceOf(MetadataReadInvalidatedError);
+    await expect(flights.run('same', async () => 'after hint')).resolves.toBe('after hint');
   });
 
   it('keeps event-owned reads through mutations but not through other invalidation', async () => {
@@ -83,12 +108,12 @@ describe('metadata read flights', () => {
     event.resolve('answer');
     await expect(kept).resolves.toBe('answer');
 
-    const later = flights.run('event', (signal) => new Promise<string>((_, reject) => {
-      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-    }), null, 'event');
+    const pendingLater = deferred<string>();
+    const later = flights.run('event', () => pendingLater.promise, null, 'event');
     const rejected = expect(later).rejects.toBeInstanceOf(MetadataReadInvalidatedError);
     await Promise.resolve();
     flights.invalidate();
+    pendingLater.resolve('overtaken');
     await rejected;
   });
 

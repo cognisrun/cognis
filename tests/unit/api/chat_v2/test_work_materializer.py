@@ -2108,9 +2108,9 @@ async def test_failed_append_and_repair_persistence_retain_monotonic_intent(
     async with factory() as db:
         state = await db.scalar(select(WorkSessionProjectionRow))
     assert state is not None
-    # The normal repair worker can claim the persisted intent before this
-    # assertion. Both states preserve the monotonic target.
-    assert state.state in {"repair", "materializing"}
+    # The normal repair worker can claim the persisted intent, or even finish it,
+    # before this assertion. Every state preserves the monotonic target.
+    assert state.state in {"repair", "materializing", "caught_up"}
     assert state.target_seq == 2
     assert "repair persisted" in caplog.text
     assert WORK_APPEND_PENDING._value.get() == 0

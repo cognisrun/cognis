@@ -27,6 +27,8 @@ PackageHealthCode = Literal[
     "schedule_disabled",
     "task_failed",
     "task_waiting",
+    "data_stale",
+    "profile_missing",
 ]
 
 

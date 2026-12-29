@@ -4,7 +4,7 @@ site_url: https://docs.cognis.run/
 repo_url: https://github.com/cognisrun/cognis
 repo_name: cognisrun/cognis
 edit_uri: edit/main/docs/
-copyright: Business Source License 1.1
+copyright: © 2026 Filip Pytloun. Apache License 2.0
 
 docs_dir: docs
 site_dir: site
@@ -113,6 +113,7 @@ nav:
       - guide/install-script.md
       - guide/local-compose.md
       - guide/architecture.md
+      - guide/how-apps-work.md
       - guide/configuring-providers.md
       - guide/creating-agents.md
       - guide/agent-hooks.md
@@ -130,13 +131,17 @@ nav:
       - Work:
           - guide/managing-tasks.md
           - guide/schedules.md
-          - guide/packages.md
-          - guide/journal.md
           - guide/workflows.md
           - guide/tools-and-skills.md
           - guide/content-and-sharing.md
           - guide/work-feedback.md
+      - Apps:
+          - guide/work-board.md
+          - guide/journal.md
+          - guide/my-day.md
+          - guide/packages.md
       - Rich deliverables:
+          - guide/rich-at-a-glance.md
           - guide/rich-deliverables.md
           - guide/rich-deliverable-composition.md
           - guide/rich-deliverable-blocks-layout.md

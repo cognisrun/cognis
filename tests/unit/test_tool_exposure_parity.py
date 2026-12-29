@@ -124,7 +124,7 @@ def _registry() -> ToolRegistry:
         ARTIFACT_PUBLISH_TOOL,
         DOCUMENT_GENERATE_TOOL,
         *office_tool_definitions(),
-        *web_tool_definitions(["direct", "tavily"]),
+        *web_tool_definitions(["direct", "tavily"], ["direct", "tavily"]),
         *_external_tools(),
     ]:
         if tool.name not in seen:

@@ -814,7 +814,12 @@ async def test_task_recovery_never_replays_a_read_only_program_tool(
     events[0].data["turn_id"] = turn_id
     ctx = SimpleNamespace(
         turn_id=turn_id,
-        session=SimpleNamespace(session_id=session_id, intaris_session_id=session_id),
+        session=SimpleNamespace(
+            session_id=session_id,
+            intaris_session_id=session_id,
+            user_email="user@example.com",
+        ),
+        runtime_info={},
         tool_registry=registry,
         same_turn_tool_call_ledger=SameTurnToolCallLedger(),
         tool_call_ledger_candidates={},

@@ -34,7 +34,10 @@
   $: text = (option: unknown) => labels?.[options.indexOf(option)] ?? String(option);
   $: optionLabel = (option: unknown) => text(option) + (options.includes(option) || !$state.result ? '' : locale === 'cs' ? ' (nedostupné)' : ' (unavailable)');
   // Segmented buttons only for a few short single choices (a period: today, week, month, year); everything else is one compact dropdown.
-  $: segmentedChoice = definition?.type === 'enum' && !definition.multiple && displayedOptions.length <= 4
+  // `variant: "title"`: the choice is the page's title and opens its menu.
+  $: asTitle = block.variant === 'title' && definition?.type === 'enum' && !definition.multiple;
+  // `variant: "menu"`: a dropdown however few the choices are.
+  $: segmentedChoice = !asTitle && block.variant !== 'menu' && definition?.type === 'enum' && !definition.multiple && displayedOptions.length <= 4
     && displayedOptions.every(option => text(option).length <= 14);
   function choose(option: unknown) {
     if (definition?.type === 'enum' && definition.multiple) {
@@ -49,7 +52,7 @@
 <fieldset class="rich-filter" data-rich-block-type={block.type} data-filter-type={definition?.type}
   disabled={!live}>
   <!-- Desktop shows the name inside each control, so the bar stays one line; phones keep a visible label. -->
-  <legend class:sr-only={!$isRichPhoneViewport || (definition?.type === 'date_range' && definition.max_span_days === 1)}>{label}</legend>
+  <legend class:sr-only={!$isRichPhoneViewport || asTitle || (definition?.type === 'date_range' && definition.max_span_days === 1)}>{label}</legend>
   {#if definition?.type === 'enum'}
     {#if segmentedChoice}
       <div class="choices" role="group" aria-label={label}>
@@ -57,6 +60,12 @@
           <Button variant="secondary" size="sm" aria-pressed={value === option} onclick={() => choose(option)}>{optionLabel(option)}</Button>
         {/each}
       </div>
+    {:else if asTitle}
+      <h2 class="title-select">
+        <ChoiceMenu {label} {locale} disabled={!live} title
+          options={displayedOptions.map(option => ({ value: JSON.stringify(option), label: optionLabel(option) }))}
+          selected={value == null ? [] : [JSON.stringify(value)]} onchange={values => values.length && choose(JSON.parse(values[0]))} />
+      </h2>
     {:else}
       <ChoiceMenu {label} {locale} multiple={!!definition.multiple} disabled={!live} inlineLabel={!$isRichPhoneViewport}
         options={displayedOptions.map(option => ({ value: JSON.stringify(option), label: optionLabel(option) }))}
@@ -87,6 +96,7 @@
   legend.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
   .rich-filter[data-filter-type="text"] :global(input) { width: 13rem; height: 34px; }
   .choices :global(button) { white-space: nowrap; }
+  .title-select { margin: 0; font: inherit; }
   /* The chosen option reads as the selected page tab does: fill, outline and the accent ink. */
   .choices :global(button[aria-pressed='true']) {
     background: color-mix(in srgb, var(--rich-accent) 16%, var(--rich-surface-raised)); color: color-mix(in srgb, var(--rich-accent) 80%, var(--rich-text));
@@ -108,7 +118,7 @@
     /* In the phone Filters sheet a dropdown is a full-width 44px row like the search field. */
     .rich-filter :global(.choice-menu) { display: flex; width: 100%; }
     .rich-filter :global(.choice-menu details) { flex: 1; }
-    .rich-filter :global(.choice-menu summary) { display: flex; justify-content: space-between; max-width: none; min-height: 44px; font-size: 1rem; }
+    .rich-filter :global(.choice-menu:not(.title) summary) { display: flex; justify-content: space-between; max-width: none; min-height: 44px; font-size: 1rem; }
     .rich-filter[data-filter-type="text"] :global(input) { height: 40px; min-width: 0; width: 100%; }
     .choices { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; padding: 2px; }
     .choices :global(button) { flex-shrink: 0; white-space: nowrap; min-height: 44px; }

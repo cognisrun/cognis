@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+from contextlib import suppress
 from time import monotonic
 from types import SimpleNamespace
 
@@ -128,6 +129,7 @@ async def dashboard(task_continuation_db, monkeypatch, request):
     finally:
         await app.state.document_watches.close()
         await publisher.close()
+        await service.close()
         await runtime.close()
 
 
@@ -356,11 +358,13 @@ async def test_started_workers_serve_jobs_and_close_reaps_them(tmp_path) -> None
     runtime.start()
 
     def workers() -> list[psutil.Process]:
-        return [
-            child
-            for child in psutil.Process().children()
-            if "cognis.core.evaluation_worker" in " ".join(child.cmdline())
-        ]
+        found = []
+        for child in psutil.Process().children():
+            # A child left by an earlier test may exit while it is listed.
+            with suppress(psutil.NoSuchProcess):
+                if "cognis.core.evaluation_worker" in " ".join(child.cmdline()):
+                    found.append(child)
+        return found
 
     try:
         began = monotonic()
@@ -1255,6 +1259,42 @@ async def test_html_fallback_and_exports_evaluate_current_source(
     assert not re.search(r"\b450\b", text), text
 
 
+async def test_an_agent_reads_a_live_document_as_of_now(dashboard) -> None:
+    # The text stored with the revision is the data of its last write (750); an agent
+    # reading it after the source changed sees the current value, as the viewer does.
+    from cognis.tools.builtin.artifact_tools import _handle_artifact_read
+
+    client, factory, actor, source, row, _service = dashboard
+    assert "750" in row.content
+    await write_artifact_document(
+        session_factory=factory,
+        artifact_store=factory.artifact_store,
+        actor=actor,
+        content=b'{"stock":450}',
+        filename="state.json",
+        mime_type="application/json",
+        kind="file",
+        purpose="artifact_write",
+        supersedes=source.artifact_id,
+    )
+    result = await _handle_artifact_read(
+        {"artifact_id": row.deliverable_id},
+        llm=None,
+        artifact_store=factory.artifact_store,
+        session_factory=factory,
+        user_email=actor.user_email,
+        current_model=None,
+        current_provider_id=None,
+        accessor_conversation_id=actor.conversation_id,
+        accessor_agent_id=actor.agent_id,
+    )
+    assert not result.is_error, result.output
+    assert "450" in result.output and "750" not in result.output, result.output
+    download = await client.get(f"/api/v1/deliverables/{row.deliverable_id}/download.md")
+    assert download.status_code == 200, download.text
+    assert "450" in download.text and "750" not in download.text, download.text
+
+
 async def test_a_bound_video_follows_its_param_and_exports_link_to_it(
     dashboard, standalone_ui_build
 ) -> None:
@@ -1643,6 +1683,125 @@ async def test_a_live_app_never_embeds_last_good_filter_options(dashboard, live_
     assert data.json()["options"] == {"kind": [750]}
     response = await client.get(f"/api/v1/deliverables/{row.deliverable_id}/download-live.html")
     assert response.status_code == 503
+
+
+async def test_only_the_projects_people_receive_an_items_notes(dashboard) -> None:
+    """The owner and members get them, their own marked; nobody else, and no copy."""
+    import time
+
+    import sqlalchemy as sa
+
+    from cognis.core.deliverable_links import _sign_share_token
+    from cognis.core.deliverable_preview import live_rich_payload
+    from cognis.store.models import DeliverableRow, DocumentUserGrant, User
+    from cognis.store.queries import create_project, create_project_grant
+
+    client, factory, actor, source, _row, _service = dashboard
+    notes = json.dumps(
+        [
+            {"id": "n1", "text": "Secret plan", "author": actor.user_email},
+            {
+                "id": "n2",
+                "text": "Secret reply",
+                "author": "member@example.com",
+            },
+        ]
+    )
+    query = f"SELECT 'a' AS key, 'Task' AS title, '{notes}' AS notes, 'secret plan' AS f_notes FROM state"
+    names = ("title", "notes", "f_notes")
+    text = {"type": "text", "label": "Text", "max_length": 2048}
+    payload = {
+        "title": "Board",
+        "data_sources": {"state": {"artifact": source.artifact_id}},
+        "actions": {"note": {"label": "Note", "chat": "Note", "inputs": {"text": text}}},
+        "blocks": [
+            {
+                "type": "data_table",
+                "layout": "items",
+                "row_key": "key",
+                "columns": [{"key": name, "label": name} for name in names],
+                "rows": {"query": query},
+                "item": {
+                    "title_column": "title",
+                    "detail": {
+                        "notes": {
+                            "list_column": "notes",
+                            "search_column": "f_notes",
+                            "add": {"run": "note", "text_input": "text"},
+                        }
+                    },
+                },
+            }
+        ],
+    }
+    async with factory() as session:
+        project = await create_project(session, owner_email=actor.user_email, name="Shop")
+        for email in ("member@example.com", "reader@example.com"):
+            session.add(User(email=email, role="user", is_active=True))
+        await session.flush()
+        await create_project_grant(
+            session,
+            project_id=project.project_id,
+            granted_by=actor.user_email,
+            grantee_user_email="member@example.com",
+            permission="member",
+        )
+        await session.commit()
+    row = await _write_rich(factory, actor, payload, "notes")
+    async with factory() as session:
+        await session.execute(
+            sa.update(DeliverableRow)
+            .where(DeliverableRow.deliverable_id == row.deliverable_id)
+            .values(project_id=project.project_id)
+        )
+        session.add(
+            DocumentUserGrant(
+                kind="deliverable",
+                lineage_id=row.lineage_id,
+                principal_email="reader@example.com",
+                owner_email=actor.user_email,
+            )
+        )
+        await session.commit()
+    app = client._transport.app
+    url = f"/api/v1/deliverables/{row.deliverable_id}/data"
+
+    async def cells(email: str) -> dict:
+        app.state.current_user = SimpleNamespace(email=email, role="user")
+        response = await client.get(url)
+        assert response.status_code == 200, response.text
+        return response.json()["blocks"]["$.blocks[0]"]["fields"]["rows"][0]
+
+    for email, own in ((actor.user_email, "n1"), ("member@example.com", "n2")):
+        seen = await cells(email)
+        assert [note["id"] for note in seen["notes"] if note["mine"]] == [own]
+        assert len(seen["notes"]) == 2 and seen["f_notes"] == "secret plan"
+    outside = await cells("reader@example.com")
+    assert (outside["title"], outside["notes"], outside["f_notes"]) == ("Task", None, None)
+    token = _sign_share_token("test-secret", row.deliverable_id, int(time.time()) + 60)
+    shared = await client.get(f"/api/v1/deliverables/share/{token}/data")
+    assert shared.status_code == 200 and "ecret" not in shared.text
+    # The PDF, previews and text forms read this.
+    copied = await live_rich_payload(row, session_factory=factory, viewer_email=actor.user_email)
+    assert "Task" in json.dumps(copied["blocks"][0]["rows"])
+    assert "ecret" not in json.dumps(copied["blocks"][0]["rows"])
+    # A live app would hold the whole data source.
+    app.state.current_user = SimpleNamespace(email=actor.user_email, role="user")
+    export = await client.get(f"/api/v1/deliverables/{row.deliverable_id}/download-live.html")
+    assert (export.status_code, export.json()["detail"]["code"]) == (409, "live_export_item_notes")
+    # Nor may a revision from before the notes, which reads the same source.
+    plain = json.loads(json.dumps(payload))
+    del plain["blocks"][0]["item"]["detail"]
+    old = await _write_rich(factory, actor, plain, "before")
+    async with factory() as session:
+        await session.execute(
+            sa.update(DeliverableRow)
+            .where(DeliverableRow.deliverable_id == old.deliverable_id)
+            .values(lineage_id=row.lineage_id, revision=0)
+        )
+        await session.commit()
+    export = await client.get(f"/api/v1/deliverables/{old.deliverable_id}/download-live.html")
+    assert (export.status_code, export.json()["detail"]["code"]) == (409, "live_export_item_notes")
 
 
 async def test_readers_without_write_access_cannot_download_a_live_app(
@@ -2055,6 +2214,78 @@ async def test_runtime_timeout_replaces_worker_and_controller_is_responsive(tmp_
     finally:
         pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
+        await runtime.close()
+
+
+async def test_a_data_write_outlives_the_page_limit_that_ends_a_read() -> None:
+    """Only a job that publishes or rehearses a write gets the longer write deadline."""
+    runtime = EvaluationRuntime(timeout=0.5, write_timeout=60)
+    service = RichDataService(None, None, runtime)
+    # Seconds of work on any host this runs on.
+    job = {
+        "actor": "agent-a",
+        "sql": "SELECT sum(sin(i::DOUBLE)) AS total FROM range(100000000) t(i)",
+    }
+    try:
+        with pytest.raises(EvaluationError, match="evaluation_timeout"):
+            await service.sql_job({}, job)
+        _, _, saved = await service.sql_job({}, {**job, "save_as": {"format": "duckdb"}})
+        assert saved
+        result, _, _ = await service.sql_job({}, {**job, "rehearsal": True})
+        assert len(result["rows"]) == 1
+    finally:
+        await runtime.close()
+
+
+async def test_a_data_write_waits_for_its_turn_only_so_long() -> None:
+    runtime = EvaluationRuntime(write_wait=0.2)
+    try:
+        async with runtime.write_slot():
+            with pytest.raises(EvaluationError, match="evaluation_busy"):
+                async with runtime.write_slot():
+                    pytest.fail("two writes ran at once")
+        async with runtime.write_slot() as timeout:
+            assert timeout == 20
+    finally:
+        await runtime.close()
+
+
+async def test_pages_evaluate_while_data_writes_run_and_wait(tmp_path) -> None:
+    """Long writes never hold every worker or fill the queue pages are admitted through,
+    writes past the queue are refused at once, and a cancelled write gives its turn to
+    the next."""
+    runtime = EvaluationRuntime(workers=2, queue_size=1, write_timeout=600)
+    service = RichDataService(None, None, runtime)
+    endless = {
+        "actor": "agent-a",
+        "sql": "SELECT sum(sin(i::DOUBLE)) AS total FROM range(100000000000) t(i)",
+        "save_as": {"format": "duckdb"},
+    }
+    page = {
+        "operation": "evaluate",
+        "sources": {},
+        "params": {},
+        "directory": str(tmp_path),
+        "now": "2026-11-14T00:00:00Z",
+        "payload": {"blocks": [{"type": "metric", "label": "Page", "value": {"bind": "{{ 7 }}"}}]},
+    }
+    writes = [asyncio.create_task(service.sql_job({}, endless)) for _ in range(4)]
+    try:
+        await asyncio.sleep(0.5)
+        shown = await runtime.evaluate(page, timeout=30)
+        assert shown["blocks"]["$.blocks[0]"]["fields"]["value"] == 7
+        # One runs, one waits; the rest are refused, not queued without end.
+        assert [task.done() for task in writes] == [False, False, True, True]
+        assert {str(task.exception()) for task in writes[2:]} == {"evaluation_busy"}
+        for task in writes:
+            task.cancel()
+        await asyncio.gather(*writes, return_exceptions=True)
+        _, _, saved = await service.sql_job({}, {**endless, "sql": "SELECT 1 AS one"})
+        assert saved
+    finally:
+        for task in writes:
+            task.cancel()
+        await asyncio.gather(*writes, return_exceptions=True)
         await runtime.close()
 
 

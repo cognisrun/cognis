@@ -232,6 +232,7 @@ def test_user_preferences_default_and_update(monkeypatch: object, tmp_path: Path
                 "conversation_sidebar_sections": False,
                 "conversation_sidebar_dense": True,
                 "conversation_project_badge": "name",
+                "keymap": "standard",
                 "dock_pins": [],
                 "dismissed_notices": {},
             },
@@ -373,11 +374,13 @@ def test_user_preferences_normalizes_only_invalid_persisted_family(
             client.put("/api/v1/user-preferences", headers=headers, json=expected).json()
             == expected
         )
-        # No dismissed notices are stored while there are none, so a replica of the previous release,
-        # which rejects keys it does not know, can still read the row during a rolling upgrade.
+        # Neither an empty set of dismissed notices nor the standard keymap is stored, so a replica
+        # of the previous release, which rejects keys it does not know, can still read the row
+        # during a rolling upgrade.
         stored = client.portal.call(read_stored, client.app)
-        assert "dismissed_notices" not in stored["display"]
-        assert {**stored, "display": {**stored["display"], "dismissed_notices": {}}} == expected
+        omitted = {"dismissed_notices": {}, "keymap": "standard"}
+        assert not omitted.keys() & stored["display"].keys()
+        assert {**stored, "display": {**stored["display"], **omitted}} == expected
 
 
 def test_user_preferences_legacy_display_preserves_family_only(
@@ -450,6 +453,7 @@ def test_dock_pins_shared_by_agent_tool_and_preferences(
         url = "/api/v1/user-preferences"
         handler = build_dashboard_dock_tool_handlers(
             client.app.state.user_preferences,
+            client.app.state.dock_open_items,
             RuntimeAccessContext(user_email="user@example.com", agent_id="alpha"),
         )["dashboard_dock"]
         # The executor configuration can carry another account; the tool ignores it.
@@ -708,6 +712,7 @@ def test_dock_tool_refuses_a_person_who_became_a_viewer(
         client.portal.call(_seed_dock_targets, client.app, "user@example.com", ["alpha"], [])
         handler = build_dashboard_dock_tool_handlers(
             client.app.state.user_preferences,
+            client.app.state.dock_open_items,
             RuntimeAccessContext(user_email="user@example.com", agent_id="alpha"),
         )["dashboard_dock"]
         context = ToolExecutionContext(executor_handle=None, runtime_metadata={})  # type: ignore[arg-type]

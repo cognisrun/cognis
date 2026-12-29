@@ -48,6 +48,8 @@
   const sectionActions = (name: string) => actionsOf((block.section_actions as Record<string, unknown> | undefined)?.[name]);
   const rowActions = (name: string) => actionsOf((block.row_actions as Record<string, unknown> | undefined)?.[name]);
   const text = (value: unknown) => typeof value === 'string' ? value : typeof value === 'number' ? String(value) : '';
+  // A row that takes another's place is drawn anew, so its text always matches its actions.
+  const rowKey = (row: Row, index: number) => `${text(row.id)}-${index}`;
   const groups = $derived([
     { relation: 'parent', title: copy.parents }, { relation: 'partner', title: copy.partners },
     { relation: 'sibling', title: copy.siblings }, { relation: 'child', title: copy.children },
@@ -113,16 +115,20 @@
     <header class="profile-hero">
       <PersonAvatar photo={person.photo} crop={person.crop} gender={person.gender} size={$isCompactViewport ? 96 : 120} width={320} {mediaUrlFor}
         label={person.photo ? copy.photoOf(person.name) : ''} />
-      <div class="profile-identity">
-        <h2>{person.name}</h2>
-        {#if lifeSpan(person)}<p class="profile-span">{lifeSpan(person)}</p>{/if}
-        {#if text(person.row.subtitle)}<p class="profile-subtitle">{text(person.row.subtitle)}</p>{/if}
-        {#if vitals.length}
-          <dl class="profile-vitals">
-            {#each vitals as item (item.label)}<div><dt>{item.label}</dt><dd>{item.value}</dd></div>{/each}
-          </dl>
-        {/if}
-      </div>
+      <!-- Page translation detaches text nodes, so updating them in place would keep the previous
+        person's name above the actions of this one: the identity is always drawn anew. -->
+      {#key person}
+        <div class="profile-identity">
+          <h2>{person.name}</h2>
+          {#if lifeSpan(person)}<p class="profile-span">{lifeSpan(person)}</p>{/if}
+          {#if text(person.row.subtitle)}<p class="profile-subtitle">{text(person.row.subtitle)}</p>{/if}
+          {#if vitals.length}
+            <dl class="profile-vitals">
+              {#each vitals as item (item.label)}<div><dt>{item.label}</dt><dd>{item.value}</dd></div>{/each}
+            </dl>
+          {/if}
+        </div>
+      {/key}
     </header>
     <div class="profile-actions">
       {#if typeof block.focus_param === 'string'}
@@ -140,7 +146,7 @@
         <section class="profile-section">
           {@render sectionHeader(copy.facts, 'facts', 0)}
           <dl class="profile-facts">
-            {#each facts as row, index (index)}
+            {#each facts as row, index (rowKey(row, index))}
               <div><dt>{text(row.label)}</dt><dd>{text(row.value)}{@render rowButtons('facts', row, text(row.label))}</dd></div>
             {/each}
           </dl>
@@ -153,7 +159,7 @@
           {#each groups as group (group.relation)}
             <h4 class="profile-group-title">{group.title}</h4>
             <ul class="profile-relatives">
-              {#each group.rows as row, index (`${text(row.id)}-${index}`)}
+              {#each group.rows as row, index (rowKey(row, index))}
                 {@const relative = toPerson(row, copy)}
                 {#if relative}
                   <li>
@@ -178,7 +184,7 @@
         <section class="profile-section">
           {@render sectionHeader(copy.events, 'events', events.length)}
           <ol class="profile-timeline">
-            {#each events as row, index (index)}
+            {#each events as row, index (rowKey(row, index))}
               <li>
                 <span class="profile-event-date">{text(row.date)}</span>
                 <span class="profile-event-body">
@@ -197,7 +203,7 @@
         <section class="profile-section">
           {@render sectionHeader(copy.photos, 'photos', photos.length)}
           <ul class="profile-photos">
-            {#each photos as row, index (index)}
+            {#each photos as row, index (rowKey(row, index))}
               {@const src = photoUrl(text(row.photo), mediaUrlFor, 320)}
               <li>
                 {#if src}
@@ -218,7 +224,7 @@
         <section class="profile-section">
           {@render sectionHeader(copy.documents, 'documents', documents.length)}
           <ul class="profile-documents">
-            {#each documents as row, index (index)}
+            {#each documents as row, index (rowKey(row, index))}
               {@const file = profileDocument(row, mediaUrlFor)}
               <li>
                 {#if file.src}
@@ -260,7 +266,7 @@
       {#if notes.length || sectionActions('notes').length}
         <section class="profile-section">
           {@render sectionHeader(copy.notes, 'notes', notes.length)}
-          {#each notes as row, index (index)}
+          {#each notes as row, index (rowKey(row, index))}
             <article class="profile-note">
               {#if text(row.title)}<h4 class="profile-group-title">{text(row.title)}</h4>{/if}
               <p>{text(row.text)}</p>
@@ -274,7 +280,7 @@
         <section class="profile-section">
           {@render sectionHeader(copy.sources, 'sources', sources.length)}
           <ol class="profile-sources">
-            {#each sources as row, index (index)}
+            {#each sources as row, index (rowKey(row, index))}
               <li>
                 <span class="profile-source-title">{text(row.title)}</span>
                 {#if text(row.detail) || text(row.date)}<span class="profile-muted">{[text(row.detail), text(row.date)].filter(Boolean).join(' · ')}</span>{/if}
@@ -297,7 +303,7 @@
     portalTarget={overlayTarget?.() ?? undefined}>
     {#snippet header()}
       <div class="profile-header">
-        <span class="profile-header-title">{person?.name ?? ''}</span>
+        {#key person}<span class="profile-header-title">{person?.name ?? ''}</span>{/key}
         <Button variant="ghost" size="icon" aria-label={copy.close} onclick={close}><X size={18} aria-hidden="true" /></Button>
       </div>
     {/snippet}

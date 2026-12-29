@@ -23,9 +23,12 @@ BINDABLE_FIELDS: dict[str, dict[str, bool]] = {
     "data_table": {"rows": True},
     "key_value": {"items": True},
     "status_grid": {"items": False},
-    "markdown": {"content": False},
+    "markdown": {"content": True},
     "video": {"video": False, "caption": False},
     "step_timer": {"steps": True, "scale": True, "summary": True},
+    "proposal": {"rows": True},
+    "actions": {"copy_text": True},
+    "item_filter": {"saved": True},
     **{kind: dict.fromkeys(spec.data_fields, True) for kind, spec in LIVE_FORMS.items()},
 }
 # The signed-in reader's email, bound only in a family tree's `home` query; empty for
@@ -60,14 +63,37 @@ class DataSource(Definition):
     pinned: str | None = Field(default=None, pattern=ARTIFACT_PATTERN)
 
 
+ParamScope = Literal["document", "page"]
+
+
+def _scope_field() -> Any:
+    return Field(
+        default="document",
+        exclude_if=lambda value: value == "document",
+        description=(
+            "Where the reader's value is remembered: one value for the whole document, or "
+            "one per document page (a filter that each page keeps for itself)."
+        ),
+    )
+
+
 class EnumParameter(Definition):
     """Choices are literal, bound, or the rows of a query (``value`` and optional ``label``)."""
 
     type: Literal["enum"]
     history: bool = Field(default=False, strict=True)
+    scope: ParamScope = _scope_field()
     multiple: bool = False
     options: list[str | int | float] | Binding | Query
     default: str | int | float | list[str | int | float] | None = None
+    transient: bool = Field(
+        default=False,
+        exclude_if=lambda value: value is False,
+        description=(
+            "Navigation such as the shown week: kept in the URL but not among the reader's "
+            "remembered filters; unlike history, a choice adds no back step."
+        ),
+    )
 
 
 # Calendar presets resolved in the document timezone, with the longest span each
@@ -95,6 +121,7 @@ def date_preset_span(value: str) -> int | None:
 class DateRangeParameter(Definition):
     type: Literal["date_range"]
     default: str | list[str]
+    scope: ParamScope = _scope_field()
     max_span_days: int = Field(ge=1, le=3660)
     presets: list[str] | None = Field(default=None, min_length=1, max_length=12)
     transient: bool = Field(
@@ -133,6 +160,7 @@ class NumberDefinition(Definition):
 
 class NumberParameter(NumberDefinition):
     default: float = Field(allow_inf_nan=False)
+    scope: ParamScope = _scope_field()
 
     @model_validator(mode="after")
     def check_bounds(self) -> NumberParameter:
@@ -144,6 +172,7 @@ class NumberParameter(NumberDefinition):
 class BooleanParameter(Definition):
     type: Literal["boolean"]
     default: bool = False
+    scope: ParamScope = _scope_field()
 
 
 class TextDefinition(Definition):
@@ -155,6 +184,7 @@ class TextDefinition(Definition):
 
 class TextParameter(TextDefinition):
     default: str = ""
+    scope: ParamScope = _scope_field()
     transient: bool = Field(
         default=False,
         exclude_if=lambda value: value is False,

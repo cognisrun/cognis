@@ -1665,10 +1665,11 @@ class InboundPipeline:
         # Resolve the most recent pending direct-chat question
         target = direct_questions[0]
         if target.notification_type == "auth_challenge":
-            from cognis.core.notification_resolution import build_auth_challenge_resolution_data
+            from cognis.core.notification_resolution import resolve_credential_notification
 
             try:
-                data = await build_auth_challenge_resolution_data(
+                resolved = await resolve_credential_notification(
+                    service=self._notification_service,
                     notification=target,
                     decision="continue",
                     user_email=user_email,
@@ -1677,12 +1678,6 @@ class InboundPipeline:
                 )
             except ValueError:
                 return False
-            resolved = await self._notification_service.resolve(
-                target.notification_id,
-                "continue",
-                data,
-                user_email=user_email,
-            )
         else:
             from cognis.core.question_sets import plain_text_reply_for_questions
 

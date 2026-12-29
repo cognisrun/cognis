@@ -1,0 +1,66 @@
+{
+  "id": "general",
+  "label": {"en": "General work", "cs": "Obecná práce"},
+  "version": 1,
+  "families": {
+    "signal": {"one": {"en": "notification", "cs": "oznámení"}, "many": {"en": "notifications", "cs": "oznámení"}}
+  },
+  "kinds": [
+    {"kind": "request", "family": "request", "label": {"en": "Request", "cs": "Požadavek"}, "statuses": [
+      {"status": "unanswered", "lane": "needs_you", "label": {"en": "Unanswered", "cs": "Bez odpovědi"}, "definition": "someone asked the person, who has not answered; evidence: the request and no later answer from the person"},
+      {"status": "waiting_reply", "lane": "waiting", "label": {"en": "Waiting for a reply", "cs": "Čeká na odpověď"}, "definition": "the person answered or asked back and waits; evidence: the person's message is the latest"},
+      {"status": "answered", "lane": "done", "label": {"en": "Answered", "cs": "Zodpovězeno"}, "definition": "answered; evidence: the answer"},
+      {"status": "dropped", "lane": "done", "label": {"en": "Dropped", "cs": "Zahozeno"}, "definition": "no longer needed; evidence: it was withdrawn or closed"}
+    ]},
+    {"kind": "approval", "family": "request", "label": {"en": "Approval", "cs": "Schválení"}, "statuses": [
+      {"status": "pending_approval", "lane": "needs_you", "label": {"en": "Waiting for your approval", "cs": "Čeká na vaše schválení"}, "definition": "the person is asked to approve and has not decided; evidence: an open request naming them"},
+      {"status": "waiting_approval", "lane": "waiting", "label": {"en": "Waiting for approval", "cs": "Čeká na schválení"}, "definition": "the person asked someone else to approve; evidence: the open request naming the approver"},
+      {"status": "approved", "lane": "done", "label": {"en": "Approved", "cs": "Schváleno"}, "definition": "approved; evidence: the decision"},
+      {"status": "rejected", "lane": "done", "label": {"en": "Rejected", "cs": "Zamítnuto"}, "definition": "rejected; evidence: the decision"}
+    ]},
+    {"kind": "commitment", "family": "commitment", "label": {"en": "Commitment", "cs": "Závazek"}, "statuses": [
+      {"status": "open", "lane": "watch", "label": {"en": "Open", "cs": "Otevřeno"}, "definition": "promised with a due date that is not near; evidence: the promise and its date"},
+      {"status": "due", "lane": "needs_you", "label": {"en": "Due", "cs": "Ve lhůtě"}, "definition": "the due date is today or past and it is not kept; evidence: the date"},
+      {"status": "waiting", "lane": "waiting", "label": {"en": "Promised to you", "cs": "Slíbeno vám"}, "definition": "someone else promised it to the person; evidence: their promise"},
+      {"status": "kept", "lane": "done", "label": {"en": "Kept", "cs": "Splněno"}, "definition": "delivered; evidence: what was delivered"},
+      {"status": "broken", "lane": "done", "label": {"en": "Broken", "cs": "Nesplněno"}, "definition": "will not be delivered; evidence: it was withdrawn or the date passed long ago"}
+    ]},
+    {"kind": "thread", "family": "thread", "label": {"en": "Conversation", "cs": "Konverzace"}, "statuses": [
+      {"status": "unanswered", "lane": "needs_you", "label": {"en": "Unanswered", "cs": "Bez odpovědi"}, "definition": "the last message is to the person and they have not replied; evidence: the latest message"},
+      {"status": "waiting_reply", "lane": "waiting", "label": {"en": "Waiting for a reply", "cs": "Čeká na odpověď"}, "definition": "the person wrote last; evidence: the person's message is the latest"},
+      {"status": "answered", "lane": "done", "label": {"en": "Answered", "cs": "Zodpovězeno"}, "definition": "nothing is open in it; evidence: the latest message closes it"}
+    ]},
+    {"kind": "meeting", "family": "meeting", "label": {"en": "Meeting", "cs": "Schůzka"}, "statuses": [
+      {"status": "prep_needed", "lane": "needs_you", "label": {"en": "Prep needed", "cs": "Potřebuje přípravu"}, "definition": "an upcoming meeting the person must prepare for; evidence: the invite and an open preparation ask"},
+      {"status": "scheduled", "lane": "watch", "label": {"en": "Scheduled", "cs": "Naplánováno"}, "definition": "an upcoming meeting with nothing to prepare; evidence: the invite"},
+      {"status": "done", "lane": "done", "label": {"en": "Done", "cs": "Hotovo"}, "definition": "the meeting is over; evidence: its end time has passed"}
+    ]},
+    {"kind": "document", "family": "document", "label": {"en": "Document", "cs": "Dokument"}, "statuses": [
+      {"status": "to_read", "lane": "needs_you", "label": {"en": "To read", "cs": "K přečtení"}, "definition": "shared with the person to read or comment; evidence: the share or the request"},
+      {"status": "to_sign", "lane": "needs_you", "label": {"en": "To sign", "cs": "K podpisu"}, "definition": "waits for the person's signature; evidence: the signing request"},
+      {"status": "waiting", "lane": "waiting", "label": {"en": "With others", "cs": "U ostatních"}, "definition": "the person sent it and waits for others; evidence: the open request"},
+      {"status": "done", "lane": "done", "label": {"en": "Done", "cs": "Hotovo"}, "definition": "read, signed or no longer needed; evidence: the signature or the closed request"}
+    ]},
+    {"kind": "notification", "family": "signal", "label": {"en": "Notification", "cs": "Oznámení"}, "statuses": [
+      {"status": "urgent", "lane": "needs_you", "severity": "high", "label": {"en": "Urgent", "cs": "Naléhavé"}, "definition": "the sender marks it urgent or it needs action today; evidence: the marking or the deadline"},
+      {"status": "new", "lane": "watch", "severity": "low", "label": {"en": "New", "cs": "Nové"}, "definition": "new and informational; evidence: it is unread"},
+      {"status": "cleared", "lane": "done", "label": {"en": "Cleared", "cs": "Vyřízeno"}, "definition": "read or no longer relevant; evidence: it was read or withdrawn"}
+    ]}
+  ],
+  "link_roles": {"request": "thread", "approval": "record", "commitment": "related", "thread": "thread", "meeting": "event", "document": "document", "notification": "signal"},
+  "severity_map": {"urgent": "high", "high": "high", "normal": "medium", "low": "low"},
+  "pipelines": [
+    {"id": "reply", "label": {"en": "Reply", "cs": "Odpovědět"}, "applies_to": {"kinds": ["request", "thread"]}, "stages": [
+      {"id": "reply", "kind": "communication", "label": {"en": "Write and send the reply", "cs": "Napsat a odeslat odpověď"}}
+    ]},
+    {"id": "follow_up", "label": {"en": "Follow up", "cs": "Připomenout"}, "applies_to": {"kinds": ["request", "approval", "commitment", "thread"]}, "stages": [
+      {"id": "nudge", "kind": "communication", "label": {"en": "Send a follow-up", "cs": "Poslat připomínku"}},
+      {"id": "await_answer", "kind": "watch", "label": {"en": "Wait for the answer", "cs": "Počkat na odpověď"},
+       "until": {"status_in": ["answered", "approved", "kept"]}, "fail_on": [], "timeout_hours": 72, "on_timeout": "gate"}
+    ]},
+    {"id": "prepare_meeting", "label": {"en": "Prepare the meeting", "cs": "Připravit schůzku"}, "applies_to": {"kinds": ["meeting"]}, "stages": [
+      {"id": "brief", "kind": "agent", "label": {"en": "Gather what the meeting needs", "cs": "Shromáždit podklady"}},
+      {"id": "check", "kind": "gate", "label": {"en": "Check the brief", "cs": "Zkontrolovat podklady"}}
+    ]}
+  ]
+}

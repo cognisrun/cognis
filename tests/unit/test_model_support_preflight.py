@@ -70,6 +70,17 @@ Model ID: `gpt-6-sol`
 - apply_patch
 - tool_search
 """
+OPENAI_DAYBREAK = """\
+## Daybreak model access
+| `gpt-6.2-cyber` | Red + model approval | `daybreak_red` |
+
+For API access, OpenAI must approve your organization. Use a named project.
+
+## Set up Cyber models
+1. **Choose a project.** Use a named project with Daybreak Red enabled.
+
+3. **Check data retention.** For Zero Data Retention, configure Private Safety Processing.
+"""
 
 
 def prepare_checkout(root: Path) -> None:
@@ -85,6 +96,7 @@ def prepare_checkout(root: Path) -> None:
                 "openai_details": {
                     "gpt-6-sol": preflight.openai_model_details(OPENAI_PAGE, "gpt-6-sol")
                 },
+                "openai_access": preflight.openai_access_requirements(OPENAI_DAYBREAK),
             }
         )
     )
@@ -132,6 +144,7 @@ def test_check_noop_and_new_public_model(monkeypatch: pytest.MonkeyPatch, tmp_pa
         "claude": CLAUDE_TABLE,
         "openai": OPENAI_INDEX,
         "openai_catalog": OPENAI_CATALOG,
+        "openai_access": OPENAI_DAYBREAK,
         "codex": json.dumps(CODEX_CATALOG),
     }
 
@@ -225,6 +238,7 @@ Model ID: `{model_id}`
         preflight.SOURCES["claude"]: CLAUDE_TABLE,
         preflight.SOURCES["openai"]: OPENAI_INDEX,
         preflight.SOURCES["openai_catalog"]: OPENAI_CATALOG,
+        preflight.SOURCES["openai_access"]: OPENAI_DAYBREAK,
         preflight.SOURCES["codex"]: json.dumps(CODEX_CATALOG),
         "https://developers.openai.com/api/docs/models/gpt-6-sol.md": OPENAI_PAGE,
         "https://developers.openai.com/api/docs/models/gpt-6-luna.md": OPENAI_PAGE.replace(
@@ -303,6 +317,7 @@ def test_deferred_model_remains_monitored(monkeypatch: pytest.MonkeyPatch, tmp_p
             "## More models\n",
             "## More models\n- [Cyber](/api/docs/models/gpt-6-cyber.md): model\n",
         ),
+        "openai_access": OPENAI_DAYBREAK,
         "codex": json.dumps(CODEX_CATALOG),
     }
     details = {
@@ -364,6 +379,55 @@ def test_deferred_model_remains_monitored(monkeypatch: pytest.MonkeyPatch, tmp_p
         asyncio.run(preflight.check(tmp_path))
 
 
+def test_cyber_details_monitor_access_and_tiered_cache_pricing() -> None:
+    cyber_page = (
+        OPENAI_PAGE.replace(
+            "Model ID: `gpt-6-sol`",
+            "Model ID: `gpt-6.2-cyber`\n\nDaybreak Red access and organization approval are required.",
+        )
+        .replace(
+            "- Maximum input tokens: 872,000",
+            "- Maximum input tokens: 922,000",
+        )
+        .replace(
+            "| Input | $2 | 1M tokens |",
+            "| Input | $40 | 1M tokens |\n| Cache writes | $50 | 1M tokens |",
+        )
+        .replace(
+            "| Cached input | $0.2 | 1M tokens |",
+            "| Cached input | $2 | 1M tokens |",
+        )
+        .replace(
+            "| Output | $10 | 1M tokens |",
+            "| Output | $200 | 1M tokens |\n\n### Pricing notes\n"
+            "- The table shows Standard prices for requests with up to 272K input tokens.\n"
+            "- For requests above 272K tokens, Standard prices per 1M tokens are $80 for input, "
+            "$4 for cached input, and $300 for output. Cache writes cost $100 per 1M tokens for "
+            "30 minutes or $200 for 12 hours.",
+        )
+    ) + "\n- [PSP required for ZDR](/private-safety-processing.md)\n"
+    details = preflight.openai_model_details(cyber_page, "gpt-6.2-cyber")
+
+    assert details["pricing"]["input"] == "$40"
+    assert details["pricing"]["cache_writes"] == "$50"
+    assert "Cache writes cost $100 per 1M tokens for 30 minutes" in details["pricing_notes"]
+    assert details["access_requirements"].startswith(
+        "Daybreak Red access and organization approval are required."
+    )
+    assert details["data_retention_requirements"] == "Private Safety Processing required for ZDR"
+
+
+def test_daybreak_access_monitor_captures_project_and_retention_requirements() -> None:
+    details = preflight.openai_access_requirements(
+        "Use `gpt-6.2-cyber` only after approval.\n" + OPENAI_DAYBREAK
+    )
+
+    assert details["model_access"] == "| `gpt-6.2-cyber` | Red + model approval | `daybreak_red` |"
+    assert "named project" in details["api_access"]
+    assert "Daybreak Red enabled" in details["project_setup"]
+    assert "Private Safety Processing" in details["data_retention"]
+
+
 @pytest.mark.parametrize(
     "catalog",
     [
@@ -384,6 +448,7 @@ def test_incomplete_full_catalog_never_removes_tracked_ids(
             "claude": CLAUDE_TABLE,
             "openai": OPENAI_INDEX,
             "openai_catalog": catalog,
+            "openai_access": OPENAI_DAYBREAK,
             "codex": json.dumps(CODEX_CATALOG),
         }
 
@@ -466,6 +531,7 @@ def test_pinned_revision_ignores_dirty_checkout(
             "claude": CLAUDE_TABLE,
             "openai": OPENAI_INDEX,
             "openai_catalog": OPENAI_CATALOG,
+            "openai_access": OPENAI_DAYBREAK,
             "codex": json.dumps(CODEX_CATALOG),
         }
 

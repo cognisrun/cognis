@@ -26,12 +26,15 @@ export const navigationBadges = derived(
 
 /** Server events can arrive several times per second while agents run. */
 const EVENT_REFRESH_INTERVAL_MS = 3_000;
+/** A failed read is retried at this pace until one succeeds; a working read needs no timer. */
+const FAILED_READ_RETRY_MS = 60_000;
 
 /** The authenticated shell owns the lifecycle; each account gets its own request fence. */
 export function startNavigationAttention(): () => void {
   let context: { email: string; busy: boolean; dirty: boolean; requestedAt: number } | null = null;
   let stopped = false;
   let debounce: number | null = null;
+  let retry: number | null = null;
 
   async function refresh(): Promise<void> {
     const current = context;
@@ -45,7 +48,11 @@ export function startNavigationAttention(): () => void {
       const summary = await api.dashboard.navigationSummary();
       if (context === current && !stopped && !current.dirty) navigationSummary.set(summary);
     } catch {
-      // Keep the last successful count on transient/offline errors.
+      // Keep the last successful count on transient/offline errors and read again later: a quiet
+      // socket may bring no event that would.
+      if (context === current && !stopped && retry === null) {
+        retry = window.setTimeout(() => { retry = null; void refresh(); }, FAILED_READ_RETRY_MS);
+      }
     } finally {
       current.busy = false;
       // Changes during the request are read once more, at the event pace.
@@ -98,10 +105,10 @@ export function startNavigationAttention(): () => void {
     if (dismissedSeen !== null && seen !== dismissedSeen) scheduleRefresh();
     dismissedSeen = seen;
   });
+  // Events keep an open window current; a reconnect or a return to the window reads again.
   const onFocus = () => { void refresh(); };
   window.addEventListener('focus', onFocus);
   document.addEventListener('visibilitychange', onFocus);
-  const timer = window.setInterval(onFocus, 60_000);
   return () => {
     stopped = true;
     context = null;
@@ -110,7 +117,7 @@ export function startNavigationAttention(): () => void {
     stopState();
     stopDismissals();
     if (debounce !== null) window.clearTimeout(debounce);
-    window.clearInterval(timer);
+    if (retry !== null) window.clearTimeout(retry);
     window.removeEventListener('focus', onFocus);
     document.removeEventListener('visibilitychange', onFocus);
     navigationSummary.set(null);

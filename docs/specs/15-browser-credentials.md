@@ -74,6 +74,8 @@ automation policy:
 
 - credential records and metadata
 - encrypted credential payloads
+- vault connections, their operators and the per-replica vault clients that
+  resolve linked credentials
 - agent permission checks for credential access
 - auth request and re-auth notifications
 - browser auth state persistence metadata
@@ -137,6 +139,8 @@ Suggested fields:
 - `description: str | None`
 - `metadata: dict[str, Any]`
 - `encrypted_payload: bytes`
+- `source: str` (`builtin` by default; `vaultwarden` for a linked row)
+- `external_ref: dict | None` (the locator of a linked row, never shown to the model)
 - `version: int`
 - `status: str`
 - `created_at: datetime`
@@ -154,12 +158,371 @@ Initial credential kinds:
 - `recovery_codes`
 - `browser_storage_state`
 
+Further kinds added later: `claude_code_profile`, and `bitwarden_account`, the
+login of a user's vault. `bitwarden_account` is a user-only kind: only the owner
+creates it and no agent can request, be granted, list or resolve it (see
+[Security Model](#security-model)).
+
 Suggested status values:
 
 - `active`
 - `expired`
 - `revoked`
 - `invalid`
+
+## Linked Credentials
+
+A credential row has a `source`. `builtin` rows hold an encrypted payload.
+Other sources (today only `vaultwarden`) hold a locator, `external_ref =
+{connection_id, item_id}`, and an empty payload; the value is read from the
+source whenever `$credential:<id>.<field>` is resolved. Linked rows:
+
+- never copy a value into Cognis; they keep only the connection and item IDs,
+  the label (by default the item name) and `domain`/`origin` metadata taken from
+  the first website of the item;
+- are resolved through the same grant, scope, status and expiry checks as
+  built-in rows (a grant is always required, and `ephemeral` never applies);
+- refuse `upsert_credential`, auth-challenge answers and browser auth-state
+  saves with `credential_externally_managed`; delete and revoke change only the
+  local link;
+- must name a field (`$credential:mail.password`); `kind` derives from the item
+  type: login → `username_password` (fields `username`, `password`, `otp`, `notes`
+  and custom `fields.<name>`), SSH key → `text` (`private_key`, `public_key`,
+  `notes`), secure note → `text` (`notes` and custom fields). `otp` returns the
+  current TOTP code, never the seed. A field the account may not view (a password
+  in a collection shared as "view, except passwords") fails with
+  `credential_field_not_allowed`; other item types (cards, identities) are not
+  linkable;
+- are resolved by the controller (`resolve_ref`, the same path as MCP bindings and
+  skill-tool credentials) at tool use time; the value is injected only into that
+  call and executors never contact the vault;
+- can also be named by a configuration, today that of an MCP server. The
+  configuration's owner is then the authority instead of an agent's grant
+  (`resolve_owner_value`); see [Tool system](06-tool-system.md#stored-values-of-mcp-servers);
+- belong to one connection owner: only the user who owns the connection can
+  list, link or resolve items of that connection. Linking as another user fails
+  with `credential_source_not_allowed`; a row of another user resolves as
+  `credential_source_unavailable`.
+
+`CredentialResponse.source` (API) and the credential list in the UI show the
+source; the UI marks linked rows with a Vaultwarden badge and offers no way to
+change their value.
+
+### Vault connections
+
+A connection is a user-owned record in `credential_store_connections`
+(migration 231); every operation is scoped to the owning `user_email`, and
+another user's connection is `not_found` (the `admin` role grants nothing extra).
+
+| Column | Meaning |
+|---|---|
+| `connection_id` | `csc_` plus 16 hex characters |
+| `name` | 1–80 printable characters, unique per user (`name_conflict`) |
+| `provider` | `bitwarden` (the only one) |
+| `server` | `bitwarden_us`, `bitwarden_eu` or `custom` |
+| `base_url` | set exactly when `server = custom`; `https` only, no credentials, query or fragment |
+| `credential_id` | the user's active `bitwarden_account` credential (composite FK, `ON DELETE RESTRICT`) |
+| `enabled`, `revision` | `revision` grows on every real change (name, server, URL, account or `enabled`) |
+| `last_ok_at`, `last_error_code`, `last_error_at` | persisted health, see below |
+
+The account credential has kind `bitwarden_account` and exactly four non-empty
+text fields: `email`, `client_id`, `client_secret`, `master_password`
+(`credential_invalid_payload` otherwise); it is always `scope=user`. A credential
+that a connection uses cannot be revoked or deleted
+(`credential_in_use_by_store`). Migration 230 adds `credentials.source` and
+`external_ref`, migration 232 the operators table; each has an idempotent
+bootstrap path.
+
+Servers: `bitwarden_us` and `bitwarden_eu` use `identity.`, `api.` and `events.`
+under `bitwarden.com` / `bitwarden.eu`; they are marked `verified: false` because
+they have never been tested against a live cloud account. `custom` takes any
+`https` base URL and serves the same services under `/identity`, `/api` and
+`/events`; it is verified against Vaultwarden 1.38.0 by a contract test
+(`tests/contract/test_vaultwarden_contract.py`).
+
+REST (`/api/v1/credential-stores`, see [API spec](10-api-spec.md#credential-stores)):
+list, get, create, patch, `enabled`, delete (`remove_links=true` is required when
+credentials are linked, otherwise `credential_store_has_links`), `GET /servers`,
+`POST /test` (a draft) and `POST /{id}/test`. A test uses a temporary client and
+returns counts or a typed `error_code`, never a name or message; for a saved
+connection it also persists the outcome. Tests are limited to 5 per minute per
+user and replica (`429 rate_limited`). The service never reads or returns
+credential values.
+
+### Connection manager and fresh binding
+
+`VaultwardenConnections` (`providers/credentials/vaultwarden_connection.py`) holds
+one client per connection on each controller replica.
+
+- **Lazy, background unlock.** The first use builds the client and starts the
+  unlock in a background task; the caller waits at most 20 s
+  (`Vaultwarden unlock timed out` is an `unreachable` failure). A failed unlock
+  retries with backoff (5 s doubling to 300 s) while the client exists.
+- **Fresh binding.** A client is bound to what it was built from: owner, revision,
+  `enabled`, account `credential_id` and its `version`, server and base URL. Every
+  use reads the connection row and the account version in one short database
+  session, closed before any network access, and compares them. A difference
+  retires the client; a missing, disabled or foreign connection raises
+  `UnknownExternalConnectionError` (the same answer for each) without network
+  access. There is no cross-use cache, so a change, disable or delete made on any
+  replica takes effect at the next use there. After every await the manager
+  checks that its client is still the current one. A sweep every 60 s revalidates
+  unused clients so that a disabled connection does not keep its keys.
+- **Idle close.** A client unused for 3600 s is closed: tasks cancelled, keys
+  dropped (`forget`), HTTP client closed.
+- **Snapshot.** The client keeps an encrypted `/api/sync` snapshot and decrypts
+  single fields on demand; the master password and master key are discarded after
+  unlock. The vault is re-verified at most every 30 s (parallel callers share one
+  check). While it is unreachable the copy the replica already holds is served for
+  at most 24 h after its last successful verification (a replica that never loaded
+  the vault has none); then the connection reports `snapshot_expired`. Resolving
+  serves a stale copy within that limit. Browsing and link planning refuse it:
+  browsing returns `source_stale` while a copy within the limit exists but could
+  not be re-verified, and `source_unavailable` otherwise (including after expiry);
+  link planning answers `credential_source_stale` or
+  `credential_source_unavailable` the same way, and a resolve after expiry fails
+  with `credential_source_unavailable`. `snapshot_expired` is an internal
+  health and status code, never a tool error. If the account's keys change, the
+  client is dead and replaced.
+- **Health.** `replica_state` (`idle`, `unlocking`, `ready`, `stale`, `error`) is
+  what the answering replica holds and is not persisted. `last_ok_at`,
+  `last_error_code` and `last_error_at` are written in short transactions of
+  their own, fenced on `revision`, at most once per minute per connection and
+  state; codes are `auth_failed`, `unreachable`, `tls_error`, `unsupported_kdf`,
+  `protocol_error`, `rate_limited`, `account_missing`, `account_invalid`,
+  `snapshot_expired`, never a server message. The owner sees them, with
+  `replica_state`, only through `/api/v1/credential-stores`. The credentials
+  provider `health()` is served without authentication by `/api/health` and
+  `/api/health/providers` and spans every user, so it reports only the number of
+  connections per state, for example `{"ready": 1, "error": 2}` under
+  `providers.credentials.details.vaultwarden` (`/api/health`) or
+  `credentials.details.vaultwarden` (`/api/health/providers`), with no connection
+  ID or error code, and
+  `degraded` while any connection is unlocking, stale or in error.
+- **Device identity.** The device identifier is the UUID5 of
+  `<connection_id>/<replica identity>` and the name `Cognis (<replica>)`. The
+  replica identity is `COGNIS_CONTROLLER_ID` when set (`controller_id_explicit`),
+  otherwise the hostname; a random per-boot ID would register a new device at
+  every restart.
+- **Access events.** Each value handed to a tool, an MCP server or an OAuth
+  provider queues a "Cipher Client Viewed"
+  event (type 1107) for the vault's event log. The queue is bounded (1000), sent
+  in batches of 100 about 2 s after the first event, never retried and never
+  blocks a resolve; failures drop the batch and are counted in
+  `cognis_vaultwarden_view_events_total`.
+- **Locks.** The per-connection build locks live as long as the process; the table
+  only holds connection IDs that existed and were authorized.
+
+Database coordination uses row locks: a transaction that checks a relation first
+writes the row it checks (`credential_store_locks`). Lock order is connection,
+then credential, then agents sorted by ID; a link approval takes its notification
+claim first.
+
+### Browsing a vault (`list_credentials`)
+
+`list_credentials(store=..., collection=..., query=..., domain=...)` (the read-only
+tool). Without `store`, or with `store="cognis"`, it lists the credentials granted
+to the agent in its scope, built-in and linked alike (each entry carries `source`;
+`query` filters labels; `collection` is a schema error). `domain` is a host or URL and
+works for both kinds of store (`core/credential_search.py`): it finds the site and its
+subdomains on a dot boundary, in `domain`, `origin` and `login_url`; a stored `domain`
+is also found from its subdomains, because it covers them. This is a search only. Where
+a credential may be used is decided by its binding alone. A vault `store` follows
+the turn's credential owner (`turn_credential_owner_email`, see
+[spec 28](28-agent-sharing.md)): only the owner's own turns browse, so a shared
+agent on its owner's executor gets `owner_must_provide` and a turn without a
+resolved owner `credential_owner_unavailable`, before anything is read, exactly as
+`request_credential` refuses there. Otherwise `credentials.resolve_store` maps
+`store` for the session user:
+
+- a connection ID, then a connection name (exact match), among the user's
+  **enabled** connections;
+- the reserved alias `vault`, resolved before names, works only when the user has
+  exactly one connection and it is enabled. With several connections (disabled
+  ones count) and at least one enabled it is `store_ambiguous`, listing the
+  enabled names and IDs; a lone disabled connection, or several all disabled, is
+  `store_not_found`;
+- an unknown, foreign or disabled store is `store_not_found`, the same answer for
+  each.
+
+The result has `store` (`connection_id`, `name`), `collections` (`id`, `name`) and
+`items`. Each item has `connection_id`, `item_id`, `name`, `type` (`login`,
+`secure_note`, `ssh_key`), `field_names`, `uri_origins`, `collections` (`id`,
+`name`), `operator_mode` when the calling agent operates the connection, and
+`linked_credential_id` when an active, user-scoped link of the item exists (the ID
+an idempotent `link` request can reuse; it does not imply a grant). An item whose
+link is revoked or has another scope carries `linked_credential_state:
+"unavailable"` and no ID. `query` is a case-insensitive name substring and
+`collection` an ID or name. At most 200 items are listed (`truncated`, `total`,
+`hint`). It never returns values, collection keys or permission internals. A
+locked, unreachable or stale source returns an error result with `error` set to
+`source_unavailable` or `source_stale`. Any agent running in the user's session may
+read this metadata, operator or not. Collection names are EncStrings under the
+organization key; a collection whose name cannot be decrypted is left out of
+`collections` (its items keep the ID, with a null name).
+
+A hard step profile that admits `list_credentials` blocks only live browsing of a
+vault: any `store` other than `cognis` is rejected (`store_not_in_profile` in the
+agent loop, `tool_not_in_profile` from the tool router) and the vault is not read.
+It does not hide granted linked credentials from the default listing, which shows
+them like any granted credential. A hard profile without the tool rejects it with
+`tool_not_in_profile`.
+
+### Operators
+
+Operators (`credential_store_operators`, migration 232) are agents that link
+items of a connection without a per-item approval. They are managed only by the
+owner over REST (`GET/PUT/DELETE
+/api/v1/credential-stores/{id}/operators[/{agent_id}]`, or `operators` on create):
+no agent tool reaches the service. An operator must be one of the owner's own,
+non-system agents (`credential_store_operator_not_allowed` for a foreign, shared,
+system or missing agent, with one answer for each). The mode is `read`;
+`read_write` exists in the model and constraint but is refused
+(`credential_store_mode_not_supported`).
+
+A row counts only while its agent is still owned by the connection owner.
+Deleting a connection or an agent removes its operator rows; removing an operator
+keeps the links it made and their grants. A `request_credential` with `link` from
+an operator creates no notification and does not pause the turn: one transaction
+(lock order connection, credential, agent) re-checks the operator row, writes the
+link and the grant, and records an `audit_log` entry (`credential_link_operator`:
+agent, connection, credential ID, outcome; no values). The result has the
+approved-link shape plus `"approval": "operator"`. If the operator row is gone by
+then, the regular approval notification is created.
+
+### Linking from an agent
+
+`request_credential` accepts `link: {connection_id, item_id}`. Before a
+notification exists the controller checks that the connection is registered
+and owned by the session user, and that the item is in the current snapshot;
+any failure is a tool error and no notification is created. With a link:
+
+- `kind` is derived from the item type; an explicit conflicting `kind` is an
+  error. `label` defaults to the item name; `required_fields` is empty;
+  `scope` and `agent_id` are errors (the credential is `scope="user"` and the
+  grant goes to the requesting agent, which the controller records in the
+  payload as `origin_agent_id`; the approval owner grants to that agent and
+  never reads `agent_id` of a link request). `credential_id` must be canonical
+  (no leading or trailing whitespace, no control characters, no `.`, which
+  separates ID and field in a `$credential:` reference), so insert, grant and
+  reference use the same string;
+- the `credential_request` notification carries `link: {connection_id,
+  item_id, item_name, item_type, field_names}` for display and never a value,
+  and the UI offers only Approve and Deny;
+- approval goes through the same fenced resolution as any credential request
+  (`resolve_credential_notification`): the notification is claimed, then, outside
+  any transaction, the credential ID is checked as canonical, the item is read
+  from the source snapshot (this also checks ownership and that the item exists)
+  and the row and its metadata are built. One transaction then moves the
+  claim to resolved and, only if that matched, inserts the link row and grants
+  the requesting agent. A resolver that lost its claim, a deny, a replay and a
+  failed grant leave no link row and no grant; an existing credential ID, a
+  deleted item or a source failure is a rejected resolution that releases the
+  claim. Linking is idempotent: an active row for the same user and ID that is
+  linked to the same `connection_id` and `item_id` (same scope) is accepted, so
+  a retried approval still reaches the grant. Any other existing row stays
+  `credential_already_exists`. A typed value never overwrites a linked row
+  (`credential_externally_managed`);
+- the results of `list_credentials` with a vault `store` and of an approved link request contain
+  vault-controlled text (item names) and go through the same untrusted result
+  framing and output budget as routed tools. `list_credentials` of the default
+  `cognis` store is framed the same way whenever it returns a linked credential,
+  because an operator link's label and `origin`/`domain` metadata come from the
+  vault item without approval; a result of built-in credentials only stays
+  unframed.
+
+An item that already has a usable link is not linked again under another ID: the call
+returns `similar_credential_exists` with the existing one, unless `allow_similar` is
+set (see [spec 06](06-tool-system.md#stored-credentials-and-secrets)).
+
+Without `link`, the user types the value.
+
+## Security Model
+
+### Who sees what
+
+| Party | Can see | Never sees |
+|---|---|---|
+| The user | their connections, status, error codes, link counts and operators; the account credential's metadata | the account secrets after they are saved (the API never returns payload values) |
+| Any agent in the user's session | item metadata of the user's enabled connections through `list_credentials(store=...)`: names, types, field names, website origins, collection names, link state, its own `operator_mode` | values, collection keys, other users' connections, the account credential, whether a store exists for another user |
+| An agent with a granted link | the same, plus `$credential:<id>.<field>` refs that the controller resolves into the tool call it authorizes | the value in model context (tool output must not echo it) |
+| An operator agent | what any agent sees, and links items without approval | anything beyond `read`; it cannot change a connection, its operators or the vault |
+| Another user, or an administrator | nothing: unknown, foreign and disabled stores answer the same | |
+| The executor | a resolved value inside the one tool call it executes, like any credential | the vault; it never contacts it |
+
+The controller is the only component that holds vault keys and talks to the
+vault. The model only receives metadata and credential references.
+
+### User-only vault account
+
+`bitwarden_account` unlocks the owner's whole vault, so it is a user-only kind
+(`USER_ONLY_CREDENTIAL_KINDS`). Every path refuses an agent:
+
+- creation: `prepare_credential_write` requires `user_managed=True`, which only
+  `POST /api/v1/credentials` sets; `request_credential` does not offer the kind;
+- assignment: `update_credential_assignment`, `grant_credential_to_agent` and
+  `grant_credential_to_agent_definition` raise `CredentialGrantError`, and
+  `reject_user_only_credential_grants` rejects an `allowed_credentials` list that
+  names one on every agent write that carries permissions;
+- visibility: `list_credentials_for_agent` leaves it out;
+- use: `resolve_ref` refuses it with `credential_not_allowed` whatever the grant,
+  so no tool, skill program or MCP binding can read it. Only the connection
+  manager reads it, through `read_owner_credential`, for the connection's owner.
+
+### Operators are user-only
+
+Operators are written only by the connection owner's REST calls (and `operators`
+on create). No agent tool, including the `manage_*` tools, reaches
+`CredentialStoreService`, so an agent cannot make itself or another agent an
+operator. Only the owner's own non-system agents qualify, and the role is
+re-checked inside the linking transaction.
+
+### Trust boundary for vault text
+
+Item names, field names, collection names and website origins are written by the
+user or by whoever shares items with them. They reach the model only as
+untrusted tool output: `list_credentials(store=...)` and an approved or operator
+link result pass through `ToolRouter.present_controller_result`, the same
+framing and output budget as routed tools, with at most 200 items per listing.
+The default-store listing is framed the same way as soon as it holds a linked
+credential, because an operator link's label (by default the item name) and its
+`origin`/`domain` come from the vault without approval; a listing of built-in
+credentials only keeps its previous, unframed form. The approval card shows the
+item name as text.
+
+### Audit and logging
+
+Operator links write `audit_log` entries; every resolution is logged and counted
+by ID and outcome only. The vault records each resolve as a "Cipher Client
+Viewed" event of the controller's device. Client errors name the operation, the
+HTTP status or the exception class, never a value, a URL or a server response;
+connection status and API errors carry typed codes only.
+
+## Accepted Limits
+
+- A concurrent PostgreSQL update of an agent's permissions can leave an inert
+  `allowed_credentials` entry: the allowlist is a JSON document that the
+  user-only check reads without a lock that covers every writer. Such an entry
+  grants nothing, because `resolve_ref` refuses a user-only credential whatever
+  the allowlist says.
+- The per-connection build locks are kept for the lifetime of the process. Only
+  connection IDs that existed and were authorized get one, so the table stays
+  bounded by the user's connections.
+- The Bitwarden cloud servers are unverified: no test has run against a live
+  cloud account. Only `custom` is covered, by a contract test against Vaultwarden
+  1.38.0.
+- Reporting "Cipher Client Viewed" (event 1107) is best-effort: events can be
+  dropped when the queue is full or the vault is unreachable, and are never
+  retried.
+- Browsing and link planning refuse a copy that could not be re-verified;
+  resolving keeps serving it up to 24 h after its last successful verification,
+  and only on a replica that already holds it.
+- **Residual risk.** Item names and other vault metadata are text written by the
+  user or by whoever shares items. They reach the agent as framed, untrusted
+  content, but prompt injection through item names is not fully ruled out. A
+  hostile name can try to steer an agent that can link and use items; the user's
+  approval, the operator list and the credential grants are the controls that
+  limit what such an agent can reach.
 
 ## Credential Payloads
 
@@ -251,6 +614,8 @@ Recommended rules:
 - agent-scoped credentials should only override user-scoped records when
   explicitly allowed
 - list APIs should expose metadata only for credentials visible to the caller
+- user-only kinds (`bitwarden_account`) are never granted to an agent, whatever
+  `allowed_credentials` says
 
 Backward-compatible migrations may temporarily bridge `allowed_secrets` to
 `allowed_credentials`, but the target model should be credential-based.
@@ -507,7 +872,8 @@ Required capability fields:
   + jittered key-cadence humanization for `browser_click`/`browser_fill`/
   `browser_type`
 - `browser.fingerprint_hardening` — AudioContext noise, Battery API stub,
-  viewport jitter init scripts
+  viewport jitter init scripts; `playwright` runtime only. Patchright never
+  installs them and reports `false`, because a page can detect the overrides
 - supported browser engines
 - headless support
 - headed support
@@ -1103,6 +1469,7 @@ Likely API additions:
 - `GET /api/v1/credentials`
 - `POST /api/v1/credentials`
 - `DELETE /api/v1/credentials/{id}`
+- `/api/v1/credential-stores` for vault connections and their operators
 
 Existing notification/question APIs should be extended to support auth request
 payloads for both `request_credential` and `request_auth_challenge`

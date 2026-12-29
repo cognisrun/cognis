@@ -4,6 +4,7 @@ import type {
   ChatRealtimeFrame,
   ChatSnapshot,
   ChatSyncResponse,
+  MessageTimelineItem,
   QueueMessage,
   QueueMutationResponse,
   SendMessageV2Response,
@@ -51,8 +52,21 @@ export type PrepareTimelineMembership = (
   after: readonly TimelineItem[],
 ) => (() => void) | void;
 
+/** The streamed row follows the transcript until the saved answer of the same turn and cycle is in it. */
+function withStreamingRow(items: TimelineItem[], row: MessageTimelineItem | null): TimelineItem[] {
+  if (!row) return items;
+  const saved = items.some((item) => item.kind === 'message' && item.role === 'assistant'
+    && item.turn_id === row.turn_id && (item.turn_cycle_index ?? 0) === (row.turn_cycle_index ?? 0));
+  return saved ? items : [...items, row];
+}
+
 export class ChatV2Store {
   private _state: ChatV2ClientState = $state.raw(emptyChatV2State());
+  /**
+   * Text a stream without live frames (a side thread's answer) is writing now. It is not canonical
+   * history: it is never persisted and leaves once the saved message is synced.
+   */
+  private streamingRow: MessageTimelineItem | null = $state.raw(null);
   private mutationRevision = 0;
   private canonicalRevision = 0;
   private membershipViews = new Set<PrepareTimelineMembership>();
@@ -64,7 +78,7 @@ export class ChatV2Store {
     return () => { this.membershipViews.delete(prepare); };
   }
 
-  readonly visibleItems: TimelineItem[] = $derived(visibleTimelineItems(this._state));
+  readonly visibleItems: TimelineItem[] = $derived(withStreamingRow(visibleTimelineItems(this._state), this.streamingRow));
   readonly visibleQueue = $derived(visibleQueueMessages(this._state));
   readonly cycleStates: TurnCycleState[] = $derived(this._state.cycleStates);
 
@@ -241,7 +255,18 @@ export class ChatV2Store {
   }
 
   reset(): void {
+    this.streamingRow = null;
     this.replaceState(emptyChatV2State(), true, true);
+  }
+
+  /** Show (or with null, drop) the text being streamed as the transcript's last row. */
+  setStreamingRow(row: MessageTimelineItem | null): void {
+    if (row === this.streamingRow) return;
+    this.transition(this._state, row, false, false);
+  }
+
+  get streaming(): MessageTimelineItem | null {
+    return this.streamingRow;
   }
 
   /**
@@ -318,10 +343,14 @@ export class ChatV2Store {
 
   private replaceState(state: ChatV2ClientState, canonical = false, replacesLineage = false): void {
     if (state === this._state) return;
+    this.transition(state, this.streamingRow, canonical, replacesLineage);
+  }
+
+  private transition(state: ChatV2ClientState, row: MessageTimelineItem | null, canonical: boolean, replacesLineage: boolean): void {
     const commits: Array<{ view: PrepareTimelineMembership; commit: () => void }> = [];
     if (this.membershipViews.size) {
-      const before = visibleTimelineItems(this._state);
-      const after = visibleTimelineItems(state);
+      const before = withStreamingRow(visibleTimelineItems(this._state), this.streamingRow);
+      const after = withStreamingRow(visibleTimelineItems(state), row);
       if (replacesLineage || before.length !== after.length || before.some((item, i) => item.id !== after[i]?.id)) {
         for (const view of this.membershipViews) {
           const commit = view(before, after);
@@ -330,6 +359,7 @@ export class ChatV2Store {
       }
     }
     this._state = state;
+    this.streamingRow = row;
     this.mutationRevision += 1;
     if (canonical) this.canonicalRevision += 1;
     for (const { view, commit } of commits) {

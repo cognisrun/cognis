@@ -38,6 +38,8 @@ export interface WorkspaceWindowInput {
   /** A document that asks for the full width (`canvas: wide` or a dashboard); reported by the document on load. */
   wideContent?: boolean;
   ephemeral?: boolean;
+  /** A chat that is its agent's main chat: the dock shows it as the agent, whatever else it knows about the agent. */
+  mainChat?: boolean;
 }
 
 /** `default`: the window keeps the width of its text column; `user`: the user resized it and it keeps its size. */
@@ -76,7 +78,10 @@ export interface WorkspaceInteraction {
 
 export interface WorkspaceInteractionPreview {
   rect: WorkspaceRect;
+  /** The snap the move would end in now; the pointer has pushed past the edge or dwelled at it. */
   snapTarget: WorkspaceSnapTarget | null;
+  /** While the pointer rests at an edge without the snap met: ms until the dwell completes. */
+  snapPendingMs: number | null;
 }
 
 interface GeometryInteraction {
@@ -91,6 +96,8 @@ interface GeometryInteraction {
   titleOffsetY: number;
   detached: boolean;
   lastPointer: { x: number; y: number } | null;
+  /** Since when the pointer has rested in the edge zone of `target`. */
+  dwell: { target: WorkspaceSnapTarget; since: number } | null;
   preview: WorkspaceInteractionPreview | null;
 }
 
@@ -107,22 +114,45 @@ interface PersistedWorkspaceState {
 
 export type WorkspaceOpenResult =
   | { status: 'opened' | 'focused'; key: string }
-  | { status: 'capped'; limit: number; scope?: 'visible' | 'retained' | 'pinned-agents' }
   | { status: 'failed'; reason: string };
-export type WorkspaceRestoreResult =
-  | { status: 'restored'; key: string }
-  | { status: 'capped'; limit: number };
+export type WorkspaceRestoreResult = { status: 'restored'; key: string };
 export type WorkspaceSwitcherPlacement = 'before' | 'after';
 export type WorkspaceDashboardActionResult =
   | { status: 'minimized'; count: number }
   | { status: 'empty'; count: 0 }
-  | { status: 'restored'; count: number; capped: boolean; limit: number }
+  | { status: 'restored'; count: number }
   | { status: 'inactive'; count: 0 };
 
 const MIN_WIDTH = 360;
 const MIN_HEIGHT = 320;
-export const MAX_RETAINED_WORKSPACE_WINDOWS = 10;
+/**
+ * The windows a workspace keeps, minimized ones included. They cost nothing while minimized (their body is not
+ * mounted), so this is only a bound on the saved set: the least recently used minimized window leaves when it is full.
+ * Keep it equal to `MAX_DOCK_OPEN_ITEMS` in cognis/api/models.py, the shared list's cap.
+ */
+export const MAX_RETAINED_WORKSPACE_WINDOWS = 30;
+
+/**
+ * How many windows a screen shows at once. More only cost rendering, so it follows the width (about one window per
+ * 220 px, 3 to 8): 6 on an iPad at 1366 px. Minimized windows do not count.
+ */
+export function visibleWindowLimit(width: number): number {
+  return Math.max(3, Math.min(8, Math.floor(width / 220)));
+}
+
+/**
+ * How a page claims its place in the open set (the phone's dock bar): nothing is added once the navigation that asked
+ * is superseded, and a full set makes room in the same step that adds it, never before.
+ */
+export interface WorkspaceAdmission {
+  current(): boolean;
+  /** The key of the window that makes room, chosen among `windows` when the add commits; null adds nothing. */
+  makeRoom(windows: readonly WorkspaceWindowState[]): string | null;
+}
 export const WORKSPACE_SNAP_THRESHOLD = 28;
+/** A move snaps when the pointer (not the window edge) is within this many px of the edge and rests there, or pushes past it. */
+export const WORKSPACE_SNAP_EDGE = 8;
+export const WORKSPACE_SNAP_DWELL_MS = 250;
 export const WORKSPACE_DOCK_GAP = 12;
 
 export function workspaceSafeRectFromContent(
@@ -170,6 +200,11 @@ export function workspaceSafeRectAboveDock(
   };
 }
 
+/** A project dashboard keeps its open items apart from the main dashboard's. */
+export function projectWorkspaceStorageKey(userEmail: string, projectId: string): string {
+  return `cognis-project-workspace:${encodeURIComponent(userEmail)}:${encodeURIComponent(projectId)}`;
+}
+
 export function dashboardWorkspaceStorageKey(userEmail: string | null | undefined): string {
   return `cognis.dashboard.workspace.v1:${encodeURIComponent(userEmail?.trim().toLowerCase() || 'anonymous')}`;
 }
@@ -180,24 +215,25 @@ export function workspaceDeviceClass(width: number, coarsePointer: boolean): Wor
   return 'desktop';
 }
 
-export function workspaceCapacity(device: WorkspaceDeviceClass): number {
-  return device === 'desktop' ? 5 : device === 'tablet' ? 2 : 1;
-}
+/** Geometry validated against no particular screen: nothing is clamped. */
+const UNBOUNDED_RECT: WorkspaceSafeRect = { x: 0, y: 0, width: Number.MAX_SAFE_INTEGER, height: Number.MAX_SAFE_INTEGER };
 
 /**
- * The snap a move ends in. Maximize needs a deliberate move up into the top zone (`movedUp`), so a sideways drag
- * of a window that sits at the top never maximizes it.
+ * The edge zone the pointer is in. It snaps at once when it has reached the edge itself (`pushed`) and otherwise
+ * after resting in the zone for `WORKSPACE_SNAP_DWELL_MS`. Maximize needs a deliberate move up into the top zone
+ * (`movedUp`), so a sideways drag of a window that sits at the top never maximizes it.
  */
-export function workspaceSnapTarget(
+export function workspaceSnapZone(
   clientX: number,
   clientY: number,
   safe: WorkspaceSafeRect,
-  threshold = WORKSPACE_SNAP_THRESHOLD,
   movedUp = true,
-): WorkspaceSnapTarget | null {
-  if (movedUp && clientY <= safe.y + threshold) return 'maximize';
-  if (clientX <= safe.x + threshold) return 'left';
-  if (clientX >= safe.x + safe.width - threshold) return 'right';
+): { target: WorkspaceSnapTarget; pushed: boolean } | null {
+  const edge = WORKSPACE_SNAP_EDGE;
+  const right = safe.x + safe.width;
+  if (movedUp && clientY <= safe.y + edge) return { target: 'maximize', pushed: clientY <= safe.y };
+  if (clientX <= safe.x + edge) return { target: 'left', pushed: clientX <= safe.x };
+  if (clientX >= right - edge) return { target: 'right', pushed: clientX >= right };
   return null;
 }
 
@@ -541,6 +577,9 @@ function persistedWindow(
     // A document window's own panels: Details and Contents reopen as the reader left them.
     ...(item.sidebarOpen === true ? { sidebarOpen: true } : {}),
     ...(item.contentsOpen === true ? { contentsOpen: true } : {}),
+    ...(item.mainChat === true ? { mainChat: true } : {}),
+    // Kept so that a window left minimized, whose document is not mounted to report it, stays its app's.
+    ...(optionalString(item.appConfigurationId) ? { appConfigurationId: optionalString(item.appConfigurationId) } : {}),
     minimized: item.minimized === true,
     zOrder: typeof item.zOrder === 'number' && Number.isFinite(item.zOrder)
       ? Math.max(1, Math.round(item.zOrder))
@@ -563,7 +602,6 @@ export function serializeWorkspaceWindows(
       ...workspaceWindowAtRest(window),
       // Fetched with the document on mount; not a persisted preference.
       icon: undefined,
-      appConfigurationId: undefined,
       wideContent: undefined,
       refreshToken: 0,
       focusRevision: 1,
@@ -616,16 +654,27 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
   private readonly interactions = new Map<WorkspaceInteraction, GeometryInteraction>();
   private reconcilingSafeRect = false;
   private membership: {
-    open(input: WorkspaceWindowInput): Promise<WorkspaceOpenResult>;
+    open(input: WorkspaceWindowInput, admission?: WorkspaceAdmission): Promise<WorkspaceOpenResult>;
     close(key: string): Promise<void>;
     resolve(key: string, conversationId: string): Promise<void>;
+    adopt(input: WorkspaceWindowInput): Promise<void>;
   } | null = null;
   setMembershipActions(actions: WorkspaceManager['membership']): void { this.membership = actions; }
-  async requestOpen(input: WorkspaceWindowInput): Promise<WorkspaceOpenResult> {
+  async requestOpen(input: WorkspaceWindowInput, admission?: WorkspaceAdmission): Promise<WorkspaceOpenResult> {
     if (this.membership && (input.kind === 'conversation' || input.kind === 'agent')) {
-      return this.membership.open(input);
+      return this.membership.open(input, admission);
     }
-    return this.open(input);
+    return this.open(input, admission);
+  }
+  private readonly closedListeners = new Set<(window: WorkspaceWindowState) => void>();
+  /** Calls `listener` for every window that leaves the open set, until the returned stop. */
+  whenClosed(listener: (window: WorkspaceWindowState) => void): () => void {
+    this.closedListeners.add(listener);
+    return () => { this.closedListeners.delete(listener); };
+  }
+  private notifyClosed(window: WorkspaceWindowState): void {
+    this.onClosed?.(window);
+    for (const listener of [...this.closedListeners]) listener(window);
   }
   private readonly store = writable<WorkspaceWindowState[]>([]);
   // This is intentionally session-only. Any explicit window action clears it so the
@@ -634,6 +683,10 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
   private contentWidths: WorkspaceContentWidths = DEFAULT_WORKSPACE_CONTENT_WIDTHS;
   // The width each window's shown side panels take, as last reported by its content; session-only.
   private readonly panelWidths = new Map<string, number>();
+  // When each window last came to the front or arrived. A window another surface adds can carry any z-order, so the
+  // least recently used one is read from here, not from `zOrder`.
+  private readonly usedAt = new Map<string, number>();
+  private useClock = 0;
 
   constructor(
     private device: WorkspaceDeviceClass,
@@ -645,6 +698,16 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
     ) => void,
   ) {
     this.store.subscribe((windows) => {
+      const front = activeWorkspaceWindowKey(windows);
+      // Windows that arrive together (a restored workspace) were last used in the order they are stacked.
+      for (const window of windows.filter((item) => !this.usedAt.has(item.key)).sort((a, b) => a.zOrder - b.zOrder)) {
+        this.usedAt.set(window.key, ++this.useClock);
+      }
+      if (front) this.usedAt.set(front, ++this.useClock);
+      if (this.usedAt.size > windows.length) {
+        const keys = new Set(windows.map((window) => window.key));
+        for (const key of [...this.usedAt.keys()]) if (!keys.has(key)) this.usedAt.delete(key);
+      }
       for (const [token, session] of this.interactions) {
         const current = windows.find((window) => window.key === token.key);
         if (!current || current.minimized || current.kind !== session.expected.kind
@@ -694,6 +757,47 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
     return { ...this.safeRect };
   }
 
+  get deviceClass(): WorkspaceDeviceClass {
+    return this.device;
+  }
+
+  /**
+   * An item another device opened joins this workspace minimized: it covers nothing here, and showing it opens it where a
+   * window opening now would go. A full workspace takes nothing; the shared list has already let one go to make room.
+   */
+  async adopt(input: WorkspaceWindowInput): Promise<void> {
+    if (this.membership && (input.kind === 'conversation' || input.kind === 'agent')) return this.membership.adopt(input);
+    const current = get(this.store);
+    const key = workspaceKey(input.kind, input.entityId);
+    const existing = current.find((window) => window.key === key);
+    if (existing) {
+      if ((input.mainChat && !existing.mainChat) || (input.agentId && !existing.agentId)) {
+        this.updateMetadata(key, { mainChat: existing.mainChat || input.mainChat, agentId: existing.agentId ?? input.agentId ?? null });
+      }
+      return;
+    }
+    if (current.length >= MAX_RETAINED_WORKSPACE_WINDOWS) return;
+    // Placed among the windows that are not shown: the ones on screen keep their places.
+    const placed = this.withPlaced(
+      current.filter((window) => window.minimized), input, current.length + 1,
+      Math.max(0, ...current.map((window) => window.switcherOrder)) + 1,
+    ).find((window) => window.key === key)!;
+    this.store.set([...current, { ...placed, minimized: true }]);
+  }
+
+  /**
+   * A phone shows its open items by recency, the same on every device: `keys` most recent first. The z-order is all a
+   * phone has of a layout, so it follows; the windows not named keep their order below.
+   */
+  orderByRecency(keys: readonly string[]): void {
+    const current = get(this.store);
+    const named = keys.filter((key) => current.some((window) => window.key === key));
+    const rest = current.filter((window) => !named.includes(window.key)).sort((a, b) => a.zOrder - b.zOrder).map((window) => window.key);
+    const order = new Map([...rest, ...[...named].reverse()].map((key, index) => [key, index + 1]));
+    if (current.every((window) => window.zOrder === order.get(window.key))) return;
+    this.store.set(current.map((window) => ({ ...window, zOrder: order.get(window.key) ?? window.zOrder })));
+  }
+
   beginInteraction(
     key: string, kind: 'move' | 'resize', pointerX: number, pointerY: number,
   ): WorkspaceInteraction | null {
@@ -710,6 +814,7 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
       titleOffsetY: Math.max(0, pointerY - window.rect.y),
       detached: window.restoreRect === null,
       lastPointer: null,
+      dwell: null,
       preview: null,
     });
     return token;
@@ -745,13 +850,18 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
       : { ...session.origin, width: session.origin.width + dx, height: session.origin.height + dy },
     this.safeRect);
     session.lastPointer = { x: pointerX, y: pointerY };
+    const zone = session.kind === 'move'
+      ? workspaceSnapZone(pointerX, pointerY, this.safeRect, pointerY < session.initialY)
+      : null;
+    const now = Date.now();
+    if (!zone) session.dwell = null;
+    else if (session.dwell?.target !== zone.target) session.dwell = { target: zone.target, since: now };
+    const remaining = zone && session.dwell ? WORKSPACE_SNAP_DWELL_MS - (now - session.dwell.since) : 0;
+    const met = zone !== null && (zone.pushed || remaining <= 0);
     session.preview = {
       rect,
-      snapTarget: session.kind === 'move'
-        ? workspaceSnapTarget(
-          pointerX, pointerY, this.safeRect, WORKSPACE_SNAP_THRESHOLD, pointerY < session.initialY,
-        )
-        : null,
+      snapTarget: met ? zone.target : null,
+      snapPendingMs: zone && !met ? remaining : null,
     };
     return session.preview;
   }
@@ -807,20 +917,7 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
 
   hydrate(serialized: string | null): void {
     this.clearDashboardSnapshot();
-    const visibleLimit = workspaceCapacity(this.device);
-    const parsed = parseWorkspaceWindows(serialized, this.safeRect);
-    const retainedVisibleKeys = new Set(
-      parsed
-        .filter((window) => !window.minimized)
-        .sort((left, right) => right.zOrder - left.zOrder)
-        .slice(0, visibleLimit)
-        .map((window) => window.key),
-    );
-    const windows = parsed.map((window) => (
-      !window.minimized && !retainedVisibleKeys.has(window.key)
-        ? { ...window, minimized: true }
-        : window
-    ));
+    const windows = parseWorkspaceWindows(serialized, this.laysOut ? this.safeRect : UNBOUNDED_RECT);
     this.store.set(windows);
     for (const window of windows) {
       if (!window.minimized) this.onVisibilityChanged?.(window, true);
@@ -829,25 +926,29 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
 
   /**
    * Replaces the windows with a projection of them. Windows named in `place` are new to this workspace: they
-   * are placed like any opening window, in order, beside the others.
+   * are placed like any opening window, in order, beside the others. One that arrives minimized (an item another
+   * device opened) gets its place for when it is shown, and stays minimized.
    */
   replaceProjection(windows: WorkspaceWindowState[], place: ReadonlySet<string> = new Set()): void {
     const previous = get(this.store);
     const clamped = cloneWindows(windows).map((window) => ({
-      ...window, rect: clampWorkspaceRect(window.rect, this.safeRect),
+      ...window, rect: this.laysOut ? clampWorkspaceRect(window.rect, this.safeRect) : window.rect,
     }));
     let placed = clamped.filter((window) => !place.has(window.key));
     for (const window of clamped.filter((item) => place.has(item.key))) {
-      placed = this.withPlaced(placed, window, window.zOrder, window.switcherOrder);
+      if (!window.minimized) {
+        placed = this.withPlaced(placed, window, window.zOrder, window.switcherOrder);
+        continue;
+      }
+      // Placed among the windows that are not shown, so the ones on screen keep their places.
+      const arrived = this.withPlaced(placed.filter((item) => item.minimized), window, window.zOrder, window.switcherOrder)
+        .find((item) => item.key === window.key)!;
+      placed = [...placed, { ...arrived, minimized: true }];
     }
     const byKey = new Map(placed.map((window) => [window.key, window]));
     const next = clamped.map((window) => byKey.get(window.key)!);
-    const visible = new Set(next.filter((window) => !window.minimized)
-      .sort((a, b) => b.zOrder - a.zOrder).slice(0, workspaceCapacity(this.device))
-      .map((window) => window.key));
-    for (const window of next) if (!visible.has(window.key)) window.minimized = true;
     for (const window of previous) {
-      if (!next.some((item) => item.key === window.key)) this.onClosed?.(window);
+      if (!next.some((item) => item.key === window.key)) this.notifyClosed(window);
       if (!window.minimized && !next.some((item) => item.key === window.key && !item.minimized)) {
         this.onVisibilityChanged?.(window, false);
       }
@@ -866,9 +967,18 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
 
   setDevice(device: WorkspaceDeviceClass): void {
     if (device === this.device) return;
+    const laidOut = this.laysOut;
     this.device = device;
-    this.reclamp();
-    this.enforceVisibleCapacity();
+    // Leaving a phone, the windows still have the geometry a larger screen saved: the next safe area fits them.
+    if (laidOut && this.laysOut) this.reclamp();
+  }
+
+  /**
+   * A phone lays out no windows. It keeps each window's geometry as a larger screen saved it, so what it persists
+   * (the open set and its order) never carries a size made for the phone over the desktop's or tablet's.
+   */
+  private get laysOut(): boolean {
+    return this.device !== 'phone';
   }
 
   /**
@@ -878,7 +988,7 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
   setContentWidths(widths: WorkspaceContentWidths): void {
     const previous = this.contentWidths;
     this.contentWidths = { ...widths };
-    if (sameWidths(previous, widths)) return;
+    if (sameWidths(previous, widths) || !this.laysOut) return;
     this.store.update((windows) => windows.map((window) => (
       window.sizing === 'default' ? this.reflow(window, this.safeRect) : window
     )));
@@ -1000,6 +1110,8 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
     opening: Pick<WorkspaceWindowInput, 'kind' | 'wideContent'>,
   ): { rect: WorkspaceRect; windows: WorkspaceWindowState[] } {
     const next = cloneWindows([...windows]);
+    // A phone places only the window that opens; the others keep the geometry a larger screen gave them.
+    if (!this.laysOut) return { rect: workspacePlacement(this.safeRect, [], workspaceContentWidth(opening, this.contentWidths, this.safeRect)).rect, windows: next };
     const visible = next.filter((window) => !window.minimized).sort((left, right) => left.zOrder - right.zOrder);
     if (this.device === 'tablet') {
       if (visible.length !== 1) return { rect: { ...this.safeRect }, windows: next };
@@ -1061,33 +1173,41 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
     }
   }
 
-  open(input: WorkspaceWindowInput): WorkspaceOpenResult {
+  open(input: WorkspaceWindowInput, admission?: WorkspaceAdmission): WorkspaceOpenResult {
     if (this.membership && (input.kind === 'conversation' || input.kind === 'agent')) {
       throw new Error('Retained membership requires awaiting requestOpen');
     }
+    if (admission && !admission.current()) return { status: 'failed', reason: 'superseded' };
     this.clearDashboardSnapshot();
     const key = workspaceKey(input.kind, input.entityId);
-    const current = get(this.store);
+    let current = get(this.store);
     const existing = current.find((window) => window.key === key);
     if (existing) {
       if (existing.minimized) {
-        const result = this.restore(key);
-        if (result.status === 'capped') return result;
+        this.restore(key);
       } else {
         this.focus(key);
       }
       return { status: 'focused', key };
     }
-    const visibleLimit = workspaceCapacity(this.device);
-    const visibleCount = current.filter((window) => !window.minimized).length;
-    if (visibleCount >= visibleLimit) return { status: 'capped', limit: visibleLimit };
+    let evicted: WorkspaceWindowState | undefined;
     if (current.length >= MAX_RETAINED_WORKSPACE_WINDOWS) {
-      return { status: 'capped', limit: MAX_RETAINED_WORKSPACE_WINDOWS };
+      // The least recently used minimized window leaves because this one comes in; an admission may choose another.
+      // Kept chats leave through their owner, so only this manager's own windows can make room here. A window whose
+      // content guards its close (unsaved changes) is never dropped unasked. With nothing to drop, this one is added anyway.
+      const own = this.membership
+        ? current.filter((window) => window.kind !== 'conversation' && window.kind !== 'agent') : current;
+      const room = admission?.makeRoom(own) ?? null;
+      evicted = current.find((window) => window.key === room && this.closeGuards.get(window.key)?.() !== false)
+        ?? own.filter((window) => window.minimized && !this.closeGuards.has(window.key))
+          .sort((a, b) => this.lastUse(a) - this.lastUse(b))[0];
+      if (evicted) current = current.filter((window) => window !== evicted);
     }
 
     this.store.set(this.withPlaced(
       current, input, current.length + 1, Math.max(0, ...current.map((window) => window.switcherOrder)) + 1,
     ));
+    if (evicted) this.notifyClosed(evicted);
     return { status: 'opened', key };
   }
 
@@ -1137,7 +1257,7 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
     this.clearDashboardSnapshot();
     const closed = get(this.store).find((window) => window.key === key);
     this.store.update((windows) => windows.filter((window) => window.key !== key));
-    if (closed) this.onClosed?.(closed);
+    if (closed) this.notifyClosed(closed);
   }
 
   /** Library-confirmed revision transitions replace identity without duplicating a revision window. */
@@ -1168,6 +1288,42 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
     if (minimized && !minimized.minimized) this.onVisibilityChanged?.(minimized, false);
   }
 
+  private limiting = false;
+
+  private lastUse(window: WorkspaceWindowState): number {
+    return this.usedAt.get(window.key) ?? 0;
+  }
+
+  /** Every window, the most recently used first and the minimized ones after the shown ones. */
+  recentWindows(): WorkspaceWindowState[] {
+    return [...get(this.store)].sort((a, b) => Number(a.minimized) - Number(b.minimized) || this.lastUse(b) - this.lastUse(a));
+  }
+
+  /**
+   * Keeps at most `limit` windows shown: the least recently used shown windows beyond it are minimized, never the one
+   * in front and never one that holds unsent work (asked just before). A change made during a pass starts the next call.
+   */
+  async limitVisible(limit: number, holdsUnsentWork: (window: WorkspaceWindowState) => Promise<boolean>): Promise<void> {
+    if (!this.laysOut || this.limiting) return;
+    this.limiting = true;
+    try {
+      for (;;) {
+        const shown = get(this.store).filter((window) => !window.minimized && !window.ephemeral);
+        if (shown.length <= limit) return;
+        const front = this.focusedTopVisibleKey();
+        let picked: WorkspaceWindowState | undefined;
+        for (const candidate of shown.filter((window) => window.key !== front).sort((a, b) => this.lastUse(a) - this.lastUse(b))) {
+          if (!await holdsUnsentWork(candidate)) { picked = candidate; break; }
+        }
+        if (!picked) return;
+        const live = get(this.store).find((window) => window.key === picked!.key);
+        if (live && !live.minimized) this.minimize(live.key);
+      }
+    } finally {
+      this.limiting = false;
+    }
+  }
+
   restore(key: string): WorkspaceRestoreResult {
     this.clearDashboardSnapshot();
     const restored = get(this.store).find((window) => window.key === key);
@@ -1176,9 +1332,6 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
       this.focus(key);
       return { status: 'restored', key };
     }
-    const limit = workspaceCapacity(this.device);
-    const visibleCount = get(this.store).filter((window) => !window.minimized).length;
-    if (visibleCount >= limit) return { status: 'capped', limit };
     this.store.update((windows) => raiseWorkspaceWindows(
       windows.map((window) => (
         window.key === key ? { ...window, minimized: false } : window
@@ -1250,7 +1403,7 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
     key: string,
     metadata: {
       title?: string; status?: string | null; agentId?: string | null; icon?: DeliverableIcon | null;
-      appConfigurationId?: string | null; sidebarOpen?: boolean; contentsOpen?: boolean;
+      appConfigurationId?: string | null; sidebarOpen?: boolean; contentsOpen?: boolean; mainChat?: boolean;
     },
   ): void {
     this.store.update((windows) => windows.map((window) => (
@@ -1330,10 +1483,9 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
         (left.key === snapshot.focusedKey ? -1 : right.key === snapshot.focusedKey ? 1 : 0)
         || right.zOrder - left.zOrder
       ));
-    const restore = candidates.slice(0, workspaceCapacity(this.device));
-    if (restore.length === 0) return { status: 'inactive', count: 0 };
-    const restoredKeys = new Set(restore.map((window) => window.key));
-    const focusedKey = restoredKeys.has(snapshot.focusedKey ?? '') ? snapshot.focusedKey : restore[0].key;
+    if (candidates.length === 0) return { status: 'inactive', count: 0 };
+    const restoredKeys = new Set(candidates.map((window) => window.key));
+    const focusedKey = restoredKeys.has(snapshot.focusedKey ?? '') ? snapshot.focusedKey : candidates[0].key;
     this.store.set(raiseWorkspaceWindows(
       current.map((window) => (
         restoredKeys.has(window.key) ? { ...window, minimized: false } : window
@@ -1341,13 +1493,8 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
       focusedKey!,
       true,
     ));
-    for (const window of restore) this.onVisibilityChanged?.(window, true);
-    return {
-      status: 'restored',
-      count: restore.length,
-      capped: restore.length < candidates.length,
-      limit: workspaceCapacity(this.device),
-    };
+    for (const window of candidates) this.onVisibilityChanged?.(window, true);
+    return { status: 'restored', count: candidates.length };
   }
 
   private clearDashboardSnapshot(): void {
@@ -1362,18 +1509,5 @@ export class WorkspaceManager implements Readable<WorkspaceWindowState[]> {
         ? clampWorkspaceRect(window.restoreRect, this.safeRect)
         : null,
     })));
-  }
-
-  private enforceVisibleCapacity(): void {
-    const limit = workspaceCapacity(this.device);
-    const visible = get(this.store)
-      .filter((window) => !window.minimized)
-      .sort((left, right) => right.zOrder - left.zOrder);
-    const minimizedKeys = new Set(visible.slice(limit).map((window) => window.key));
-    if (minimizedKeys.size === 0) return;
-    this.store.update((windows) => windows.map((window) => (
-      minimizedKeys.has(window.key) ? { ...window, minimized: true } : window
-    )));
-    for (const window of visible.slice(limit)) this.onVisibilityChanged?.(window, false);
   }
 }

@@ -46,6 +46,10 @@
     onQueueChange,
     onInitialLoaded,
     autoBackfill = undefined,
+    searchOpen = $bindable(false),
+    serverSearch = undefined,
+    onHandoffConversation = undefined,
+    onProviderSwitchResponse = undefined,
     api = chatV2Api,
     realtime = wsClient
   } = $props<{
@@ -78,6 +82,11 @@
     onQueueChange?: ((queue: QueueMessage[]) => void) | undefined;
     onInitialLoaded?: (() => void | Promise<void>) | undefined;
     autoBackfill?: boolean | undefined;
+    searchOpen?: boolean;
+    /** Find in chat also searches the conversation's whole history. */
+    serverSearch?: ((query: string) => Promise<{ matches: import('$lib/types/api').ConversationFlatSearchMatch[] }>) | undefined;
+    onHandoffConversation?: ((item: import('$lib/chat-v2/types').HandoffTimelineItem) => void) | undefined;
+    onProviderSwitchResponse?: ((response: import('$lib/chat-v2/types').CommandV2Response) => Promise<void>) | undefined;
     api?: Pick<ChatV2ApiClient, 'snapshot' | 'sync' | 'timeline'>;
     realtime?: TimelineRealtime;
   }>();
@@ -103,6 +112,13 @@
   /** Open find in this timeline; closing it returns focus to `opener`. */
   export function openSearch(opener?: HTMLElement): Promise<HTMLInputElement | null> {
     return surface?.openFind(opener) ?? Promise.resolve(null);
+  }
+  export function closeSearch(): void {
+    surface?.closeSearch();
+  }
+  /** Load and show a commented source that is outside the loaded rows. */
+  export function revealCommentSource(source: import('$lib/feedback/types').FeedbackSourceRef): Promise<boolean> {
+    return surface?.revealCommentSource(source) ?? Promise.resolve(false);
   }
 
   let timeline = $state.raw<TimelineController | null>(null);
@@ -508,6 +524,10 @@
     bind:this={surface}
     bind:userScrolledUp
     bind:positionSettled={initialPositionSettled}
+    bind:searchOpen
+    {serverSearch}
+    {onHandoffConversation}
+    {onProviderSwitchResponse}
     {store}
     timeline={() => timeline}
     {items}
@@ -523,7 +543,7 @@
     {error}
     live={!hasEditableComposer && showLiveIndicator && live}
     liveLabel={activityStatus === 'evaluating' ? 'Evaluator is reviewing…' : 'Turn running'}
-    searchPlaceholder="Search loaded subsession history"
+    searchPlaceholder={scope.kind === 'conversation' ? undefined : 'Search loaded subsession history'}
     followPausedLabel="Resume live follow"
     testId="scoped-timeline-viewport"
     class={`relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-2.5 py-1.5 sm:p-4 ${items.length > 0 && !initialPositionSettled && !error ? 'invisible' : ''}`}

@@ -50,15 +50,25 @@ from cognis.core.agent_loop import (
     ToolOutputChunkCallback,
     ToolResultCallback,
 )
-from cognis.core.agent_profiles import resolve_agent_profile
+from cognis.core.agent_profiles import ResolvedAgentProfile, resolve_agent_profile
 from cognis.core.canonical_history import CanonicalHistoryUnavailable, read_complete_history
 from cognis.core.chat_modes import ResolvedChatMode, call_is_read_only
 from cognis.core.events import Event, EventBus, EventType
 from cognis.core.executor_recovery import ExecutorRecoveryTimeout
 from cognis.core.followups import FollowUpMetadata, FollowUpPolicy
 from cognis.core.gate_conditions import evaluate_gate_conditions_detailed
+from cognis.core.gate_drafts import (
+    GateDraftError,
+    approved_draft_output,
+    gate_draft_payload,
+    stored_gate_draft,
+)
 from cognis.core.harness_guards import SameTurnToolCallLedger
 from cognis.core.immutable_prefix import PREFIX_EVENT_TYPES, PREFIX_SOURCE_ORDER
+from cognis.core.initial_profile_selection import (
+    DOCUMENT_TASK_SOURCES,
+    classify_initial_profile,
+)
 from cognis.core.program_guidance import PYTHON_EXECUTE_TOOL_NAME
 from cognis.core.project_runtime import build_project_context_message
 from cognis.core.runtime import ResolvedStepRuntime, TransientExecutorUnavailable
@@ -81,8 +91,10 @@ from cognis.core.task_followups import blocked_pause_outcome_key
 from cognis.core.task_recovery_errors import TaskRecoveryBlocked
 from cognis.core.task_tool_recovery import RecoveredTaskTools
 from cognis.core.tool_result_settlement import raw_output_digest
+from cognis.core.tool_step_text import tool_completed, tool_failed
 from cognis.core.turn_timing import turn_stage
 from cognis.core.untrusted_content import strip_tool_result_framing
+from cognis.core.work_authorization import stage_preauthorization
 from cognis.core.workflow_attachments import project_workflow_attachments
 from cognis.core.workflow_prompt import render_context_comment
 from cognis.core.workflow_registry import WorkflowRegistry, validate_gate_action
@@ -98,9 +110,16 @@ from cognis.core.workflow_rendering import (
     has_template_syntax,
     normalize_deterministic_output,
 )
+from cognis.core.workflow_waits import (
+    WATCH_PAUSE_TYPE,
+    wait_generation,
+    wait_record,
+    wait_timestamp,
+    watch_pause_payload,
+)
 from cognis.data_sql import SQL_USER_ERROR, user_error_text
 from cognis.logging import get_logger
-from cognis.models.agent import AgentDefinition
+from cognis.models.agent import AgentDefinition, auto_profile_selection_settings
 from cognis.models.artifact import AttachmentRef
 from cognis.models.deliverable import Deliverable, DeliverableStatus
 from cognis.models.session import SessionEvent, with_session_events_turn_id
@@ -189,15 +208,19 @@ def _infrastructure_wait(
     if expired and interaction_mode == "none":
         if result_data is None:
             raise StaleTaskExecutionOwner(task.task_id)
-        batches = result_data.get("execution_recovery") or {}
-        if any(
-            batch.get("attempt_number") == task.attempt_number and batch.get("tool_calls")
-            for batch in batches.values()
-        ):
+        if _has_unsettled_calls(task, result_data):
             raise TaskRecoveryBlocked(
                 f"{failure_reason} Unsettled tool calls require reconciliation."
             )
     return waited, expired
+
+
+def _has_unsettled_calls(task: TaskModel, result_data: dict[str, Any]) -> bool:
+    batches = result_data.get("execution_recovery") or {}
+    return any(
+        batch.get("attempt_number") == task.attempt_number and batch.get("tool_calls")
+        for batch in batches.values()
+    )
 
 
 def _apply_tool_progress(state: WorkflowState, step: str, result_data: dict[str, Any]) -> None:
@@ -579,6 +602,36 @@ def _precheck_call_may_write(
     return tool_name != "data_sql" or bool(_DATA_SQL_WRITE_ARGUMENTS & rendered_args.keys())
 
 
+def _resolve_task_profile(
+    task: TaskModel, agent: AgentDefinition, profile_id: str | None, source: str
+) -> ResolvedAgentProfile:
+    """The profile a step runs with.
+
+    Work of an installed app, and a profile Auto chose, go on with the agent's own setting
+    when the profile is gone or turned off (app health shows it). Any other explicit
+    choice fails the step.
+    """
+    try:
+        return resolve_agent_profile(agent, profile_id, source=source)
+    except ValueError:
+        state = task.workflow_state
+        configured = state is not None and state.package_release is not None
+        if profile_id is None or not (configured or source == "startup"):
+            raise
+        logger.warning(
+            "Agent profile is not available; using the agent's own setting",
+            extra={
+                "extra_data": {
+                    "task_id": task.task_id,
+                    "agent_id": agent.agent_id,
+                    "agent_profile_id": profile_id,
+                    "source": source,
+                }
+            },
+        )
+        return resolve_agent_profile(agent)
+
+
 class WorkflowEngine:
     """Orchestrates step execution for a task."""
 
@@ -919,7 +972,7 @@ class WorkflowEngine:
                 state.current_step_status = "running"
                 state.routing_skips.pop(step_def.name, None)
 
-                if step_def.type in {"tool_call", "program", "condition", "complete"}:
+                if step_def.type in {"tool_call", "program", "condition", "complete", "wait"}:
                     try:
                         deterministic_result = await _await_with_workflow_budget(
                             self._execute_deterministic_step(
@@ -947,6 +1000,13 @@ class WorkflowEngine:
                         await self._defer_for_shared_action_session(task, step_def, state)
                         return task
                     state.resume_failed_step = False
+                    if deterministic_result.step_run_status == "paused":
+                        # A waiting step has no output yet; the pause is its state.
+                        state.status = "paused"
+                        state.current_step_status = "paused"
+                        task.status = TaskStatus.PAUSED
+                        await self._persist_workflow_state(task, sync_status=True)
+                        return task
                     state.step_outputs[step_def.name] = deterministic_result.output.model_dump(
                         mode="json"
                     )
@@ -962,13 +1022,6 @@ class WorkflowEngine:
                         state.current_step_index = len(workflow.steps)
                         await self._persist_workflow_state(task)
                         break
-
-                    if deterministic_result.step_run_status == "paused":
-                        state.status = "paused"
-                        state.current_step_status = "paused"
-                        task.status = TaskStatus.PAUSED
-                        await self._persist_workflow_state(task, sync_status=True)
-                        return task
 
                     if deterministic_result.step_run_status == "failed":
                         action = deterministic_result.error_action or "fail"
@@ -1652,7 +1705,12 @@ class WorkflowEngine:
                     "unsupported_workflow",
                     f"Step '{step.name}' continues the session of a deterministic step.",
                 )
+        from cognis.core.packages.pins import release_for
+
         state = pin_effective_workflow(WorkflowState(), workflow)
+        async with self._session_factory() as db:
+            # An app's work goes on when its profile is gone (``_resolve_task_profile``).
+            state.package_release = await release_for(db, task)
         task = task.model_copy(
             update={"workflow_state": state, "interaction_mode_override": "none"}
         )
@@ -1949,6 +2007,12 @@ class WorkflowEngine:
                     ).inc()
                     await self._complete_deterministic_receipts(runtime_info)
                     return recovered
+            opened_wait = wait_record(runtime_info) if step_def.type == "wait" else None
+            if opened_wait is not None:
+                # Re-entry of an opened wait: never re-evaluate `when` or reopen it.
+                return await self._continue_wait_step(
+                    task, step_def, state, workflow, step_run_id, runtime_info, opened_wait
+                )
 
             if precheck is None:
                 await self._event_bus.publish(
@@ -2007,6 +2071,8 @@ class WorkflowEngine:
                         ),
                     )
 
+            if step_def.type == "wait":
+                return await self._open_wait_step(task, step_def, state, step_run_id, runtime_info)
             if step_def.type == "condition":
                 return await self._execute_condition_step(
                     task,
@@ -2437,6 +2503,141 @@ class WorkflowEngine:
             delivery_mode_override=complete.delivery_mode_override,
         )
 
+    async def _open_wait_step(
+        self,
+        task: TaskModel,
+        step_def: StepDefinition,
+        state: WorkflowState,
+        step_run_id: str,
+        runtime_info: dict[str, Any],
+    ) -> _DeterministicStepResult:
+        """Open a wait: record it on the step run, then pause the task without an agent.
+
+        The step run is written first; a crash before the task pause leaves a running
+        task whose recovery re-enters this run and keeps its generation and deadline.
+        """
+        assert step_def.wait is not None
+        async with self._session_factory() as db_session:
+            await assert_task_execution_fence(db_session)
+            generation = await wait_generation(db_session, task.task_id, step_def.name)
+        opened_at = datetime.now(UTC)
+        record = {
+            "key": step_def.wait.key,
+            "generation": generation,
+            "until_text": step_def.wait.until_text,
+            "on_timeout": step_def.wait.on_timeout,
+            "opened_at": wait_timestamp(opened_at),
+            "deadline": wait_timestamp(
+                opened_at + timedelta(seconds=step_def.wait.timeout_seconds)
+            ),
+        }
+        runtime_info.update({"deterministic_substate": "waiting", "wait": record})
+        async with self._session_factory() as db_session:
+            await assert_task_execution_fence(db_session)
+            await update_step_run(
+                db_session, step_run_id, status="paused", runtime_info=runtime_info
+            )
+            await db_session.commit()
+        logger.info(
+            "workflow: wait opened",
+            extra={
+                "extra_data": {
+                    "task_id": task.task_id,
+                    "step": step_def.name,
+                    "step_run_id": step_run_id,
+                    "generation": generation,
+                }
+            },
+        )
+        return self._hold_wait(task, step_def, state, step_run_id, record)
+
+    @staticmethod
+    def _hold_wait(
+        task: TaskModel,
+        step_def: StepDefinition,
+        state: WorkflowState,
+        step_run_id: str,
+        record: dict[str, Any],
+    ) -> _DeterministicStepResult:
+        """Name the open wait as the task's pause; the caller persists it."""
+        state.pending_pause_type = WATCH_PAUSE_TYPE
+        state.pending_pause_payload = watch_pause_payload(
+            task.task_id, step_def.name, step_run_id, record
+        )
+        return _DeterministicStepResult(
+            output=StepOutput(summary=f"Waiting: {record['until_text']}"),
+            step_run_id=step_run_id,
+            step_run_status="paused",
+        )
+
+    async def _continue_wait_step(
+        self,
+        task: TaskModel,
+        step_def: StepDefinition,
+        state: WorkflowState,
+        workflow: Workflow,
+        step_run_id: str,
+        runtime_info: dict[str, Any],
+        record: dict[str, Any],
+    ) -> _DeterministicStepResult:
+        """Settle an opened wait from its recorded resolution, or keep it waiting."""
+        resolution = record.get("resolution")
+        if not isinstance(resolution, dict):
+            # Re-entered without an outcome (restart, owner resume): same pause, same deadline.
+            return self._hold_wait(task, step_def, state, step_run_id, record)
+        async with self._session_factory() as db_session:
+            await assert_task_execution_fence(db_session)
+            # A paused run may only move to running; a crash after this keeps it
+            # running with the same resolution, and re-entry lands here again.
+            await update_step_run(db_session, step_run_id, status="running")
+            await db_session.commit()
+        state.status = "running"
+        state.pending_pause_type = None
+        state.pending_pause_payload = None
+        outcome = str(resolution.get("outcome"))
+        key = str(record.get("key"))
+        until_text = str(record.get("until_text"))
+        outputs = {
+            "key": key,
+            "generation": record.get("generation"),
+            "outcome": outcome,
+            "evidence": list(resolution.get("evidence") or []),
+        }
+        metadata = {"deterministic_step": True, "step_type": "wait", "wait_outcome": outcome}
+        on_timeout = str(record.get("on_timeout") or "fail")
+        if outcome == "met" or (outcome == "timeout" and on_timeout == "continue"):
+            summary = (
+                f"Wait '{key}' met: {until_text}"
+                if outcome == "met"
+                else f"Wait '{key}' timed out; continuing: {until_text}"
+            )
+            return await self._finalize_deterministic_step(
+                task,
+                step_def,
+                step_run_id,
+                runtime_info,
+                StepOutput(summary=summary, outputs=outputs, metadata=metadata),
+                status="approved",
+                next_step_index=self._explicit_next_index(
+                    workflow, step_def.next, state.current_step_index + 1
+                ),
+            )
+        error = (
+            f"Wait '{key}' ended as failed: {until_text}"
+            if outcome == "failed"
+            else f"Wait '{key}' timed out: {until_text}"
+        )
+        return await self._fail_deterministic_step(
+            task,
+            step_def,
+            step_run_id,
+            runtime_info,
+            error,
+            output=StepOutput(summary=error, outputs=outputs, metadata=metadata, error=error),
+            # A failed outcome follows on_error; a timeout follows on_timeout.
+            action_override=on_timeout if outcome == "timeout" else None,
+        )
+
     async def _execute_tool_call_step(
         self,
         task: TaskModel,
@@ -2552,11 +2753,7 @@ class WorkflowEngine:
         primary_agent, agent = await self._resolve_step_agents(task, step_def)
         if primary_agent is None or agent is None:
             raise RuntimeError("could not resolve task agent for deterministic tool_call")
-        profile = resolve_agent_profile(
-            agent,
-            task.agent_profile_id,
-            source="task",
-        )
+        profile = _resolve_task_profile(task, agent, task.agent_profile_id, "task")
         session_policy = _effective_task_session_policy(task, workflow)
         step_index = self._find_step_index(workflow, step_def.name) or 0
         reuse_source = resolve_effective_input(
@@ -2741,7 +2938,9 @@ class WorkflowEngine:
                 task_expected_output=task.expected_output,
                 task_source_type=task.source_type,
                 task_source_ref=task.source_ref,
-                intention_eligible=task.source_type != "deliverable_action",
+                # A precheck's step input comes from the scheduler, in a session with a
+                # fixed intention; it must not make Intaris regenerate that intention.
+                intention_eligible=task.source_type != "deliverable_action" and precheck is None,
                 task_trigger_context=trigger_context,
                 completion_delivery=task.completion_delivery,
                 step_run_id=step_run_id,
@@ -3076,8 +3275,7 @@ class WorkflowEngine:
                         summary=(
                             "Required skill assets are not ready."
                             if assets_not_ready
-                            else f"Tool '{tool_name}' failed: "
-                            + " ".join(str(result.output).split())[:300]
+                            else tool_failed(tool_name, " ".join(str(result.output).split())[:300])
                         ),
                         error=result.output,
                         metadata={
@@ -3148,9 +3346,7 @@ class WorkflowEngine:
                         ),
                     }
                 summary_template = tool_config.summary or (
-                    f"Tool '{tool_name}' failed."
-                    if result.is_error
-                    else f"Tool '{tool_name}' completed."
+                    tool_failed(tool_name) if result.is_error else tool_completed(tool_name)
                 )
                 try:
                     outputs = (
@@ -3166,7 +3362,7 @@ class WorkflowEngine:
                     # successful result have nothing to map and must not replace that cause
                     # with a missing value.
                     outputs = {}
-                    summary = f"Tool '{tool_name}' failed."
+                    summary = tool_failed(tool_name)
 
             output_metadata = {
                 "deterministic_step": True,
@@ -3314,7 +3510,7 @@ class WorkflowEngine:
                         "step_run_id": step_run_id,
                         "workflow_id": workflow_id,
                     },
-                    "intention_eligible": ctx.task_source_type != "deliverable_action",
+                    "intention_eligible": ctx.intention_eligible,
                     "hash": hashlib.sha256(
                         json.dumps(
                             {"role": "user", "content": content, "source": "user_input"},
@@ -3325,10 +3521,11 @@ class WorkflowEngine:
                 },
             ),
         )
-        await self._providers.guardrails.report_reasoning(
-            session_id=ctx.session.intaris_session_id or ctx.session.session_id,
-            from_events=True,
-        )
+        if ctx.agent.capabilities.guardrails_enabled:
+            await self._providers.guardrails.report_reasoning(
+                session_id=ctx.session.intaris_session_id or ctx.session.session_id,
+                from_events=True,
+            )
         # The caller persists this flag with its executing checkpoint.
         runtime_info["step_input_reported"] = True
 
@@ -3585,6 +3782,34 @@ class WorkflowEngine:
                 "in {% raw %}...{% endraw %}."
             ) from exc
 
+    async def _render_gate_draft(
+        self,
+        task: TaskModel,
+        step_def: StepDefinition,
+        state: WorkflowState,
+        workflow: Workflow,
+        gate: Any,
+    ) -> dict[str, Any]:
+        """Render a gate's draft once, when the gate pauses."""
+
+        context = self._deterministic_render_context(
+            task,
+            state,
+            workflow,
+            step_def,
+            trigger_context=await self._task_trigger_context(task),
+        )
+        try:
+            return gate_draft_payload(
+                gate, WorkflowRenderer().render_text(gate.draft.text, context)
+            )
+        except (WorkflowRenderError, GateDraftError) as exc:
+            cause = f": {exc.__cause__}" if exc.__cause__ is not None else ""
+            # The owner fixes the draft source and resumes; nothing is shown unrendered.
+            raise TaskRecoveryBlocked(
+                f"Gate '{step_def.name}' draft could not be rendered ({exc}{cause})."
+            ) from exc
+
     def _deterministic_render_context(
         self,
         task: TaskModel,
@@ -3798,9 +4023,14 @@ class WorkflowEngine:
     ) -> str:
         from cognis.models.workflow import GateConfig, GateOption
 
-        if (
-            state.pending_pause_type != "gate"
-            and (task.interaction_mode_override or workflow.interaction.mode) == "none"
+        if state.pending_pause_type != "gate" and (
+            (task.interaction_mode_override or workflow.interaction.mode) == "none"
+            # Nobody waits on scheduled work: unless its failures go straight to the
+            # person, the failure goes to the schedule's agent instead of a gate.
+            or (
+                task.source_type == "scheduler"
+                and task.completion_delivery.mode_for_outcome(succeeded=False) != "direct"
+            )
         ):
             return "fail"
         gate = StepDefinition(
@@ -3808,8 +4038,8 @@ class WorkflowEngine:
             type="gate",
             gate=GateConfig(
                 message=(
-                    f"Deterministic step '{step_def.name}' requires operator review.\n\n"
-                    f"{' '.join(error.split())[:500]}"
+                    f"The '{step_def.name}' step stopped with an error. "
+                    "Continue without it or cancel the task."
                 ),
                 options=[
                     GateOption(label="Continue", action="continue"),
@@ -3817,7 +4047,9 @@ class WorkflowEngine:
                 ],
             ),
         )
-        result = await self._handle_gate_step(task, gate, state, workflow, derived=True)
+        result = await self._handle_gate_step(
+            task, gate, state, workflow, derived=True, detail=" ".join(error.split())[:2000] or None
+        )
         return result if result in {"continue", "cancel", "fail"} else "paused"
 
     async def _defer_for_shared_action_session(
@@ -4058,12 +4290,19 @@ class WorkflowEngine:
             requested_profile_id, profile_source = step_def.agent_profile_id, "workflow_step"
         elif agent.agent_id == primary_agent.agent_id:
             requested_profile_id, profile_source = task.agent_profile_id, "task"
+            if requested_profile_id is None and task.source_type in DOCUMENT_TASK_SOURCES:
+                requested_profile_id = await self._startup_profile(
+                    task,
+                    state,
+                    agent,
+                    # None: the prompt has nothing to render.
+                    [task.title, task.description, rendered_step_prompt or step_def.prompt],
+                )
+                profile_source = "startup"
         else:
             requested_profile_id, profile_source = None, "agent_default"
-        resolved_step_agent_profile = resolve_agent_profile(
-            agent,
-            requested_profile_id,
-            source=profile_source,
+        resolved_step_agent_profile = _resolve_task_profile(
+            task, agent, requested_profile_id, profile_source
         )
         step_agent_profile_id = resolved_step_agent_profile.profile_id
 
@@ -4633,14 +4872,13 @@ class WorkflowEngine:
         from cognis.core.artifact_sharing import grant_referenced_inputs
 
         async with self._session_factory() as db_session:
-            action_file_ids: set[str] = set()
-            if state.action_context is not None:
-                for value in state.action_context.inputs.values():
-                    if not isinstance(value, list):
-                        continue
-                    for item in value:
-                        if isinstance(item, dict) and isinstance(item.get("artifact_id"), str):
-                            action_file_ids.add(item["artifact_id"])
+            from cognis.models.rich_actions import action_file_ids as bound_action_files
+
+            action_file_ids = (
+                bound_action_files(state.action_context.inputs)
+                if state.action_context is not None
+                else set()
+            )
             if action_file_ids:
                 from sqlalchemy import select
 
@@ -5204,8 +5442,13 @@ class WorkflowEngine:
         workflow: Workflow,
         *,
         derived: bool = False,
+        detail: str | None = None,
     ) -> str:
-        """Handle a gate step — pause and wait for caller response."""
+        """Handle a gate step — pause and wait for caller response.
+
+        ``detail`` is technical evidence for a derived gate (a raw error or
+        failure reason): cards show it behind a disclosure, never as the message.
+        """
         from cognis.models.workflow import GateConfig
 
         existing_pause_payload = state.pending_pause_payload or {}
@@ -5241,15 +5484,37 @@ class WorkflowEngine:
         if gate is not None:
             for option in gate.options:
                 validate_action(option.action)
-        if (
+        draft: dict[str, Any] | None = None
+        if gate is not None and gate.draft is not None:
+            if reuse_pause:
+                draft = stored_gate_draft(existing_pause_payload)
+                if draft is None:
+                    raise TaskRecoveryBlocked(
+                        f"Gate '{step_def.name}' lost its saved draft; reconcile it."
+                    )
+            else:
+                draft = await self._render_gate_draft(task, step_def, state, workflow, gate)
+
+        def record_draft(action: str, resolution_data: dict[str, Any] | None) -> None:
+            # Only a person's decision approves a draft (``resolution_data`` is None for
+            # autonomous, condition-skipped and timed-out gates, so a step that posts
+            # ``draft_text`` fails instead of posting unseen text). Persisted by the
+            # caller with the gate's consuming transition, so the next step reads
+            # exactly the approved version.
+            if draft is None or action != "continue" or resolution_data is None:
+                return
+            try:
+                state.step_outputs[step_def.name] = approved_draft_output(draft, resolution_data)
+            except GateDraftError as exc:
+                raise TaskRecoveryBlocked(f"Gate '{step_def.name}': {exc}") from exc
+
+        autonomous = (
             not reuse_pause
             and (task.interaction_mode_override or workflow.interaction.mode) == "none"
-        ):
-            # Autonomous mode — gates become continue
-            GATES_TOTAL.labels(action="auto_continue").inc()
-            return "continue"
-
+        )
         if gate is None:
+            if autonomous:
+                GATES_TOTAL.labels(action="auto_continue").inc()
             return "continue"
 
         async def _persist_gate_evaluation(details: dict[str, Any]) -> None:
@@ -5300,6 +5565,30 @@ class WorkflowEngine:
                     )
                 await db_session.commit()
 
+        preauthorized = None if reuse_pause else stage_preauthorization(task, step_def, workflow)
+        # Checked before autonomous mode, so an authorized draft is approved there too.
+        if preauthorized is not None:
+            # The person allowed this stage when the work started (§4, §9): its gate
+            # passes and its draft goes out as written, recorded as `authorized: pre`.
+            await _persist_gate_evaluation(
+                {
+                    "branch": "preauthorized",
+                    "action_taken": "continue",
+                    "authorized": "pre",
+                    "stage": preauthorized.stage,
+                    "authorized_by": preauthorized.by,
+                }
+            )
+            GATES_TOTAL.labels(action="preauthorized").inc()
+            record_draft("continue", {})
+            return "continue"
+
+        if autonomous:
+            # Autonomous mode — gates become continue
+            GATES_TOTAL.labels(action="auto_continue").inc()
+            record_draft("continue", None)
+            return "continue"
+
         if gate.conditions and not reuse_pause:
             gate_evaluation = evaluate_gate_conditions_detailed(
                 [condition.expression for condition in gate.conditions],
@@ -5326,6 +5615,7 @@ class WorkflowEngine:
             if not should_pause:
                 await _persist_gate_evaluation(gate_evaluation)
                 GATES_TOTAL.labels(action="condition_skip").inc()
+                record_draft("continue", None)
                 return "continue"
         else:
             gate_evaluation = {
@@ -5368,6 +5658,8 @@ class WorkflowEngine:
                 ).strip()
                 GATES_TOTAL.labels(action=action).inc()
                 gate_evaluation.update({"action_taken": action, "branch": "operator_decision"})
+                if action == "continue":
+                    gate_evaluation["authorized"] = "approved"
                 await _persist_gate_evaluation(gate_evaluation)
                 state.status = "running"
                 state.current_step_status = "running"
@@ -5377,6 +5669,7 @@ class WorkflowEngine:
                     state.last_operator_instruction = instruction
                 if action == "fail":
                     state.gate_failed_attempt = task.attempt_number
+                record_draft(action, resolution)
                 task.status = TaskStatus.RUNNING
                 # The caller commits this consumption with its destination/retry
                 state.last_consumed_gate_id = pause_id
@@ -5419,6 +5712,10 @@ class WorkflowEngine:
             "expires_at": deadline.isoformat(),
             "timeout_action": gate.timeout_action,
         }
+        if draft is not None:
+            state.pending_pause_payload["draft"] = draft
+        if detail:
+            state.pending_pause_payload["detail"] = detail
         task.status = TaskStatus.PAUSED
         await self._persist_workflow_state(task, sync_status=True)
 
@@ -5452,6 +5749,8 @@ class WorkflowEngine:
                     "expires_at": deadline.isoformat(),
                     "timeout_action": gate.timeout_action,
                     "task_attempt": task.attempt_number,
+                    **({"draft": draft} if draft is not None else {}),
+                    **({"detail": detail} if detail else {}),
                 },
             )
         elif self._pause_waiter.get(pause_id) is None:
@@ -5547,6 +5846,7 @@ class WorkflowEngine:
             else:
                 resolution = await self._pause_waiter.wait(pause_id, timeout=timeout_seconds)
             action = resolution.decision
+            resolution_data: dict[str, Any] | None = resolution.data
             instruction = str(
                 resolution.data.get("note") or resolution.data.get("feedback") or ""
             ).strip()
@@ -5578,11 +5878,13 @@ class WorkflowEngine:
                 except TimeoutError:
                     raise StepInterrupted(task.task_id) from None
                 action = resolution.decision
+                resolution_data = resolution.data
                 instruction = str(
                     resolution.data.get("note") or resolution.data.get("feedback") or ""
                 ).strip()
             else:
                 action = gate.timeout_action
+                resolution_data = None
                 instruction = ""
 
         validate_action(action)
@@ -5612,6 +5914,7 @@ class WorkflowEngine:
         if action == "fail":
             # Recorded so schedule retry does not rerun a decided (or expired) gate.
             state.gate_failed_attempt = task.attempt_number
+        record_draft(action, resolution_data)
         task.status = TaskStatus.RUNNING
         # Persist only in the caller together with the gate's resulting transition.
         state.last_consumed_gate_id = pause_id
@@ -5921,12 +6224,18 @@ class WorkflowEngine:
         if action == "cancel":
             return "cancelled"
         if action == "gate":
-            if (
-                state.pending_pause_type != "gate"
-                and (task.interaction_mode_override or workflow.interaction.mode) == "none"
+            if state.pending_pause_type != "gate" and (
+                (task.interaction_mode_override or workflow.interaction.mode) == "none"
+                # A failed outcome goes to the task's agent first: the task fails and
+                # the agent gets the failure turn, asking the person only when it must.
+                # Only failures the person asked to get directly still open a gate.
+                or (
+                    outcome_status == "failed"
+                    and task.completion_delivery.mode_for_outcome(succeeded=False) != "direct"
+                )
             ):
-                logger.warning(
-                    "Outcome gate requested in autonomous mode, failing workflow",
+                logger.info(
+                    "Outcome gate not opened, failing the task for its agent",
                     extra={
                         "extra_data": {
                             "task_id": task.task_id,
@@ -5942,13 +6251,12 @@ class WorkflowEngine:
                 StepDefinition(
                     name=f"{step_def.name}_outcome_gate",
                     type="gate",
-                    gate=_build_outcome_gate(
-                        step_def, outcome_reason=outcome.reason if outcome else None
-                    ),
+                    gate=_build_outcome_gate(step_def),
                 ),
                 state,
                 workflow,
                 derived=True,
+                detail=(outcome.reason or "")[:2000] if outcome else None,
             )
             if gate_result == "continue":
                 state.last_evaluation_feedback = None
@@ -6225,6 +6533,14 @@ class WorkflowEngine:
         state.loop_iterations[recovery_key] = attempts
         state.last_retry_reason = "execution_failed"
         state.last_evaluation_feedback = failure.error
+        model_error = failure.metadata.get("model_error")
+        completion = self._resolve_completion(step_def, workflow)
+        # Only a failed model call, and never while calls of the step are unsettled.
+        max_wait = (
+            completion.max_model_wait_seconds
+            if completion and isinstance(model_error, dict)
+            else None
+        )
         # The failed StepRun remains evidence. Resumption reuses its session
         # and the already recorded tool results rather than replaying tools.
         async with self._session_factory() as db_session:
@@ -6238,14 +6554,16 @@ class WorkflowEngine:
                 result_data=dict(row.result_data or {}) if row else None,
                 failure_reason=failure.error or failure.summary,
             )
-            if not expired:
-                model_error = failure.metadata.get("model_error", {})
-                retry_after = (
-                    model_error.get("retry_after_seconds")
-                    if isinstance(model_error, dict)
-                    else None
-                )
-                delay = _infrastructure_delay(retry_after, attempts, 2)
+            retry_after = (
+                model_error.get("retry_after_seconds") if isinstance(model_error, dict) else None
+            )
+            delay = _infrastructure_delay(retry_after, attempts, 2)
+            gave_up = (
+                max_wait is not None
+                and waited + delay > max_wait
+                and not (row and _has_unsettled_calls(task, dict(row.result_data or {})))
+            )
+            if not expired and not gave_up:
                 scheduled_for = _infrastructure_retry_at(state, step_def.name, delay)
                 task.status = TaskStatus.READY
                 task.scheduled_for = scheduled_for
@@ -6263,10 +6581,24 @@ class WorkflowEngine:
                 if not changed:
                     raise StaleTaskExecutionOwner(task.task_id)
                 await db_session.commit()
-        if expired:
+        if expired or gave_up:
             state.loop_iterations.pop(recovery_key, None)
+            action = self._get_on_exhausted(step_def, workflow) if gave_up else "gate"
+            if action == "continue":
+                # The next step is no retry of this one.
+                state.current_step_status = None
+                state.last_retry_reason = None
+                state.last_evaluation_feedback = None
             return await self._handle_exhausted(
-                task, step_def, state, workflow, "gate", last_error=failure.error
+                task,
+                step_def,
+                state,
+                workflow,
+                action,
+                last_error=failure.error,
+                # The workflow planned for this: a schedule must not count the run as
+                # failed, or a long outage would switch the schedule off.
+                fails_run=not gave_up,
             )
         return True
 
@@ -6278,9 +6610,11 @@ class WorkflowEngine:
         workflow: Workflow,
         action: str,
         last_error: str | None = None,
+        fails_run: bool = True,
     ) -> bool:
         """Handle exhausted attempts/loops.
 
+        ``fails_run``: whether continuing without the step makes the task fail at its end.
         Returns True if handled (workflow continues), False if workflow should fail.
         """
         interaction_mode = task.interaction_mode_override or workflow.interaction.mode
@@ -6342,7 +6676,8 @@ class WorkflowEngine:
 
             # Skip and advance — record the skipped step so the final
             # task status reflects that not all steps succeeded.
-            state.skipped_steps.append(step_def.name)
+            if fails_run:
+                state.skipped_steps.append(step_def.name)
             state.last_operator_instruction = None
             logger.warning(
                 "Step skipped due to exhaustion",
@@ -6377,11 +6712,12 @@ class WorkflowEngine:
                 StepDefinition(
                     name=f"{step_def.name}_exhausted",
                     type="gate",
-                    gate=_build_exhaustion_gate(step_def, last_error=last_error),
+                    gate=_build_exhaustion_gate(step_def),
                 ),
                 state,
                 workflow,
                 derived=True,
+                detail=(last_error or "")[:2000] or None,
             )
             if result == "continue":
                 state.last_evaluation_feedback = None
@@ -6442,13 +6778,21 @@ class WorkflowEngine:
             return
 
         delivery_mode = task.delivery.mode
+        # Silence applies to results; a failure the agent handles still reaches it.
+        agent_failure = task.status == TaskStatus.FAILED and applied_mode != "direct"
         if delivery_mode == "in_app_notifications":
             await self._deliver_task_result_inbox(task)
             return
-        if delivery_mode == "silent" and applied_mode != "direct":
+        if delivery_mode == "silent" and applied_mode != "direct" and not agent_failure:
             await self._publish_task_terminal_event(task, silent_delivery=True)
             return
-        target_conversation_id = await self._resolve_task_delivery_conversation(task)
+        # The agent handles the outcome in its main conversation when the task has
+        # no result conversation of its owner, rather than the outcome being dropped.
+        target_conversation_id = (
+            await self._resolve_task_delivery_conversation(task)
+            if applied_mode == "direct"
+            else await self._resolve_agent_conversation(task)
+        )
 
         if target_conversation_id is None:
             logger.warning(
@@ -6508,6 +6852,14 @@ class WorkflowEngine:
                     task, delivery_skipped_reason="invalid_recipient"
                 )
             return
+        if not origin_is_current and agent_failure:
+            # The chat the task came from moved on; the agent handles the
+            # failure in its main conversation instead.
+            main = await self._session_manager.get_or_create_agent_direct_conversation(
+                user_email=task.created_by, agent_id=task.agent_id
+            )
+            target_conversation_id = str(main.conversation_id)
+            origin_is_current = True
         if not origin_is_current:
             logger.info(
                 "task_delivery: stale activity scope, retaining historical result",
@@ -6530,7 +6882,7 @@ class WorkflowEngine:
                 await self._deliver_task_result_direct(task, target_conversation_id)
             return
 
-        if delivery_mode == "silent":
+        if delivery_mode == "silent" and not agent_failure:
             logger.info(
                 "task_delivery: legacy silent delivery mode, skipping",
                 extra={"extra_data": {"task_id": task.task_id}},
@@ -6566,15 +6918,18 @@ class WorkflowEngine:
         notifications; a blocked pause has no notification, so without this the
         owner learns about it only from the task panel.
         """
-        if task.delivery.mode in {"silent", "in_app_notifications"}:
+        # The pause reaches whoever its failures would: the person directly, or
+        # the task's agent in a turn.
+        if (
+            task.completion_delivery.mode_for_outcome(succeeded=False) == "direct"
+            or task.delivery.mode == "in_app_notifications"
+        ):
+            await self._notify_blocked_pause(task, reason, occurrence_id=occurrence_id)
             return
-        target_conversation_id = await self._resolve_task_delivery_conversation(task)
+        target_conversation_id = await self._resolve_agent_conversation(task)
         if target_conversation_id is None:
             return
         async with self._session_factory() as db_session:
-            target = await get_conversation(db_session, target_conversation_id)
-            if target is None or target.user_email != task.created_by:
-                return
             await mark_conversation_unread(db_session, target_conversation_id)
             await db_session.commit()
         follow_up = await self._follow_up_policy.build_task_result_follow_up(
@@ -6641,9 +6996,7 @@ class WorkflowEngine:
         precheck or dispatch has no task outcome, so it goes to the conversation
         a failed ``task`` (the task the fire creates) would report to.
         """
-        if task.delivery.mode == "silent":
-            return
-        target_conversation_id = await self._resolve_task_delivery_conversation(task)
+        target_conversation_id = await self._resolve_agent_conversation(task)
         if target_conversation_id is None:
             logger.warning(
                 "task_delivery: no conversation for a schedule failure",
@@ -6656,9 +7009,6 @@ class WorkflowEngine:
             )
             return
         async with self._session_factory() as db_session:
-            target = await get_conversation(db_session, target_conversation_id)
-            if target is None or target.user_email != task.created_by:
-                return
             await mark_conversation_unread(db_session, target_conversation_id)
             await db_session.commit()
         follow_up = self._follow_up_policy.build_schedule_failure_follow_up(
@@ -6799,6 +7149,60 @@ class WorkflowEngine:
         if delivery_mode == "silent":
             return task.source_ref
         return None
+
+    async def _resolve_agent_conversation(self, task: TaskModel) -> str | None:
+        """The owner's conversation where the task's agent handles a failure or pause.
+
+        The task's result conversation when it resolves to one of the owner's
+        conversations, otherwise the agent's main conversation, so nothing the
+        agent must handle is dropped for want of a target.
+        """
+        target_id = await self._resolve_task_delivery_conversation(task)
+        if target_id is not None:
+            async with self._session_factory() as db_session:
+                target = await get_conversation(db_session, target_id)
+            if target is not None and target.user_email == task.created_by:
+                return target_id
+        main = await self._session_manager.get_or_create_agent_direct_conversation(
+            user_email=task.created_by, agent_id=task.agent_id
+        )
+        logger.info(
+            "task_delivery: no result conversation, using the agent's main conversation",
+            extra={
+                "extra_data": {
+                    "task_id": task.task_id,
+                    "delivery_mode": task.delivery.mode,
+                    "conversation_id": str(main.conversation_id),
+                }
+            },
+        )
+        return str(main.conversation_id)
+
+    async def _notify_blocked_pause(
+        self, task: TaskModel, reason: str, *, occurrence_id: str
+    ) -> None:
+        """Tell the owner directly that their work paused and needs them."""
+        from cognis.core.inbox import publish_notification, stage_notification
+        from cognis.store.models import InboxNotificationRow
+
+        notification_id = (
+            f"inbox_pause_{uuid.uuid5(uuid.NAMESPACE_URL, task.task_id + occurrence_id).hex}"
+        )
+        async with self._session_factory() as db:
+            row = await db.get(InboxNotificationRow, notification_id)
+            if row is not None:
+                return
+            row = stage_notification(
+                db,
+                user_email=task.created_by,
+                kind="task.paused",
+                title=f"Paused: {task.title[:120]}",
+                body=" ".join(reason.split())[:500],
+                href=f"/tasks/{task.task_id}",
+            )
+            row.notification_id = notification_id
+            await db.commit()
+        await publish_notification(self._event_bus, row)
 
     async def _resolve_preferred_channel_conversation(
         self, task: TaskModel, *, user_email: str | None = None
@@ -7025,6 +7429,7 @@ class WorkflowEngine:
     ) -> None:
         """Persist an authorized recipient notification; never admit an agent turn."""
         from cognis.core.action_outcomes import (
+            ACTION_FAILURE_HINT,
             DOCUMENT_ACTION_SOURCE,
             action_failure_title,
             action_open_href,
@@ -7035,9 +7440,12 @@ class WorkflowEngine:
             task_outcome_key,
             task_outcome_title,
         )
+        from cognis.core.work_finish_hooks import BOARD_TASK_SOURCE
         from cognis.core.work_items import origin_labels
-        from cognis.store.models import InboxNotificationRow
+        from cognis.store.models import DeliverableActionRun, InboxNotificationRow
 
+        # The finish hook tells the person about board work, tasks and conversations alike.
+        told_by_hook = recipient_email is None and task.source_type == BOARD_TASK_SOURCE
         notification_id = f"inbox_task_{task_outcome_key(task)}"
         if recipient_email is not None:
             notification_id += f"_{uuid.uuid5(uuid.NAMESPACE_URL, recipient_email).hex}"
@@ -7049,7 +7457,7 @@ class WorkflowEngine:
                 if not await project_result_recipient_allowed(db, task.task_id, recipient_email):
                     return
             row = await db.get(InboxNotificationRow, notification_id)
-            if row is None:
+            if row is None and not told_by_hook:
                 title, body, href = (
                     task_outcome_title(task),
                     format_task_outcome(task),
@@ -7066,7 +7474,14 @@ class WorkflowEngine:
                             db, task.created_by, [(origin.type, origin.id)]
                         )
                         body = labels.get((origin.type, origin.id), "")
-                    href = action_open_href(origin) or href
+                    run = (
+                        await db.get(DeliverableActionRun, task.source_ref)
+                        if task.source_ref
+                        else None
+                    )
+                    if button_href := action_open_href(origin, run):
+                        href = button_href
+                        body = f"{body}. {ACTION_FAILURE_HINT}" if body else ACTION_FAILURE_HINT
                 row = stage_notification(
                     db,
                     user_email=recipient_email or task.created_by,
@@ -7097,8 +7512,10 @@ class WorkflowEngine:
             TaskStatus.CANCELLED: "task_cancelled",
         }.get(task.status, "task_status")
 
+        from cognis.core.follow_up_progress import schedule_incident_handled
         from cognis.core.task_outcomes import (
             format_task_outcome,
+            may_repeat_effects,
             task_outcome_context,
             task_outcome_key,
             task_outcome_reference,
@@ -7283,6 +7700,34 @@ class WorkflowEngine:
                 )
             return
 
+        failed = task.status == TaskStatus.FAILED
+        outcome_context = task_outcome_context(task)
+        if failed and not project_result:
+            async with self._session_factory() as db:
+                outcome_context["may_repeat_effects"] = may_repeat_effects(
+                    await list_step_runs_for_task(db, task.task_id), task.attempt_number
+                )
+                incident_handled = (
+                    task.source_type == "scheduler"
+                    and task.source_ref is not None
+                    and await schedule_incident_handled(
+                        db, task.source_ref, failed_task_id=task.task_id
+                    )
+                )
+            if incident_handled:
+                # One turn per incident: the agent already has this schedule's
+                # failure streak, and the schedule switches itself off (telling
+                # the person) if it keeps failing. The event still settles the
+                # schedule's failure count.
+                logger.info(
+                    "task_delivery: failure belongs to a handled schedule incident",
+                    extra={"extra_data": {"task_id": task.task_id, "schedule_id": task.source_ref}},
+                )
+                await self._publish_task_terminal_event(
+                    task, conversation_id=target_conversation_id, agent_handled=True
+                )
+                return
+
         # Publish events for WebSocket delivery and follow-up turn
         async with self._session_factory() as db_session:
             await mark_conversation_unread(db_session, target_conversation_id)
@@ -7319,7 +7764,15 @@ class WorkflowEngine:
                     channel_type, account_id, chat_id, thread_id, user_email = route
                     identity = f"task_follow_up:{outcome_key}:{target_conversation_id}"
                     delivery_id = f"cdel_{uuid.uuid5(uuid.NAMESPACE_URL, identity).hex}"
-                    delivery_fallback_text = self._build_task_delivery_fallback(task)
+                    # Sent only when the agent cannot get to the failure: plain
+                    # words, never the raw error.
+                    delivery_fallback_text = (
+                        f'"{self._truncate_channel_fallback_field(task.title, max_length=120)}" '
+                        "didn't finish, and I couldn't look into it yet. "
+                        "Open the conversation for details."
+                        if failed
+                        else self._build_task_delivery_fallback(task)
+                    )
                     await create_or_get_channel_delivery_outbox(
                         db_session,
                         delivery_id=delivery_id,
@@ -7365,6 +7818,9 @@ class WorkflowEngine:
                         "result_summary": task.result_summary,
                         "attachments": (task.result_data or {}).get("attachments", []),
                         "channel_follow_up_delivery_id": delivery_id,
+                        # The agent turn below handles it; nobody alerts the
+                        # person before the agent has looked.
+                        "agent_handled": True,
                     },
                 )
             )
@@ -7382,7 +7838,7 @@ class WorkflowEngine:
             description=task.description,
             outcome_key=outcome_key,
             on_finish_instructions=task.completion_delivery.on_finish_instructions,
-            outcome_context=task_outcome_context(task),
+            outcome_context=outcome_context,
             project_result=project_result,
         )
         await self._event_bus.publish(
@@ -7394,7 +7850,13 @@ class WorkflowEngine:
                     # chat scope; its result belongs to the delivery session.
                     "origin_session_id": delivery_session_id
                     if project_result or task.source_type == "task"
-                    else task.source_session_id,
+                    # The source session scopes only its own chat; another
+                    # target (the agent's main chat) is checked against its
+                    # active session.
+                    else task.source_session_id
+                    if task.source_type not in {"chat", "agent"}
+                    or target_conversation_id == task.source_ref
+                    else None,
                     "follow_up": follow_up.model_dump(mode="json"),
                     "delivery_id": delivery_id,
                     "channel_deliverable": channel_deliverable,
@@ -7402,6 +7864,33 @@ class WorkflowEngine:
                 },
             )
         )
+
+    async def _startup_profile(
+        self,
+        task: TaskModel,
+        state: WorkflowState,
+        agent: AgentDefinition,
+        request: list[str | None],
+    ) -> str | None:
+        """The profile Auto chooses once for a task started from a document.
+
+        None is the agent's default, also when Auto is off.
+        """
+        if state.startup_profile is None:
+            if not auto_profile_selection_settings(agent.execution).enabled:
+                return None
+            decision = await classify_initial_profile(
+                self._providers.llm,
+                agent,
+                # A prompt can carry a lot of evidence; its start says what the work is.
+                "\n\n".join(part for part in request if part)[:8000],
+                user_email=task.created_by,
+                session_id=None,
+            )
+            state.startup_profile = decision.metadata()
+            await self._persist_workflow_state(task)
+        profile_id = state.startup_profile.get("profile_id")
+        return profile_id if isinstance(profile_id, str) else None
 
     async def _persist_workflow_state(self, task: TaskModel, *, sync_status: bool = False) -> None:
         """Persist workflow state to DB after a step transition.
@@ -7832,6 +8321,9 @@ class WorkflowEngine:
         If the step has ``agent_override``, resolve that agent (checking
         the AgentRegistry for system agents first, then DB). Otherwise,
         resolve the task's primary agent.
+
+        A specialist runs under the task agent's guardrails setting, as a
+        delegated specialist does; another primary agent keeps its own.
         """
         from cognis.core.agent_registry import AgentRegistry
         from cognis.core.project_access import resolve_agent_use_grant
@@ -7911,6 +8403,17 @@ class WorkflowEngine:
                         },
                     )
                     return None, None
+                override_agent = override_agent.model_copy(
+                    update={
+                        "capabilities": override_agent.capabilities.model_copy(
+                            update={
+                                "guardrails_backend": (
+                                    primary_agent.capabilities.guardrails_backend
+                                )
+                            }
+                        )
+                    }
+                )
 
             return primary_agent, override_agent
 
@@ -9168,20 +9671,19 @@ class WorkflowEngine:
         return policy.mode_for_outcome(succeeded=task.status == TaskStatus.COMPLETED), None
 
 
-def _build_exhaustion_gate(step_def: StepDefinition, last_error: str | None = None) -> Any:
+def _build_exhaustion_gate(step_def: StepDefinition) -> Any:
     """Build a gate config for exhausted step attempts.
 
-    Includes the last error/evaluation feedback so the user knows what
-    went wrong.  Offers "Retry step" — the user can cancel the task
-    from the task board if they don't want to retry.
+    The message says what happened in plain words; the last error goes to the
+    gate's ``detail`` so cards keep it behind a disclosure.
     """
     from cognis.models.workflow import GateConfig, GateOption
 
     max_attempts = step_def.completion.max_attempts if step_def.completion else 3
-    message = f"Step '{step_def.name}' has exhausted its retry limit ({max_attempts} attempts)."
-    if last_error:
-        message += f"\n\nLast failure: {last_error[:500]}"
-    message += "\n\nYou can retry or cancel the task from the task board."
+    message = (
+        f"The '{step_def.name}' step didn't succeed after {max_attempts} attempts. "
+        "Retry it, continue without it, or cancel the task."
+    )
 
     return GateConfig(
         message=message,
@@ -9194,15 +9696,17 @@ def _build_exhaustion_gate(step_def: StepDefinition, last_error: str | None = No
     )
 
 
-def _build_outcome_gate(step_def: StepDefinition, outcome_reason: str | None = None) -> Any:
-    """Build a gate config for an approved step that reported a failed outcome."""
+def _build_outcome_gate(step_def: StepDefinition) -> Any:
+    """Build a gate config for an approved step that reported a failed outcome.
+
+    The reason goes to the gate's ``detail``, never into the message.
+    """
 
     from cognis.models.workflow import GateConfig, GateOption
 
-    message = f"Step '{step_def.name}' completed but reported a failed outcome."
-    if outcome_reason:
-        message += f"\n\nReason: {outcome_reason[:500]}"
-    message += "\n\nYou can retry the step or continue anyway."
+    message = (
+        f"The '{step_def.name}' step didn't succeed. Retry it, continue anyway, or cancel the task."
+    )
 
     return GateConfig(
         message=message,

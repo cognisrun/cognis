@@ -15,10 +15,16 @@ from cognis.core.deliverable_media import (
     resolve_deliverable_media,
 )
 from cognis.core.evaluation_runtime import EvaluationError
-from cognis.core.rich_data import DOCUMENT_EVALUATION_TIMEOUT_SECONDS, data_service
+from cognis.core.rich_data import (
+    DOCUMENT_EVALUATION_TIMEOUT_SECONDS,
+    data_service,
+    has_item_notes,
+)
 from cognis.rendering.offline_deliverables import render_live_html
 from cognis.rendering.rich_pages import rich_block_roots
+from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.models import AuditLog
+from cognis.store.queries import get_deliverable_lineage_head
 
 # The engine alone is about 13.5 MB of the file.
 MAX_LIVE_HTML_BYTES = 64 * 1024 * 1024
@@ -83,11 +89,19 @@ async def build_live_export(
     The caller authorizes the exporter for writing the document. The file contains every
     table of the document's sources, as the evaluation reads them, and the media the
     live viewer may show from them. Returns the file and the artifact revisions it embeds.
-    Raises ``EvaluationError`` (``live_export_bound_parameters`` for a binding that
+    Raises ``EvaluationError`` (``live_export_item_notes`` for a document that keeps
+    notes on its items, ``live_export_bound_parameters`` for a binding that
     reads parameters, ``live_export_sources_changed`` when a source changed during the
     export, ``live_export_evaluation_failed`` when the document cannot be evaluated from
     its current sources right now) or ``LiveExportTooLarge``.
     """
+    async with session_factory() as session:
+        head = await get_deliverable_lineage_head(session, row.lineage_id or row.deliverable_id)
+    await hydrate_deliverable_payload(head, artifact_store)
+    if any(has_item_notes(item.rich_payload) for item in (row, head) if item is not None):
+        # The file would hold every table of the sources, the private notes too. An older
+        # revision reads the same sources as the newest one.
+        raise EvaluationError("live_export_item_notes")
     service = data_service(session_factory)
     catalog, plan, sources = await service.live_catalog(row)
     # The reader's identity never enters the file: a tree's home query matches nobody.

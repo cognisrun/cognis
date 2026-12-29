@@ -159,6 +159,57 @@ it('sends only its own parameters when the page address carries another document
   expect([JSON.parse(address.get('params')!).method, address.get('params_for')]).toEqual(['chemex', first]);
 });
 
+it('remembers a page-scoped filter per page and a document filter for every page', async () => {
+  const params = {
+    q: { type: 'text', max_length: 40, default: '', scope: 'page' },
+    sort: { type: 'enum', options: ['due', 'rank'], default: 'due' },
+  };
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), location.origin);
+    return Response.json({ ...response(first, url.searchParams.get('page')!), params: JSON.parse(url.searchParams.get('params')!) });
+  }));
+  const sent = () => vi.mocked(fetch).mock.calls.map(([input]) => {
+    const url = new URL(String(input), location.origin);
+    return [url.searchParams.get('page'), JSON.parse(url.searchParams.get('params')!)];
+  });
+  const begin = () => {
+    const live = context();
+    live.state.update((state) => ({ ...state, definitions: params as never }));
+    stop = startLiveData({
+      id: first, payload: { ...payload, params }, context: live, endpoint: '/view',
+      embedded: true, mode: 'follow', definition: () => {}, page: () => shown,
+    });
+    return live;
+  };
+  let live = begin();
+  await settled(live);
+  live.changeMany!({ q: 'invoice', sort: 'rank' });
+  await settled(live);
+  show(live, 'two');
+  await settled(live);
+  // The other page starts without the first page's search but with the shared sort.
+  expect(get(live.state).params).toEqual({ sort: 'rank' });
+  live.change('q', 'car');
+  await settled(live);
+  show(live, 'one');
+  await settled(live);
+  expect(get(live.state).params).toEqual({ q: 'invoice', sort: 'rank' });
+  // The first page was evaluated with its own values, so it shows again without a request.
+  expect(sent()).toEqual([
+    ['one', {}], ['one', { q: 'invoice', sort: 'rank' }], ['two', { sort: 'rank' }], ['two', { q: 'car', sort: 'rank' }],
+  ]);
+  expect(get(live.state).result!.params).toEqual({ q: 'invoice', sort: 'rank' });
+
+  // Opening the document again on a page (not from a link) brings back that page's own values.
+  stop();
+  history.replaceState({}, '', '/library');
+  shown = 'two';
+  vi.mocked(fetch).mockClear();
+  live = begin();
+  await settled(live);
+  expect(sent()).toEqual([['two', { q: 'car', sort: 'rank' }]]);
+});
+
 it('keeps blocks and media of loaded pages and reuses a loaded page without a request', async () => {
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const page = new URL(String(input), location.origin).searchParams.get('page')!;
@@ -649,6 +700,7 @@ it('navigating a transient param keeps the shown data, stays out of remembered f
     params: {
       focus: { type: 'text', max_length: 32, default: '', transient: true },
       person: { type: 'text', max_length: 32, default: '', transient: true },
+      week: { type: 'enum', options: ['w1', 'w2'], default: 'w1', transient: true },
       year: { type: 'number', default: 2000 },
     },
     blocks: [{ type: 'metric', label: 'Shown', value: { query: 'SELECT 1 AS value FROM s' } }],
@@ -671,6 +723,8 @@ it('navigating a transient param keeps the shown data, stays out of remembered f
 
   live.change('year', 2001);
   await settled(live);
+  live.change('week', 'w2');
+  await settled(live);
   live.change('person', 'I1');
   expect(get(live.state).result?.blocks['$.blocks[0]'].fields.value).toBe('');
   live.change('person', 'I2');
@@ -681,6 +735,6 @@ it('navigating a transient param keeps the shown data, stays out of remembered f
   await settled(live);
 
   expect(get(live.state).result?.blocks['$.blocks[0]'].fields.value).toBe('I2');
-  expect(JSON.parse(new URL(location.href).searchParams.get('params')!)).toEqual({ focus: '', person: 'I2', year: 2001 });
+  expect(JSON.parse(new URL(location.href).searchParams.get('params')!)).toEqual({ focus: '', person: 'I2', week: 'w2', year: 2001 });
   expect(JSON.parse(localStorage.getItem(`cognis-rich-params:${first}`)!)).toEqual({ year: 2001 });
 });

@@ -25,6 +25,11 @@ from cognis.api.models import (
 )
 from cognis.api.serializers import llm_provider_to_response, setting_to_response
 from cognis.core import executor_management, route_management, routing_management
+from cognis.core.credential_management import (
+    CredentialManagement,
+    CredentialManagementError,
+    ManagedStore,
+)
 from cognis.core.executor_management import ExecutorManagementDependencies
 from cognis.core.management_access import ManagementActor
 from cognis.core.provider_management import ProviderManagement
@@ -43,6 +48,11 @@ from cognis.store.queries import (
     list_llm_providers,
     list_settings,
 )
+from cognis.tools.builtin.credential_management import (
+    MANAGE_CREDENTIALS,
+    credential_error_result,
+    run_credential_action,
+)
 
 
 @dataclass(frozen=True)
@@ -58,6 +68,7 @@ class SystemManagementDependencies:
     provider_test_results: dict[str, Any]
     step_profiles: StepProfileManagement | None = None
     usage_price_publisher: Any | None = None
+    stored_values: CredentialManagement | None = None
 
 
 _SECRET_KEYS = frozenset(
@@ -118,7 +129,16 @@ class _ExecutorProvisioningResponse:
     payload: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class _StoredValueResponse:
+    """What is known about stored values. It never holds one, but its keys look as if it did."""
+
+    payload: dict[str, Any]
+
+
 def _output(value: Any) -> Any:
+    if isinstance(value, _StoredValueResponse):
+        return value.payload
     if isinstance(value, _ExecutorProvisioningResponse):
         payload = dict(value.payload)
         reference = payload.pop("token_ref")
@@ -179,6 +199,8 @@ async def handle_system_management_tool(
             is_error=True,
             metadata={"code": "system_management_error", "status_code": exc.status_code},
         )
+    except CredentialManagementError as exc:
+        return credential_error_result(exc)
     except ValueError:
         # Validation errors may embed credential values. Never echo exception input.
         return ToolResult(
@@ -205,7 +227,22 @@ async def _dispatch(
         return await _executors(action, args, deps, actor, agent_id=agent_id)
     if name == "manage_settings":
         return await _settings(action, args, deps, actor)
+    if name == MANAGE_CREDENTIALS:
+        return await _stored_values(args, deps, actor, agent_id=agent_id)
     raise ValueError("Unknown management tool")
+
+
+async def _stored_values(
+    args: dict[str, Any],
+    deps: SystemManagementDependencies,
+    actor: ManagementActor,
+    *,
+    agent_id: str,
+) -> Any:
+    if deps.stored_values is None:
+        raise api_exception(503, "unavailable", "Stored values are unavailable")
+    store = ManagedStore(actor.email, agent_id, system=actor.role == "admin")
+    return _StoredValueResponse(await run_credential_action(deps.stored_values, store, args))
 
 
 async def _providers(
@@ -425,7 +462,7 @@ async def _executors(
         if not payload.executor_id:
             raise ValueError("An explicit executor_id is required for reconciliation")
         result = await service.create_executor_route(
-            deps.executors, actor, payload, preview=preview
+            deps.executors, actor, payload, preview=preview, caller_agent_id=agent_id
         )
     elif action in {"update", "set_default"}:
         update_payload = (
@@ -440,6 +477,7 @@ async def _executors(
             ExecutorUpdateRequest.model_validate(update_payload),
             expected_updated_at=args["expected_updated_at"],
             preview=preview,
+            caller_agent_id=agent_id,
         )
     elif action == "delete":
         await service.delete_executor_route(

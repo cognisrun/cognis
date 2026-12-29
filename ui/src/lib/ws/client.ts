@@ -1,6 +1,7 @@
 import { writable, get } from 'svelte/store';
 import { downloadBlob } from '$lib/attachments/save';
 import { metadataReadFlights } from '$lib/api/read-flights';
+import { startupReads } from '$lib/api/startup-reads';
 import { dashboardRealtimeLoads } from '$lib/dashboard/realtime';
 
 import { getWebSocketUrl } from '$lib/config';
@@ -181,11 +182,15 @@ export class CognisWebSocketClient {
       this.state.set({ status: 'stalled', attempts: this.reconnectAttempts, lastError: 'Authentication required' });
       return;
     }
+    // A provisionally shown account connects once the server confirmed it: the (app) layout connects again then.
+    if (authState.provisional) return;
 
     if (
       this.socket &&
       (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)
     ) {
+      // Frames held while the account was being confirmed go out on the socket that survived.
+      this.flushQueue();
       return;
     }
 
@@ -354,6 +359,8 @@ export class CognisWebSocketClient {
     this.socket?.close();
     this.socket = null;
     this.authenticated = false;
+    // Frames held for the signed-out account never go out on a later account's socket.
+    this.queuedMessages = [];
     this.markChatV2WireDisconnected();
     this.state.set(initialState);
   }
@@ -503,7 +510,9 @@ export class CognisWebSocketClient {
     if (
       !this.socket ||
       this.socket.readyState !== WebSocket.OPEN ||
-      !this.authenticated
+      !this.authenticated ||
+      // A socket that survived a resume sends nothing until the server confirmed the account again.
+      this.authProvider.getSnapshot().provisional
     ) {
       this.queuedMessages.push(serialized);
       this.connect();
@@ -550,7 +559,8 @@ export class CognisWebSocketClient {
   }
 
   private flushQueue(): void {
-    if (!this.socket || this.socket.readyState !== WebSocket.OPEN || !this.authenticated) {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN || !this.authenticated
+      || this.authProvider.getSnapshot().provisional) {
       return;
     }
 
@@ -626,6 +636,8 @@ export class CognisWebSocketClient {
       }
       if (payload.type === 'authenticated') {
         const isReconnect = this.hasAuthenticatedBefore;
+        // Hints were missed while disconnected: reads after this must not take startup answers.
+        if (isReconnect) startupReads.seal();
         this.hasAuthenticatedBefore = true;
         this.authenticated = true;
         this.reconnectAttempts = 0;

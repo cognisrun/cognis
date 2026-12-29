@@ -43,6 +43,14 @@ or value; for to-dos, journal items and logs) or `"layout": "table"`. A table wi
 an image column shows cards on phones unless it sets `layout: "table"`; desktops
 keep the table. Roles come from `title_column`, `subtitle_column`, `status_column`,
 `tone_column`, `trailing_column` and `chip_columns` (1-3 keys of declared columns).
+A `"layout": "news"` table shows story cards from the row fields `title`,
+`consequence`, `url`, `outlet`, `topic`, `published_at` and the image column.
+`size_column` (a declared column, news only) sizes each row by its value: `hero`
+(full width, large image, big headline), `large` (standard card with image) or
+`compact` (one headline line with a small thumbnail, or the outlet's initial
+without an image); any other value shows a standard card. Without it the first
+row is wide and a row with `preview` turns every row into a headline. Static and
+PDF exports print the same stories stacked in row order.
 Omitted, the first priority 1 columns (not the image) are title and subtitle, a
 column keyed `status` is the badge, the row field `tone` (`positive`, `warning`,
 `critical`, `info`) colours it, and the other priority 1 and 2 columns become
@@ -105,7 +113,8 @@ to a table with `row_key`; `when` only hides buttons, so the workflow must still
 verify the record may change.
 For an overview, prefer one `actions` panel over inline `action` forms:
 `{"type": "actions", "items": [{"run": "<action>", "label": "...", "icon": "plus"}]}`
-renders buttons that open each form in a dialog or bottom sheet.
+renders buttons that open each form in a dialog or bottom sheet. `copy_text` (text, `bind`
+or a `query` with one `value` row) on the block adds a Copy button, Share on phones.
 An expanded `data_table` row lists all non-image columns, including
 `priority: 3` columns that appear only there; `detail_columns: ["<key>", ...]`
 chooses and orders declared columns. Image columns render
@@ -235,6 +244,11 @@ hover/tap explanation such as the absolute change. An optional `sparkline`
 query returning `x`, `y` (with `sparkline_time_bucket`, a chart `time_bucket`)
 draws the trend under the value. Keep a text `delta` without `delta_unit` for
 remarks that are not a change.
+
+A hero `dek` query returns one row with a text `value`; a markdown `content`
+query returns at most one row whose `value` is Markdown (NULL or no row shows
+nothing), for a sentence with emphasis computed from data. Escape collected text
+in it (`regexp_replace(title, '([\\`*_\[\]()!<>#~|])', '\\\1', 'g')`).
 
 Jinja supports `sum,min,max,avg,round,selectattr,rejectattr,map,sort,groupby,unique,
 first,last,count,list`, the helpers `date_bucket`, `days_between` and `now`, and

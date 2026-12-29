@@ -171,7 +171,10 @@ async def post_side_thread_message(
         # Same conversation authority as creating it: owner, agent use, active.
         await _require_mutable_conversation(request, current.conversation_id)
         view = await service.follow_up(
-            user_email=user.email, thread_id=thread_id, content=payload.content
+            user_email=user.email,
+            thread_id=thread_id,
+            content=payload.content,
+            attachments=payload.attachments,
         )
     except SideThreadError as exc:
         raise _error(exc) from exc

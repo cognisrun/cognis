@@ -1,0 +1,78 @@
+{
+  "id": "engineering",
+  "label": {"en": "Software engineering", "cs": "Vývoj softwaru"},
+  "version": 1,
+  "families": {
+    "signal": {"one": {"en": "alert", "cs": "alert"}, "many": {"en": "alerts", "cs": "alerty"}}
+  },
+  "kinds": [
+    {"kind": "pr", "family": "task", "label": {"en": "Pull request", "cs": "Pull request"}, "statuses": [
+      {"status": "draft", "lane": "watch", "label": {"en": "Draft", "cs": "Koncept"}, "definition": "marked as a draft; evidence: the draft flag"},
+      {"status": "waiting_review", "lane": "waiting", "label": {"en": "Waiting for review", "cs": "Čeká na review"}, "definition": "open, not a draft, no review decision yet; evidence: the review state"},
+      {"status": "changes_requested", "lane": "needs_you", "label": {"en": "Changes requested", "cs": "Požadované změny"}, "definition": "a reviewer asked for changes that are still open; evidence: the review state"},
+      {"status": "approved_green", "lane": "needs_you", "label": {"en": "Approved · checks green", "cs": "Schváleno · kontroly prošly"}, "definition": "approved and every required check passes; evidence: an approving review and the check results read as passing"},
+      {"status": "approved_failing", "lane": "needs_you", "label": {"en": "Approved · checks failing", "cs": "Schváleno · kontroly selhávají"}, "definition": "approved but a required check fails; evidence: an approving review and a failing check result"},
+      {"status": "dirty_conflict", "lane": "needs_you", "label": {"en": "Merge conflict", "cs": "Konflikt při slučování"}, "definition": "cannot merge because it conflicts with its base; evidence: the mergeable state"},
+      {"status": "merged", "lane": "done", "label": {"en": "Merged", "cs": "Sloučeno"}, "definition": "merged; evidence: the merged state"},
+      {"status": "closed", "lane": "done", "label": {"en": "Closed", "cs": "Zavřeno"}, "definition": "closed without merging; evidence: the closed state"}
+    ]},
+    {"kind": "review_request", "family": "request", "label": {"en": "Review request", "cs": "Žádost o review"}, "statuses": [
+      {"status": "requested", "lane": "needs_you", "label": {"en": "Review requested", "cs": "Žádost o review"}, "definition": "the person is asked to review and has not yet; evidence: a pending request naming them"},
+      {"status": "submitted", "lane": "done", "label": {"en": "Review submitted", "cs": "Review odesláno"}, "definition": "the person submitted the review; evidence: their review"}
+    ]},
+    {"kind": "issue", "family": "task", "label": {"en": "Issue", "cs": "Issue"}, "statuses": [
+      {"status": "open", "lane": "watch", "label": {"en": "Open", "cs": "Otevřeno"}, "definition": "open and not assigned to the person; evidence: the state and assignees"},
+      {"status": "assigned_me", "lane": "needs_you", "label": {"en": "Assigned to you", "cs": "Přiřazeno vám"}, "definition": "open and assigned to the person; evidence: the assignees"},
+      {"status": "stale", "lane": "needs_you", "label": {"en": "Stale", "cs": "Bez pohybu"}, "definition": "assigned to the person with no recent activity; evidence: the last activity date"},
+      {"status": "in_progress", "lane": "waiting", "label": {"en": "In progress", "cs": "Rozpracováno"}, "definition": "someone else is working on it; evidence: an in-progress state, assignee or linked work"},
+      {"status": "closed", "lane": "done", "label": {"en": "Closed", "cs": "Zavřeno"}, "definition": "closed; evidence: the closed state"}
+    ]},
+    {"kind": "ask", "family": "request", "label": {"en": "Ask", "cs": "Dotaz"}, "statuses": [
+      {"status": "unanswered", "lane": "needs_you", "label": {"en": "Unanswered", "cs": "Bez odpovědi"}, "definition": "someone asked the person, who has not replied; evidence: the ask and no later reply from the person"},
+      {"status": "waiting_reply", "lane": "waiting", "label": {"en": "Waiting for a reply", "cs": "Čeká na odpověď"}, "definition": "the person wrote last and waits for an answer; evidence: the person's message is the latest"},
+      {"status": "answered", "lane": "done", "label": {"en": "Answered", "cs": "Zodpovězeno"}, "definition": "answered; evidence: the reply"},
+      {"status": "dropped", "lane": "done", "label": {"en": "Dropped", "cs": "Zahozeno"}, "definition": "no longer needed; evidence: the thread was closed or withdrawn"}
+    ]},
+    {"kind": "alert", "family": "signal", "label": {"en": "Alert", "cs": "Alert"}, "statuses": [
+      {"status": "firing_critical", "lane": "needs_you", "severity": "high", "label": {"en": "Firing · critical", "cs": "Hoří · kritické"}, "definition": "firing at critical severity; evidence: the alert state and severity"},
+      {"status": "firing_warning", "lane": "watch", "severity": "medium", "label": {"en": "Firing · warning", "cs": "Hoří · varování"}, "definition": "firing below critical severity; evidence: the alert state and severity"},
+      {"status": "resolved", "lane": "done", "label": {"en": "Resolved", "cs": "Vyřešeno"}, "definition": "no longer firing; evidence: the resolved state"}
+    ]},
+    {"kind": "meeting", "family": "meeting", "label": {"en": "Meeting", "cs": "Schůzka"}, "statuses": [
+      {"status": "prep_needed", "lane": "needs_you", "label": {"en": "Prep needed", "cs": "Potřebuje přípravu"}, "definition": "an upcoming meeting the person must prepare for; evidence: the invite and an open preparation ask"},
+      {"status": "scheduled", "lane": "watch", "label": {"en": "Scheduled", "cs": "Naplánováno"}, "definition": "an upcoming meeting with nothing to prepare; evidence: the invite"},
+      {"status": "done", "lane": "done", "label": {"en": "Done", "cs": "Hotovo"}, "definition": "the meeting is over; evidence: its end time has passed"}
+    ]},
+    {"kind": "deploy", "family": "signal", "label": {"en": "Deploy", "cs": "Nasazení"}, "statuses": [
+      {"status": "failed", "lane": "needs_you", "severity": "high", "label": {"en": "Failed", "cs": "Selhalo"}, "definition": "a deployment failed; evidence: its failed status"},
+      {"status": "succeeded", "lane": "watch", "severity": "low", "label": {"en": "Succeeded", "cs": "Proběhlo"}, "definition": "a deployment succeeded; evidence: its succeeded status"}
+    ]}
+  ],
+  "link_roles": {"pr": "record", "issue": "record", "review_request": "thread", "ask": "thread", "alert": "signal", "deploy": "signal", "meeting": "event"},
+  "attrs": {"alert": {"name": "alertname", "scope": "site", "severity": "severity", "started_at": "startsAt"}},
+  "severity_map": {"critical": "high", "warning": "medium", "info": "low"},
+  "areas": [
+    {"id": "operations", "label": {"en": "Operations", "cs": "Provoz"}, "match": {"families": ["signal"]},
+     "presentation": "page", "lanes": ["needs_you", "waiting", "watch"],
+     "sort": [{"column": "severity", "dir": "desc"}, {"column": "first_seen_at", "dir": "asc"}],
+     "group_by": ["name", "scope"], "today": "high_collapsed"},
+    {"id": "engineering", "label": {"en": "Engineering", "cs": "Vývoj"}, "match": {"kinds": ["pr", "review_request", "issue"]},
+     "presentation": "tab", "lanes": ["needs_you", "waiting", "watch"], "today": "all"},
+    {"id": "communication", "label": {"en": "Communication", "cs": "Komunikace"}, "match": {"kinds": ["ask", "meeting"]},
+     "presentation": "tab", "lanes": ["needs_you", "waiting", "watch"], "today": "all"}
+  ],
+  "pipelines": [
+    {"id": "fix_and_ship", "label": {"en": "Fix and ship", "cs": "Opravit a nasadit"}, "applies_to": {"kinds": ["issue"]},
+     "authorize_default": ["investigate", "implement"],
+     "stages": [
+      {"id": "investigate", "kind": "agent", "label": {"en": "Investigate", "cs": "Prozkoumat"}},
+      {"id": "implement", "kind": "agent", "label": {"en": "Implement the fix", "cs": "Udělat opravu"}},
+      {"id": "await_review", "kind": "watch", "label": {"en": "Wait for the review", "cs": "Počkat na review"},
+       "until": {"link": "pr", "status_in": ["approved_green", "merged"]}, "fail_on": [], "timeout_hours": 72, "on_timeout": "gate"}
+    ]}
+  ],
+  "source_actions": [
+    {"verb": "acknowledge", "label": {"en": "Acknowledge", "cs": "Potvrdit"}, "kinds": ["alert"]},
+    {"verb": "silence", "label": {"en": "Silence", "cs": "Ztlumit"}, "kinds": ["alert"]}
+  ]
+}

@@ -11,7 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
@@ -38,6 +38,7 @@ from cognis.api.models import (
     StepResponseRequest,
     StepRunResponse,
     TaskActionResponse,
+    TaskAgentFix,
     TaskBoardColumnResponse,
     TaskBoardDoneGroupResponse,
     TaskBoardItemResponse,
@@ -70,6 +71,8 @@ from cognis.api.task_projection import (
     build_task_workflow_projection,
 )
 from cognis.core.agent_profiles import resolve_agent_profile
+from cognis.core.failure_fixes import failure_fix_target, request_failure_fix
+from cognis.core.gate_drafts import GateDraftConflict, GateDraftError
 from cognis.core.immutable_prefix import ImmutablePrefixEntry
 from cognis.core.management import (
     resolve_task_pause_action,
@@ -95,12 +98,14 @@ from cognis.core.workflow_management import (
 )
 from cognis.models.agent import AgentDefinition
 from cognis.models.deliverable import TaskDeliverableFreshness
+from cognis.models.rich_actions import AgentFixRequest
 from cognis.models.session import ConversationContext, ConversationLineage, SessionEvent
 from cognis.models.task import (
     TaskDelivery,
     TaskModel,
     WorkOrigin,
     validate_task_delivery,
+    work_authorization_of,
     work_external_of,
     work_origin_of,
 )
@@ -2461,6 +2466,58 @@ async def task_retry(
     return TaskActionResponse(ok=True, task_id=task_id, status=str(task.status))
 
 
+@router.get("/api/v1/tasks/{task_id}/fix", response_model=TaskAgentFix)
+async def task_fix(request: Request, task_id: str) -> TaskAgentFix:
+    """Who would handle a request to fix this failed task, where, and how far one got."""
+    user = require_current_user(request)
+    async with request.app.state.session_factory() as db:
+        task = await db.get(Task, task_id)
+        target = (
+            await failure_fix_target(db, task)
+            if task is not None and task.created_by == user.email
+            else None
+        )
+    if target is None:
+        raise HTTPException(status_code=404, detail="No failed task to fix")
+    return TaskAgentFix(
+        agent_id=target.agent_id,
+        agent_name=target.agent_name,
+        conversation_id=target.conversation_id,
+        state=target.state,
+    )
+
+
+@router.post("/api/v1/tasks/{task_id}/fix", response_model=TaskAgentFix)
+async def request_task_fix(
+    request: Request, task_id: str, payload: AgentFixRequest
+) -> TaskAgentFix:
+    """Ask the agent of a failed task to fix it, in the conversation that handles the incident."""
+    user = require_current_user(request)
+    forbid_mutation_for_viewer(request)
+    sessions = request.app.state.session_manager
+
+    async def main_chat(user_email: str, agent_id: str) -> str:
+        conversation = await sessions.get_or_create_agent_direct_conversation(
+            user_email=user_email, agent_id=agent_id
+        )
+        return str(conversation.conversation_id)
+
+    target = await request_failure_fix(
+        request.app.state.session_factory,
+        request.app.state.turn_scheduler,
+        user_email=user.email,
+        task_id=task_id,
+        body=payload.body,
+        main_chat=main_chat,
+    )
+    return TaskAgentFix(
+        agent_id=target.agent_id,
+        agent_name=target.agent_name,
+        conversation_id=target.conversation_id,
+        state=target.state,
+    )
+
+
 @router.post("/api/v1/tasks/{task_id}/rerun", response_model=TaskRerunResponse)
 async def task_rerun(request: Request, task_id: str) -> TaskRerunResponse:
     forbid_mutation_for_viewer(request)
@@ -2505,7 +2562,13 @@ async def gate_response(
             task_queue=request.app.state.task_queue,
             session_factory=request.app.state.session_factory,
             user_email=task.created_by,
+            draft_text=payload.draft_text,
+            draft_sha256=payload.draft_sha256,
         )
+    except GateDraftConflict as exc:
+        raise api_exception(409, "draft_changed", str(exc)) from exc
+    except GateDraftError as exc:
+        raise api_exception(422, "validation_error", str(exc)) from exc
     except ValueError as exc:
         message = str(exc)
         if message == "No pending gate for task":
@@ -3213,6 +3276,7 @@ def _row_to_task(row: Any) -> TaskModel:
         source_ref=row.source_ref,
         origin=work_origin_of(row),
         external=work_external_of(row),
+        work_authorization=work_authorization_of(row),
         delivery=TaskDelivery(mode=row.delivery_mode, target=row.delivery_target),
         completion_delivery=CompletionDeliveryPolicy(
             completion_mode_family=getattr(row, "completion_mode_family", "default"),

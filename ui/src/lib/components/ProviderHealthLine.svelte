@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import RefreshCw from 'lucide-svelte/icons/refresh-cw';
   import { auth } from '$lib/stores/auth';
   import { loadProviderMonitor, needsReauthorization, providerMonitoring } from '$lib/provider-monitor';
@@ -76,6 +77,6 @@
     </div>
   {/if}
   {#if !compact && value?.usage?.usage_url}
-    <a class="mt-2 inline-block text-xs text-accent hover:text-accent-hover underline" href={value.usage.usage_url} target="_blank" rel="noreferrer">Open provider usage dashboard</a>
+    <a class="mt-2 inline-block text-xs text-accent hover:text-accent-hover underline" href={value.usage.usage_url} target="_blank" rel="noreferrer">Open provider usage dashboard<ExternalLinkMark href={value.usage.usage_url} /></a>
   {/if}
 </div>

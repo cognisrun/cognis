@@ -186,9 +186,9 @@ def test_standalone_resolves_mermaid_and_source_list_compatibility_aliases() -> 
 
     assert "Air --&gt; Whiskers" in rendered
     soup = BeautifulSoup(rendered, "html.parser")
-    source = soup.find("a", string="Why cats do not taste sweetness")
+    source = soup.find("a", href="https://doi.org/10.1371/journal.pgen.0010003")
     assert source is not None
-    assert source.get("href") == "https://doi.org/10.1371/journal.pgen.0010003"
+    assert source.get_text() == "Why cats do not taste sweetness"
     assert "Source 1" not in rendered
 
 
@@ -733,47 +733,88 @@ async def test_missing_payload_exports_return_structured_errors(
 
 
 @pytest.mark.asyncio
-async def test_managed_deliverable_has_no_owner_global_browser_or_public_fallback(
+async def test_the_owner_opens_exports_and_public_links_of_a_managed_childs_document(
     task_continuation_db: object,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from tests.unit.test_artifact_virtual_deliverable_refs import _seed_managed_deliverables
 
     await _seed_managed_deliverables(task_continuation_db)
-    share = deliverable_links.signed_deliverable_view_link(
-        task_continuation_db.artifact_store,
-        "dlv_child",
-        base_url="http://testserver",
-        ttl_seconds=60,
-    )
-    token = _share_token(share.url)
-
+    paths = [
+        "/api/v1/deliverables/dlv_child",
+        "/api/v1/deliverables/dlv_child/view",
+        "/api/v1/deliverables/dlv_child/download.pdf",
+        "/api/v1/deliverables/dlv_child/download.html",
+        "/api/v1/deliverables/dlv_child/download.md",
+    ]
     with _client(task_continuation_db, monkeypatch, email="owner@example.com") as client:
-        detail = client.get("/api/v1/deliverables/dlv_child")
-        view = client.get("/api/v1/deliverables/dlv_child/view")
-        pdf = client.get("/api/v1/deliverables/dlv_child/download.pdf")
-        html_download = client.get("/api/v1/deliverables/dlv_child/download.html")
-        markdown_download = client.get("/api/v1/deliverables/dlv_child/download.md")
+        owner = {path: client.get(path).status_code for path in paths}
         share_link = client.post("/api/v1/deliverables/dlv_child/share-link")
-        public_view = client.get(f"/api/v1/deliverables/share/{token}/view")
-        public_pdf = client.get(f"/api/v1/deliverables/share/{token}/download.pdf")
-        public_html = client.get(f"/api/v1/deliverables/share/{token}/download.html")
-        public_markdown = client.get(f"/api/v1/deliverables/share/{token}/download.md")
+    with _client(task_continuation_db, monkeypatch, email="other@example.com") as client:
+        other = {path: client.get(path).status_code for path in paths}
+        other_link = client.post("/api/v1/deliverables/dlv_child/share-link")
+        # Anyone with the link the owner made opens it.
+        assert share_link.status_code == 200
+        token = _share_token(share_link.json()["url"])
+        public = {
+            suffix: client.get(f"/api/v1/deliverables/share/{token}/{suffix}").status_code
+            for suffix in ("view", "download.pdf", "download.html", "download.md")
+        }
 
-    assert detail.status_code == 404
-    assert view.status_code == 404
-    assert pdf.status_code == 404
-    assert html_download.status_code == 404
-    assert markdown_download.status_code == 404
-    assert share_link.status_code == 404
-    assert public_view.status_code == 404
-    assert public_pdf.status_code == 404
-    assert public_html.status_code == 404
-    assert public_markdown.status_code == 404
+    # A document is the owner's whichever conversation wrote it: no chat scope is needed,
+    # and the owner can publish it with a link like any other document.
+    assert owner == dict.fromkeys(paths, 200)
+    assert public == dict.fromkeys(public, 200)
+    assert other == dict.fromkeys(paths, 404)
+    assert other_link.status_code == 404
 
 
 @pytest.mark.asyncio
-async def test_managed_deliverable_exports_follow_the_chat_scope_of_the_view(
+async def test_only_the_owner_publishes_a_revision_someone_else_wrote(
+    task_continuation_db: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The author of a revision of another person's document reads it but cannot publish it."""
+    from cognis.store.models import Agent, User
+    from cognis.store.queries import create_conversation, create_deliverable
+
+    factory = task_continuation_db
+    async with factory() as session:
+        session.add(User(email="author@example.com", name="Author"))
+        await session.flush()
+        session.add(Agent(agent_id="agent-author", owner_email="author@example.com", name="Author"))
+        await session.flush()
+        await create_conversation(
+            session,
+            "author@example.com",
+            "agent-author",
+            "agent_work",
+            conversation_id="conv-author",
+        )
+        row = await create_deliverable(
+            session,
+            deliverable_id="dlv_authored",
+            conversation_id="conv-author",
+            content="Written for the owner",
+            artifact_store=factory.artifact_store,
+        )
+        # A revision of the owner's document keeps its owner, whoever's chat wrote it.
+        row.owner_email = "owner@example.com"
+        await session.commit()
+
+    with _client(factory, monkeypatch, email="author@example.com") as client:
+        author_read = client.get("/api/v1/deliverables/dlv_authored")
+        author_link = client.post("/api/v1/deliverables/dlv_authored/share-link")
+    with _client(factory, monkeypatch, email="owner@example.com") as client:
+        owner_link = client.post("/api/v1/deliverables/dlv_authored/share-link")
+
+    assert author_read.status_code == 200
+    assert author_link.status_code == 404
+    assert owner_link.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_managed_deliverable_exports_open_for_the_owner_in_any_chat_scope(
     task_continuation_db: object,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -792,9 +833,8 @@ async def test_managed_deliverable_exports_follow_the_chat_scope_of_the_view(
                 response = fetch(client, suffix, accessor)
                 assert response.status_code == 200, (suffix, accessor)
                 assert response.content.lstrip().lower().startswith(magic.lower())
-            assert fetch(client, suffix).status_code == 404
-            assert fetch(client, suffix, "conv-sibling").status_code == 404
-            assert fetch(client, suffix, "conv-unrelated").status_code == 404
+            for accessor in (None, "conv-sibling", "conv-unrelated"):
+                assert fetch(client, suffix, accessor).status_code == 200, (suffix, accessor)
         # The standalone page hands its scope on to the downloads it offers.
         view = client.get(
             "/api/v1/deliverables/dlv_child/view",
@@ -1146,7 +1186,10 @@ def test_standalone_figure_omits_external_image_but_keeps_link_caption_and_times
         )
     )
     assert '<img src="https://example.org/external.png"' not in rendered
-    assert '<a href="https://example.org/external.png">Open figure</a>' in rendered
+    assert (
+        '<a href="https://example.org/external.png">Open figure<span class="external-link-mark"'
+        in rendered
+    )
     assert "Remote figure caption." in rendered
     assert "07:00 CEST" in rendered
     assert "Source: " not in rendered
@@ -2872,6 +2915,32 @@ def test_actions_block_items_name_declared_actions(items: list[dict]) -> None:
         )
 
 
+def test_bare_action_buttons_print_as_flat_options_without_a_card() -> None:
+    payload = {
+        "actions": {
+            "lapse": {"label": "Let it lapse", "group": "sub", "chat": "Let it lapse"},
+            "keep": {"label": "Keep it", "group": "sub", "chat": "Keep it"},
+        },
+        "blocks": [
+            {"type": "action", "run": "lapse"},
+            {"type": "action", "run": "keep"},
+            {"type": "action", "title": "Keep a card", "run": "keep"},
+        ],
+    }
+    soup = BeautifulSoup(
+        render_standalone_html(_row(rich_payload=payload), render_target="pdf"), "html.parser"
+    )
+
+    assert [
+        pill.get_text(strip=True) for pill in soup.select(".block-action-option .action-pill")
+    ] == [
+        "Let it lapse",
+        "Keep it",
+    ]
+    # An action with a heading of its own is still a card.
+    assert len(soup.select(".card-variant-action")) == 1
+
+
 def test_pdf_live_action_in_accordion_describes_the_declared_action() -> None:
     rendered = render_standalone_html(
         _row(
@@ -2898,7 +2967,7 @@ def test_pdf_live_action_in_accordion_describes_the_declared_action() -> None:
         ),
         render_target="pdf",
     )
-    card = BeautifulSoup(rendered, "html.parser").select_one(".card-variant-action")
+    card = BeautifulSoup(rendered, "html.parser").select_one(".block-action-option")
 
     assert card is not None
     text = card.get_text(" ", strip=True)
@@ -2996,6 +3065,154 @@ def test_pdf_data_table_image_column_embeds_only_manifest_images() -> None:
     assert cells[2].get_text(strip=True) == ""
     assert shown not in rendered and unauthorized not in rendered
     assert requested == [key]
+
+
+def test_an_exported_item_list_shows_source_pictures_and_the_verbs_each_row_offers() -> None:
+    picture = "art_" + "1" * 32
+    key = "media_" + "1" * 24
+    resolved = ResolvedMedia(src="/api/v1/deliverables/x/media/" + key, mime_type="image/png")
+    undeclared = "art_" + "2" * 32
+    resolved_refs: list[str] = []
+    verbs = [
+        {"id": "review", "label": "Review", "when": {"column": "can_review", "equals": True}},
+        {"id": "reply", "label": "Reply", "when": {"column": "kind", "in": ["ask", "mail"]}},
+        {"id": "explain", "label": "Explain"},
+    ]
+
+    def resolver(reference: object, _target: object) -> ResolvedMedia:
+        resolved_refs.append(reference.ref_id)  # type: ignore[attr-defined]
+        return resolved
+
+    rendered = render_standalone_html(
+        _row(
+            rich_payload={
+                "media_manifest": {key: {"artifact_ref": picture, "mime_type": "image/png"}},
+                "blocks": [
+                    {
+                        "type": "data_table",
+                        "layout": "items",
+                        "row_key": "key",
+                        "columns": [
+                            {"key": "title", "label": "Title"},
+                            {"key": "source", "label": "Source"},
+                            {"key": "can_review", "label": "Review"},
+                            {
+                                "key": "source_icon",
+                                "label": "Source",
+                                "format": "image",
+                                "images": [{"key": key, "alt": "Tracker"}],
+                            },
+                        ],
+                        "rows": [
+                            {
+                                "key": "a",
+                                "title": "Fix login",
+                                "source": "Tracker · 3 d idle",
+                                "can_review": True,
+                                "kind": "ask",
+                                "source_icon": picture,
+                            },
+                            {
+                                "key": "b",
+                                "title": "Reply to Bob",
+                                "source": "Mail · 2 h idle",
+                                "can_review": False,
+                                "kind": "mail",
+                                # The row lists its own order: Explain before Reply.
+                                "order": '["explain", "reply"]',
+                                "source_icon": "mail",
+                            },
+                            {
+                                "key": "c",
+                                "title": "Not declared",
+                                "source": "Other · 1 d idle",
+                                "can_review": 1,
+                                "kind": "note",
+                                "source_icon": undeclared,
+                            },
+                        ],
+                        "item": {
+                            "title_column": "title",
+                            "source": {"label_column": "source", "icon_column": "source_icon"},
+                            "work": {
+                                "verbs": verbs,
+                                "verbs_column": "order",
+                                "inline": 2,
+                                "agents": ["a1"],
+                            },
+                        },
+                    }
+                ],
+            }
+        ),
+        media_resolver=resolver,
+        render_target="html",
+    )
+    rows = BeautifulSoup(rendered, "html.parser").select(".rich-item-list li")
+
+    assert [
+        row.select_one(".rich-item-source-image")["src"]
+        if row.select_one(".rich-item-source-image")
+        else None
+        for row in rows
+    ] == [resolved.src, None, None]
+    assert rows[0].select_one(".rich-item-source-image")["alt"] == "Tracker"
+    # A picture the manifest does not declare is never resolved nor shown.
+    assert resolved_refs == [key] and undeclared not in rendered
+    assert [[verb.get_text() for verb in row.select(".rich-item-verb")] for row in rows] == [
+        ["Review", "Reply"],
+        ["Explain", "Reply"],
+        ["Explain"],
+    ]
+
+
+@pytest.mark.parametrize("target", ["html", "pdf"])
+def test_an_embedded_source_picture_is_embedded_once_however_many_rows_show_it(
+    target: str,
+) -> None:
+    # A static copy embeds its pictures; a source's icon on 300 rows was 300 copies and
+    # took a real board past the PDF's input limit.
+    picture = "art_" + "1" * 32
+    key = "media_" + "1" * 24
+    data = "data:image/png;base64," + "A" * 4000
+    payload = {
+        "media_manifest": {key: {"artifact_ref": picture, "mime_type": "image/png"}},
+        "blocks": [
+            {
+                "type": "data_table",
+                "layout": "items",
+                "row_key": "key",
+                "columns": [
+                    {"key": "title", "label": "Title"},
+                    {
+                        "key": "icon",
+                        "label": "Source",
+                        "format": "image",
+                        "images": [{"key": key, "alt": "Tracker"}],
+                    },
+                ],
+                "rows": [
+                    {"key": str(n), "title": f"Item {n}", "src": "Tracker", "icon": picture}
+                    for n in range(50)
+                ],
+                "item": {
+                    "title_column": "title",
+                    "source": {"label_column": "src", "icon_column": "icon"},
+                },
+            }
+        ],
+    }
+    rendered = render_standalone_html(
+        _row(rich_payload=payload),
+        media_resolver=lambda _reference, _target: ResolvedMedia(src=data, mime_type="image/png"),
+        render_target=target,
+    )
+    page = BeautifulSoup(rendered, "html.parser")
+    marks = page.select(".rich-item-list li .rich-item-source-image")
+    assert len(marks) == 50 and rendered.count(data) == 1
+    (media,) = {name for mark in marks for name in mark["class"] if name.startswith("rich-media-")}
+    assert f'.{media} {{ background-image: url("{data}"); }}' in rendered
+    assert {mark["aria-label"] for mark in marks} == {"Tracker"}
 
 
 @pytest.mark.parametrize("target", ["html", "pdf"])
@@ -3131,7 +3348,7 @@ def test_standalone_html_renders_payload_and_block_sources_with_safe_clickable_l
         )
     )
 
-    assert rendered.count(">Payload source</a>") == 2
+    assert rendered.count('>Payload source<span class="external-link-mark"') == 2
     assert 'href="https://example.com/report?x=1&amp;y=2"' in rendered
     assert "Primary evidence" in rendered
     assert 'href="https://example.org/source"' in rendered
@@ -3694,6 +3911,197 @@ async def test_pdf_render_smoke_and_input_cap() -> None:
 
     with pytest.raises(DeliverableRenderError, match="render_input_too_large"):
         await render_pdf_bytes("x" * (20 * 1024 * 1024 + 1))
+
+
+def _board_html(group: dict[str, Any], rows: list[dict[str, Any]]) -> BeautifulSoup:
+    payload, _warnings = normalize_rich_payload(
+        {
+            "metadata": {"toc": False},
+            "actions": {
+                "set_status": {
+                    "label": "Move",
+                    "inputs": {
+                        "key": {"type": "text", "max_length": 64},
+                        "status": {"type": "enum", "options": ["todo", "doing", "done", "parked"]},
+                    },
+                    "workflow": {"steps": [{"name": "move", "type": "run", "prompt": "Move it."}]},
+                }
+            },
+            "blocks": [
+                {
+                    "type": "data_table",
+                    "layout": "items",
+                    "row_key": "key",
+                    "columns": [{"key": key} for key in ("key", "title", "status", "owner")],
+                    "rows": rows,
+                    "item": {"title_column": "title", "group": group},
+                }
+            ],
+        }
+    )
+    return BeautifulSoup(
+        render_standalone_html(_row(rich_payload=payload), render_target="html"), "html.parser"
+    )
+
+
+_BOARD_ROWS = [
+    {"key": "a", "title": "Write", "status": "doing", "owner": "Alice"},
+    {"key": "b", "title": "Review", "status": "todo", "owner": "Bob"},
+    {"key": "c", "title": "Publish", "status": "doing", "owner": "Bob"},
+    {"key": "d", "title": "Idea", "status": "parked", "owner": "Alice"},
+]
+_BOARD_GROUP = {
+    "column": "status",
+    "layout": "columns",
+    "move": {
+        "run": "set_status",
+        "inputs": {"key": "key"},
+        "value_input": "status",
+        "targets": [
+            {"value": "todo", "label": "To do"},
+            {"value": "doing", "label": "Doing"},
+            {"value": "done", "label": "Done"},
+        ],
+    },
+}
+
+
+def _column_summary(scope: Any) -> list[tuple[str, str, list[str]]]:
+    return [
+        (
+            column.select_one(".rich-item-group-name").get_text(),
+            column.select_one(".rich-item-group-count").get_text(),
+            [title.get_text() for title in column.select(".rich-item-title")],
+        )
+        for column in scope.select(".rich-item-column")
+    ]
+
+
+def test_a_static_board_lists_each_column_as_a_section_in_target_order() -> None:
+    soup = _board_html(_BOARD_GROUP, _BOARD_ROWS)
+
+    assert _column_summary(soup) == [
+        ("To do", "1", ["Review"]),
+        ("Doing", "2", ["Write", "Publish"]),
+        ("Done", "0", []),
+        ("parked", "1", ["Idea"]),
+    ]
+    assert not soup.select(".rich-item-lane")
+
+
+def test_a_static_board_splits_lanes_that_each_hold_every_column() -> None:
+    soup = _board_html({**_BOARD_GROUP, "lane_column": "owner"}, _BOARD_ROWS)
+
+    lanes = soup.select(".rich-item-lane")
+    assert [lane.select_one("summary .rich-item-group-name").get_text() for lane in lanes] == [
+        "Alice",
+        "Bob",
+    ]
+    assert [_column_summary(lane) for lane in lanes] == [
+        [
+            ("To do", "0", []),
+            ("Doing", "1", ["Write"]),
+            ("Done", "0", []),
+            ("parked", "1", ["Idea"]),
+        ],
+        [
+            ("To do", "1", ["Review"]),
+            ("Doing", "1", ["Publish"]),
+            ("Done", "0", []),
+            ("parked", "0", []),
+        ],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_long_grouped_item_list_prints_well_within_the_render_deadline() -> None:
+    # A busy work board: ~120 items in 3 areas, a third of them signals, each with a
+    # priority, a note, a kind icon and a source icon. Laid out as flex boxes this took
+    # minutes in WeasyPrint and the preview timed out.
+    icons = ["pull_request", "mail", "alert", "note", "message"]
+    rows = [
+        {
+            "key": f"k{n}",
+            "title": f"Item {n} with a title long enough to wrap on a phone",
+            "kind": "signal" if n < 30 else "request",
+            "note": "Asked you directly, no answer yet → Reply",
+            "badge": "Asked you",
+            "priority": ["urgent", "high", "normal", "low"][n % 4],
+            "kind_icon": "alert" if n < 30 else "message",
+            "source_icon": icons[n % 5],
+            "source": "tracker · checked 3 min ago",
+            "url": f"https://example.org/{n}",
+            "group": f"Signals in area {n % 3}" if n < 30 else f"Waiting in area {n % 3}",
+        }
+        for n in range(120)
+    ]
+    item = {
+        "title_column": "title",
+        "kind_column": "kind",
+        "note_column": "note",
+        "badge_column": "badge",
+        "priority_column": "priority",
+        "icon_column": "kind_icon",
+        "source": {"label_column": "source", "url_column": "url", "icon_column": "source_icon"},
+        "group": {"column": "group", "collapsed": True},
+    }
+    payload, _warnings = normalize_rich_payload(
+        {
+            "metadata": {"toc": False},
+            "blocks": [
+                {
+                    "type": "data_table",
+                    "title": "Everything else",
+                    "layout": "items",
+                    "row_key": "key",
+                    "columns": [{"key": key} for key in rows[0]],
+                    "item": item,
+                    "rows": rows,
+                }
+            ],
+        }
+    )
+    started = time.monotonic()
+    pdf = await render_pdf_bytes(
+        render_standalone_html(_row(rich_payload=payload), render_target="pdf")
+    )
+    elapsed = time.monotonic() - started
+    text = " ".join(page.extract_text() or "" for page in PdfReader(BytesIO(pdf.content)).pages)
+    assert "Item 119 with a title" in text
+    assert elapsed < 30, f"{elapsed:.1f}s"
+
+
+@pytest.mark.asyncio
+async def test_pdf_items_draw_the_priority_glyph_instead_of_missing_characters() -> None:
+    rows = [
+        {"key": level, "title": f"A {level} item", "priority": level}
+        for level in ("urgent", "high", "normal", "low")
+    ]
+    payload, _warnings = normalize_rich_payload(
+        {
+            "blocks": [
+                {
+                    "type": "data_table",
+                    "layout": "items",
+                    "row_key": "key",
+                    "columns": [{"key": key} for key in rows[0]],
+                    "item": {"title_column": "title", "priority_column": "priority"},
+                    "rows": rows,
+                }
+            ],
+        }
+    )
+    pdf = await render_pdf_bytes(
+        render_standalone_html(_row(rich_payload=payload), render_target="pdf")
+    )
+    reader = PdfReader(BytesIO(pdf.content))
+    text = " ".join(page.extract_text() or "" for page in reader.pages)
+    assert "A low item" in text
+    # The bars are drawn, not set in a font that lacks them (they printed as boxes).
+    assert not set(text) & {"▮", "▯"}, text
+    content = b"".join(page.get_contents().get_data() for page in reader.pages)
+    # The urgent square prints in the danger red (#b42318).
+    assert b"0.705882 0.137255 0.094118 rg" in content
 
 
 @pytest.mark.asyncio

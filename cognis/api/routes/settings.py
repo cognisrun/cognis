@@ -19,6 +19,8 @@ from cognis.api.models import (
     CodexUsageResponse,
     CursorPage,
     DismissedNoticeChangeRequest,
+    DockOpenItemChangeRequest,
+    DockOpenItemsResponse,
     DockPinChangeRequest,
     EnrichModelsPreviewRequest,
     EnrichModelsRequest,
@@ -196,6 +198,45 @@ async def user_preferences_dock_pin(
     except DockPinError as exc:
         raise api_exception(422, "validation_error", str(exc)) from exc
     except DockPinForbiddenError as exc:
+        raise api_exception(403, "forbidden", str(exc)) from exc
+
+
+@router.get("/api/v1/user-preferences/dock-open-items", response_model=DockOpenItemsResponse)
+async def user_preferences_dock_open_items(
+    request: Request, project_id: str | None = None
+) -> DockOpenItemsResponse:
+    """The caller's open items of the main dashboard's dock, or of a project's."""
+    from cognis.core.dock_open_items import DockOpenItemNotFoundError, DockOpenItemsService
+
+    user = require_current_user(request)
+    service: DockOpenItemsService = request.app.state.dock_open_items
+    try:
+        return await service.list(user.email, project_id or None)
+    except DockOpenItemNotFoundError as exc:
+        raise api_exception(404, "not_found", str(exc)) from exc
+
+
+@router.post("/api/v1/user-preferences/dock-open-items", response_model=DockOpenItemsResponse)
+async def user_preferences_dock_open_item(
+    request: Request, payload: DockOpenItemChangeRequest
+) -> DockOpenItemsResponse:
+    """Open, touch or close one item in the caller's dock on every device."""
+    from cognis.core.dock_open_items import (
+        DockOpenItemForbiddenError,
+        DockOpenItemNotFoundError,
+        DockOpenItemsService,
+    )
+
+    user = require_current_user(request)
+    service: DockOpenItemsService = request.app.state.dock_open_items
+    operation = {"open": service.open, "touch": service.touch, "close": service.close}[
+        payload.action
+    ]
+    try:
+        return await operation(user.email, payload.item, payload.project_id)
+    except DockOpenItemNotFoundError as exc:
+        raise api_exception(404, "not_found", str(exc)) from exc
+    except DockOpenItemForbiddenError as exc:
         raise api_exception(403, "forbidden", str(exc)) from exc
 
 
@@ -425,12 +466,23 @@ async def setting_reset(request: Request, key: str) -> SettingResponse:
 async def web_config_status(request: Request) -> WebConfigStatusResponse:
     """Return web backend configuration status."""
     require_admin(request)
+    from cognis.core.web_management import (
+        active_web_backends,
+        configured_web_backend_order,
+        configured_web_backends,
+        web_browser_knobs,
+    )
+    from cognis.settings_schema import WEB_FETCH_BACKEND_NAMES, WEB_SEARCH_BACKEND_NAMES
     from cognis.store.queries import get_setting_value
 
     async with request.app.state.session_factory() as session:
         legacy_backend = await get_setting_value(session, "web.backend", "direct")
-        search_backend = await get_setting_value(session, "web.search_backend", legacy_backend)
-        fetch_backend = await get_setting_value(session, "web.fetch_backend", legacy_backend)
+        search_order = await configured_web_backend_order(session, "search")
+        fetch_order = await configured_web_backend_order(session, "fetch")
+        knobs = await web_browser_knobs(session)
+        browser_search_enabled = await get_setting_value(
+            session, "web.browser_search_enabled", True
+        )
         fetch_fallback = await get_setting_value(session, "web.fetch_fallback_browser", True)
         browser_fetch_session_idle = await get_setting_value(
             session, "web.browser_fetch.session_idle_seconds", 60
@@ -457,8 +509,6 @@ async def web_config_status(request: Request) -> WebConfigStatusResponse:
         searxng_engines = await get_setting_value(session, "web.searxng_engines", "")
         searxng_categories = await get_setting_value(session, "web.searxng_categories", "")
         searxng_language = await get_setting_value(session, "web.searxng_language", "")
-        from cognis.core.web_management import configured_web_backends
-
         configured = await configured_web_backends(
             session, getattr(request.app.state.providers, "secrets", None)
         )
@@ -469,30 +519,34 @@ async def web_config_status(request: Request) -> WebConfigStatusResponse:
     brave_enabled = bool(brave_enabled)
     searxng_enabled = bool(searxng_enabled)
 
-    available_search = ["direct"]
-    if tavily_configured and tavily_enabled:
-        available_search.append("tavily")
-    if brave_configured and brave_enabled:
-        available_search.append("brave")
-    if searxng_configured and searxng_enabled:
-        available_search.append("searxng")
-
-    available_fetch = ["direct", "browser"]
-    if tavily_configured and tavily_enabled:
-        available_fetch.insert(1, "tavily")
-
-    available_union = sorted({*available_search, *available_fetch})
-    normalized_search_backend = str(search_backend) if isinstance(search_backend, str) else "direct"
-    if normalized_search_backend not in available_search:
-        normalized_search_backend = "direct"
-    normalized_fetch_backend = str(fetch_backend) if isinstance(fetch_backend, str) else "direct"
-    if normalized_fetch_backend not in available_fetch:
-        normalized_fetch_backend = "direct"
+    browser_search_enabled = browser_search_enabled is not False
+    enabled = {
+        "direct": True,
+        "tavily": tavily_configured and tavily_enabled,
+        "brave": brave_configured and brave_enabled,
+        "searxng": searxng_configured and searxng_enabled,
+    }
+    available_search = [
+        name
+        for name in WEB_SEARCH_BACKEND_NAMES
+        if (browser_search_enabled if name == "browser" else enabled[name])
+    ]
+    available_fetch = [
+        name for name in WEB_FETCH_BACKEND_NAMES if name == "browser" or enabled[name]
+    ]
+    active_search = active_web_backends(search_order, available_search)
+    active_fetch = active_web_backends(fetch_order, available_fetch)
 
     return WebConfigStatusResponse(
         backend=str(legacy_backend) if isinstance(legacy_backend, str) else "direct",
-        search_backend=normalized_search_backend,
-        fetch_backend=normalized_fetch_backend,
+        # What pre-list executors use; they keep "direct" when nothing is active.
+        search_backend=active_search[0] if active_search else "direct",
+        fetch_backend=active_fetch[0] if active_fetch else "direct",
+        search_backends=search_order,
+        fetch_backends=fetch_order,
+        active_search_backends=active_search,
+        active_fetch_backends=active_fetch,
+        browser_search_enabled=browser_search_enabled,
         fetch_fallback_browser=bool(fetch_fallback) if fetch_fallback is not None else True,
         browser_fetch_session_idle_seconds=(
             int(browser_fetch_session_idle) if isinstance(browser_fetch_session_idle, int) else 60
@@ -518,6 +572,17 @@ async def web_config_status(request: Request) -> WebConfigStatusResponse:
             if browser_fetch_headed_fallback is not None
             else True
         ),
+        browser_search_engines=knobs["web.browser_search.engines"],
+        browser_search_parallel=knobs["web.browser_search.parallel"],
+        browser_search_max_sessions_per_user=knobs["web.browser_search.max_sessions_per_user"],
+        browser_search_session_idle_seconds=knobs["web.browser_search.session_idle_seconds"],
+        browser_search_min_interval_seconds=knobs["web.browser_search.min_interval_seconds"],
+        browser_search_captcha_cooldown_seconds=knobs[
+            "web.browser_search.captcha_cooldown_seconds"
+        ],
+        browser_human_timing=knobs["web.browser.human_timing"],
+        search_browser_budget_seconds=knobs["web.search_browser_budget_seconds"],
+        fetch_primary_budget_ratio=knobs["web.fetch_primary_budget_ratio"],
         tavily_configured=tavily_configured,
         tavily_enabled=tavily_enabled,
         brave_configured=brave_configured,
@@ -528,7 +593,7 @@ async def web_config_status(request: Request) -> WebConfigStatusResponse:
         searxng_language=(str(searxng_language) if isinstance(searxng_language, str) else ""),
         searxng_configured=searxng_configured,
         searxng_enabled=searxng_enabled,
-        available_backends=available_union,
+        available_backends=sorted({*available_search, *available_fetch}),
         available_search_backends=available_search,
         available_fetch_backends=available_fetch,
     )
@@ -542,8 +607,24 @@ async def web_defaults_update(
     request: Request,
     payload: WebDefaultsUpdateRequest,
 ) -> WebConfigStatusResponse:
-    """Atomically update canonical search and fetch backend defaults."""
+    """Atomically update the web backend priority order and browser search toggle."""
     user = require_admin(request)
+    updates: dict[str, object] = {
+        key: value
+        for key, value in (
+            ("web.search_backends", payload.search_backends),
+            ("web.fetch_backends", payload.fetch_backends),
+            ("web.browser_search_enabled", payload.browser_search_enabled),
+        )
+        if value is not None
+    }
+    if not updates:
+        raise api_exception(400, "validation_error", "No web backend settings to update")
+    for key, value in updates.items():
+        try:
+            validate_setting_value(key, value)
+        except ValueError as exc:
+            raise api_exception(400, "validation_error", str(exc)) from exc
 
     async def _update() -> None:
         settings_committed = False
@@ -553,24 +634,7 @@ async def web_defaults_update(
                 _web_settings_distributed_lock(request.app.state.session_factory),
                 request.app.state.session_factory() as session,
             ):
-                current = await web_config_status(request)
-                if payload.search_backend not in current.available_search_backends:
-                    raise api_exception(
-                        400,
-                        "validation_error",
-                        f"Search backend '{payload.search_backend}' is not configured and enabled",
-                    )
-                if payload.fetch_backend not in current.available_fetch_backends:
-                    raise api_exception(
-                        400,
-                        "validation_error",
-                        f"Fetch backend '{payload.fetch_backend}' is not configured and enabled",
-                    )
-
-                for key, value in (
-                    ("web.search_backend", payload.search_backend),
-                    ("web.fetch_backend", payload.fetch_backend),
-                ):
+                for key, value in updates.items():
                     spec = get_setting_spec(key)
                     await upsert_setting(
                         session,
@@ -689,12 +753,6 @@ async def web_backend_update(
                             "validation_error",
                             "SearXNG requires an instance URL before it can be enabled",
                         )
-
-                if not payload.enabled:
-                    for key in ("web.search_backend", "web.fetch_backend"):
-                        current = await get_setting_value(session, key, "direct")
-                        if current == backend:
-                            updates[key] = "direct"
 
                 for key, value in updates.items():
                     await upsert_setting(

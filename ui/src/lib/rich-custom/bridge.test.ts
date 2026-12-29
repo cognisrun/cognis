@@ -13,7 +13,7 @@ function setup(overrides: Partial<CustomFrameHost> = {}) {
     source: '<p>view</p>', libraries: [], assets: [], asset: vi.fn(async () => ({})), actions: {},
     state: () => ({ data: { total: 1 }, params: { process: 'All' }, status: 'fresh', error: null, can_act: true }),
     theme: () => ({ mode: 'dark', tokens: { '--cognis-text': 'rgb(1, 2, 3)' }, series: [] }),
-    resize: vi.fn(), setParams: vi.fn(async () => {}), error: vi.fn(), navigated: vi.fn(), openLink: vi.fn(),
+    resize: vi.fn(), setParams: vi.fn(async () => {}), error: vi.fn(), navigated: vi.fn(), openLink: vi.fn(), switchWindow: vi.fn(),
     runAction: vi.fn(async () => ({ status: 'running' as const, run_id: 'run_1', error: null })),
     canKeepAwake: false, keepAwake: vi.fn(async () => false),
     ...overrides,
@@ -97,7 +97,7 @@ describe('custom frame bridge', () => {
         source: '<p>view</p>', libraries: [], assets: [], asset: vi.fn(async () => ({})), actions: {},
         state: () => ({ data: null, params: {}, status: 'fresh', error: null, can_act: false }),
         theme: () => ({ mode: 'light' as const, tokens: {}, series: [] }),
-        resize: vi.fn(), setParams: vi.fn(async () => {}), error: vi.fn(), navigated: vi.fn(), openLink: vi.fn(),
+        resize: vi.fn(), setParams: vi.fn(async () => {}), error: vi.fn(), navigated: vi.fn(), openLink: vi.fn(), switchWindow: vi.fn(),
         runAction: vi.fn(), canKeepAwake: false, keepAwake: vi.fn(async () => false),
       } as unknown as CustomFrameHost;
       fresh.connectCustomFrame(frame, host);
@@ -180,6 +180,20 @@ describe('custom frame bridge', () => {
     expect(context.posted.at(-1)).toMatchObject({
       type: 'reply', request: 7, ok: false, error: 'Open links from a click or key press inside the view.',
     });
+  });
+
+  it('passes the window switcher keys only from the view that has the focus, and always their release', async () => {
+    const { frame, host, send, instance } = await started();
+    const keys = (held: boolean) => send({ channel: CUSTOM_CHANNEL, instance, type: 'switch_window', back: true, held, activated: true });
+    keys(true);
+    expect(host.switchWindow).not.toHaveBeenCalled();
+    frame.tabIndex = 0;
+    frame.focus();
+    keys(true);
+    expect(host.switchWindow).toHaveBeenLastCalledWith(true, true);
+    frame.blur();
+    keys(false);
+    expect(host.switchWindow).toHaveBeenLastCalledWith(true, false);
   });
 
   it('passes keep-awake requests with a gesture inside the view and tells the view whether it can', async () => {

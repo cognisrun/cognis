@@ -74,6 +74,8 @@ export interface UserDisplayPreferences {
   conversation_sidebar_sections: boolean;
   conversation_project_badge?: 'name' | 'icon' | 'monochrome' | 'hidden';
   conversation_sidebar_dense: boolean;
+  /** The keys apps (Rich documents) answer to: the standard map or Vim's. */
+  keymap: 'standard' | 'vim';
   /** Agents and apps kept in the dashboard dock, in order: `agent:<id>` or `app:<id>`. */
   dock_pins: string[];
   /** Dashboard notices the person dismissed or snoozed, by notice key (`<kind>:<issue id>`). */
@@ -100,6 +102,30 @@ export interface UserChatPreferences {
 
 export interface UserNotificationPreferences {
   include_content: boolean;
+}
+
+export type DockOpenItemKind = 'conversation' | 'agent' | 'task' | 'schedule' | 'artifact' | 'deliverable';
+
+/** One item open in a dock scope on all the person's devices. */
+export interface DockOpenItem {
+  /** `<kind>:<id>`, the item's workspace window key. */
+  item: string;
+  kind: DockOpenItemKind;
+  id: string;
+  opened_at: string;
+  last_active_at: string;
+  title: string | null;
+  agent_id: string | null;
+  /** A conversation that is its agent's main chat. */
+  main_chat: boolean;
+}
+
+export interface DockOpenItemsResponse {
+  project_id: string | null;
+  /** Grows with every change of the list: of two answers, the higher revision is the newer list. */
+  revision: number;
+  /** Most recently active first. */
+  items: DockOpenItem[];
 }
 
 export interface UserPreferences {
@@ -235,6 +261,11 @@ export interface DashboardIssue {
   dismiss_token?: string | null;
   task_id?: string | null;
   task_retry_available?: boolean;
+  /** A failed task's agent, the conversation it handles the incident in, and the person's request's progress. */
+  agent_id?: string | null;
+  agent_name?: string | null;
+  agent_conversation_id?: string | null;
+  agent_fix?: 'none' | 'working' | 'replied' | 'waiting' | 'awaiting_owner' | 'failed' | null;
   /** The key a dismissal of this notice is stored under; the server names its own, the page its own. */
   notice_key?: string;
 }
@@ -416,6 +447,8 @@ export interface Conversation {
       channel: 'agent_work' | 'managed_agent_conversation';
       kind?: 'agent' | 'channel';
       link_id?: string | null;
+      /** The work item its owner writes through; null for work a chat controls. */
+      work_item_id?: string | null;
       controller_agent_id?: string | null;
       controller_conversation_id?: string | null;
       controller_session_id?: string | null;
@@ -442,7 +475,11 @@ export interface MessageMetadata {
   sender?: string;
   untrusted?: boolean;
   /** Comments sent with this message; details load through the feedback API. */
-  feedback?: { submission_id: string; manifest_hash: string };
+  feedback?: {
+    submission_id: string; manifest_hash: string;
+    /** Content-free sizes of the comment list, so the row reserves its height while it loads. */
+    count?: number; layout?: number[][];
+  };
 }
 
 export interface SlashCommandSuggestion {
@@ -1767,6 +1804,15 @@ export interface MCPAuthConfig {
   authorization_params?: Record<string, string>;
 }
 
+export interface MCPValueIssueResponse {
+  field: string;
+  executor_id: string;
+  executor_name: string;
+  code: string;
+  message: string;
+  severity: 'error' | 'warning';
+}
+
 export interface MCPServerConfigResponse {
   server_id: string;
   name: string;
@@ -1783,6 +1829,7 @@ export interface MCPServerConfigResponse {
   owner_email: string;
   status: string;
   invalid_reason: string | null;
+  value_issues: MCPValueIssueResponse[];
   created_at: string | null;
   updated_at: string | null;
 }
@@ -1982,11 +2029,18 @@ export interface OllamaResourceSnapshot {
   running_models: string[] | null;
 }
 
+export interface ReceiptJournalSnapshot {
+  state: 'ok' | 'unavailable';
+  set_aside_at: string | null;
+  set_aside_reason: string | null;
+}
+
 export interface ExecutorRuntimeResourceSnapshot {
   uptime_seconds: number | null;
   active_calls: number | null;
   configured: boolean | null;
   state: string | null;
+  receipt_journal?: ReceiptJournalSnapshot | null;
 }
 
 export interface ExecutorResourceSnapshot {
@@ -1999,6 +2053,8 @@ export interface ExecutorResourceSnapshot {
   memory: MemoryResourceSnapshot | null;
   accelerators: AcceleratorResourceSnapshot[] | null;
   ollama_model_store: DiskResourceSnapshot | null;
+  /** Absent from controllers older than this field. */
+  shared_memory?: DiskResourceSnapshot | null;
   ollama: OllamaResourceSnapshot | null;
   runtime: ExecutorRuntimeResourceSnapshot | null;
 }
@@ -2659,7 +2715,17 @@ export interface PendingPause {
   questions: QuestionSetQuestion[] | null;
   options: Array<Record<string, unknown>> | null;
   context: Record<string, unknown> | null;
+  /** A gate's draft text, which an option with `edit: true` may replace. */
+  draft?: GateDraft | null;
+  /** A gate's technical evidence; shown only behind a disclosure. */
+  detail?: string | null;
 }
+
+/** Text a gate asks its owner to approve; `editable` allows posting an edited version. */
+export interface GateDraft { text: string; format: 'markdown' | 'plain'; editable: boolean; sha256: string }
+
+/** Response fields naming the draft shown, with the edited text when it changed. */
+export interface GateDraftResponse { draft_sha256: string; draft_text?: string }
 
 export interface QuestionSetOption {
   id: string;
@@ -3182,6 +3248,7 @@ export interface Workflow {
   defaults: Record<string, unknown>;
   steps: WorkflowStep[];
   presentation?: WorkflowPresentation | null;
+  work?: Record<string, string> | null;
   is_system: boolean;
   owner_email: string | null;
   lifecycle: 'persistent' | 'ephemeral' | string;
@@ -3229,7 +3296,7 @@ export interface Schedule {
   /** Runs the workflow's leading deterministic steps before creating a task. */
   precheck: boolean;
   last_checked_at: string | null;
-  last_check_outcome: 'idle' | 'dispatched' | 'failed' | 'bypassed' | null;
+  last_check_outcome: 'idle' | 'dispatched' | 'failed' | 'bypassed' | 'skipped' | null;
   last_check_summary: string | null;
   consecutive_check_errors: number;
   /** Idle checks since the last fire that created a task. */
@@ -3532,6 +3599,7 @@ export interface ModelRouting {
   video_editing?: ModelRoutingEntry;
   video_analysis?: ModelRoutingEntry;
   attachment_analysis: ModelRoutingEntry;
+  captcha_solving?: ModelRoutingEntry;
   embedding: ModelRoutingEntry;
 }
 
@@ -3830,14 +3898,34 @@ export interface SecretMetadata {
   scope: string;
   agent_id: string | null;
   description: string | null;
+  /** The record is kept without a value; absent from older controllers. */
+  revoked?: boolean;
 }
+
+/**
+ * Credential kinds. `bitwarden_account` signs in to a vault connection: only its owner creates
+ * it, and no agent can request, be granted or read it.
+ */
+export type CredentialKind =
+  | 'text'
+  | 'token'
+  | 'username_password'
+  | 'totp_seed'
+  | 'recovery_codes'
+  | 'browser_storage_state'
+  | 'claude_code_profile'
+  | 'bitwarden_account';
 
 export interface CredentialMetadata {
   credential_id: string;
-  kind: string;
+  kind: CredentialKind;
   label: string;
   metadata: Record<string, unknown>;
   field_names: string[];
+  /** `builtin` keeps the value in Cognis; any other source (`vaultwarden`) is a link. */
+  source: string;
+  /** The vault connection of a linked credential; null when built in. */
+  connection_id?: string | null;
   scope: string;
   agent_id: string | null;
   description: string | null;
@@ -3848,6 +3936,132 @@ export interface CredentialMetadata {
   revoked_at: string | null;
   created_at: string | null;
   updated_at: string | null;
+}
+
+export type CredentialStoreServer = 'bitwarden_us' | 'bitwarden_eu' | 'custom';
+
+/** A connection to a Bitwarden-compatible vault; it references its account credential, never a value. */
+export interface CredentialStoreConnection {
+  connection_id: string;
+  name: string;
+  provider: string;
+  server: CredentialStoreServer;
+  /** Set only for a `custom` server. */
+  base_url: string | null;
+  credential_id: string;
+  credential_label: string | null;
+  enabled: boolean;
+  revision: number;
+  /** Credentials linked to items of this vault. */
+  link_count: number;
+  last_ok_at: string | null;
+  last_error_code: string | null;
+  last_error_at: string | null;
+  created_at: string;
+  updated_at: string;
+  /** What the answering replica holds; not persisted. */
+  replica_state: CredentialStoreReplicaState;
+  /** Agents of the owner that link items of this vault without per-item approval. */
+  operators: CredentialStoreOperator[];
+}
+
+/** Only `read` is accepted today; `read_write` is refused with `credential_store_mode_not_supported`. */
+export type CredentialStoreOperatorMode = 'read' | 'read_write';
+
+export interface CredentialStoreOperator {
+  agent_id: string;
+  mode: CredentialStoreOperatorMode;
+}
+
+export interface CredentialStoreOperatorRequest {
+  mode: CredentialStoreOperatorMode;
+}
+
+export type CredentialStoreReplicaState = 'idle' | 'unlocking' | 'ready' | 'stale' | 'error';
+
+/** A selectable vault server; `verified` is false for what no test has exercised. */
+export interface CredentialStoreServerInfo {
+  id: CredentialStoreServer;
+  label: string;
+  verified: boolean;
+  requires_base_url: boolean;
+}
+
+/** Test a connection that is not saved yet. */
+export interface CredentialStoreTestDraftPayload {
+  server: CredentialStoreServer;
+  base_url?: string | null;
+  credential_id: string;
+}
+
+/** Counts or a typed error code; never an item name or a server message. */
+export interface CredentialStoreTestResult {
+  ok: boolean;
+  item_count: number | null;
+  collection_count: number | null;
+  error_code: string | null;
+}
+
+export interface CredentialStoreCreatePayload {
+  name: string;
+  credential_id: string;
+  server: CredentialStoreServer;
+  base_url?: string | null;
+  provider?: string;
+  enabled?: boolean;
+  operators?: CredentialStoreOperator[];
+}
+
+/** One vault item by name; reading the list never returns a value. */
+export interface CredentialStoreItem {
+  item_id: string;
+  name: string;
+  item_type: string;
+  field_names: string[];
+  collection_ids: string[];
+  /** The credential that already stands for the item, if one can be used. */
+  linked_credential_id: string | null;
+}
+
+export interface CredentialStoreCollection {
+  collection_id: string;
+  /** Null when the account may not read the name. */
+  name: string | null;
+}
+
+export interface CredentialStoreItems {
+  /** `ok`, `source_stale` or `source_unavailable`; items are listed only with `ok`. */
+  state: string;
+  items: CredentialStoreItem[];
+  collections: CredentialStoreCollection[];
+  truncated: boolean;
+}
+
+/** A vault item the person chose, to be used through a credential reference. */
+export interface CredentialLinkCreatePayload {
+  connection_id: string;
+  item_id: string;
+}
+
+/** Only the fields present change; `base_url: null` clears it. */
+export interface CredentialStoreUpdatePayload {
+  name?: string;
+  credential_id?: string;
+  server?: CredentialStoreServer;
+  base_url?: string | null;
+}
+
+export interface CredentialStoreEnabledPayload {
+  enabled: boolean;
+}
+
+/** The Vaultwarden item a credential request asks to link: display data, never a value. */
+export interface CredentialRequestLink {
+  connection_id: string;
+  item_id: string;
+  item_name: string;
+  item_type: string;
+  field_names: string[];
 }
 
 export interface CredentialUpsertPayload {
@@ -3864,8 +4078,16 @@ export interface CredentialUpsertPayload {
 
 export interface WebConfigStatus {
   backend: string;
+  /** First active backend of each axis. */
   search_backend: string;
   fetch_backend: string;
+  /** Configured priority order, including backends that are not usable yet. */
+  search_backends: string[];
+  fetch_backends: string[];
+  /** Priority order filtered to enabled and configured backends. */
+  active_search_backends: string[];
+  active_fetch_backends: string[];
+  browser_search_enabled: boolean;
   fetch_fallback_browser: boolean;
   browser_fetch_session_idle_seconds: number;
   browser_fetch_wait_timeout_seconds: number;
@@ -3873,6 +4095,15 @@ export interface WebConfigStatus {
   browser_fetch_wait_until: string;
   browser_fetch_network_idle_after_dom_seconds: number;
   browser_fetch_headed_fallback_enabled: boolean;
+  browser_search_engines: string[];
+  browser_search_parallel: number;
+  browser_search_max_sessions_per_user: number;
+  browser_search_session_idle_seconds: number;
+  browser_search_min_interval_seconds: number;
+  browser_search_captcha_cooldown_seconds: number;
+  browser_human_timing: 'off' | 'low' | 'normal' | 'high';
+  search_browser_budget_seconds: number;
+  fetch_primary_budget_ratio: number;
   tavily_configured: boolean;
   tavily_enabled: boolean;
   brave_configured: boolean;
@@ -3899,8 +4130,9 @@ export interface WebBackendUpdatePayload {
 }
 
 export interface WebDefaultsUpdatePayload {
-  search_backend: 'direct' | 'tavily' | 'brave' | 'searxng';
-  fetch_backend: 'direct' | 'tavily' | 'browser';
+  search_backends?: Array<'browser' | 'searxng' | 'brave' | 'tavily' | 'direct'>;
+  fetch_backends?: Array<'direct' | 'browser' | 'tavily'>;
+  browser_search_enabled?: boolean;
 }
 
 export interface ProviderHealth {
@@ -3960,6 +4192,14 @@ export interface Notification {
   resolution: Record<string, unknown> | null;
   created_at: string | null;
   resolved_at: string | null;
+  /** The task a request belongs to, by title and origin. */
+  work?: TaskWorkContext | null;
+}
+
+export interface TaskWorkContext {
+  task_id: string;
+  title: string;
+  origin?: { type: string; id?: string | null; label?: string | null; anchor?: string | null } | null;
 }
 
 export type AttentionActionKind =
@@ -4000,6 +4240,8 @@ export interface AttentionActionChoice {
   label: string;
   intent: 'primary' | 'secondary' | 'danger';
   input: 'none' | 'note' | 'feedback' | 'structured' | 'credential' | 'auth_fields';
+  /** The gate option accepts an edited draft. */
+  edit?: boolean;
 }
 
 export interface AttentionActionDisplay {
@@ -4014,11 +4256,17 @@ export interface AttentionActionDisplay {
   credential_kind: string | null;
   credential_label: string | null;
   credential_scope: string | null;
+  credential_link: CredentialRequestLink | null;
   authorization_url: string | null;
   user_code: string | null;
   callback_mode: string | null;
   executor_name: string | null;
   mcp_server_id: string | null;
+  draft?: GateDraft | null;
+  /** A gate's technical evidence; shown only behind a disclosure. */
+  detail?: string | null;
+  /** The task the action belongs to, by title and origin. */
+  work?: TaskWorkContext | null;
 }
 
 export interface AttentionActionDetail extends AttentionActionSummary {
@@ -4035,6 +4283,8 @@ export interface AttentionActionResolvePayload {
   answers?: QuestionSetAnswer[];
   response_fields?: Record<string, string>;
   credential?: CredentialUpsertPayload;
+  draft_text?: string;
+  draft_sha256?: string;
 }
 
 export interface AttentionActionResolveResponse {
@@ -4445,6 +4695,7 @@ export interface WebSocketCredentialRequestEvent {
   kind?: string;
   metadata?: Record<string, unknown>;
   required_fields?: unknown[];
+  link?: CredentialRequestLink | null;
 }
 
 export interface WebSocketCredentialRequestResolvedEvent {
@@ -4577,7 +4828,7 @@ export interface WebSocketWorkInvalidatedEvent {
 
 /** Work items (`cognis/core/work_items.py`, docs/specs/work-items.md). */
 export type WorkItemState = 'queued' | 'running' | 'waiting_for_you' | 'paused' | 'done' | 'failed' | 'cancelled';
-export type WorkItemAction = 'answer' | 'approve' | 'deny' | 'retry' | 'cancel' | 'open' | 'send';
+export type WorkItemAction = 'answer' | 'approve' | 'deny' | 'retry' | 'cancel' | 'open' | 'send' | 'continue';
 export type WorkOriginType = 'app' | 'document' | 'chat' | 'schedule' | 'task' | 'api';
 /** Where a task started (`cognis/models/task.py` WorkOrigin), stamped by the server. */
 export interface WorkOrigin { type: WorkOriginType; id: string | null; anchor: string | null }
@@ -4593,22 +4844,97 @@ export interface WorkItem {
   origin: WorkItemOrigin | null;
   external: WorkExternal | null;
   state: WorkItemState;
-  waiting: { kind: 'question' | 'gate' | 'approval' | 'credential'; prompt: string | null; options: string[]; since: string | null } | null;
+  waiting: {
+    kind: 'question' | 'gate' | 'approval' | 'credential' | 'watch'; prompt: string | null; options: string[]; since: string | null;
+    /** A gate's draft text; owners only. */
+    draft?: GateDraft | null;
+    /** A watch's identity for `POST /work-items/{id}/resume`, and when it times out. */
+    key?: string | null;
+    generation?: number | null;
+    deadline?: string | null;
+  } | null;
   step: { name: string; index: number; count: number } | null;
-  last_result: { summary: string | null; deliverable_id: string | null; at: string | null } | null;
+  last_result: WorkItemResult | null;
   failure: { reason: string | null; at: string | null } | null;
+  /** A failure its agent is handling in a turn right now; it needs nobody yet. */
+  agent_on_it?: boolean;
   open_url: string;
+  /** A failed document action's run, for its owner. */
+  action_run?: { document_id: string; action: string; run_id: string } | null;
   started_at: string | null;
   updated_at: string;
   actions: WorkItemAction[];
+  /** A managed conversation's todos, for its owner only. */
+  todos?: { content: string; status: string }[];
+  /** A task's pipeline stages (`cognis/core/work_stages.py`); empty without stage metadata. */
+  stages?: WorkItemStage[];
+  /** What the person allowed when board work started (`cognis/core/work_authorization.py`). */
+  authorization?: WorkAuthorization | null;
+  /** Estimated USD cost, owners only; null when any of its usage is unpriced (never 0 for unknown). */
+  cost_usd?: number | null;
+}
+/** What the work produced: the agent's final message (markdown), a deliverable, files by reference. */
+export interface WorkItemResult {
+  summary: string | null;
+  deliverable_id: string | null;
+  deliverable_title?: string | null;
+  attachments?: { artifact_id: string; filename: string | null; mime_type: string | null; size_bytes: number | null; kind: string | null }[];
+  at: string | null;
+}
+/** `tasks.work_authorization`: stages that run without asking, who allowed them, and the start text. */
+export interface WorkAuthorization {
+  stages: string[];
+  by: string;
+  at: string;
+  pipeline: string | null;
+  text: string | null;
+  /** Digest of the workflow definition the stages were authorized for; another revision asks again. */
+  workflow_digest: string | null;
+}
+export type WorkItemStageState = 'pending' | 'running' | 'waiting' | 'done' | 'failed' | 'skipped' | 'cancelled';
+export interface WorkItemStage {
+  id: string;
+  label: string;
+  kind: 'agent' | 'gate' | 'watch' | 'communication' | 'action';
+  state: WorkItemStageState;
+  owner: { kind: 'agent' | 'person' | 'other'; id: string | null };
+  started_at: string | null;
+  finished_at: string | null;
+  /** Owners only. */
+  evidence: { label: string; url: string | null; artifact_id: string | null }[];
+}
+/** `POST /work-items/{id}/resume`: end a watch (owner only). */
+export interface WorkItemResumeRequest {
+  key: string; generation: number; outcome: 'met' | 'failed';
+  evidence?: { label: string; url?: string; artifact_id?: string }[];
 }
 export interface WorkItemList { items: WorkItem[]; next_cursor: string | null; revision: number }
 export interface WorkItemQuery {
-  origin_type?: WorkOriginType; origin_id?: string; origin_anchor?: string; external_key?: string;
+  origin_type?: WorkOriginType; origin_id?: string; origin_anchor?: string;
+  /** Repeatable, at most 100: items about any of these external keys. */
+  external_key?: string | string[];
   state?: WorkItemState | WorkItemState[]; project_id?: string; agent_id?: string; limit?: number;
+  /** Also failures older than the recent-failure window (a row's run history). */
+  include_history?: boolean;
 }
+/** Start work on an item-list row; the server reads the row itself (`POST /deliverables/{id}/work`). */
+export interface StartWorkRequest {
+  block_id: string; key: string; verb: string; idempotency_key: string;
+  text?: string; agent_id?: string; params?: Record<string, unknown>;
+  /** A declared pipeline of a task verb, and the stages allowed without asking (the default when left out). */
+  pipeline?: string; authorize?: string[];
+}
+export interface StartWorkResponse { work_item: WorkItem; created: boolean }
 /** One action's input; an inline answer names an option label (`option`) and/or text (`note`). */
-export interface WorkItemActionInput { answers?: QuestionSetAnswer[]; option?: string; note?: string; instruction?: string }
+export interface WorkItemActionInput {
+  answers?: QuestionSetAnswer[]; option?: string; note?: string; instruction?: string;
+  /** Edited gate draft; send it only when the text changed. */
+  draft_text?: string;
+  /** `waiting.draft.sha256` of the draft shown; a newer draft answers 409. */
+  draft_sha256?: string;
+}
+/** `POST /work-items/{id}/send`: the owner's message to work started from a document (202, the item). */
+export interface WorkItemSendRequest { text: string; idempotency_key?: string | null }
 
 export interface WebSocketSessionRecoveredEvent {
   type: 'session_recovered';
@@ -4975,6 +5301,7 @@ export type CognisWebSocketEvent =
   | WebSocketExecutorMonitorEvent
   | { type: 'inbox_changed' }
   | { type: 'preferences_changed' }
+  | { type: 'dock_open_items_changed' }
   | ({ type: 'recording_updated' } & RecordingUpdatedEvent)
   | WebSocketAuthenticatedEvent
   | WebSocketChunkEvent
@@ -5072,7 +5399,8 @@ export type PackageConfigurationStatus = 'active' | 'needs_attention' | 'removed
 export type PackageHealthStatus = 'ok' | 'warning' | 'error';
 export type PackageHealthSeverity = 'warning' | 'error';
 export type PackageHealthCode =
-  | 'apply_failed' | 'resource_missing' | 'schedule_disabled' | 'task_failed' | 'task_waiting' | 'needs_owner_approval';
+  | 'apply_failed' | 'resource_missing' | 'schedule_disabled' | 'task_failed' | 'task_waiting' | 'needs_owner_approval' | 'data_stale'
+  | 'profile_missing';
 export type PackagePlanStatus =
   | 'pending' | 'applying' | 'applied' | 'failed' | 'stale' | 'interrupted' | 'discarded' | 'expired';
 export type PackagePlanAction = 'configure' | 'adopt' | 'remove';
@@ -5117,10 +5445,12 @@ export interface PackageConfigSchema {
   minItems?: number;
   maxLength?: number;
   pattern?: string;
-  'x-cognis'?: 'agent' | 'executor' | 'artifact' | 'timezone' | 'project' | 'credential' | 'cron';
+  'x-cognis'?: 'agent' | 'agent_profile' | 'executor' | 'artifact' | 'timezone' | 'project' | 'credential' | 'cron';
   'x-cognis-filter'?: { mime_type?: string };
   'x-cognis-agent'?: boolean;
   'x-cognis-create-only'?: boolean;
+  /** For an agent_profile field: the agent field next to it. */
+  'x-cognis-profile-of'?: string;
 }
 
 export interface PackageAdoptInput {
@@ -5238,6 +5568,18 @@ export interface PackageConfigurationSummary {
   /** The owner's name as people know them; null for an account without one. */
   owner_name: string | null;
   can_manage: boolean;
+}
+
+/** An app the share sheet offers: its entry document opens with the intake action prefilled. */
+export interface ShareTarget {
+  configuration_id: string;
+  title: string;
+  icon_url: string | null;
+  app: PackageAppInfo | null;
+  /** The entry document's lineage. */
+  entry_id: string;
+  action: string;
+  action_label: string;
 }
 
 export interface PackageStatusLine {

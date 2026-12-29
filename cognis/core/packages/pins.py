@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.packages.releases import version_key
 from cognis.core.project_access import resolve_project_role_by_id, role_satisfies
+from cognis.models.task import TaskModel
 from cognis.models.workflow import PinnedPackageRelease
 from cognis.store.models import (
     DeliverableActionRun,
@@ -31,7 +32,7 @@ from cognis.store.models import (
 
 
 async def _starting_configuration(
-    session: AsyncSession, task: Task
+    session: AsyncSession, task: Task | TaskModel
 ) -> PackageConfigurationRow | None:
     """The live configuration whose schedule or Rich document started ``task``."""
     if not task.source_ref:
@@ -77,6 +78,14 @@ async def release_at_start(session: AsyncSession, task_id: str) -> PinnedPackage
     )
     if ran is not None:
         return None
+    return await release_for(session, task)
+
+
+async def release_for(session: AsyncSession, task: Task | TaskModel) -> PinnedPackageRelease | None:
+    """The current release of the app whose schedule or document starts ``task``.
+
+    A schedule precheck asks before its task exists.
+    """
     configuration = await _starting_configuration(session, task)
     if configuration is None:
         return None

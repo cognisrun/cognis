@@ -12,14 +12,23 @@ import re
 import struct
 import tempfile
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from cognis import json_codec as json
+from cognis.models.captcha import CAPTCHA_SOLVE_RPC_KEY
 from cognis.models.tool import ToolResult
 from cognis.tools.executor.browser import humanizer
+from cognis.tools.executor.browser.captcha import solve_captcha
+from cognis.tools.executor.browser.challenge import (
+    CHALLENGE_WAIT_SECONDS as _CHALLENGE_WAIT_SECONDS,
+)
+from cognis.tools.executor.browser.challenge import await_challenge as _await_challenge
+from cognis.tools.executor.browser.challenge import frame_box as _frame_box
+from cognis.tools.executor.browser.challenge import frame_url as _frame_url
+from cognis.tools.executor.browser.challenge import session_frames as _session_frames
 from cognis.tools.executor.browser.install import RUNTIME_PATCHRIGHT, default_browser_channel
 from cognis.tools.executor.browser.manager import (
     BROWSER_DEFAULT_ENGINE,
@@ -591,28 +600,11 @@ def _site_paced(handler: _ToolHandler) -> _ToolHandler:
     return wrapper
 
 
-_CLOUDFLARE_CHALLENGE_HOST = "challenges.cloudflare.com"
-_CHALLENGE_WAIT_SECONDS = 20.0
-_CHALLENGE_INTERACTIVE_AFTER_SECONDS = 3.0
-
-
 def _public_frame_url(url: str) -> str:
     parsed = urlparse(url)
     if not parsed.scheme or not parsed.netloc:
         return url[:80]
     return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"[:160]
-
-
-async def _frame_box(frame: Any) -> dict[str, float] | None:
-    try:
-        element = await frame.frame_element()
-        box = await element.bounding_box()
-    except Exception:
-        # Detached or still-loading frames have no box.
-        return None
-    if not box or box["width"] <= 0 or box["height"] <= 0:
-        return None
-    return {key: round(float(box[key]), 1) for key in ("x", "y", "width", "height")}
 
 
 async def _frame_summaries(session: Any) -> list[dict[str, Any]]:
@@ -634,76 +626,25 @@ async def _frame_summaries(session: Any) -> list[dict[str, Any]]:
     return summaries
 
 
-async def _turnstile_widget(session: Any) -> dict[str, Any] | None:
-    """Locate a visible Cloudflare Turnstile widget and its checkbox."""
-    for frame_index, frame in enumerate(_session_frames(session)):
-        if frame_index == 0 or urlparse(_frame_url(frame)).hostname != _CLOUDFLARE_CHALLENGE_HOST:
-            continue
-        box = await _frame_box(frame)
-        if box is None or box["width"] < 50:
-            continue
-        checkbox: dict[str, float] | None = None
-        with contextlib.suppress(Exception):
-            locator = frame.locator("input[type=checkbox]")
-            if await locator.count() == 1 and await locator.is_visible():
-                found = await locator.bounding_box()
-                if found:
-                    checkbox = {
-                        "x": round(found["x"] + found["width"] / 2 - box["x"], 1),
-                        "y": round(found["y"] + found["height"] / 2 - box["y"], 1),
-                    }
-        return {"frame_index": frame_index, "box": box, "checkbox": checkbox}
-    return None
+# browser_open's tool timeout is 150 seconds; captcha solving ends before it.
+_OPEN_CAPTCHA_DEADLINE_SECONDS = 135.0
 
 
-async def _await_challenge(
-    session: Any,
-    *,
-    timeout_seconds: float,
-    interactive_after_seconds: float = _CHALLENGE_INTERACTIVE_AFTER_SECONDS,
-) -> dict[str, Any]:
-    """Wait for a Cloudflare challenge page to clear on its own.
-
-    Returns early with the widget location once the challenge asks for the
-    checkbox, so the agent can click it with ``browser_pointer``.
-    """
-    started = time.monotonic()
-    widget: dict[str, Any] | None = None
-    while True:
-        elapsed = time.monotonic() - started
-        if not getattr(session, "document_challenge", False):
-            return {"provider": "cloudflare", "state": "passed", "waited_seconds": round(elapsed)}
-        widget = await _turnstile_widget(session)
-        if (
-            widget is not None
-            and widget["checkbox"] is not None
-            and elapsed >= interactive_after_seconds
-        ):
-            break
-        if elapsed >= timeout_seconds:
-            break
-        await asyncio.sleep(0.5)
-    if widget is None:
-        return {
-            "provider": "cloudflare",
-            "state": "pending",
-            "hint": "The security check is still running; wait and inspect the page again.",
-        }
-    interactive = widget["checkbox"] is not None
-    point = widget["checkbox"] or {"x": 28.0, "y": round(widget["box"]["height"] / 2, 1)}
-    return {
-        "provider": "cloudflare",
-        "state": "interactive" if interactive else "verifying",
-        "widget": widget,
-        "click": {"action": "click", "frame_index": widget["frame_index"], **point},
-        "hint": (
-            "The site asks for the human-verification checkbox. Click it once with "
-            "browser_pointer using the 'click' arguments, then check the result."
-            if interactive
-            else "The security check is running. Wait a few seconds; if a checkbox appears, "
-            "click it once with browser_pointer using the 'click' arguments."
-        ),
-    }
+async def _auto_solve_captcha(
+    session: Any, context: ToolExecutionContext, manager: BrowserManager, *, deadline: float
+) -> dict[str, Any] | None:
+    """Solve a reCAPTCHA, hCaptcha or text captcha the page shows, when the controller can."""
+    solver = context.runtime_metadata.get(CAPTCHA_SOLVE_RPC_KEY)
+    outcome = await solve_captcha(
+        session,
+        solver=solver if callable(solver) else None,
+        deadline=deadline,
+        intensity=_resolve_intensity({}, manager, session),
+    )
+    if outcome.provider is None and outcome.failure == "unsupported":
+        # The page shows no captcha.
+        return None
+    return outcome.as_dict()
 
 
 def _site_attribution_url(*candidates: str) -> str:
@@ -866,15 +807,6 @@ async def _discover_candidates(
     return candidates
 
 
-def _session_frames(session: Any) -> list[Any]:
-    frames = getattr(session.page, "frames", None)
-    if callable(frames):
-        frames = frames()
-    if isinstance(frames, list) and frames:
-        return frames
-    return [session.page]
-
-
 def _frame_at(session: Any, frame_index: int | None) -> Any:
     frames = _session_frames(session)
     if frame_index is None:
@@ -884,10 +816,6 @@ def _frame_at(session: Any, frame_index: int | None) -> Any:
             "Browser ref points to a frame that is no longer available; refresh browser_snapshot and retry"
         )
     return frames[frame_index]
-
-
-def _frame_url(frame: Any) -> str:
-    return str(getattr(frame, "url", "") or "")
 
 
 def _frame_name(frame: Any) -> str:
@@ -1237,6 +1165,7 @@ async def handle_browser_open(
     if isinstance(result_or_manager, ToolResult):
         return result_or_manager
     manager = result_or_manager
+    started = time.monotonic()
     browser_settings = _parse_browser_settings(arguments)
     requested_url = str(arguments.get("url", ""))
     headless = bool(arguments.get("headless", True))
@@ -1290,6 +1219,9 @@ async def handle_browser_open(
         if getattr(session, "document_challenge", False)
         else None
     )
+    captcha = await _auto_solve_captcha(
+        session, context, manager, deadline=started + _OPEN_CAPTCHA_DEADLINE_SECONDS
+    )
     title = await session.page.title()
     diagnostic = await _browser_block_diagnostic(
         session,
@@ -1317,6 +1249,8 @@ async def handle_browser_open(
     }
     if challenge is not None:
         payload["challenge"] = challenge
+    if captcha is not None:
+        payload["captcha"] = captcha
     site_status = manager.site_guard.status(str(session.page.url))
     if site_status is not None:
         payload["site_pacing"] = site_status
@@ -2145,26 +2079,6 @@ async def _require_in_viewport(page: Any, point: tuple[float, float]) -> None:
         )
 
 
-@contextlib.asynccontextmanager
-async def _mouse_button_held(
-    page: Any, *, button: str = "left", click_count: int = 1
-) -> AsyncIterator[None]:
-    """Press a mouse button and always release it, also on failure or cancellation."""
-    await page.mouse.down(button=button, click_count=click_count)
-    try:
-        yield
-    finally:
-        await page.mouse.up(button=button, click_count=click_count)
-
-
-async def _pointer_press(
-    page: Any, intensity: str, *, button: str = "left", click_count: int = 1
-) -> None:
-    await humanizer.humanize_pause(intensity)
-    async with _mouse_button_held(page, button=button, click_count=click_count):
-        await humanizer.humanize_pause(intensity)
-
-
 @_site_paced
 async def handle_browser_pointer(
     arguments: dict[str, Any], context: ToolExecutionContext
@@ -2200,12 +2114,12 @@ async def handle_browser_pointer(
         await humanizer.humanize_move(page, session.pointer_position, point, intensity=intensity)
         session.pointer_position = point
         if action == "click":
-            await _pointer_press(page, intensity)
+            await humanizer.humanize_press(page, intensity)
         elif action == "right_click":
-            await _pointer_press(page, intensity, button="right")
+            await humanizer.humanize_press(page, intensity, button="right")
         elif action == "double_click":
-            await _pointer_press(page, intensity)
-            await _pointer_press(page, intensity, click_count=2)
+            await humanizer.humanize_press(page, intensity)
+            await humanizer.humanize_press(page, intensity, click_count=2)
         elif action == "wheel":
             notches = max(1, math.ceil(max(abs(delta_x), abs(delta_y)) / _WHEEL_NOTCH_PIXELS))
             for _ in range(notches):
@@ -2213,7 +2127,7 @@ async def handle_browser_pointer(
                 await humanizer.humanize_pause(intensity)
         elif action == "drag" and end is not None:
             await humanizer.humanize_pause(intensity)
-            async with _mouse_button_held(page):
+            async with humanizer.mouse_button_held(page):
                 await humanizer.humanize_move(page, point, end, intensity=intensity)
                 session.pointer_position = end
                 await humanizer.humanize_pause(intensity)

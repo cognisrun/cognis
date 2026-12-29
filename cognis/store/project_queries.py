@@ -33,6 +33,7 @@ from cognis.store.models import (
     StepRun,
     Task,
 )
+from cognis.store.models import Session as SessionRow
 
 PROJECT_ROLE_VALUES = ("viewer", "member", "manager")
 
@@ -512,6 +513,51 @@ def long_lived_conversation_clause() -> sa.ColumnElement[bool]:
             ),
         ),
     )
+
+
+async def list_quiet_long_lived_conversations(
+    session: AsyncSession,
+    *,
+    quiet_since: datetime,
+    session_started_before: datetime,
+    limit: int,
+    after: tuple[datetime, str] | None = None,
+) -> list[tuple[str, datetime]]:
+    """Long-lived chats quiet since ``quiet_since`` whose active session is old and was used.
+
+    Returns one page of ``(conversation_id, last_message_at)`` pairs, most
+    recent activity first; pass the last pair as ``after`` (activity, ID) for
+    the next page. Managed agent conversations are excluded: they carry one
+    delegated task.
+    """
+
+    statement = (
+        select(Conversation.conversation_id, Conversation.last_message_at)
+        .join(SessionRow, SessionRow.session_id == Conversation.active_session_id)
+        .where(
+            Conversation.status == "active",
+            long_lived_conversation_clause(),
+            Conversation.context_type.not_in(_MANAGED_CONTEXT_TYPES),
+            Conversation.last_message_at <= quiet_since,
+            Conversation.last_message_at > SessionRow.started_at,
+            SessionRow.started_at <= session_started_before,
+        )
+        .order_by(Conversation.last_message_at.desc(), Conversation.conversation_id)
+        .limit(limit)
+    )
+    if after is not None:
+        after_activity, after_id = after
+        statement = statement.where(
+            sa.or_(
+                Conversation.last_message_at < after_activity,
+                sa.and_(
+                    Conversation.last_message_at == after_activity,
+                    Conversation.conversation_id > after_id,
+                ),
+            )
+        )
+    rows = await session.execute(statement)
+    return [(conversation_id, last_message_at) for conversation_id, last_message_at in rows]
 
 
 def _readable_project_conversation_ids(project_id: str, viewer_email: str) -> Any:

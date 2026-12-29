@@ -32,7 +32,6 @@ from cognis.core.inference_preparation import AuxiliaryInference
 from cognis.core.json_utils import extract_visible_text_from_response
 from cognis.models.agent import AgentDefinition
 from cognis.models.session import ConversationModel, SessionModel
-from cognis.providers.llm.execution import PreparedInference
 from cognis.providers.memory.policy import resolve_memory_policy
 
 logger = logging.getLogger(__name__)
@@ -105,26 +104,35 @@ def detached_summary_request(
         except (StepInterrupted, CompactionOwnershipLost, StaleDirectTurnOwner):
             raise
         except Exception as exc:
+            # The compaction log records only the summary failure; keep the cause.
+            logger.warning(
+                "detached inference: compaction request preparation failed",
+                extra={"extra_data": {"session_id": session.session_id}},
+                exc_info=True,
+            )
             raise SummaryPreparationFailed(
                 f"Compaction request preparation failed: {type(exc).__name__}"
             ) from exc
+
+        model: str = prepared.model
+        provider_id: str | None = prepared.provider_id
         request_kwargs = dict(prepared.request_kwargs)
-        if hasattr(providers.llm, "inference_recovery"):
-            # Like the live call: the service sends this prepared request as is
-            # instead of copying the whole transcript on the event loop.
-            prepared_kwargs = {**request_kwargs, "tools": prepared.tools}
-
-            async def prepare_candidate(_candidate: Any) -> PreparedInference:
-                return PreparedInference(prepared.messages, prepared_kwargs, None)
-
-            request_kwargs["cognis_prepare_candidate"] = prepare_candidate
+        if hasattr(providers.llm, "inference_recovery") and prepared.prepare_candidate:
+            # Like a turn's request: the service sends the prepared request as
+            # is, and an explicit model selection lets it move to another
+            # account of the same model when the bound one is unavailable. A
+            # session without one keeps its resolved target, because the
+            # compaction task resolves its own route when no model is given.
+            request_kwargs["cognis_prepare_candidate"] = prepared.prepare_candidate
+            if prepared.selection_model is not None:
+                model, provider_id = prepared.selection_model, prepared.selection_provider_id
 
         async def summarize() -> str:
             response = await providers.llm.generate(
                 prepared.messages,
                 tools=prepared.tools,
-                model=prepared.model,
-                provider_id=prepared.provider_id,
+                model=model,
+                provider_id=provider_id,
                 task_type="compaction",
                 acting_user_email=session.user_email,
                 cognis_session_id=session.session_id,

@@ -18,7 +18,7 @@ ready-made apps from the [Store](https://store.cognis.run).
 
 [Live demos](showcase/index.md) ·
 [2-minute video](https://youtu.be/fjPwNEow7h4) ·
-source-available (BSL 1.1, Apache 2.0 from 2030)
+open source (Apache-2.0)
 
 <div class="home-actions" markdown="1">
 
@@ -60,9 +60,11 @@ work should happen: on your laptop, in a private network, or in the cloud.
   calls, Python programs and conditions. Agent steps run only where a step
   needs judgment, so an unchanged scheduled check finishes without starting
   an agent.
-- **Open loops do not get lost.** An optional journal tracks commitments,
-  reminders, things you wait for and watches. The agent that owns an item picks
-  it up when it is due.
+- **Three apps are included.** [Work board](guide/work-board.md) collects work
+  from many places and says what is yours now. The [Journal](guide/journal.md)
+  tracks promises, reminders and things you wait for, and wakes the right agent
+  when one is due. [My Day](guide/my-day.md) writes a morning and an evening page.
+  [How Cognis apps work](guide/how-apps-work.md).
 - **A crew, not a chatbot.** Agents have their own identity, memory, skills and
   tool boundaries. They delegate to each other in visible conversations.
   Projects share agents, documents and knowledge with other people.
@@ -122,10 +124,11 @@ installable mobile app.
 | [Architecture](guide/architecture.md) | The cloud-native controller/executor split and companion services |
 | [Using Chat](guide/using-chat.md) | Streaming chat, tool calls, escalations, delegation, todos, and recovery |
 | [Managing Tasks](guide/managing-tasks.md) | Task board, workflow runs, approvals, deliverables, and revisions |
+| [How Cognis Apps Work](guide/how-apps-work.md) | The building blocks of an app, what is generic and what is yours |
+| [Rich Documents at a Glance](guide/rich-at-a-glance.md) | Elements, live data and buttons, in short |
 | [Rich Deliverables](guide/rich-deliverables.md) | Structured durable outputs: reports, dashboards and micro apps |
 | [Executors](guide/executors.md) | Choose where tools run, configure browser automation, and route tools safely |
 | [Deployment](guide/deployment.md) | Docker, systemd, remote executors, TLS, backups, and production hardening |
 
-Cognis is source-available under the Business Source License 1.1 and converts
-to the Apache License 2.0 on 2030-03-15. See the
+Cognis is open source under the Apache License 2.0. See the
 [license](https://github.com/cognisrun/cognis/blob/main/LICENSE) for the full terms.

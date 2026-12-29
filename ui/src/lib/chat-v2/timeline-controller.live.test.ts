@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { conversationTimelineScope, type ChatRealtimeFrame, type ChatSnapshot, type ChatSyncResponse } from './types';
+import { conversationTimelineScope, sessionTimelineScope, type ChatRealtimeFrame, type ChatSnapshot, type ChatSyncResponse, type TimelineScope } from './types';
 
 const device = vi.hoisted(() => ({ owner: 'timeline-live@cognis.test' as string | null, ownerChanged: () => {} }));
 vi.mock('$lib/offline/cache', () => ({
@@ -14,10 +14,10 @@ import { acquireTimeline, clearTimelineMemory } from './timeline-controller.svel
 
 const scope = conversationTimelineScope('timeline-live');
 
-function snapshot(): ChatSnapshot {
+function snapshot(forScope: TimelineScope = scope): ChatSnapshot {
   return {
-    schema_version: 2, projection_version: 'test', scope,
-    conversation: { conversation_id: scope.conversation_id!, agent_id: 'fixture', status: 'active' },
+    schema_version: 2, projection_version: 'test', scope: forScope,
+    conversation: { conversation_id: 'timeline-live', agent_id: 'fixture', status: 'active' },
     cursor: 'cursor:0', server_time: '',
     timeline: { items: [], has_more_before: false, before_cursor: null },
     state: { state_version: 1, active_turn: {}, pending: {}, active_session: {}, capabilities: [] },
@@ -25,12 +25,12 @@ function snapshot(): ChatSnapshot {
   } as unknown as ChatSnapshot;
 }
 
-function api() {
+function api(forScope: TimelineScope = scope, ops: () => unknown[] = () => []) {
   return {
-    snapshot: vi.fn(async () => snapshot()),
+    snapshot: vi.fn(async () => snapshot(forScope)),
     sync: vi.fn(async (_scope: unknown, cursor: string): Promise<ChatSyncResponse> => ({
-      schema_version: 2, projection_version: 'test', conversation_id: scope.conversation_id, scope,
-      cursor_before: cursor, cursor_after: cursor, has_more: false, ops: [], runtime: null,
+      schema_version: 2, projection_version: 'test', conversation_id: 'timeline-live', scope: forScope,
+      cursor_before: cursor, cursor_after: ops().length ? `${cursor}+` : cursor, has_more: false, ops: ops(), runtime: null,
       reset_required: false, server_time: '',
     } as ChatSyncResponse)),
     timeline: vi.fn(),
@@ -193,6 +193,59 @@ describe('timeline realtime ownership', () => {
     expect(client.snapshot).toHaveBeenCalledOnce();
     expect(client.sync).not.toHaveBeenCalled();
     expect(lease.controller.store.snapshot.cursor).toBe('cursor:0');
+    detach();
+    lease.release();
+  });
+});
+
+describe('side thread live answer', () => {
+  const thread = sessionTimelineScope('side-thread-1');
+  const delta = (seq: number, text: string, extra: Record<string, unknown> = {}) => ({
+    type: 'side_thread_delta', thread_id: 'side-thread-1', conversation_id: 'timeline-live',
+    turn_id: 'turn-1', cycle: 0, text, seq, ...extra,
+  });
+  const streamed = (controller: { store: { visibleItems: Array<{ id: string; content?: string | null }> } }) =>
+    controller.store.visibleItems.filter(item => item.id.startsWith('side-thread-stream:')).map(item => item.content);
+
+  it('streams the answer as one row, ignores stale and foreign deltas, and hands over to the saved message', async () => {
+    let saved: unknown[] = [];
+    const client = api(thread, () => saved);
+    const realtime = socket();
+    const lease = acquireTimeline(thread, client);
+    const detach = lease.controller.attachLive(realtime);
+    await lease.controller.load();
+
+    realtime.emit(delta(1, 'It uses'));
+    realtime.emit(delta(2, 'It uses JSONB'));
+    realtime.emit(delta(2, 'duplicate seq'));
+    realtime.emit(delta(9, 'another thread', { thread_id: 'side-thread-2' }));
+    expect(streamed(lease.controller)).toEqual(['It uses JSONB']);
+
+    // The answer was saved, then the update announces it: the sync brings it in and the live row goes.
+    saved = [{ op: 'upsert_item', item: {
+      id: 'answer', kind: 'message', role: 'assistant', message_id: 'answer', content: 'It uses JSONB.',
+      turn_id: 'turn-1', turn_cycle_index: 0, sort_key: '0001', source_refs: [], stable: true, status: 'complete', attachments: [], partial: false,
+    } }];
+    realtime.emit({ type: 'side_thread_updated', conversation_id: 'timeline-live', thread: { thread_id: 'side-thread-1' } });
+    await vi.waitFor(() => expect(streamed(lease.controller)).toEqual([]));
+    expect(client.sync).toHaveBeenCalled();
+    expect(lease.controller.store.visibleItems.map(item => item.id)).toEqual(['answer']);
+
+    // The next cycle streams again below it.
+    realtime.emit(delta(3, 'And more', { cycle: 1 }));
+    expect(streamed(lease.controller)).toEqual(['And more']);
+    detach();
+    lease.release();
+  });
+
+  it('ignores side thread events in a conversation timeline', async () => {
+    const client = api();
+    const realtime = socket();
+    const lease = acquireTimeline(scope, client);
+    const detach = lease.controller.attachLive(realtime);
+    await lease.controller.load();
+    realtime.emit(delta(1, 'not here', { thread_id: 'timeline-live' }));
+    expect(streamed(lease.controller)).toEqual([]);
     detach();
     lease.release();
   });

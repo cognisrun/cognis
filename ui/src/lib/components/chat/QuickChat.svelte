@@ -296,7 +296,7 @@
     class="h-9 min-h-0 min-w-0 max-w-[12rem] gap-1.5 bg-raised px-2 py-0 font-medium text-foreground md:min-h-0 md:py-0"
     aria-haspopup="listbox" aria-expanded={pickerOpen}
     aria-label={agent ? `Agent: ${agentName(agent)}. Change agent` : 'Choose agent'}
-    disabled={busy || initial.lockAgent || eligible.length === 0}
+    disabled={busy || eligible.length === 0}
     onclick={() => { pickerOpen = !pickerOpen; }}>
     {#if agent}
       <AgentAvatar name={agentName(agent)} avatarUrl={agent.avatar_url} draggable={false} class="h-6 w-6 shrink-0 rounded-full text-xs" />

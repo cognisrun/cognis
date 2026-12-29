@@ -115,6 +115,10 @@ _NOTIFICATION_SOURCE_TYPE = "notification"
 _SYSTEM_NOTICE_SOURCE_TYPE = "system_notice"
 _MANAGED_DELIVERY_MAX_ATTEMPTS = 3
 _MANAGED_DELIVERY_MAX_PENDING_AGE = timedelta(minutes=5)
+# While its agent is still on a failure, a failure's grace notice waits in these
+# steps; after the longest wait the agent counts as unreachable.
+_AGENT_FAILURE_GRACE_STEP = timedelta(minutes=2)
+_AGENT_FAILURE_MAX_WAIT = timedelta(minutes=30)
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -1207,6 +1211,9 @@ class ChannelDeliveryService:
             return
         if event.data.get("direct_delivery") is True:
             return
+        if event.type == EventType.TASK_FAILED and event.data.get("agent_handled") is True:
+            # The task's agent handles the failure and writes when it needs the person.
+            return
 
         # Only deliver to channel conversations (not web)
         channel_info = await self._resolve_channel(conversation_id)
@@ -1236,8 +1243,10 @@ class ChannelDeliveryService:
     async def _handle_schedule_event(self, event: Event) -> None:
         """Send a schedule failure whose completion policy delivers it directly."""
 
-        if event.data.get("completion_mode") != "direct":
-            # The schedule's agent handles it in a turn instead.
+        direct = event.data.get("completion_mode") == "direct"
+        if not direct and event.type != EventType.SCHEDULE_DISABLED:
+            # The schedule's agent handles it in a turn instead; only a schedule
+            # that switched itself off always reaches the person.
             return
         user_email = event.data.get("created_by")
         agent_id = event.data.get("agent_id")
@@ -1276,6 +1285,13 @@ class ChannelDeliveryService:
             return
 
         schedule_name = str(event.data.get("schedule_name") or "Scheduled task")
+        if not direct:
+            await self.send_to_conversation(
+                conversation_id,
+                f'Schedule "{schedule_name}" kept failing, so it was turned off. '
+                "Open it to turn it back on.",
+            )
+            return
         error = str(event.data.get("error") or "Unknown error")
         if event.type == EventType.SCHEDULE_DISABLED:
             reason = str(event.data.get("reason") or "repeated failures")
@@ -1884,6 +1900,11 @@ class ChannelDeliveryService:
                 )
                 if abandoned:
                     continue
+            if row.source_type in {
+                _TASK_RESULT_FOLLOW_UP_SOURCE_TYPE,
+                "follow_up",
+            } and await self._agent_still_on_it(row, now=now):
+                continue
             final_content: str | None = None
             attachments = (
                 [item for item in row.attachments_json if isinstance(item, dict)]
@@ -1939,6 +1960,38 @@ class ChannelDeliveryService:
                 raise
             except Exception:
                 logger.warning("channel delivery: retry loop iteration failed", exc_info=True)
+
+    async def _agent_still_on_it(self, row: Any, *, now: datetime) -> bool:
+        """Hold a failure's grace notice while its agent's turn is pending or running.
+
+        The plain notice goes out only when the agent cannot get to the failure:
+        its turn failed (sent by the turn-error handler) or did not finish within
+        the longest wait.
+        """
+        from cognis.core.follow_up_progress import failure_follow_up_state_for_delivery
+        from cognis.store.queries import defer_pending_channel_delivery
+
+        if _as_utc(row.created_at) + _AGENT_FAILURE_MAX_WAIT <= now:
+            return False
+        async with self._session_factory() as session:
+            state = await failure_follow_up_state_for_delivery(
+                session,
+                conversation_id=row.conversation_id,
+                delivery_id=row.delivery_id,
+                # A generic follow-up row is created at admission, after its
+                # intent; it names the follow-up instead.
+                follow_up_id=row.source_id if row.source_type == "follow_up" else None,
+                user_email=row.user_email,
+            )
+            if state not in {"pending", "running"}:
+                return False
+            await defer_pending_channel_delivery(
+                session,
+                delivery_id=row.delivery_id,
+                next_attempt_at=now + _AGENT_FAILURE_GRACE_STEP,
+            )
+            await session.commit()
+        return True
 
     async def _has_active_follow_up_delivery(self, delivery_id: str) -> bool:
         from cognis.store.queries import get_channel_delivery_outbox

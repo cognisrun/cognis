@@ -102,4 +102,38 @@ describe('item runner', () => {
   it('undoes the newest change with undoLast and shows a row a reload already removed', () => {
     expect(applyOverlays([rows[1]], 'id', { a: { kind: 'restore', pending: 'p', row: rows[0], index: 0 } }).map((row) => row.id)).toEqual(['a', 'b']);
   });
+
+  it('runs a selection once per row and one undo reverts every run', async () => {
+    const h = harness();
+    await flush();
+    const act = h.runner.actMany('done', [
+      { rowKey: 'a', inputs: { id: 'a' }, label: 'Zaplatit fakturu', row: rows[0], index: 0 },
+      { rowKey: 'b', inputs: { id: 'b' }, label: 'Objednat servis', row: rows[1], index: 1 },
+    ], '2 položky');
+    expect(h.shown()).toEqual([]);
+    await flush();
+    expect(h.posted.map((post) => post.body.inputs)).toEqual([{ id: 'a' }, { id: 'b' }]);
+    // One bar for the selection, not one per row.
+    expect(h.bars).toHaveLength(1);
+    expect(h.bars[0]).toMatchObject({ title: 'Hotovo:', message: '2 položky', action: { label: 'Vrátit' } });
+    await h.finish('r1', 'completed');
+    await h.finish('r2', 'completed');
+    await act;
+    void h.runner.undoLast();
+    expect(h.shown()).toEqual(['a', 'b']);
+    await flush();
+    expect(h.posted.slice(2).map((post) => [post.action, post.body.undo_of]).sort()).toEqual([['reopen', 'r1'], ['reopen', 'r2']]);
+    expect(h.runner.canUndo()).toBe(false);
+  });
+
+  it('shows a moved row at its new place with its new rank while the run is pending', async () => {
+    const h = harness();
+    const moves: Record<string, ActionDefinition> = { ...definitions, move: { label: 'Přesunuto', inputs: { id: { type: 'text' }, rank: { type: 'number' } }, workflow: 'w' } as unknown as ActionDefinition };
+    const runner = createItemRunner({
+      runtime: h.runtime, state: writable({ pending: [], items: [] }) as never, definitions: () => moves, params: () => ({}), copy: () => itemCopy('cs'), bar: () => {},
+    });
+    const order = () => applyOverlays(rows, 'id', get(runner.overlays)).map((row) => `${row.id}${row.rank !== undefined ? `@${row.rank}` : ''}`);
+    void runner.act('move', 'b', { id: 'b', rank: 0 }, { label: 'Objednat servis', move: { anchor: 'a', place: 'before', values: { rank: 0 } } });
+    expect(order()).toEqual(['b@0', 'a']);
+  });
 });

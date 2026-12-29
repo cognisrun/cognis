@@ -1,0 +1,28 @@
+{
+  "kinds": [
+    {"kind": "request", "family": "request", "icon": "message", "label": {"en": "Request", "cs": "Požadavek"}, "verbs": ["reply", "track", "explain"], "statuses": [
+      {"status": "unanswered", "column": "inbox", "lane": "needs_you", "reason": "asked_me", "tint": "blue", "label": {"en": "Unanswered", "cs": "Bez odpovědi"}, "definition": "someone asked the person, who has not answered; evidence: the request and no later answer from the person"},
+      {"status": "waiting_reply", "column": "in_progress", "lane": "waiting", "label": {"en": "Waiting for a reply", "cs": "Čeká na odpověď"}, "definition": "the person answered or asked back and waits; evidence: the person's message is the latest"},
+      {"status": "answered", "column": "done", "lane": "done", "label": {"en": "Answered", "cs": "Zodpovězeno"}, "definition": "answered; evidence: the answer"},
+      {"status": "dropped", "column": "done", "lane": "done", "label": {"en": "Dropped", "cs": "Zahozeno"}, "definition": "no longer needed; evidence: it was withdrawn or closed"}
+    ]},
+    {"kind": "approval", "family": "request", "icon": "scale", "label": {"en": "Approval", "cs": "Schválení"}, "verbs": ["review", "explain"], "statuses": [
+      {"status": "pending_approval", "column": "inbox", "lane": "needs_you", "reason": "requested_of_me", "tint": "amber", "label": {"en": "Waiting for your approval", "cs": "Čeká na vaše schválení"}, "definition": "the person is asked to approve and has not decided; evidence: an open request naming them"},
+      {"status": "waiting_approval", "column": "in_review", "lane": "waiting", "label": {"en": "Waiting for approval", "cs": "Čeká na schválení"}, "definition": "the person asked someone else to approve; evidence: the open request naming the approver"},
+      {"status": "approved", "column": "done", "lane": "done", "icon": "check", "tint": "green", "label": {"en": "Approved", "cs": "Schváleno"}, "definition": "approved; evidence: the decision"},
+      {"status": "rejected", "column": "done", "lane": "done", "label": {"en": "Rejected", "cs": "Zamítnuto"}, "definition": "rejected; evidence: the decision"}
+    ]},
+    {"kind": "commitment", "family": "commitment", "icon": "handshake", "label": {"en": "Commitment", "cs": "Závazek"}, "verbs": ["follow_up", "track"], "statuses": [
+      {"status": "open", "column": "ready", "lane": "watch", "label": {"en": "Open", "cs": "Otevřeno"}, "definition": "promised with a due date that is not near; evidence: the promise and its date"},
+      {"status": "due", "column": "ready", "lane": "needs_you", "reason": "due", "tint": "orange", "label": {"en": "Due", "cs": "Ve lhůtě"}, "definition": "the due date is today or past and it is not kept; evidence: the date"},
+      {"status": "waiting", "column": "in_progress", "lane": "waiting", "label": {"en": "Promised to you", "cs": "Slíbeno vám"}, "definition": "someone else promised it to the person; evidence: their promise"},
+      {"status": "kept", "column": "done", "lane": "done", "label": {"en": "Kept", "cs": "Splněno"}, "definition": "delivered; evidence: what was delivered"},
+      {"status": "broken", "column": "done", "lane": "done", "label": {"en": "Broken", "cs": "Nesplněno"}, "definition": "will not be delivered; evidence: it was withdrawn or the date passed long ago"}
+    ]},
+    {"kind": "thread", "family": "thread", "icon": "mail", "label": {"en": "Conversation", "cs": "Konverzace"}, "verbs": ["reply", "follow_up"], "statuses": [
+      {"status": "unanswered", "column": "inbox", "lane": "needs_you", "reason": "asked_me", "tint": "blue", "label": {"en": "Unanswered", "cs": "Bez odpovědi"}, "definition": "the last message is to the person and they have not replied; evidence: the latest message"},
+      {"status": "waiting_reply", "column": "in_progress", "lane": "waiting", "label": {"en": "Waiting for a reply", "cs": "Čeká na odpověď"}, "definition": "the person wrote last; evidence: the person's message is the latest"},
+      {"status": "answered", "column": "done", "lane": "done", "label": {"en": "Answered", "cs": "Zodpovězeno"}, "definition": "nothing is open in it; evidence: the latest message closes it"}
+    ]}
+  ]
+}

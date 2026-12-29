@@ -20,6 +20,7 @@ const PURPOSE: Record<string, string> = {
   provider_test: 'Provider checks',
   auxiliary_generation: 'Titles and recaps',
   attachment_analysis: 'Attachment analysis',
+  captcha_solving: 'Captcha solving',
   audio_narrative: 'Audio narration',
   image_generation: 'Image generation',
   image_edit: 'Image editing',

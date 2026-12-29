@@ -68,7 +68,8 @@
   }
 </script>
 
-<PendingRequestPanel id={`approval-details-${item.call_id}`} title={`Approval required · ${item.tool_name ?? 'Escalated action'}`} bind:collapsed>
+<!-- The summary and the decision stay in view; the tool, session and IDs sit behind Details. -->
+<PendingRequestPanel id={`approval-details-${item.call_id}`} title="Approval required" bind:collapsed>
   {#snippet status()}
       {#if queuedCount > 0}
         <span class="rounded-full border border-info-border px-2.5 py-0.5 text-xs font-medium text-info">
@@ -80,19 +81,32 @@
       </span>
   {/snippet}
 
-  {#if item.session_id}
-    <p class="mt-1 text-xs text-muted">Session: {item.session_id.slice(0, 12)}...</p>
+  {#if !item.reasoning}
+    <p class="request-prose text-foreground">The agent wants to run an action that needs your approval.</p>
   {/if}
-
   <ToolInvocationPreview
     toolName={item.tool_name}
     argumentsDisplay={item.arguments_display}
     reasoning={item.reasoning}
     risk={item.risk}
-  />
-  <p class="mt-2 break-all text-xs text-secondary">
-    Approval ID: <code class="select-all">{item.call_id}</code>
-  </p>
+  >
+    {#snippet details()}
+      <dl class="mt-1 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+        {#if item.session_id}
+          <dt class="opacity-70">session</dt>
+          <dd class="break-all">{item.session_id}</dd>
+        {/if}
+        <dt class="opacity-70">approval ID</dt>
+        <dd class="break-all"><code class="select-all">{item.call_id}</code></dd>
+      </dl>
+      <p class="mt-2">
+        Resolve this action in chat with
+        <code class="block select-all break-all rounded bg-inset px-1 py-0.5 mt-1">/approve --id {item.call_id}</code>
+        or <code class="block select-all break-all rounded bg-inset px-1 py-0.5 mt-1">/deny --id {item.call_id}</code>.
+        Add an optional note after the ID. Bare commands only work when one approval is pending.
+      </p>
+    {/snippet}
+  </ToolInvocationPreview>
 
   <label class="mt-3 block text-xs text-secondary" for="escalation-note-{item.call_id}">
     Note (optional)
@@ -107,13 +121,6 @@
     value={note}
     oninput={(event) => { note = event.currentTarget.value; }}
   ></textarea>
-
-  <p class="mt-3 text-xs text-secondary">
-    Resolve this action in chat with
-    <code class="block select-all break-all rounded bg-inset px-1 py-0.5 mt-1">/approve --id {item.call_id}</code>
-    or <code class="block select-all break-all rounded bg-inset px-1 py-0.5 mt-1">/deny --id {item.call_id}</code>.
-    Add an optional note after the ID. Bare commands only work when one approval is pending.
-  </p>
 
   {#snippet footer()}
   <div class="flex flex-wrap gap-2">

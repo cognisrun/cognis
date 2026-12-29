@@ -92,7 +92,7 @@ describe('MFA authentication flow', () => {
     expect(auth.getSnapshot()).toMatchObject({ status: 'authenticated', offline: false, user });
   });
 
-  it('revokes a stalled coordination lease and verifies afresh without redirecting to login', async () => {
+  it('holds account requests through a stalled coordination transaction and verifies afresh in place', async () => {
     const user = { email: 'user@example.com', name: 'User', role: 'user' };
     vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(new Response(JSON.stringify({
@@ -107,16 +107,22 @@ describe('MFA authentication flow', () => {
       abort: () => {},
     } as unknown as IDBTransaction);
     try {
-      await expect(oldLease.validate()).rejects.toBeInstanceOf(CoordinationUnavailableError);
-      expect(oldLease.signal.aborted).toBe(true);
-      expect(auth.getSnapshot().status).toBe('loading');
+      let sent = false;
+      const held = oldLease.validate().then(() => { sent = true; });
+      const states: string[] = [];
+      const stop = auth.subscribe((state) => { states.push(`${state.status}:${state.user?.email}:${Boolean(state.provisional)}`); });
+      // The request waits for the transaction's deadline, then until the same account is verified again.
+      await vi.waitFor(() => expect(sent).toBe(true), { timeout: 5_000 });
+      stop();
+      // The screen stayed with the same account throughout.
+      expect(new Set(states)).toEqual(new Set([`authenticated:${user.email}:false`, `authenticated:${user.email}:true`]));
       expect(JSON.parse(localStorage.getItem('cognis-auth-last-verified-user')!).user).toEqual(user);
-      expect(() => coordination.capture()).toThrow();
-      await vi.waitFor(() => expect(auth.getSnapshot()).toMatchObject({
-        status: 'authenticated', offline: false, user,
-      }));
+      expect(auth.getSnapshot().provisional).toBeFalsy();
+      expect(auth.getSnapshot()).toMatchObject({ status: 'authenticated', offline: false, user });
+      await held;
+      expect(sent).toBe(true);
+      expect(oldLease.signal.aborted).toBe(false);
       await coordination.capture().validate();
-      expect(oldLease.signal.aborted).toBe(true);
     } finally {
       transaction.mockRestore();
     }
@@ -135,7 +141,7 @@ describe('MFA authentication flow', () => {
     await documentCoordination().capture().validate();
   });
 
-  it('keeps storage outages fail-closed and retries verification when the app returns online', async () => {
+  it('holds account requests through a storage outage and verifies again when the app returns online', async () => {
     const user = { email: 'user@example.com', name: 'User', role: 'user' };
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
       new Response(JSON.stringify(user), { status: 200, headers: jsonHeaders }));
@@ -145,18 +151,22 @@ describe('MFA authentication flow', () => {
       throw new DOMException('Database connection unavailable', 'InvalidStateError');
     });
     try {
-      await expect(oldLease.validate()).rejects.toThrow('coordination');
+      let sent = false;
+      const held = oldLease.validate().then(() => { sent = true; });
       await vi.waitFor(() => expect(open.mock.calls.length).toBeGreaterThanOrEqual(2));
-      expect(auth.getSnapshot()).toMatchObject({ status: 'loading', user: null });
-      expect(oldLease.signal.aborted).toBe(true);
-      expect(() => coordination.capture()).toThrow();
+      expect(auth.getSnapshot()).toMatchObject({ status: 'authenticated', provisional: true, user });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(sent).toBe(false);
+      expect(oldLease.signal.aborted).toBe(false);
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(localStorage.getItem('cognis-auth-last-verified-user')).not.toBeNull();
       open.mockRestore();
       window.dispatchEvent(new Event('online'));
-      await vi.waitFor(() => expect(auth.getSnapshot()).toMatchObject({ status: 'authenticated', user }));
+      await vi.waitFor(() => expect(auth.getSnapshot().provisional).toBeFalsy());
+      expect(auth.getSnapshot()).toMatchObject({ status: 'authenticated', user });
       expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(oldLease.signal.aborted).toBe(true);
+      await held;
+      expect(sent).toBe(true);
       await coordination.capture().validate();
     } finally { open.mockRestore(); }
   });

@@ -103,10 +103,15 @@ async def test_dynamic_assignment_options_include_unassigned_settings() -> None:
         expected = {stable_tool_id(tool) for tool in caller_assignable_tools(registry, agent)}
     finally:
         current_runtime_access_context.reset(token)
-    described = describe_available_tool(resolved, "manage_agents")
-    for operation in described["descriptor"]["operations"]:
-        if operation["operation"] in {"tools_add", "tools_set", "tools_remove"}:
-            for option in operation["dynamic_options"]:
+    for operation in resolved[0].descriptor.operations:
+        if operation.operation in {"tools_add", "tools_set", "tools_remove"}:
+            described = describe_available_tool(
+                resolved,
+                "manage_agents",
+                operation.operation,
+                ["#/extensions/dynamic_options"],
+            )
+            for option in described["parts"]["#/extensions/dynamic_options"]:
                 if option["source"] == "agent_management.assignable_tools":
                     assert set(option["values"]) == expected
                     assert "builtin:manage_settings" in option["values"]

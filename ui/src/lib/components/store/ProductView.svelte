@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import { goto } from '$app/navigation';
   import { api } from '$lib/api/client';
   import AppIcon from '$lib/components/packages/AppIcon.svelte';
@@ -420,7 +421,7 @@
               {#if product.publisher.bio}<span class="mt-0.5 block text-secondary" data-testid="publisher-bio">{product.publisher.bio}</span>{/if}
             </dd>
             {#if product.publisher.github_url}
-              <dt class="text-muted">GitHub</dt><dd class="min-w-0 [overflow-wrap:anywhere]"><a href={product.publisher.github_url} rel="noopener noreferrer" target="_blank" class="text-accent hover:underline" data-testid="publisher-github">{product.publisher.github_url}</a></dd>
+              <dt class="text-muted">GitHub</dt><dd class="min-w-0 [overflow-wrap:anywhere]"><a href={product.publisher.github_url} rel="noopener noreferrer" target="_blank" class="text-accent hover:underline" data-testid="publisher-github">{product.publisher.github_url}<ExternalLinkMark href={product.publisher.github_url} /></a></dd>
             {/if}
             <dt class="text-muted">Category</dt><dd class="text-foreground">{categoryLabel(catalog?.categories ?? [], product.category)}</dd>
             <dt class="text-muted">Source</dt><dd class="text-foreground">{product.information.source_label}</dd>
@@ -430,7 +431,7 @@
             {#if product.information.languages.length}<dt class="text-muted">Languages</dt><dd class="text-foreground" data-testid="product-languages">{languageNames(product.information.languages)}</dd>{/if}
             {#if product.information.requires_cognis}<dt class="text-muted">Requires</dt><dd class="text-foreground">Cognis {product.information.requires_cognis}</dd>{/if}
             {#each [['Website', webUrl(product.information.homepage)], ['Support', webUrl(product.information.support)]] as [label, url] (label)}
-              {#if url}<dt class="text-muted">{label}</dt><dd class="min-w-0 [overflow-wrap:anywhere]"><a href={url} rel="noopener noreferrer" target="_blank" class="text-accent hover:underline">{url}</a></dd>{/if}
+              {#if url}<dt class="text-muted">{label}</dt><dd class="min-w-0 [overflow-wrap:anywhere]"><a href={url} rel="noopener noreferrer" target="_blank" class="text-accent hover:underline">{url}<ExternalLinkMark href={url} /></a></dd>{/if}
             {/each}
           </dl>
           <StoreAudiences {product} onChanged={(text) => void changed(text)} />

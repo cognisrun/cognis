@@ -1,15 +1,14 @@
 """Web tool backend resolution.
 
-Search and fetch backends are resolved independently — each web tool
-picks the appropriate backend based on operation. ``web_search`` uses
-the ``web_search_backend`` runtime metadata key (default ``direct``);
-``web_fetch`` uses ``web_fetch_backend`` (default ``direct``). The legacy
-single-axis ``web_backend`` metadata key is honoured as a fallback for
-back-compat with executors still rolling out the split.
+The controller sends the active backends of each axis in priority order
+(``web_search_backends`` / ``web_fetch_backends``). :func:`backend_chain`
+turns that order plus the optional ``backend`` a tool call requests into the
+attempt order; :func:`search_backend_for` / :func:`fetch_backend_for` return
+None for a backend this executor cannot run, which the handlers record as
+``unavailable`` and skip.
 
-Resolver overrides remain for internal diagnostics and compatibility tests.
-Normal web tool handlers intentionally use only configured runtime policy;
-their LLM schemas do not expose backend selection.
+``resolve_fetch_backend`` keeps the single-backend resolution that
+``web_crawl`` uses.
 """
 
 from __future__ import annotations
@@ -17,9 +16,11 @@ from __future__ import annotations
 from typing import Any
 
 from cognis.models.tool import ToolResult
+from cognis.tools.executor.browser.human_timing import HumanTiming, intensity_from_metadata
 from cognis.tools.executor.browser.manager import BROWSER_MANAGER_KEY, BrowserManager
 from cognis.tools.executor.web.backends.brave import BraveBackend
 from cognis.tools.executor.web.backends.browser import BrowserFetchBackend
+from cognis.tools.executor.web.backends.browser_search import get_browser_search_backend
 from cognis.tools.executor.web.backends.direct import DirectBackend
 from cognis.tools.executor.web.backends.protocol import WebFetchBackend, WebSearchBackend
 from cognis.tools.executor.web.backends.searxng import SearxngBackend
@@ -36,13 +37,15 @@ __all__ = [
     "available_fetch_backends",
     "available_search_backends",
     "available_backends",
+    "backend_chain",
+    "fetch_backend_for",
     "get_tavily_backend",
+    "search_backend_for",
     "get_browser_fetch_backend",
     "get_headed_browser_fetch_backend",
     "get_preferred_browser_fetch_backend",
     "headed_fallback_enabled",
     "resolve_fetch_backend",
-    "resolve_search_backend",
 ]
 
 # Singleton instances — backends are stateless w.r.t. their own state but
@@ -110,6 +113,7 @@ def _get_browser_fetch(metadata: dict[str, Any]) -> BrowserFetchBackend | None:
     wait_timeout, idle_timeout, navigation_timeout, wait_until, network_idle = (
         _browser_fetch_timeouts(metadata)
     )
+    intensity = intensity_from_metadata(metadata)
     if (
         _browser_fetch is None
         or _browser_fetch_manager is not manager
@@ -117,6 +121,7 @@ def _get_browser_fetch(metadata: dict[str, Any]) -> BrowserFetchBackend | None:
         or _browser_fetch._navigation_timeout_seconds != navigation_timeout  # noqa: SLF001
         or _browser_fetch._wait_until != wait_until  # noqa: SLF001
         or _browser_fetch._network_idle_after_dom_seconds != network_idle  # noqa: SLF001
+        or _timing_intensity(_browser_fetch) != intensity
     ):
         _browser_fetch = BrowserFetchBackend(
             manager,
@@ -126,6 +131,7 @@ def _get_browser_fetch(metadata: dict[str, Any]) -> BrowserFetchBackend | None:
             wait_until=wait_until,
             network_idle_after_dom_seconds=network_idle,
             headed=False,
+            timing=HumanTiming(intensity),
         )
         _browser_fetch_manager = manager
     return _browser_fetch
@@ -142,9 +148,11 @@ def _get_headed_browser_fetch(metadata: dict[str, Any]) -> BrowserFetchBackend |
     wait_timeout, idle_timeout, navigation_timeout, wait_until, network_idle = (
         _browser_fetch_timeouts(metadata)
     )
+    intensity = intensity_from_metadata(metadata)
     if (
         _browser_fetch_headed is None
         or _browser_fetch_headed_manager is not manager
+        or _timing_intensity(_browser_fetch_headed) != intensity
         or _browser_fetch_headed._wait_timeout_seconds != wait_timeout  # noqa: SLF001
         or _browser_fetch_headed._navigation_timeout_seconds != navigation_timeout  # noqa: SLF001
         or _browser_fetch_headed._wait_until != wait_until  # noqa: SLF001
@@ -158,9 +166,14 @@ def _get_headed_browser_fetch(metadata: dict[str, Any]) -> BrowserFetchBackend |
             wait_until=wait_until,
             network_idle_after_dom_seconds=network_idle,
             headed=True,
+            timing=HumanTiming(intensity),
         )
         _browser_fetch_headed_manager = manager
     return _browser_fetch_headed
+
+
+def _timing_intensity(backend: BrowserFetchBackend) -> str | None:
+    return backend.timing.intensity if backend.timing is not None else None
 
 
 def _prefer_headed_browser_fetch(metadata: dict[str, Any]) -> bool:
@@ -263,27 +276,69 @@ def resolve_fetch_backend(
     return _direct
 
 
-def resolve_search_backend(
-    metadata: dict[str, Any],
-    backend_override: str | None = None,
-) -> WebSearchBackend:
-    """Resolve the search backend from runtime metadata and optional override."""
-    backend_name = _resolve_backend_name(metadata, backend_override, axis="search").lower()
-    secrets = metadata.get("web_secrets", {})
+def active_backends(metadata: dict[str, Any], axis: str) -> list[str]:
+    """Return the controller-provided active backends for ``axis`` in priority order.
 
-    if backend_name == "tavily":
-        tavily = _get_tavily(secrets)
-        if tavily is not None:
-            return tavily
-    if backend_name == "brave":
-        brave = _get_brave(secrets)
-        if brave is not None:
-            return brave
-    if backend_name == "searxng":
-        searxng = _get_searxng(metadata)
-        if searxng is not None:
-            return searxng
-    return _direct
+    Metadata without the ordered list (callers that only set the single
+    default) gets the previous behavior: that default, then ``direct`` for
+    search and the browser fallback for fetch.
+    """
+    ordered = metadata.get(f"web_{axis}_backends")
+    if isinstance(ordered, list):
+        # An empty list means no backend is active; it is not a missing key.
+        return [str(name) for name in ordered]
+    default = _resolve_backend_name(metadata, None, axis=axis).lower()
+    if axis == "fetch":
+        if default not in {"direct", "browser", "tavily"}:
+            default = "direct"
+        return [default, *(name for name in ("direct", "browser") if name != default)]
+    return [default] if default == "direct" else [default, "direct"]
+
+
+def backend_chain(
+    metadata: dict[str, Any], axis: str, requested: str | None
+) -> tuple[list[str], dict[str, str]]:
+    """Return the attempt order and reasons for backends left out of it.
+
+    A requested backend from the active list moves to the front; a requested
+    backend outside it is reported as ``unavailable`` and the configured order
+    applies.
+    """
+    chain = active_backends(metadata, axis)
+    reasons: dict[str, str] = {}
+    if requested:
+        if requested in chain:
+            chain = [requested, *(name for name in chain if name != requested)]
+        else:
+            reasons[requested] = "unavailable"
+    return chain, reasons
+
+
+def search_backend_for(metadata: dict[str, Any], name: str) -> WebSearchBackend | None:
+    """Return the search backend ``name``, or None when this executor cannot run it."""
+    secrets = metadata.get("web_secrets", {})
+    if name == "direct":
+        return _direct
+    if name == "browser":
+        return get_browser_search_backend(metadata)
+    if name == "searxng":
+        return _get_searxng(metadata)
+    if name == "brave":
+        return _get_brave(secrets)
+    if name == "tavily":
+        return _get_tavily(secrets)
+    return None
+
+
+def fetch_backend_for(metadata: dict[str, Any], name: str) -> WebFetchBackend | None:
+    """Return the fetch backend ``name``, or None when this executor cannot run it."""
+    if name == "direct":
+        return _direct
+    if name == "browser":
+        return _get_preferred_browser_fetch(metadata)
+    if name == "tavily":
+        return _get_tavily(metadata.get("web_secrets", {}))
+    return None
 
 
 def get_tavily_backend(metadata: dict[str, Any]) -> TavilyBackend | None:
@@ -330,6 +385,8 @@ def available_fetch_backends(metadata: dict[str, Any]) -> list[str]:
 def available_search_backends(metadata: dict[str, Any]) -> list[str]:
     """Return names of search-capable backends available on this executor."""
     result = ["direct"]
+    if get_browser_search_backend(metadata) is not None:
+        result.append("browser")
     secrets = metadata.get("web_secrets", {})
     if secrets.get("tavily_api_key"):
         result.append("tavily")

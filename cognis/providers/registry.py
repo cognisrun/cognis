@@ -13,6 +13,11 @@ from cognis.core.redis_service import RedisService
 from cognis.models.config import ProviderHealth
 from cognis.providers.auth.jwt import JWTAuthProvider
 from cognis.providers.credentials.encrypted_db import EncryptedDBCredentialsProvider
+from cognis.providers.credentials.external import VAULTWARDEN_SOURCE, VaultwardenCredentialSource
+from cognis.providers.credentials.vaultwarden_connection import (
+    VaultwardenConnections,
+    replica_id_for,
+)
 from cognis.providers.guardrails.intaris import IntarisProvider
 from cognis.providers.llm.inference_router import InferenceRouter
 from cognis.providers.llm.service import LLMService
@@ -50,6 +55,9 @@ class ProviderRegistry:
     managed_channel_service: Any | None = None
     recipient_resolution_service: Any | None = None
     user_preferences: Any | None = None
+    dock_open_items: Any | None = None
+    # Clients of the users' vault connections; closed by the application lifespan.
+    vault_connections: VaultwardenConnections | None = None
 
     async def health(self) -> dict[str, ProviderHealth]:
         return {
@@ -84,6 +92,16 @@ def build_provider_registry(
     secrets_provider = EncryptedDBSecretsProvider(session_factory, str(config.secrets_key_path))
     credentials_provider = EncryptedDBCredentialsProvider(
         session_factory, str(config.secrets_key_path)
+    )
+
+    # A replica signs in to a vault as one device (see ``replica_id_for``).
+    vault_connections = VaultwardenConnections(
+        session_factory=session_factory,
+        read_account=credentials_provider.read_owner_credential,
+        replica_id=replica_id_for(config.controller_id, explicit=config.controller_id_explicit),
+    )
+    credentials_provider.register_external_source(
+        VAULTWARDEN_SOURCE, VaultwardenCredentialSource(vault_connections)
     )
 
     guardrails_provider = IntarisProvider(config.intaris_url, auth_provider)
@@ -133,6 +151,7 @@ def build_provider_registry(
         auth=auth_provider,
         # LLMService implements ImageGenerationProvider
         image_generation=llm_provider,
+        vault_connections=vault_connections,
     )
     registry._session_factory = session_factory  # type: ignore[attr-defined]
     return registry

@@ -48,6 +48,17 @@ it('loads from any route and clears on logout', async () => {
   expect(get(navigationBadges)['/tasks'].count).toBe(0);
 });
 
+it('reads again after a failed read without polling once it succeeds', async () => {
+  mocks.load.mockRejectedValueOnce(new Error('503'));
+  signIn('a@example.com');
+  await flush();
+  expect(get(navigationSummary)).toBeNull();
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(get(navigationBadges)['/tasks'].count).toBe(3);
+  await vi.advanceTimersByTimeAsync(10 * 60_000);
+  expect(mocks.load).toHaveBeenCalledTimes(2);
+});
+
 it('reconciles dashboard counts after executor recovery invalidation', async () => {
   mocks.load.mockResolvedValueOnce({
     ...data(), dashboard: { total: 2, critical: 2, warning: 0, info: 0, truncated: false },

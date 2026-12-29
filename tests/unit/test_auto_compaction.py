@@ -60,6 +60,12 @@ class _FakeCompactionStrategy:
         self.fallback_calls: list[tuple[str, str]] = []
         self.summary_requests: list[LiveSummaryRequest] = []
 
+    async def has_summarizable_history(
+        self, session: SessionModel, summary_request: LiveSummaryRequest | None
+    ) -> bool:
+        del session, summary_request
+        return True
+
     async def compact(
         self,
         session: SessionModel,
@@ -1007,13 +1013,47 @@ async def test_idle_checkpoint_compacts_with_ambient_prompt_and_trigger(
     assert published[0].data["trigger"] == "idle_checkpoint"
 
 
+class _SummarizingLLM(_FakeLLM):
+    """Counts four characters per token and writes a summary."""
+
+    def count_tokens(self, text: str, model: str) -> int:
+        del model
+        return max(1, len(text) // 4)
+
+    async def generate(self, messages: list[dict[str, Any]], **_: Any) -> dict[str, Any]:
+        del messages
+        return {"choices": [{"message": {"content": "Renewed session summary"}}]}
+
+
+def _renewal_loop(
+    cache: _FakeSessionCache,
+    *,
+    session_manager: _FakeSessionManager,
+    event_bus: EventBus | None = None,
+    guardrails: Any | None = None,
+) -> AgentLoop:
+    """An agent loop that renews through the real compaction strategy."""
+    from cognis.core.compaction import CompactionStrategy
+
+    llm = _SummarizingLLM()
+    return _minimal_agent_loop(
+        compaction=CompactionStrategy(
+            guardrails=_FakeGuardrails(), llm=llm, session_cache=cache, preserve_turns=10
+        ),
+        session_manager=session_manager,
+        session_cache=cache,
+        event_bus=event_bus,
+        llm=llm,
+        guardrails=guardrails,
+    )
+
+
 @pytest.mark.asyncio
-async def test_idle_checkpoint_stalled_preparation_times_out_into_the_fallback(
+async def test_idle_checkpoint_stalled_preparation_falls_back_to_mechanical_compaction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Regression: the detached request was prepared before the compaction timeout."""
+    """Regression: the detached request was prepared without a timeout."""
 
-    compaction = _FakeCompactionStrategy()
     session_mgr = _FakeSessionManager()
 
     async def stall(**_: Any) -> Any:
@@ -1021,10 +1061,8 @@ async def test_idle_checkpoint_stalled_preparation_times_out_into_the_fallback(
 
     monkeypatch.setattr("cognis.core.detached_inference.prepare_detached_inference", stall)
     monkeypatch.setattr("cognis.core.agent_loop.AUTO_COMPACTION_TIMEOUT_SECONDS", 0.05)
-    loop = _minimal_agent_loop(
-        compaction=compaction,
-        session_manager=session_mgr,
-        session_cache=_FakeSessionCache(entry=_cache_entry_with_events(11)),
+    loop = _renewal_loop(
+        _FakeSessionCache(entry=_cache_entry_with_events(11)), session_manager=session_mgr
     )
 
     new_session = await asyncio.wait_for(
@@ -1040,8 +1078,9 @@ async def test_idle_checkpoint_stalled_preparation_times_out_into_the_fallback(
     )
 
     assert new_session is not None
-    assert compaction.fallback_calls == [("session-1", "idle_checkpoint_timeout_fallback")]
-    assert len(session_mgr.rotations) == 1
+    assert [
+        rotation["compaction_summary_event_data"]["method"] for rotation in session_mgr.rotations
+    ] == ["mechanical_sliding_window"]
 
 
 @pytest.mark.asyncio
@@ -1068,6 +1107,115 @@ async def test_idle_checkpoint_skips_below_min_events() -> None:
 
     assert new_session is None
     assert compaction.calls == []
+    assert session_mgr.rotations == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reply_chars", "renews"), [(40, False), (4_000, True)])
+async def test_idle_checkpoint_starts_only_when_the_prepared_target_would_summarize(
+    monkeypatch: pytest.MonkeyPatch, reply_chars: int, renews: bool
+) -> None:
+    """Regression: a renewal whose whole history stays verbatim recorded a running
+    and then a skipped compaction notice in the chat.
+
+    After a quiet period the cache holds no measured prompt budget, so only the
+    prepared request's budget tells whether ten turns fit in the verbatim tail.
+    """
+
+    from cognis.core.inference_preparation import AuxiliaryInference
+
+    entry = _cache_entry_with_events(10)
+    for event in entry.events:
+        if event.type == "assistant_message":
+            event.data["content"] = "x" * reply_chars
+    assert entry.available_prompt_tokens == 0
+    cache = _FakeSessionCache(entry=entry)
+    recorded: list[Any] = []
+
+    class _RecordingGuardrails(_FakeGuardrails):
+        async def record_events(self, *, session_id: str, events: list, **kwargs: Any) -> Any:
+            recorded.extend(events)
+            return await super().record_events(session_id=session_id, events=events, **kwargs)
+
+    published: list[Event] = []
+    bus = EventBus()
+
+    async def capture(event: Event) -> None:
+        published.append(event)
+
+    bus.subscribe_all(capture)
+
+    async def prepare(**kwargs: Any) -> AuxiliaryInference:
+        return AuxiliaryInference(
+            messages=[{"role": "user", "content": kwargs["instruction"]}],
+            tools=[],
+            model="session-model",
+            provider_id="provider-1",
+            request_kwargs={},
+            # A 3,000-token verbatim tail; one long reply counts 1,000 tokens.
+            prompt_budget_tokens=10_000,
+        )
+
+    monkeypatch.setattr("cognis.core.detached_inference.prepare_detached_inference", prepare)
+    session_mgr = _FakeSessionManager()
+    loop = _renewal_loop(
+        cache, session_manager=session_mgr, event_bus=bus, guardrails=_RecordingGuardrails()
+    )
+
+    new_session = await loop.run_idle_checkpoint_compaction(
+        conversation=_conversation(),
+        session=_session(),
+        agent=AgentDefinition(
+            agent_id="agent-1", name="Test Agent", owner_email="user@example.com"
+        ),
+        min_events=20,
+    )
+
+    if renews:
+        assert new_session is not None
+        assert [rotation["transition"] for rotation in session_mgr.rotations] == [
+            SessionTransition.RENEW
+        ]
+    else:
+        assert new_session is None
+        assert published == []
+        assert recorded == []
+        assert session_mgr.rotations == []
+
+
+@pytest.mark.asyncio
+async def test_idle_checkpoint_with_a_lost_owner_prepares_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cognis.core.direct_turn_runtime import StaleDirectTurnOwner
+
+    prepared: list[str] = []
+
+    async def prepare(**kwargs: Any) -> Any:
+        prepared.append(kwargs["instruction"])
+        raise AssertionError("a renewal that lost its owner must not prepare a request")
+
+    class _LostFence:
+        async def assert_current(self) -> None:
+            raise StaleDirectTurnOwner("lost")
+
+    monkeypatch.setattr("cognis.core.detached_inference.prepare_detached_inference", prepare)
+    session_mgr = _FakeSessionManager()
+    loop = _renewal_loop(
+        _FakeSessionCache(entry=_cache_entry_with_events(11)), session_manager=session_mgr
+    )
+
+    with pytest.raises(StaleDirectTurnOwner):
+        await loop.run_idle_checkpoint_compaction(
+            conversation=_conversation(),
+            session=_session(),
+            agent=AgentDefinition(
+                agent_id="agent-1", name="Test Agent", owner_email="user@example.com"
+            ),
+            min_events=20,
+            fence=_LostFence(),
+        )
+    assert prepared == []
     assert session_mgr.rotations == []
 
 

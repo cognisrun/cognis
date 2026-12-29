@@ -1,0 +1,2394 @@
+{
+ "type": "dashboard",
+ "title": "${t:title}",
+ "timezone": "${timezone}",
+ "number_format": {
+  "locale": "${t:locale}"
+ },
+ "metadata": {
+  "toc": false,
+  "viewer_identity": {
+   "label": "${t:title}",
+   "icon": {
+    "name": "check",
+    "alt": "${t:title}"
+   },
+   "accent": "indigo"
+  }
+ },
+ "data_sources": {
+  "ledger": {
+   "artifact": "${ledger}"
+  }
+ },
+ "params": {
+  "source": {
+   "type": "enum",
+   "default": "",
+   "options": {
+    "query": "SELECT value, label FROM (SELECT '' AS value, '${q:all_sources}' AS label, 0 AS g UNION ALL SELECT DISTINCT source, source, 1 FROM ledger.board_items) ORDER BY g, value LIMIT 200"
+   }
+  }
+ },
+ "actions": {
+  "done": {
+   "label": "${t:action_done}",
+   "inputs": {
+    "key": {
+     "type": "text",
+     "label": "${t:input_item}",
+     "max_length": 512,
+     "required": true
+    }
+   },
+   "optimistic": {
+    "hide": true
+   },
+   "undo": {
+    "run": "undone",
+    "inputs_from": "result",
+    "item_input": "key"
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "key": "{{ inputs.key }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM w.items WHERE id = $key) THEN error('${q:error_unknown}') END",
+         "UPDATE w.items SET person_state = 'done', person_fingerprint = fingerprint, person_at = now(), person_check = md5(concat_ws('|', id, title, kind, coalesce(owner, ''), coalesce(holder, ''), coalesce(holder_kind, ''), coalesce(waiting_on, ''), lane, coalesce(CAST(priority AS VARCHAR), ''), coalesce(CAST(due_at AS VARCHAR), ''), coalesce(last_said, ''), coalesce(last_said_by, ''), coalesce(CAST(last_said_at AS VARCHAR), ''), CAST(first_seen_at AS VARCHAR), fingerprint, coalesce(summary_md, ''), CAST(last_seen_at AS VARCHAR), coalesce(CAST(last_verified_at AS VARCHAR), ''), sweep_id, CAST(swept_at AS VARCHAR), sweep_check, coalesce(family, ''), coalesce(area, ''), coalesce(CAST(labels AS VARCHAR), ''), coalesce(CAST(attrs AS VARCHAR), ''), coalesce(severity, ''), coalesce(group_key, ''))) WHERE id = $key AND (person_state IS NULL OR (person_state = 'done' AND fingerprint IS DISTINCT FROM person_fingerprint))",
+         "INSERT INTO w.log SELECT now(), id, current_actor(), 'person', '${q:event_done}' FROM w.items WHERE id = $key AND person_at = now()",
+         "SELECT CAST(epoch_us(person_at) AS VARCHAR) AS at FROM w.items WHERE id = $key AND person_at = now()"
+        ],
+        "commit": "work board: done"
+       },
+       "outputs": {
+        "undo": "{{ {'key': inputs.key, 'at': result.value.rows[0].at} if result.value.rows else {} }}"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "undone": {
+   "label": "${t:action_reopen}",
+   "inputs": {
+    "key": {
+     "type": "text",
+     "label": "${t:input_item}",
+     "max_length": 512,
+     "required": true
+    },
+    "at": {
+     "type": "text",
+     "label": "${t:input_write}",
+     "max_length": 40,
+     "required": true
+    }
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "key": "{{ inputs.key }}",
+         "at": "{{ inputs.at }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM w.items WHERE id = $key AND CAST(epoch_us(person_at) AS VARCHAR) = $at) THEN error('${q:error_undo_changed}') END",
+         "UPDATE w.items SET person_state = NULL, person_fingerprint = NULL, person_at = now(), person_check = md5(concat_ws('|', id, title, kind, coalesce(owner, ''), coalesce(holder, ''), coalesce(holder_kind, ''), coalesce(waiting_on, ''), lane, coalesce(CAST(priority AS VARCHAR), ''), coalesce(CAST(due_at AS VARCHAR), ''), coalesce(last_said, ''), coalesce(last_said_by, ''), coalesce(CAST(last_said_at AS VARCHAR), ''), CAST(first_seen_at AS VARCHAR), fingerprint, coalesce(summary_md, ''), CAST(last_seen_at AS VARCHAR), coalesce(CAST(last_verified_at AS VARCHAR), ''), sweep_id, CAST(swept_at AS VARCHAR), sweep_check, coalesce(family, ''), coalesce(area, ''), coalesce(CAST(labels AS VARCHAR), ''), coalesce(CAST(attrs AS VARCHAR), ''), coalesce(severity, ''), coalesce(group_key, ''))) WHERE id = $key AND (person_state = 'done' AND CAST(epoch_us(person_at) AS VARCHAR) = $at)",
+         "INSERT INTO w.log SELECT now(), id, current_actor(), 'person', '${q:event_undone}' FROM w.items WHERE id = $key AND person_at = now()"
+        ],
+        "commit": "work board: undo done"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "drop": {
+   "label": "${t:action_drop}",
+   "inputs": {
+    "key": {
+     "type": "text",
+     "label": "${t:input_item}",
+     "max_length": 512,
+     "required": true
+    }
+   },
+   "optimistic": {
+    "hide": true
+   },
+   "undo": {
+    "run": "undrop",
+    "inputs_from": "result",
+    "item_input": "key"
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "key": "{{ inputs.key }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM w.items WHERE id = $key) THEN error('${q:error_unknown}') END",
+         "UPDATE w.items SET person_state = 'dropped', person_fingerprint = fingerprint, person_at = now(), person_check = md5(concat_ws('|', id, title, kind, coalesce(owner, ''), coalesce(holder, ''), coalesce(holder_kind, ''), coalesce(waiting_on, ''), lane, coalesce(CAST(priority AS VARCHAR), ''), coalesce(CAST(due_at AS VARCHAR), ''), coalesce(last_said, ''), coalesce(last_said_by, ''), coalesce(CAST(last_said_at AS VARCHAR), ''), CAST(first_seen_at AS VARCHAR), fingerprint, coalesce(summary_md, ''), CAST(last_seen_at AS VARCHAR), coalesce(CAST(last_verified_at AS VARCHAR), ''), sweep_id, CAST(swept_at AS VARCHAR), sweep_check, coalesce(family, ''), coalesce(area, ''), coalesce(CAST(labels AS VARCHAR), ''), coalesce(CAST(attrs AS VARCHAR), ''), coalesce(severity, ''), coalesce(group_key, ''))) WHERE id = $key AND (person_state IS NULL OR (person_state = 'done' AND fingerprint IS DISTINCT FROM person_fingerprint))",
+         "INSERT INTO w.log SELECT now(), id, current_actor(), 'person', '${q:event_dropped}' FROM w.items WHERE id = $key AND person_at = now()",
+         "SELECT CAST(epoch_us(person_at) AS VARCHAR) AS at FROM w.items WHERE id = $key AND person_at = now()"
+        ],
+        "commit": "work board: dropped"
+       },
+       "outputs": {
+        "undo": "{{ {'key': inputs.key, 'at': result.value.rows[0].at} if result.value.rows else {} }}"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "undrop": {
+   "label": "${t:action_undrop}",
+   "inputs": {
+    "key": {
+     "type": "text",
+     "label": "${t:input_item}",
+     "max_length": 512,
+     "required": true
+    },
+    "at": {
+     "type": "text",
+     "label": "${t:input_write}",
+     "max_length": 40,
+     "required": true
+    }
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "key": "{{ inputs.key }}",
+         "at": "{{ inputs.at }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM w.items WHERE id = $key AND CAST(epoch_us(person_at) AS VARCHAR) = $at) THEN error('${q:error_undo_changed}') END",
+         "UPDATE w.items SET person_state = NULL, person_fingerprint = NULL, person_at = now(), person_check = md5(concat_ws('|', id, title, kind, coalesce(owner, ''), coalesce(holder, ''), coalesce(holder_kind, ''), coalesce(waiting_on, ''), lane, coalesce(CAST(priority AS VARCHAR), ''), coalesce(CAST(due_at AS VARCHAR), ''), coalesce(last_said, ''), coalesce(last_said_by, ''), coalesce(CAST(last_said_at AS VARCHAR), ''), CAST(first_seen_at AS VARCHAR), fingerprint, coalesce(summary_md, ''), CAST(last_seen_at AS VARCHAR), coalesce(CAST(last_verified_at AS VARCHAR), ''), sweep_id, CAST(swept_at AS VARCHAR), sweep_check, coalesce(family, ''), coalesce(area, ''), coalesce(CAST(labels AS VARCHAR), ''), coalesce(CAST(attrs AS VARCHAR), ''), coalesce(severity, ''), coalesce(group_key, ''))) WHERE id = $key AND (person_state = 'dropped' AND CAST(epoch_us(person_at) AS VARCHAR) = $at)",
+         "INSERT INTO w.log SELECT now(), id, current_actor(), 'person', '${q:event_undropped}' FROM w.items WHERE id = $key AND person_at = now()"
+        ],
+        "commit": "work board: undo dropped"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "snooze": {
+   "label": "${t:action_snooze}",
+   "inputs": {
+    "key": {
+     "type": "text",
+     "label": "${t:input_item}",
+     "max_length": 512,
+     "required": true
+    },
+    "until": {
+     "type": "datetime",
+     "label": "${t:input_until}"
+    }
+   },
+   "optimistic": {
+    "hide": true
+   },
+   "undo": {
+    "run": "unsnooze",
+    "inputs_from": "result",
+    "item_input": "key"
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "key": "{{ inputs.key }}",
+         "until": "{{ inputs.until }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM w.items WHERE id = $key) THEN error('${q:error_unknown}') END",
+         "SELECT CASE WHEN TRY_CAST($until AS TIMESTAMPTZ) IS NULL OR CAST($until AS TIMESTAMPTZ) <= now() THEN error('${q:error_until}') END",
+         "UPDATE w.items SET snoozed_until = CAST($until AS TIMESTAMPTZ), person_at = now(), person_check = md5(concat_ws('|', id, title, kind, coalesce(owner, ''), coalesce(holder, ''), coalesce(holder_kind, ''), coalesce(waiting_on, ''), lane, coalesce(CAST(priority AS VARCHAR), ''), coalesce(CAST(due_at AS VARCHAR), ''), coalesce(last_said, ''), coalesce(last_said_by, ''), coalesce(CAST(last_said_at AS VARCHAR), ''), CAST(first_seen_at AS VARCHAR), fingerprint, coalesce(summary_md, ''), CAST(last_seen_at AS VARCHAR), coalesce(CAST(last_verified_at AS VARCHAR), ''), sweep_id, CAST(swept_at AS VARCHAR), sweep_check, coalesce(family, ''), coalesce(area, ''), coalesce(CAST(labels AS VARCHAR), ''), coalesce(CAST(attrs AS VARCHAR), ''), coalesce(severity, ''), coalesce(group_key, ''))) WHERE id = $key AND (true)",
+         "INSERT INTO w.log SELECT now(), id, current_actor(), 'person', '${q:event_snoozed} ' || strftime(timezone('${timezone}', snoozed_until), '%d.%m. %H:%M') FROM w.items WHERE id = $key AND person_at = now()",
+         "SELECT CAST(epoch_us(person_at) AS VARCHAR) AS at FROM w.items WHERE id = $key AND person_at = now()"
+        ],
+        "commit": "work board: snooze"
+       },
+       "outputs": {
+        "undo": "{{ {'key': inputs.key, 'at': result.value.rows[0].at} if result.value.rows else {} }}"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "unsnooze": {
+   "label": "${t:action_unsnooze}",
+   "inputs": {
+    "key": {
+     "type": "text",
+     "label": "${t:input_item}",
+     "max_length": 512,
+     "required": true
+    },
+    "at": {
+     "type": "text",
+     "label": "${t:input_write}",
+     "max_length": 40,
+     "required": true
+    }
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "key": "{{ inputs.key }}",
+         "at": "{{ inputs.at }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM w.items WHERE id = $key AND CAST(epoch_us(person_at) AS VARCHAR) = $at) THEN error('${q:error_undo_changed}') END",
+         "UPDATE w.items SET snoozed_until = NULL, person_at = now(), person_check = md5(concat_ws('|', id, title, kind, coalesce(owner, ''), coalesce(holder, ''), coalesce(holder_kind, ''), coalesce(waiting_on, ''), lane, coalesce(CAST(priority AS VARCHAR), ''), coalesce(CAST(due_at AS VARCHAR), ''), coalesce(last_said, ''), coalesce(last_said_by, ''), coalesce(CAST(last_said_at AS VARCHAR), ''), CAST(first_seen_at AS VARCHAR), fingerprint, coalesce(summary_md, ''), CAST(last_seen_at AS VARCHAR), coalesce(CAST(last_verified_at AS VARCHAR), ''), sweep_id, CAST(swept_at AS VARCHAR), sweep_check, coalesce(family, ''), coalesce(area, ''), coalesce(CAST(labels AS VARCHAR), ''), coalesce(CAST(attrs AS VARCHAR), ''), coalesce(severity, ''), coalesce(group_key, ''))) WHERE id = $key AND (CAST(epoch_us(person_at) AS VARCHAR) = $at)",
+         "INSERT INTO w.log SELECT now(), id, current_actor(), 'person', '${q:event_unsnoozed}' FROM w.items WHERE id = $key AND person_at = now()"
+        ],
+        "commit": "work board: unsnooze"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "decide": {
+   "label": "${t:action_decide}",
+   "inputs": {
+    "key": {
+     "type": "text",
+     "label": "${t:input_item}",
+     "max_length": 512,
+     "required": true
+    },
+    "choice": {
+     "type": "text",
+     "label": "${t:input_choice}",
+     "max_length": 80,
+     "required": true
+    }
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "key": "{{ inputs.key }}",
+         "choice": "{{ inputs.choice }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM w.items WHERE id = $key AND family = 'request') THEN error('${q:error_unknown}') END",
+         "SELECT CASE WHEN $choice NOT IN ('${q:choice_task}', '${q:choice_todo}') THEN error('${q:error_choice}') END",
+         "INSERT INTO w.log SELECT now(), id, current_actor(), 'decide', $choice FROM w.items WHERE id = $key"
+        ],
+        "commit": "work board: decide"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "note": {
+   "label": "${t:action_note}",
+   "inputs": {
+    "key": {
+     "type": "text",
+     "label": "${t:input_item}",
+     "max_length": 512,
+     "required": false
+    },
+    "text": {
+     "type": "text",
+     "label": "${t:input_note}",
+     "max_length": 2000,
+     "required": true
+    }
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "key": "{{ inputs.key }}",
+         "text": "{{ inputs.text }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN nullif(trim(coalesce($key, '')), '') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM w.items WHERE id = trim($key)) THEN error('${q:error_unknown}') END",
+         "INSERT INTO w.log VALUES (now(), nullif(trim(coalesce($key, '')), ''), current_actor(), 'note', $text)"
+        ],
+        "commit": "work board: note"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "link_journal": {
+   "label": "${t:action_link_journal}",
+   "inputs": {
+    "key": {
+     "type": "text",
+     "label": "${t:input_item}",
+     "max_length": 512,
+     "required": true
+    },
+    "journal_item": {
+     "type": "text",
+     "label": "${t:input_journal_item}",
+     "max_length": 200,
+     "required": false
+    }
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "key": "{{ inputs.key }}",
+         "journal_item": "{{ inputs.journal_item }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM w.items WHERE id = $key) THEN error('${q:error_unknown}') END",
+         "UPDATE w.items SET journal_item_id = nullif(trim($journal_item), ''), person_at = now(), person_check = md5(concat_ws('|', id, title, kind, coalesce(owner, ''), coalesce(holder, ''), coalesce(holder_kind, ''), coalesce(waiting_on, ''), lane, coalesce(CAST(priority AS VARCHAR), ''), coalesce(CAST(due_at AS VARCHAR), ''), coalesce(last_said, ''), coalesce(last_said_by, ''), coalesce(CAST(last_said_at AS VARCHAR), ''), CAST(first_seen_at AS VARCHAR), fingerprint, coalesce(summary_md, ''), CAST(last_seen_at AS VARCHAR), coalesce(CAST(last_verified_at AS VARCHAR), ''), sweep_id, CAST(swept_at AS VARCHAR), sweep_check, coalesce(family, ''), coalesce(area, ''), coalesce(CAST(labels AS VARCHAR), ''), coalesce(CAST(attrs AS VARCHAR), ''), coalesce(severity, ''), coalesce(group_key, ''))) WHERE id = $key AND (journal_item_id IS DISTINCT FROM nullif(trim($journal_item), ''))",
+         "INSERT INTO w.log SELECT now(), id, current_actor(), 'person', '${q:event_linked}' FROM w.items WHERE id = $key AND person_at = now()"
+        ],
+        "commit": "work board: link journal"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "sweep_now": {
+   "label": "${t:action_sweep_now}",
+   "inputs": {
+    "seed": {
+     "type": "text",
+     "label": "${t:input_seed}",
+     "max_length": 80,
+     "required": false
+    }
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "seed": "{{ inputs.seed }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN nullif(trim(coalesce($seed, '')), '') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM w.staged WHERE sweep_id = trim($seed)) THEN error('${q:error_seed_empty}') END",
+         "INSERT INTO w.meta SELECT 'request', CASE WHEN nullif(trim(coalesce($seed, '')), '') IS NULL THEN to_json({'mode': 'full', 'at': CAST(now() AS VARCHAR)}) ELSE to_json({'mode': 'seed', 'sweep_id': trim($seed), 'at': CAST(now() AS VARCHAR)}) END ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+         "INSERT INTO w.log VALUES (now(), NULL, current_actor(), 'person', '${q:event_sweep_requested}')"
+        ],
+        "commit": "work board: sweep now"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "refresh_item": {
+   "label": "${t:action_refresh}",
+   "inputs": {
+    "key": {
+     "type": "text",
+     "label": "${t:input_item}",
+     "max_length": 512,
+     "required": true
+    }
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "key": "{{ inputs.key }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM w.items WHERE id = $key) THEN error('${q:error_unknown}') END",
+         "INSERT INTO w.meta SELECT 'request', to_json({'mode': 'item', 'key': origin_key, 'source': source, 'at': CAST(now() AS VARCHAR)}) FROM w.item_facts WHERE id = $key ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+         "INSERT INTO w.log VALUES (now(), $key, current_actor(), 'person', '${q:event_refresh_requested}')"
+        ],
+        "commit": "work board: refresh item"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "record_work": {
+   "label": "${t:action_record_work}",
+   "description": "${t:action_record_work_description}",
+   "limit_per_minute": 60,
+   "inputs": {
+    "work_id": {
+     "type": "text",
+     "label": "${t:input_work}",
+     "max_length": 200,
+     "required": true
+    },
+    "kind": {
+     "type": "text",
+     "label": "${t:input_work_kind}",
+     "max_length": 40,
+     "required": true
+    },
+    "key": {
+     "type": "text",
+     "label": "${t:input_item}",
+     "max_length": 512,
+     "required": true
+    },
+    "verb": {
+     "type": "text",
+     "label": "${t:input_verb}",
+     "max_length": 32,
+     "required": true
+    },
+    "agent_id": {
+     "type": "text",
+     "label": "${t:input_agent}",
+     "max_length": 128,
+     "required": false
+    },
+    "state": {
+     "type": "text",
+     "label": "${t:input_state}",
+     "max_length": 40,
+     "required": true
+    },
+    "result_summary": {
+     "type": "text",
+     "label": "${t:input_result}",
+     "max_length": 2048,
+     "required": false
+    },
+    "deliverable_id": {
+     "type": "text",
+     "label": "${t:input_result_ref}",
+     "max_length": 200,
+     "required": false
+    },
+    "finished_at": {
+     "type": "text",
+     "label": "${t:input_finished_at}",
+     "max_length": 40,
+     "required": true
+    }
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "work_id": "{{ inputs.work_id }}",
+         "key": "{{ inputs.key }}",
+         "verb": "{{ inputs.verb }}",
+         "agent": "{{ inputs.agent_id or '' }}",
+         "state": "{{ inputs.state }}",
+         "result": "{{ inputs.result_summary or '' }}",
+         "ref": "{{ inputs.deliverable_id or '' }}",
+         "finished_at": "{{ inputs.finished_at }}"
+        },
+        "sql": [
+         "INSERT INTO w.runs (work_id, key, verb, agent, started_at, final_state, result_md, result_ref, finished_at) VALUES ($work_id, $key, $verb, nullif($agent, ''), NULL, $state, nullif($result, ''), nullif($ref, ''), CAST($finished_at AS TIMESTAMPTZ)) ON CONFLICT (work_id) DO UPDATE SET final_state = excluded.final_state, result_md = coalesce(excluded.result_md, runs.result_md), result_ref = coalesce(excluded.result_ref, runs.result_ref), finished_at = excluded.finished_at, agent = coalesce(excluded.agent, runs.agent)",
+         "INSERT INTO w.log VALUES (now(), $key, current_actor(), 'run', '${q:event_run_finished} ' || $verb || ': ' || $state)"
+        ],
+        "commit": "work board: record work"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "intake": {
+   "label": "${t:action_intake}",
+   "description": "${t:action_intake_description}",
+   "limit_per_minute": 20,
+   "inputs": {
+    "text": {
+     "type": "text",
+     "label": "${t:input_intake_text}",
+     "max_length": 2048,
+     "required": false,
+     "placeholder": "${t:input_intake_placeholder}"
+    },
+    "links": {
+     "type": "text",
+     "label": "${t:input_intake_links}",
+     "max_length": 2048,
+     "required": false
+    }
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "text": "{{ inputs.text or '' }}",
+         "links": "{{ inputs.links or '' }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN nullif(trim(coalesce($text, '')), '') IS NULL AND nullif(trim(coalesce($links, '')), '') IS NULL THEN error('${q:error_intake_empty}') END",
+         "SELECT CASE WHEN EXISTS (SELECT 1 FROM unnest(regexp_extract_all(coalesce($links, ''), '\\S+')) t(x) WHERE NOT regexp_matches(x, '^https://\\S+$')) THEN error('${q:error_intake_links}') END",
+         "INSERT INTO w.proposals (id, origin, created_at, state, input_text, input_links) VALUES ('input:' || CAST(epoch_us(now()) AS VARCHAR), 'quick_input', now(), 'open', nullif(trim(coalesce($text, '')), ''), to_json(list_distinct(regexp_extract_all(coalesce($links, '') || ' ' || coalesce($text, ''), 'https://[^\\s<>\"]+'))))",
+         "INSERT INTO w.log VALUES (now(), NULL, current_actor(), 'person', '${q:event_intake}')"
+        ],
+        "commit": "work board: quick input"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "toggle_action": {
+   "label": "${t:action_toggle}",
+   "inputs": {
+    "proposal_id": {
+     "type": "text",
+     "label": "${t:input_proposal}",
+     "max_length": 200,
+     "required": true
+    },
+    "n": {
+     "type": "text",
+     "label": "${t:input_action_n}",
+     "max_length": 10,
+     "required": true
+    }
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "proposal_id": "{{ inputs.proposal_id }}",
+         "n": "{{ inputs.n }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM w.proposal_actions a JOIN w.proposals p ON p.id = a.proposal_id WHERE a.proposal_id = $proposal_id AND CAST(a.n AS VARCHAR) = $n AND a.result IS NULL AND p.state = 'open') THEN error('${q:error_action_closed}') END",
+         "UPDATE w.proposal_actions SET selected = NOT selected WHERE proposal_id = $proposal_id AND CAST(n AS VARCHAR) = $n AND result IS NULL"
+        ],
+        "commit": "work board: select action"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "apply_proposal": {
+   "label": "${t:action_apply}",
+   "description": "${t:action_apply_description}",
+   "inputs": {
+    "proposal_id": {
+     "type": "text",
+     "label": "${t:input_proposal}",
+     "max_length": 200,
+     "required": true
+    },
+    "selected": {
+     "type": "text",
+     "label": "${t:input_selected}",
+     "max_length": 400,
+     "required": false
+    }
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "proposal_id": "{{ inputs.proposal_id }}",
+         "selected": "{{ inputs.selected or '' }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM w.proposals WHERE id = $proposal_id AND state = 'open' AND interpreted_at IS NOT NULL) THEN error('${q:error_proposal_closed}') END",
+         "SELECT CASE WHEN EXISTS (SELECT 1 FROM unnest(regexp_extract_all(coalesce($selected, ''), '[^,\\s]+')) t(x) WHERE TRY_CAST(x AS INTEGER) IS NULL) THEN error('${q:error_selected}') END",
+         "UPDATE w.proposal_actions SET selected = list_contains(list_transform(regexp_extract_all($selected, '[^,\\s]+'), x -> CAST(x AS INTEGER)), n) WHERE proposal_id = $proposal_id AND result IS NULL AND nullif(trim(coalesce($selected, '')), '') IS NOT NULL",
+         "UPDATE w.proposal_actions SET result = 'failed', done_at = now(), reason = coalesce(p.reason, 'not allowed by the board setup') FROM (SELECT a.n, p.reason FROM w.proposal_actions a LEFT JOIN w.action_policy p ON p.kind = a.kind AND p.target = a.target WHERE a.proposal_id = $proposal_id AND a.result IS NULL AND a.selected AND coalesce(p.mode, 'never') = 'never') p WHERE w.proposal_actions.proposal_id = $proposal_id AND w.proposal_actions.n = p.n",
+         "UPDATE w.proposal_actions SET authorized = 'approved', authorized_at = now(), result = 'pending' WHERE proposal_id = $proposal_id AND result IS NULL AND selected",
+         "INSERT INTO w.log SELECT now(), 'action:' || proposal_id || ':' || n, current_actor(), 'authorized', authorized || ':' || md5(concat_ws('|', kind, target, title, CAST(params AS VARCHAR))) FROM w.proposal_actions WHERE authorized_at = now() AND proposal_id = $proposal_id",
+         "UPDATE w.proposals SET state = 'applied', decided_at = now() WHERE id = $proposal_id",
+         "INSERT INTO w.log SELECT now(), NULL, current_actor(), 'person', '${q:event_applied} ' || count(*) FROM w.proposal_actions WHERE proposal_id = $proposal_id AND authorized_at = now()"
+        ],
+        "commit": "work board: apply proposal"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "dismiss_proposal": {
+   "label": "${t:action_dismiss}",
+   "inputs": {
+    "proposal_id": {
+     "type": "text",
+     "label": "${t:input_proposal}",
+     "max_length": 200,
+     "required": true
+    }
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "proposal_id": "{{ inputs.proposal_id }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM w.proposals WHERE id = $proposal_id AND state = 'open') THEN error('${q:error_proposal_closed}') END",
+         "UPDATE w.proposal_actions SET selected = false WHERE proposal_id = $proposal_id AND result IS NULL",
+         "UPDATE w.proposals SET state = 'dismissed', decided_at = now() WHERE id = $proposal_id",
+         "INSERT INTO w.log VALUES (now(), NULL, current_actor(), 'person', '${q:event_dismissed}')"
+        ],
+        "commit": "work board: dismiss proposal"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "process_meeting": {
+   "label": "${t:action_process_meeting}",
+   "description": "${t:action_process_meeting_description}",
+   "inputs": {
+    "event_id": {
+     "type": "text",
+     "label": "${t:input_event}",
+     "max_length": 512,
+     "required": true
+    },
+    "notes": {
+     "type": "text",
+     "label": "${t:input_meeting_notes}",
+     "max_length": 2048,
+     "required": false
+    }
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "event_id": "{{ inputs.event_id }}",
+         "notes": "{{ inputs.notes or '' }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM w.events WHERE id = $event_id AND starts_at <= now()) THEN error('${q:error_event}') END",
+         "INSERT INTO w.proposals (id, origin, input_ref, created_at, state, input_text, input_links) VALUES ('meeting:' || CAST(epoch_us(now()) AS VARCHAR), 'meeting', $event_id, now(), 'open', nullif(trim(coalesce($notes, '')), ''), to_json(list_distinct(regexp_extract_all(coalesce($notes, ''), 'https://[^\\s<>\"]+'))))",
+         "UPDATE w.events SET processed_state = 'proposed' WHERE id = $event_id",
+         "INSERT INTO w.log VALUES (now(), NULL, current_actor(), 'person', '${q:event_meeting_processed}')"
+        ],
+        "commit": "work board: process meeting"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "settle_promise": {
+   "label": "${t:action_settle_promise}",
+   "inputs": {
+    "id": {
+     "type": "text",
+     "label": "${t:input_promise}",
+     "max_length": 300,
+     "required": true
+    },
+    "state": {
+     "type": "enum",
+     "label": "${t:input_promise_state}",
+     "default": "kept",
+     "options": {
+      "query": "SELECT value, label FROM (VALUES ('kept', '${q:promise_kept}', 1), ('broken', '${q:promise_broken}', 2), ('dropped', '${q:promise_dropped}', 3)) v(value, label, o) ORDER BY o"
+     }
+    }
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "id": "{{ inputs.id }}",
+         "state": "{{ inputs.state }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM w.promises WHERE id = $id AND state = 'open') THEN error('${q:error_promise}') END",
+         "UPDATE w.promises SET state = $state WHERE id = $id",
+         "INSERT INTO w.log SELECT now(), item_id, current_actor(), 'person', '${q:event_promise} ' || $state || ': ' || text FROM w.promises WHERE id = $id"
+        ],
+        "commit": "work board: promise"
+       }
+      }
+     }
+    ]
+   }
+  },
+  "set_priority": {
+   "label": "${t:action_priority}",
+   "inputs": {
+    "key": {
+     "type": "text",
+     "label": "${t:input_item}",
+     "max_length": 512,
+     "required": true
+    },
+    "priority": {
+     "type": "text",
+     "label": "${t:input_priority}",
+     "max_length": 10
+    }
+   },
+   "workflow": {
+    "steps": [
+     {
+      "name": "save",
+      "type": "tool_call",
+      "tool_call": {
+       "tool": "data_sql",
+       "allow_side_effects": true,
+       "args": {
+        "sources": {
+         "w": "${ledger}"
+        },
+        "params": {
+         "key": "{{ inputs.key }}",
+         "priority": "{{ inputs.priority | default('') }}"
+        },
+        "sql": [
+         "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM w.items WHERE id = $key) THEN error('${q:error_unknown}') END",
+         "SELECT CASE WHEN coalesce($priority, '') NOT IN ('', 'urgent', 'high', 'normal', 'low') THEN error('${q:error_priority}') END",
+         "DELETE FROM w.prefs WHERE item_id = $key",
+         "INSERT INTO w.prefs SELECT $key, $priority, now() WHERE coalesce($priority, '') <> ''",
+         "INSERT INTO w.log SELECT now(), $key, current_actor(), 'person', '${q:event_priority} ' || coalesce(nullif($priority, ''), '–')"
+        ],
+        "commit": "work board: priority"
+       }
+      }
+     }
+    ]
+   }
+  }
+ },
+ "pages": [
+  {
+   "id": "overview",
+   "title": "${t:page_overview}",
+   "blocks": [
+    {
+     "type": "hero",
+     "title": "${t:title}",
+     "dek": {
+      "query": "WITH f AS (SELECT bucket FROM ledger.board_focus), s AS (SELECT strftime(timezone('${timezone}', finished_at), '%H:%M') AS swept FROM ledger.sweeps WHERE finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT 1), src AS (SELECT CAST(x->>'id' AS VARCHAR) AS id, (x->>'scope') IS NOT NULL AS scoped FROM (SELECT unnest(from_json(coalesce((SELECT value FROM ledger.meta WHERE key = 'sources'), '[]'), '[\"json\"]')) AS x)), cov AS (SELECT string_agg(src.id || ' ' || CASE WHEN h.ok_at IS NULL THEN '${q:cov_none}' WHEN h.gap_since IS NOT NULL THEN '${q:cov_gap}' WHEN src.scoped THEN '${q:cov_scope}' ELSE '✓' END, ', ' ORDER BY src.id) AS line FROM src LEFT JOIN ledger.source_health h ON h.source = src.id) SELECT concat_ws(' · ', (SELECT count(*) FROM f WHERE bucket = 'top') || ' ${q:dek_top}', (SELECT count(*) FROM f WHERE bucket = 'next') || ' ${q:dek_next}', CASE WHEN (SELECT count(*) FROM f WHERE bucket IN ('more', 'triage')) > 0 THEN (SELECT count(*) FROM f WHERE bucket IN ('more', 'triage')) || ' ${q:dek_triage}' END, (SELECT count(*) FROM f WHERE bucket = 'waiting') || ' ${q:dek_waiting}', CASE WHEN (SELECT count(*) FROM f WHERE bucket = 'cleanup') > 0 THEN (SELECT count(*) FROM f WHERE bucket = 'cleanup') || ' ${q:dek_cleanup}' END) || '. ' || coalesce('${q:dek_swept} ' || (SELECT swept FROM s), '${q:dek_never}') || coalesce(' · ${q:cov_sources}: ' || (SELECT line FROM cov), '') AS value"
+     }
+    },
+    {
+     "type": "data_table",
+     "id": "top",
+     "title": "${t:section_top}",
+     "icon": "flag",
+     "color": "rose",
+     "count": true,
+     "hide_when_empty": true,
+     "layout": "items",
+     "row_key": "key",
+     "rows": {
+      "query": "SELECT i.key, i.rank, i.bucket, i.effective_priority AS priority_level, coalesce(i.status_icon, '') AS kind_icon, coalesce(i.status_tint, '') AS kind_tint, coalesce(i.source_icon, '') AS source_icon, coalesce((SELECT coalesce(json_extract_string(r.label, '$.${q:lang}'), json_extract_string(r.label, '$.any'), json_extract_string(r.label, '$.en')) FROM ledger.reasons r WHERE r.reason = i.reason), '') AS reason_label, CASE WHEN i.why IS NOT NULL THEN i.why || coalesce(' → ' || i.next_step, '') WHEN i.bucket = 'triage' THEN '${q:note_triage}' WHEN i.firing_days IS NOT NULL THEN replace('${q:note_firing}', '{n}', CAST(i.firing_days AS VARCHAR)) ELSE '' END AS note, i.title, i.kind, i.family, i.url, coalesce(i.system, '') || ' · ' || CASE WHEN h.gap_since IS NOT NULL THEN replace('${q:source_unavailable_since}', '{at}', strftime(timezone('${timezone}', h.gap_since), '%d.%m. %H:%M')) WHEN i.last_verified_at IS NULL THEN '${q:not_verified}' ELSE replace('${q:verified_ago}', '{age}', CASE WHEN date_diff('minute', i.last_verified_at, now()) < 60 THEN greatest(date_diff('minute', i.last_verified_at, now()), 0) || ' ${q:unit_min}' WHEN date_diff('hour', i.last_verified_at, now()) < 48 THEN date_diff('hour', i.last_verified_at, now()) || ' ${q:unit_hour}' ELSE date_diff('day', i.last_verified_at, now()) || ' ${q:unit_day}' END) END AS source_label, h.gap_since IS NOT NULL AS stale, concat_ws(' · ', (SELECT coalesce(json_extract_string(d.label, '$.${q:lang}'), json_extract_string(d.label, '$.any'), json_extract_string(d.label, '$.en')) FROM ledger.kind_defs d WHERE d.kind = i.kind), coalesce((SELECT coalesce(json_extract_string(m.label, '$.${q:lang}'), json_extract_string(m.label, '$.any'), json_extract_string(m.label, '$.en')) FROM ledger.lane_map m WHERE m.kind = i.kind AND m.status = i.status), CASE i.status WHEN 'unknown' THEN '${q:status_unknown}' ELSE i.status END)) AS marker, i.waiting_on, i.owner, i.system, i.summary_md AS summary, CASE WHEN i.due_at IS NULL THEN NULL ELSE strftime(timezone('UTC', i.due_at), '%Y-%m-%dT%H:%M:%SZ') END AS due_iso, CASE WHEN date_diff('minute', i.first_seen_at, now()) < 60 THEN date_diff('minute', i.first_seen_at, now()) || ' ${q:unit_min}' WHEN date_diff('hour', i.first_seen_at, now()) < 48 THEN date_diff('hour', i.first_seen_at, now()) || ' ${q:unit_hour}' ELSE date_diff('day', i.first_seen_at, now()) || ' ${q:unit_day}' END AS seen, i.journal_item_id AS journal, i.family = 'request' AS can_decide, '[\"${q:choice_task}\", \"${q:choice_todo}\"]' AS options, (SELECT to_json(list({'at': strftime(timezone('${timezone}', l.at), '%Y-%m-%dT%H:%M:%S'), 'actor': CASE WHEN starts_with(l.actor, 'user:') THEN '${q:actor_you}' ELSE l.actor END, 'text': l.text} ORDER BY l.at DESC)) FROM ledger.log l WHERE l.key = i.key AND l.kind <> 'closed_seen') AS history FROM ledger.board_focus i LEFT JOIN ledger.source_health h ON h.source = i.source WHERE i.bucket = 'top' ORDER BY i.rank LIMIT 200"
+     },
+     "columns": [
+      {
+       "key": "title",
+       "label": "${t:col_title}",
+       "priority": 1
+      },
+      {
+       "key": "marker",
+       "label": "${t:col_status}"
+      },
+      {
+       "key": "waiting_on",
+       "label": "${t:col_waiting_on}"
+      },
+      {
+       "key": "seen",
+       "label": "${t:col_seen}"
+      },
+      {
+       "key": "summary",
+       "label": "${t:col_summary}",
+       "priority": 3
+      },
+      {
+       "key": "owner",
+       "label": "${t:col_owner}",
+       "priority": 3
+      },
+      {
+       "key": "system",
+       "label": "${t:col_system}",
+       "priority": 3
+      },
+      {
+       "key": "journal",
+       "label": "${t:col_journal}",
+       "priority": 3
+      },
+      {
+       "key": "kind",
+       "label": "${t:col_kind}",
+       "priority": 3
+      },
+      {
+       "key": "family",
+       "label": "${t:col_family}",
+       "priority": 3
+      },
+      {
+       "key": "url",
+       "label": "${t:col_link}",
+       "priority": 3
+      },
+      {
+       "key": "source_label",
+       "label": "${t:col_source}",
+       "priority": 3
+      },
+      {
+       "key": "due_iso",
+       "label": "${t:col_due}",
+       "priority": 3
+      },
+      {
+       "key": "stale",
+       "label": "${t:col_stale}",
+       "priority": 3
+      },
+      {
+       "key": "can_decide",
+       "label": "${t:action_decide}",
+       "priority": 3
+      },
+      {
+       "key": "options",
+       "label": "${t:col_options}",
+       "priority": 3
+      },
+      {
+       "key": "history",
+       "label": "${t:page_activity}",
+       "priority": 3
+      },
+      {
+       "key": "rank",
+       "label": "${t:col_rank}",
+       "priority": 3
+      },
+      {
+       "key": "bucket",
+       "label": "${t:col_bucket}",
+       "priority": 3
+      },
+      {
+       "key": "priority_level",
+       "label": "${t:col_priority}",
+       "priority": 3
+      },
+      {
+       "key": "kind_icon",
+       "label": "${t:col_kind}",
+       "priority": 3
+      },
+      {
+       "key": "kind_tint",
+       "label": "${t:col_kind}",
+       "priority": 3
+      },
+      {
+       "key": "source_icon",
+       "label": "${t:col_source}",
+       "priority": 3
+      },
+      {
+       "key": "reason_label",
+       "label": "${t:col_reason}",
+       "priority": 3
+      },
+      {
+       "key": "note",
+       "label": "${t:col_why}",
+       "priority": 3
+      }
+     ],
+     "item": {
+      "title_column": "title",
+      "kind_column": "family",
+      "kinds": {
+       "task": {
+        "label": "${t:family_task}",
+        "icon": "flag",
+        "hue": "amber"
+       },
+       "request": {
+        "label": "${t:family_request}",
+        "icon": "people",
+        "hue": "teal"
+       },
+       "commitment": {
+        "label": "${t:family_commitment}",
+        "icon": "handshake",
+        "hue": "violet"
+       },
+       "thread": {
+        "label": "${t:family_thread}",
+        "icon": "hourglass",
+        "hue": "slate"
+       },
+       "meeting": {
+        "label": "${t:family_meeting}",
+        "icon": "calendar",
+        "hue": "sky"
+       },
+       "signal": {
+        "label": "${t:family_signal}",
+        "icon": "alert",
+        "hue": "rose"
+       },
+       "document": {
+        "label": "${t:family_document}",
+        "icon": "info",
+        "hue": "slate"
+       }
+      },
+      "due_column": "due_iso",
+      "muted_column": "stale",
+      "source": {
+       "label_column": "source_label",
+       "url_column": "url",
+       "icon_column": "source_icon"
+      },
+      "detail": {
+       "columns": [
+        "marker",
+        "summary",
+        "waiting_on",
+        "owner",
+        "seen",
+        "journal"
+       ],
+       "history_column": "history"
+      },
+      "done": {
+       "run": "done",
+       "inputs": {
+        "key": "key"
+       }
+      },
+      "snooze": {
+       "run": "snooze",
+       "inputs": {
+        "key": "key"
+       },
+       "until_input": "until",
+       "presets": [
+        "hour",
+        "morning",
+        "next_week",
+        "pick"
+       ],
+       "morning": "09:00"
+      },
+      "decide": {
+       "run": "decide",
+       "inputs": {
+        "key": "key"
+       },
+       "choice_input": "choice",
+       "options_column": "options",
+       "when": {
+        "column": "can_decide",
+        "equals": true
+       }
+      },
+      "drop": {
+       "run": "drop",
+       "inputs": {
+        "key": "key"
+       }
+      },
+      "work": {
+       "verbs": [
+        {
+         "id": "work_on",
+         "label": "${t:verb_work_on}",
+         "mode": "conversation"
+        },
+        {
+         "id": "investigate",
+         "label": "${t:verb_investigate}",
+         "mode": "conversation"
+        },
+        {
+         "id": "ask",
+         "label": "${t:verb_ask}",
+         "mode": "conversation"
+        }
+       ],
+       "agents": [
+        "${agent}"
+       ],
+       "context": {
+        "key_column": "key",
+        "system_column": "system",
+        "url_column": "url",
+        "title_column": "title",
+        "description_column": "summary",
+        "fields": [
+         "waiting_on",
+         "owner"
+        ]
+       },
+       "on_finish": "record_work"
+      },
+      "note_column": "note",
+      "badge_column": "reason_label",
+      "icon_column": "kind_icon",
+      "tint_column": "kind_tint",
+      "priority_column": "priority_level",
+      "priority": {
+       "run": "set_priority",
+       "inputs": {
+        "key": "key"
+       },
+       "priority_input": "priority"
+      },
+      "bulk": [
+       "done",
+       "snooze",
+       "priority",
+       "drop"
+      ]
+     }
+    },
+    {
+     "type": "data_table",
+     "id": "next_up",
+     "title": "${t:section_next}",
+     "icon": "arrow_up_right",
+     "color": "amber",
+     "count": true,
+     "hide_when_empty": true,
+     "layout": "items",
+     "row_key": "key",
+     "rows": {
+      "query": "SELECT i.key, i.rank, i.bucket, i.effective_priority AS priority_level, coalesce(i.status_icon, '') AS kind_icon, coalesce(i.status_tint, '') AS kind_tint, coalesce(i.source_icon, '') AS source_icon, coalesce((SELECT coalesce(json_extract_string(r.label, '$.${q:lang}'), json_extract_string(r.label, '$.any'), json_extract_string(r.label, '$.en')) FROM ledger.reasons r WHERE r.reason = i.reason), '') AS reason_label, CASE WHEN i.why IS NOT NULL THEN i.why || coalesce(' → ' || i.next_step, '') WHEN i.bucket = 'triage' THEN '${q:note_triage}' WHEN i.firing_days IS NOT NULL THEN replace('${q:note_firing}', '{n}', CAST(i.firing_days AS VARCHAR)) ELSE '' END AS note, i.title, i.kind, i.family, i.url, coalesce(i.system, '') || ' · ' || CASE WHEN h.gap_since IS NOT NULL THEN replace('${q:source_unavailable_since}', '{at}', strftime(timezone('${timezone}', h.gap_since), '%d.%m. %H:%M')) WHEN i.last_verified_at IS NULL THEN '${q:not_verified}' ELSE replace('${q:verified_ago}', '{age}', CASE WHEN date_diff('minute', i.last_verified_at, now()) < 60 THEN greatest(date_diff('minute', i.last_verified_at, now()), 0) || ' ${q:unit_min}' WHEN date_diff('hour', i.last_verified_at, now()) < 48 THEN date_diff('hour', i.last_verified_at, now()) || ' ${q:unit_hour}' ELSE date_diff('day', i.last_verified_at, now()) || ' ${q:unit_day}' END) END AS source_label, h.gap_since IS NOT NULL AS stale, concat_ws(' · ', (SELECT coalesce(json_extract_string(d.label, '$.${q:lang}'), json_extract_string(d.label, '$.any'), json_extract_string(d.label, '$.en')) FROM ledger.kind_defs d WHERE d.kind = i.kind), coalesce((SELECT coalesce(json_extract_string(m.label, '$.${q:lang}'), json_extract_string(m.label, '$.any'), json_extract_string(m.label, '$.en')) FROM ledger.lane_map m WHERE m.kind = i.kind AND m.status = i.status), CASE i.status WHEN 'unknown' THEN '${q:status_unknown}' ELSE i.status END)) AS marker, i.waiting_on, i.owner, i.system, i.summary_md AS summary, CASE WHEN i.due_at IS NULL THEN NULL ELSE strftime(timezone('UTC', i.due_at), '%Y-%m-%dT%H:%M:%SZ') END AS due_iso, CASE WHEN date_diff('minute', i.first_seen_at, now()) < 60 THEN date_diff('minute', i.first_seen_at, now()) || ' ${q:unit_min}' WHEN date_diff('hour', i.first_seen_at, now()) < 48 THEN date_diff('hour', i.first_seen_at, now()) || ' ${q:unit_hour}' ELSE date_diff('day', i.first_seen_at, now()) || ' ${q:unit_day}' END AS seen, i.journal_item_id AS journal, i.family = 'request' AS can_decide, '[\"${q:choice_task}\", \"${q:choice_todo}\"]' AS options, (SELECT to_json(list({'at': strftime(timezone('${timezone}', l.at), '%Y-%m-%dT%H:%M:%S'), 'actor': CASE WHEN starts_with(l.actor, 'user:') THEN '${q:actor_you}' ELSE l.actor END, 'text': l.text} ORDER BY l.at DESC)) FROM ledger.log l WHERE l.key = i.key AND l.kind <> 'closed_seen') AS history FROM ledger.board_focus i LEFT JOIN ledger.source_health h ON h.source = i.source WHERE i.bucket = 'next' ORDER BY i.rank LIMIT 200"
+     },
+     "columns": [
+      {
+       "key": "title",
+       "label": "${t:col_title}",
+       "priority": 1
+      },
+      {
+       "key": "marker",
+       "label": "${t:col_status}"
+      },
+      {
+       "key": "waiting_on",
+       "label": "${t:col_waiting_on}"
+      },
+      {
+       "key": "seen",
+       "label": "${t:col_seen}"
+      },
+      {
+       "key": "summary",
+       "label": "${t:col_summary}",
+       "priority": 3
+      },
+      {
+       "key": "owner",
+       "label": "${t:col_owner}",
+       "priority": 3
+      },
+      {
+       "key": "system",
+       "label": "${t:col_system}",
+       "priority": 3
+      },
+      {
+       "key": "journal",
+       "label": "${t:col_journal}",
+       "priority": 3
+      },
+      {
+       "key": "kind",
+       "label": "${t:col_kind}",
+       "priority": 3
+      },
+      {
+       "key": "family",
+       "label": "${t:col_family}",
+       "priority": 3
+      },
+      {
+       "key": "url",
+       "label": "${t:col_link}",
+       "priority": 3
+      },
+      {
+       "key": "source_label",
+       "label": "${t:col_source}",
+       "priority": 3
+      },
+      {
+       "key": "due_iso",
+       "label": "${t:col_due}",
+       "priority": 3
+      },
+      {
+       "key": "stale",
+       "label": "${t:col_stale}",
+       "priority": 3
+      },
+      {
+       "key": "can_decide",
+       "label": "${t:action_decide}",
+       "priority": 3
+      },
+      {
+       "key": "options",
+       "label": "${t:col_options}",
+       "priority": 3
+      },
+      {
+       "key": "history",
+       "label": "${t:page_activity}",
+       "priority": 3
+      },
+      {
+       "key": "rank",
+       "label": "${t:col_rank}",
+       "priority": 3
+      },
+      {
+       "key": "bucket",
+       "label": "${t:col_bucket}",
+       "priority": 3
+      },
+      {
+       "key": "priority_level",
+       "label": "${t:col_priority}",
+       "priority": 3
+      },
+      {
+       "key": "kind_icon",
+       "label": "${t:col_kind}",
+       "priority": 3
+      },
+      {
+       "key": "kind_tint",
+       "label": "${t:col_kind}",
+       "priority": 3
+      },
+      {
+       "key": "source_icon",
+       "label": "${t:col_source}",
+       "priority": 3
+      },
+      {
+       "key": "reason_label",
+       "label": "${t:col_reason}",
+       "priority": 3
+      },
+      {
+       "key": "note",
+       "label": "${t:col_why}",
+       "priority": 3
+      }
+     ],
+     "item": {
+      "title_column": "title",
+      "kind_column": "family",
+      "kinds": {
+       "task": {
+        "label": "${t:family_task}",
+        "icon": "flag",
+        "hue": "amber"
+       },
+       "request": {
+        "label": "${t:family_request}",
+        "icon": "people",
+        "hue": "teal"
+       },
+       "commitment": {
+        "label": "${t:family_commitment}",
+        "icon": "handshake",
+        "hue": "violet"
+       },
+       "thread": {
+        "label": "${t:family_thread}",
+        "icon": "hourglass",
+        "hue": "slate"
+       },
+       "meeting": {
+        "label": "${t:family_meeting}",
+        "icon": "calendar",
+        "hue": "sky"
+       },
+       "signal": {
+        "label": "${t:family_signal}",
+        "icon": "alert",
+        "hue": "rose"
+       },
+       "document": {
+        "label": "${t:family_document}",
+        "icon": "info",
+        "hue": "slate"
+       }
+      },
+      "due_column": "due_iso",
+      "muted_column": "stale",
+      "source": {
+       "label_column": "source_label",
+       "url_column": "url",
+       "icon_column": "source_icon"
+      },
+      "detail": {
+       "columns": [
+        "marker",
+        "summary",
+        "waiting_on",
+        "owner",
+        "seen",
+        "journal"
+       ],
+       "history_column": "history"
+      },
+      "done": {
+       "run": "done",
+       "inputs": {
+        "key": "key"
+       }
+      },
+      "snooze": {
+       "run": "snooze",
+       "inputs": {
+        "key": "key"
+       },
+       "until_input": "until",
+       "presets": [
+        "hour",
+        "morning",
+        "next_week",
+        "pick"
+       ],
+       "morning": "09:00"
+      },
+      "decide": {
+       "run": "decide",
+       "inputs": {
+        "key": "key"
+       },
+       "choice_input": "choice",
+       "options_column": "options",
+       "when": {
+        "column": "can_decide",
+        "equals": true
+       }
+      },
+      "drop": {
+       "run": "drop",
+       "inputs": {
+        "key": "key"
+       }
+      },
+      "work": {
+       "verbs": [
+        {
+         "id": "work_on",
+         "label": "${t:verb_work_on}",
+         "mode": "conversation"
+        },
+        {
+         "id": "investigate",
+         "label": "${t:verb_investigate}",
+         "mode": "conversation"
+        },
+        {
+         "id": "ask",
+         "label": "${t:verb_ask}",
+         "mode": "conversation"
+        }
+       ],
+       "agents": [
+        "${agent}"
+       ],
+       "context": {
+        "key_column": "key",
+        "system_column": "system",
+        "url_column": "url",
+        "title_column": "title",
+        "description_column": "summary",
+        "fields": [
+         "waiting_on",
+         "owner"
+        ]
+       },
+       "on_finish": "record_work"
+      },
+      "note_column": "note",
+      "badge_column": "reason_label",
+      "icon_column": "kind_icon",
+      "tint_column": "kind_tint",
+      "priority_column": "priority_level",
+      "priority": {
+       "run": "set_priority",
+       "inputs": {
+        "key": "key"
+       },
+       "priority_input": "priority"
+      },
+      "bulk": [
+       "done",
+       "snooze",
+       "priority",
+       "drop"
+      ]
+     }
+    },
+    {
+     "type": "data_table",
+     "id": "rest",
+     "title": "${t:section_rest}",
+     "icon": "eye",
+     "color": "slate",
+     "count": true,
+     "hide_when_empty": true,
+     "layout": "items",
+     "row_key": "key",
+     "rows": {
+      "query": "SELECT i.key, i.rank, i.bucket, i.effective_priority AS priority_level, coalesce(i.status_icon, '') AS kind_icon, coalesce(i.status_tint, '') AS kind_tint, coalesce(i.source_icon, '') AS source_icon, coalesce((SELECT coalesce(json_extract_string(r.label, '$.${q:lang}'), json_extract_string(r.label, '$.any'), json_extract_string(r.label, '$.en')) FROM ledger.reasons r WHERE r.reason = i.reason), '') AS reason_label, CASE WHEN i.why IS NOT NULL THEN i.why || coalesce(' → ' || i.next_step, '') WHEN i.bucket = 'triage' THEN '${q:note_triage}' WHEN i.firing_days IS NOT NULL THEN replace('${q:note_firing}', '{n}', CAST(i.firing_days AS VARCHAR)) ELSE '' END AS note, CASE i.bucket WHEN 'triage' THEN '${q:group_triage}' WHEN 'cleanup' THEN replace('${q:group_cleanup}', '{n}', CAST(count(*) OVER (PARTITION BY i.bucket) AS VARCHAR)) WHEN 'signals' THEN replace(replace('${q:group_signals}', '{n}', CAST(count(*) OVER (PARTITION BY i.bucket, i.area) AS VARCHAR)), '{area}', coalesce((SELECT coalesce(json_extract_string(a.label, '$.${q:lang}'), json_extract_string(a.label, '$.any'), json_extract_string(a.label, '$.en')) FROM ledger.area_defs a WHERE a.id = i.area), '${q:area_other}')) WHEN 'more' THEN '${q:lane_needs_you} · ' || coalesce((SELECT coalesce(json_extract_string(a.label, '$.${q:lang}'), json_extract_string(a.label, '$.any'), json_extract_string(a.label, '$.en')) FROM ledger.area_defs a WHERE a.id = i.area), '${q:area_other}') WHEN 'waiting' THEN '${q:lane_waiting} · ' || coalesce((SELECT coalesce(json_extract_string(a.label, '$.${q:lang}'), json_extract_string(a.label, '$.any'), json_extract_string(a.label, '$.en')) FROM ledger.area_defs a WHERE a.id = i.area), '${q:area_other}') ELSE '${q:lane_watch} · ' || coalesce((SELECT coalesce(json_extract_string(a.label, '$.${q:lang}'), json_extract_string(a.label, '$.any'), json_extract_string(a.label, '$.en')) FROM ledger.area_defs a WHERE a.id = i.area), '${q:area_other}') END AS grp, i.title, i.kind, i.family, i.url, coalesce(i.system, '') || ' · ' || CASE WHEN h.gap_since IS NOT NULL THEN replace('${q:source_unavailable_since}', '{at}', strftime(timezone('${timezone}', h.gap_since), '%d.%m. %H:%M')) WHEN i.last_verified_at IS NULL THEN '${q:not_verified}' ELSE replace('${q:verified_ago}', '{age}', CASE WHEN date_diff('minute', i.last_verified_at, now()) < 60 THEN greatest(date_diff('minute', i.last_verified_at, now()), 0) || ' ${q:unit_min}' WHEN date_diff('hour', i.last_verified_at, now()) < 48 THEN date_diff('hour', i.last_verified_at, now()) || ' ${q:unit_hour}' ELSE date_diff('day', i.last_verified_at, now()) || ' ${q:unit_day}' END) END AS source_label, h.gap_since IS NOT NULL AS stale, concat_ws(' · ', (SELECT coalesce(json_extract_string(d.label, '$.${q:lang}'), json_extract_string(d.label, '$.any'), json_extract_string(d.label, '$.en')) FROM ledger.kind_defs d WHERE d.kind = i.kind), coalesce((SELECT coalesce(json_extract_string(m.label, '$.${q:lang}'), json_extract_string(m.label, '$.any'), json_extract_string(m.label, '$.en')) FROM ledger.lane_map m WHERE m.kind = i.kind AND m.status = i.status), CASE i.status WHEN 'unknown' THEN '${q:status_unknown}' ELSE i.status END)) AS marker, i.waiting_on, i.owner, i.system, i.summary_md AS summary, CASE WHEN i.due_at IS NULL THEN NULL ELSE strftime(timezone('UTC', i.due_at), '%Y-%m-%dT%H:%M:%SZ') END AS due_iso, CASE WHEN date_diff('minute', i.first_seen_at, now()) < 60 THEN date_diff('minute', i.first_seen_at, now()) || ' ${q:unit_min}' WHEN date_diff('hour', i.first_seen_at, now()) < 48 THEN date_diff('hour', i.first_seen_at, now()) || ' ${q:unit_hour}' ELSE date_diff('day', i.first_seen_at, now()) || ' ${q:unit_day}' END AS seen, i.journal_item_id AS journal, i.family = 'request' AS can_decide, '[\"${q:choice_task}\", \"${q:choice_todo}\"]' AS options, (SELECT to_json(list({'at': strftime(timezone('${timezone}', l.at), '%Y-%m-%dT%H:%M:%S'), 'actor': CASE WHEN starts_with(l.actor, 'user:') THEN '${q:actor_you}' ELSE l.actor END, 'text': l.text} ORDER BY l.at DESC)) FROM ledger.log l WHERE l.key = i.key AND l.kind <> 'closed_seen') AS history FROM ledger.board_focus i LEFT JOIN ledger.source_health h ON h.source = i.source WHERE i.bucket NOT IN ('top', 'next', 'hidden') ORDER BY list_position(['more', 'triage', 'signals', 'waiting', 'watch', 'cleanup'], i.bucket), i.area NULLS LAST, i.rank LIMIT 300"
+     },
+     "columns": [
+      {
+       "key": "title",
+       "label": "${t:col_title}",
+       "priority": 1
+      },
+      {
+       "key": "marker",
+       "label": "${t:col_status}"
+      },
+      {
+       "key": "waiting_on",
+       "label": "${t:col_waiting_on}"
+      },
+      {
+       "key": "seen",
+       "label": "${t:col_seen}"
+      },
+      {
+       "key": "summary",
+       "label": "${t:col_summary}",
+       "priority": 3
+      },
+      {
+       "key": "owner",
+       "label": "${t:col_owner}",
+       "priority": 3
+      },
+      {
+       "key": "system",
+       "label": "${t:col_system}",
+       "priority": 3
+      },
+      {
+       "key": "journal",
+       "label": "${t:col_journal}",
+       "priority": 3
+      },
+      {
+       "key": "kind",
+       "label": "${t:col_kind}",
+       "priority": 3
+      },
+      {
+       "key": "family",
+       "label": "${t:col_family}",
+       "priority": 3
+      },
+      {
+       "key": "url",
+       "label": "${t:col_link}",
+       "priority": 3
+      },
+      {
+       "key": "source_label",
+       "label": "${t:col_source}",
+       "priority": 3
+      },
+      {
+       "key": "due_iso",
+       "label": "${t:col_due}",
+       "priority": 3
+      },
+      {
+       "key": "stale",
+       "label": "${t:col_stale}",
+       "priority": 3
+      },
+      {
+       "key": "can_decide",
+       "label": "${t:action_decide}",
+       "priority": 3
+      },
+      {
+       "key": "options",
+       "label": "${t:col_options}",
+       "priority": 3
+      },
+      {
+       "key": "history",
+       "label": "${t:page_activity}",
+       "priority": 3
+      },
+      {
+       "key": "rank",
+       "label": "${t:col_rank}",
+       "priority": 3
+      },
+      {
+       "key": "bucket",
+       "label": "${t:col_bucket}",
+       "priority": 3
+      },
+      {
+       "key": "priority_level",
+       "label": "${t:col_priority}",
+       "priority": 3
+      },
+      {
+       "key": "kind_icon",
+       "label": "${t:col_kind}",
+       "priority": 3
+      },
+      {
+       "key": "kind_tint",
+       "label": "${t:col_kind}",
+       "priority": 3
+      },
+      {
+       "key": "source_icon",
+       "label": "${t:col_source}",
+       "priority": 3
+      },
+      {
+       "key": "reason_label",
+       "label": "${t:col_reason}",
+       "priority": 3
+      },
+      {
+       "key": "note",
+       "label": "${t:col_why}",
+       "priority": 3
+      },
+      {
+       "key": "grp",
+       "label": "${t:col_group}",
+       "priority": 3
+      }
+     ],
+     "item": {
+      "title_column": "title",
+      "kind_column": "family",
+      "kinds": {
+       "task": {
+        "label": "${t:family_task}",
+        "icon": "flag",
+        "hue": "amber"
+       },
+       "request": {
+        "label": "${t:family_request}",
+        "icon": "people",
+        "hue": "teal"
+       },
+       "commitment": {
+        "label": "${t:family_commitment}",
+        "icon": "handshake",
+        "hue": "violet"
+       },
+       "thread": {
+        "label": "${t:family_thread}",
+        "icon": "hourglass",
+        "hue": "slate"
+       },
+       "meeting": {
+        "label": "${t:family_meeting}",
+        "icon": "calendar",
+        "hue": "sky"
+       },
+       "signal": {
+        "label": "${t:family_signal}",
+        "icon": "alert",
+        "hue": "rose"
+       },
+       "document": {
+        "label": "${t:family_document}",
+        "icon": "info",
+        "hue": "slate"
+       }
+      },
+      "due_column": "due_iso",
+      "muted_column": "stale",
+      "source": {
+       "label_column": "source_label",
+       "url_column": "url",
+       "icon_column": "source_icon"
+      },
+      "detail": {
+       "columns": [
+        "marker",
+        "summary",
+        "waiting_on",
+        "owner",
+        "seen",
+        "journal"
+       ],
+       "history_column": "history"
+      },
+      "done": {
+       "run": "done",
+       "inputs": {
+        "key": "key"
+       }
+      },
+      "snooze": {
+       "run": "snooze",
+       "inputs": {
+        "key": "key"
+       },
+       "until_input": "until",
+       "presets": [
+        "hour",
+        "morning",
+        "next_week",
+        "pick"
+       ],
+       "morning": "09:00"
+      },
+      "decide": {
+       "run": "decide",
+       "inputs": {
+        "key": "key"
+       },
+       "choice_input": "choice",
+       "options_column": "options",
+       "when": {
+        "column": "can_decide",
+        "equals": true
+       }
+      },
+      "drop": {
+       "run": "drop",
+       "inputs": {
+        "key": "key"
+       }
+      },
+      "work": {
+       "verbs": [
+        {
+         "id": "work_on",
+         "label": "${t:verb_work_on}",
+         "mode": "conversation"
+        },
+        {
+         "id": "investigate",
+         "label": "${t:verb_investigate}",
+         "mode": "conversation"
+        },
+        {
+         "id": "ask",
+         "label": "${t:verb_ask}",
+         "mode": "conversation"
+        }
+       ],
+       "agents": [
+        "${agent}"
+       ],
+       "context": {
+        "key_column": "key",
+        "system_column": "system",
+        "url_column": "url",
+        "title_column": "title",
+        "description_column": "summary",
+        "fields": [
+         "waiting_on",
+         "owner"
+        ]
+       },
+       "on_finish": "record_work"
+      },
+      "note_column": "note",
+      "badge_column": "reason_label",
+      "icon_column": "kind_icon",
+      "tint_column": "kind_tint",
+      "priority_column": "priority_level",
+      "priority": {
+       "run": "set_priority",
+       "inputs": {
+        "key": "key"
+       },
+       "priority_input": "priority"
+      },
+      "bulk": [
+       "done",
+       "snooze",
+       "priority",
+       "drop"
+      ],
+      "group": {
+       "column": "grp",
+       "collapsed": true
+      }
+     }
+    },
+    {
+     "type": "data_table",
+     "id": "proposals",
+     "title": "${t:section_proposals}",
+     "icon": "flag",
+     "color": "indigo",
+     "count": true,
+     "hide_when_empty": true,
+     "row_key": "id",
+     "rows": {
+      "query": "SELECT p.id, CASE p.origin WHEN 'quick_input' THEN '${q:origin_quick_input}' WHEN 'meeting' THEN '${q:origin_meeting}' ELSE '${q:origin_sweep}' END AS origin, coalesce(p.summary, p.input_text, '') AS summary, CASE WHEN p.interpreted_at IS NULL THEN '${q:proposal_thinking}' ELSE (SELECT count(*) FILTER (WHERE a.selected AND a.result IS NULL) || ' / ' || count(*) FROM ledger.proposal_actions a WHERE a.proposal_id = p.id) END AS selected, strftime(timezone('${timezone}', p.created_at), '%d.%m. %H:%M') AS created, p.interpreted_at IS NOT NULL AS ready FROM ledger.proposals p WHERE p.state = 'open' ORDER BY p.created_at DESC LIMIT 50"
+     },
+     "columns": [
+      {
+       "key": "summary",
+       "label": "${t:col_summary}",
+       "priority": 1
+      },
+      {
+       "key": "origin",
+       "label": "${t:col_origin}"
+      },
+      {
+       "key": "selected",
+       "label": "${t:col_selected}"
+      },
+      {
+       "key": "created",
+       "label": "${t:col_when}",
+       "priority": 2
+      },
+      {
+       "key": "id",
+       "label": "${t:col_id}",
+       "priority": 3
+      }
+     ],
+     "row_actions": [
+      {
+       "run": "apply_proposal",
+       "label": "${t:action_apply}",
+       "icon": "check",
+       "inputs": {
+        "proposal_id": "id"
+       },
+       "when": {
+        "column": "ready",
+        "equals": true
+       }
+      },
+      {
+       "run": "dismiss_proposal",
+       "label": "${t:action_dismiss}",
+       "icon": "trash",
+       "inputs": {
+        "proposal_id": "id"
+       }
+      }
+     ]
+    },
+    {
+     "type": "data_table",
+     "id": "proposal_actions",
+     "title": "${t:section_proposal_actions}",
+     "icon": "activity",
+     "color": "gray",
+     "hide_when_empty": true,
+     "row_key": "rk",
+     "rows": {
+      "query": "SELECT a.proposal_id || ':' || a.n AS rk, a.proposal_id, CAST(a.n AS VARCHAR) AS n, a.\"group\" AS grp, a.title, a.kind, a.target, CASE WHEN a.result = 'failed' THEN '${q:mode_failed}' WHEN a.result = 'done' THEN '${q:mode_done}' WHEN a.result = 'waiting' THEN '${q:mode_waiting}' WHEN a.result = 'pending' THEN '${q:mode_pending}' WHEN a.mode = 'auto' THEN '${q:mode_auto}' ELSE '${q:mode_ask}' END AS mode, CASE WHEN a.selected THEN '✓' ELSE '' END AS selected, coalesce(a.reason, '') AS reason, a.result IS NULL AS open FROM ledger.proposal_actions a JOIN ledger.proposals p ON p.id = a.proposal_id WHERE p.state = 'open' OR a.result IN ('pending', 'waiting') OR a.done_at > now() - INTERVAL 1 DAY ORDER BY p.created_at DESC, a.n LIMIT 200"
+     },
+     "columns": [
+      {
+       "key": "title",
+       "label": "${t:col_title}",
+       "priority": 1
+      },
+      {
+       "key": "selected",
+       "label": "${t:col_selected}"
+      },
+      {
+       "key": "mode",
+       "label": "${t:col_status}"
+      },
+      {
+       "key": "grp",
+       "label": "${t:col_group}",
+       "priority": 2
+      },
+      {
+       "key": "target",
+       "label": "${t:col_target}",
+       "priority": 2
+      },
+      {
+       "key": "reason",
+       "label": "${t:col_details}",
+       "priority": 2
+      },
+      {
+       "key": "kind",
+       "label": "${t:col_kind}",
+       "priority": 3
+      },
+      {
+       "key": "n",
+       "label": "#",
+       "priority": 3
+      }
+     ],
+     "row_actions": [
+      {
+       "run": "toggle_action",
+       "label": "${t:action_toggle}",
+       "icon": "check",
+       "inputs": {
+        "proposal_id": "proposal_id",
+        "n": "n"
+       },
+       "when": {
+        "column": "open",
+        "equals": true
+       }
+      }
+     ]
+    },
+    {
+     "type": "data_table",
+     "id": "meetings",
+     "title": "${t:section_meetings}",
+     "icon": "calendar",
+     "color": "sky",
+     "count": true,
+     "hide_when_empty": true,
+     "row_key": "id",
+     "rows": {
+      "query": "SELECT e.id, e.title, strftime(timezone('${timezone}', e.starts_at), '%d.%m. %H:%M') AS starts, CASE WHEN e.processed_state = 'proposed' THEN '${q:meeting_proposed}' WHEN e.processed_state = 'due' THEN '${q:meeting_process_due}' WHEN e.prep_state = 'due' THEN '${q:meeting_prep_due}' WHEN e.starts_at > now() THEN '${q:meeting_upcoming}' ELSE '${q:meeting_past}' END AS state, coalesce(array_to_string(from_json(coalesce(e.attendees, '[]'), '[\"varchar\"]'), ', '), '') AS attendees, coalesce((SELECT string_agg(p.title, ' · ') FROM ledger.event_prep p WHERE p.event_id = e.id), '') AS prep, e.starts_at <= now() AND e.processed_state IS DISTINCT FROM 'proposed' AS can_process FROM ledger.events e WHERE e.starts_at < now() + INTERVAL 7 DAY AND coalesce(e.ends_at, e.starts_at) > now() - INTERVAL 2 DAY ORDER BY e.starts_at LIMIT 100"
+     },
+     "columns": [
+      {
+       "key": "title",
+       "label": "${t:col_title}",
+       "priority": 1
+      },
+      {
+       "key": "starts",
+       "label": "${t:col_when}"
+      },
+      {
+       "key": "state",
+       "label": "${t:col_status}"
+      },
+      {
+       "key": "prep",
+       "label": "${t:col_prep}",
+       "priority": 2
+      },
+      {
+       "key": "attendees",
+       "label": "${t:col_who}",
+       "priority": 3
+      }
+     ],
+     "row_actions": [
+      {
+       "run": "process_meeting",
+       "label": "${t:action_process_meeting}",
+       "icon": "play",
+       "inputs": {
+        "event_id": "id"
+       },
+       "when": {
+        "column": "can_process",
+        "equals": true
+       }
+      }
+     ]
+    },
+    {
+     "type": "data_table",
+     "id": "promises",
+     "title": "${t:section_promises}",
+     "icon": "people",
+     "color": "teal",
+     "count": true,
+     "hide_when_empty": true,
+     "row_key": "id",
+     "rows": {
+      "query": "SELECT p.id, CASE p.direction WHEN 'mine' THEN '${q:promise_mine}' ELSE '${q:promise_theirs}' END AS direction, p.who, p.text, coalesce(i.title, '') AS item, coalesce(strftime(timezone('${timezone}', p.due_at), '%d.%m. %H:%M'), '') AS due FROM ledger.promises p LEFT JOIN ledger.items i ON i.id = p.item_id WHERE p.state = 'open' ORDER BY p.direction, coalesce(p.due_at, TIMESTAMPTZ '9999-01-01 00:00:00+00'), p.created_at LIMIT 200"
+     },
+     "columns": [
+      {
+       "key": "text",
+       "label": "${t:col_what}",
+       "priority": 1
+      },
+      {
+       "key": "direction",
+       "label": "${t:col_direction}"
+      },
+      {
+       "key": "who",
+       "label": "${t:col_who}"
+      },
+      {
+       "key": "due",
+       "label": "${t:col_due}"
+      },
+      {
+       "key": "item",
+       "label": "${t:col_title}",
+       "priority": 2
+      }
+     ],
+     "row_actions": [
+      {
+       "run": "settle_promise",
+       "label": "${t:action_settle_promise}",
+       "icon": "check",
+       "inputs": {
+        "id": "id"
+       }
+      }
+     ]
+    },
+    {
+     "type": "actions",
+     "items": [
+      {
+       "run": "intake",
+       "label": "${t:action_intake}",
+       "icon": "plus"
+      },
+      {
+       "run": "sweep_now",
+       "label": "${t:action_sweep_now}"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sources",
+   "title": "${t:page_sources}",
+   "blocks": [
+    {
+     "type": "select",
+     "param": "source",
+     "title": "${t:col_source}"
+    },
+    {
+     "type": "data_table",
+     "title": "${t:sources_table}",
+     "row_key": "id",
+     "rows": {
+      "query": "WITH cfg AS (SELECT unnest(from_json(coalesce((SELECT value FROM ledger.meta WHERE key = 'sources'), '[]'), '[\"json\"]')) AS s), src AS (SELECT s->>'id' AS id, coalesce(s->>'label', s->>'id') AS label, s->>'system' AS system, s->'collect'->>'kind' AS how, coalesce(TRY_CAST(s->>'delta_minutes' AS INTEGER), 30) AS delta FROM cfg), last AS (SELECT src.id, max(sw.finished_at) FILTER (WHERE list_contains(from_json(coalesce(sw.coverage, '[]'), '[\"varchar\"]'), src.id)) AS ok_at, arg_max(list_contains(from_json(coalesce(sw.gaps, '[]'), '[\"varchar\"]'), src.id), sw.finished_at) AS gap FROM src LEFT JOIN ledger.sweeps sw ON sw.finished_at IS NOT NULL AND list_contains(from_json(sw.sources, '[\"varchar\"]'), src.id) GROUP BY src.id) SELECT src.id, src.label, src.system, CASE src.how WHEN 'skill' THEN '${q:how_skill}' WHEN 'program' THEN '${q:how_program}' WHEN 'feed' THEN '${q:how_feed}' ELSE src.how END AS how, src.delta || ' ${q:unit_min}' AS cadence, (SELECT count(*) FROM ledger.board_items i WHERE i.source = src.id AND i.lane <> 'done' AND (i.person_state IS NULL OR (i.person_state = 'done' AND i.fingerprint IS DISTINCT FROM i.person_fingerprint)) AND coalesce(i.snoozed_until <= now(), true)) AS open_items, (SELECT count(*) FROM ledger.board_items i WHERE i.source = src.id AND i.lane = 'needs_you' AND (i.person_state IS NULL OR (i.person_state = 'done' AND i.fingerprint IS DISTINCT FROM i.person_fingerprint)) AND coalesce(i.snoozed_until <= now(), true)) AS need_you, coalesce(strftime(timezone('${timezone}', last.ok_at), '%d.%m. %H:%M'), '${q:never}') AS last_ok, CASE WHEN last.gap THEN '${q:gap}' WHEN last.ok_at IS NULL THEN '${q:not_yet}' ELSE '${q:covered}' END AS coverage FROM src JOIN last USING (id) WHERE $source = '' OR src.id = $source ORDER BY src.label"
+     },
+     "columns": [
+      {
+       "key": "label",
+       "label": "${t:col_source}",
+       "priority": 1
+      },
+      {
+       "key": "coverage",
+       "label": "${t:col_coverage}"
+      },
+      {
+       "key": "last_ok",
+       "label": "${t:col_last_ok}"
+      },
+      {
+       "key": "need_you",
+       "label": "${t:lane_needs_you}"
+      },
+      {
+       "key": "open_items",
+       "label": "${t:col_open}"
+      },
+      {
+       "key": "how",
+       "label": "${t:col_how}",
+       "priority": 2
+      },
+      {
+       "key": "cadence",
+       "label": "${t:col_cadence}",
+       "priority": 2
+      },
+      {
+       "key": "system",
+       "label": "${t:col_system}",
+       "priority": 3
+      },
+      {
+       "key": "id",
+       "label": "${t:col_id}",
+       "priority": 3
+      }
+     ]
+    },
+    {
+     "type": "data_table",
+     "id": "source_items",
+     "title": "${t:source_items}",
+     "icon": "info",
+     "color": "gray",
+     "count": true,
+     "hide_when_empty": true,
+     "layout": "items",
+     "row_key": "key",
+     "rows": {
+      "query": "SELECT i.key, i.title, i.kind, i.family, i.url, coalesce(i.system, '') || ' · ' || CASE WHEN h.gap_since IS NOT NULL THEN replace('${q:source_unavailable_since}', '{at}', strftime(timezone('${timezone}', h.gap_since), '%d.%m. %H:%M')) WHEN i.last_verified_at IS NULL THEN '${q:not_verified}' ELSE replace('${q:verified_ago}', '{age}', CASE WHEN date_diff('minute', i.last_verified_at, now()) < 60 THEN greatest(date_diff('minute', i.last_verified_at, now()), 0) || ' ${q:unit_min}' WHEN date_diff('hour', i.last_verified_at, now()) < 48 THEN date_diff('hour', i.last_verified_at, now()) || ' ${q:unit_hour}' ELSE date_diff('day', i.last_verified_at, now()) || ' ${q:unit_day}' END) END AS source_label, h.gap_since IS NOT NULL AS stale, concat_ws(' · ', (SELECT coalesce(json_extract_string(d.label, '$.${q:lang}'), json_extract_string(d.label, '$.any'), json_extract_string(d.label, '$.en')) FROM ledger.kind_defs d WHERE d.kind = i.kind), coalesce((SELECT coalesce(json_extract_string(m.label, '$.${q:lang}'), json_extract_string(m.label, '$.any'), json_extract_string(m.label, '$.en')) FROM ledger.lane_map m WHERE m.kind = i.kind AND m.status = i.status), CASE i.status WHEN 'unknown' THEN '${q:status_unknown}' ELSE i.status END)) AS marker, i.waiting_on, i.owner, i.system, i.summary_md AS summary, CASE WHEN i.due_at IS NULL THEN NULL ELSE strftime(timezone('UTC', i.due_at), '%Y-%m-%dT%H:%M:%SZ') END AS due_iso, CASE WHEN date_diff('minute', i.first_seen_at, now()) < 60 THEN date_diff('minute', i.first_seen_at, now()) || ' ${q:unit_min}' WHEN date_diff('hour', i.first_seen_at, now()) < 48 THEN date_diff('hour', i.first_seen_at, now()) || ' ${q:unit_hour}' ELSE date_diff('day', i.first_seen_at, now()) || ' ${q:unit_day}' END AS seen, i.journal_item_id AS journal, i.family = 'request' AS can_decide, '[\"${q:choice_task}\", \"${q:choice_todo}\"]' AS options, (SELECT to_json(list({'at': strftime(timezone('${timezone}', l.at), '%Y-%m-%dT%H:%M:%S'), 'actor': CASE WHEN starts_with(l.actor, 'user:') THEN '${q:actor_you}' ELSE l.actor END, 'text': l.text} ORDER BY l.at DESC)) FROM ledger.log l WHERE l.key = i.key AND l.kind <> 'closed_seen') AS history FROM ledger.board_items i LEFT JOIN ledger.source_health h ON h.source = i.source WHERE i.lane <> 'done' AND (i.source = $source) AND (i.person_state IS NULL OR (i.person_state = 'done' AND i.fingerprint IS DISTINCT FROM i.person_fingerprint)) AND coalesce(i.snoozed_until <= now(), true) ORDER BY CASE i.lane WHEN 'needs_you' THEN 0 WHEN 'waiting' THEN 1 ELSE 2 END, coalesce(i.priority, 99), coalesce(i.due_at, TIMESTAMPTZ '9999-01-01 00:00:00+00'), i.first_seen_at DESC LIMIT 200"
+     },
+     "columns": [
+      {
+       "key": "title",
+       "label": "${t:col_title}",
+       "priority": 1
+      },
+      {
+       "key": "marker",
+       "label": "${t:col_status}"
+      },
+      {
+       "key": "waiting_on",
+       "label": "${t:col_waiting_on}"
+      },
+      {
+       "key": "seen",
+       "label": "${t:col_seen}"
+      },
+      {
+       "key": "summary",
+       "label": "${t:col_summary}",
+       "priority": 3
+      },
+      {
+       "key": "owner",
+       "label": "${t:col_owner}",
+       "priority": 3
+      },
+      {
+       "key": "system",
+       "label": "${t:col_system}",
+       "priority": 3
+      },
+      {
+       "key": "journal",
+       "label": "${t:col_journal}",
+       "priority": 3
+      },
+      {
+       "key": "kind",
+       "label": "${t:col_kind}",
+       "priority": 3
+      },
+      {
+       "key": "family",
+       "label": "${t:col_family}",
+       "priority": 3
+      },
+      {
+       "key": "url",
+       "label": "${t:col_link}",
+       "priority": 3
+      },
+      {
+       "key": "source_label",
+       "label": "${t:col_source}",
+       "priority": 3
+      },
+      {
+       "key": "due_iso",
+       "label": "${t:col_due}",
+       "priority": 3
+      },
+      {
+       "key": "stale",
+       "label": "${t:col_stale}",
+       "priority": 3
+      },
+      {
+       "key": "can_decide",
+       "label": "${t:action_decide}",
+       "priority": 3
+      },
+      {
+       "key": "options",
+       "label": "${t:col_options}",
+       "priority": 3
+      },
+      {
+       "key": "history",
+       "label": "${t:page_activity}",
+       "priority": 3
+      }
+     ],
+     "item": {
+      "title_column": "title",
+      "kind_column": "family",
+      "kinds": {
+       "task": {
+        "label": "${t:family_task}",
+        "icon": "flag",
+        "hue": "amber"
+       },
+       "request": {
+        "label": "${t:family_request}",
+        "icon": "people",
+        "hue": "teal"
+       },
+       "commitment": {
+        "label": "${t:family_commitment}",
+        "icon": "handshake",
+        "hue": "violet"
+       },
+       "thread": {
+        "label": "${t:family_thread}",
+        "icon": "hourglass",
+        "hue": "slate"
+       },
+       "meeting": {
+        "label": "${t:family_meeting}",
+        "icon": "calendar",
+        "hue": "sky"
+       },
+       "signal": {
+        "label": "${t:family_signal}",
+        "icon": "alert",
+        "hue": "rose"
+       },
+       "document": {
+        "label": "${t:family_document}",
+        "icon": "info",
+        "hue": "slate"
+       }
+      },
+      "due_column": "due_iso",
+      "muted_column": "stale",
+      "source": {
+       "label_column": "source_label",
+       "url_column": "url"
+      },
+      "detail": {
+       "columns": [
+        "marker",
+        "summary",
+        "waiting_on",
+        "owner",
+        "seen",
+        "journal"
+       ],
+       "history_column": "history"
+      },
+      "done": {
+       "run": "done",
+       "inputs": {
+        "key": "key"
+       }
+      },
+      "snooze": {
+       "run": "snooze",
+       "inputs": {
+        "key": "key"
+       },
+       "until_input": "until",
+       "presets": [
+        "hour",
+        "morning",
+        "next_week",
+        "pick"
+       ],
+       "morning": "09:00"
+      },
+      "decide": {
+       "run": "decide",
+       "inputs": {
+        "key": "key"
+       },
+       "choice_input": "choice",
+       "options_column": "options",
+       "when": {
+        "column": "can_decide",
+        "equals": true
+       }
+      },
+      "drop": {
+       "run": "drop",
+       "inputs": {
+        "key": "key"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "id": "activity",
+   "title": "${t:page_activity}",
+   "blocks": [
+    {
+     "type": "action_history",
+     "title": "${t:my_actions}",
+     "limit": 10
+    },
+    {
+     "type": "data_table",
+     "title": "${t:sweeps_table}",
+     "row_key": "sweep_id",
+     "rows": {
+      "query": "SELECT sweep_id, strftime(timezone('${timezone}', started_at), '%d.%m. %H:%M') AS at, CASE mode WHEN 'full' THEN '${q:mode_full}' WHEN 'delta' THEN '${q:mode_delta}' WHEN 'item' THEN '${q:mode_item}' WHEN 'seed' THEN '${q:mode_seed}' ELSE mode END AS mode, CASE WHEN finished_at IS NULL THEN '${q:running}' ELSE coalesce(new, 0) || ' / ' || coalesce(changed, 0) || ' / ' || coalesce(retired, 0) END AS counts, coalesce(array_to_string(from_json(coalesce(gaps, '[]'), '[\"varchar\"]'), ', '), '') AS gaps FROM ledger.sweeps ORDER BY started_at DESC LIMIT 50"
+     },
+     "columns": [
+      {
+       "key": "at",
+       "label": "${t:col_when}",
+       "priority": 1
+      },
+      {
+       "key": "mode",
+       "label": "${t:col_mode}"
+      },
+      {
+       "key": "counts",
+       "label": "${t:col_counts}"
+      },
+      {
+       "key": "gaps",
+       "label": "${t:col_gaps}"
+      },
+      {
+       "key": "sweep_id",
+       "label": "${t:col_id}",
+       "priority": 3
+      }
+     ]
+    },
+    {
+     "type": "data_table",
+     "title": "${t:log_table}",
+     "row_key": "rk",
+     "rows": {
+      "query": "SELECT row_number() OVER (ORDER BY l.at DESC) AS rk, strftime(timezone('${timezone}', l.at), '%d.%m. %H:%M') AS at, CASE WHEN starts_with(l.actor, 'user:') THEN '${q:actor_you}' ELSE l.actor END AS who, CASE l.kind WHEN 'new' THEN '${q:log_new}' WHEN 'changed' THEN '${q:log_changed}' WHEN 'retired' THEN '${q:log_retired}' WHEN 'sweep' THEN '${q:log_sweep}' WHEN 'person' THEN '${q:log_person}' WHEN 'note' THEN '${q:log_note}' WHEN 'decide' THEN '${q:log_decide}' WHEN 'run' THEN '${q:log_run}' ELSE l.kind END AS what, coalesce(i.title, '') AS item, l.text FROM ledger.log l LEFT JOIN ledger.board_items i ON i.key = l.key WHERE l.kind <> 'closed_seen' ORDER BY l.at DESC LIMIT 200"
+     },
+     "columns": [
+      {
+       "key": "at",
+       "label": "${t:col_when}",
+       "priority": 1
+      },
+      {
+       "key": "who",
+       "label": "${t:col_who}"
+      },
+      {
+       "key": "what",
+       "label": "${t:col_what}"
+      },
+      {
+       "key": "item",
+       "label": "${t:col_title}"
+      },
+      {
+       "key": "text",
+       "label": "${t:col_details}"
+      },
+      {
+       "key": "rk",
+       "label": "#",
+       "priority": 3
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

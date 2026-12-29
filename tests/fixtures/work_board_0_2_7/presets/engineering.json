@@ -1,0 +1,90 @@
+{
+  "id": "engineering",
+  "label": {"en": "Software engineering", "cs": "Vývoj softwaru"},
+  "version": 1,
+  "families": {
+    "signal": {"one": {"en": "alert", "cs": "alert"}, "many": {"en": "alerts", "cs": "alerty"}}
+  },
+  "kinds": [
+    {"kind": "pr", "family": "task", "icon": "pull_request", "label": {"en": "Pull request", "cs": "Pull request"}, "person_is": "owner",
+     "evidence": "the person's own change (someone else's change they are asked to review is a review_request): owner is its author (the person), waiting_on the reviewer it waits for. Merged and closed come from the change's state alone. For an open change that is not a draft, read the required check runs first and the review state second: a failing required check makes it failing_unreviewed (no approval yet) or approved_failing (approved) whatever the review state says, never waiting_review; only when every required check passes or is still running decide between waiting_review, changes_requested, approved_pending (approved, a required check still running) and approved_green (approved, every required check passes). Name the check run (and the review) you read in evidence_line; when an open change's check runs are not readable, its status is unknown.",
+     "statuses": [
+      {"status": "draft", "lane": "watch", "icon": "pull_request_draft", "tint": "gray", "label": {"en": "Draft", "cs": "Koncept"}, "definition": "marked as a draft; evidence: the draft flag"},
+      {"status": "failing_unreviewed", "lane": "needs_you", "reason": "my_item_blocked", "tint": "red", "label": {"en": "Checks failing", "cs": "Kontroly selhávají"}, "definition": "a required check fails and no reviewer approved it yet; the check results win over the review state, so a failing change is never waiting_review; evidence: the required check runs"},
+      {"status": "waiting_review", "lane": "waiting", "tint": "green", "label": {"en": "Waiting for review", "cs": "Čeká na review"}, "definition": "open, not a draft, required checks pass or are running, no review decision yet; evidence: the check runs and the review state; waiting_on names the requested reviewer, empty when nobody is requested"},
+      {"status": "changes_requested", "lane": "needs_you", "reason": "my_item_blocked", "tint": "orange", "label": {"en": "Changes requested", "cs": "Požadované změny"}, "definition": "a reviewer asked for changes that are still open; evidence: the review state"},
+      {"status": "approved_green", "lane": "needs_you", "reason": "ready", "tint": "green", "label": {"en": "Approved · checks green", "cs": "Schváleno · kontroly prošly"}, "definition": "approved and every required check passes; evidence: an approving review and the check results read as passing"},
+      {"status": "approved_pending", "lane": "watch", "tint": "green", "label": {"en": "Approved · checks running", "cs": "Schváleno · kontroly běží"}, "definition": "approved, no required check fails and at least one still runs; it becomes approved_green or approved_failing when they finish; evidence: an approving review and a running required check run"},
+      {"status": "approved_failing", "lane": "needs_you", "reason": "my_item_blocked", "tint": "red", "label": {"en": "Approved · checks failing", "cs": "Schváleno · kontroly selhávají"}, "definition": "approved but a required check fails; the check results win over the approval; evidence: an approving review and a failing required check run"},
+      {"status": "dirty_conflict", "lane": "needs_you", "reason": "my_item_blocked", "tint": "orange", "label": {"en": "Merge conflict", "cs": "Konflikt při slučování"}, "definition": "cannot merge because it conflicts with its base; evidence: the mergeable state"},
+      {"status": "merged", "lane": "done", "icon": "merge", "tint": "violet", "label": {"en": "Merged", "cs": "Sloučeno"}, "definition": "merged; evidence: the merged state"},
+      {"status": "closed", "lane": "done", "icon": "pull_request_closed", "tint": "red", "label": {"en": "Closed", "cs": "Zavřeno"}, "definition": "closed without merging; evidence: the closed state"}
+    ]},
+    {"kind": "review_request", "family": "request", "icon": "eye", "label": {"en": "Review request", "cs": "Žádost o review"}, "person_is": "waiting_on",
+     "evidence": "someone else's change the person is asked to review: owner is the change's author, waiting_on the person when the request names them (the team when it names a team). Read whom the pending request names, then the person's own earlier review, then the other reviews: the person by name with no review of theirs yet is requested; a new request or new commits after the person's review is rereview; the person's review asked for changes and nothing changed since is reviewed_waiting_author; a team is requested_team; an approval by another reviewer makes it approved_by_other; a request older than 90 days without activity is stale_request. Name the request (and the review) you read in evidence_line.",
+     "statuses": [
+      {"status": "requested", "lane": "needs_you", "reason": "requested_of_me", "tint": "amber", "label": {"en": "Review requested", "cs": "Žádost o review"}, "definition": "a person asked the person by name to review, and they have not yet; owner is the change's author, waiting_on the person; evidence: a pending request naming the person, not a team"},
+      {"status": "rereview", "lane": "needs_you", "reason": "requested_of_me", "tint": "amber", "label": {"en": "Review again", "cs": "Znovu na review"}, "definition": "the person reviewed it before and the author asked again or pushed new commits since; owner is the change's author, waiting_on the person; evidence: the person's review and a later request or commit"},
+      {"status": "reviewed_waiting_author", "lane": "waiting", "tint": "orange", "label": {"en": "Waiting for the author", "cs": "Čeká na autora"}, "definition": "the person asked for changes and the author has not pushed or replied since; owner is the change's author, waiting_on the author; evidence: the person's review and no later commit or reply"},
+      {"status": "requested_team", "lane": "watch", "tint": "gray", "label": {"en": "Team review requested", "cs": "Review požadováno od týmu"}, "definition": "a team or group the person belongs to is asked to review, not the person by name; evidence: the pending request names the team"},
+      {"status": "approved_by_other", "lane": "watch", "tint": "green", "label": {"en": "Approved by someone else", "cs": "Schválil někdo jiný"}, "definition": "another reviewer already approved the change the person was asked to review; evidence: their approving review"},
+      {"status": "stale_request", "lane": "watch", "cleanup": true, "tint": "gray", "label": {"en": "Old request", "cs": "Stará žádost"}, "definition": "a review request older than 90 days with no activity; evidence: the request date and the last activity"},
+      {"status": "submitted", "lane": "done", "label": {"en": "Review submitted", "cs": "Review odesláno"}, "definition": "the person submitted the review; evidence: their review"}
+    ]},
+    {"kind": "issue", "family": "task", "icon": "issue", "label": {"en": "Issue", "cs": "Issue"}, "statuses": [
+      {"status": "open", "lane": "watch", "tint": "green", "label": {"en": "Open", "cs": "Otevřeno"}, "definition": "open and not assigned to the person; evidence: the state and assignees"},
+      {"status": "assigned_me", "lane": "needs_you", "reason": "assigned_to_me", "tint": "green", "label": {"en": "Assigned to you", "cs": "Přiřazeno vám"}, "definition": "open and assigned to the person; evidence: the assignees"},
+      {"status": "stale", "lane": "needs_you", "reason": "assigned_to_me", "tint": "gray", "label": {"en": "Stale", "cs": "Bez pohybu"}, "definition": "assigned to the person with no recent activity; evidence: the last activity date"},
+      {"status": "in_progress", "lane": "waiting", "tint": "amber", "label": {"en": "In progress", "cs": "Rozpracováno"}, "definition": "someone else is working on it; evidence: an in-progress state, assignee or linked work"},
+      {"status": "closed", "lane": "done", "icon": "issue_closed", "tint": "violet", "label": {"en": "Closed", "cs": "Zavřeno"}, "definition": "closed; evidence: the closed state"}
+    ]},
+    {"kind": "ask", "family": "request", "icon": "message", "label": {"en": "Ask", "cs": "Dotaz"}, "statuses": [
+      {"status": "unanswered", "lane": "needs_you", "reason": "asked_me", "tint": "blue", "label": {"en": "Unanswered", "cs": "Bez odpovědi"}, "definition": "someone asked the person directly, who has not replied; several messages of one thread are one ask; evidence: the ask names or addresses the person and no later reply from them"},
+      {"status": "waiting_reply", "lane": "waiting", "label": {"en": "Waiting for a reply", "cs": "Čeká na odpověď"}, "definition": "the person wrote last and waits for an answer; waiting_on names who should answer; evidence: the person's message is the latest"},
+      {"status": "answered", "lane": "done", "label": {"en": "Answered", "cs": "Zodpovězeno"}, "definition": "answered; evidence: the reply"},
+      {"status": "dropped", "lane": "done", "label": {"en": "Dropped", "cs": "Zahozeno"}, "definition": "no longer needed; evidence: the thread was closed or withdrawn"}
+    ]},
+    {"kind": "alert", "family": "signal", "icon": "alert", "label": {"en": "Alert", "cs": "Alert"}, "statuses": [
+      {"status": "firing_critical", "lane": "needs_you", "reason": "high_severity_signal", "severity": "high", "tint": "red", "label": {"en": "Firing · critical", "cs": "Hoří · kritické"}, "definition": "firing at critical severity; evidence: the alert state, severity and when it started"},
+      {"status": "firing_warning", "lane": "watch", "severity": "medium", "tint": "amber", "label": {"en": "Firing · warning", "cs": "Hoří · varování"}, "definition": "firing below critical severity; evidence: the alert state and severity"},
+      {"status": "resolved", "lane": "done", "tint": "green", "label": {"en": "Resolved", "cs": "Vyřešeno"}, "definition": "no longer firing; evidence: the resolved state"}
+    ]},
+    {"kind": "meeting", "family": "meeting", "icon": "calendar", "label": {"en": "Meeting", "cs": "Schůzka"}, "statuses": [
+      {"status": "prep_needed", "lane": "needs_you", "reason": "due", "tint": "sky", "label": {"en": "Prep needed", "cs": "Potřebuje přípravu"}, "definition": "an upcoming meeting the person must prepare for; evidence: the invite and an open preparation ask"},
+      {"status": "scheduled", "lane": "watch", "label": {"en": "Scheduled", "cs": "Naplánováno"}, "definition": "an upcoming meeting with nothing to prepare; evidence: the invite"},
+      {"status": "done", "lane": "done", "label": {"en": "Done", "cs": "Hotovo"}, "definition": "the meeting is over; evidence: its end time has passed"}
+    ]},
+    {"kind": "deploy", "family": "signal", "icon": "deploy", "label": {"en": "Deploy", "cs": "Nasazení"}, "statuses": [
+      {"status": "failed", "lane": "needs_you", "reason": "high_severity_signal", "severity": "high", "tint": "red", "label": {"en": "Failed", "cs": "Selhalo"}, "definition": "a deployment failed; evidence: its failed status"},
+      {"status": "succeeded", "lane": "watch", "severity": "low", "tint": "green", "label": {"en": "Succeeded", "cs": "Proběhlo"}, "definition": "a deployment succeeded; evidence: its succeeded status"}
+    ]}
+  ],
+  "curation": "Put on Next up only what is the person's move now: a review requested of them by name (not of a team), their own change that is failing, conflicted or has changes requested, their own approved and green change (merge it), a direct question to them with no answer, something due within a working day, and a critical signal that is new or escalated in the last 24 hours or touches something they own. Everything else is not their move: a team review request, a request another reviewer already approved and a change waiting on a named reviewer go to watch or waiting; a long-running signal goes to watch. Old work (no activity for the cleanup age: stale assigned issues, own changes that are conflicted or idle) goes to cleanup, never Next up. Merge asks that point to a record or change into that item, and several messages of one thread into one ask. Top 3, in order: what blocks others or production now, then what is due soonest, then the oldest direct ask. The why names the person or event and how long it has waited; the next step is one concrete action (review, reply, merge, rebase, close, assign).",
+  "link_roles": {"pr": "record", "issue": "record", "review_request": "thread", "ask": "thread", "alert": "signal", "deploy": "signal", "meeting": "event"},
+  "attrs": {"alert": {"name": "alertname", "scope": "site", "severity": "severity", "started_at": "startsAt"}},
+  "severity_map": {"critical": "high", "warning": "medium", "info": "low"},
+  "areas": [
+    {"id": "operations", "label": {"en": "Operations", "cs": "Provoz"}, "match": {"families": ["signal"]},
+     "presentation": "page", "lanes": ["needs_you", "waiting", "watch"],
+     "sort": [{"column": "severity", "dir": "desc"}, {"column": "first_seen_at", "dir": "asc"}],
+     "group_by": ["name", "scope"], "today": "high_collapsed"},
+    {"id": "engineering", "label": {"en": "Engineering", "cs": "Vývoj"}, "match": {"kinds": ["pr", "review_request", "issue"]},
+     "presentation": "tab", "lanes": ["needs_you", "waiting", "watch"], "today": "all"},
+    {"id": "communication", "label": {"en": "Communication", "cs": "Komunikace"}, "match": {"kinds": ["ask", "meeting"]},
+     "presentation": "tab", "lanes": ["needs_you", "waiting", "watch"], "today": "all"}
+  ],
+  "pipelines": [
+    {"id": "fix_and_ship", "label": {"en": "Fix and ship", "cs": "Opravit a nasadit"}, "applies_to": {"kinds": ["issue"]},
+     "authorize_default": ["investigate", "implement"],
+     "stages": [
+      {"id": "investigate", "kind": "agent", "label": {"en": "Investigate", "cs": "Prozkoumat"}},
+      {"id": "implement", "kind": "agent", "label": {"en": "Implement the fix", "cs": "Udělat opravu"}},
+      {"id": "await_review", "kind": "watch", "label": {"en": "Wait for the review", "cs": "Počkat na review"},
+       "until": {"link": "pr", "status_in": ["approved_green", "merged"]}, "fail_on": [], "timeout_hours": 72, "on_timeout": "gate"}
+    ]}
+  ],
+  "source_actions": [
+    {"verb": "acknowledge", "label": {"en": "Acknowledge", "cs": "Potvrdit"}, "kinds": ["alert"]},
+    {"verb": "silence", "label": {"en": "Silence", "cs": "Ztlumit"}, "kinds": ["alert"]}
+  ]
+}

@@ -3,23 +3,40 @@
   "id": "cognis.journal",
   "action_exports": {"journal":"dashboard/exported-actions.json"},
   "name": "Journal",
-  "version": "1.4.1",
+  "version": "1.4.4",
   "publisher": "cognis",
-  "license": "BSL-1.1",
+  "license": "Apache-2.0",
   "summary": "Open loops (commitments, waiting-for, reminders, decisions) handled by your agents.",
   "description_asset": "README.md",
   "changelog_asset": "CHANGELOG.md",
   "store": {
     "tagline": "Keep track of commitments, reminders, and decisions with your agents.",
     "category": "productivity",
-    "keywords": ["journal", "commitments", "reminders", "decisions"],
+    "keywords": [
+      "journal",
+      "commitments",
+      "reminders",
+      "decisions"
+    ],
     "icon": "media/icon.svg",
-    "banner": "media/banner.webp",
+    "banner": "media/store-banner.webp",
     "screenshots": [
-      {"src": "media/screenshot-1.webp", "caption": "Dashboard overview"},
-      {"src": "media/screenshot-2.webp", "caption": "What was added and closed"},
-      {"src": "media/screenshot-3.webp", "caption": "What your agents carry"},
-      {"src": "media/screenshot-garden.webp", "caption": "Finished items bloom in the Garden"}
+      {
+        "src": "media/panel-lists.webp",
+        "caption": "Everything you owe, in lists. Decisions, deadlines and commitments by urgency."
+      },
+      {
+        "src": "media/panel-garden.webp",
+        "caption": "Watch finished work bloom. Done items grow into a garden, open ones into weeds."
+      },
+      {
+        "src": "media/panel-history.webp",
+        "caption": "See what changed. Review what was added and closed over time."
+      },
+      {
+        "src": "media/desktop.webp",
+        "caption": "Desktop view of Journal"
+      }
     ]
   },
   "requires_cognis": null,
@@ -62,6 +79,14 @@
           "required": ["agent_id"],
           "properties": {
             "agent_id": {"type": "string", "title": "Agent", "x-cognis": "agent"},
+            "agent_profile_id": {
+              "type": "string",
+              "title": "Profile",
+              "description": "One of the agent’s profiles, for example a cheaper one for regular follow-up. Leave blank for the agent’s own setting.",
+              "x-cognis": "agent_profile",
+              "x-cognis-profile-of": "agent_id",
+              "default": ""
+            },
             "active_days": {
               "type": "array",
               "title": "Working days",
@@ -112,6 +137,14 @@
         "required": ["enabled"],
         "properties": {
           "agent_id": {"type": "string", "title": "Agent", "description": "Leave blank to use the agent who runs your journal checks.", "x-cognis": "agent"},
+          "agent_profile_id": {
+            "type": "string",
+            "title": "Profile",
+            "description": "One of the profiles of the agent chosen here. Leave blank for the agent’s own setting.",
+            "x-cognis": "agent_profile",
+            "x-cognis-profile-of": "agent_id",
+            "default": ""
+          },
           "cron": {"type": "string", "title": "Schedule", "x-cognis": "cron", "default": "0 18 * * 0"},
           "enabled": {"type": "boolean", "title": "Run the weekly review", "default": true},
           "extra_vars": {"type": "object", "title": "Extra settings", "default": {}}
@@ -196,6 +229,7 @@
         "$map": "matched.handler",
         "as": {
           "agent_id": {"$eval": "item.agent_id"},
+          "agent_profile_id": {"$eval": "item.agent_profile_id or ''"},
           "active_days": {"$eval": "item.vars.active_days | default([1, 2, 3, 4, 5, 6, 7])"},
           "cron": {"$eval": "item.cron_expr"},
           "enabled": {"$eval": "item.enabled"},
@@ -207,7 +241,7 @@
       "quiet_hours": {"$eval": "matched.meta.quiet_hours | default('22-7')"},
       "triage_rules": {"$eval": "matched.meta.triage_rules | default('')"},
       "triage_interval_minutes": {"$eval": "{'15': 15, '30': 30, '60': 60, '120': 120, '240': 240}[matched.meta.triage_interval_minutes | default('60')]"},
-      "review": {"$eval": "{'agent_id': matched.review.agent_id, 'cron': matched.review.cron_expr, 'enabled': matched.review.enabled, 'extra_vars': matched.review.extra_vars} if matched.review else none"},
+      "review": {"$eval": "{'agent_id': matched.review.agent_id, 'agent_profile_id': matched.review.agent_profile_id or '', 'cron': matched.review.cron_expr, 'enabled': matched.review.enabled, 'extra_vars': matched.review.extra_vars} if matched.review else none"},
       "export": {"$eval": "{'target': matched.export.vars.export, 'agent_id': matched.export.agent_id, 'cron': matched.export.cron_expr, 'enabled': matched.export.enabled, 'extra_vars': matched.export.extra_vars} if matched.export else none"},
       "dashboard": {"$eval": "matched.dashboard is not none"}
     }
@@ -355,6 +389,7 @@
       "name": {"$text": "Journal handler - {{ item.agent_id }}"},
       "workflow_id": {"$eval": "res.workflow.handler.id"},
       "agent_id": {"$eval": "item.agent_id"},
+      "agent_profile_id": {"$eval": "item.agent_profile_id | default('')"},
       "cron_expr": {"$eval": "item.cron"},
       "timezone": {"$eval": "config.timezone"},
       "vars": {"journal": {"$eval": "res.journal.id"}, "active_days": {"$eval": "item.active_days"}},
@@ -395,6 +430,7 @@
       "name": "Journal review",
       "workflow_id": {"$eval": "res.workflow.review.id"},
       "agent_id": {"$eval": "config.review.agent_id | default(config.collector.agent_id)"},
+      "agent_profile_id": {"$eval": "config.review.agent_profile_id | default('')"},
       "cron_expr": {"$eval": "config.review.cron"},
       "timezone": {"$eval": "config.timezone"},
       "vars": {"journal": {"$eval": "res.journal.id"}},

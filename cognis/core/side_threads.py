@@ -33,14 +33,27 @@ from typing import TYPE_CHECKING, Any, Literal
 from sqlalchemy import func, select
 
 from cognis.core.anchored_output import compact_snippet
+from cognis.core.chat_renewal import chat_renewal_holds
 from cognis.core.events import Event, EventBus, EventType
 from cognis.core.forked_children import provision_forked_child
 from cognis.core.session import _to_conversation_model, _to_session_model
+from cognis.core.turn_attachments import (
+    build_attachment_support_messages,
+    extract_pdf_text,
+    recording_attachment_text,
+    resolve_turn_attachments,
+    transcribe_audio_attachment,
+)
+from cognis.models.artifact import AttachmentRef
 from cognis.models.session import SIDE_THREAD_DELEGATION_MODE, SessionModel
 from cognis.runtime_context import scoped_runtime_context
 from cognis.store.coordination import database_now_expression
 from cognis.store.models import Agent, Conversation, CoordinationLeaseRow, Session
-from cognis.store.queries import get_conversation_for_update, get_session_for_update
+from cognis.store.queries import (
+    get_conversation_for_update,
+    get_session_for_update,
+    mark_artifacts_attached,
+)
 
 if TYPE_CHECKING:
     from cognis.core.side_thread_deltas import SideThreadDeltaRelay
@@ -481,10 +494,13 @@ class SideThreadService:
         agent_registry: Any,
         lease_store: Any,
         event_bus: EventBus,
+        artifact_store: Any = None,
         after_item_resolver: AfterItemResolver | None = None,
         delta_relay: SideThreadDeltaRelay | None = None,
     ) -> None:
         self._session_factory = session_factory
+        # Reads follow-up attachments; required only when a follow-up has any.
+        self._artifact_store = artifact_store
         self._session_manager = session_manager
         self._providers = providers
         self._session_cache = session_cache
@@ -647,6 +663,14 @@ class SideThreadService:
             )
             if source_row is None or source_row.parent_session_id is not None:
                 raise SideThreadError(409, "conflict", "The conversation has no active session")
+            # Checked under the conversation row lock: a renewal moving the
+            # active session holds its lease until the new session is complete.
+            if await chat_renewal_holds(db, conversation_id):
+                raise SideThreadError(
+                    409,
+                    "chat_renewing",
+                    "This chat is renewing its session. Try again in a minute.",
+                )
             # The lease reserves the slot until the child row is active.
             lease = await self._admit(db, conversation_id, thread_id)
             await db.commit()
@@ -750,10 +774,32 @@ class SideThreadService:
         # far the turn has progressed (or finished) meanwhile.
         return replace(view, question=submitted_question)
 
-    async def follow_up(self, *, user_email: str, thread_id: str, content: str) -> SideThreadView:
-        """Start another turn on an idle thread whose fork is still current."""
+    async def follow_up(
+        self,
+        *,
+        user_email: str,
+        thread_id: str,
+        content: str,
+        attachments: list[AttachmentRef] | None = None,
+    ) -> SideThreadView:
+        """Start another turn on an idle thread whose fork is still current.
+
+        ``attachments`` are accepted and refused like a conversation message's:
+        the requester's own, still live uploads only.
+        """
         if not content.strip():
             raise SideThreadError(422, "invalid_message", "A message is required")
+        resolved: list[AttachmentRef] = []
+        if attachments:
+            resolved, rejection = await resolve_turn_attachments(
+                self._session_factory,
+                self._artifact_store,
+                user_email=user_email,
+                attachments=[{"artifact_id": item.artifact_id} for item in attachments],
+            )
+            if rejection is not None:
+                status = {"not_found": 404, "forbidden": 403}.get(rejection.code, 422)
+                raise SideThreadError(status, rejection.code, rejection.message)
         turn_id = f"turn_{uuid.uuid4().hex}"
         async with self._session_factory() as db:
             probe = await db.get(Session, thread_id)
@@ -773,6 +819,23 @@ class SideThreadService:
                 raise SideThreadError(
                     409, "side_thread_stale", "The side thread can no longer be continued"
                 )
+            if resolved:
+                # Kept with the conversation like a conversation message's, and only
+                # in the transaction that admits the turn: a refused send changes nothing.
+                ids = list({item.artifact_id for item in resolved})
+                marked = await mark_artifacts_attached(
+                    db,
+                    ids,
+                    owner_email=user_email,
+                    conversation_id=conversation_id,
+                    session_id=conversation_row.active_session_id,
+                )
+                if marked != len(ids):
+                    raise SideThreadError(
+                        409,
+                        "attachment_unavailable",
+                        "Attachment is no longer available; upload it again.",
+                    )
             lease = await self._admit(db, conversation_id, thread_id)
             _with_state(
                 row,
@@ -794,7 +857,7 @@ class SideThreadService:
                 raise
             # No await between the commit and the spawn: a cancellation during
             # session cleanup can no longer strand the claimed turn.
-            self._spawn_turn(thread_id, lease, turn_id, content)
+            self._spawn_turn(thread_id, lease, turn_id, content, attachments=resolved)
         view = await self._view_by_id(thread_id)
         await self._publish(thread_id, user_email, conversation_id)
         return view
@@ -922,9 +985,12 @@ class SideThreadService:
         prompt: str,
         *,
         question: str | None = None,
+        attachments: list[AttachmentRef] | None = None,
     ) -> None:
         self._claims[thread_id] = (lease, turn_id)
-        task = asyncio.create_task(self._own_turn(thread_id, lease, turn_id, prompt))
+        task = asyncio.create_task(
+            self._own_turn(thread_id, lease, turn_id, prompt, list(attachments or []))
+        )
         self._turns[thread_id] = task
         if question is not None:
             # Shown until the turn has recorded its prompt in Intaris.
@@ -937,7 +1003,14 @@ class SideThreadService:
 
         task.add_done_callback(forget)
 
-    async def _own_turn(self, thread_id: str, lease: Any, turn_id: str, prompt: str) -> None:
+    async def _own_turn(
+        self,
+        thread_id: str,
+        lease: Any,
+        turn_id: str,
+        prompt: str,
+        attachments: list[AttachmentRef],
+    ) -> None:
         from cognis.core.task_execution import StaleTaskExecutionOwner
 
         stream = _AnswerStream(
@@ -959,7 +1032,9 @@ class SideThreadService:
             on_assistant_event=segment_saved,
             on_response_abandoned=stream.discard,
         )
-        work = asyncio.create_task(self._execute(thread_id, turn_id, prompt, fence, stream))
+        work = asyncio.create_task(
+            self._execute(thread_id, turn_id, prompt, attachments, fence, stream)
+        )
 
         async def renew() -> None:
             while not work.done():
@@ -1025,18 +1100,22 @@ class SideThreadService:
         thread_id: str,
         turn_id: str,
         prompt: str,
+        attachments: list[AttachmentRef],
         fence: SideThreadExecutionFence,
         stream: _AnswerStream,
     ) -> tuple[str, str | None]:
         remaining = (fence.deadline_at - datetime.now(UTC)).total_seconds()
         async with asyncio.timeout(remaining):
-            return await self._execute_within_deadline(thread_id, turn_id, prompt, fence, stream)
+            return await self._execute_within_deadline(
+                thread_id, turn_id, prompt, attachments, fence, stream
+            )
 
     async def _execute_within_deadline(
         self,
         thread_id: str,
         turn_id: str,
         prompt: str,
+        attachments: list[AttachmentRef],
         fence: SideThreadExecutionFence,
         stream: _AnswerStream,
     ) -> tuple[str, str | None]:
@@ -1064,6 +1143,9 @@ class SideThreadService:
                 child_row.conversation_id,
                 int(state.get("turn_count", 0)),
             )
+        attachment_notice, attachment_context = await self._attachment_support(
+            child, agent, attachments
+        )
         with scoped_runtime_context(
             user_email=child.user_email,
             agent_id=child.agent_id,
@@ -1082,6 +1164,9 @@ class SideThreadService:
                 # found by it (see ``TranscriptBoundary``).
                 turn_id=turn_id,
                 on_token=stream.on_token,
+                user_attachments=attachments,
+                attachment_notice=attachment_notice,
+                attachment_context=attachment_context,
             )
         if output is None:
             return "failed", "no_output"
@@ -1090,6 +1175,38 @@ class SideThreadService:
             full = metadata.get("context_pressure") or metadata.get("provider_context_overflow")
             return "failed", "context_full" if full else "incomplete"
         return "completed", None
+
+    async def _attachment_support(
+        self, child: SessionModel, agent: Any, attachments: list[AttachmentRef]
+    ) -> tuple[str | None, str | None]:
+        """The notice and untrusted context a conversation turn gets for the same attachments."""
+        if not attachments:
+            return None, None
+        factory, store, llm = self._session_factory, self._artifact_store, self._providers.llm
+
+        async def transcribe(
+            attachment: AttachmentRef, *, acting_user_email: str | None
+        ) -> str | None:
+            return await transcribe_audio_attachment(
+                factory, store, llm, attachment, acting_user_email=acting_user_email
+            )
+
+        async def recording(attachment: AttachmentRef) -> str | None:
+            return await recording_attachment_text(factory, store, attachment)
+
+        async def pdf(attachment: AttachmentRef) -> str | None:
+            return await extract_pdf_text(factory, store, attachment)
+
+        return await build_attachment_support_messages(
+            llm,
+            session=child,
+            agent=agent,
+            attachments=attachments,
+            acting_user_email=child.user_email,
+            recording_text=recording,
+            transcribe_audio=transcribe,
+            extract_pdf_text=pdf,
+        )
 
     async def _finish(
         self, thread_id: str, lease: Any, turn_id: str, status: str, reason: str | None

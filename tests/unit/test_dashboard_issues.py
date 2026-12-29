@@ -88,6 +88,7 @@ def test_schedule_issue_task_actions_are_owner_scoped_and_failed_only(
                         agent_id="agent-owner@example.com",
                         task_template={},
                         created_by="owner@example.com",
+                        completion_mode_family="direct",
                     )
                     schedule.last_terminal_task_id = f"task-{name}"
                     schedule.last_run_status = "failed"
@@ -402,9 +403,23 @@ def test_dashboard_projects_only_owner_actionable_schedule_failures(
                     agent_id="agent-owner@example.com",
                     task_template={},
                     created_by="owner@example.com",
+                    completion_mode_family="direct",
                 )
                 failed.last_run_status = "failed"
                 failed.consecutive_errors = 2
+                # Without direct delivery the schedule's agent handles the failure.
+                agent_handled = await create_schedule(
+                    session,
+                    schedule_id="sched-agent",
+                    name="Agent handled schedule",
+                    schedule_type="interval",
+                    interval_seconds=60,
+                    agent_id="agent-owner@example.com",
+                    task_template={},
+                    created_by="owner@example.com",
+                )
+                agent_handled.last_run_status = "failed"
+                agent_handled.consecutive_errors = 2
                 auto_disabled = await create_schedule(
                     session,
                     schedule_id="sched-disabled",
@@ -441,6 +456,7 @@ def test_dashboard_projects_only_owner_actionable_schedule_failures(
                     agent_id="agent-other@example.com",
                     task_template={},
                     created_by="other@example.com",
+                    completion_mode_family="direct",
                 )
                 foreign.last_run_status = "failed"
                 await session.commit()
@@ -466,6 +482,7 @@ def test_dashboard_projects_only_owner_actionable_schedule_failures(
         assert all(issue["dismiss_token"] for issue in schedule_issues)
         assert "Foreign secret schedule" not in response.text
         assert "Manual schedule" not in response.text
+        assert "Agent handled schedule" not in response.text
 
 
 def test_dashboard_issues_have_a_fixed_result_cap(
@@ -597,6 +614,7 @@ def test_schedule_issue_dismissal_is_incident_scoped_and_survives_reconciliation
                     agent_id="agent-owner",
                     task_template={},
                     created_by="owner@example.com",
+                    completion_mode_family="direct",
                 )
                 schedule.last_run_status = "failed"
                 schedule.last_terminal_task_id = None

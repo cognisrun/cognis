@@ -50,6 +50,31 @@ controller ──> common <── executor
 `common` must not import controller or executor implementation code. The
 controller must not depend on executor implementation packages.
 
+## Apps Are Frameworks
+
+A Cognis app is a generic framework built from Cognis capabilities: skills,
+workflows, schedules, data artifacts, and Rich documents. The user's agent picks
+it and builds the user's own setup on top. This holds for every bundled package
+in `cognis/system_skills/` (Journal, My Day, Work board), and store apps should
+follow it too.
+
+- **The package stays generic.** It names no user, agent, company, or private
+  system. Domain vocabulary and vendor names belong in optional presets.
+- **Specifics belong to the setup:** configuration, sources, collector skills,
+  criteria, and permissions. When one setup needs something, add the general
+  capability to the package and keep the specific part in that setup.
+- **Every app teaches the agent.** Ship a setup guide (`agent_brief_asset`) that
+  takes an agent from the user's need to a working, checked setup: what to ask,
+  how to connect the user's sources, how to test, and how to maintain it. Put
+  what a real setup teaches back into the guide in generic words.
+- **An agent can do everything through tools.** The UI is for the person and
+  stays high-level.
+- **Prove it with a fresh agent.** The guide works when an agent that has read
+  nothing else can set the app up, also for a user from another field. Such a run
+  follows [No paid inference](#no-paid-inference-in-development-and-tests).
+
+See `docs/specs/packages.md` for the package contract.
+
 ## Architecture and Ownership
 
 These are target ownership boundaries. Some legacy hotspots contain mixed
@@ -112,7 +137,9 @@ rules that another transport must reproduce.
 
 ### Security and access
 
-- Intaris evaluation is fail-closed for non-bypassable tools.
+- Intaris evaluation is fail-closed for non-bypassable tools. An agent with
+  guardrails `none` is not evaluated, in chats or in workflow steps; its explicit
+  denies and every other Cognis limit still apply.
 - Secret resolution is fail-closed.
 - Tool output is untrusted input. Apply the normal sanitization boundary to
   direct, recovered, and remotely reported results.
@@ -191,6 +218,11 @@ events and receipts are unchanged. An unmarked re-entry keeps the admitted
 identity, so Intaris still rejects it. A call an allow rule or disabled guardrails
 approve without Intaris has no admission, and legacy-evaluation sessions ignore
 the identity (deterministic steps drop their declaration there).
+Guardrails `none` holds for declared steps too: no declaration, evaluation or
+reasoning report. The dispatch descriptor alone then decides a replay, also of a
+call Intaris admitted before the setting changed, so its rules must never lean on
+Intaris rejecting a duplicate. A `not_sent` proof therefore ends when such a replay
+starts without a send fence: the reservation makes it an unbound `pending`.
 Run steps replay a call (an affirmatively undelivered classified read, or a
 replay-safe unknown outcome) only while fewer than two admission attempts are
 reserved, the same-executor dispatch budget. An undelivered call they do not
@@ -490,6 +522,20 @@ locks or new event types. Controller discovery and rejected-tool repair append
 results and bridge guidance without promoting direct schemas; call_tool retains
 the existing permission, validation and execution boundary.
 
+Every call of a model response has its own ID (`StreamAccumulator.get_tool_calls`
+replaces a missing or reused one) and gets exactly one result. The result event
+builders in `agent_loop.py` claim it on the turn-owned `ToolCall`: a settled call is
+never dispatched, counted or settled again, and a second claim fails the turn before
+anything is recorded. Whatever ends the batch loop early, the block after the loop
+settles the calls it never reached; do not settle the rest of a batch elsewhere. No
+events, locks, transactions or retries are added; interruption, cancellation and
+recovery keep their owners.
+
+Replay accepts two different results of one call only when both are the controller's
+own records that it never ran (`cancels_an_already_rejected_call`, for sessions
+recorded before that rule), and keeps the first; any other pair stays a conflict,
+because it may hide an execution.
+
 Skill activation grants session-scoped eligibility, not direct schema exposure.
 Skill-load-capable sessions select the stable controller discovery kernel before
 their first inference, even on Anthropic; inventory names are not embedded in
@@ -729,6 +775,24 @@ Before each commit, run focused tests and checks for the changed behavior.
 Expand validation when the affected surface, integration risk, repository
 policy, or release scope requires it. Report checks not run and why.
 
+### No paid inference in development and tests
+
+- **Never call a paid model from a test, a development instance, or a
+  qualification run without the maintainer's explicit approval for that run.**
+  This covers chat, embedding, image, and speech models, and paid models reached
+  through another Cognis instance's `/v1` proxy. A credential that works is not
+  approval.
+- Use the scripted providers from the test harness
+  (`docs/specs/33-e2e-test-harness.md`) or a free local model.
+- Ask only when neither can answer the question; this should be rare. Name the
+  question, the model, and the expected number of requests and cost, and wait
+  for the answer. Approval covers that run only.
+- **Keep Intaris guardrails off unless guardrails are what you test:** set
+  `COGNIS_DEFAULT_GUARDRAILS_BACKEND=none` and give the test Intaris and Mnemory
+  no paid model.
+- Delegated work follows the same rule. State it in the brief when you ask
+  another agent to run or prove something.
+
 ### Shared-host validation safety
 
 Heavy validation shares one slot per host/Unix user at
@@ -896,6 +960,14 @@ Do not combine schema changes with query refactors.
 4. Preserve the untrusted-result boundary.
 5. Add focused tests and update the tool-system specification.
 
+### Add or change an app
+
+1. Follow [Apps Are Frameworks](#apps-are-frameworks).
+2. Keep the manifest, presets, and data schema free of any one setup's details.
+3. Update the setup guide in the same change when setup or behavior changes.
+4. Test an upgrade from the previous version with existing user data.
+5. Add the app's changelog entry and update its specification.
+
 ## Specifications
 
 Use `docs/specs/README.md` as the specification index. Important references
@@ -915,6 +987,7 @@ include:
 - `33-orchestration-routing.md`
 - `34-deterministic-workflows.md`
 - `35-chat-v2-sync-architecture.md`
+- `packages.md`
 
 Public diagrams must match the existing design language and retain editable
 sources. Diagrams must clarify boundaries and ownership rather than decorate.

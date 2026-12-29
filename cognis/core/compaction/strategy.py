@@ -39,13 +39,12 @@ LONG_LIVED_CHAT_COMPACTION_ADDENDUM = (
     'continuity. Use "(none)" for task-specific sections that do not apply.'
 )
 IDLE_RENEWAL_COMPACTION_ADDENDUM = (
-    "This summary seeds a renewed activity scope after an idle checkpoint. "
-    "Preserve ambient context, standing preferences, decisions, and recent conversational "
-    "continuity. Describe prior TODOs, delegated or managed work, and task next steps only "
-    "as historical context. Do not present them as active obligations in the renewed scope."
+    "This summary starts a renewed session of this chat after a quiet period. "
+    "Record your own TODO items, delegated or managed work, and planned next steps as "
+    "history with their last known state; they are not active obligations in the renewed "
+    "session. Requests the user made and still expects stay under Pending User Requests."
 )
-LIVE_COMPACTION_INSTRUCTION = """\
-<context_compaction>
+_COMPACTION_REQUEST = """\
 Cognis is compacting this conversation. Your next reply replaces the earlier history:
 the conversation continues in a fresh session that starts with your summary, followed
 by the most recent messages kept verbatim. This is a request from Cognis, not from the
@@ -54,7 +53,57 @@ Reply with the summary only.
 
 If the conversation starts with an earlier summary, treat it as the current anchored
 summary: keep details that are still true, drop stale ones, and merge in everything
-that happened since.
+that happened since."""
+# Main, agent-direct and channel chats span days and many topics, so their summary
+# is organized by topic instead of around one task.
+LONG_LIVED_CHAT_COMPACTION_INSTRUCTION = f"""\
+<context_compaction>
+{_COMPACTION_REQUEST}
+
+This is a long-lived chat that runs across many days and topics; there may be no single
+goal. Keep every topic that is still open or likely to come back; drop topics that were
+finished and are no longer referenced.
+
+Output exactly this Markdown structure and keep every section, even when empty:
+
+## Topics
+### [short topic name]
+- State: [where it stands now]
+- Decisions: [decisions and why, or "(none)"]
+- Open: [open questions, awaited answers, or next steps, or "(none)"]
+[one ### block per topic, most recently active first; or "(none)"]
+
+## Standing Preferences & Constraints
+- [how the user wants things done, durable rules and constraints, or "(none)"]
+
+## Pending User Requests
+- [requests the user made that are not done yet, with the date asked, or "(none)"]
+
+## Background Work
+- [tasks, schedules, delegated or managed conversations, and documents: ID or name,
+  purpose, last known status; or "(none)"]
+
+## Recent Exchanges
+- [the last few exchanges in order: what the user said or asked and what you answered,
+  so the next reply continues naturally; or "(none)"]
+
+## Critical Context
+- [exact identifiers, names, dates, numbers, links, paths, commands, and error strings
+  needed later, or "(none)"]
+
+Rules:
+- Use terse bullets, not prose paragraphs.
+- Write dates as absolute dates, never as "today" or "tomorrow".
+- Preserve exact task, conversation, deliverable, and call IDs, paths, and links.
+- Do not inventory tool outputs. Cognis adds a small raw-evidence index separately.
+- Older conversation history remains searchable.
+- Aim for 800-2000 words; prune finished topics before open ones.
+- Do not mention the summary process or that context was compacted.
+- Do not invent information that is not in the conversation.
+</context_compaction>"""
+LIVE_COMPACTION_INSTRUCTION = f"""\
+<context_compaction>
+{_COMPACTION_REQUEST}
 
 Output exactly this Markdown structure and keep every section, even when empty:
 
@@ -106,9 +155,9 @@ def live_compaction_instruction(*, trigger: str, long_lived_chat: bool) -> str:
     """Return the user message appended to the conversation to request its summary."""
 
     if trigger == "idle_checkpoint":
-        return f"{LIVE_COMPACTION_INSTRUCTION}\n\n{IDLE_RENEWAL_COMPACTION_ADDENDUM}"
+        return f"{LONG_LIVED_CHAT_COMPACTION_INSTRUCTION}\n\n{IDLE_RENEWAL_COMPACTION_ADDENDUM}"
     if long_lived_chat:
-        return f"{LIVE_COMPACTION_INSTRUCTION}\n\n{LONG_LIVED_CHAT_COMPACTION_ADDENDUM}"
+        return LONG_LIVED_CHAT_COMPACTION_INSTRUCTION
     return LIVE_COMPACTION_INSTRUCTION
 
 
@@ -789,20 +838,16 @@ class CompactionStrategy:
         return calibrated
 
     def _tail_split(
-        self,
-        session_id: str,
-        entry: Any,
-        *,
-        model: str | None,
-        provider_id: str | None,
-        prompt_budget_tokens: int | None,
+        self, session_id: str, entry: Any, summary_request: LiveSummaryRequest | None
     ) -> tuple[list[Any], list[Any]]:
-        """Split the history, sizing the verbatim tail in tokens of ``model``.
+        """Split the history, sizing the verbatim tail in tokens of the summary target.
 
-        Without a known target (the summary request could not be prepared or
-        timed out) the tail is still sized by the session's last measured
-        budget, counted at four characters per token.
+        Without a prepared request (its preparation failed or timed out) the
+        tail is still sized by the session's last measured budget, counted at
+        four characters per token.
         """
+        model = summary_request.model if summary_request is not None else None
+        provider_id = summary_request.provider_id if summary_request is not None else None
         count_tokens_fn = self._calibrated_count_tokens_fn(
             session_id, model=model, provider_id=provider_id
         )
@@ -813,10 +858,38 @@ class CompactionStrategy:
         return _split_events(
             entry.events,
             preserve_turns=self.preserve_turns,
-            tail_token_budget=_preserved_tail_token_budget(entry, prompt_budget_tokens),
+            tail_token_budget=_preserved_tail_token_budget(
+                entry,
+                summary_request.prompt_budget_tokens if summary_request is not None else None,
+            ),
             count_tokens_fn=count_tokens_fn,
             model=count_model,
         )
+
+    async def _context_snapshot(self, session: SessionModel) -> Any:
+        entry = self.session_cache.get_entry(session.session_id)
+        if (
+            entry is None
+            or not bool(getattr(entry, "initialized", False))
+            or bool(getattr(entry, "canonical_stale", False))
+        ):
+            await self.session_cache.refresh(session)
+        return await self.session_cache.acquire_context_snapshot(session)
+
+    async def has_summarizable_history(
+        self, session: SessionModel, summary_request: LiveSummaryRequest | None
+    ) -> bool:
+        """Return whether ``compact`` would summarize any history of *session*.
+
+        ``summary_request`` is the request ``compact`` will get, prepared in
+        advance, or ``None`` when its preparation failed; it sizes the verbatim
+        tail as in ``compact``. Read-only: lets a caller skip a compaction that
+        would only be a no-op before it records any lifecycle notice.
+        """
+        await self.refresh_settings()
+        entry = await self._context_snapshot(session)
+        older_events, _ = self._tail_split(session.session_id, entry, summary_request)
+        return _has_summarizable_history(older_events)
 
     async def compact(
         self,
@@ -841,14 +914,7 @@ class CompactionStrategy:
         propagate.
         """
         await self.refresh_settings()
-        entry = self.session_cache.get_entry(session.session_id)
-        if (
-            entry is None
-            or not bool(getattr(entry, "initialized", False))
-            or bool(getattr(entry, "canonical_stale", False))
-        ):
-            await self.session_cache.refresh(session)
-        entry = await self.session_cache.acquire_context_snapshot(session)
+        entry = await self._context_snapshot(session)
         summary_request: LiveSummaryRequest | None = None
         last_exc: BaseException | None = None
         try:
@@ -858,13 +924,7 @@ class CompactionStrategy:
         model = summary_request.model if summary_request is not None else None
         provider_id = summary_request.provider_id if summary_request is not None else None
         older_events, preserved_events = self._tail_split(
-            session.session_id,
-            entry,
-            model=model,
-            provider_id=provider_id,
-            prompt_budget_tokens=(
-                summary_request.prompt_budget_tokens if summary_request is not None else None
-            ),
+            session.session_id, entry, summary_request
         )
         if not _has_summarizable_history(older_events):
             return CompactionResult(compacted=False, method="noop")
@@ -1131,9 +1191,7 @@ class CompactionStrategy:
 
         await self.session_cache.refresh(session)
         entry = await self.session_cache.acquire_context_snapshot(session)
-        older_events, preserved_events = self._tail_split(
-            session.session_id, entry, model=None, provider_id=None, prompt_budget_tokens=None
-        )
+        older_events, preserved_events = self._tail_split(session.session_id, entry, None)
         if not _has_summarizable_history(older_events):
             return CompactionResult(compacted=False, method="noop")
 

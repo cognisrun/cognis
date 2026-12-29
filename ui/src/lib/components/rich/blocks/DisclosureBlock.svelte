@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import { renderInlineMarkdown, renderInlineMarkdownNoLinks } from '$lib/markdown';
   import {
     blockChildren,
@@ -22,7 +23,6 @@
   export let mediaUrlFor: RichMediaUrlFor = () => '';
 
   const viewer = getRichViewerContext();
-  $: cs = viewer?.language() === 'cs';
   const prefix = allocateRichInstanceNamespace('');
   $: identity = richIdentity(block)?.block_id ?? String(block.id ?? prefix);
   let selected = '';
@@ -61,7 +61,6 @@
       <summary>
         <svg class="disclosure-chevron" viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="m7 4 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" /></svg>
         <span class="disclosure-label">{@html renderInlineMarkdownNoLinks(blockTitle(child) || 'Details')}</span>
-        <span class="disclosure-state" aria-hidden="true"><span class="when-closed">{cs ? 'Sbaleno' : 'Collapsed'}</span><span class="when-open">{cs ? 'Rozbaleno' : 'Expanded'}</span></span>
         {#if blockText(child, 'summary') || blockText(child, 'dek')}<small>{@html renderInlineMarkdownNoLinks(blockText(child, 'summary') || blockText(child, 'dek'))}</small>{/if}
       </summary>
       {@render panel(child)}
@@ -90,7 +89,7 @@
             href={safeUrl(child.url ?? child.href)}
             target="_blank"
             rel="noopener noreferrer"
-          >Open source</a>
+          >Open source<ExternalLinkMark href={safeUrl(child.url ?? child.href)} /></a>
         {/if}
         <RichBlockList blocks={blockChildren(child)} {sources} {mediaUrlFor} />
       </div>
@@ -105,13 +104,9 @@
     .print-tab-title { display: block; }
     .rich-disclosure-group :global([role="tablist"]) { display: none; }
   }
-  summary { grid-template-columns: auto minmax(0, 1fr) auto; column-gap: .5rem; }
+  summary { grid-template-columns: auto minmax(0, 1fr); column-gap: .5rem; }
   summary::-webkit-details-marker { display: none; }
   summary small { grid-column: 2 / -1; }
   summary:focus-visible { outline: 2px solid var(--rich-accent); outline-offset: 4px; }
-  .disclosure-state { color: var(--rich-muted); font-size: var(--rich-fs-xs); font-weight: normal; }
-  .when-open { display: none; }
-  details[open] > summary > .disclosure-state > .when-open { display: inline; }
-  details[open] > summary > .disclosure-state > .when-closed { display: none; }
   details[open] > summary > .disclosure-chevron { transform: rotate(90deg); }
 </style>

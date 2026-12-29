@@ -1,6 +1,7 @@
 <script lang="ts">
   // Rows written by other sources (an app's feeds): Markdown through the sanitizing renderer, links only http(s).
   // Lazy so the critical path carries none of it.
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import { safeUrl } from '$lib/rich-deliverable';
   import { renderInlineMarkdownNoLinks, renderMarkdown } from '$lib/markdown';
 
@@ -17,7 +18,7 @@
         {@const href = typeof item.url === 'string' ? safeUrl(item.url) : ''}
         <article>
           {#if item.item}
-            {#if href}<a class="feed-title" {href} target="_blank" rel="noopener noreferrer">{@html renderInlineMarkdownNoLinks(String(item.item))}</a>
+            {#if href}<a class="feed-title" {href} target="_blank" rel="noopener noreferrer">{@html renderInlineMarkdownNoLinks(String(item.item))}<ExternalLinkMark {href} /></a>
             {:else}<strong class="feed-title">{@html renderInlineMarkdownNoLinks(String(item.item))}</strong>{/if}
           {/if}
           {#if item.body_md}<div class="feed-body">{@html renderMarkdown(String(item.body_md))}</div>{/if}

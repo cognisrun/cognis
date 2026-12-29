@@ -15,6 +15,7 @@ import type {
 import type { AgentHook, HookAssignment, HookDefinition, HookRun } from '$lib/hooks';
 import { documentCoordination, isCancellation, StaleDocumentError } from '$lib/document-coordination';
 import { hostAllowsObservation } from '$lib/native/host';
+import { recordConversationRead } from '$lib/dashboard/conversation-read';
 import type { InferenceRoute, InferenceRouteConfig, InferenceRouteScope } from '$lib/inference-routes';
 import { reportError } from '$lib/errors';
 import { fetchWithTimeout, withRequestDeadline, readJsonWithSignal, cancelResponseOnAbort, isFetchTimeoutError, isReplayableBody } from '$lib/api/fetch';
@@ -26,6 +27,7 @@ import type {
   InboxPage,
   PackageConfigurationDetail,
   PackageConfigurationSummary,
+  ShareTarget,
   PackageDetail,
   PackageMakeAppPreview,
   PackageMakeAppRequest,
@@ -55,6 +57,8 @@ import type {
   WorkItemActionInput,
   WorkItemList,
   WorkItemQuery,
+  StartWorkRequest,
+  StartWorkResponse,
   DashboardIssuesResponse,
   ProviderMonitor,
   MemoryBackendDescriptor,
@@ -66,6 +70,15 @@ import type {
   ChannelAccountStatus,
     ChannelContact,
     CredentialMetadata,
+    CredentialLinkCreatePayload,
+  CredentialStoreConnection,
+    CredentialStoreCreatePayload,
+    CredentialStoreOperator,
+    CredentialStoreItems,
+  CredentialStoreServerInfo,
+    CredentialStoreTestDraftPayload,
+    CredentialStoreTestResult,
+    CredentialStoreUpdatePayload,
     CredentialUpsertPayload,
     ChannelMeta,
   ApiErrorResponse,
@@ -208,6 +221,7 @@ import type {
   UserCreatePayload,
   UserDetail,
   UserPreferences,
+  DockOpenItemsResponse,
   UserSummary,
   UserUpdatePayload,
   VapidPublicKeyResponse,
@@ -246,6 +260,33 @@ type RequestOptions = RequestInit & {
 
 const UI_LOAD_REQUEST_TIMEOUT_MS = 30_000;
 const DISABLE_API_REQUEST_TIMEOUT_MS = 0;
+/** A rate-limited read is sent again this many times before its 429 reaches the caller. */
+const RATE_LIMITED_READ_RETRIES = 3;
+const RATE_LIMITED_READ_MAX_WAIT_MS = 10_000;
+
+function retryAfterMs(response: Response): number | null {
+  const header = response.headers.get('Retry-After');
+  if (!header) return null;
+  const seconds = Number(header);
+  const delay = Number.isFinite(seconds) ? seconds * 1_000 : Date.parse(header) - Date.now();
+  return Number.isFinite(delay) ? Math.max(0, delay) : null;
+}
+
+/** Server's Retry-After (or 1 s, 2 s, 4 s) plus up to 50 % jitter, so parallel readers do not return together. */
+function rateLimitedReadDelayMs(response: Response, attempt: number): number {
+  const base = Math.min(retryAfterMs(response) ?? 1_000 * 2 ** (attempt - 1), RATE_LIMITED_READ_MAX_WAIT_MS);
+  return base + Math.random() * Math.max(base, 250) * 0.5;
+}
+
+function delayUnlessAborted(milliseconds: number, signal?: AbortSignal | null): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const done = () => { signal?.removeEventListener('abort', abort); resolve(); };
+    const timer = setTimeout(done, milliseconds);
+    const abort = () => { clearTimeout(timer); reject(signal!.reason); };
+    signal?.addEventListener('abort', abort, { once: true });
+  });
+}
 
 async function readError(response: Response, signal?: AbortSignal | null): Promise<ApiError> {
   let payload: ApiErrorResponse | null = null;
@@ -386,6 +427,18 @@ async function requestWithinDeadline<T>(
 
   let response = await send();
 
+  // The gateway answers a burst with 429 before the application sees it; a read is safe to send again.
+  const method = (rest.method ?? 'GET').toUpperCase();
+  for (
+    let attempt = 1;
+    response.status === 429 && (method === 'GET' || method === 'HEAD') && attempt <= RATE_LIMITED_READ_RETRIES;
+    attempt++
+  ) {
+    void response.body?.cancel().catch(() => {});
+    await delayUnlessAborted(rateLimitedReadDelayMs(response, attempt), signal);
+    response = await send();
+  }
+
   if (response.status === 401 && requiresAuth) {
     onUnauthorized();
     void response.body?.cancel().catch(() => {});
@@ -416,13 +469,8 @@ async function requestWithinDeadline<T>(
     const error = await readError(response, signal);
     await lease?.validate();
     signal?.throwIfAborted();
-    const retryAfter = response.headers.get('Retry-After');
-    if (retryAfter) {
-      const seconds = Number(retryAfter);
-      const delay = Number.isFinite(seconds)
-        ? seconds * 1_000 : Date.parse(retryAfter) - Date.now();
-      if (Number.isFinite(delay)) error.retryAfterMs = Math.max(0, delay);
-    }
+    const retryAfter = retryAfterMs(response);
+    if (retryAfter !== null) error.retryAfterMs = retryAfter;
     throw error;
   }
 
@@ -1153,17 +1201,20 @@ export const api = {
       });
     },
 
-    markRead(conversationId: string): Promise<{ ok: boolean }> {
-      if (!hostAllowsObservation()) return Promise.resolve({ ok: false });
-      return request<{ ok: boolean }>(`/api/v1/conversations/${conversationId}/read`, {
+    async markRead(conversationId: string): Promise<{ ok: boolean; last_read_at?: string | null }> {
+      if (!hostAllowsObservation()) return { ok: false };
+      const read = await request<{ ok: boolean; last_read_at?: string | null }>(`/api/v1/conversations/${conversationId}/read`, {
         method: 'POST'
       });
+      // The stored time covers messages this page had not heard of when it asked.
+      recordConversationRead(conversationId, read.last_read_at);
+      return read;
     },
 
     managedAction(
       conversationId: string,
       action: 'send' | 'wait' | 'interrupt' | 'stop' | 'retry' | 'fork' | 'close' | 'take-control',
-      payload: { message?: string | null; reason?: string | null; instruction?: string | null; wait?: boolean } = {}
+      payload: { message?: string | null; reason?: string | null; instruction?: string | null; wait?: boolean; only_when_idle?: boolean } = {}
     ): Promise<ManagedConversationActionResponse> {
       return request<ManagedConversationActionResponse>(`/api/v1/conversations/${conversationId}/managed/${action}`, {
         method: 'POST',
@@ -2693,6 +2744,20 @@ export const api = {
       });
     },
 
+    /** The items open in a dock scope (the main dashboard, or a project's), the same on all the person's devices. */
+    dockOpenItems(projectId: string | null): Promise<DockOpenItemsResponse> {
+      const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+      return request<DockOpenItemsResponse>(`/api/v1/user-preferences/dock-open-items${query}`);
+    },
+
+    /** Opens, touches or closes one item in a dock scope on every device; the response is the scope's list after it. */
+    dockOpenItem(payload: { action: 'open' | 'touch' | 'close'; item: string; project_id?: string | null }): Promise<DockOpenItemsResponse> {
+      return request<DockOpenItemsResponse>('/api/v1/user-preferences/dock-open-items', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+    },
+
     /** Keeps an agent, app, project or chat in the dashboard dock, or stops keeping it; a whole-preferences save never changes the pins. */
     dockPin(payload: { action: 'pin' | 'unpin'; item: string; position?: number }): Promise<UserPreferences> {
       return request<UserPreferences>('/api/v1/user-preferences/dock-pins', {
@@ -3080,6 +3145,14 @@ export const api = {
       });
     },
 
+    /** The credential that stands for a vault item, made on the first request for it. */
+    link(payload: CredentialLinkCreatePayload): Promise<CredentialMetadata> {
+      return request<CredentialMetadata>('/api/v1/credentials/link', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+    },
+
     revoke(credentialId: string): Promise<{ ok: boolean }> {
       return request<{ ok: boolean }>(`/api/v1/credentials/${encodeURIComponent(credentialId)}/revoke`, {
         method: 'POST'
@@ -3090,6 +3163,85 @@ export const api = {
       return request<{ ok: boolean }>(`/api/v1/credentials/${encodeURIComponent(credentialId)}`, {
         method: 'DELETE'
       });
+    }
+  },
+
+  credentialStores: {
+    list(): Promise<CredentialStoreConnection[]> {
+      return request<CredentialStoreConnection[]>('/api/v1/credential-stores');
+    },
+
+    get(connectionId: string): Promise<CredentialStoreConnection> {
+      return request<CredentialStoreConnection>(`/api/v1/credential-stores/${encodeURIComponent(connectionId)}`);
+    },
+
+    /** Items by name, at most 200; `query` narrows them on the server. */
+    items(connectionId: string, query = ''): Promise<CredentialStoreItems> {
+      return request<CredentialStoreItems>(
+        `/api/v1/credential-stores/${encodeURIComponent(connectionId)}/items${encodeQuery({ query: query || undefined })}`
+      );
+    },
+
+    servers(): Promise<CredentialStoreServerInfo[]> {
+      return request<CredentialStoreServerInfo[]>('/api/v1/credential-stores/servers');
+    },
+
+    create(payload: CredentialStoreCreatePayload): Promise<CredentialStoreConnection> {
+      return request<CredentialStoreConnection>('/api/v1/credential-stores', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+    },
+
+    update(connectionId: string, payload: CredentialStoreUpdatePayload): Promise<CredentialStoreConnection> {
+      return request<CredentialStoreConnection>(`/api/v1/credential-stores/${encodeURIComponent(connectionId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload)
+      });
+    },
+
+    setEnabled(connectionId: string, enabled: boolean): Promise<CredentialStoreConnection> {
+      return request<CredentialStoreConnection>(`/api/v1/credential-stores/${encodeURIComponent(connectionId)}/enabled`, {
+        method: 'POST',
+        body: JSON.stringify({ enabled })
+      });
+    },
+
+    /** With linked credentials the server refuses unless `removeLinks` deletes them too. */
+    remove(connectionId: string, removeLinks = false): Promise<{ ok: boolean }> {
+      return request<{ ok: boolean }>(
+        `/api/v1/credential-stores/${encodeURIComponent(connectionId)}${encodeQuery({ remove_links: removeLinks ? true : undefined })}`,
+        { method: 'DELETE' }
+      );
+    },
+
+    testDraft(payload: CredentialStoreTestDraftPayload): Promise<CredentialStoreTestResult> {
+      return request<CredentialStoreTestResult>('/api/v1/credential-stores/test', {
+        method: 'POST',
+        readOnly: true,
+        body: JSON.stringify(payload)
+      });
+    },
+
+    test(connectionId: string): Promise<CredentialStoreTestResult> {
+      return request<CredentialStoreTestResult>(`/api/v1/credential-stores/${encodeURIComponent(connectionId)}/test`, {
+        method: 'POST',
+        readOnly: true
+      });
+    },
+
+    setOperator(connectionId: string, agentId: string): Promise<CredentialStoreOperator[]> {
+      return request<CredentialStoreOperator[]>(
+        `/api/v1/credential-stores/${encodeURIComponent(connectionId)}/operators/${encodeURIComponent(agentId)}`,
+        { method: 'PUT', body: JSON.stringify({ mode: 'read' }) }
+      );
+    },
+
+    removeOperator(connectionId: string, agentId: string): Promise<CredentialStoreOperator[]> {
+      return request<CredentialStoreOperator[]>(
+        `/api/v1/credential-stores/${encodeURIComponent(connectionId)}/operators/${encodeURIComponent(agentId)}`,
+        { method: 'DELETE' }
+      );
     }
   },
 
@@ -3138,7 +3290,7 @@ export const api = {
       return request<Notification>(`/api/v1/notifications/${encodeURIComponent(notificationId)}`);
     },
 
-    resolve(notificationId: string, payload: { decision: string; note?: string; response?: string; feedback?: string; response_payload?: Record<string, unknown>; credential?: CredentialUpsertPayload }): Promise<{ ok: boolean; notification_id: string; decision: string }> {
+    resolve(notificationId: string, payload: { decision: string; note?: string; response?: string; feedback?: string; response_payload?: Record<string, unknown>; credential?: CredentialUpsertPayload; draft_text?: string; draft_sha256?: string }): Promise<{ ok: boolean; notification_id: string; decision: string }> {
       return request<{ ok: boolean; notification_id: string; decision: string }>(`/api/v1/notifications/${notificationId}/resolve`, {
         method: 'POST',
         body: JSON.stringify(payload)
@@ -3185,7 +3337,18 @@ export const api = {
     get(itemId: string): Promise<WorkItem> {
       return request<WorkItem>(`/api/v1/work-items/${encodeURIComponent(itemId)}`);
     },
-    act(itemId: string, action: Exclude<WorkItemAction, 'open' | 'send'>, input: WorkItemActionInput = {}): Promise<WorkItem> {
+    start(deliverableId: string, body: StartWorkRequest): Promise<StartWorkResponse> {
+      return request<StartWorkResponse>(`/api/v1/deliverables/${encodeURIComponent(deliverableId)}/work`, {
+        method: 'POST', body: JSON.stringify(body),
+      });
+    },
+    /** The owner's message to work started from a document; 202 with the item. */
+    send(itemId: string, text: string, idempotencyKey: string): Promise<WorkItem> {
+      return request<WorkItem>(`/api/v1/work-items/${encodeURIComponent(itemId)}/send`, {
+        method: 'POST', body: JSON.stringify({ text, idempotency_key: idempotencyKey }),
+      });
+    },
+    act(itemId: string, action: Exclude<WorkItemAction, 'open' | 'send' | 'continue'>, input: WorkItemActionInput = {}): Promise<WorkItem> {
       return request<WorkItem>(`/api/v1/work-items/${encodeURIComponent(itemId)}/${action}`, {
         method: 'POST', body: JSON.stringify(input),
       });
@@ -3240,6 +3403,11 @@ export const api = {
       return request<PackageConfigurationSummary[]>(
         `/api/v1/package-configurations${encodeQuery({ project_id: projectId })}`, { coalesceMetadata: true },
       );
+    },
+
+    /** The caller's apps that take shared content through an intake action, most recently opened first. */
+    shareTargets(): Promise<ShareTarget[]> {
+      return request<ShareTarget[]>('/api/v1/package-share-targets');
     },
 
     configuration(configurationId: string): Promise<PackageConfigurationDetail> {

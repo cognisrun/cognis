@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
+  import { goto } from '$app/navigation';
   import { api } from '$lib/api/client';
   import Badge from '$lib/components/ui/Badge.svelte';
   import Button from '$lib/components/ui/Button.svelte';
@@ -7,6 +8,7 @@
   import StatusBadge from '$lib/components/ui/StatusBadge.svelte';
   import { libraryHref } from '$lib/library';
   import { kindLabel, managedByText, planFailure, resourceHref, resourceTitle, safeText } from '$lib/packages';
+  import { documentLink } from '$lib/share-links';
   import { packageStatusPresentation } from '$lib/status';
   import { appUpdateVersion } from '$lib/store-lifecycle';
   import { auth } from '$lib/stores/auth';
@@ -137,8 +139,23 @@
       if (mine === generation) checking = false;
     }
   }
-  onMount(() => {
-    const approve = new URLSearchParams(location.search).get('approve') === '1';
+  let left = false;
+  onDestroy(() => { left = true; });
+  /** A link that names a button (its failed action's notification) goes on to the app's document, where the button is. */
+  async function openButton(action: string): Promise<boolean> {
+    // A failed read is reported by the page's own load.
+    const entry = (await api.packages.configuration(configurationId).catch(() => null))?.entry;
+    // The person left while the app was read: nothing may move them again.
+    if (left) return true;
+    if (!entry) return false;
+    await goto(`${documentLink(entry.id)}?action=${encodeURIComponent(action)}`, { replaceState: true });
+    return true;
+  }
+  onMount(async () => {
+    const params = new URLSearchParams(location.search);
+    const approve = params.get('approve') === '1';
+    const action = params.get('action');
+    if (action && await openButton(action)) return;
     void load().then(() => {
       if (approve && canChange && configuration?.needs_owner_approval) flow = 'approve';
     });

@@ -1,4 +1,5 @@
 import type {
+  Agent,
   ChatMode,
   ChatModeSource,
   Conversation,
@@ -13,6 +14,7 @@ import type {
 } from '$lib/types/api';
 import { isAuthChallengeToolCall } from '$lib/chat-v2/selectors';
 import { appContactBindingId } from '$lib/app-contacts';
+import { withKnownRead } from '$lib/dashboard/conversation-read';
 import type { ChatV2ClientState } from '$lib/chat-v2/sync-engine';
 import type { ChatSnapshot, TimelineScope, ToolCallTimelineItem } from '$lib/chat-v2/types';
 
@@ -48,6 +50,46 @@ export function canShowConversationLifecycleActions(
     && !taskControlMode
     && !agentDirectConversation
   );
+}
+
+/** The agent of a chat while the agent list has not loaded or does not have it, as the chat itself names it. */
+export function fallbackAgentForConversation(conversation: Conversation): Agent {
+  const agentId = conversation.agent_id || 'agent';
+  return {
+    agent_id: agentId,
+    owner_email: conversation.user_email,
+    name: agentId,
+    display_name: conversation.agent_display_name || agentId,
+    description: null,
+    system_prompt: null,
+    personality: null,
+    skills: null,
+    tools: null,
+    permissions: null,
+    llm_config: null,
+    execution: null,
+    personality_synced: false,
+    personality_sync_error: null,
+    personality_sync_checked_at: null,
+    avatar_url: conversation.agent_avatar_url ?? null,
+    avatar_image_id: null,
+    agent_type: 'primary',
+    is_system: false,
+    hidden: false,
+    editable_fields: [],
+    has_overrides: false,
+    disabled: false,
+    disableable: false,
+    sync_metadata: null,
+    is_shared_with_me: false,
+    shared_by_email: null,
+    granted_permission: null,
+    executor_scope: null,
+    is_readonly_for_caller: false,
+    status: 'active',
+    created_at: null,
+    updated_at: null,
+  };
 }
 
 export type ConversationStatusFilter = 'active' | 'starred' | 'archived' | 'all';
@@ -650,14 +692,14 @@ export function mergeConversationRowPatch<T extends Conversation>(
   } else if (typeof patch.has_unread === 'boolean') {
     merged.has_unread = patch.has_unread;
   }
-  return merged;
+  return withKnownRead(merged);
 }
 
 export function mergeConversationPreservingActivity(
   existing: Conversation | null | undefined,
   incoming: Conversation,
 ): Conversation {
-  if (!existing) return incoming;
+  if (!existing) return withKnownRead(incoming);
   const incomingIsOlder = timestampValue(incoming.updated_at) < timestampValue(existing.updated_at);
   // A sidebar request can finish after a newer socket event. Preserve the
   // volatile runtime projection from that newer event instead of letting the
@@ -684,7 +726,7 @@ export function mergeAuthoritativeSidebarConversation(
   existing: Conversation | null | undefined,
   incoming: Conversation,
 ): Conversation {
-  if (!existing) return incoming;
+  if (!existing) return withKnownRead(incoming);
   const merged = mergeConversationPreservingActivity(existing, incoming);
   return {
     ...merged,

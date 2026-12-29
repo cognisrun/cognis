@@ -48,7 +48,9 @@ def _all_native_tools() -> list[ToolDefinition]:
         ARTIFACT_PUBLISH_TOOL,
         DOCUMENT_GENERATE_TOOL,
         *office_tool_definitions(),
-        *web_tool_definitions(["direct", "tavily", "browser", "brave", "searxng"]),
+        *web_tool_definitions(
+            ["browser", "searxng", "brave", "tavily", "direct"], ["direct", "browser", "tavily"]
+        ),
     ]
 
 

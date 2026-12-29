@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.4.8] - 2026-12-27
+
+### Changed
+
+- New Store pictures that show the app as it looks now.
+
+## [0.4.7] - 2026-12-27
+
+What the news covers now comes only from your setup: topics, RSS feeds, exclusions, story limit, language and time zone. Earlier versions also asked for Czech and world news and named a few outlets. If you relied on that, name those topics in the news topics and add the feeds of the outlets you want; topics and feeds you already set keep working. The topics field takes up to 300 characters.
+
+Exchange rates work for any two currencies, such as EUR/USD or AUD/NZD. A pair without a quote is named in the run's evidence.
+
+A feed with only morning sections publishes a morning edition; before, the run failed at its last step. A story from your RSS feeds is no longer dropped when its page shows no date.
+
+## [0.4.6] - 2026-12-25
+
+An evening summary that mentions a date such as "3. 1." or an abbreviation no longer stops the evening edition. My Day no longer counts sentences by their periods; it checks that the summary is plain text of up to 500 characters.
+
+## [0.4.5] - 2026-12-24
+
+A calendar entry that spans several days, such as a holiday that started yesterday, no longer stops the edition. It shows as all day on each day it still covers.
+
+## [0.4.4] - 2026-12-21
+
+The short morning and evening message now links to My Day as a tappable app link instead of a bare path. In chat it shows as an app chip; on a messaging channel it becomes the full address.
+
 ## [0.4.3] - 2026-12-18
 
 My Day tells the dashboard what your day looks like. Each published edition sets one short line, such as "Evening · tomorrow 07:00 parcel" or "Morning · 3 on you · 15:15 appointment", which the dashboard shows under the app and in the greeting.

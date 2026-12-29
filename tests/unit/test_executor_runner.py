@@ -842,6 +842,59 @@ async def test_handle_configure_filters_tools() -> None:
 
 
 @pytest.mark.asyncio
+async def test_handle_configure_accepts_an_empty_web_search_order() -> None:
+    runner = ExecutorRunner(ExecutorConfig(executor_id="remote", controller_token="t"))
+    ws = DummyWebSocket()
+
+    await runner._handle_configure(
+        ws,
+        "cfg-empty-web",
+        {
+            "enabled_tools": [],
+            "enabled_tool_groups": [],
+            "config": {},
+            "web_config": {
+                "web_search_backends": [],
+                "web_fetch_backends": ["direct"],
+                "web_search_backend": "direct",
+            },
+        },
+    )
+
+    assert "error" not in ws.sent[-1]
+    assert runner._configured is True
+    assert runner._runtime_metadata["web_search_backends"] == []
+
+
+@pytest.mark.asyncio
+async def test_handle_configure_keeps_browser_search_knobs() -> None:
+    runner = ExecutorRunner(ExecutorConfig(executor_id="remote", controller_token="t"))
+    ws = DummyWebSocket()
+    knobs = {
+        "web_browser_search_engines": ["brave"],
+        "web_browser_search_parallel": 1,
+        "web_browser_human_timing": "off",
+        "web_fetch_primary_budget_ratio": 0.5,
+    }
+
+    await runner._handle_configure(
+        ws,
+        "cfg-web-knobs",
+        {
+            "enabled_tools": [],
+            "enabled_tool_groups": [],
+            "config": {},
+            "web_config": {"web_fetch_backends": ["direct"], **knobs},
+        },
+    )
+
+    assert "error" not in ws.sent[-1]
+    assert {key: runner._runtime_metadata[key] for key in knobs} == knobs
+    # An older controller sends no knobs; the executor then uses its own defaults.
+    assert "web_browser_search_max_sessions_per_user" not in runner._runtime_metadata
+
+
+@pytest.mark.asyncio
 async def test_handle_configure_preserves_platform_and_resource_snapshot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

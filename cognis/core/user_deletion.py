@@ -81,6 +81,9 @@ OWNER_COLUMNS_WITHOUT_FK: frozenset[tuple[str, str]] = frozenset(
         ("content_references", "target_owner"),
         ("content_trash", "owner_email"),
         ("conversation_drivers", "owner_email"),
+        # Only the connection owner names operators (their own agents); the rows also
+        # go with the person's connection and agents by foreign key.
+        ("credential_store_operators", "created_by"),
         ("deliverables", "owner_email"),
         ("document_drafts", "owner_email"),
         ("document_favorites", "user_email"),
@@ -110,6 +113,7 @@ OWNER_COLUMNS_WITHOUT_FK: frozenset[tuple[str, str]] = frozenset(
         ("package_claims", "owner_email"),
         ("package_configurations", "owner_email"),
         ("package_plans", "owner_email"),
+        ("rich_work_starts", "owner_email"),
         ("secrets", "user_email"),
         ("sessions", "user_email"),
         ("signal_destination_policies", "user_email"),

@@ -63,7 +63,7 @@ it('switches real shared controls between light, dark and system without account
   render(ThemePreview);
   const appearance = screen.getByRole('combobox', { name: 'Appearance' });
   await waitFor(() => expect(screen.getByTestId('theme-preview')).toHaveAttribute('data-theme', 'light'));
-  expect(screen.getByRole('button', { name: 'Approve' })).toHaveClass('bg-accent', 'text-on-accent');
+  expect(screen.getByRole('button', { name: 'Approve' })).toHaveClass('button-style', 'button-filled');
   await fireEvent.change(appearance, { target: { value: 'dark' } });
   expectProjection('porcelain', 'dark', '#1c2220');
   await fireEvent.change(appearance, { target: { value: 'light' } });

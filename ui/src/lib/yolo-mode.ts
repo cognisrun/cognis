@@ -5,7 +5,7 @@ export function conversationYoloEnabled(
   conversation: Conversation | null,
   agent: Agent | null
 ): boolean {
-  if (!conversation || agent?.capabilities?.guardrails_backend === 'none') return false;
+  if (!conversation) return false;
   return conversation.context?.platform_data?.maximum_outcome_override === 'approve'
     || agent?.capabilities?.maximum_outcome === 'approve';
 }

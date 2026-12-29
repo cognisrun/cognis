@@ -264,15 +264,11 @@ describe('ChatSurface window', () => {
   }
 
   it('toggles a header-controlled desktop inspector without remounting chat', async () => {
-    const first = render(ChatSurface, { variant: 'window',
-      conversationId: 'conversation-one',
-      inspectorControlInHeader: true,
-    });
+    const first = render(ChatSurface, { variant: 'window', conversationId: 'conversation-one' });
 
     const firstDraft = screen.getByTestId('compact-chat-draft-conversation-one');
     await fireEvent.input(firstDraft, { target: { value: 'preserved draft' } });
 
-    expect(screen.queryByTestId('conversation-mobile-inspector-control')).not.toBeInTheDocument();
     await first.component.toggleInspector(false);
 
     expect(screen.queryByTestId('dashboard-conversation-inspector-conversation-one-desktop')).not.toBeInTheDocument();
@@ -292,7 +288,7 @@ describe('ChatSurface window', () => {
 
   it('shows the root context usage from the displayed timeline without a session snapshot', async () => {
     const view = render(ChatSurface, { variant: 'window',
-      conversationId: 'conversation-one', inspectorControlInHeader: true,
+      conversationId: 'conversation-one',
     });
     await view.component.toggleInspector(true);
     await fireEvent.click(screen.getByRole('button', { name: 'Runtime context' }));
@@ -311,7 +307,7 @@ describe('ChatSurface window', () => {
 
   it('falls back to the session diagnostics when the timeline fails or drops its measurement', async () => {
     const view = render(ChatSurface, { variant: 'window',
-      conversationId: 'conversation-one', inspectorControlInHeader: true,
+      conversationId: 'conversation-one',
     });
     await view.component.toggleInspector(true);
     await fireEvent.click(screen.getByRole('button', { name: 'Runtime context' }));
@@ -326,7 +322,7 @@ describe('ChatSurface window', () => {
 
   it('does not show usage measured for another session as the displayed one', async () => {
     const view = render(ChatSurface, { variant: 'window',
-      conversationId: 'conversation-one', inspectorControlInHeader: true,
+      conversationId: 'conversation-one',
     });
     await view.component.toggleInspector(true);
     await fireEvent.click(screen.getByRole('button', { name: 'Runtime context for another session' }));
@@ -356,9 +352,6 @@ describe('ChatSurface window', () => {
     await waitFor(() => {
       expect(screen.queryByTestId('dashboard-conversation-inspector-conversation-mobile-mobile')).not.toBeInTheDocument();
     });
-    expect(document.activeElement).toBe(
-      screen.getByTestId('dashboard-conversation-inspector-conversation-mobile-mobile-toggle'),
-    );
 
     await view.component.toggleInspector(true);
 

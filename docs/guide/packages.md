@@ -1,15 +1,20 @@
 # Packages and apps
 
-**My Day** and **Journal** come with Cognis.
+A package is an app in installable form. It can also bring only skills. [How Cognis apps
+work](how-apps-work.md) explains what is inside one; this page is about finding,
+setting up, updating, sharing and removing them.
+
+Three apps come with Cognis:
+
+| App | What it does |
+| --- | --- |
+| [Work board](work-board.md) | One board for work that arrives in many places: what is yours now, what waits, and what agents do for you |
+| [Journal](journal.md) | Promises, reminders, decisions and things you wait for, handled when they are due |
+| [My Day](my-day.md) | A morning edition and an evening recap about your own day |
+
 When Cognis includes a newer version than your saved setup, choose **Update**
 in Apps or the Store. Your settings carry over. If the plan has warnings,
 review them before confirming.
-
-**My Day:** A morning edition and an evening recap your agent writes for you,
-with your agenda, news picked for your interests and live Journal tasks.
-In Journal, filter lists by kind or open the Garden to see flowers and weeds.
-
-![Journal Garden with sample data](../assets/screenshots/journal.webp)
 
 In the [Store](https://store.cognis.run), try **Coffee brewer**.
 Pick a method and a recipe, then brew with a step-by-step timer.
@@ -40,6 +45,10 @@ one.
 Apps lists your setups as tiles; one that needs attention comes first and shows
 a health dot. To change a setup, open its app, change the settings and apply
 the new plan.
+Some apps let you pick a **Profile** next to an agent, so routine work of the app
+can run with a cheaper one. Left empty, the agent's own setting applies. Changing it
+keeps the app's schedules and their state. The app's settings are the only place for
+it: a schedule an app owns cannot be edited on its own.
 **Remove** deletes the schedules and workflows the setup owns and the access it
 added. Data and documents stay in your Library, unless you tick **Also delete
 app data (moved to Trash)**: then the app's documents, data files and pictures,
@@ -240,8 +249,9 @@ document as its next revision, so its links, history and live data stay, and
 its diff shows exactly what changes. If the document was changed outside the
 app since the app last wrote it, the plan says so before you apply. Apps made
 before documents had templates get one first: a release whose template is the
-document as it is now plans no change to it. An app can't yet change a document
-that has a chat.
+document as it is now plans no change to it. A document of an app can declare a
+chat, but not one that may revise it (`allow_revisions`): only the app changes its
+document.
 
 ## When an apply fails
 
@@ -272,5 +282,7 @@ nothing runs in the background.
 | Schedule off | warning | A schedule the setup expects to run is turned off. Turn it on again with a new plan, or change the settings so the setup keeps it off. |
 | Run failed | error | The latest run of one of its schedules failed; open the task to see why. |
 | Run waiting | warning | The latest run waits for your answer or approval. |
+| Profile not available | warning | A profile chosen in the settings was deleted or turned off. The app goes on with the agent's own setting; choose another in the settings. |
+| Data out of date | warning | The app has not read one of its sources for too long. The issue names the source. |
 
 An agent you ask checks the issues and the tasks behind them before it answers.

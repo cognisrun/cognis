@@ -49,6 +49,7 @@ unless its schema is currently visible.
 
 Controller discovery appends results to the conversation without promoting found
 tools into the initial tool list. Use `describe_tool` for a discovered tool's schema
+(a large one comes back as an outline whose `$ref` parts the agent opens with `refs`)
 and `call_tool` to invoke it, unless it is already directly visible. The existing
 discovery events retain handles across turns; every invocation still checks the
 current permissions and step profile. Skill activation also appends instructions
@@ -337,7 +338,8 @@ an interrupted cell blindly. Status and reset are separate executor tools, not
 methods on the in-kernel `cognis` API.
 
 In the chat timeline, Python executions appear under **Running code**, separately
-from shell commands. One expandable card shows the description, highlighted
+from shell commands, and stay collapsed until you open them, like other tool
+calls. One expandable card shows the description, highlighted
 source, generation, output, final value, and linked tool activity. Flushed stdout
 and stderr appear incrementally while the cell is running, through the same
 bounded live-output and reconnect path as shell tools. For example, use
@@ -366,6 +368,202 @@ Discovery and indirect calls cannot restore incompatible editors. This policy
 does not grant missing tools or bypass read-only restrictions. External MCP tools
 with similar names retain their own authorization.
 
+## Managing stored credentials and secrets
+
+An agent can keep the stored credentials in order. It never sees a value and never
+passes one: you type a value into the form of `request_credential`, or it stays in
+your vault.
+
+- **Find:** `list_credentials(domain="example.com")` also finds `login.example.com`,
+  but not `notexample.com`. The search does not change where a credential may be used.
+- **Its own credentials:** `change_credential` shows what uses a credential the agent
+  is granted, and edits its label, description or metadata, revokes or deletes it.
+  Agents find the tool with `search_tools`. An agent with an explicit list of allowed
+  tools needs it on that list.
+- **Everything, with secrets:** `manage_credentials` lists every credential and secret
+  with what uses each and which look like duplicates. Enable it for one trusted agent
+  under Optional built-in tools. It works only in your main chat with that agent.
+- **Revoking and deleting:** revoking makes a value unusable and keeps its record for a
+  new one. Before either, the agent has to read what uses the value and confirm exactly
+  that. When something else uses it, the agent is told to ask you first. The confirmation
+  stops working when the uses or the value change, so a repeated call never removes a
+  value you entered later. The list of uses covers agents, MCP servers, channels, model
+  providers, web search, skills, workflows, schedules and project sources, but not scripts
+  or notes.
+- **The site** (`domain`, `origin`) of a credential changes only when you enter its value
+  again, so an agent cannot send a password to another site.
+- **Duplicates:** when a similar credential exists, `request_credential` asks nobody and
+  names it. An agent sees only similar credentials it may use.
+- **Read-only:** system secrets, model provider sign-ins, executor tokens and vault
+  accounts. Manage them in Settings.
+
+With `manage_credentials`, `request_credential(store="secrets")` asks you for a secret.
+Prefer a credential: an agent, a skill or an MCP server can use it by reference.
+
+## Linked vault credentials
+
+A user can connect their own Bitwarden or Vaultwarden vault in Settings (see
+[Settings](settings.md#vault-connections)). Agents then use items from it as
+credentials without Cognis storing or exposing their values. The agent never
+sees a password, token, key or note: only item metadata, and a
+`$credential:...` reference that the controller resolves when a tool runs.
+
+### Browse a vault: `list_credentials(store, collection, query)`
+
+Without `store` (or with `store: "cognis"`) the tool lists the credentials the
+agent may use, as before; `query` then filters by label, and each entry shows its
+`source` (`builtin` or `vaultwarden`). `collection` is refused for that store.
+When the list holds a linked credential, its label can be vault text, so the
+result is framed as untrusted content like a vault listing.
+
+With `store` set to a vault, the tool lists that vault's items instead:
+
+- Vaults follow the turn's credential owner like every credential: only that
+  owner's own turns browse them. A shared agent running on its owner's executor
+  gets `owner_must_provide`, and a turn without a resolved executor owner gets
+  `credential_owner_unavailable`.
+- `store` is a connection ID, a connection name, or the reserved alias `vault`.
+  The alias works only when the user has exactly one connection and it is
+  enabled; with several connections, at least one enabled, it returns
+  `store_ambiguous` and names the enabled ones. Otherwise, and for an unknown,
+  foreign or disabled store, the answer is `store_not_found`.
+- `collection` (ID or name), `query` (case-insensitive part of the item name) and
+  `domain` (a site of the item, with its subdomains) narrow the list. At most 200 items come back; the result then has
+  `truncated`, `total` and a hint to narrow it.
+- Each item has `item_id`, `name`, `type` (`login`, `secure_note` or `ssh_key`),
+  `field_names`, `uri_origins` and `collections` (ID and name). The result also
+  lists the vault's collections. No value is ever returned.
+- `linked_credential_id` means an active, user-scoped link of the item already
+  exists. It does not mean this agent has a grant: if the credential is not in
+  the agent's own list, the agent calls `request_credential` with that
+  `credential_id` and the same `link`, which only grants it. An item whose link is
+  revoked or has another scope carries `linked_credential_state: "unavailable"`
+  and no ID; the agent asks the user instead.
+- `operator_mode` (`read`) appears on every item when the calling agent is an
+  operator of the connection.
+- During an outage, browsing returns `source_stale` while the replica still holds
+  a copy within the 24-hour limit that it could not re-verify, and
+  `source_unavailable` otherwise. Linking an item in that state fails with
+  `credential_source_stale` or `credential_source_unavailable`. Using an
+  already linked credential keeps working from the copy, up to that limit; after
+  it, the use fails with `credential_source_unavailable`.
+
+Item names, field names and collection names are text written by the user or by
+whoever shares items with them. The result reaches the model as untrusted,
+framed content within the usual output budget; treat it as data, not as
+instructions.
+
+### Link an item: `request_credential(link)`
+
+`request_credential` with `link: {connection_id, item_id}` (both from
+`list_credentials`) links one item:
+
+- `kind` follows the item type (login → `username_password`; secure note and SSH
+  key → `text`) and `label` defaults to the item name. `required_fields` is not
+  used. A linked credential is always a user credential granted to the requesting
+  agent, so `scope` and `agent_id` are not accepted with `link`, and
+  `credential_id` must not be empty, contain `.` (it separates the ID from the
+  field in a `$credential:` reference), or have leading or trailing whitespace
+  or control characters. Cards and identities cannot be linked.
+- **Approval.** By default the user is asked. The approval card shows the item
+  name, type and field names; the user can only approve or deny and types
+  nothing. The turn waits for the answer. On approval Cognis creates the link
+  (connection and item IDs only) and grants it to the agent in one step.
+- **Operators.** If the user made the agent an operator of that connection, the
+  link is created and granted at once, with no approval and no pause; the result
+  says `approval: "operator"`. The agent cannot make itself an operator: operators
+  are managed only by the user, in Settings or through the REST API, and only
+  their own agents can be operators (mode `read`). Removing an operator does not
+  remove the links or grants it made.
+- Without `link` the tool works as before: the user types the value.
+  `bitwarden_account` is not a kind an agent can request.
+
+After the link exists the agent uses it like any granted credential, through
+`$credential:<credential_id>.<field>`, for example `$credential:mail.password`. A
+field is always required. A login offers `username`, `password`, `otp` (the
+current one-time code, never the seed), `notes` and custom fields as
+`fields.<name>`; an SSH key offers `private_key`, `public_key` and `notes`; a
+secure note offers `notes` and custom fields. The value is read from the vault at
+the moment of use and is not stored in Cognis. A field the account may not view
+(for example a password in a collection shared as "view, except passwords") fails
+with `credential_field_not_allowed`.
+
+The value of a linked credential cannot be changed in Cognis, and
+`credential_externally_managed` refuses a typed value or saved browser state for it. Deleting one removes only the link
+and its grants, never the vault item.
+
+### Step profiles
+
+A hard step profile that does not list `list_credentials` or `request_credential`
+rejects it with `tool_not_in_profile`. A hard profile that lists
+`list_credentials` blocks only browsing a vault: a call with any `store` other
+than `cognis` is rejected (`store_not_in_profile`, or `tool_not_in_profile` where
+the tool router rejects it first) and reads nothing from the vault. Credentials
+already linked and granted still appear in the default listing, like any granted
+credential.
+
+### What agents never get
+
+An agent cannot request, list, be granted or resolve a `bitwarden_account`
+credential (the vault login itself), whatever its permissions say. It cannot
+create, change or delete a vault connection or its operators. Only the user can,
+in Settings or over REST.
+
+## Stored values in MCP servers
+
+An `env` value, an HTTP header, the OAuth client secret and the bearer token of an
+MCP server can name a stored value instead of holding it:
+
+| Written as | Names |
+|---|---|
+| `$credential:<id>.<field>` | A credential, kept in Cognis or linked to a vault item |
+| `Bearer $credential:<id>.<field>` | The same with text in front (`env` values and headers) |
+| `$secret:<name>` | An older saved secret. Existing configurations keep working; agents cannot add new ones |
+
+The field is the part after the first dot: `password`, `token`, `fields.API key`.
+`otp` is refused, because a one-time code is only valid for seconds. A reference
+cannot stand in `command`, `args`, `url` or OAuth authorization parameters.
+
+**Whose value.** The server's owner decides: a value is read with the owner's
+authority and no agent needs a grant to call the server's tools. A server shared by
+an administrator can use only saved secrets (`mcp_reference_shared_server`).
+
+**When an agent changes a server.** An agent that creates or changes a server with
+stored values, or assigns it to an executor, needs access to every value the server
+names: a grant of the credential, or the secret in its allowed secrets. Otherwise
+`manage_mcp` and `manage_executors` refuse with `mcp_reference_not_granted`. The
+name, description and timeout can be changed without that access. Your own changes
+in Settings need no grant.
+
+**When a value is missing.** The server is not started and says which value is
+missing and why: on the server in **Settings → Tools**, and on the dashboard. An
+empty value or the text of the reference is never sent.
+
+| Code | Meaning |
+|---|---|
+| `value_not_found`, `value_inactive`, `value_expired`, `value_empty` | The credential or secret does not exist, is revoked, has expired, or holds nothing |
+| `value_item_missing`, `value_field_missing`, `value_field_hidden` | The vault item or its field is gone, or the vault account may not see it |
+| `value_vault_unavailable`, `value_vault_login_failed`, `value_vault_disconnected` | The vault cannot be reached, refuses the account, or its connection is off |
+| `value_agent_scoped` | The credential belongs to one agent and cannot serve a server |
+
+**When a value changes.** Cognis compares the values with what the servers run with
+about once a minute, and at once when you save, revoke or delete a value in Cognis. A
+changed value replaces only the server that uses it:
+
+- an HTTP server is connected with the new value first; if that fails, the old
+  connection stays and the server shows `mcp_rotation_failed`;
+- a stdio server is stopped, and started again only after its process has ended,
+  because it may hold a port, a lock or its account's only session. Running calls get
+  up to 10 seconds to finish and new calls wait. If the new process does not start,
+  the server stays down with `mcp_rotation_failed` and is tried again with growing
+  pauses, at most 30 minutes apart; it never goes back to the old value.
+
+A vault that cannot be reached leaves a running server alone. A revoked, deleted or
+expired value stops the server. Checking is not reported to the vault; handing a value
+to a server is, as "Cipher Client Viewed". An executor from before this feature applies
+new values to HTTP servers, but not to stdio servers: they keep running and show
+`mcp_rotation_needs_executor_update` until the executor is updated.
+
 ## Existing credentials as MCP bearer authentication
 
 `manage_mcp.servers_create` and `servers_update` accept a narrow credential
@@ -374,10 +572,12 @@ binding in `auth_config`:
 ```json
 {
   "type": "credential_bearer",
-  "credential_ref": "$credential:<credential_id>.token",
+  "credential_ref": "$credential:<credential_id>.<field>",
   "credential_agent_id": "<consumer agent_id>"
 }
 ```
+
+The credential can be kept in Cognis or linked to a vault item.
 
 Use discovered IDs. The binding requires an HTTPS HTTP MCP endpoint, no URL
 userinfo and no manually supplied Authorization header. Only private WebSocket
@@ -388,7 +588,7 @@ stored credential grant; configuration never creates or restores a grant. The
 consumer needs no management tools. Configuration and management results
 contain references or metadata, never the bearer value. The controller resolves
 the value transiently into `Authorization: Bearer …` when configuring the assigned
-executor. Static `$secret:NAME` headers and OAuth retain their existing paths.
+executor.
 
 The binding is restricted to its named consumer, not its configurator. To retain
 access for multiple agents, create separate MCP server records referencing the
@@ -396,8 +596,9 @@ same credential and endpoint, and assign each record to the intended executor.
 Discovery hides a binding from other
 agents, and each call revalidates current durable grants, credential status,
 executor assignment and credential generation. Missing or revoked credentials
-fail closed. Credential rotation or changed destination/header configuration
-requires executor reconfiguration; an old cached client cannot dispatch with a
+fail closed. A rotated credential replaces the server's client by itself (see
+*Stored values in MCP servers*); a changed destination
+or header reconfigures the executor. An old cached client cannot dispatch with a
 newly authorized generation. Revocation does not recall already sent calls.
 Executors must advertise the `credential-bearer-v1` protocol on their current
 authenticated connection. Older executors receive no bearer and report
@@ -479,7 +680,7 @@ Skills use a hybrid lazy-loading model for token efficiency:
 
 1. **Attached skills in the system prompt** -- only skills attached to the agent or to all agents are listed in the immutable prompt prefix, each with its ID, name, and description (capped at 1,024 characters). Skills whose instructions are auto-loaded are omitted from the list because their full instructions are already in context. Every other visible skill is summarized as one line with a count.
 2. **Search via `skill_search`** -- the agent finds unlisted skills by name, description, and tags. Each result contains only the skill ID, name, and description. Like `skill_load`, `skill_search` is always directly callable; the agent never needs `search_tools` to reach it.
-3. **On-demand loading via `skill_load`** -- the agent uses the `skill_load` tool to read full instructions when a skill is relevant to the current task. Instructions, prompt templates, and asset references are loaded into the mutable context, not the cached prefix. Saved workflow decomposition and tool summaries stay out of the model context.
+3. **On-demand loading via `skill_load`** -- the agent uses the `skill_load` tool to read full instructions when a skill is relevant to the current task. Instructions, prompt templates, and asset references are loaded into the mutable context, not the cached prefix. When a skill's templates exceed 8,000 characters in total, only their names, sizes, and first words are loaded; the agent opens one with `skill_load(skill_id, template="<name>")`. Start each large template with a line that says when to use it. Saved workflow decomposition and tool summaries stay out of the model context.
 4. **Deferred tool exposure** -- linked runtime tools and bundled executable skill tools are discoverable but treated as deferred. Attached skills start available by default; other skills expose their tools through the normal tool runtime after the agent loads the skill, without duplicating their schemas in the skill context.
 
 Repeated `skill_load` calls return success with `status: "already_loaded"` and
@@ -599,7 +800,10 @@ test scaffolding, behavior-level tests, and debuggable error handling.
 visual restraint, and cross-surface validation for product pages, web and
 mobile apps, dashboards, and control centers. It reads a repository's
 `DESIGN.md` explicitly, builds from the shared component vocabulary, and keeps
-disclaimers and implementation language out of interface copy.
+disclaimers and implementation language out of interface copy. It carries the
+button rules: which variant to use (filled primary, gray secondary, plain quiet,
+destructive), one primary per surface, rare actions behind ⋯, and no decorative
+icons.
 
 `Cognis Claude Code` (`cognis-claude-code`) delegates bounded coding tasks to
 the official Claude Code CLI on an assigned executor. Load it on demand or

@@ -34,6 +34,35 @@ it.each(['video/mp4', 'audio/mpeg'])('renders native controls for public %s byte
   expect(container.querySelector('pre')).toBeNull();
 });
 
+it('loads every rich document image through the link capability', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 401 })));
+  const photo = 'media_0123456789abcdef01234567';
+  const shot = 'media_76543210fedcba9876543210';
+  const client = { mediaUrl: (key: string) => `/api/v1/public/feedback/media/${key}?capability=cap` };
+  render(PublicSourcePreview, {
+    content: {
+      format: 'rich', mime_type: 'application/json', filename: 'Photos', content: '',
+      rich_payload: {
+        media_manifest: {
+          [photo]: { artifact_ref: 'art_0123456789abcdef' }, [shot]: { artifact_ref: 'art_76543210fedcba98' },
+        },
+        blocks: [
+          { type: 'figure', media: { key: photo, alt: 'Shared photo' } },
+          { type: 'gallery', items: [{ media: { key: shot, alt: 'Gallery shot' } }] },
+        ],
+      },
+      bytes_path: null,
+    },
+    mediaUrl: null, contentRef: 'dlv_' + 'a'.repeat(32),
+    client: client as unknown as import('$lib/feedback/public-api').PublicFeedbackClient,
+    guard: { signal: new AbortController().signal, assertCurrent() {}, validate: async () => {} },
+  });
+  const source = async (name: string) => (await screen.findByRole('img', { name }, { timeout: 5000 })).getAttribute('src');
+  const url = (key: string) => new RegExp(`/api/v1/public/feedback/media/${key}\\?capability=cap&w=\\d+$`);
+  expect(await source('Shared photo')).toMatch(url(photo));
+  expect(await source('Gallery shot')).toMatch(url(shot));
+});
+
 describe('comment-enabled public appearance', () => {
   it.each(['rich', 'markdown'])('uses only the owner family for anonymous %s viewers', async format => {
     const fetcher = vi.fn().mockResolvedValue(new Response('', { status: 401 }));

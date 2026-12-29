@@ -2,6 +2,7 @@
   import { getContext, onDestroy, setContext } from 'svelte';
   import { CHAT_FEEDBACK_OUTBOX } from '$lib/feedback/context';
   import { documentLink } from '$lib/share-links';
+  import { recordRecentItem } from '$lib/dashboard/recent-items';
   import FeedbackHost from '$lib/components/feedback/FeedbackHost.svelte';
   import DocumentCommentCount from './DocumentCommentCount.svelte';
   import ChatFeedbackIntent from '$lib/components/chat-v2/ChatFeedbackIntent.svelte';
@@ -25,6 +26,8 @@
   import AgentAvatar from './AgentAvatar.svelte';
   import { now as nowStore } from '$lib/stores/now';
   import { formatAbsoluteTime, formatCompactTime } from '$lib/time';
+  import { asyncBlockWaiter } from '$lib/chat-v2/row-heights';
+  import { estimateRichCardHeight } from '$lib/rich-card-height';
 
   import DocumentFavoriteButton from './DocumentFavoriteButton.svelte';
   import DeferredPrivateView from './ui/DeferredPrivateView.svelte';
@@ -56,6 +59,13 @@
   let revisionView: Deliverable | null = null;
   let revisionError: string | null = null;
   let viewerFullscreen = false;
+  // Opening the card's full view shows the document without a navigation: remember it. A card that the host
+  // already shows fullscreen (a window, the Library) is recorded by that host.
+  let fullViewSeen = false;
+  $: {
+    if (viewerFullscreen && !fullViewSeen && !fullscreenOnly && deliverable) recordRecentItem(documentLink(deliverable.deliverable_id));
+    fullViewSeen = viewerFullscreen;
+  }
   let fullscreenReturnFocus: HTMLElement | null = null;
   let revisionGeneration = 0;
   let deliverable: Deliverable | null = null;
@@ -66,6 +76,24 @@
   $: taskFreshnessCollapsed = !feedbackBusy && !revisionView && effectiveTaskFreshness !== null && effectiveTaskFreshness.state !== 'current';
   let loading = true;
   let error: string | null = null;
+  const waiter = asyncBlockWaiter();
+  $: waiter.waiting(loading && !deliverable);
+  // A chat card loading for the first time on this device reserves the height its revision's
+  // recorded layout predicts, so the transcript does not grow when the document arrives. A row
+  // that already settled at this width keeps that height instead.
+  $: reservedLayout = conversational && !collapsedByDefault && !displayOnly && loading && !deliverable
+    ? renderMetadataOf(item) : null;
+  function renderMetadataOf(value: typeof item): Record<string, unknown> | null {
+    return ('renderMetadata' in value ? value.renderMetadata : 'render_metadata' in value ? value.render_metadata : null) ?? null;
+  }
+  function reserveCardHeight(node: HTMLElement, metadata: Record<string, unknown> | null) {
+    const apply = (value: Record<string, unknown> | null) => {
+      const height = value && !waiter.rowRemembered() ? estimateRichCardHeight(value, node.clientWidth) : null;
+      node.style.minHeight = height ? `${height}px` : '';
+    };
+    apply(metadata);
+    return { update: apply, destroy: () => { node.style.minHeight = ''; } };
+  }
   let accessorConversationId = '';
   let loadGeneration = 0;
   // Timelines hand over a new item object on every update; only a different
@@ -284,7 +312,7 @@
     <button type="button" on:click={onClose}>Close document</button>
   </div>
 {:else}
-<div class="assistant-deliverable-wrapper" class:conversational data-deliverable-id={deliverableId} data-collapsed-by-default={collapsedByDefault ? 'true' : undefined}>
+<div class="assistant-deliverable-wrapper" class:conversational use:reserveCardHeight={reservedLayout} data-deliverable-id={deliverableId} data-collapsed-by-default={collapsedByDefault ? 'true' : undefined}>
   <!-- A conversational card shows the count with its controls, so it never sits above the document's page bar. -->
   {#if !fullscreenOnly && !displayOnly && !conversational}
     <div class="flex justify-end"><DocumentCommentCount id={deliverableId} /></div>
@@ -358,7 +386,7 @@
       {/snippet}
       {#snippet audioControls()}
         {#if !displayOnly}
-          <DeferredPrivateView definition={deliverableAudio} label="audio controls" viewProps={{ sourceRef: deliverable.deliverable_id, client: appDocumentAudioClient, rich: deliverable.format === 'rich' }} />
+          <DeferredPrivateView quiet definition={deliverableAudio} label="audio controls" viewProps={{ sourceRef: deliverable.deliverable_id, client: appDocumentAudioClient, rich: deliverable.format === 'rich' }} />
         {/if}
       {/snippet}
       {#snippet footer()}

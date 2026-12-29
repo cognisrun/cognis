@@ -14,8 +14,9 @@ rules.
 
 ### Instance configuration management
 
-`manage_providers`, `manage_routes`, `manage_settings`, and `manage_executors`
-declare canonical action schemas in `cognis/tools/builtin/system_management.py`.
+`manage_providers`, `manage_routes`, `manage_settings`, `manage_executors`, and
+`manage_credentials` declare canonical action schemas in
+`cognis/tools/builtin/system_management.py` and `credential_management.py`.
 Descriptions, validation, plan-mode classification, and policy metadata derive
 from those operation descriptors. The router accepts only registered builtin
 sources, requires explicit agent opt-in at execution, and always evaluates these
@@ -40,20 +41,75 @@ their own committed revision. The supported REST payload/response contracts rema
 unchanged. These are application configuration operations, not executor tool
 execution or arbitrary administrative shell access.
 
-Each domain has a bundled management skill. QuickStart explicitly enables all six
+Each domain has a bundled management skill. QuickStart explicitly enables all
 instance-management opt-ins (including existing agent and MCP tools) and attaches
 available management skills, with an advanced opt-out. Existing agents retain
 their current permissions until explicitly configured.
 
+### Stored credentials and secrets
+
+Two tools share one service, `cognis/core/credential_management.py`. No operation
+takes or returns a value.
+
+| Tool | Who has it | What it reaches |
+| --- | --- | --- |
+| `change_credential` | every agent; found through `search_tools` | credentials the agent is granted, in the acting user's own store, while that user is the turn's credential owner |
+| `manage_credentials` | explicit opt-in, root owner primary chat, like every management tool | every credential and secret of the user; an administrator also reads system secrets |
+
+- **Read** (`get`, `credentials_list`, `secrets_list`): details, `used_by` and, in the
+  lists, `similar_to`. `core/stored_value_uses.py` is the only owner of the usage
+  lookup. It reads saved configuration: agent grants and system-agent overrides, MCP
+  servers, channels, LLM providers, web search, skills (declared program credentials,
+  `$credential:` references, and an ID in backticks), workflows, schedules and
+  project sources. Scripts, notes and messages are not searched. When secrets share a
+  name, a use counts for each one it could resolve to.
+- **Update**: label, description and single metadata keys. The value and its version
+  stay, so no consumer restarts. `domain` and `origin` are refused: they decide which
+  site receives the value (`login_binding`), so they change only with a value the user
+  enters.
+- **Revoke and delete**: one transaction locks the row, reads the uses, removes and
+  writes a content-free `credential_management` audit row. Both always need the
+  `confirmation` that `get` returns: a digest of the record, its value's revision and
+  the uses other than the calling agent's own grant, so it confirms only what the
+  caller was shown. Task recovery can repeat a call that already ran; the digest then
+  no longer matches, so a value the user stored in between stays. Without a
+  confirmation the answer is `stored_value_in_use`, or `confirmation_required` when
+  nothing else uses the value; with an outdated one it is `stored_value_changed`. Each
+  answer changes nothing and carries the uses and the current confirmation. A credential is
+  revoked by its status. A secret is revoked by removing its value: the record stays,
+  every release fails to read it, and no other scope answers in its place. Deleting a
+  linked credential removes the link; the vault item stays. Both operations on a
+  secret drop its name from the agents that get no value for it any more, because an
+  agent that lists a secret without a value cannot start. During a rollout, a
+  controller from before this feature takes a revoked secret for unreadable and leaves
+  an MCP server that already runs with it alone until its executor connects to an
+  updated controller.
+- **Grants are read again** for `change_credential`, for a change under a lock in the
+  same transaction, so a grant withdrawn during the turn ends the agent's authority.
+- **Protected values** are read-only: vault accounts, executor tokens, LLM sign-in
+  tokens and system secrets. The answer to an auth challenge is not listed at all.
+- **Create and replace** stay with `request_credential`. `store: "secrets"` stores the
+  typed value as a secret and needs `manage_credentials` in the turn. Its request has
+  the kind `secret`, which no credential can have, so a controller from before this
+  feature refuses the answer instead of storing a credential. Before anybody
+  is asked, a new credential or secret is compared with the ones the agent may see;
+  a similar one gives `similar_credential_exists` or `similar_secret_exists`, and
+  `allow_similar` asks anyway. An agent limited to its grants is not told about other
+  similar credentials.
+
+`store` in `request_credential` and `source` of a credential are the extension points
+for writing to a vault.
+
 ### Owner-scoped credential assignment
 
-MCP `credential_bearer` authentication binds one existing `.token` credential
+MCP `credential_bearer` authentication binds one existing credential
 reference to one owner agent and a private HTTPS MCP destination. Resolution uses
 the canonical credential provider. Controller dispatch checks current durable
 grants, owner, private WebSocket executor assignment and credential version;
 executor dispatch checks the matching client generation. Discovery applies the
 same agent binding. Changed configurations require reconfiguration, never reuse
-a stale cached bearer. Static secret and OAuth contracts are unchanged.
+a stale cached bearer. The dispatch check of a linked credential compares the
+revision the executor reported and reads no value.
 
 `manage_executors.provision_token` atomically persists the executor token version,
 encrypted agent-scoped credential and caller grant in one transaction. It uses
@@ -348,7 +404,16 @@ For single-operation tools, omit `operation`. If a caller supplies a different
 operation name, description returns the sole authoritative operation and
 explicit `requested_operation` / `resolved_operation` correction metadata.
 This is read-only schema recovery, not an execution alias. Multi-operation
-tools still require an exact operation name, or omission for the full descriptor.
+tools still require an exact operation name; omission returns the full
+descriptor of a small tool and the operation index of a large one.
+
+One description is bounded to about 20,000 characters
+(`DESCRIPTION_MAX_CHARS`). A larger contract is returned as an outline: the outer
+levels are shown and every omitted part is a `{"$ref": "#/..."}` JSON pointer.
+`refs` with the same tool and operation opens those parts under the same bound.
+Tool-wide `extensions` and large examples or dynamic options are referenced as
+`#/extensions/<name>`. The outline is presentation only: `schema_hash`,
+`validate_tool_call` and execution always use the complete schema.
 
 `call_tool` requires a `tool` identifier and an `arguments` object. The envelope
 is validated against its canonical schema before target resolution; malformed
@@ -769,6 +834,39 @@ jobs. A user stop from the Ongoing work drawer (`shell.background_stop`) keeps
 the follow-up: it reports status `cancelled` and `stopped_by: user` outside the
 truncated output tail.
 
+#### Background mode of waiting MCP tools
+
+The executor adds `run_in_background` and `background_timeout_seconds` (default
+one hour, at most one day) to an assigned MCP tool that only waits for an event:
+it declares `readOnlyHint`, has the word `wait` in its name, and takes a timeout
+parameter in seconds or milliseconds, for example `wait_for_messages`. A tool
+that already has a parameter with one of these names is left alone. MCP servers
+connected through Intaris, and servers with OAuth sign-in, whose calls the
+controller makes with the caller's token, are not extended.
+
+In background mode the call returns a `shell_id` at once and the turn can end.
+The executor repeats the call with the longest wait the server and
+`timeout_seconds` of its connection allow, until something arrives, the overall
+limit ends, or the server stays unreachable for about a minute. Then the
+conversation is resumed once. The added arguments never reach the MCP server.
+The job is part of the background-shell registry, so reminders, the Ongoing work
+drawer, `bash_output`, `bash_kill`, and completion after a controller reconnect
+work as for `bash`; the job ends with the executor process. The completion
+follow-up carries the start of the result, bounded like the output tail of
+`bash`, as framed untrusted content; `bash_output` returns all of its text (a
+job does not keep attachments, and its text has the limit of `bash`). A server
+reports only what arrives during a call, so an event in the moment between two
+calls can be missed; read the recent messages again when nothing may be lost.
+
+A wait keeps the authorization it started with. When the credentials or
+the settings of the server change, it ends as failed and the agent can start a
+new one. Stopping a job ends the wait in Cognis; the server is not told and ends
+its side at the timeout of the current call.
+
+Calls to one MCP connection normally run one at a time. These waits, also in the
+foreground, run beside the other calls and do not delay them or a restart of the
+server with a changed credential.
+
 ### Multi-Executor Targeting
 
 Executor-routed tools may include an optional `target_executor` parameter. This
@@ -1110,9 +1208,9 @@ CREATE TABLE mcp_servers (
     command           TEXT,              -- Required for stdio
     url               TEXT,              -- Required for sse/streamable_http
     args              JSON,
-    env               JSON,              -- stdio only: {"KEY": "value"} or {"KEY": "$secret:name"}
-    headers           JSON,              -- http only: {"Authorization": "value"} or "$secret:name"
-    auth_config       JSON,              -- {"type":"none"|"static_headers"|"oauth2", ...}
+    env               JSON,              -- stdio only: {"KEY": "value"} or a reference, see below
+    headers           JSON,              -- http only: {"Authorization": "value"} or a reference
+    auth_config       JSON,              -- {"type":"none"|"static_headers"|"oauth2"|"credential_bearer", ...}
     timeout_seconds   INTEGER NOT NULL DEFAULT 30,
     description       TEXT,
     owner_email       TEXT REFERENCES users(email),
@@ -1124,6 +1222,56 @@ CREATE TABLE mcp_servers (
 MCP servers are **user-scoped** — each user manages their own servers.
 Assignment to executors is validated: ``config.mcp_server_ids`` may only
 reference servers owned by the same user as the executor.
+
+### Stored Values of MCP Servers
+
+`cognis.value_refs` (in `cognis-common`) owns the grammar: `$credential:<id>.<field>` with
+optional literal text in front, and the older `$secret:<name>`. `ValueReferenceResolver`
+(`core/value_references.py`) reads one reference under the authority of the configuration's
+owner; `core/mcp_values.py` applies it to a server and turns every failure into a typed issue.
+A server with an issue is left out of the executor's configuration, so a missing value never
+becomes an empty one. The user-facing rules and codes are in
+[the guide](../guide/tools-and-skills.md#stored-values-in-mcp-servers).
+
+- **What an executor sees.** A resolved credential travels in the `secrets` map under a
+  random name of its own, which no skill or other server can ask for, and the configuration holds `$secret:<that name>`. Executors of every
+  version understand that; none needs to know `$credential:`.
+- **Revision.** `mcp_credential_revisions[server_id]` is `{token_id, token_version}`. A server
+  with stored values has `#<fingerprint>` in `token_id`: a keyed hash of its values, which tells
+  that they changed and nothing else. The executor reports the revision at `executor.ready`, so
+  a restarted controller knows what runs.
+- **Rotation.** `MCPValueWatcher` (`api/mcp_value_watch.py`) runs on every replica for the
+  executors connected to it. It owns no durable state: applied revisions and `mcp_value_warnings`
+  live in the executor's `runtime_metadata`, written under that executor's reconcile lock. The
+  change is decided again under the lock with values read at that moment. No database session is
+  open while a vault or an executor is awaited.
+- **Several replicas.** Only the replica that holds an executor's connection checks and changes
+  its servers; after a change of a stored value another replica asks it with
+  `executor.mcp.check_values`. The executor makes one replacement at a time and leaves a server
+  alone that already runs with the revision, so a change asked twice restarts it once. A server
+  is listed in `runtime_metadata.mcp_unsettled_servers` before the executor is asked and until
+  its answer is stored: when the connection moves in between, the next replica asks again and
+  stores what the executor reports. Each replica has its own copy of a vault, confirmed at most
+  every 30 seconds. Before a running server gets other values or is stopped, the vault must confirm
+  them again (`SourceConfirmation`), so an older copy cannot bring back a value another replica
+  already replaced; while the vault is unreachable the running server stays as it is. A full
+  configure still uses the copy, and the next check corrects it.
+- **`executor.mcp.replace_server`** replaces or stops one server and is idempotent by revision.
+  Executors advertise it as `mcp-server-replace-v1`. An executor without it gets
+  `executor.mcp.reload_credentials` for HTTP servers, a full configure when a server must stop
+  or start, and only a warning for a rotated stdio value.
+- **OAuth client secret.** Read when an authorization starts, a code or a refresh token is
+  exchanged or a device code is polled, and never stored with the tokens. When it cannot be
+  read, the operation is retryable and the user's sign-in is kept. A sign-in records which
+  provider it belongs to; after the issuer, authorization server or client ID changed, the secret
+  is not sent to the earlier provider and the user signs in again (`oauth_settings_changed`).
+  Accepted limit: with no explicit issuer the provider follows from the server's URL, so a server
+  that starts to advertise another provider at the same URL is not noticed until a new sign-in.
+- **Tool list.** An executor replaces the text of a `$credential:` value (8 characters or more)
+  that a server repeats in its tool descriptions, schemas or connection errors, because those are
+  stored and shown. Tool results are unchanged.
+- **Assignment.** An agent's assignment is refused with `mcp_server_changed` when a server changed
+  after its values were judged. Writers lock MCP servers before the executor.
 
 ### Local MCP (Executor-Hosted)
 
@@ -1300,31 +1448,59 @@ enforcement without changing user-facing policy behavior.
 async def evaluate_tool_call(self, tool_call, agent, session):
     """
     Permission check flow:
-    1. Non-bypassable check (system-level, always goes through guardrails)
-    2. Agent permission matrix
-    3. Guardrails evaluation (Intaris)
+    1. The agent's guardrails setting: "none" asks nobody, but keeps an explicit deny
+    2. Declared workflow steps and non-bypassable tools (always evaluated)
+    3. Agent permission matrix
+    4. Guardrails evaluation (Intaris)
     """
     tool = self.registry.get(tool_call.name)
+    permission = agent.permissions.resolve_permission(tool_call.name)
 
-    # Step 1: Non-bypassable tools ALWAYS go through guardrails
-    if tool and tool.non_bypassable:
+    # Step 1: the agent has no guardrails
+    if not agent.capabilities.guardrails_enabled:
+        if permission == Permission.DENY:
+            return PermissionDecision(decision="deny", source="agent")
+        return PermissionDecision(decision="approve", source="capability-disabled")
+
+    # Step 2: evaluated whatever the agent's allow rules say
+    if is_declared_workflow_step(tool_call):
+        if permission == Permission.DENY:
+            return PermissionDecision(decision="deny", source="agent")
+        return await self._evaluate_via_guardrails(tool_call, session)
+    if tool.non_bypassable:
         return await self._evaluate_via_guardrails(tool_call, session)
 
-    # Step 2: Agent permission matrix
-    permission = agent.permissions.resolve_permission(tool_call.name)
+    # Step 3: Agent permission matrix
     if permission == Permission.DENY:
-        return PermissionDecision(decision="deny", source="agent_permission")
+        return PermissionDecision(decision="deny", source="agent")
     if permission == Permission.ALLOW:
-        return PermissionDecision(decision="approve", source="agent_permission")
+        return PermissionDecision(decision="approve", source="agent")
 
-    # Step 3: EVALUATE → Intaris
+    # Step 4: EVALUATE → Intaris
     return await self._evaluate_via_guardrails(tool_call, session)
 ```
+
+The setting that counts is the one of the agent that runs the call
+(`capabilities.guardrails_backend`), in chats, tasks, schedules, prechecks,
+deterministic and program steps, and recovery replays alike. With `none` Cognis
+sends no evaluation, no workflow step declaration and no reasoning report, and an
+`evaluate` rule approves. A delegate inherits the setting of the agent that
+delegated to it; a specialist in a step's `agent_override` inherits the setting of
+the task's agent. Another primary agent, in a managed conversation or an
+`agent_override`, keeps its own.
+
+`none` removes only the review. Tool exposure, hard step profiles, explicit
+denies, read-only turns, ownership and credential checks, workflow gates,
+`allow_side_effects`, and the rules for replaying interrupted calls still apply,
+and Intaris still stores the session's events. Two paths reach Intaris whatever
+the setting: a `manage_agents` call that changes the calling agent itself, which
+needs the owner's approval of that exact change, and tools of MCP servers that
+Intaris hosts, which Intaris evaluates while it runs them.
 
 ### Non-Bypassable Tools
 
 Certain tool categories always go through guardrails regardless of agent
-permissions. Configured system-wide:
+permissions, unless the agent's guardrails are turned off. Configured system-wide:
 
 Configured in the `settings` DB table (key: `security.non_bypassable_tools`),
 managed via Settings UI or `PUT /api/v1/settings/security.non_bypassable_tools`:

@@ -2,16 +2,21 @@ import { api } from '$lib/api/client';
 import { auth } from '$lib/stores/auth';
 
 type Count = number | undefined;
-type Listener = (count: Count, failed: boolean) => void;
+/** `known` is false until the first answer for this account arrived. */
+type Listener = (count: Count, failed: boolean, known: boolean) => void;
 const watched = new Map<string, Set<Listener>>();
 const dirty = new Set<string>();
 const requests = new Map<string, object>();
+// The last answer per document for this account: a badge that mounts again shows it at once and is
+// refreshed in the background, so returning to a chat does not redraw its badges.
+const answers = new Map<string, Count>();
 let scheduled = false;
 let epoch = 0;
 let user: string | undefined;
 
 function publish(ref: string, count: Count, failed = false) {
-  for (const listener of watched.get(ref) ?? []) listener(count, failed);
+  if (!failed) answers.set(ref, count);
+  for (const listener of watched.get(ref) ?? []) listener(count, failed, true);
 }
 function schedule() {
   if (scheduled || !user || !dirty.size) return;
@@ -36,17 +41,18 @@ function schedule() {
     }
   });
 }
+/** Read every shown count again; the current ones stay until the new ones arrive. */
 function refresh() {
   epoch++;
-  for (const ref of watched.keys()) {
-    publish(ref, undefined);
-    dirty.add(ref);
-  }
+  for (const ref of watched.keys()) dirty.add(ref);
   schedule();
 }
 auth.subscribe(value => {
   if (user === value.user?.email) return;
   user = value.user?.email;
+  // Another account's counts are never shown.
+  answers.clear();
+  for (const ref of watched.keys()) for (const listener of watched.get(ref) ?? []) listener(undefined, false, false);
   refresh();
 });
 
@@ -62,6 +68,7 @@ export function watchDocumentCommentCount(ref: string, listener: Listener): () =
     watched.set(ref, listeners);
   }
   listeners.add(listener);
+  if (answers.has(ref)) listener(answers.get(ref), false, true);
   dirty.add(ref);
   schedule();
   return () => {

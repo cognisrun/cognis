@@ -109,6 +109,44 @@ def test_a_dense_single_line_result_is_projected() -> None:
     assert _results(projection.messages)["call-get"] == EXPECTED["call-get"]
 
 
+def test_an_oversized_result_in_the_latest_batch_is_cleared_alone() -> None:
+    """A batch from before descriptions were bounded: compaction keeps it whole."""
+
+    skill = "skill instructions " * 400
+    raw: list[tuple[str, dict[str, Any]]] = [
+        ("user_message", {"content": "write the report"}),
+        ("tool_call", {"call_id": "call-skill", "name": "skill_load", "arguments": {}}),
+        ("tool_call", {"call_id": "call-describe", "name": "describe_tool", "arguments": {}}),
+        ("tool_result", {"call_id": "call-skill", "name": "skill_load", "result": skill}),
+        (
+            "tool_result",
+            {"call_id": "call-describe", "name": "describe_tool", "result": "s" * 460_000},
+        ),
+    ]
+    events = [{"seq": seq, "type": kind, "data": data} for seq, (kind, data) in enumerate(raw, 1)]
+    messages = events_to_messages(events)
+
+    projection = project_tool_history(
+        messages,
+        required_savings_tokens=10**6,
+        token_counter=len,
+        max_protected_result_chars=50_000,
+    )
+
+    results = _results(projection.messages)
+    assert results["call-skill"] == _results(messages)["call-skill"]
+    assert results["call-describe"] == (
+        "[Tool output omitted from prompt. Current state: call describe_tool again "
+        "with the same arguments. Original output: read_tool_output(call_id='call-describe').]"
+    )
+    assert projection.cleared_call_ids == {"call-describe"}
+    # The next turn and every other replica render the same bytes.
+    decisions = projection_decisions_from_diff(messages, projection.messages)
+    assert _without_estimates(
+        events_to_messages(events, projection_decisions=decisions)
+    ) == _without_estimates(projection.messages)
+
+
 def test_persisted_recovery_kind_wins_over_current_classification() -> None:
     messages = events_to_messages(_events())
     decision = {

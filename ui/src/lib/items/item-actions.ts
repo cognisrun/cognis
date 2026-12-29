@@ -16,7 +16,9 @@ export type Row = Record<string, unknown>;
 export type Overlay =
   | { kind: 'hide'; pending: string }
   | { kind: 'set'; pending: string; values: Record<string, unknown> }
-  | { kind: 'restore'; pending: string; row: Row; index: number };
+  | { kind: 'restore'; pending: string; row: Row; index: number }
+  /** A row moved by hand, shown next to `anchor` until the server's order arrives. */
+  | { kind: 'move'; pending: string; anchor: string; place: 'before' | 'after'; values: Row };
 
 /** The part of the actions runtime an item list uses. */
 export interface ItemRuntime {
@@ -38,7 +40,26 @@ export interface ItemRunnerDeps {
   key?: () => string;
 }
 
-interface Undoable { runId: string; inverse: string; rowKey: string; label: string; done: Promise<boolean>; row: Row | null; index: number }
+/** `group`: runs a selection started together, undone together. */
+interface Undoable { runId: string; inverse: string; rowKey: string; label: string; done: Promise<boolean>; row: Row | null; index: number; group?: string }
+
+export interface ActOptions {
+  label: string;
+  row?: Row;
+  index?: number;
+  /** Show the row next to another until the run settles (a manual move). */
+  move?: { anchor: string; place: 'before' | 'after'; values: Row };
+  /** Show the row with these values until the run settles (moved to another group), whatever the action declares. */
+  values?: Row;
+  /** Leave the row out until the run settles (moved to another list), whatever the action declares. */
+  hide?: boolean;
+  /** Say that it went through, for a change the row itself does not show at once. */
+  confirm?: boolean;
+  /** What it was asked for no longer holds after a refusal: no Retry. */
+  once?: boolean;
+  /** What the run is for besides the row (a whole group), kept with the document's pending runs. */
+  target?: string;
+}
 
 /** `committed`: the run completed but its data reload failed, so the change stands and must not be repeated. */
 type Outcome = { ok: true; committed?: false } | { ok: true; committed: true; error: string } | { ok: false; error: string };
@@ -75,9 +96,9 @@ export function createItemRunner(deps: ItemRunnerDeps) {
     });
   }
 
-  function failed(label: string, error: string, retry: () => void) {
+  function failed(label: string, error: string, retry?: () => void) {
     const copy = deps.copy();
-    deps.bar(`${label ? `${label}. ` : ''}${error}`.trim(), { title: `${copy.failed}:`, variant: 'error', action: { label: copy.retry, run: retry } });
+    deps.bar(`${label ? `${label}. ` : ''}${error}`.trim(), { title: `${copy.failed}:`, variant: 'error', ...(retry ? { action: { label: copy.retry, run: retry } } : {}) });
   }
   /** The change was saved but the list could not show it; there is nothing to retry. */
   function unseen(label: string, title: string) {
@@ -96,25 +117,28 @@ export function createItemRunner(deps: ItemRunnerDeps) {
   }
 
   /**
-   * Run `action` on the row: apply its optimistic change, commit, offer undo.
-   * `row` and `index` let undo show the row again after a reload removed it.
+   * Start `action` on the row: apply its optimistic change and commit. Resolves once the run is
+   * admitted, with whether it settles successfully; null when it could not start.
    */
-  async function act(action: string, rowKey: string, inputs: Record<string, unknown>, options: { label: string; row?: Row; index?: number } = { label: '' }): Promise<void> {
+  async function start(action: string, rowKey: string, inputs: Record<string, unknown>, options: ActOptions, group?: string) {
     const definition = deps.definitions()[action];
-    if (!definition) return;
-    const pending = deps.runtime.begin(action, { __item: rowKey }, inputs);
+    if (!definition) return null;
+    const pending = deps.runtime.begin(action, { __item: rowKey, ...(options.target ? { __target: options.target } : {}) }, inputs);
     const optimistic = definition.optimistic;
-    const overlay: Overlay | null = optimistic && 'hide' in optimistic ? { kind: 'hide', pending }
-      : optimistic && 'set' in optimistic ? { kind: 'set', pending, values: optimistic.set } : null;
+    const overlay: Overlay | null = options.move ? { kind: 'move', pending, ...options.move }
+      : options.hide ? { kind: 'hide', pending }
+      : options.values ? { kind: 'set', pending, values: options.values }
+      : optimistic && 'hide' in optimistic ? { kind: 'hide', pending }
+        : optimistic && 'set' in optimistic ? { kind: 'set', pending, values: optimistic.set } : null;
     if (overlay) setOverlay(rowKey, overlay);
-    const retry = () => void act(action, rowKey, inputs, options);
+    const retry = options.once ? undefined : () => void act(action, rowKey, inputs, options);
     let run: ActionRun;
     try {
       run = await submit(action, inputs, rowKey, pending, options.label ? { item_label: options.label.slice(0, 200) } : {});
     } catch (error) {
       clearOverlay(rowKey, pending);
       failed(options.label, (error as Error).message, retry);
-      return;
+      return null;
     }
     const done = settled(pending).then((outcome) => {
       // The overlay ends with its run; a later reload shows the server's rows either way.
@@ -126,13 +150,45 @@ export function createItemRunner(deps: ItemRunnerDeps) {
       }
       return outcome.ok;
     });
-    if (definition.undo && deps.definitions()[definition.undo.run]) {
-      const entry: Undoable = { runId: run.run_id, inverse: definition.undo.run, rowKey, label: options.label, done, row: options.row ?? null, index: options.index ?? 0 };
-      stack.push(entry);
-      const copy = deps.copy();
-      deps.bar(options.label, { title: `${definition.label}:`, action: { label: copy.undo, run: () => void undo(run.run_id) } });
+    const undoable = !!definition.undo && !!deps.definitions()[definition.undo.run];
+    if (undoable) stack.push({ runId: run.run_id, inverse: definition.undo!.run, rowKey, label: options.label, done, row: options.row ?? null, index: options.index ?? 0, group });
+    return { runId: run.run_id, done, undoable, definition };
+  }
+
+  /**
+   * Run `action` on the row: apply its optimistic change, commit, offer undo.
+   * `row` and `index` let undo show the row again after a reload removed it.
+   * Resolves with whether the change was saved.
+   */
+  async function act(action: string, rowKey: string, inputs: Record<string, unknown>, options: ActOptions = { label: '' }): Promise<boolean> {
+    const started = await start(action, rowKey, inputs, options);
+    if (!started) return false;
+    if (started.undoable) {
+      deps.bar(options.label, { title: `${started.definition.label}:`, action: { label: deps.copy().undo, run: () => void undo(started.runId) } });
     }
-    await done;
+    const saved = await started.done;
+    if (saved && options.confirm && !started.undoable) deps.bar(options.label, { title: `${deps.copy().sent}:` });
+    return saved;
+  }
+
+  /**
+   * Run `action` once per row of a selection, all at once: each row changes and commits on its own,
+   * and one undo reverts every run that completed.
+   */
+  async function actMany(action: string, entries: Array<{ rowKey: string; inputs: Record<string, unknown> } & ActOptions>, label: string): Promise<void> {
+    const definition = deps.definitions()[action];
+    if (!definition || !entries.length) return;
+    const group = key();
+    const started = await Promise.all(entries.map(({ rowKey, inputs, ...options }) => start(action, rowKey, inputs, options, group)));
+    if (started.some((entry) => entry?.undoable)) {
+      deps.bar(label, { title: `${definition.label}:`, action: { label: deps.copy().undo, run: () => void undoGroup(group) } });
+    }
+    await Promise.all(started.map((entry) => entry?.done));
+  }
+
+  /** Undo every run of a selection that is still undoable. */
+  async function undoGroup(group: string): Promise<void> {
+    await Promise.all(stack.filter((entry) => entry.group === group).map((entry) => undo(entry.runId)));
   }
 
   function drop(runId: string) {
@@ -188,10 +244,15 @@ export function createItemRunner(deps: ItemRunnerDeps) {
   return {
     overlays: { subscribe: overlays.subscribe },
     act,
+    actMany,
     adopt,
     undo,
-    /** Undo the newest run this list made (the `z` key). */
-    undoLast: () => (stack.length ? undo(stack[stack.length - 1].runId) : Promise.resolve()),
+    /** Undo the newest run this list made, or the newest selection's runs together (the `z` key). */
+    undoLast: () => {
+      const last = stack.at(-1);
+      if (!last) return Promise.resolve();
+      return last.group ? undoGroup(last.group) : undo(last.runId);
+    },
     canUndo: () => stack.length > 0,
   };
 }
@@ -203,10 +264,21 @@ export function applyOverlays(rows: Row[], rowKey: string, overlays: Record<stri
     const overlay = overlays[String(row[rowKey])];
     if (overlay?.kind === 'hide') return [];
     if (overlay?.kind === 'set') return [{ ...row, ...overlay.values }];
+    // Undoing a change the list still shows (a move to another group): the row as it was, at once.
+    if (overlay?.kind === 'restore') return [overlay.row];
     return [row];
   });
   for (const [key, overlay] of Object.entries(overlays)) {
     if (overlay.kind === 'restore' && !present.has(key)) shown.splice(Math.min(overlay.index, shown.length), 0, overlay.row);
+  }
+  for (const [key, overlay] of Object.entries(overlays)) {
+    if (overlay.kind !== 'move') continue;
+    const from = shown.findIndex((row) => String(row[rowKey]) === key);
+    if (from < 0) continue;
+    const [row] = shown.splice(from, 1).map((entry) => ({ ...entry, ...overlay.values }));
+    const anchor = shown.findIndex((entry) => String(entry[rowKey]) === overlay.anchor);
+    // Without its anchor (the neighbour left meanwhile) the row stays where it was.
+    shown.splice(anchor < 0 ? from : anchor + (overlay.place === 'after' ? 1 : 0), 0, row);
   }
   return shown;
 }

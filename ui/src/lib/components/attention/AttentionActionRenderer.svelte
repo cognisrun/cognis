@@ -7,6 +7,9 @@
     QuestionSetQuestion,
   } from '$lib/types/api';
   import { isAttentionActionDetailActionable } from '$lib/attention/actions';
+  import { attentionWorkLine } from '$lib/components/task-cockpit/attention-work';
+  import GateDraftField from '$lib/components/attention/GateDraftField.svelte';
+  import CredentialLinkSummary from '$lib/components/credentials/CredentialLinkSummary.svelte';
   import AuthorizationLink from '$lib/components/oauth/AuthorizationLink.svelte';
   import LoopbackCallbackForm from '$lib/components/oauth/LoopbackCallbackForm.svelte';
 
@@ -29,7 +32,11 @@
   let fields = $state<Record<string, string>>({});
   let answers = $state<Record<string, { selected: string[]; custom: string }>>({});
   let activeActionId = $state('');
+  // An edit belongs to the draft it was made on (by digest).
+  let draftEdit = $state<{ sha256: string; text: string } | null>(null);
+  const draft = $derived(action.kind === 'gate' ? (action.display.draft ?? null) : null);
   const actionable = $derived(isAttentionActionDetailActionable(action));
+  const workLine = $derived(action.display.work ? attentionWorkLine(action.display.work) : null);
 
   $effect(() => {
     if (activeActionId === action.action_id) return;
@@ -38,6 +45,7 @@
     feedback = '';
     fields = {};
     answers = {};
+    draftEdit = null;
   });
 
   function toggle(question: QuestionSetQuestion, optionId: string): void {
@@ -89,6 +97,10 @@
     };
     if (choice.input === 'note' && note.trim()) payload.note = note.trim();
     if (choice.input === 'feedback' && feedback.trim()) payload.feedback = feedback.trim();
+    if (draft) {
+      payload.draft_sha256 = draft.sha256;
+      if (choice.edit && draftEdit && draftEdit.sha256 === draft.sha256) payload.draft_text = draftEdit.text;
+    }
     if (choice.input === 'structured') payload.answers = questionAnswers();
     if (choice.input === 'credential' || choice.input === 'auth_fields') {
       payload.response_fields = Object.fromEntries(
@@ -125,7 +137,21 @@
     <div>
       <p class="text-xs font-semibold uppercase tracking-[0.22em] text-warning">Action required</p>
       <h2 class="mt-1 text-lg font-semibold text-strong">{action.title}</h2>
-      {#if action.display.message}<p class="request-prose mt-2 leading-6 text-secondary">{action.display.message}</p>{/if}
+      {#if workLine}
+        <p class="mt-1 text-sm text-foreground" data-testid="attention-action-work">
+          <a class="font-medium text-accent underline" href={workLine.href}>{workLine.title}</a>
+          {#if workLine.origin}
+            <span class="text-muted"> · from {#if workLine.origin.href}<a class="underline" href={workLine.origin.href}>{workLine.origin.label}</a>{:else}{workLine.origin.label}{/if}</span>
+          {/if}
+        </p>
+      {/if}
+      {#if action.display.message && !(action.kind === 'credential_request' && action.display.credential_link)}<p class="request-prose mt-2 leading-6 text-secondary">{action.display.message}</p>{/if}
+      {#if action.display.detail}
+        <details class="mt-2 rounded-xl border border-separator bg-inset px-3 py-2 text-xs text-muted" data-testid="attention-action-detail">
+          <summary class="min-h-11 cursor-pointer content-center font-medium">Details</summary>
+          <p class="mt-1 whitespace-pre-wrap break-words">{action.display.detail}</p>
+        </details>
+      {/if}
     </div>
 
     {#if action.kind === 'escalation'}
@@ -141,6 +167,12 @@
         </label>
       </div>
     {:else if action.kind === 'gate'}
+      {#if draft}
+        {#key draft.sha256}
+          <GateDraftField {draft} disabled={busy}
+            onchange={(text: string | null) => { draftEdit = text === null ? null : { sha256: draft.sha256, text }; }} />
+        {/key}
+      {/if}
       <label class="block text-sm text-foreground">Optional instruction
         <textarea bind:value={feedback} maxlength="4000" disabled={busy} class="mt-1 min-h-24 w-full rounded-xl border border-control-border bg-canvas px-3 py-2"></textarea>
       </label>
@@ -171,6 +203,8 @@
           {/if}
         </fieldset>
       {/each}
+    {:else if action.kind === 'credential_request' && action.display.credential_link}
+      <CredentialLinkSummary link={action.display.credential_link} />
     {:else if action.kind === 'credential_request' || action.kind === 'auth_challenge'}
       <div class="grid gap-3 sm:grid-cols-2">
         {#each action.display.required_fields as field (field)}

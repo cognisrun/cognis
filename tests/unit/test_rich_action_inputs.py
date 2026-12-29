@@ -486,7 +486,7 @@ async def test_an_input_select_from_a_query_admits_only_what_the_query_returns(
     [
         (
             {"require_any": [["cena_kc", "missing"]]},
-            "require_any input 'missing' must be a declared number, text or file input",
+            "require_any input 'missing' must be a declared number, text, file or intake input",
         ),
         ({"require_any": [["nazev"]]}, "require_any groups need 2 to 8 distinct input names"),
         (

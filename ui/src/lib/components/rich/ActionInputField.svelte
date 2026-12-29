@@ -9,7 +9,7 @@
   import type { ActionInput } from './actions';
   import type { OptionLabel } from '$lib/rich-deliverable';
 
-  export let input: Exclude<ActionInput, { type: 'file' | 'image_crop' }>;
+  export let input: Exclude<ActionInput, { type: 'file' | 'image_crop' | 'intake' }>;
   export let label: string;
   export let description = '';
   export let value: unknown;

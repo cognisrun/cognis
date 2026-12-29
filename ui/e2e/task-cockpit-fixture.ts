@@ -507,7 +507,7 @@ const workflow = {
   override_warnings: []
 };
 
-const taskChatConversation = {
+export const taskChatConversation = {
   conversation_id: 'conv-task-chat',
   user_email: 'admin@cognis-e2e.localdev.me',
   agent_id: 'agent-stage39',
@@ -674,6 +674,9 @@ export async function installTaskCockpitFixture(
   const commandRequests: CockpitCommandRequest[] = [];
   const messageRequests: CockpitMessageRequest[] = [];
   const unmockedRequests: string[] = [];
+  // The dock's open items as the server keeps them: one list per scope, changed one item at a time.
+  const openItems = new Map<string, Array<Record<string, unknown>>>();
+  let openItemsRevision = 0;
   const completedCommandTransactions = new Map<string, string>();
   let appendedTimelineMessage: Record<string, unknown> | null = null;
   let appendedTimelineMessageDelivered = false;
@@ -1431,6 +1434,26 @@ export async function installTaskCockpitFixture(
     }
     if (path === `/api/v1/tasks/${TASK_ID}` && method === 'GET') return json(taskResponse());
     if (path === `/api/v1/tasks/${TASK_ID}` && method === 'PATCH') return json(task(status));
+
+    if (path === '/api/v1/user-preferences/dock-open-items') {
+      const body = method === 'POST' ? route.request().postDataJSON() as { action: string; item: string; project_id?: string | null } : null;
+      const scope = (body ? body.project_id : url.searchParams.get('project_id')) ?? '';
+      let items = openItems.get(scope) ?? [];
+      if (body) {
+        const existing = items.find((entry) => entry.item === body.item);
+        const at = new Date(Date.UTC(2026, 6, 30, 12, 0, openItemsRevision + 1)).toISOString();
+        if (body.action === 'close') items = items.filter((entry) => entry !== existing);
+        else if (body.action === 'open' || existing) {
+          const [kind, ...id] = body.item.split(':');
+          const entry = existing ? { ...existing, last_active_at: at }
+            : { item: body.item, kind, id: id.join(':'), opened_at: at, last_active_at: at, title: null, agent_id: null, main_chat: false };
+          items = [entry, ...items.filter((other) => other !== existing)].slice(0, 30);
+        }
+        if (body.action === 'open' || existing) openItemsRevision += 1;
+        openItems.set(scope, items);
+      }
+      return json({ project_id: scope || null, revision: openItemsRevision, items });
+    }
 
     unmockedRequests.push(`${method} ${path}`);
     return route.fulfill({

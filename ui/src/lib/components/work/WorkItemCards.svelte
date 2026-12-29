@@ -31,7 +31,7 @@
         {/each}
         <Button variant="link" size="inline" class="work-fold" onclick={() => { unfolded = false; }}>{copy.hide}</Button>
       {:else}
-        <Button variant="link" size="inline" class="work-fold" onclick={() => { unfolded = true; }}>{copy.doneLink(parts.folded.length)}</Button>
+        <Button variant="link" size="inline" class="work-fold" onclick={() => { unfolded = true; }}>{copy.finishedLink(parts.folded.length)}</Button>
       {/if}
     {/if}
   </div>

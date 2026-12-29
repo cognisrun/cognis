@@ -11,8 +11,11 @@
  */
 import { derived, readable, writable, type Readable, type Writable } from 'svelte/store';
 import { api } from '$lib/api/client';
-import type { WorkItem, WorkItemAction, WorkItemActionInput, WorkItemState, WorkOriginType } from '$lib/types/api';
+import type {
+  StartWorkRequest, StartWorkResponse, WorkItem, WorkItemAction, WorkItemActionInput, WorkItemState, WorkOriginType,
+} from '$lib/types/api';
 import { wsClient, wsState } from '$lib/ws/client';
+import { now } from '$lib/stores/now';
 
 export interface WorkOriginRef { type: WorkOriginType; id: string }
 /** A server item, or a placeholder for work an action just started. */
@@ -41,6 +44,11 @@ interface Entry {
   /** Highest Work revision an invalidation announced since the last read started; -1 when none. */
   wanted: number;
   timer: ReturnType<typeof setTimeout> | null;
+  /**
+   * Items a start response put here (ID -> when), kept until a read lists them: a read that began
+   * before the work existed must not take the card away again.
+   */
+  held: Map<string, number>;
 }
 
 const entries = new Map<string, Entry>();
@@ -58,7 +66,7 @@ function newEntry(fields: Pick<Entry, 'read' | 'accepts' | 'scoped'>): Entry {
   return {
     ...fields, status: writable({ loaded: false, error: null }),
     items: new Map(), revision: -1, store: writable([]), watchers: 0, inflight: null, again: false,
-    wanted: -1, timer: null,
+    wanted: -1, timer: null, held: new Map(),
   };
 }
 
@@ -72,6 +80,43 @@ function entryFor(origin: WorkOriginRef): Entry {
       read: async () => {
         const page = await api.workItems.list({ origin_type: origin.type, origin_id: origin.id, limit: 100 });
         return { items: page.items, revision: Number(page.revision) };
+      },
+    });
+    entries.set(key, entry);
+  }
+  return entry;
+}
+
+/** At most this many external keys per read (the server's limit). */
+export const ABOUT_MAX_KEYS = 100;
+
+/**
+ * Work about any of some external items, whatever started it. `history` also lists old failures,
+ * newest first, a few pages deep: a row's runs.
+ */
+function aboutEntry(keys: readonly string[], history: boolean): Entry {
+  const sorted = [...new Set(keys)].sort().slice(0, ABOUT_MAX_KEYS);
+  const key = `about:${history ? 'history' : 'live'}:${JSON.stringify(sorted)}`;
+  let entry = entries.get(key);
+  if (!entry) {
+    const wanted = new Set(sorted);
+    entry = newEntry({
+      scoped: false,
+      accepts: (item) => !!item.external && wanted.has(item.external.key),
+      read: async () => {
+        const items: WorkItem[] = [];
+        let revision = -1;
+        let cursor: string | undefined;
+        for (let page = 0; page < (history ? SCOPE_MAX_PAGES : 1); page += 1) {
+          const result = await api.workItems.list({
+            external_key: sorted, include_history: history || undefined, limit: PAGE_SIZE, cursor,
+          });
+          if (page === 0) revision = Number(result.revision);
+          items.push(...result.items);
+          if (!result.next_cursor) break;
+          cursor = result.next_cursor;
+        }
+        return { items, revision };
       },
     });
     entries.set(key, entry);
@@ -127,12 +172,22 @@ function publish(entry: Entry) {
  */
 export const PENDING_WORK_TTL_MS = 3 * 60_000;
 const PENDING = 'pending:';
+/**
+ * The runs already under a pending placeholder's anchor when it was inserted: a read that lists only those
+ * (a finished run, when the verb is started again) is not the start's replacement, so the row stays busy
+ * until the start settles.
+ */
+const runsBeforeStart = new Map<string, ReadonlySet<string> | null>();
 
 function keepsPlaceholder(item: ShownWorkItem, read: Map<string, ShownWorkItem>, now: number, scoped: boolean): boolean {
   if (read.has(item.id)) return false;
   if (!item.id.startsWith(PENDING) && !scoped) return true;
   if (now - Date.parse(item.updated_at) > PENDING_WORK_TTL_MS) return false;
-  return ![...read.values()].some((other) => other.origin?.anchor === item.origin?.anchor);
+  const before = runsBeforeStart.get(item.id);
+  // Before the list was ever read the earlier runs are unknown, so no read can tell the start's own run from
+  // an older one: the placeholder stays until the start settles (or the TTL above).
+  if (before === null) return true;
+  return ![...read.values()].some((other) => other.origin?.anchor === item.origin?.anchor && !before?.has(other.id));
 }
 
 /** Replace the list with a server read; placeholders the read does not cover yet stay. */
@@ -140,6 +195,11 @@ function reconcile(entry: Entry, items: WorkItem[], revision: number) {
   const next = new Map<string, ShownWorkItem>(items.map((item) => [item.id, item]));
   const now = Date.now();
   for (const [id, item] of entry.items) if (item.optimistic && keepsPlaceholder(item, next, now, entry.scoped)) next.set(id, item);
+  for (const [id, since] of entry.held) {
+    const current = entry.items.get(id);
+    if (next.has(id) || !current || now - since > PENDING_WORK_TTL_MS) entry.held.delete(id);
+    else next.set(id, current);
+  }
   entry.items = next;
   entry.revision = Math.max(entry.revision, revision);
   publish(entry);
@@ -277,6 +337,15 @@ export function workItemsFor(origin: WorkOriginRef): Readable<ShownWorkItem[]> {
   return watch(entryFor(origin));
 }
 
+/**
+ * Live work about these external items (a board's rows), wherever it started: a chat, another
+ * document. With `history`, also failures older than a day: a row's runs.
+ */
+export function workItemsAbout(keys: readonly string[], options: { history?: boolean } = {}): Readable<ShownWorkItem[]> {
+  if (!keys.length) return readable<ShownWorkItem[]>([]);
+  return watch(aboutEntry(keys, options.history === true));
+}
+
 /** The items under one anchor of an origin's list. */
 export function anchoredItems(items: ShownWorkItem[], anchor: string): ShownWorkItem[] {
   return items.filter((item) => item.origin?.anchor === anchor);
@@ -295,6 +364,29 @@ export function upsertWorkItem(item: WorkItem) {
 }
 
 /**
+ * Close a finished run so its row can start another (the owner's own close of managed work). The server
+ * refuses when a turn is queued or running by now (another device followed the run up), so a restart never
+ * cancels it. The lists catch up through the `work_invalidated` push; a read here must not decide the start.
+ */
+export async function closeWorkRun(item: WorkItem): Promise<void> {
+  const target = /^\/chat\/([^/?#]+)/.exec(item.open_url);
+  if (item.kind !== 'conversation' || !target) throw new Error('This work cannot be replaced.');
+  await api.conversations.managedAction(decodeURIComponent(target[1]), 'close', {
+    reason: 'Replaced by a new run', only_when_idle: true,
+  });
+}
+
+/** One piece of work as it is now, however long ago it finished; rejects once it is gone. */
+export const readWorkItem = (id: string): Promise<WorkItem> => api.workItems.get(id);
+
+/** A message into the run's own conversation (or the task it steers); the answer item replaces the card's state. */
+export async function sendToWorkItem(id: string, text: string, idempotencyKey: string): Promise<WorkItem> {
+  const item = await api.workItems.send(id, text, idempotencyKey);
+  upsertWorkItem(item);
+  return item;
+}
+
+/**
  * Show work an action just started, before any read: "Spouští se…" under its anchor.
  * The item is then read at once, and live updates take over from there. Work without an
  * ID yet uses `pending:<anchor>`; the first real item under that anchor replaces it, and
@@ -305,6 +397,10 @@ export function insertOptimisticWork(
   work: { id: string; title: string; agent_id?: string | null; open_url?: string },
 ) {
   const entry = entryFor(origin);
+  if (work.id.startsWith(PENDING) && !entry.items.get(work.id)) {
+    runsBeforeStart.set(work.id, entry.revision < 0 ? null
+      : new Set([...entry.items.values()].filter((other) => other.origin?.anchor === origin.anchor).map((other) => other.id)));
+  }
   if (!entry.items.get(work.id) || entry.items.get(work.id)?.optimistic) {
     const now = new Date().toISOString();
     entry.items.set(work.id, {
@@ -326,6 +422,7 @@ export function insertOptimisticWork(
   if (work.id.startsWith(PENDING)) {
     // Drops the placeholder when nothing came; the origin's own reads replace it otherwise.
     setTimeout(() => {
+      runsBeforeStart.delete(work.id);
       if (entry.items.get(work.id)?.optimistic) { entry.items.delete(work.id); publish(entry); }
     }, PENDING_WORK_TTL_MS);
     return;
@@ -342,20 +439,59 @@ export function insertOptimisticWork(
   });
 }
 
+/**
+ * The server answered for work started with a placeholder: the placeholder leaves every list and the
+ * real item takes its place in the same update, so the card never blinks. `null` drops the placeholder
+ * (the start failed). A read that already showed a newer state of the item keeps it.
+ */
+export function settleOptimisticWork(placeholderId: string, item: WorkItem | null) {
+  runsBeforeStart.delete(placeholderId);
+  for (const entry of entries.values()) {
+    const had = entry.items.delete(placeholderId);
+    const shown = item ? entry.items.get(item.id) : undefined;
+    const newer = !!shown && !shown.optimistic && shown.updated_at > item!.updated_at;
+    const takes = !!item && !newer && entry.accepts(item);
+    if (takes) {
+      entry.items.set(item!.id, item!);
+      entry.held.set(item!.id, Date.now());
+    }
+    if (had || takes) publish(entry);
+  }
+}
+
+/**
+ * Start work on a row of a document's list. Its card shows at once under the row's `work:<verb>:<key>`
+ * anchor and the server's item replaces it in one update; a failed start takes it away and throws.
+ */
+export async function startRowWork(
+  documentId: string, origin: WorkOriginRef, request: StartWorkRequest, card: { title: string; agent_id: string | null },
+): Promise<StartWorkResponse> {
+  // The anchor the server stamps on work started on a row (cognis/core/rich_work.py).
+  const anchor = `work:${request.verb}:${request.key}`;
+  // Row keys are local to a document: another document's start must not settle this placeholder.
+  const placeholder = `pending:${origin.type}:${origin.id}:${anchor}`;
+  insertOptimisticWork({ ...origin, anchor }, { id: placeholder, ...card });
+  try {
+    const reply = await api.workItems.start(documentId, request);
+    settleOptimisticWork(placeholder, reply.work_item);
+    return reply;
+  } catch (error) {
+    settleOptimisticWork(placeholder, null);
+    throw error;
+  }
+}
+
 /** Run an inline action; the response is the item's new state. */
 export async function actOnWorkItem(
-  item: WorkItem, action: Exclude<WorkItemAction, 'open' | 'send'>, input: WorkItemActionInput = {},
+  item: WorkItem, action: Exclude<WorkItemAction, 'open' | 'send' | 'continue'>, input: WorkItemActionInput = {},
 ): Promise<WorkItem> {
   const updated = await api.workItems.act(item.id, action, input);
   upsertWorkItem(updated);
   return updated;
 }
 
-/** One shared clock for "Běží · 2 min" and the 24 h fold; ticks while any card shows. */
-export const workClock: Readable<number> = readable(Date.now(), (set) => {
-  const timer = setInterval(() => set(Date.now()), 30_000);
-  return () => clearInterval(timer);
-});
+/** One shared clock for "Běží · 2 min" and the 24 h fold: the app's minute clock. */
+export const workClock: Readable<number> = now;
 
 /** Names and avatars of the agents doing the work: one read per app, on first use. */
 export interface WorkAgent { name: string; avatarUrl: string | null }
@@ -371,6 +507,7 @@ export const workAgents: Readable<Map<string, WorkAgent>> = readable(knownWorkAg
 
 /** Test seam: forget every origin and the socket subscription. */
 export function resetWorkItemsForTests() {
+  runsBeforeStart.clear();
   for (const entry of entries.values()) if (entry.timer) clearTimeout(entry.timer);
   entries.clear();
   changeListeners.clear();

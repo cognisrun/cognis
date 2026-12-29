@@ -9,6 +9,7 @@ presents an already admitted call again instead of reconciling it.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -20,6 +21,11 @@ import pytest
 from sqlalchemy import select
 
 from cognis.core.events import EventBus
+from cognis.core.step_profiles import (
+    SEED_STEP_PROFILES,
+    StepProfileDefinition,
+    StepProfileRegistry,
+)
 from cognis.core.task_execution import (
     TaskExecutionFence,
     TaskExecutionStore,
@@ -29,10 +35,18 @@ from cognis.core.task_execution import (
 from cognis.core.task_queue import TaskQueue, _row_to_task_model
 from cognis.core.tool_router import ToolRouter
 from cognis.core.workflow_step_scope import WorkflowStepDeclarationError, WorkflowStepReceipt
+from cognis.models.agent import AgentPermissions
 from cognis.models.session import EventAppendResult, EventReadResult
 from cognis.models.task import TaskStatus
 from cognis.models.tool import EvaluationResult, ToolDefinition, ToolResult, ToolSource
-from cognis.models.workflow import StepDefinition, Workflow, WorkflowState
+from cognis.models.workflow import (
+    StepDefinition,
+    StepProfileConfig,
+    StepProfileMode,
+    StepToolOverrides,
+    Workflow,
+    WorkflowState,
+)
 from cognis.providers.circuit_breaker import CircuitBreakerError
 from cognis.providers.executor.delivery import ExecutorDeliveryError
 from cognis.providers.guardrails.conflicts import EvaluationConflict
@@ -793,6 +807,247 @@ async def test_unbound_side_effect_on_a_transport_without_send_fence_stays_uncer
         assert "was not replayed" in recovered.workflow_state.step_outputs["append"]["error"]
         assert rt.executions == ["checked"]
         assert len(rt.ledger.admissions) == 1
+    finally:
+        await rt.db.dispose()
+
+
+def _set_agent(rt, *, guardrails: str, **fields) -> None:
+    """Change the step agent's settings, as an owner does between two attempts."""
+    agent, _ = rt.engine._resolve_step_agents.return_value
+    agent = agent.model_copy(
+        update={
+            "capabilities": agent.capabilities.model_copy(
+                update={"guardrails_backend": guardrails}
+            ),
+            **fields,
+        }
+    )
+    rt.engine._resolve_step_agents.return_value = (agent, agent)
+
+
+def _review_unavailable(operation: str) -> IntarisHTTPError:
+    """Intaris' answer while its reviewer model cannot run."""
+    request = httpx.Request("POST", f"https://intaris.example.org/{operation}")
+    return IntarisHTTPError(
+        httpx.HTTPStatusError(
+            "review_unavailable", request=request, response=httpx.Response(503, request=request)
+        ),
+        operation=operation,
+    )
+
+
+def _refuse_reviews(rt) -> None:
+    """Intaris keeps recording events but answers every review request with 503."""
+    for operation in ("declare_workflow_step", "evaluate", "report_reasoning"):
+        setattr(rt.ledger, operation, AsyncMock(side_effect=_review_unavailable(operation)))
+
+
+async def _runs_once(call, before_send, on_sent, *, executions):
+    await before_send("exec-active", "instance-before")
+    executions.append(call.arguments["content"])
+    await on_sent("exec-active", "instance-before")
+    return ToolResult(output="done")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("creation_origin", [None, "owner_configured"])
+@pytest.mark.parametrize("guardrails", ["none", "intaris"])
+async def test_only_an_agent_with_guardrails_waits_for_an_unavailable_review(
+    tmp_path, monkeypatch, guardrails, creation_origin
+):
+    rt = await _append_runtime(
+        tmp_path,
+        monkeypatch,
+        lambda *args: _runs_once(*args, executions=rt.executions),
+    )
+    _set_agent(rt, guardrails=guardrails)
+    _refuse_reviews(rt)
+    if creation_origin is not None:
+        # The owner's own step also reports its input to Intaris.
+        async with rt.factory() as db:
+            row = await db.get(TaskRow, rt.task.task_id)
+            row.creation_origin = creation_origin
+            row.source_type = "api"
+            await db.commit()
+    try:
+        controller = _Controller.start(rt.factory)
+        claim = await controller.store.claim_existing(rt.task.task_id, statuses={"running"})
+        task = await controller.run(rt, claim, _append_workflow())
+        if guardrails == "intaris":
+            assert task.status == TaskStatus.READY
+            assert rt.executions == []
+            return
+        assert task.status == TaskStatus.COMPLETED, _outcome(task)
+        assert rt.executions == ["checked"]
+        for operation in ("declare_workflow_step", "evaluate", "report_reasoning"):
+            getattr(rt.ledger, operation).assert_not_awaited()
+        # The step is still recorded in Intaris, which stores the session.
+        recorded = [event["type"] for log in rt.ledger._events.values() for event in log]
+        assert recorded[-2:] == ["tool_call", "tool_result"]
+    finally:
+        await rt.db.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier_attempt", ["refused", "admitted"])
+async def test_a_step_waiting_for_intaris_runs_once_after_its_agent_drops_guardrails(
+    tmp_path, monkeypatch, earlier_attempt
+):
+    rt = await _append_runtime(
+        tmp_path,
+        monkeypatch,
+        lambda *args: _runs_once(*args, executions=rt.executions),
+    )
+    _set_agent(rt, guardrails="intaris")
+    admit = rt.ledger.evaluate
+
+    async def unavailable(*args, **kwargs):
+        if earlier_attempt == "admitted":
+            # Intaris admits the call, but its answer never reaches the controller.
+            await admit(*args, **kwargs)
+        raise _review_unavailable("evaluate")
+
+    rt.ledger.evaluate = unavailable
+    workflow = _append_workflow()
+    try:
+        controller = _Controller.start(rt.factory)
+        claim = await controller.store.claim_existing(rt.task.task_id, statuses={"running"})
+        task = await controller.run(rt, claim, workflow)
+        for _ in range(2):
+            assert task.status == TaskStatus.READY, _outcome(task)
+            await _make_due(rt, rt.task.task_id)
+            task = await controller.run(rt, await controller.store.claim_ready(), workflow)
+        assert task.status == TaskStatus.READY, _outcome(task)
+        assert rt.executions == []
+        admissions = list(rt.ledger.admissions)
+
+        _set_agent(rt, guardrails="none")
+        _refuse_reviews(rt)
+        await _make_due(rt, rt.task.task_id)
+        deployed = _Controller.start(rt.factory)
+        task = await deployed.run(rt, await deployed.store.claim_ready(), workflow)
+        assert task.status == TaskStatus.COMPLETED, _outcome(task)
+        assert rt.executions == ["checked"]
+        assert rt.ledger.admissions == admissions
+        async with rt.factory() as db:
+            row = await db.get(TaskRow, rt.task.task_id)
+            assert not row.result_data.get("execution_recovery")
+    finally:
+        await rt.db.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_attempt_fenced", [False, True])
+async def test_a_released_write_interrupted_after_its_effect_is_not_run_again(
+    tmp_path, monkeypatch, first_attempt_fenced
+):
+    async def takes_effect_then_controller_stops(call, before_send, on_sent):
+        # Like a controller-run tool, the call never binds a transport.
+        rt.executions.append(call.arguments["content"])
+        raise _ControllerStopped
+
+    rt = await _append_runtime(tmp_path, monkeypatch, takes_effect_then_controller_stops)
+    rt.connection.binds_dispatch_before_send = first_attempt_fenced
+    _set_agent(rt, guardrails="intaris")
+    _refuse_reviews(rt)
+    workflow = _append_workflow()
+    try:
+        controller = _Controller.start(rt.factory)
+        claim = await controller.store.claim_existing(rt.task.task_id, statuses={"running"})
+        task = await controller.run(rt, claim, workflow)
+        assert task.status == TaskStatus.READY, _outcome(task)
+
+        # The replay may run on another executor, whose transport has no send fence.
+        rt.connection.binds_dispatch_before_send = False
+        _set_agent(rt, guardrails="none")
+        await _make_due(rt, rt.task.task_id)
+        deployed = _Controller.start(rt.factory)
+        with pytest.raises(_ControllerStopped):
+            await deployed.run(rt, await deployed.store.claim_ready(), workflow)
+
+        replacement = _Controller.start(rt.factory)
+        claim = await replacement.store.claim_existing(rt.task.task_id, statuses={"running"})
+        recovered = await replacement.run(rt, claim, workflow)
+        assert recovered.status == TaskStatus.FAILED
+        assert "was not replayed" in recovered.workflow_state.step_outputs["append"]["error"]
+        assert rt.executions == ["checked"]
+    finally:
+        await rt.db.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dispatched_with", ["intaris", "none"])
+async def test_an_uncertain_write_is_not_replayed_without_guardrails(
+    tmp_path, monkeypatch, dispatched_with
+):
+    async def controller_stops_after_send(call, before_send, on_sent):
+        await _runs_once(call, before_send, on_sent, executions=rt.executions)
+        raise _ControllerStopped
+
+    rt = await _append_runtime(tmp_path, monkeypatch, controller_stops_after_send)
+    _set_agent(rt, guardrails=dispatched_with)
+    workflow = _append_workflow()
+    try:
+        first = _Controller.start(rt.factory)
+        claim = await first.store.claim_existing(rt.task.task_id, statuses={"running"})
+        with pytest.raises(_ControllerStopped):
+            await first.run(rt, claim, workflow)
+        assert rt.executions == ["checked"]
+
+        _set_agent(rt, guardrails="none")
+        second = _Controller.start(rt.factory)
+        claim = await second.store.claim_existing(rt.task.task_id, statuses={"running"})
+        recovered = await second.run(rt, claim, workflow)
+        assert recovered.status == TaskStatus.FAILED
+        assert "was not replayed" in recovered.workflow_state.step_outputs["append"]["error"]
+        retrying, claim = await _retry_task(rt, rt.task.task_id)
+        retried = await retrying.run(rt, claim, workflow)
+        assert retried.status == TaskStatus.FAILED
+        assert rt.executions == ["checked"]
+    finally:
+        await rt.db.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["agent_deny", "hard_profile", "allow_side_effects"])
+async def test_a_step_without_guardrails_keeps_its_own_limits(tmp_path, monkeypatch, limit):
+    rt = await _append_runtime(
+        tmp_path,
+        monkeypatch,
+        lambda *args: _runs_once(*args, executions=rt.executions),
+    )
+    _refuse_reviews(rt)
+    workflow = _append_workflow()
+    fields = {}
+    if limit == "agent_deny":
+        fields["permissions"] = AgentPermissions(denied_tools=["write"])
+    elif limit == "hard_profile":
+        fields["tools"] = {"step_profile_id": "readers"}
+        rt.engine._agent_loop._step_profile_registry = StepProfileRegistry(
+            definitions=[
+                *SEED_STEP_PROFILES.values(),
+                StepProfileDefinition(
+                    profile_id="readers",
+                    name="Readers",
+                    mode=StepProfileMode.HARD,
+                    config=StepProfileConfig(tool_overrides=StepToolOverrides(include=["read"])),
+                ),
+            ]
+        )
+    else:
+        workflow.steps[0].tool_call.allow_side_effects = False
+    _set_agent(rt, guardrails="none", **fields)
+    try:
+        controller = _Controller.start(rt.factory)
+        claim = await controller.store.claim_existing(rt.task.task_id, statuses={"running"})
+        task = await controller.run(rt, claim, workflow)
+        assert task.status == TaskStatus.FAILED
+        assert {
+            "agent_deny": "Tool denied by agent policy",
+            "hard_profile": "tool_not_in_profile",
+            "allow_side_effects": "set allow_side_effects=true",
+        }[limit] in _outcome(task)
+        assert rt.executions == []
     finally:
         await rt.db.dispose()
 
@@ -1648,3 +1903,90 @@ async def test_recovery_never_settles_a_step_from_a_preview(tmp_path, monkeypatc
         assert len(rt.ledger.admissions) == 1
     finally:
         await _close_sql_runtime(rt)
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_revocation_leaves_the_value_the_owner_stored_since(tmp_path, monkeypatch):
+    """The first attempt waited for Intaris, so recovery takes the second one for unsent."""
+    from cognis.core.credential_management import CredentialManagement, ManagedStore
+    from cognis.providers.credentials.encrypted_db import EncryptedDBCredentialsProvider
+    from cognis.store.models import Agent
+    from cognis.tools.builtin.credential_management import CHANGE_CREDENTIAL_TOOL
+
+    rt = await _durable_runtime(tmp_path, monkeypatch)
+    rt.engine._resolve_step_runtime.return_value.tool_registry.register(
+        RegisteredTool(definition=CHANGE_CREDENTIAL_TOOL)
+    )
+    key_path = tmp_path / "credential-key"
+    key_path.write_bytes(base64.urlsafe_b64encode(b"k" * 32))
+    credentials = EncryptedDBCredentialsProvider(rt.factory, str(key_path))
+    revocations = []
+    service = CredentialManagement(rt.factory, credentials, values_changed=revocations.append)
+    rt.engine._agent_loop.tool_router.system_management = SimpleNamespace(stored_values=service)
+    permissions = AgentPermissions(allowed_credentials=["weather"])
+    _set_agent(rt, guardrails="intaris", permissions=permissions)
+    owner = rt.task.created_by
+
+    async def store_value(value):
+        await credentials.upsert_credential(
+            credential_id="weather",
+            user_email=owner,
+            kind="token",
+            label="Weather",
+            payload={"token": value},
+        )
+
+    async with rt.factory() as db:
+        (await db.get(Agent, rt.task.agent_id)).permissions = permissions.model_dump(mode="json")
+        await db.commit()
+    await store_value("old-value")
+    seen = await service.get_credential(
+        ManagedStore(owner, rt.task.agent_id, granted=frozenset({"weather"})), "weather"
+    )
+    workflow = _executor_step_workflow(
+        {
+            "tool": "change_credential",
+            "allow_side_effects": True,
+            "args": {
+                "action": "revoke",
+                "credential_id": "weather",
+                "confirmation": seen["confirmation"],
+            },
+        }
+    )
+    evaluate, record_events = rt.ledger.evaluate, rt.ledger.record_events
+
+    async def stop_before_the_result_is_recorded(**kwargs):
+        if any(event.type == "tool_result" for event in kwargs["events"]):
+            raise _ControllerStopped
+        return await record_events(**kwargs)
+
+    try:
+        rt.ledger.evaluate = AsyncMock(side_effect=_review_unavailable("evaluate"))
+        first = _Controller.start(rt.factory)
+        claim = await first.store.claim_existing(rt.task.task_id, statuses={"running"})
+        assert (await first.run(rt, claim, workflow)).status == TaskStatus.READY
+        assert revocations == []
+
+        rt.ledger.evaluate = evaluate
+        rt.ledger.record_events = stop_before_the_result_is_recorded
+        await _make_due(rt, rt.task.task_id)
+        with pytest.raises(_ControllerStopped):
+            await first.run(rt, await first.store.claim_ready(), workflow)
+        assert revocations == [owner]
+
+        rt.ledger.record_events = record_events
+        await store_value("new-value")
+        second = _Controller.start(rt.factory)
+        claim = await second.store.claim_existing(rt.task.task_id, statuses={"running"})
+        recovered = await second.run(rt, claim, workflow)
+
+        # Recovery did repeat the call; the tool refused it.
+        assert len(rt.ledger.admissions) == 2
+        assert recovered.status == TaskStatus.FAILED
+        assert "stored_value_changed" in _outcome(recovered)
+        assert revocations == [owner]
+        resolved = await credentials.resolve_owner_value("weather", "token", user_email=owner)
+        assert resolved.value == "new-value"
+    finally:
+        await rt.db.dispose()

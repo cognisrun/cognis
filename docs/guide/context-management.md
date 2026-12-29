@@ -143,6 +143,9 @@ required savings are reached:
   windows this is normally all 10), explicitly protected outputs (including results the agent recovered twice in
   the turn), incomplete groups (a call without its result), user and assistant
   text, instructions and notices.
+- A result above 50,000 characters that entered the transcript without the
+  ingestion cap has no protected place: it is cleared even when it is recent. The
+  other results of its group stay verbatim.
 - A textual result is replaced only when the placeholder is at most half its
   size; short results stay verbatim.
 
@@ -479,7 +482,10 @@ token, at least 8,000 and at most 50,000 characters) is middle-truncated when it
 enters the transcript. The full output is stored and the truncated result names
 `read_tool_output` with an offset to read the rest. On 400k and 1M windows the
 cap stays at the 50,000 characters it always had; on small windows it keeps one
-result from filling the prompt. Assembly never drops whole messages: when the
+result from filling the prompt. The cap also covers results the controller answers
+itself, such as tool search, credential lists, comments and delegation. Two
+results stay whole on a small window: a regular `describe_tool` outline, and the
+pages of a document chat, which has no `read_tool_output`. Assembly never drops whole messages: when the
 projection is not enough, compaction takes over.
 
 ## Emergency compaction
@@ -492,11 +498,60 @@ Compaction is the emergency brake, not part of normal operation. It runs when:
   (`pre_model_pressure`, or `tool_loop_pressure` when the request follows tool
   results);
 - the provider reports a context overflow (one replay);
-- you run `/compact`, or idle checkpoint compaction fires (a lifecycle policy
-  with its own interval and minimum event count).
+- you run `/compact`, or a long-lived chat renews its session (below).
 
 Pressure left at the end of a turn is not compacted then: the next turn's first
 request meets the same check.
+
+When the history is too short to summarize, the request is still sent if it fits
+the prompt budget; the turn stops only when it does not.
+
+### Daily renewal of long-lived chats
+
+Main, agent-direct and external channel chats run for days, so they are also
+compacted once a day without pressure (`idle_checkpoint` trigger; owner
+`cognis/core/chat_renewal.py`). A chat renews when it has been quiet for
+`session.long_lived_chat_idle_compaction_seconds` (6 hours; `0` disables
+renewal), its active session is at least 20 hours old and it has at least
+`session.long_lived_chat_idle_compaction_min_events` (20) uncompacted events.
+The 20 hours keep it to one renewal a day and let renewals settle in the
+night's quiet period. A chat whose whole history would stay verbatim in the
+renewed session (its newest `session.compaction_preserve_turns` turns, 10, that
+fit in 30% of the prompt budget) has nothing to summarize: its renewal does not
+start and leaves no notice. The summary request is prepared first, because its
+target and prompt budget size what stays verbatim; one compaction timeout bounds
+preparation and summary together, and a failed preparation decides as the
+mechanical fallback would. Managed agent conversations and topic conversations
+never renew this way.
+
+- **Between turns.** One controller sweeps every 10 minutes for quiet chats and
+  renews them. It holds the conversation's direct-turn lease while it does, so
+  no controller starts a turn of that chat meanwhile; a message admitted during
+  the renewal runs on the renewed session afterwards. Rotation re-checks the
+  lease in its transaction: a renewal that lost the lease before rotation
+  leaves the session as it was; a started rotation finishes even when the
+  sweep is stopped. The renewal runs as the chat's user and agent. A busy chat
+  is retried after an hour; a renewal that ran without rotating (too few
+  events, nothing to summarize, failed summary) is retried after six hours or
+  new activity, so a lasting failure adds a few notices a day, not one an hour.
+- **Before a turn.** A turn of a chat the sweep missed renews it before its
+  first request, under the turn's own direct-turn fence: a turn that lost its
+  lease stops instead of rotating. The quiet period ends with the newest
+  settled direct-turn request, because admission already stamps the
+  conversation's activity with the incoming message.
+
+These chats are summarized by topic (open topics with state, decisions and open
+items; standing preferences; pending user requests; background work; recent
+exchanges; critical context), also when they are compacted under pressure or by
+`/compact`. A renewal adds that the agent's own TODOs and planned next steps are
+history in the renewed session.
+
+The summary request of a renewal or `/compact` is prepared for the session's
+bound target. When the session has an explicit model selection (an agent or
+session model, such as a `cognis/<route>`), it is sent through that selection:
+if the bound account is unavailable (rate limit, open circuit), it moves to
+another account of the same model on the route, like a turn's request. It never
+switches to another model, because the kept tail was sized for this one.
 
 Typically tool schemas, protected results and non-tool text alone fill about
 70% of the budget or more; on small windows that happens often (see the

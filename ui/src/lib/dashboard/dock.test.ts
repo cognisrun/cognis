@@ -5,8 +5,10 @@ import {
   agentLastActivity,
   appLastActivity,
   DOCK_CAPS,
+  dockFit,
   dockLeftGroup,
   dockOverflow,
+  dockPinKeyOfChat,
   dockPinPosition,
   dockStack,
   DockLabelTimer,
@@ -125,6 +127,21 @@ describe('dockChatEntries', () => {
       work: [], openConversationIds: [], projectId: 'apollo',
     });
     expect(entries.map((entry) => entry.key)).toEqual(['conversation:c2', 'conversation:c3']);
+  });
+
+  it("leaves out an agent's main chat, which the agent tile already holds", () => {
+    const main = {
+      ...conversation('main'),
+      context: { type: 'web', ref: null, platform_data: { kind: 'agent_direct' }, memory_labels: {} },
+    } as Conversation;
+    const entries = dockChatEntries({
+      pins: ['conversation:main', 'conversation:c1'], summaries: { ...summaries, main }, agents: [ada],
+      work: [], openConversationIds: [],
+    });
+    expect(entries.map((entry) => entry.key)).toEqual(['conversation:c1']);
+    // Keeping the main chat in the dock keeps its agent instead.
+    expect(dockPinKeyOfChat(main)).toBe('agent:ada');
+    expect(dockPinKeyOfChat(conversation('c1'))).toBe('conversation:c1');
   });
 });
 
@@ -355,5 +372,31 @@ describe('dockOverflow', () => {
 
   it('has no urgent state when the stack holds only quiet windows', () => {
     expect(dockOverflow(['w1', 'w2', 'w3'], 2 * 52, () => quiet).urgent).toBeNull();
+  });
+});
+
+describe('dockFit', () => {
+  const counts = { agents: { total: 8, forced: 1 }, apps: { total: 9, forced: 3 }, projects: { total: 0, forced: 0 } };
+  const base = { caps: { agents: 4, apps: 5, projects: 3 }, counts, pinnedChats: 0, windows: 8, chip: false, plus: true };
+
+  it('fits everything while the row is unmeasured', () => {
+    expect(dockFit({ ...base, width: null })).toEqual({ caps: base.caps, windowSlots: 8 });
+  });
+
+  it('keeps the caps when the row is wide enough, and spends what the windows leave on the launcher kinds', () => {
+    expect(dockFit({ ...base, width: 1366 }).caps).toEqual(base.caps);
+    // 1024 px less the padding (26), 8 windows (450), Show dashboard and plus (84) and three separators (99) is 365:
+    // six launcher tiles at 58 px less two group ends, a stack counting as one.
+    const { caps } = dockFit({ ...base, width: 1024 });
+    const tiles = (kind: 'agents' | 'apps') => Math.max(counts[kind].forced, Math.min(counts[kind].total, caps[kind])) + 1;
+    expect(tiles('agents') + tiles('apps')).toBe(6);
+  });
+
+  it('never takes an open or pinned item out of a kind, however narrow the row, and then squeezes the windows', () => {
+    const fit = dockFit({ ...base, width: 700 });
+    expect(Math.max(counts.agents.forced, Math.min(counts.agents.total, fit.caps.agents))).toBe(1);
+    expect(Math.max(counts.apps.forced, Math.min(counts.apps.total, fit.caps.apps))).toBe(3);
+    expect(fit.windowSlots).toBeLessThan(8);
+    expect(fit.windowSlots).toBeGreaterThanOrEqual(1);
   });
 });

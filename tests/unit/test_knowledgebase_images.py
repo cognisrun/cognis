@@ -239,20 +239,16 @@ async def test_create_assign_ingest_image_search_and_original_provenance(tmp_pat
         resolved = await loop._resolve_introspection_dynamic_options(
             ctx, [MANAGE_AGENTS_TOOL, CALL_TOOL_TOOL]
         )
-        descriptor = describe_available_tool(resolved, "manage_agents")["descriptor"]
-        tools_set = next(op for op in descriptor["operations"] if op["operation"] == "tools_set")
+        tools_set, settings_op, kb_set = (
+            describe_available_tool(resolved, "manage_agents", name)["descriptor"]["operation"]
+            for name in ("tools_set", "settings_update", "knowledgebases_set")
+        )
         choices = {option["source"]: option["values"] for option in tools_set["dynamic_options"]}
         assert choices["agent_management.assignable_tools"] == ["builtin:manage_agents"]
-        settings_op = next(
-            op for op in descriptor["operations"] if op["operation"] == "settings_update"
-        )
         assert any(
             "system:direct" in value["workflow_ids"]
             for option in settings_op["dynamic_options"]
             for value in option["values"]
-        )
-        kb_set = next(
-            op for op in descriptor["operations"] if op["operation"] == "knowledgebases_set"
         )
         assert any(
             value["knowledgebase_id"] == kb.knowledgebase_id

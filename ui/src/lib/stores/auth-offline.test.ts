@@ -83,6 +83,61 @@ describe('offline auth bootstrap', () => {
     unsubscribe();
   });
 
+  describe('cold start with a remembered account', () => {
+    /** Verify once, then start a fresh app instance (the system discarded the page) over the same device storage. */
+    async function rememberedThenCold() {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(meResponse());
+      await auth.bootstrap();
+      vi.resetModules();
+      const fresh = await import('./auth');
+      const { documentCoordination: coordination, StaleDocumentError: Stale } = await import('$lib/document-coordination');
+      let answer!: (response: Response) => void;
+      vi.spyOn(globalThis, 'fetch').mockReturnValueOnce(new Promise<Response>((resolve) => { answer = resolve; }));
+      void fresh.auth.bootstrap();
+      await vi.waitFor(() => expect(fresh.auth.getSnapshot().provisional).toBe(true));
+      return { auth: fresh.auth, readLastVerifiedUser: fresh.readLastVerifiedUser, coordination, Stale, answer };
+    }
+
+    it('shows the account at once and holds account requests until the server confirms it', async () => {
+      const cold = await rememberedThenCold();
+      expect(cold.auth.getSnapshot()).toMatchObject({ status: 'authenticated', user: { email: 'user@example.com' } });
+      let sent = false;
+      const held = cold.coordination().capture().validate().then(() => { sent = true; });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(sent).toBe(false);
+      cold.answer(meResponse());
+      await held;
+      expect(cold.auth.getSnapshot()).toMatchObject({ status: 'authenticated', offline: false });
+      expect(cold.auth.getSnapshot().provisional).toBeFalsy();
+    });
+
+    it('ends quietly, without sending held requests, when the server has another account', async () => {
+      const cold = await rememberedThenCold();
+      const held = cold.coordination().capture().validate();
+      cold.answer(new Response(JSON.stringify({ ...user, email: 'other@example.com' }), { status: 200, headers: jsonHeaders }));
+      await expect(held).rejects.toBeInstanceOf(cold.Stale);
+      await vi.waitFor(() => expect(cold.auth.getSnapshot()).toMatchObject({ status: 'anonymous', error: null, user: null }));
+      expect(cold.readLastVerifiedUser()).toBeNull();
+    });
+
+    it('keeps account requests held when the account check fails without an answer', async () => {
+      const cold = await rememberedThenCold();
+      let sent = false;
+      void cold.coordination().capture().validate().then(() => { sent = true; }, () => undefined);
+      cold.answer(new Response('upstream failure', { status: 502 }));
+      await vi.waitFor(() => expect(cold.auth.getSnapshot()).toMatchObject({ status: 'authenticated', offline: true, provisional: true }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(sent).toBe(false);
+    });
+
+    it('goes to sign-in without an error when the server rejects the session', async () => {
+      const cold = await rememberedThenCold();
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('{}', { status: 401, headers: jsonHeaders }));
+      cold.answer(new Response('{}', { status: 401, headers: jsonHeaders }));
+      await vi.waitFor(() => expect(cold.auth.getSnapshot()).toMatchObject({ status: 'anonymous', error: null }));
+    });
+  });
+
   it('returns to a verified online session once the server answers', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(meResponse());
     await auth.bootstrap();

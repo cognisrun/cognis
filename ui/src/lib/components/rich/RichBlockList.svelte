@@ -2,18 +2,23 @@
   import { blockTitle, RICH_FILTER_BLOCK_TYPES, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
   import { resolveNumberFormat } from '$lib/rich-value-tone';
   import { addDays, browserTimeRangeLocale, formatDateRange } from '$lib/time-range';
-  import { blockSpan } from './block-helpers';
+  import { blockSpan, isBareAction } from './block-helpers';
   import RichBlockView from './RichBlockView.svelte';
+  import ProgressiveBlock from './ProgressiveBlock.svelte';
   import RichAnnotations from '../feedback/annotations/RichAnnotations.svelte';
   import FilterGroup from './FilterGroup.svelte';
+  import ItemFilterBar from './ItemFilterBar.svelte';
   import { datePresetLabel } from './date-presets';
   import { getLiveContext } from './live-data';
   import { getRichViewerContext } from './viewer-context';
+  import { pageFilterScope } from '$lib/items/page-filter';
 
   export let blocks: RichBlock[] = [];
   export let sources: Record<string, unknown>[] = [];
   export let mediaUrlFor: RichMediaUrlFor = () => '';
   const viewer = getRichViewerContext();
+  // The page's lists and its filter bar meet here, wherever on the page they are.
+  pageFilterScope(viewer?.filterScopes, viewer?.currentPage() ?? '');
   const liveState = getLiveContext()?.state;
 
   function snapshotValue(block: RichBlock, value: unknown, locale: string): string {
@@ -25,11 +30,28 @@
     if (typeof value === 'boolean') return value ? 'On' : 'Off';
     return Array.isArray(value) ? value.map(String).join(', ') : String(value ?? '').trim();
   }
-  $: groups = blocks.reduce<{ filters: boolean; items: { block: RichBlock; index: number }[] }[]>((groups, block, index) => {
-    const filters = RICH_FILTER_BLOCK_TYPES.has(String(block.type));
+  // A choice that reads as the page's title keeps its bar open on a phone, with a Copy button in it.
+  const isTitle = (block: RichBlock) => block.type === 'select' && block.variant === 'title';
+  $: titled = blocks.some(isTitle);
+  const copiesOnly = (block: RichBlock) => block.type === 'actions' && 'copy_text' in block && !block.items && !blockTitle(block);
+  type Entry = { block: RichBlock; index: number };
+  type Group = { filters: boolean; options: boolean; items: Entry[]; bar?: Entry; launch?: Entry };
+  // The page's own buttons right before the item filter end its bar (Add work); a phone shows their icons only.
+  const launches = (block: RichBlock) => block.type === 'actions' && Array.isArray(block.items) && block.items.every((entry) => !!(entry as { icon?: unknown })?.icon) && !('copy_text' in block) && !blockTitle(block);
+  // Consecutive filter blocks form one filter bar, together with the item filter that follows them;
+  // consecutive bare action buttons one set of options.
+  $: groups = blocks.reduce<Group[]>((groups, block, index) => {
+    const filters = RICH_FILTER_BLOCK_TYPES.has(String(block.type)) || (titled && copiesOnly(block));
+    const options = isBareAction(block);
     const previous = groups.at(-1);
-    if (filters && previous?.filters) previous.items.push({ block, index });
-    else groups.push({ filters, items: [{ block, index }] });
+    const beside = groups.at(-2);
+    if (block.type === 'item_filter' && !viewer?.exportMode && previous && !previous.bar && previous.items.length === 1 && launches(previous.items[0].block)) {
+      const launch = groups.pop()!.items[0];
+      if (beside?.filters && !beside.bar && !beside.items.some((item) => isTitle(item.block))) { beside.bar = { block, index }; beside.launch = launch; }
+      else groups.push({ filters: true, options: false, items: [], bar: { block, index }, launch });
+    } else if (block.type === 'item_filter' && previous?.filters && !previous.bar && !previous.items.some((item) => isTitle(item.block)) && !viewer?.exportMode) previous.bar = { block, index };
+    else if (previous && !previous.bar && ((filters && previous.filters) || (options && previous.options))) previous.items.push({ block, index });
+    else groups.push({ filters, options, items: [{ block, index }] });
     return groups;
   }, []);
 
@@ -49,10 +71,26 @@
         return value ? [`${blockTitle(block) || name}: ${value}`] : [];
       })}
       {#if summary.length}<p class="snapshot-filters">Snapshot · {summary.join(' · ')}</p>{/if}
+    {:else if group.filters && group.bar}
+      {@const bar = group.bar}
+      {@const launch = group.launch}
+      {#snippet launcher()}{#if launch}{@render annotated(launch.block, launch.index)}{/if}{/snippet}
+      <ItemFilterBar params={group.items.map(({ block }) => ({ name: String(block.param ?? ''), label: blockTitle(block) || String(block.param ?? '') }))} launcher={launch ? launcher : undefined}>
+        {#snippet filters()}
+          <FilterGroup inline saveDefaults={group.items.some(({ block }) => block.__filter_defaults === true)}>
+            {#each group.items as { block, index }}{@render annotated(block, index)}{/each}
+          </FilterGroup>
+        {/snippet}
+        {@render annotated(bar.block, bar.index)}
+      </ItemFilterBar>
     {:else if group.filters}
-      <FilterGroup saveDefaults={group.items.some(({ block }) => block.__filter_defaults === true)}>
+      <FilterGroup titled={group.items.some(({ block }) => isTitle(block))} saveDefaults={group.items.some(({ block }) => block.__filter_defaults === true)}>
         {#each group.items as { block, index }}{@render annotated(block, index)}{/each}
       </FilterGroup>
+    {:else if group.options}
+      <div class="rich-action-set">
+        {#each group.items as { block, index }}{@render annotated(block, index)}{/each}
+      </div>
     {:else}
       {#each group.items as { block, index }}{@render annotated(block, index)}{/each}
     {/if}
@@ -66,7 +104,7 @@
       {#if typeof block.__legacy_anchor === 'string'}
         <span class="rich-legacy-anchor" id={block.__legacy_anchor} aria-hidden="true"></span>
       {/if}
-      <RichBlockView {block} {sources} {mediaUrlFor} />
+      <ProgressiveBlock {block}><RichBlockView {block} {sources} {mediaUrlFor} /></ProgressiveBlock>
     </RichAnnotations>
 {/snippet}
 
@@ -116,4 +154,8 @@
       transform: translateY(0);
     }
   }
+
+  /* A decision's options read as one set, not as separate blocks. */
+  .rich-action-set { display: flex; flex-direction: column; align-items: flex-start; gap: .625rem; min-width: 0; }
+  .rich-action-set > :global(.rich-block-anchor) { align-self: stretch; }
 </style>

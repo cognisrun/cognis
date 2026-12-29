@@ -82,6 +82,8 @@ RECORDING_ROUTES = {
     "/api/v1/public/feedback/data",
     "/api/v1/public/feedback/custom-sources/{artifact_id}",
     "/api/v1/public/feedback/custom-assets/{artifact_id}",
+    "/api/v1/public/feedback/media/{media_key}",
+    "/api/v1/public/feedback/map-tiles/{z}/{x}/{y}.png",
     "/api/v1/public/feedback/events",
     "/api/v1/public/feedback/source",
     "/api/v1/public/feedback/source/bytes",
@@ -115,6 +117,8 @@ NOT_RECORDING_ROUTES = {
     "/api/v1/deliverables/{deliverable_id}/chat/timeline",
     "/api/v1/deliverables/{deliverable_id}/action-runs",
     "/api/v1/deliverables/{deliverable_id}/action-runs/{run_id}",
+    # Where the request to the agent about a failed run stands.
+    "/api/v1/deliverables/{deliverable_id}/action-runs/{run_id}/fix",
     "/api/v1/library/items",
     "/api/v1/library/items/{kind}/{ref}",
     "/api/v1/library/items/{kind}/{ref}/people",
@@ -216,6 +220,9 @@ NOT_RECORDING_WRITE_ROUTES = {
     "DELETE /api/v1/library/trash/{trash_id}",
     "POST /api/v1/deliverables/{deliverable_id}/actions/{name}/uploads/{input_name}",
     "POST /api/v1/deliverables/{deliverable_id}/actions/{name}/runs",
+    # A comment on a failed run, and agent work on a row: started like an action.
+    "POST /api/v1/deliverables/{deliverable_id}/action-runs/{run_id}/fix",
+    "POST /api/v1/deliverables/{deliverable_id}/work",
     "POST /api/v1/deliverables/{deliverable_id}/defaults",
     "POST /api/v1/deliverables/{deliverable_id}/share-link",
 }

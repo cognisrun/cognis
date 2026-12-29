@@ -8,7 +8,7 @@ const snapshot = (seconds: number): ExecutorResourceSnapshot => ({
   os: 'linux', arch: 'x86_64',
   cpu: { utilization_percent: 30, model: null, logical_cores: 8, physical_cores: 4 },
   memory: { used_bytes: 50, total_bytes: 100, available_bytes: 50, unified: false },
-  accelerators: null, ollama: null, ollama_model_store: null, runtime: null
+  accelerators: null, ollama: null, ollama_model_store: null, shared_memory: null, runtime: null
 });
 
 describe('executor monitor history', () => {

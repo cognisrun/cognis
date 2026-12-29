@@ -11,6 +11,7 @@ from cognis.api.common import (
     require_admin,
     require_current_user,
 )
+from cognis.api.executor_runtime import check_mcp_values_soon
 from cognis.api.models import SecretResponse, SecretUpsertRequest
 from cognis.api.serializers import secret_to_response
 from cognis.api.web_reconfigure import (
@@ -30,7 +31,14 @@ async def secret_list(request: Request) -> list[SecretResponse]:
     user = require_current_user(request)
     rows = await request.app.state.providers.secrets.list_secrets(user.email)
     if user.role == "admin":
-        rows.extend(await request.app.state.providers.secrets.list_secrets(SYSTEM_USER_EMAIL))
+        # Only system-scope rows are addressable here (scope "system" maps to the system
+        # owner on upsert/delete). Other system-owned rows are provider state, such as
+        # shared-provider OAuth tokens, and would collide with the admin's own rows.
+        rows.extend(
+            row
+            for row in await request.app.state.providers.secrets.list_secrets(SYSTEM_USER_EMAIL)
+            if row["scope"] == "system"
+        )
     return [secret_to_response(row) for row in rows]
 
 
@@ -41,6 +49,11 @@ async def secret_upsert(request: Request, payload: SecretUpsertRequest) -> dict[
     scope = "system" if payload.scope == "global" else payload.scope
     if scope == "system":
         require_admin(request)
+    if (scope == "agent") != (payload.agent_id is not None):
+        # A lookup uses the agent only in the agent scope: nothing could ever read this secret.
+        raise api_exception(
+            400, "invalid_request", "Only a secret with the scope agent has an agent_id"
+        )
     if payload.agent_id is not None:
         async with request.app.state.session_factory() as session:
             agent = await get_agent(session, payload.agent_id)
@@ -80,6 +93,7 @@ async def secret_upsert(request: Request, payload: SecretUpsertRequest) -> dict[
             agent_id=payload.agent_id,
             description=payload.description,
         )
+    check_mcp_values_soon(request.app, owner_email=None if scope == "system" else user.email)
     return {"ok": True}
 
 
@@ -128,4 +142,7 @@ async def secret_delete(
         )
     if not ok:
         raise api_exception(404, "not_found", "Secret not found")
+    check_mcp_values_soon(
+        request.app, owner_email=None if normalized_scope == "system" else user.email
+    )
     return {"ok": True}

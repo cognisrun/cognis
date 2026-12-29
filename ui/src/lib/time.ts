@@ -99,12 +99,18 @@ export function formatDuration(
   return `${hours}h ${minutes % 60}m`;
 }
 
-/** Format as "20:34 · 3 min ago". Updates via the `now` parameter. */
+/**
+ * Format when something happened as "20:34 · 3 minutes ago". Updates via the `now` parameter.
+ *
+ * The shared clock can be up to a minute behind a new event, so an event later than `now`
+ * counts as just now. Use {@link formatRelativeTime} for times that can lie ahead.
+ */
 export function formatCompactTime(value: string | null, now = new Date()): string {
-  const short = formatShortTime(value);
-  if (!short) {
+  const at = normalizeDate(value);
+  if (!at) {
     return '';
   }
-  const relative = formatRelativeTime(value, now);
+  const short = formatShortTime(value);
+  const relative = formatRelativeTime(value, at > now ? at : now);
   return `${short} · ${relative}`;
 }

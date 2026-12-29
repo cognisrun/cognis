@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -33,6 +34,7 @@ PRODUCT = f"{STORE}/packages/cognis.journal"
 JOURNAL_VERSION = json.loads((BUNDLED_ROOT / "journal" / "cognis-package.json").read_text())[
     "version"
 ]
+JOURNAL_CHANGELOG = (BUNDLED_ROOT / "journal" / "CHANGELOG.md").read_text()
 MEDIA = f"{PRODUCT}/versions/{JOURNAL_VERSION}/media"
 
 
@@ -163,10 +165,11 @@ async def test_journal_catalog_and_product(tmp_path: Path, email: str, role: str
         "developer",
         "fun",
     ]
-    # Cognis bundles Journal and My Day; Journal is the featured app.
+    # Cognis bundles Journal, My Day and Work board; Journal is the featured app.
     assert [item["package_id"] for item in catalog["listings"]] == [
         "cognis.journal",
         "cognis.my-day",
+        "cognis.work-board",
     ]
     listing = catalog["listings"][0]
     assert catalog["featured"] == listing
@@ -185,7 +188,7 @@ async def test_journal_catalog_and_product(tmp_path: Path, email: str, role: str
     assert listing["latest_version"] == listing["installed_version"] == JOURNAL_VERSION
     assert listing["update_available"] is False
     assert listing["icon_url"] == f"{MEDIA}/media/icon.svg"
-    assert listing["banner_url"] == f"{MEDIA}/media/banner.webp"
+    assert listing["banner_url"] == f"{MEDIA}/media/store-banner.webp"
     assert listing["configuration_count"] == (2 if email == OWNER else 0)
     assert listing["health_status"] == ("error" if email == OWNER else None)
     expected_configs = [("pcfg_followup", "error", 1), ("pcfg_personal", "ok", 0)]
@@ -199,23 +202,16 @@ async def test_journal_catalog_and_product(tmp_path: Path, email: str, role: str
     } == ({("alice@example.org", "Alice")} if email == OWNER else set())
     assert product["description_md"]
     # Version history comes from the package CHANGELOG, newest first.
-    assert [version["version"] for version in product["versions"]] == [
-        "1.4.1",
-        "1.4.0",
-        "1.3.3",
-        "1.3.2",
-        "1.3.1",
-        "1.3.0",
-        "1.2.1",
-        "1.2.0",
-        "1.1.0",
-        "1.0.0",
-    ]
-    assert product["versions"][0]["released_at"] == "2026-12-17"
-    assert "### Fixed" in product["versions"][0]["notes_md"]
+    history = re.findall(r"^## \[(.+?)\] - (\S+)$", JOURNAL_CHANGELOG, re.MULTILINE)
+    assert history[0][0] == JOURNAL_VERSION
+    assert [
+        (version["version"], version["released_at"]) for version in product["versions"]
+    ] == history
+    newest = product["versions"][0]["notes_md"]
+    assert newest and newest in JOURNAL_CHANGELOG
     assert [image["url"] for image in product["screenshots"]] == [
-        *(f"{MEDIA}/media/screenshot-{index}.webp" for index in range(1, 4)),
-        f"{MEDIA}/media/screenshot-garden.webp",
+        f"{MEDIA}/media/{name}.webp"
+        for name in ("panel-lists", "panel-garden", "panel-history", "desktop")
     ]
     assert product["information"]["source_label"] == "Included with Cognis"
     assert [
@@ -505,12 +501,12 @@ async def test_media_is_declared_versioned_and_sandboxed(
             '<svg xmlns="http://www.w3.org/2000/svg">'
             '<rect width="5" height="5" onload="bad()"/><script>bad()</script></svg>'
         )
-        raster = (BUNDLED_ROOT / "journal/media/banner.webp").read_bytes()
-        (root / "media/banner.webp").write_bytes(raster)
+        raster = (BUNDLED_ROOT / "journal/media/store-banner.webp").read_bytes()
+        (root / "media/store-banner.webp").write_bytes(raster)
         (root / "media/undeclared.webp").write_bytes(raster)
         outside = tmp_path / "outside.webp"
         outside.write_bytes(raster)
-        (root / "media/screenshot-1.webp").symlink_to(outside)
+        (root / "media/panel-lists.webp").symlink_to(outside)
         (root / "README.md").write_text("Not Store media.")
         monkeypatch.setattr(
             service,
@@ -519,13 +515,13 @@ async def test_media_is_declared_versioned_and_sandboxed(
         )
         async with store_client(env, AuthenticatedUser(VIEWER, "viewer")) as client:
             svg = await client.get(f"{MEDIA}/media/icon.svg")
-            webp = await client.get(f"{MEDIA}/media/banner.webp")
+            webp = await client.get(f"{MEDIA}/media/store-banner.webp")
             for path in (
                 f"{MEDIA}/media/undeclared.webp",
-                f"{MEDIA}/media/screenshot-1.webp",
+                f"{MEDIA}/media/panel-lists.webp",
                 f"{MEDIA}/README.md",
                 f"{MEDIA}/media/%2e%2e/README.md",
-                f"{MEDIA}/media/%2e%2e/media/banner.webp",
+                f"{MEDIA}/media/%2e%2e/media/store-banner.webp",
                 f"{PRODUCT}/versions/1.0.1/media/media/icon.svg",
             ):
                 refused = await client.get(path)

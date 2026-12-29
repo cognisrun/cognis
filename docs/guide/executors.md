@@ -16,7 +16,8 @@ filesystem cannot provide process-replacement recovery.
 After an executor process restart, the controller can fetch stored results.
 A call that was accepted but has no stored result is indeterminate: the
 executor cannot prove whether an external mutation finished, so the controller
-never replays it. Never delete the journal as a recovery shortcut.
+never replays it. Never delete the journal as a recovery shortcut; the executor
+sets a damaged journal aside itself (see below).
 
 Agent run steps receive an explicit unknown-outcome result when a mutation cannot
 be recovered. The agent must inspect the affected files or external state on the
@@ -44,14 +45,47 @@ may contain sensitive data and must not be copied into logs or public
 diagnostics. Permissions are restricted to the executor user. Acknowledgement is
 a settlement hint, not a claim of generic exactly-once external effects.
 
-Stop the old executor before upgrading. On first start, the new executor copies
-acceptance markers and completed, unacknowledged results from `calls.sqlite3`
-before removing the old journal. The controller can fetch and acknowledge those
-results without repeating the calls. Imported results get 24 hours from import
-to settle and are not evicted to make room for new dead letters. Allow space for
-both journals during migration. If the copy fails, the executor keeps the old
-journal and refuses new calls until it can recover the acceptance evidence.
-This requires no Cognis database migration.
+The journal only holds what the controller may still fetch, so a damaged one is
+replaced rather than repaired. The executor runs a read-only SQLite integrity
+check on its journal when it starts (under a second for a full 256 MiB journal
+in the page cache, about 13 seconds from a slow disk), and treats a
+`SQLITE_CORRUPT` or `SQLITE_NOTADB` error at any time as damage. It then moves
+the journal and its `-wal`/`-shm` files unread into a new private directory
+`dead_letters-retired-<UTC time>-<suffix>` beside it, logs a warning with the
+path, size and reason, and continues with a new journal. The call that met the
+damage is refused without running. A journal damaged again is replaced only
+after one hour, then two, doubling up to a day, and a damaged journal that
+cannot be moved is never used again; meanwhile each new call is refused and the
+executor stays connected. Other storage errors, such as a full disk or missing
+permissions, never replace the journal. A failed lookup or acknowledgement is
+answered with the JSON-RPC error code `executor_receipt_journal_unavailable` in
+its data and never closes the connection. Results and markers in a replaced
+journal are dropped, and no call becomes replayable: the controller trusts
+"never ran" only from the process that accepted a call, and a process that
+replaced its journal while running reports calls it cannot find as
+`indeterminate`, refuses to run again or record any call it accepted into the
+replaced journal, and returns no result whose scope the journal can no longer
+prove. The executor remembers the last 8,192 calls it accepted; the controller
+resends a call only after the accepting process reported it unknown, which a
+process that replaced its journal no longer does. The executor's health reports
+`receipt_journal.state` (`unavailable` while calls are refused) and when and why
+it last replaced the journal, and Cognis shows such an executor as refusing tool
+calls. `cognis-executor doctor` checks the journal read-only and lists retired
+copies, which you can delete once you no longer need them.
+
+Stop the old executor before upgrading. Executors from 0.19 to 0.22.2 kept a
+different journal, `calls.sqlite3`. On its first start, the new executor moves
+that file, and any `-journal`, `-wal` or `-shm` file next to it, unread into a
+new private directory `calls-retired-<UTC time>-<suffix>` beside it, and logs a
+warning with the new path and size. Nothing is imported: results the old journal
+still held for the controller are dropped. The controller reports a call
+interrupted by the upgrade as an unknown outcome, never as a call that did not
+run, and a cancelled task keeps such a call pending for reconciliation. A damaged
+or very large old journal therefore cannot delay or block new calls. If the move
+fails, the executor logs why, leaves the file where it is, never reads it, and
+tries again on its next start. Delete the retired directory once you no longer
+need it. Executors from 0.18 and earlier had no journal, and a `dead_letters.sqlite3`
+from 0.22.3 or later is used as it is. This requires no Cognis database migration.
 
 Upgrade both controller and executor to enable durable receipts. Older executors
 retain same-process reconnect recovery; their mutations cannot be safely
@@ -714,6 +748,61 @@ human-verification checkbox, the result's `challenge.state` is `interactive`
 and `challenge.click` holds `browser_pointer` arguments for it; the clearance
 cookie then stays in the persistent site profile.
 
+The `web_fetch` browser fallback handles the same check without the agent: it
+waits up to 40 seconds (less when the fetch timeout is shorter) without
+reloading the page, and clicks the Turnstile checkbox once when it appears. A
+page that shows a reCAPTCHA, hCaptcha or text captcha instead of content is
+solved automatically (see *Captchas*) and the result carries
+`browser_captcha: {provider, state, rounds, failure}`. When the captcha stays
+unsolved, the fetch fails with `browser_failure_category = "captcha_required"`
+and `browser_block_signal = "captcha:<provider>"` rather than returning the
+captcha page as content. A captcha embedded in a page that has content of its
+own (a comment or sign-up form) is left alone.
+
+### Captchas
+
+`browser_open`, the `web_fetch` browser fallback and the `web_search` browser
+backend solve image captchas on their own, with a vision model the controller
+runs. No person is asked. They handle a page that shows reCAPTCHA v2
+(checkbox, image grids including tiles that reload), hCaptcha (image grids and
+click-the-object challenges) or a plain text captcha. A text captcha is solved
+only when its form is a captcha gate that submits with GET: one captcha image
+and one captcha field are the form's only fillable controls, so a contact,
+login or other POST form is never submitted. The executor clicks
+with the same humanized pointer as `browser_pointer`, sends a screenshot of
+the challenge with the page's instruction to the controller (`captcha.solve`),
+and clicks the tiles or points, or types the text, that the model returns. It
+tries up to four challenges within the tool call. The result reports
+`captcha: {provider, state, rounds, failure}`; `state` is `solved` or
+`unsolved`, and `failure` is one of `solver_unavailable`, `budget_exhausted`,
+`model_failed`, `still_challenged` or `unsupported` (an audio or other
+challenge without an image grid). `web_fetch` reports it as `browser_captcha`
+and keeps the solve inside its fetch timeout; `web_search` reports each
+engine's outcome under `search_engine_captcha`, solves for one engine at a
+time, and an engine whose captcha stays unsolved cools down as before.
+
+The controller answers a request only for a `web_fetch`, `web_search`,
+`browser_open`, `browser_click` or `browser_pointer` call that is running on
+the same executor connection and is not under an explicit read-only
+restriction (plan mode, side threads), and only with a per-call token it
+issued for that call; it attributes the inference to that call's user, conversation and
+turn under the usage purpose `captcha_solving`. One tool call gets at most 8
+model requests, an image may be at most 2 MiB (PNG or JPEG), a request times
+out after 45 seconds, and an invalid model answer is asked again once.
+Screenshots live only for one request: they are not stored as artifacts or
+session events (the executor connection may buffer a large request in an
+unlinked temporary file while it reassembles it, as it does for every large
+message), and logs carry only IDs, sizes, counts, latency and outcome codes.
+Ending or cancelling the tool call cancels its pending request. The page URL
+the tool reports after a solved text gate can contain the typed answer, as
+the site put it there.
+
+The `captcha_solving` route in Settings → Routing chooses the vision model;
+when it is unset, Cognis uses `attachment_analysis` and then the default
+model. Turn the feature off with the `web.captcha_solving_enabled` setting (default `true`); tool calls that start
+after the change then never touch a captcha. A controller without captcha
+solving leaves new executors with `solver_unavailable`.
+
 `browser_pointer` moves, clicks, double-clicks, scrolls the wheel and drags at
 viewport coordinates or relative to an element or a frame from
 `browser_snapshot.frames` (which includes cross-origin frames). Use it to zoom
@@ -844,12 +933,13 @@ persistent profile + `channel = "chrome"` remains the most reliable setup.
 
 ### Behaviour layer (autoconsent, humanizer, fingerprint hardening)
 
-Three additional behaviour-layer enhancements ship on top of stealth and are
-runtime-agnostic — they apply to both `runtime = "playwright"` and
-`runtime = "patchright"` without any extra configuration. Cookie-consent
-auto-dismiss defaults ON because it unblocks page content. Humanization and
-fingerprint hardening default ON when stealth is enabled and OFF when it is
-disabled, with per-executor overrides.
+Three additional behaviour-layer enhancements ship on top of stealth.
+Cookie-consent auto-dismiss and humanization apply to both
+`runtime = "playwright"` and `runtime = "patchright"` without any extra
+configuration; fingerprint hardening applies to `playwright` only.
+Cookie-consent auto-dismiss defaults ON because it unblocks page content.
+Humanization and fingerprint hardening default ON when stealth is enabled and
+OFF when it is disabled, with per-executor overrides.
 
 **Cookie-consent auto-dismiss** (`auto_consent`). Cognis ships a curated
 CMP-killer that auto-clicks the configured action on common cookie banners
@@ -865,7 +955,8 @@ privacy-first, or `"off"` to disable. Per-host opt-out via
 place when adding new selector rules. The heuristic fallback is deliberately
 scoped to banner/dialog-like containers and avoids footer/legal/support
 navigation links such as privacy, terms, cookie-policy, documentation, and
-"learn more" links.
+"learn more" links. With `runtime = "patchright"` the script replaces no native
+page functions, so banners inside closed shadow roots are not dismissed there.
 
 **Input humanizer** (`humanize_input`, `humanize_intensity`). `browser_click`,
 `browser_pointer`, `browser_fill`, and `browser_type` move the mouse along Bezier paths and
@@ -875,7 +966,12 @@ overhead). Each call may override with an `intensity` argument: `off`, `low`,
 `medium`, `high`. Set `humanize_input = false` on the executor to fall back
 to the legacy direct `click()`/`fill()`/`type()` semantics.
 
-**Fingerprint hardening** (`fingerprint_hardening`). Three small init
+**Fingerprint hardening** (`fingerprint_hardening`). Applies to the
+`playwright` runtime only. On `patchright` none of the scripts is installed,
+whatever the setting says, and `browser_open` and the browser status report
+`fingerprint_hardening: false`: a page can detect the overrides (functions that
+are no longer native, extra globals, a viewport larger than the screen), and
+Patchright is meant to look like an ordinary browser. Three small init
 scripts:
 
 - `audio_context`: adds tiny per-profile-deterministic noise to
@@ -899,8 +995,8 @@ Cognis ships two browser runtimes side by side. Pick one per executor:
 
 | Runtime | When to use | Notes |
 | --- | --- | --- |
-| `playwright` (default) | Most sites. Combined with stealth, handles low- and mid-tier WAFs. | Bundled Chromium just works; set `channel = "chrome"` to use installed Chrome stable. |
-| `patchright` | Sites that detect CDP `Runtime.enable` (Cloudflare bot fight, Datadome lite, Brotector). | Set `channel = "chrome"` (auto-set when you pick `patchright`). Stealth defaults to *off* because Patchright already covers the same evasions. |
+| `playwright` | Most sites. Combined with stealth, handles low- and mid-tier WAFs. | Bundled Chromium just works; set `channel = "chrome"` to use installed Chrome stable. |
+| `patchright` (default) | Sites that detect CDP `Runtime.enable` (Cloudflare bot fight, Datadome lite, Brotector). | Set `channel = "chrome"` (auto-set when you pick `patchright`). Stealth defaults to *off* because Patchright already covers the same evasions. |
 
 Patchright is most effective with `runtime = "patchright"` + `channel =
 "chrome"` + `profile_mode_default = "persistent_local"` + headed mode (with

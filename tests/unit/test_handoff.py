@@ -641,3 +641,41 @@ async def test_handoff_retains_anthropic_native_search_chain_and_replay():
     assert request.kwargs["tools"] == f.llm.prepare_anthropic_native_chain.call_args.kwargs["tools"]
     assert any(ANTHROPIC_NATIVE_ENVELOPE_INTERNAL_FIELD in message for message in request.args[0])
     f.llm.prepare_anthropic_native_chain.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("long_lived_chat", [False, True])
+async def test_detached_compaction_request_carries_its_marked_up_instruction(long_lived_chat):
+    # The compaction instruction is a <context_compaction> block. The request
+    # renders it in a user message envelope, which escapes markup.
+    from cognis.core.compaction.strategy import live_compaction_instruction
+    from cognis.core.detached_inference import prepare_detached_inference
+
+    f = _setup()
+    instruction = live_compaction_instruction(trigger="manual", long_lived_chat=long_lived_chat)
+
+    prepared = await prepare_detached_inference(
+        agent_loop=f.loop,
+        runtime_factory=f.runtime_factory,
+        conversation=f.conversation,
+        session=f.session,
+        agent=f.agent,
+        snapshot=f.snapshot,
+        instruction=instruction,
+    )
+
+    last = prepared.messages[-1]
+    assert last["role"] == "user"
+    assert "&lt;context_compaction&gt;" in last["content"]
+    assert "Investigate the connection failure." in str(prepared.messages)
+
+
+@pytest.mark.asyncio
+async def test_handoff_focus_with_markup_reaches_the_request():
+    f = _setup()
+    focus = "Check why retries < 3 & timeouts > 30 s fail."
+
+    await f.service.generate(f.conversation, f.session, f.agent, focus=focus)
+
+    messages = f.llm.generate.call_args.args[0]
+    assert "retries &lt; 3 &amp; timeouts &gt; 30 s" in messages[-1]["content"]

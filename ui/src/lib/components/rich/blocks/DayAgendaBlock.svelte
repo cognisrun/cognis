@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import { renderInlineMarkdown, stripMarkdown } from '$lib/markdown';
   import { blockText, blockTitle, type RichBlock } from '$lib/rich-deliverable';
   import { agendaTime, normalizeDayAgenda } from '../day-agenda';
@@ -65,7 +66,7 @@
   {/if}
   {#if agenda.source}
     <footer>
-      {#if agenda.source.url}<a href={agenda.source.url} rel="noreferrer">{agenda.source.label || agenda.source.url}</a>{:else}{@html renderInlineMarkdown(agenda.source.label)}{/if}
+      {#if agenda.source.url}<a href={agenda.source.url} rel="noreferrer">{agenda.source.label || agenda.source.url}<ExternalLinkMark href={agenda.source.url} /></a>{:else}{@html renderInlineMarkdown(agenda.source.label)}{/if}
       {#if agenda.source.refreshedAt} · updated {agenda.source.refreshedAt}{/if}
     </footer>
   {/if}

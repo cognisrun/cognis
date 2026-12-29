@@ -746,6 +746,18 @@ class DirectTurnStore:
             )
             return list(result.scalars().all())
 
+    async def latest_settled_at(self, conversation_id: str) -> datetime | None:
+        """Return when the conversation's most recently settled request settled."""
+        async with self._session_factory() as session:
+            settled_at = await session.scalar(
+                select(func.max(DirectTurnRequestRow.terminal_at)).where(
+                    DirectTurnRequestRow.conversation_id == conversation_id
+                )
+            )
+        if settled_at is None:
+            return None
+        return settled_at.replace(tzinfo=UTC) if settled_at.tzinfo is None else settled_at
+
     async def get_conversation_active(
         self,
         conversation_id: str,

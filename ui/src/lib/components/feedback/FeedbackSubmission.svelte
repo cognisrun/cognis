@@ -3,6 +3,7 @@
   import type { SubmissionReceipt } from '$lib/feedback/types';
   import { libraryHref } from '$lib/library';
   import ConversationLink from '$lib/components/ConversationLink.svelte';
+  import { conversationOpener, elementAnchor } from '$lib/feedback/conversation-opener';
   import Button from '$lib/components/ui/Button.svelte';
   let { receipt }: { receipt: SubmissionReceipt } = $props();
   let checked = $state<SubmissionReceipt | null>(null);
@@ -11,6 +12,9 @@
   let results = $state<Awaited<ReturnType<typeof feedbackApi.results>> | null>(null);
   let error = $state('');
   let busy = $state(false);
+  // In the app the conversation opens as a mini chat next to the comment; elsewhere it is a link.
+  const openConversation = conversationOpener();
+  let opener = $state<HTMLElement>();
   const DELIVERY = { pending: 'Sending…', accepted: 'Sent', rejected: 'Not delivered', uncertain: 'Delivery unknown' } as const;
   const WORK = { queued: 'waiting for the agent', working: 'agent is working', waiting_for_input: 'agent is waiting for you',
     completed: 'done', failed: 'agent failed', cancelled: 'cancelled', unavailable: '' } as const;
@@ -25,7 +29,11 @@
 <section class="space-y-1 py-2 text-sm" aria-label="Feedback submission">
   <p>{status}</p>
   <div class="flex flex-wrap items-center gap-x-3">
-    {#if current.admission?.kind === 'conversation_turn'}<ConversationLink class="inline-flex min-h-11 items-center text-accent" conversationId={current.admission.conversation_id}>Open conversation</ConversationLink>{/if}
+    {#if current.admission?.kind === 'conversation_turn' && openConversation}
+      {@const conversationId = current.admission.conversation_id}
+      <span bind:this={opener} class="inline-flex"><Button variant="ghost" size="sm" class="min-h-11 text-accent" aria-haspopup="dialog"
+        onclick={() => openConversation({ conversationId, anchor: elementAnchor(() => opener), title: 'Comment', context: status })}>Open conversation</Button></span>
+    {:else if current.admission?.kind === 'conversation_turn'}<ConversationLink class="inline-flex min-h-11 items-center text-accent" conversationId={current.admission.conversation_id}>Open conversation</ConversationLink>{/if}
     {#if current.admission?.kind === 'task_attempt'}<a class="inline-flex min-h-11 items-center text-accent" href={`/tasks/${encodeURIComponent(current.admission.task_id)}`}>Open task</a>{/if}
     {#if current.check_delivery_available}<Button variant="ghost" size="sm" class="text-accent" disabled={busy} onclick={async () => { busy = true; try { checked = await feedbackApi.check(current.submission_id); } catch (caught) { error = caught instanceof Error ? caught.message : 'Could not reconcile delivery.'; } finally { busy = false; } }}>Check delivery</Button>{/if}
     {#if !detail}<Button variant="ghost" size="sm" class="text-muted" disabled={busy} onclick={inspect}>Show sent comments</Button>{/if}

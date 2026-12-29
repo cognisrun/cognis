@@ -68,9 +68,21 @@ class _Worker:
 
 
 class EvaluationRuntime:
-    """One controller lifecycle owns workers, admission, cancellation and replacement."""
+    """One controller lifecycle owns workers, admission, cancellation and replacement.
 
-    def __init__(self, *, workers: int = 2, queue_size: int = 8, timeout: float = 5.0) -> None:
+    ``timeout`` is the deadline of a job a person waits for, a page above all.
+    ``write_timeout`` is a data write's (see ``write_slot``).
+    """
+
+    def __init__(
+        self,
+        *,
+        workers: int = 2,
+        queue_size: int = 8,
+        timeout: float = 10.0,
+        write_timeout: float = 20.0,
+        write_wait: float = 60.0,
+    ) -> None:
         self._available: asyncio.Queue[_Worker] = asyncio.Queue(maxsize=workers)
         self._workers = [_Worker() for _ in range(workers)]
         for worker in self._workers:
@@ -78,6 +90,10 @@ class EvaluationRuntime:
         self._admitted = 0
         self._capacity = workers + queue_size
         self._timeout = timeout
+        self._write_timeout = write_timeout
+        self._write_wait = write_wait
+        self._writes_waiting = 0
+        self._write_slots = asyncio.Semaphore(max(1, workers - 1))
         self._closed = False
         self._starting: asyncio.Future[None] | None = None
         self._extension_directory = os.environ.get(
@@ -88,6 +104,33 @@ class EvaluationRuntime:
     def timeout(self) -> float:
         """The deadline of a job that does not name its own."""
         return self._timeout
+
+    @asynccontextmanager
+    async def write_slot(self) -> AsyncIterator[float]:
+        """Wait for a turn to run one long data write; yields its deadline.
+
+        Writes may run much longer than a page may wait, and a page's deadline includes
+        its wait for a worker. So writes leave one worker free (with more than one), and
+        those waiting here hold neither a worker nor a place in the admission queue.
+        Take the slot before ``admit``. As many writes may wait as jobs may queue, each
+        at most ``write_wait``; beyond either a write is refused as busy, so waiting
+        never uses up the caller's own time (a setup's apply claim, a connection to
+        this replica).
+        """
+        if self._writes_waiting >= self._capacity - len(self._workers):
+            raise EvaluationError("evaluation_busy")
+        self._writes_waiting += 1
+        try:
+            async with asyncio.timeout(self._write_wait):
+                await self._write_slots.acquire()
+        except TimeoutError as exc:
+            raise EvaluationError("evaluation_busy") from exc
+        finally:
+            self._writes_waiting -= 1
+        try:
+            yield self._write_timeout
+        finally:
+            self._write_slots.release()
 
     def start(self) -> None:
         """Start idle workers in the background, so a job does not wait for one to start.

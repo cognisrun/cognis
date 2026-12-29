@@ -11,6 +11,16 @@ import Hourglass from 'lucide-svelte/icons/hourglass';
 import Bell from 'lucide-svelte/icons/bell';
 import Flag from 'lucide-svelte/icons/flag';
 import Eye from 'lucide-svelte/icons/eye';
+import GitPullRequest from 'lucide-svelte/icons/git-pull-request';
+import GitPullRequestDraft from 'lucide-svelte/icons/git-pull-request-draft';
+import GitPullRequestClosed from 'lucide-svelte/icons/git-pull-request-closed';
+import GitMerge from 'lucide-svelte/icons/git-merge';
+import CircleDot from 'lucide-svelte/icons/circle-dot';
+import CircleCheck from 'lucide-svelte/icons/circle-check';
+import Rocket from 'lucide-svelte/icons/rocket';
+import MessageCircle from 'lucide-svelte/icons/message-circle';
+import Mail from 'lucide-svelte/icons/mail';
+import FileText from 'lucide-svelte/icons/file-text';
 
 export const namedIcons: Record<string, typeof Activity> = {
   activity: Activity,
@@ -34,6 +44,16 @@ export const namedIcons: Record<string, typeof Activity> = {
   bell: Bell,
   flag: Flag,
   eye: Eye,
+  pull_request: GitPullRequest,
+  pull_request_draft: GitPullRequestDraft,
+  pull_request_closed: GitPullRequestClosed,
+  merge: GitMerge,
+  issue: CircleDot,
+  issue_closed: CircleCheck,
+  deploy: Rocket,
+  message: MessageCircle,
+  mail: Mail,
+  note: FileText,
 };
 
 /** The icon for an authored name (case, hyphens and spaces do not matter), or undefined. */

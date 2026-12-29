@@ -215,6 +215,19 @@ def _icon_media(payload: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def media_refs(payload: dict[str, Any]) -> Iterator[tuple[str, str]]:
+    """Every file a normalized document's media names by reference, with its path.
+
+    Media named by a key of the base revision are not listed: they reuse that revision's
+    file (``authorize_rich_media``).
+    """
+    targets = [(block.get("media"), path) for block, path in _document_blocks(payload)]
+    targets.append((_icon_media(payload), "$.metadata.viewer_identity.icon"))
+    for media, path in targets:
+        if isinstance(media, dict) and (ref := _media_ref(media)) is not None:
+            yield ref, f"{path}.ref"
+
+
 def rich_payload_has_media(payload: dict[str, Any]) -> bool:
     """Return whether any authored block or the viewer identity icon declares media."""
 

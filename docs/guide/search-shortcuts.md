@@ -115,3 +115,18 @@ a search or change a draft.
 
 If the current view has no eligible search field, the app leaves the shortcut
 to the browser or native host.
+
+## Window switcher
+
+On a dashboard with open windows, hold **Control** and press **Tab** to step
+through them, most recently used first. In a browser tab, where Control-Tab
+changes the browser's own tab, use **Control-`** (the key above Tab) instead; it
+works everywhere, on Mac as well.
+
+A quick press goes straight to the window used before, and pressing it again
+goes back. Keep holding Control to see the switcher: a preview of the selected
+window, all open windows and the selected one's title. Press the key again,
+add **Shift** to go back, use the arrow keys, or point with the mouse. Releasing
+Control opens the selection and **Escape** cancels. Minimized windows come last
+and are restored when chosen; one that has not been loaded yet shows its icon
+instead of a preview. **Down** moves the keyboard into the dock.

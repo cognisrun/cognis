@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import errno
 import queue
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 
 from cognis.tools.executor.web import extraction_process
@@ -16,6 +18,35 @@ async def test_process_queue_startup_failure_is_normalized(monkeypatch: pytest.M
 
     with pytest.raises(RuntimeError, match="failed to start"):
         await extraction_process._run_process(lambda: None, (), timeout=0.1)
+
+
+@pytest.mark.asyncio
+async def test_full_shared_memory_is_reported_as_executor_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cognis.tools.executor.web.backends import direct
+
+    url = "https://example.com/article"
+    response = httpx.Response(
+        200,
+        headers={"content-type": "text/html"},
+        text="<html><body><p>Hello</p></body></html>",
+        request=httpx.Request("GET", url),
+    )
+    monkeypatch.setattr(direct, "fetch_with_retry", AsyncMock(return_value=response))
+    context = MagicMock()
+    context.Queue.side_effect = OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(extraction_process.multiprocessing, "get_context", lambda _: context)
+    direct._fetch_breakers.clear()
+
+    result = await direct.DirectBackend().fetch(url)
+
+    assert result.is_error
+    assert result.metadata["failure_category"] == "extraction_process_unavailable"
+    assert result.metadata["errno"] == "ENOSPC"
+    assert result.metadata["browser_fallback_recommended"] is False
+    assert "ENOSPC: No space left on device" in result.output
+    assert "/dev/shm" in result.output
 
 
 @pytest.mark.asyncio

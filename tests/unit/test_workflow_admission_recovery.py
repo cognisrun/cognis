@@ -1228,7 +1228,12 @@ async def test_mid_turn_executor_deferral_resumes_on_another_replica(
         step_evaluator=SimpleNamespace(),
         workflow_registry=SimpleNamespace(),
         session_manager=SimpleNamespace(
-            mark_completed=AsyncMock(), refresh_intaris_session_policy=AsyncMock()
+            mark_completed=AsyncMock(),
+            refresh_intaris_session_policy=AsyncMock(),
+            # Both replicas explain a pause or failure in the same main chat.
+            get_or_create_agent_direct_conversation=(
+                first_engine._session_manager.get_or_create_agent_direct_conversation
+            ),
         ),
         event_bus=EventBus(),
         pause_waiter=SimpleNamespace(),
@@ -1604,7 +1609,12 @@ async def test_step_interrupted_before_admission_starts_normally_on_resume(
         step_evaluator=SimpleNamespace(),
         workflow_registry=SimpleNamespace(),
         session_manager=SimpleNamespace(
-            mark_completed=AsyncMock(), refresh_intaris_session_policy=AsyncMock()
+            mark_completed=AsyncMock(),
+            refresh_intaris_session_policy=AsyncMock(),
+            # Both replicas explain a pause or failure in the same main chat.
+            get_or_create_agent_direct_conversation=(
+                first_engine._session_manager.get_or_create_agent_direct_conversation
+            ),
         ),
         event_bus=EventBus(),
         pause_waiter=SimpleNamespace(),

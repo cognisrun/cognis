@@ -4,7 +4,7 @@ import pytest
 
 from cognis.core.content_refs import authorize_supersedes_target
 from cognis.core.deliverable_reads import readable_deliverables
-from cognis.core.document_people import PersonGrantRequest, set_person
+from cognis.core.document_people import PersonGrantRequest, people, set_person
 from cognis.store.models import DeliverableRow
 from cognis.store.queries import (
     create_conversation,
@@ -29,31 +29,29 @@ from tests.unit.test_managed_descendant_deliverable_security import _DENIED_CASE
     ],
     ids=lambda case: case.name,
 )
-async def test_grouped_read_preserves_managed_denials(task_continuation_db, case):
+async def test_a_person_reads_their_own_documents_whatever_conversation_wrote_them(
+    task_continuation_db, case
+):
+    """Agent-scope denials do not apply to the human owner; nobody else gains a read."""
     await _prepare_case(task_continuation_db, case)
     async with task_continuation_db() as session:
-        assert (
-            await readable_deliverables(
-                session,
-                [case.deliverable_id],
-                case.user_email,
-                accessor_conversation_id=case.conversation_id,
-            )
-            == {}
+        readable = await readable_deliverables(
+            session,
+            [case.deliverable_id],
+            case.user_email,
+            accessor_conversation_id=case.conversation_id,
         )
+    expected = {case.deliverable_id: "owned"} if case.user_email == "owner@example.com" else {}
+    assert {id: read.kind for id, read in readable.items()} == expected
 
 
-async def test_grouped_read_requires_managed_accessor_and_does_not_leak_unknown_ids(
-    task_continuation_db,
-):
+async def test_grouped_read_of_managed_outputs_does_not_leak_unknown_ids(task_continuation_db):
     await _seed_managed_deliverables(task_continuation_db)
     async with task_continuation_db() as session:
-        assert (
-            await readable_deliverables(
-                session, ["dlv_child"], "owner@example.com", allow_unscoped_ref=True
-            )
-            == {}
+        unscoped = await readable_deliverables(
+            session, ["dlv_child"], "owner@example.com", allow_unscoped_ref=True
         )
+        assert {id: read.kind for id, read in unscoped.items()} == {"dlv_child": "owned"}
         readable = await readable_deliverables(
             session,
             ["dlv_child", "dlv_child", "dlv_grandchild", "dlv_other"],
@@ -61,6 +59,38 @@ async def test_grouped_read_requires_managed_accessor_and_does_not_leak_unknown_
             accessor_conversation_id="conv-controller",
         )
         assert set(readable) == {"dlv_child", "dlv_grandchild"}
+        assert (
+            await readable_deliverables(
+                session, ["dlv_child"], "other@example.com", allow_unscoped_ref=True
+            )
+            == {}
+        )
+
+
+async def test_the_owner_shares_a_document_an_agent_wrote_in_managed_work(task_continuation_db):
+    """Regression: Share with people said "Document not found" for a managed child's document."""
+    factory = task_continuation_db
+    await _seed_managed_deliverables(factory)
+    async with factory() as session:
+        await create_user(session, "reader@example.com", name="Reader", password_hash="!")
+        await session.commit()
+    async with factory() as session:
+        assert (await people(session, "owner@example.com", "deliverable", "dlv_child")).items == []
+        page = await set_person(
+            session,
+            "owner@example.com",
+            "deliverable",
+            "dlv_child",
+            PersonGrantRequest(principal_email="reader@example.com", expected_version=0),
+        )
+        await session.commit()
+    assert [item.principal_email for item in page.items] == ["reader@example.com"]
+    async with factory() as session:
+        shared = await readable_deliverables(
+            session, ["dlv_child", "dlv_grandchild"], "reader@example.com"
+        )
+    # The grant covers that document only, not the conversation or its other outputs.
+    assert {id: read.kind for id, read in shared.items()} == {"dlv_child": "project"}
 
 
 async def test_managed_child_revision_of_a_regular_document_follows_its_visibility(
@@ -106,7 +136,6 @@ async def test_managed_child_revision_of_a_regular_document_follows_its_visibili
 
     await publish("dlv_regular", "conv-own", None)
     await publish("dlv_managed_revision", "conv-child", "dlv_regular")
-    # A managed-origin document stays fenced until a regular chat publishes it.
     await publish("dlv_managed_origin_revision", "conv-child", "dlv_child")
     await publish("dlv_published_revision", "conv-own", "dlv_managed_origin_revision")
     await publish("dlv_later_managed_revision", "conv-child", "dlv_published_revision")
@@ -134,8 +163,6 @@ async def test_managed_child_revision_of_a_regular_document_follows_its_visibili
         "dlv_managed_revision",
         "dlv_later_managed_revision",
     ]
-    # Once a regular chat has published the document, the owner reads its whole history,
-    # including the revisions a managed child wrote before that.
     assert {id: read.kind for id, read in readable.items()} == {
         "dlv_regular": "owned",
         "dlv_managed_revision": "owned",
@@ -145,19 +172,10 @@ async def test_managed_child_revision_of_a_regular_document_follows_its_visibili
         "dlv_later_managed_revision": "owned",
     }
 
-    # Grantees keep the strict fence: a managed-origin revision can neither be shared
-    # directly nor become readable to anyone else through a later grant.
+    # A grant shares the whole document, whichever conversation wrote each revision.
     async with factory() as session:
         await create_user(session, "reader@example.com", name="Reader", password_hash="!")
-        with pytest.raises(LookupError):
-            await set_person(
-                session,
-                "owner@example.com",
-                "deliverable",
-                "dlv_managed_origin_revision",
-                PersonGrantRequest(principal_email="reader@example.com", expected_version=0),
-            )
-        for revision in ("dlv_managed_revision", "dlv_later_managed_revision"):
+        for revision in ("dlv_managed_revision", "dlv_managed_origin_revision"):
             await set_person(
                 session,
                 "owner@example.com",
@@ -182,19 +200,20 @@ async def test_managed_child_revision_of_a_regular_document_follows_its_visibili
     assert {id: read.kind for id, read in shared.items()} == {
         "dlv_regular": "project",
         "dlv_managed_revision": "project",
+        "dlv_child": "project",
+        "dlv_managed_origin_revision": "project",
         "dlv_published_revision": "project",
         "dlv_later_managed_revision": "project",
     }
 
 
-async def test_owner_history_stays_fenced_until_a_regular_chat_publishes_the_document(
+async def test_owner_reads_a_document_a_managed_child_wrote_from_its_first_revision(
     task_continuation_db,
 ):
     """The old-revision viewer needs its data: "Source unavailable" on every block.
 
-    Regression: revisions 1-3 of a finance document were written by a managed child and
-    revisions 4-5 by regular chats. The Library listed and opened revisions 1-3, but the
-    data and details reads treated them as fenced managed outputs.
+    Regression: revisions of a finance document written by a managed child showed
+    "Source unavailable" until a regular chat wrote a later revision.
     """
     factory = task_continuation_db
     await _seed_managed_deliverables(factory)
@@ -238,42 +257,13 @@ async def test_owner_history_stays_fenced_until_a_regular_chat_publishes_the_doc
                 for id, item in (await readable_deliverables(session, ids, caller)).items()
             }
 
-    assert await read() == {}
+    assert await read() == {"dlv_fin_1": "owned", "dlv_fin_2": "owned"}
     await publish("dlv_fin_3", "conv-own", "dlv_fin_2")
     assert await read() == {"dlv_fin_1": "owned", "dlv_fin_2": "owned", "dlv_fin_3": "owned"}
     async with factory() as session:
         await create_user(session, "reader@example.com", name="Reader", password_hash="!")
         await session.commit()
     assert await read("reader@example.com") == {}
-
-
-async def test_a_workflow_draft_does_not_publish_a_managed_document(task_continuation_db):
-    """A step-run draft has no conversation, so it must not count as a regular chat publication."""
-    factory = task_continuation_db
-    await _seed_managed_deliverables(factory)
-    async with factory() as session:
-        await create_deliverable(
-            session,
-            deliverable_id="dlv_draft_1",
-            conversation_id="conv-child",
-            turn_id="turn-draft-1",
-            content="managed origin",
-            title="Draft",
-            artifact_store=factory.artifact_store,
-            published_owner_email="owner@example.com",
-        )
-        await create_deliverable(
-            session,
-            deliverable_id="dlv_draft_2",
-            step_run_id="sr-owner",
-            content="workflow draft",
-            title="Draft",
-            artifact_store=factory.artifact_store,
-            supersedes_deliverable_id="dlv_draft_1",
-        )
-        await session.commit()
-    async with factory() as session:
-        assert await readable_deliverables(session, ["dlv_draft_1"], "owner@example.com") == {}
 
 
 async def test_batch_lineages_keep_distinct_heads_counts_and_legacy_fallback(task_continuation_db):

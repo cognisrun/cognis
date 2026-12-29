@@ -813,6 +813,12 @@ async def handle_controller_executor_websocket(websocket: WebSocket) -> None:
                         )
                         await send_result(bridge_call_id, {"reconciled": reconciled})
                         return
+                    if method == "executor.mcp.check_values":
+                        if str(params.get("executor_id") or "") != executor_id:
+                            raise PermissionError("Bridge value check executor mismatch")
+                        app.state.mcp_value_watcher.check_soon(executor_id)
+                        await send_result(bridge_call_id, {"scheduled": True})
+                        return
                     if method == "tool.list" and not params:
                         # Cache only at the physical owner, behind the same
                         # admission/ownership checks as an actual RPC send.
@@ -829,6 +835,16 @@ async def handle_controller_executor_websocket(websocket: WebSocket) -> None:
                                 "catalog_notifications": connection.tool_catalog_notified,
                             },
                         )
+                        return
+                    if method == "tool.background":
+                        # The physical connection's own guard decides: a call that
+                        # carries credential values to an executor that cannot mask
+                        # them never moves to the background, whatever the requester's
+                        # (possibly stale) view of the executor says.
+                        reply = await connection.request_background_reply(
+                            str(params.get("call_id") or ""), timeout=timeout, on_sent=on_sent
+                        )
+                        await send_result(bridge_call_id, reply)
                         return
                     rpc_kwargs = {"timeout": timeout, "on_sent": on_sent}
                     if replay_safe:

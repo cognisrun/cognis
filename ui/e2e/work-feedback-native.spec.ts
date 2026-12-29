@@ -169,7 +169,7 @@ test.describe('mobile reader comments', () => {
       await close.tap(); await expect(close).toHaveCount(0);
     }
     await page.goto('/work-feedback-inline-fixture?native-layout=reader');
-    await expect(page.getByRole('navigation', { name: 'Primary' })).toHaveCount(0);
+    await expect(page.getByRole('navigation', { name: 'Dock' })).toHaveCount(0);
     await page.getByRole('button', { name: 'Annotate', pressed: false }).first().click();
     await reachable(page.getByRole('button', { name: 'Comment on source', exact: true }));
   });

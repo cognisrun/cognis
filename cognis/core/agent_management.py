@@ -44,6 +44,7 @@ from cognis.core.system_agent_overrides import (
 from cognis.logging import get_logger
 from cognis.models.agent import (
     MIN_CONTEXT_WINDOW_LIMIT,
+    NEW_AGENT_CAPABILITIES,
     AgentCapabilities,
     AgentDefinition,
     AgentDelegationPolicy,
@@ -375,6 +376,9 @@ async def handle_agent_management_action(
     except AgentManagementError:
         await _audit(deps, actor_email, current_agent_id, action, "denied", arguments)
         raise
+    except CredentialGrantError as exc:
+        await _audit(deps, actor_email, current_agent_id, action, "denied", arguments)
+        raise AgentManagementError(str(exc)) from exc
 
     raise AgentManagementError(f"Unknown action: {action}")
 
@@ -1332,7 +1336,7 @@ async def _create_agent(
                 "deny_tools": denied_static_ids,
             },
             permissions=permissions or None,
-            capabilities=_validated_guardrail_settings({}, arguments),
+            capabilities=_validated_guardrail_settings(NEW_AGENT_CAPABILITIES, arguments),
             llm_config=None,
             execution=(
                 {

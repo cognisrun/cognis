@@ -40,6 +40,14 @@ export interface PaletteItem {
   updated_at: string;
   href: string;
   size_bytes?: number;
+  /** A page-contributed action runs this instead of navigating (see `contributePaletteItems`). */
+  run?: () => unknown;
+  /** Whether a contributed item can run now (its window is in front). */
+  available?: () => boolean;
+  /** Other words a contributed item is found by. */
+  keywords?: string;
+  /** Listed only for a search, not among the actions shown before typing. */
+  search_only?: boolean;
 }
 export interface PalettePage { items: PaletteItem[]; next_cursor: string | null }
 export const identity = (item: PaletteItem): string => `${item.kind}:${item.id}`;
@@ -153,4 +161,13 @@ export function highlighted(title: string, query: string): { text: string; match
     offset += char.length;
   }
   return result;
+}
+
+const SEARCH_ONLY_MAX = 8;
+
+/** The contributed items a query finds; the rows of open lists only once it has text, and a few of them. */
+export function contributedMatches(items: readonly PaletteItem[], query: string): PaletteItem[] {
+  const found = items.filter((item) => (!item.search_only || query.trim()) && (item.available?.() ?? true) && matches(`${item.title} ${item.keywords ?? ''}`, query));
+  const rows = found.filter((item) => item.search_only).slice(0, SEARCH_ONLY_MAX);
+  return [...found.filter((item) => !item.search_only), ...rows];
 }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import { renderInlineMarkdown, renderMarkdown } from '$lib/markdown';
   import { blockText, blockTitle, richMediaDisplayUrl, safeImageUrl, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
   import {
@@ -43,7 +44,7 @@
       <img class="rich-video-thumbnail" src={richMediaDisplayUrl(thumbnail, 1280)}
         alt={typeof media.alt === 'string' ? media.alt : ''} loading="lazy" decoding="async" />
     {/if}
-    <p class="rich-video-link"><a href={videoWatchUrl(source, start)} target="_blank" rel="noopener noreferrer">{videoLinkLabel(source, language)}</a></p>
+    <p class="rich-video-link"><a href={videoWatchUrl(source, start)} target="_blank" rel="noopener noreferrer">{videoLinkLabel(source, language)}<ExternalLinkMark href={videoWatchUrl(source, start)} {language} /></a></p>
   {:else}
     <div class="rich-video-frame" style:aspect-ratio={ratio}>
       <!-- Keyed by URL: a param change replaces the player instead of navigating it. -->
@@ -53,7 +54,7 @@
           allowfullscreen></iframe>
       {/key}
     </div>
-    <p class="rich-video-link"><a href={videoWatchUrl(source, start)} target="_blank" rel="noopener noreferrer">{videoLinkLabel(source, language)}</a></p>
+    <p class="rich-video-link"><a href={videoWatchUrl(source, start)} target="_blank" rel="noopener noreferrer">{videoLinkLabel(source, language)}<ExternalLinkMark href={videoWatchUrl(source, start)} {language} /></a></p>
   {/if}
   {#if caption}<figcaption class="rich-markdown">{@html renderMarkdown(caption)}</figcaption>{/if}
 </figure>

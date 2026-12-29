@@ -56,6 +56,10 @@ const ALLOWED_APP_ROUTE_RE = /^\/(docs(\/[a-z0-9-]+)?|settings(\?.*)?|agents(\/.
 const MARKDOWN_LINK_RE = /!??\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
 
 const EMBEDDED_DOC_ROUTE_BY_SOURCE_PATH: Record<string, string> = {
+  'docs/guide/how-apps-work.md': '/docs/how-apps-work',
+  'docs/guide/work-board.md': '/docs/work-board',
+  'docs/guide/my-day.md': '/docs/my-day',
+  'docs/guide/rich-at-a-glance.md': '/docs/rich-at-a-glance',
   'docs/guide/journal.md': '/docs/journal',
   'docs/guide/packages.md': '/docs/packages',
   'docs/guide/speech.md': '/docs/speech',

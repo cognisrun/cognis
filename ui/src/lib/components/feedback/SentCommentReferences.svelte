@@ -1,22 +1,29 @@
 <script lang="ts">
+  import type { FeedbackSubmissionDetail } from '$lib/feedback/types';
   import { feedbackApi } from '$lib/feedback/api';
   import { targetSummary } from '$lib/feedback/target-summary';
   import { revealComment } from '$lib/feedback/locate-target';
   import { getCommentWorkspace } from '$lib/feedback/comment-workspace';
+  import { asyncBlockWaiter } from '$lib/chat-v2/row-heights';
+  import { reserveSentComments, type SentCommentsHint } from '$lib/feedback/sent-comments-height';
   const workspace = getCommentWorkspace();
-  import type { FeedbackSubmissionDetail } from '$lib/feedback/types';
   import TargetQuote from './TargetQuote.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   /** The comments a sent message included, so the user can see and revisit what they commented on. */
-  let { submissionId }: { submissionId: string } = $props();
-  let detail = $state<FeedbackSubmissionDetail | null>(null), failed = $state(false), open = $state(false);
+  let { submissionId, sizes = null }: { submissionId: string; sizes?: SentCommentsHint | null } = $props();
+  let detail = $state.raw<FeedbackSubmissionDetail | null>(null), failed = $state(false), open = $state(false);
+  const waiter = asyncBlockWaiter();
+  // Fetched each time: the server checks access to every quoted source again. The row keeps its settled
+  // height meanwhile.
   $effect(() => {
     const id = submissionId;
     let alive = true;
     detail = null; failed = false;
-    feedbackApi.submission(id).then(value => { if (alive) detail = value; }).catch(() => { if (alive) failed = true; });
+    feedbackApi.submission(id).then(value => { if (alive) detail = value; })
+      .catch(() => { if (alive) failed = true; });
     return () => { alive = false; };
   });
+  $effect(() => waiter.waiting(!detail && !failed));
   const items = $derived(detail?.manifest.entries.filter(item => item.role === 'instruction') ?? []);
   // Like attachments, sent comments are visible; only a long list folds after the first three.
   const LIMIT = 3;
@@ -41,4 +48,7 @@
   </div>
 {:else if failed}
   <p class="mt-2 text-xs opacity-70" data-copy-exclude>Comments included</p>
+{:else if !detail}
+  <!-- The space the list will take, so the message does not grow when it arrives. -->
+  <div use:reserveSentComments={!waiter.rowRemembered() && sizes} aria-hidden="true"></div>
 {/if}

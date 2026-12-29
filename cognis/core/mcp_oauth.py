@@ -15,11 +15,11 @@ import os
 import re
 import secrets
 import uuid
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -27,11 +27,22 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from cognis import json_codec as json
 from cognis.core.mcp_oauth_network import OAuthDestinationTransport, resolve_oauth_destination
+from cognis.core.mcp_values import (
+    MCPServerValues,
+    resolve_mcp_server_values,
+)
 from cognis.core.notifications import NotificationService, NotificationType
+from cognis.core.value_references import (
+    ResolvedValue,
+    ValueReferenceError,
+    ValueReferenceResolver,
+    parse_reference,
+)
 from cognis.logging import get_logger
 from cognis.models.tool import effective_mcp_auth_config
+from cognis.ownership import is_shared_owner_email
 from cognis.store.coordination import DatabaseLeaseStore, Lease
-from cognis.store.models import MCPOAuthTokenRow, MCPServerRow
+from cognis.store.models import MCPOAuthTokenRow, MCPOAuthTransactionRow, MCPServerRow
 from cognis.store.queries import (
     claim_pending_mcp_oauth_transaction,
     create_mcp_oauth_transaction,
@@ -54,6 +65,8 @@ logger = get_logger(__name__)
 
 _METADATA_TIMEOUT = 5.0
 _TOKEN_TIMEOUT = 30.0
+# How long a code delivered by an executor waits for a client secret that cannot be read yet.
+_CLIENT_SECRET_RETRY_SECONDS = (5.0, 15.0, 30.0)
 _STATE_TTL_SECONDS = 15 * 60
 _MAX_METADATA_BYTES = 128 * 1024
 _REFRESH_SKEW_SECONDS = 60
@@ -102,6 +115,18 @@ class MCPOAuthError(RuntimeError):
         self.status_code = status_code
 
 
+class MCPClientSecretError(MCPOAuthError):
+    """The configured client secret could not be read, so nothing was sent to the provider.
+
+    Always retryable: the user's authorization stays valid. ``transient`` says that waiting may be
+    enough.
+    """
+
+    def __init__(self, message: str, *, reason: str, transient: bool) -> None:
+        super().__init__(message, reason=reason, retryable=True)
+        self.transient = transient
+
+
 @dataclass(frozen=True)
 class AuthorizationStart:
     authorization_url: str
@@ -128,6 +153,22 @@ class OAuthClientRegistration:
     client_id: str
     client_secret: str | None = None
     grant_types: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ConfiguredClientSecret:
+    """The secret of the ``client_id`` in the server's configuration, read for one operation.
+
+    It is never part of a stored transaction or token, so a rotated or revoked value takes effect
+    with the next request. A secret issued by dynamic registration is stored with its client.
+    """
+
+    value: ResolvedValue = field(repr=False)
+    owner_email: str
+
+    @property
+    def text(self) -> str:
+        return self.value.text
 
 
 @dataclass(frozen=True)
@@ -338,6 +379,53 @@ def _parse_oauth_json_response(response: httpx.Response, *, operation: str) -> d
     return payload
 
 
+def _client_destination(server: MCPServerRow) -> str:
+    """Identifies the provider that the configured client of ``server`` belongs to.
+
+    Recorded with a sign-in, so a secret configured for another provider later is never sent to
+    the endpoint of the earlier one. Without an explicit provider its address follows from the
+    server's.
+    """
+
+    auth = effective_mcp_auth_config(server.auth_config, server.headers)
+    provider = [auth.issuer or "", auth.authorization_server or ""]
+    parts = [str(auth.client_id or ""), *(provider if any(provider) else [str(server.url or "")])]
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+def _stored_client_secret(payload: dict[str, Any]) -> str | None:
+    """The secret the provider issued for a dynamically registered client."""
+
+    secret = payload.get("client_secret")
+    return secret if isinstance(secret, str) and secret else None
+
+
+def _client_auth_method(metadata: dict[str, Any]) -> str:
+    """How a client secret is sent: in the body, unless the provider only takes HTTP Basic."""
+
+    supported = metadata.get("token_endpoint_auth_methods_supported")
+    if (
+        isinstance(supported, list)
+        and "client_secret_basic" in supported
+        and "client_secret_post" not in supported
+    ):
+        return "client_secret_basic"
+    return "client_secret_post"
+
+
+def _apply_client_secret(
+    data: dict[str, str], client_secret: str | None, method: object
+) -> httpx.BasicAuth | None:
+    """Put the client secret into the request exactly once (RFC 6749, section 2.3.1)."""
+
+    if not client_secret:
+        return None
+    if method == "client_secret_basic":
+        return httpx.BasicAuth(quote_plus(data["client_id"]), quote_plus(client_secret))
+    data["client_secret"] = client_secret
+    return None
+
+
 def _safe_url(url: str, *, allow_http_localhost: bool = True) -> str:
     try:
         resolve_oauth_destination(url, allow_http_localhost=allow_http_localhost)
@@ -495,6 +583,7 @@ class MCPOAuthService:
         notification_service: NotificationService | None = None,
         on_authorization_completed: Callable[..., Awaitable[None]] | None = None,
         on_token_state_changed: Callable[[str, str, str], Awaitable[None]] | None = None,
+        value_resolver: Callable[[], ValueReferenceResolver] | None = None,
         executor_provider: Any | None = None,
         refresh_timeout_seconds: float = _TOKEN_TIMEOUT,
         refresh_maintenance_interval_seconds: float = _REFRESH_MAINTENANCE_INTERVAL_SECONDS,
@@ -505,6 +594,7 @@ class MCPOAuthService:
         self._notification_service = notification_service
         self._on_authorization_completed = on_authorization_completed
         self._on_token_state_changed = on_token_state_changed
+        self._value_resolver = value_resolver
         self._executor_provider = executor_provider
         self._refresh_timeout_seconds = max(5.0, min(float(refresh_timeout_seconds), 120.0))
         self._refresh_maintenance_interval_seconds = max(
@@ -882,17 +972,13 @@ class MCPOAuthService:
         *,
         metadata: dict[str, Any],
         configured_client_id: str | None,
-        configured_client_secret: str | None,
         redirect_uri: str | None,
         scopes: list[str],
         client_metadata_document_url: str | None,
         flow: str = "authorization_code",
     ) -> OAuthClientRegistration:
         if configured_client_id:
-            return OAuthClientRegistration(
-                client_id=configured_client_id,
-                client_secret=configured_client_secret,
-            )
+            return OAuthClientRegistration(client_id=configured_client_id)
         registration_endpoint = metadata.get("registration_endpoint")
         if not isinstance(registration_endpoint, str) or not registration_endpoint:
             raise MCPOAuthError(
@@ -906,6 +992,92 @@ class MCPOAuthService:
             client_metadata_document_url=client_metadata_document_url,
             flow=flow,
         )
+
+    async def _configured_client_secret(
+        self,
+        server: MCPServerRow,
+        *,
+        client_id: str | None,
+        sign_in: Mapping[str, Any] | None = None,
+    ) -> ConfiguredClientSecret | None:
+        """Read the configured client secret when ``client_id`` is the configured client.
+
+        ``sign_in`` is the stored payload of the transaction or token that the secret completes;
+        its endpoint must belong to the provider that is configured now.
+
+        Authority is the server's owner. A shared server therefore reads only the instance's own
+        stored secrets, never a credential of the person who authorizes. No database session may
+        be open here. Every failure is retryable: the user's authorization stays valid, only the
+        client cannot prove itself at the moment.
+        """
+
+        auth_config = effective_mcp_auth_config(server.auth_config, server.headers)
+        raw = auth_config.client_secret_ref
+        if not raw:
+            return None
+        if sign_in is not None:
+            destination = sign_in.get("client_destination")
+            if destination is None:
+                # Signed in before Cognis sent configured secrets, so it works without one.
+                return None
+            if destination != _client_destination(server):
+                raise MCPOAuthError(
+                    "The sign-in settings of this MCP server changed. Sign in again.",
+                    reason="oauth_settings_changed",
+                    authorization_required=True,
+                )
+        if not auth_config.client_id or auth_config.client_id != client_id:
+            return None
+        failure: ValueReferenceError
+        try:
+            reference = parse_reference(raw)
+            if reference is None or reference.prefix:
+                raise ValueReferenceError(
+                    "value_reference_invalid", "The OAuth client secret must be a stored value."
+                )
+            if reference.kind == "credential" and is_shared_owner_email(server.owner_email):
+                raise ValueReferenceError(
+                    "mcp_reference_shared_server",
+                    "A shared MCP server cannot use a personal credential.",
+                )
+            if self._value_resolver is None:
+                raise ValueReferenceError(
+                    "value_unavailable", "The OAuth client secret cannot be read right now."
+                )
+            value = await self._value_resolver().resolve(reference, owner_email=server.owner_email)
+            return ConfiguredClientSecret(value=value, owner_email=server.owner_email)
+        except ValueReferenceError as exc:
+            failure = exc
+        raise MCPClientSecretError(
+            f"OAuth client secret: {failure.message}",
+            reason=failure.code,
+            transient=failure.transient,
+        )
+
+    async def resolve_header_values(
+        self, server: MCPServerRow, *, user_email: str
+    ) -> MCPServerValues:
+        """The stored header values of an OAuth server, for a request the controller sends itself."""
+
+        if self._value_resolver is None:
+            raise RuntimeError("MCP OAuth service cannot read stored values")
+        return await resolve_mcp_server_values(
+            server, executor_owner_email=user_email, resolver=self._value_resolver()
+        )
+
+    def record_header_values_use(self, values: MCPServerValues) -> None:
+        """Report that an MCP server got these values."""
+
+        if self._value_resolver is not None:
+            resolver = self._value_resolver()
+            for _, value in values.references:
+                resolver.record_use(value, owner_email=values.owner_email)
+
+    def _record_client_secret_use(self, secret: ConfiguredClientSecret | None) -> None:
+        """Report that a provider got the secret; once per authorization step or refresh."""
+
+        if secret is not None and self._value_resolver is not None:
+            self._value_resolver().record_use(secret.value, owner_email=secret.owner_email)
 
     async def _register_dynamic_client(
         self,
@@ -1032,6 +1204,7 @@ class MCPOAuthService:
         step_run_id: str | None,
         session_id: str | None,
         delivery_mode: str | None,
+        configured_secret: ConfiguredClientSecret | None,
     ) -> AuthorizationStart:
         auth_config = effective_mcp_auth_config(server.auth_config, server.headers)
         issuer = str(metadata["issuer"]).rstrip("/")
@@ -1042,19 +1215,22 @@ class MCPOAuthService:
         client = await self._resolve_client_registration(
             metadata=metadata,
             configured_client_id=auth_config.client_id,
-            configured_client_secret=None,
             redirect_uri=None,
             scopes=scopes,
             client_metadata_document_url=auth_config.client_metadata_document_url,
             flow="device_code",
         )
+        client_auth_method = _client_auth_method(metadata) if configured_secret else None
         device_response = await self._request_device_authorization(
             device_endpoint=device_endpoint,
             client_id=client.client_id,
-            client_secret=client.client_secret,
+            client_secret=client.client_secret
+            or (configured_secret.text if configured_secret is not None else None),
+            client_auth_method=client_auth_method,
             scopes=scopes,
             resource=resource,
         )
+        self._record_client_secret_use(configured_secret)
         device_code = device_response.get("device_code")
         user_code = device_response.get("user_code")
         verification_uri = device_response.get("verification_uri") or device_response.get(
@@ -1102,6 +1278,8 @@ class MCPOAuthService:
                     "flow": "device_code",
                     "device_code": device_code,
                     "client_secret": client.client_secret,
+                    "client_auth_method": client_auth_method,
+                    "client_destination": _client_destination(server),
                     "token_endpoint": token_endpoint,
                     "verification_uri": verification_uri,
                     "verification_uri_complete": verification_uri_complete,
@@ -1187,8 +1365,15 @@ class MCPOAuthService:
             server = await get_mcp_server(
                 session, server_id, owner_email=user_email, include_shared=True
             )
-            if server is None:
-                raise MCPOAuthError("MCP server not found")
+        if server is None:
+            raise MCPOAuthError("MCP server not found")
+        # Read before the user is sent to the provider: a missing secret would only fail after
+        # they approved.
+        configured_secret = await self._configured_client_secret(
+            server,
+            client_id=effective_mcp_auth_config(server.auth_config, server.headers).client_id,
+        )
+        async with self._session_factory() as session:
             auth_config = effective_mcp_auth_config(server.auth_config, server.headers)
             if auth_config.type != "oauth2":
                 raise MCPOAuthError("MCP server is not configured for OAuth")
@@ -1213,8 +1398,10 @@ class MCPOAuthService:
                     step_run_id=step_run_id,
                     session_id=session_id,
                     delivery_mode=delivery_mode,
+                    configured_secret=configured_secret,
                 )
             authorization_endpoint = _safe_url(str(metadata.get("authorization_endpoint") or ""))
+            client_auth_method = _client_auth_method(metadata) if configured_secret else None
             issuer = str(metadata["issuer"]).rstrip("/")
             verifier = _b64url(secrets.token_bytes(48))
             challenge = _b64url(hashlib.sha256(verifier.encode()).digest())
@@ -1288,7 +1475,6 @@ class MCPOAuthService:
                     client = await self._resolve_client_registration(
                         metadata=metadata,
                         configured_client_id=auth_config.client_id,
-                        configured_client_secret=None,
                         redirect_uri=redirect_uri,
                         scopes=scopes,
                         client_metadata_document_url=auth_config.client_metadata_document_url,
@@ -1305,7 +1491,6 @@ class MCPOAuthService:
                     client = await self._resolve_client_registration(
                         metadata=metadata,
                         configured_client_id=None,
-                        configured_client_secret=None,
                         redirect_uri=redirect_uri,
                         scopes=scopes,
                         client_metadata_document_url=auth_config.client_metadata_document_url,
@@ -1374,6 +1559,8 @@ class MCPOAuthService:
                         "code_verifier": verifier,
                         "state": state,
                         "client_secret": client.client_secret,
+                        "client_auth_method": client_auth_method,
+                        "client_destination": _client_destination(server),
                         "token_endpoint": str(metadata.get("token_endpoint") or ""),
                         "callback_mode": callback_mode,
                         "oauth_executor_id": oauth_executor_id,
@@ -1699,14 +1886,23 @@ class MCPOAuthService:
             raise MCPOAuthError("OAuth provider returned an error")
         if not code:
             raise MCPOAuthError("OAuth callback is missing authorization code")
-        return await self.complete_callback(
-            connection_owner=connection_owner,
-            state=state,
-            code=code,
-            source_executor_id=executor_id,
-            listener_id=listener_id,
-            callback_redirect_uri=redirect_uri,
-        )
+        # The listener hands the code over once, so waiting for the vault is up to us. The code
+        # itself is valid for about a minute at most providers.
+        for delay in (*_CLIENT_SECRET_RETRY_SECONDS, None):
+            try:
+                return await self.complete_callback(
+                    connection_owner=connection_owner,
+                    state=state,
+                    code=code,
+                    source_executor_id=executor_id,
+                    listener_id=listener_id,
+                    callback_redirect_uri=redirect_uri,
+                )
+            except MCPClientSecretError as exc:
+                if delay is None or not exc.transient:
+                    raise
+                await asyncio.sleep(delay)
+        raise AssertionError("unreachable")
 
     async def complete_pasted_callback(
         self,
@@ -1799,7 +1995,11 @@ class MCPOAuthService:
             row = await get_mcp_oauth_transaction(session, transaction_id)
             if row is None or not hmac.compare_digest(row.state_hash, state_hash):
                 raise MCPOAuthError("Invalid OAuth transaction")
-            if row.status != "pending" or row.used_at is not None or row.expires_at < _utcnow():
+            if (
+                row.status != "pending"
+                or row.used_at is not None
+                or _as_utc(row.expires_at) < _utcnow()
+            ):
                 raise MCPOAuthError("OAuth transaction is expired or already used")
             payload = self._decrypt(row.encrypted_payload)
             self._validate_callback_source(
@@ -1899,6 +2099,29 @@ class MCPOAuthService:
             token_endpoint = str(metadata.get("token_endpoint") or "")
         return _safe_url(token_endpoint)
 
+    async def _transaction_client_secret(
+        self, transaction_id: str
+    ) -> ConfiguredClientSecret | None:
+        """Read the configured client secret for the client of a pending transaction."""
+
+        async with self._session_factory() as session:
+            row = await get_mcp_oauth_transaction(session, transaction_id)
+            if (
+                row is None
+                or row.status != "pending"
+                or _as_utc(row.expires_at) <= _utcnow()
+                or _stored_client_secret(payload := self._decrypt(row.encrypted_payload))
+                is not None
+            ):
+                return None
+            server = await get_mcp_server(
+                session, row.mcp_server_id, owner_email=row.user_email, include_shared=True
+            )
+            client_id = row.client_id
+        if server is None:
+            return None
+        return await self._configured_client_secret(server, client_id=client_id, sign_in=payload)
+
     async def complete_callback(
         self,
         *,
@@ -1916,6 +2139,39 @@ class MCPOAuthService:
         except Exception as exc:
             raise MCPOAuthError("Invalid OAuth state") from exc
         state_hash = hashlib.sha256(state.encode()).hexdigest()
+
+        def check(
+            row: MCPOAuthTransactionRow | None,
+        ) -> tuple[MCPOAuthTransactionRow, dict[str, Any]]:
+            """A transaction that this callback may complete now, and its payload."""
+
+            if row is None or not hmac.compare_digest(row.state_hash, state_hash):
+                raise MCPOAuthError("Invalid OAuth transaction")
+            if (
+                row.status != "pending"
+                or row.used_at is not None
+                or _as_utc(row.expires_at) < _utcnow()
+            ):
+                raise MCPOAuthError("OAuth transaction is expired or already used")
+            payload = self._decrypt(row.encrypted_payload)
+            if payload.get("flow") == "device_code":
+                raise MCPOAuthError("OAuth callback is not valid for device-code transactions")
+            self._validate_callback_source(
+                row=row,
+                payload=payload,
+                source_executor_id=source_executor_id,
+                listener_id=listener_id,
+                callback_redirect_uri=callback_redirect_uri,
+                pasted=pasted,
+            )
+            return row, payload
+
+        # The configured secret is read before the transaction is claimed, so an unavailable vault
+        # leaves it pending and the same callback can be repeated. It is read only for a callback
+        # that passed every check; the claim below checks again.
+        async with self._session_factory() as session:
+            check(await get_mcp_oauth_transaction(session, transaction_id))
+        configured_secret = await self._transaction_client_secret(transaction_id)
         async with self._session_factory() as session:
             if connection_owner is not None:
                 from cognis.core.executor_connection_ownership import (
@@ -1928,24 +2184,8 @@ class MCPOAuthService:
                 ):
                     await session.rollback()
                     raise MCPOAuthError("OAuth callback executor ownership changed")
-            row = await get_mcp_oauth_transaction(session, transaction_id)
-            if row is None or not hmac.compare_digest(row.state_hash, state_hash):
-                raise MCPOAuthError("Invalid OAuth transaction")
+            row, payload = check(await get_mcp_oauth_transaction(session, transaction_id))
             now = _utcnow()
-            if row.status != "pending" or row.used_at is not None or row.expires_at < now:
-                raise MCPOAuthError("OAuth transaction is expired or already used")
-
-            payload = self._decrypt(row.encrypted_payload)
-            if payload.get("flow") == "device_code":
-                raise MCPOAuthError("OAuth callback is not valid for device-code transactions")
-            self._validate_callback_source(
-                row=row,
-                payload=payload,
-                source_executor_id=source_executor_id,
-                listener_id=listener_id,
-                callback_redirect_uri=callback_redirect_uri,
-                pasted=pasted,
-            )
             if not await claim_pending_mcp_oauth_transaction(
                 session, transaction_id, status="exchanging"
             ):
@@ -1969,13 +2209,16 @@ class MCPOAuthService:
                     code=code,
                     redirect_uri=row.redirect_uri,
                     client_id=row.client_id,
-                    client_secret=payload.get("client_secret")
-                    if isinstance(payload.get("client_secret"), str)
-                    else None,
+                    client_secret=_stored_client_secret(payload)
+                    or (configured_secret.text if configured_secret is not None else None),
+                    client_auth_method=payload.get("client_auth_method"),
                     code_verifier=str(payload["code_verifier"]),
                     resource=row.resource,
                 )
+                self._record_client_secret_use(configured_secret)
                 token_response["token_endpoint"] = token_endpoint
+                token_response["client_auth_method"] = payload.get("client_auth_method")
+                token_response["client_destination"] = payload.get("client_destination")
                 if payload.get("client_secret"):
                     token_response["client_secret"] = payload.get("client_secret")
                 expires_at = None
@@ -1998,9 +2241,10 @@ class MCPOAuthService:
                     ):
                         await session.rollback()
                         raise MCPOAuthError("OAuth callback executor ownership changed")
-                    row = await get_mcp_oauth_transaction(session, transaction_id)
-                    if row is None or row.status != "exchanging":
+                    current = await get_mcp_oauth_transaction(session, transaction_id)
+                    if current is None or current.status != "exchanging":
                         raise MCPOAuthError("OAuth callback transaction is no longer exchanging")
+                    row = current
                 # A newer attempt or a disconnect may have failed this exchange
                 # while the provider call ran; commit the token only if it did not.
                 if not await claim_pending_mcp_oauth_transaction(
@@ -2243,10 +2487,10 @@ class MCPOAuthService:
         client_secret: str | None,
         scopes: list[str],
         resource: str | None,
+        client_auth_method: str | None = None,
     ) -> dict[str, Any]:
         data = {"client_id": client_id}
-        if client_secret:
-            data["client_secret"] = client_secret
+        auth = _apply_client_secret(data, client_secret, client_auth_method)
         if scopes:
             data["scope"] = " ".join(scopes)
         if resource:
@@ -2256,6 +2500,7 @@ class MCPOAuthService:
             follow_redirects=False,
             transport=OAuthDestinationTransport(),
             trust_env=False,
+            auth=auth,
         ) as client:
             response = await client.post(device_endpoint, data=data)
         if response.status_code >= 400:
@@ -2276,14 +2521,14 @@ class MCPOAuthService:
         client_id: str,
         client_secret: str | None,
         resource: str | None,
+        client_auth_method: str | None = None,
     ) -> dict[str, Any]:
         data = {
             "grant_type": _DEVICE_GRANT_TYPE,
             "device_code": device_code,
             "client_id": client_id,
         }
-        if client_secret:
-            data["client_secret"] = client_secret
+        auth = _apply_client_secret(data, client_secret, client_auth_method)
         if resource:
             data["resource"] = resource
         async with httpx.AsyncClient(
@@ -2291,6 +2536,7 @@ class MCPOAuthService:
             follow_redirects=False,
             transport=OAuthDestinationTransport(),
             trust_env=False,
+            auth=auth,
         ) as client:
             response = await client.post(token_endpoint, data=data)
         if response.status_code >= 400:
@@ -2552,6 +2798,20 @@ class MCPOAuthService:
             await asyncio.sleep(sleep_for)
             if lease_lost is not None and lease_lost.is_set():
                 return
+            configured_secret: ConfiguredClientSecret | None = None
+            refused: MCPOAuthError | None = None
+            try:
+                configured_secret = await self._transaction_client_secret(transaction_id)
+            except MCPClientSecretError as exc:
+                # The code stays valid until it expires, so the next poll can still succeed.
+                logger.warning(
+                    "mcp oauth: client secret unavailable for device polling",
+                    extra={"extra_data": {"transaction_id": transaction_id, "reason": exc.reason}},
+                )
+                continue
+            except MCPOAuthError as exc:
+                # Ends the transaction below, like a refusal of the provider.
+                refused = exc
             async with self._session_factory() as session:
                 row = await get_mcp_oauth_transaction(session, transaction_id)
                 if row is None or row.status != "pending":
@@ -2591,13 +2851,15 @@ class MCPOAuthService:
                         return
                     if lease_lost is not None and lease_lost.is_set():
                         return
+                    if refused is not None:
+                        raise refused
                     token_response = await self._exchange_device_code(
                         token_endpoint=_safe_url(token_endpoint),
                         device_code=device_code,
                         client_id=row.client_id,
-                        client_secret=payload.get("client_secret")
-                        if isinstance(payload.get("client_secret"), str)
-                        else None,
+                        client_secret=_stored_client_secret(payload)
+                        or (configured_secret.text if configured_secret is not None else None),
+                        client_auth_method=payload.get("client_auth_method"),
                         resource=row.resource,
                     )
                 except MCPOAuthError as exc:
@@ -2641,7 +2903,10 @@ class MCPOAuthService:
                         exc_info=True,
                     )
                     continue
+                self._record_client_secret_use(configured_secret)
                 token_response["token_endpoint"] = token_endpoint
+                token_response["client_auth_method"] = payload.get("client_auth_method")
+                token_response["client_destination"] = payload.get("client_destination")
                 if payload.get("client_secret"):
                     token_response["client_secret"] = payload.get("client_secret")
                 access_expires_at = None
@@ -2728,6 +2993,7 @@ class MCPOAuthService:
         client_secret: str | None,
         code_verifier: str,
         resource: str | None,
+        client_auth_method: str | None = None,
     ) -> dict[str, Any]:
         data = {
             "grant_type": "authorization_code",
@@ -2736,8 +3002,7 @@ class MCPOAuthService:
             "client_id": client_id,
             "code_verifier": code_verifier,
         }
-        if client_secret:
-            data["client_secret"] = client_secret
+        auth = _apply_client_secret(data, client_secret, client_auth_method)
         if resource:
             data["resource"] = resource
         async with httpx.AsyncClient(
@@ -2745,6 +3010,7 @@ class MCPOAuthService:
             follow_redirects=False,
             transport=OAuthDestinationTransport(),
             trust_env=False,
+            auth=auth,
         ) as client:
             response = await client.post(token_endpoint, data=data)
         if response.status_code >= 400:
@@ -2762,14 +3028,14 @@ class MCPOAuthService:
         client_secret: str | None = None,
         refresh_token: str,
         resource: str | None,
+        client_auth_method: str | None = None,
     ) -> dict[str, Any]:
         data = {
             "grant_type": "refresh_token",
             "client_id": client_id,
             "refresh_token": refresh_token,
         }
-        if client_secret:
-            data["client_secret"] = client_secret
+        auth = _apply_client_secret(data, client_secret, client_auth_method)
         if resource:
             data["resource"] = resource
         try:
@@ -2780,6 +3046,7 @@ class MCPOAuthService:
                     follow_redirects=False,
                     transport=OAuthDestinationTransport(),
                     trust_env=False,
+                    auth=auth,
                 ) as client:
                     response = await client.post(token_endpoint, data=data)
         except (httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ConnectError) as exc:
@@ -3224,12 +3491,23 @@ class MCPOAuthService:
             "refresh_token": refresh_token,
             "resource": resource,
         }
-        if isinstance(payload.get("client_secret"), str):
-            refresh_kwargs["client_secret"] = payload["client_secret"]
+        stored_secret = _stored_client_secret(payload)
+        if stored_secret is not None:
+            refresh_kwargs["client_secret"] = stored_secret
         try:
+            if stored_secret is None:
+                configured_secret = await self._configured_client_secret(
+                    server, client_id=client_id, sign_in=payload
+                )
+                if configured_secret is not None:
+                    refresh_kwargs["client_secret"] = configured_secret.text
+                    refresh_kwargs["client_auth_method"] = payload.get("client_auth_method")
+            else:
+                configured_secret = None
             if lease_lost.is_set():
                 return False
             refreshed = await self._refresh_token(**refresh_kwargs)
+            self._record_client_secret_use(configured_secret)
         except MCPOAuthError as exc:
             if lease_lost.is_set():
                 raise
@@ -3265,8 +3543,11 @@ class MCPOAuthService:
         now = _utcnow()
         if not refreshed.get("refresh_token"):
             refreshed["refresh_token"] = refresh_token
-        if isinstance(payload.get("client_secret"), str) and not refreshed.get("client_secret"):
-            refreshed["client_secret"] = payload["client_secret"]
+        if stored_secret is not None and not refreshed.get("client_secret"):
+            refreshed["client_secret"] = stored_secret
+        for key in ("client_auth_method", "client_destination"):
+            if payload.get(key):
+                refreshed[key] = payload[key]
         if not _has_refresh_token_expiry_metadata(refreshed):
             for key in (
                 "refresh_token_expires_at",
@@ -3470,7 +3751,7 @@ class MCPOAuthService:
             should_refresh = bool(
                 row is not None
                 and row.expires_at is not None
-                and row.expires_at <= _utcnow() + timedelta(seconds=_REFRESH_SKEW_SECONDS)
+                and _as_utc(row.expires_at) <= _utcnow() + timedelta(seconds=_REFRESH_SKEW_SECONDS)
             )
         if row is None or row_status != "active":
             return await authorization_required(row_status or "authorization_required")
@@ -3484,7 +3765,11 @@ class MCPOAuthService:
             except MCPOAuthError as exc:
                 if exc.authorization_required:
                     return await authorization_required(exc.reason or "authorization_required")
-                if not exc.retryable or row.expires_at is None or row.expires_at <= _utcnow():
+                if (
+                    not exc.retryable
+                    or row.expires_at is None
+                    or _as_utc(row.expires_at) <= _utcnow()
+                ):
                     raise
             async with self._session_factory() as session:
                 row = await get_mcp_oauth_token(

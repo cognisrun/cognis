@@ -16,6 +16,7 @@
   import { installOfflineSession } from '$lib/offline/session';
 
   import PwaBanner from '$lib/components/PwaBanner.svelte';
+  import UpdateOffer from '$lib/components/UpdateOffer.svelte';
   import AppScreenBoundary from '$lib/components/AppScreenBoundary.svelte';
   import { installSelectionCopy } from '$lib/selection-copy';
   import { installFind, invalidateFindContext } from '$lib/find';
@@ -67,7 +68,7 @@
     const stopPreferences = startUserPreferences();
     const stopInbox = isNativeHost() && !isWorkspaceReplica() ? startInbox() : () => {};
     const stopAuth = isNativeHost() ? auth.subscribe((state) => {
-      if (state.status === 'authenticated' && !isWorkspaceReplica()) wsClient.connect();
+      if (state.status === 'authenticated' && !state.provisional && !isWorkspaceReplica()) wsClient.connect();
       else if (state.status === 'anonymous') wsClient.disconnect();
     }) : () => {};
     if (isNativeHost()) void auth.bootstrap();
@@ -92,5 +93,5 @@
   });
 </script>
 
-{#if !isNativeHost() && !publicFeedback}<PwaBanner />{/if}
+{#if !isNativeHost() && !publicFeedback}<PwaBanner /><UpdateOffer />{/if}
 <AppScreenBoundary>{@render children()}</AppScreenBoundary>

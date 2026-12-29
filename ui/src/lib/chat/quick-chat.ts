@@ -32,8 +32,6 @@ export interface QuickChatOptions {
   attachments?: AttachmentRef[];
   /** Offer only these agents. */
   agentIds?: string[];
-  /** `agentId` cannot be changed. */
-  lockAgent?: boolean;
   /** The project cannot be left. */
   lockProject?: boolean;
   /** The profile preselected for `agentId`. */
@@ -51,7 +49,6 @@ export interface QuickChatRequest {
   agentId: string | null;
   attachments: AttachmentRef[];
   agentIds: string[] | null;
-  lockAgent: boolean;
   lockProject: boolean;
   profile: QuickChatProfile | null;
   handoff: QuickChatHandoff | null;
@@ -77,7 +74,6 @@ export function openQuickChat(options: QuickChatOptions = {}): void {
     agentId: options.agentId ?? null,
     attachments: options.attachments ?? [],
     agentIds: options.agentIds ?? null,
-    lockAgent: options.lockAgent ?? false,
     lockProject: options.lockProject ?? false,
     profile: options.profile ?? null,
     handoff: options.handoff ?? null,

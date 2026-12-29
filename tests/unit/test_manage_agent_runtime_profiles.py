@@ -921,6 +921,8 @@ def test_auto_profile_settings_round_trip_through_agent_crud(tmp_path: Path) -> 
             "enabled": False,
             "min_confidence": 0.95,
         }
+        initial = await _action(deps, {"action": "settings_get", "agent_id": "startup-agent"})
+        assert initial["settings"]["analytics_enabled"] is False
         await _action(
             deps,
             {

@@ -175,7 +175,7 @@
   onMode={mode => { controller?.presentation().setMode(mode); controller?.presenter.setTool(mode === 'draw' ? 'draw' : mode === 'area' ? 'area' : 'text'); }}>
   {@render children()}
 </FeedbackSourceProvider>
-{#if controller && !workspace}<FeedbackChromeMount definition={inlineChrome} viewProps={{ controller, comments: panel, docked }} guard={presentationGuard} />{/if}
+{#if controller && !workspace}<FeedbackChromeMount quiet definition={inlineChrome} viewProps={{ controller, comments: panel, docked }} guard={presentationGuard} />{/if}
 <!-- A docked sidebar already shows the loading panel. -->
 {#if !docked}
 {#if opening && !controller}<section aria-label="Feedback" class="fixed bottom-4 right-4 z-[2147483103] max-h-[70dvh] w-80 max-w-[calc(100vw-32px)] overflow-auto rounded-xl border border-separator bg-surface p-3 shadow-xl">{@render panel()}</section>{/if}

@@ -1,31 +1,30 @@
 <script lang="ts">
   import { WaitingActivity } from '$lib/complete-waiting';
-  import { conversationWorkspace } from '$lib/dashboard/conversation-workspace';
+  import { startWorkspaceSession } from '$lib/dashboard/workspace-session';
   import { openHrefInWorkspace, registerDashboardLauncher, type DashboardLaunchInput } from '$lib/dashboard/launcher';
   import { workspaceOpenFailureMessage } from '$lib/dashboard/workspace-open-result';
   import type { WorkspaceOpenResult } from '$lib/dashboard/workspace';
   import { setWorkItemOpener } from '$lib/components/work/work-opener';
   import { onMount, untrack } from 'svelte';
+  import { nativeVisibility } from '$lib/native/host';
   import { get } from 'svelte/store';
 
   import { goto } from '$app/navigation';
   import { openQuickChat } from '$lib/chat/quick-chat';
   import AttentionActionDialog from '$lib/components/attention/AttentionActionDialog.svelte';
-  import ResourceModal from '$lib/components/library/ResourceModal.svelte';
+  import type ResourceModalComponent from '$lib/components/library/ResourceModal.svelte';
   import CreateTaskModal from '$lib/components/tasks/CreateTaskModal.svelte';
-  import AgentQuickChatModal from '$lib/components/dashboard/AgentQuickChatModal.svelte';
   import AgentsDock from '$lib/components/dashboard/AgentsDock.svelte';
   import AppsDock from '$lib/components/dashboard/AppsDock.svelte';
-  import DashboardEntityModal from '$lib/components/dashboard/DashboardEntityModal.svelte';
   import HomeHeading from '$lib/components/dashboard/HomeHeading.svelte';
   import NeedsYouSection from '$lib/components/dashboard/NeedsYouSection.svelte';
   import PaletteLauncher from '$lib/components/dashboard/PaletteLauncher.svelte';
   import RecentConversationsSection from '$lib/components/dashboard/RecentConversationsSection.svelte';
-  import RecentDocumentsRow from '$lib/components/dashboard/RecentDocumentsRow.svelte';
+  import RecentDocumentsSection from '$lib/components/dashboard/RecentDocumentsSection.svelte';
   import StarredSection from '$lib/components/dashboard/StarredSection.svelte';
   import UsageCard from '$lib/components/dashboard/UsageCard.svelte';
   import WorkInFlightSection from '$lib/components/dashboard/WorkInFlightSection.svelte';
-  import WorkspaceLayer from '$lib/components/dashboard/WorkspaceLayer.svelte';
+  import type WorkspaceLayerComponent from '$lib/components/dashboard/WorkspaceLayer.svelte';
   import { api, asApiError } from '$lib/api/client';
   import { agentStripEntries, DASHBOARD_WORK_STATES, isHomeConversation, needsYouWork } from '$lib/dashboard/home';
   import { refreshWork, seedWorkScope, workScope, type ShownWorkItem } from '$lib/stores/workItems';
@@ -37,8 +36,10 @@
   import { recentItems, recordRecentItem } from '$lib/dashboard/recent-items';
   import { DOCK_CAPS, type DockAgentEntry, type DockAppEntry, type DockLauncher } from '$lib/dashboard/dock';
   import { dockAgentEntry, dockAppEntries, dockChangeSaved, dockChatEntries, dockProjectEntries } from '$lib/dashboard/dock-entries';
-  import { dockChatSummaries, followDockChats, loadDockChats } from '$lib/dashboard/dock-chats';
+  import { dockChatSummaries, followDockChats, loadDockChats, markDockChatRead } from '$lib/dashboard/dock-chats';
   import { dockChatPinIds } from '$lib/dashboard/dock';
+  import { phoneDock, phoneItemHref, phoneWindowHref } from '$lib/dashboard/phone-dock';
+  import { keepDashboardContext } from '$lib/navigation/document-return';
   import { chatWork } from '$lib/stores/chatWork';
   import { appLaunchHref } from '$lib/packages';
   import { addToast } from '$lib/stores/toasts';
@@ -62,8 +63,6 @@
     userPreferencesReady,
   } from '$lib/stores/userPreferences';
   import {
-    dashboardWorkspaceStorageKey,
-    serializeWorkspaceWindows,
     WorkspaceManager,
     workspaceDeviceClass,
     type WorkspaceWindowState,
@@ -77,6 +76,8 @@
   import {
     DashboardConversationProjectionGate,
     DashboardConversationReadTracker,
+    withConversationRead,
+    withKnownRead,
   } from '$lib/dashboard/conversation-read';
   import { loadCompletePausedColumn, reconcileTaskBoard } from '$lib/dashboard/task-board';
   import {
@@ -130,16 +131,21 @@
     selectedProjectId: string;
     work: ShownWorkItem[];
   }
+  function readDirectChat(chat: AgentDirectChat): AgentDirectChat {
+    return { ...chat, conversation: withKnownRead(chat.conversation) };
+  }
   const snapshotOwner = auth.getSnapshot().user?.email ?? null;
   const home = readSnapshot<HomeSnapshot>(snapshotOwner, 'home');
   if (home) seedWorkScope({ states: DASHBOARD_WORK_STATES, project_id: home.selectedProjectId || null }, home.work);
   // A cold dashboard shows its sections together once their first reads answered (or after a moment).
   let revealed = $state(home !== null);
 
-  let issues = $state<DashboardIssuesResponse | null>(home?.issues ?? null);
+  // Server data below is replaced whole, never mutated: raw state keeps it plain, so a return paints and
+  // snapshots it without building and walking deep proxies over every list.
+  let issues = $state.raw<DashboardIssuesResponse | null>(home?.issues ?? null);
   let issuesLoading = $state(!home);
   let issuesError = $state<string | null>(null);
-  let diagnostics = $state<SystemDiagnostics | null>(home?.diagnostics ?? null);
+  let diagnostics = $state.raw<SystemDiagnostics | null>(home?.diagnostics ?? null);
   const pageIssues = $derived([
     ...providerNoticeIssues($workspaceHealth.health),
     ...gettingStartedIssue(Boolean(
@@ -165,10 +171,10 @@
     }
   });
 
-  let agents = $state<Agent[]>(home?.agents ?? []);
+  let agents = $state.raw<Agent[]>(home?.agents ?? []);
   let agentsError = $state<string | null>(null);
 
-  let board = $state<TaskBoard | null>(home?.board ?? null);
+  let board = $state.raw<TaskBoard | null>(home?.board ?? null);
   let boardScopeKey = $state(home?.boardScopeKey ?? '');
   let boardLoading = $state(!home?.board);
   let boardError = $state<string | null>(null);
@@ -178,15 +184,15 @@
   let recentTasksLoading = $state(false);
   let recentTasksError = $state<string | null>(null);
 
-  let schedules = $state<Schedule[] | null>(home?.schedules ?? null);
+  let schedules = $state.raw<Schedule[] | null>(home?.schedules ?? null);
   let schedulesError = $state<string | null>(null);
 
-  let conversations = $state<Conversation[] | null>(home?.conversations ?? null);
-  let waitingConversations = $state<Conversation[]>(home?.waitingConversations ?? []);
+  let conversations = $state.raw<Conversation[] | null>(home?.conversations?.map(withKnownRead) ?? null);
+  let waitingConversations = $state.raw<Conversation[]>((home?.waitingConversations ?? []).map(withKnownRead));
   let waitingLoadError = $state<string | null>(null);
   let waitingScopeKey = $state<string | null>(home?.waitingScopeKey ?? null);
   const waitingActivity = new WaitingActivity();
-  let workspaceConversationMetadata = $state<Record<string, Conversation>>({});
+  let workspaceConversationMetadata = $state.raw<Record<string, Conversation>>({});
   const pendingConversationInitialLoads = new Set<string>();
   const pendingWorkspaceConversationPatches = new Map<string, {
     generation: number;
@@ -220,15 +226,15 @@
   let conversationLoadController: AbortController | null = null;
   let conversationAppendController: AbortController | null = null;
   let selectedProjectId = $state(home?.selectedProjectId ?? '');
-  let projects = $state<Project[]>(home?.projects ?? []);
-  let apps = $state<PackageConfigurationSummary[]>(home?.apps ?? []);
+  let projects = $state.raw<Project[]>(home?.projects ?? []);
+  let apps = $state.raw<PackageConfigurationSummary[]>(home?.apps ?? []);
   let appLoadGeneration = 0;
   let projectLoadGeneration = 0;
-  let directChats = $state<AgentDirectChat[]>(home?.directChats ?? []);
+  let directChats = $state.raw<AgentDirectChat[]>((home?.directChats ?? []).map(readDirectChat));
   let directChatsGeneration = 0;
   let selectedAgent = $state<Agent | null>(null);
   let selectedDocument = $state<{ kind: 'artifact' | 'deliverable'; id: string } | null>(null);
-  let documentModal = $state<ResourceModal | undefined>();
+  let documentModal = $state<ResourceModalComponent | undefined>();
 
   let selectedAttentionId = $state<string | null>(null);
   let selectedAttentionTitle = $state('');
@@ -254,28 +260,39 @@
   const conversationProjectionGate = new DashboardConversationProjectionGate();
   const readTracker = new DashboardConversationReadTracker({
     markRead: (conversationId) => api.conversations.markRead(conversationId),
+    // Every source an unread indicator reads is cleared with the read: the agents' dock dots read the direct
+    // chats, the kept chats their summaries and the windows their cached metadata.
     optimisticRead: (conversationId, readThrough) => {
-      waitingConversations = waitingConversations.map((item) => item.conversation_id === conversationId
-        ? { ...item, has_unread: false, ...(readThrough ? { last_read_at: readThrough } : {}) }
-        : item);
-      if (!conversations) return;
-      conversations = conversations.map((conversation) => (
-        conversation.conversation_id === conversationId
-          ? {
-              ...conversation,
-              has_unread: false,
-              ...(readThrough ? { last_read_at: readThrough } : {}),
-            }
-          : conversation
+      const read = <T extends Conversation>(item: T): T => (
+        item.conversation_id === conversationId ? withConversationRead(item, readThrough) : item
+      );
+      waitingConversations = waitingConversations.map(read);
+      directChats = directChats.map((chat) => (
+        chat.conversation.conversation_id === conversationId
+          ? { ...chat, conversation: withConversationRead(chat.conversation, readThrough) }
+          : chat
       ));
+      const cached = workspaceConversationMetadata[conversationId];
+      if (cached) workspaceConversationMetadata = { ...workspaceConversationMetadata, [conversationId]: withConversationRead(cached, readThrough) };
+      markDockChatRead(conversationId, readThrough);
+      if (conversations) conversations = conversations.map(read);
     },
     reconcile: async () => {
-      await loadConversations({ observeOpenUnread: false });
+      await Promise.all([loadConversations({ observeOpenUnread: false }), loadDirectChats()]);
     },
     isRetryable: (error) => {
       const status = asApiError(error).status ?? 0;
       return status === 0 || status === 408 || status === 429 || status >= 500;
     },
+  });
+  $effect(() => {
+    void $nativeVisibility;
+    untrack(() => readTracker.resume([
+      ...(conversations ?? []),
+      ...waitingConversations,
+      ...directChats.map((chat) => chat.conversation),
+      ...Object.values(workspaceConversationMetadata),
+    ]));
   });
   const workspaceManager = new WorkspaceManager(
     'desktop',
@@ -299,8 +316,18 @@
         ? window.entityId
         : window.resolvedConversationId;
       if (!conversationId) return;
-      if (visible && effectiveWorkspaceDevice() !== 'phone') readTracker.open(conversationId);
-      else readTracker.suspend(conversationId);
+      if (!visible || effectiveWorkspaceDevice() === 'phone') {
+        readTracker.suspend(conversationId);
+        return;
+      }
+      readTracker.open(conversationId);
+      // A reply that arrived while the window was out of the way is read when it comes back in front.
+      const unread = [
+        workspaceConversationMetadata[conversationId],
+        directChats.find((chat) => chat.conversation.conversation_id === conversationId)?.conversation,
+        waitingConversations.find((item) => item.conversation_id === conversationId),
+      ].find((item) => item?.has_unread);
+      if (unread) void readTracker.observe([unread]);
     },
   );
   const openWorkspaceConversationIds = $derived(
@@ -314,21 +341,23 @@
   );
   const agentEntries = $derived(agentStripEntries(agents, directChats, waitingConversations));
 
-  // The dock's left group (desktop and tablet). An agent shows the most urgent state of its main and topic
-  // chats and of the background work it runs; its last activity follows the design's definition.
+  // The dock's left group (desktop and tablet). An agent's tile shows the state of its main chat
+  // only. Its last activity follows the design's definition.
   const dockAgents = $derived.by((): DockAgentEntry[] => {
     const now = Date.now();
     const work = $chatWork;
     return agentEntries.map((entry) => {
       const agentId = entry.agent.agent_id;
+      const mainId = entry.conversation?.conversation_id;
       return dockAgentEntry({
         agent: entry.agent,
         directActivity: entry.lastActivity,
-        chats: [
-          ...directChats.filter((chat) => chat.agent.agent_id === agentId).map((chat) => chat.conversation),
-          ...waitingConversations.filter((conversation) => conversation.agent_id === agentId),
-        ],
-        topics: (conversations ?? []).filter((conversation) => conversation.agent_id === agentId),
+        // The tile opens the agent's main chat; every other chat of the agent is a topic.
+        chats: entry.conversation ? [entry.conversation] : [],
+        topics: [
+          ...(conversations ?? []),
+          ...waitingConversations,
+        ].filter((conversation) => conversation.agent_id === agentId && conversation.conversation_id !== mainId),
         work,
         openConversationIds: openWorkspaceConversationIds,
       }, now);
@@ -360,6 +389,28 @@
     newChat: () => openQuickChat(),
   });
   const dockShown = $derived(workspaceGateEnabled && workspaceDevice !== 'phone');
+  // A phone opens chats, tasks and documents as pages and shows no windows, so the window layer and
+  // the modals (with the chat and document viewers they carry) load only on a larger screen or when
+  // one is opened. Once loaded they stay, so windows opened on a larger screen remain mounted.
+  let surfaces = $state<{
+    WorkspaceLayer: typeof WorkspaceLayerComponent;
+    ResourceModal: typeof ResourceModalComponent;
+    DashboardEntityModal: typeof import('$lib/components/dashboard/DashboardEntityModal.svelte').default;
+    AgentQuickChatModal: typeof import('$lib/components/dashboard/AgentQuickChatModal.svelte').default;
+  } | null>(null);
+  let surfacesRequested = false;
+  $effect(() => {
+    if (surfacesRequested || (workspaceDevice === 'phone' && !selectedEntity && !selectedDocument && !selectedAgent)) return;
+    surfacesRequested = true;
+    void Promise.all([
+      import('$lib/components/dashboard/WorkspaceLayer.svelte'),
+      import('$lib/components/library/ResourceModal.svelte'),
+      import('$lib/components/dashboard/DashboardEntityModal.svelte'),
+      import('$lib/components/dashboard/AgentQuickChatModal.svelte'),
+    ]).then(([layer, resource, entity, agentChat]) => {
+      surfaces = { WorkspaceLayer: layer.default, ResourceModal: resource.default, DashboardEntityModal: entity.default, AgentQuickChatModal: agentChat.default };
+    });
+  });
   // Kept chats are read once each and follow live changes; the phone lists them in its switcher.
   $effect(() => loadDockChats($auth.user?.email ?? null, dockChatPinIds($userPreferences.display.dock_pins)));
   onMount(followDockChats);
@@ -565,7 +616,6 @@
   }
 
   let schedulesRequest = 0;
-  let launcherRow = $state<HTMLElement | null>(null);
 
   async function loadSchedules(): Promise<void> {
     // Only the latest load may commit; an older one can settle later.
@@ -699,7 +749,10 @@
       conversationsHasMore = (retainedCursor ? retainedHasMore : page.has_more) && !repeatedCursor && !exhaustedTail;
       conversationsScopeKey = requestScopeKey;
       conversationsError = null;
-      if (observeOpenUnread) void readTracker.observe([...canonicalNext, ...waitingConversations]);
+      if (observeOpenUnread) void readTracker.observe([
+        ...canonicalNext, ...waitingConversations,
+        ...reconciledDetails.filter((item): item is Conversation => Boolean(item)),
+      ]);
     } catch (caught) {
       if (
         requestScopeKey !== selectedProjectId
@@ -731,7 +784,7 @@
     try {
       const read = await api.conversations.backgroundWork({ includeAgentDirect: true });
       if (generation !== directChatsGeneration) return;
-      directChats = read.agent_direct_chats ?? [];
+      directChats = (read.agent_direct_chats ?? []).map(readDirectChat);
       // A chat that is open stays read when a reply arrives.
       void readTracker.observe(directChats.map((chat) => chat.conversation));
     } catch {
@@ -795,9 +848,9 @@
       return appliedConversation;
     }
     const pendingPatch = pendingWorkspaceConversationPatches.get(conversation.conversation_id);
-    const canonical = pendingPatch && pendingPatch.generation > responseGeneration
+    const canonical = withKnownRead(pendingPatch && pendingPatch.generation > responseGeneration
       ? { ...conversation, ...pendingPatch.patch }
-      : conversation;
+      : conversation);
     if (pendingPatch && pendingPatch.generation <= responseGeneration) {
       pendingWorkspaceConversationPatches.delete(conversation.conversation_id);
     }
@@ -901,10 +954,12 @@
     try {
       // The same read as the list's reconciliation of a changed chat, so the live change that triggers both
       // sends one request.
-      cacheConversationMetadata(
+      const conversation = cacheConversationMetadata(
         await api.conversations.detail(conversationId, { includeState: false, includeAttentionActions: true }),
         metadataGeneration,
       );
+      // An open chat outside the dashboard's lists (agent work, a chat further down) is read from here only.
+      void readTracker.observe([conversation]);
     } catch {
       // The canonical lane refresh remains the fallback for transient detail failures.
     } finally {
@@ -1011,12 +1066,8 @@
     return workspaceDevice;
   }
 
-  function showWorkspaceCap(limit: number): void {
-    reportWorkspaceOpen({ status: 'capped', limit });
-  }
-
   function reportWorkspaceOpen(result: WorkspaceOpenResult): void {
-    if (result.status !== 'failed' && result.status !== 'capped') return;
+    if (result.status !== 'failed') return;
     addToast(
       workspaceOpenFailureMessage(result),
       'error',
@@ -1027,14 +1078,25 @@
 
   // Without windows (a phone, or windows turned off) what is launched opens as a modal over the dashboard:
   // the entity modal for a chat, task or schedule, the resource modal for a document. Closing returns here.
+  /** A phone has no windows: whatever the desktop opens as one opens as its page, in the dashboard's context (its return target, the dock bar). */
+  function openPhonePage(href: string): void {
+    keepDashboardContext();
+    void goto(href);
+  }
+
   function launchModal(input: DashboardLaunchInput): 'declined' | void {
+    // A document, an app, a chat, a task or a schedule is a page on a phone, never a modal over the dashboard.
+    if (effectiveWorkspaceDevice() === 'phone') {
+      const isDocument = input.kind === 'artifact' || input.kind === 'deliverable';
+      openPhonePage(isDocument && input.href ? input.href : phoneItemHref(input.kind, input.id));
+      return;
+    }
     if (input.kind === 'artifact' || input.kind === 'deliverable') {
       // A document being edited asks before another replaces it, like closing it does.
       if (selectedDocument && !documentModal?.confirmClose()) return 'declined';
       // A chat the document covers is not being read: its replies stay unread until the document closes.
       if (selectedEntity?.kind === 'conversation') readTracker.suspend(selectedEntity.id);
       selectedDocument = { kind: input.kind, id: input.id };
-      recordRecentItem(`/d/${input.id}`);
     } else if (input.kind === 'conversation') void openConversation(input.id);
     else if (input.kind === 'task') openTask(input.id);
     else showEntity({ kind: 'schedule', id: input.id });
@@ -1043,6 +1105,10 @@
   // The modal shows one entity. Showing another replaces it, so the chat it showed stops being tracked as
   // open (its replies are unread again) exactly as when the modal is dismissed.
   function showEntity(next: NonNullable<typeof selectedEntity>): void {
+    if (effectiveWorkspaceDevice() === 'phone') {
+      openPhonePage(phoneItemHref(next.kind, next.id));
+      return;
+    }
     const previous = selectedEntity;
     if (previous?.kind === 'conversation' && !(next.kind === 'conversation' && next.id === previous.id)) {
       conversationProjectionGate.invalidate();
@@ -1114,7 +1180,7 @@
   // A phone has no windows: a chat opened from the dashboard is the chat page itself (header, actions,
   // Ongoing work, composer, keyboard), and Back returns to the dashboard.
   function openChatPage(conversationId: string): void {
-    void goto(`/chat/${encodeURIComponent(conversationId)}`);
+    openPhonePage(phoneItemHref('conversation', conversationId));
   }
 
   async function openAgentChatPage(agent: Agent): Promise<void> {
@@ -1177,15 +1243,21 @@
     const fallback = origin.closest<HTMLElement>(
       '[data-testid^="dashboard-task-row-"], [data-testid^="dashboard-conversation-row-"]',
     );
+    const sourceHref = action.source.task_id
+      ? `/tasks/${action.source.task_id}`
+      : `/chat/${action.source.conversation_id}`;
+    // A request has no page of its own: on a phone it opens as the page of the task or chat it belongs to, where it is answered.
+    if (effectiveWorkspaceDevice() === 'phone') {
+      openPhonePage(sourceHref);
+      return;
+    }
     if (useWorkspaceWindows()) {
       const result = workspaceManager.open({
         kind: 'attention',
         entityId: action.action_id,
         title: action.title,
         status: action.status,
-        canonicalHref: action.source.task_id
-          ? `/tasks/${action.source.task_id}`
-          : `/chat/${action.source.conversation_id}`,
+        canonicalHref: sourceHref,
         ephemeral: true,
       });
       if (result.status === 'opened' || result.status === 'focused') attentionOrigins.set(result.key, { origin, fallback });
@@ -1198,20 +1270,29 @@
     selectedAttentionId = action.action_id;
   }
 
-  // The phone has no windows: its switcher opens a window's chat, task, schedule, request or document the
-  // way the phone opens anything from the dashboard.
+  // The phone has no windows: its dock bar opens a window's chat, task, schedule, request or document the
+  // way the phone opens anything from the dashboard. The bar lives in the app layout and draws this model on
+  // every page opened from here.
+  $effect(() => {
+    phoneDock.set({
+      manager: workspaceManager, active: true, scope: null, agents, conversations: canonicalWorkspaceConversations, tasks: dockTasks,
+      launcher: dockLauncher, openWindow: openWindowOnPhone,
+    });
+  });
   function openWindowOnPhone(window: WorkspaceWindowState): void {
+    // The dashboard's modals exist only while it is on screen; from any other page the item opens as its page.
+    if (!mounted && window.kind !== 'agent' && window.canonicalHref) {
+      void goto(phoneWindowHref(window, dockLauncher));
+      return;
+    }
     if (window.kind === 'agent') {
       const agent = agents.find((item) => item.agent_id === window.entityId);
       if (window.resolvedConversationId) void openConversation(window.resolvedConversationId);
       else if (agent) void openAgentChatPage(agent);
     } else if (window.kind === 'attention') {
-      selectedAttentionOrigin = null;
-      selectedAttentionFallback = null;
-      selectedAttentionTitle = window.title;
-      selectedAttentionId = window.entityId;
+      openPhonePage(window.canonicalHref);
     } else {
-      launchModal({ kind: window.kind, id: window.entityId, title: window.title, project_id: null, href: window.canonicalHref ?? '' });
+      launchModal({ kind: window.kind, id: window.entityId, title: window.title, project_id: null, href: phoneWindowHref(window, dockLauncher) ?? '' });
     }
   }
 
@@ -1328,7 +1409,9 @@
 
   let firstReadStarted = false;
   $effect(() => {
-    const read = refreshAll();
+    // One read per mount: the loaders read state they also write (cursors, scope keys), which must not
+    // start every section's read again. Project changes and realtime hints load their own sections.
+    const read = untrack(refreshAll);
     if (firstReadStarted) return;
     firstReadStarted = true;
     if (revealed) return;
@@ -1350,7 +1433,8 @@
       waitingScopeKey, conversationsScopeKey, conversationsCursor, conversationsHasMore, directChats, projects,
       apps, selectedProjectId, work: get(workView).items,
     };
-    writeSnapshot(snapshotOwner, 'home', $state.snapshot(value));
+    // Every field is raw state or a primitive: plain data already, shared as is.
+    writeSnapshot(snapshotOwner, 'home', value);
     if (flush) flushSnapshots(snapshotOwner);
   }
 
@@ -1409,6 +1493,8 @@
     window.addEventListener('pagehide', flushNow);
     return () => {
       flushNow();
+      // The bar keeps this dock's tiles on the pages that follow and runs the workspace itself from here on.
+      phoneDock.update((model) => model && { ...model, active: false });
       document.removeEventListener('visibilitychange', hidden);
       window.removeEventListener('pagehide', flushNow);
       dashboardSettling.set(false);
@@ -1449,31 +1535,11 @@
     if (!$userPreferencesReady || !workspaceGateEnabled) return;
     if (!workspaceGateEnabled || workspacePersistenceStarted || typeof window === 'undefined') return;
     workspacePersistenceStarted = true;
-    try {
-      conversationWorkspace.setOwner(auth.getSnapshot().user?.email ?? null, window.localStorage);
-    } catch { conversationWorkspace.setOwner(auth.getSnapshot().user?.email ?? null, null); }
-    const storageKey = dashboardWorkspaceStorageKey(auth.getSnapshot().user?.email);
-    try {
-      workspaceManager.hydrate(window.localStorage.getItem(storageKey));
-    } catch {
-      // Ignore unavailable browser storage and keep an empty workspace.
-    }
-    const stopProjection = conversationWorkspace.bind(workspaceManager, null, storageKey);
-    const unsubscribePersistence = workspaceManager.subscribe((windows) => {
-      try {
-        window.localStorage.setItem(
-          storageKey,
-          serializeWorkspaceWindows(workspaceManager.persistentSnapshot()),
-        );
-      } catch {
-        // Workspace persistence is best effort when browser storage is unavailable.
-      }
-    });
-    return () => { unsubscribePersistence(); stopProjection(); };
+    return startWorkspaceSession(workspaceManager, auth.getSnapshot().user?.email ?? null);
   });
 
   // A phone mounts no window, so nothing refreshes the status of a task or schedule window kept from a larger
-  // screen; the switcher pill reads it, so it follows the dashboard's live task board and schedules.
+  // screen; the phone's dock bar reads it, so it follows the dashboard's live task board and schedules.
   $effect(() => {
     if (workspaceDevice !== 'phone') return;
     const taskStatus = new Map(dockTasks.map((task) => [task.task_id, task.status]));
@@ -1503,7 +1569,7 @@
 
 <!--
   Home. One column on a phone in the order of the `order-*` classes: heading, launcher, Needs you (nothing
-  when empty), agents and Apps, work summary, recent conversations, usage, starred, recently opened.
+  when empty), agents and Apps, work summary, recent conversations, usage, recent documents (updated / opened), starred.
   Two columns from lg up, where the column wrappers dissolve into the grid on a phone.
 -->
 <div
@@ -1513,7 +1579,7 @@
   <HomeHeading {apps} class="order-1 lg:col-start-1 lg:row-start-1 lg:self-end" />
 
   <!-- Search is the command palette (⌘K); the project filter narrows the lists below. -->
-  <div class="order-2 flex min-w-0 items-center gap-2 lg:col-start-2 lg:row-start-1 lg:self-end" data-testid="dashboard-launcher-row" bind:this={launcherRow}>
+  <div class="order-2 flex min-w-0 items-center gap-2 lg:col-start-2 lg:row-start-1 lg:self-end" data-testid="dashboard-launcher-row">
     <PaletteLauncher class="flex-1" />
     {#if projects.length}
       <select class="h-9 max-w-40 shrink-0 rounded-xl border border-control-border bg-canvas px-3 text-xs text-foreground" aria-label="Filter dashboard by project" value={selectedProjectId} onchange={changeProject}>
@@ -1555,7 +1621,7 @@
       onNewTask={() => void openNewTask()}
       onRetry={refreshWork}
     />
-    <StarredSection class="order-9 lg:order-none" projectId={selectedProjectId} {apps} />
+    <StarredSection class="order-10 lg:order-none" projectId={selectedProjectId} {apps} />
   </div>
 
   <div class={`contents min-w-0 lg:col-start-2 lg:flex lg:flex-col lg:gap-5 ${revealed ? '' : 'invisible'} ${dockShown ? 'lg:row-start-2' : 'lg:row-start-3'}`}>
@@ -1580,12 +1646,12 @@
       onRetry={() => void loadConversations()}
     />
     <UsageCard class="order-8 lg:order-none" onMonitorChange={() => void loadIssues()} />
-    <RecentDocumentsRow class="order-10 lg:order-none" {apps} />
+    <RecentDocumentsSection class="order-9 lg:order-none" projectId={selectedProjectId} {apps} />
   </div>
 </div>
 
-{#if selectedEntity}
-  <DashboardEntityModal
+{#if selectedEntity && surfaces}
+  <surfaces.DashboardEntityModal
     kind={selectedEntity.kind}
     taskId={selectedEntity.kind === 'task' ? selectedEntity.id : null}
     conversationId={selectedEntity.kind === 'conversation' ? selectedEntity.id : null}
@@ -1598,28 +1664,25 @@
   />
 {/if}
 
-{#if workspaceGateEnabled}
-  <WorkspaceLayer
+{#if workspaceGateEnabled && surfaces}
+  <surfaces.WorkspaceLayer
     manager={workspaceManager}
     {agents}
     conversations={canonicalWorkspaceConversations}
     onConversationInitialLoaded={handleConversationInitialLoaded}
     onAgentConversationResolved={handleAgentConversationResolved}
-    onCapacityCapped={showWorkspaceCap}
     onAttentionSettled={attentionSettled}
     onAttentionUnavailable={attentionUnavailable}
     onTaskMutationSettled={taskMutationSettled}
     deviceClass={effectiveWorkspaceDevice()}
-    dockLauncher={dockShown || workspaceDevice === 'phone' ? dockLauncher : null}
+    dockLauncher={dockShown ? dockLauncher : null}
     {dockTasks}
-    onPhoneOpen={openWindowOnPhone}
-    onPhoneEmptied={() => launcherRow?.querySelector<HTMLElement>('button')?.focus()}
   />
 {/if}
 
-{#if selectedDocument}
+{#if selectedDocument && surfaces}
   {#key `${selectedDocument.kind}:${selectedDocument.id}`}
-    <ResourceModal bind:this={documentModal} kind={selectedDocument.kind} ref={selectedDocument.id} onClose={closeDocumentModal} />
+    <surfaces.ResourceModal bind:this={documentModal} kind={selectedDocument.kind} ref={selectedDocument.id} onClose={closeDocumentModal} />
   {/key}
 {/if}
 
@@ -1633,8 +1696,8 @@
   />
 {/if}
 
-{#if selectedAgent}
-  <AgentQuickChatModal agent={selectedAgent} onClose={() => { selectedAgent = null; }} />
+{#if selectedAgent && surfaces}
+  <surfaces.AgentQuickChatModal agent={selectedAgent} onClose={() => { selectedAgent = null; }} />
 {/if}
 
 {#if showCreateTaskModal && createTaskDeps}

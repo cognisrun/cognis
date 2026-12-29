@@ -52,6 +52,7 @@ describe('custom frame protocol', () => {
     ['a run without the shell activation stamp', message({ type: 'run_action', request: 1, name: 'log', inputs: {} })],
     ['a link that is not a string', message({ type: 'open_link', request: 1, url: { href: 'https://kofio.cz' }, activated: true })],
     ['an oversized link', message({ type: 'open_link', request: 1, url: 'https://kofio.cz/' + 'x'.repeat(2048), activated: true })],
+    ['switcher keys without the shell activation stamp', message({ type: 'switch_window', back: false, held: true })],
     ['a link without the shell activation stamp', message({ type: 'open_link', request: 1, url: 'https://kofio.cz/' })],
     ['keep-awake without the shell activation stamp', message({ type: 'keep_awake', request: 1, on: true })],
     ['keep-awake that is not a boolean', message({ type: 'keep_awake', request: 1, on: 1, activated: true })],

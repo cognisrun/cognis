@@ -49,8 +49,10 @@ from tests.unit.test_agent_loop import (
 )
 from tests.unit.test_context_assembler import _IntarisHistory
 
-LONG_TURN_WINDOW = 400_000
-SMALL_WINDOW = 100_000
+# The fake model counts characters as tokens, so the real tool schemas fill about half
+# of the small window. Grow both windows with the schemas to keep the scenarios.
+LONG_TURN_WINDOW = 440_000
+SMALL_WINDOW = 110_000
 PLACEHOLDER = "Tool output omitted from prompt."
 
 
@@ -183,6 +185,7 @@ async def _run_turn(
     pending_deliverables: list[Deliverable] | None = None,
     tool_output_store: Any = None,
     on_tool_result: Any = None,
+    context: Any = None,
 ) -> tuple[_ToolLoopLLM, Any]:
     llm = _ToolLoopLLM(tool_cycles=tool_cycles)
     assembler = _Assembler(window, turn_start_projection)
@@ -214,7 +217,7 @@ async def _run_turn(
             conversation_id="conv-projection",
             title=None,
             title_source="unset",
-            context=SimpleNamespace(type="web", ref=None, platform_data={}),
+            context=context or SimpleNamespace(type="web", ref=None, platform_data={}),
         ),
         agent=AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
         policy=CHAT_POLICY,
@@ -286,7 +289,7 @@ async def test_long_turn_projects_once_per_trigger_and_extends_the_prefix_in_bet
 async def test_an_exhausted_projection_compacts_once_instead_of_cutting_every_request(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """100k window, about 45k of tool schemas: protected results keep a projection above 72.5%."""
+    """Schemas fill half the window: protected results keep a projection above 72.5%."""
 
     caplog.set_level(logging.INFO, logger="cognis.core.agent_loop")
     compaction = _SuccessfulCompactionStrategy()
@@ -316,10 +319,30 @@ async def test_an_exhausted_projection_compacts_once_instead_of_cutting_every_re
         "user",
     ]
     assert "<context_compaction>" in summary_messages[-1]["content"]
+    assert "## Goal" in summary_messages[-1]["content"]
     assert summary_kwargs["tools"] == last_kwargs["tools"]
     assert summary_kwargs["task_type"] == "compaction"
     # Nothing in the delivered prefix was projected again for the summary.
     assert not any(PLACEHOLDER in str(message.get("content")) for message in summary_messages)
+
+
+@pytest.mark.asyncio
+async def test_a_main_chat_under_pressure_is_summarized_by_topic() -> None:
+    llm, output = await _run_turn(
+        window=SMALL_WINDOW,
+        tool_cycles=6,
+        output_size=9_000,
+        compaction=_SuccessfulCompactionStrategy(),
+        context=SimpleNamespace(
+            type="web", ref="web:agent_direct:user@example.com:agent-1", platform_data={}
+        ),
+    )
+
+    assert output is not None
+    ((summary_messages, _, _),) = llm.summary_requests
+    instruction = summary_messages[-1]["content"]
+    assert "## Topics" in instruction
+    assert "## Goal" not in instruction
 
 
 class _FailedCompaction:
@@ -334,6 +357,46 @@ class _FailedCompaction:
         del session
         self.calls.append(trigger)
         return CompactionResult(compacted=False, method="llm_failed")
+
+
+class _NothingToCompact(_FailedCompaction):
+    async def compact(self, session: object, *, trigger: str, **_: object) -> CompactionResult:
+        del session
+        self.calls.append(trigger)
+        return CompactionResult(compacted=False, method="noop")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("spare_tokens", "finishes"),
+    [(4_000, True), (-4_000, False)],
+    ids=["request-fits-the-budget", "request-exceeds-the-budget"],
+)
+async def test_a_request_that_cannot_be_compacted_is_sent_only_when_it_fits(
+    spare_tokens: int, finishes: bool
+) -> None:
+    """Regression: a turn stopped above the pressure point although its request fit."""
+
+    unbounded, _ = await _run_turn(window=LONG_TURN_WINDOW, tool_cycles=2, output_size=9_000)
+    needed = unbounded.prompt_tokens[-1]
+    window = next(
+        window
+        for window in range(needed, 2 * needed, 100)
+        if _budget(window) >= needed + spare_tokens
+    )
+    compaction = _NothingToCompact()
+
+    llm, output = await _run_turn(
+        window=window, tool_cycles=2, output_size=9_000, compaction=compaction
+    )
+
+    assert compaction.calls
+    assert max(llm.prompt_tokens) <= _budget(window)
+    assert output is not None
+    if finishes:
+        assert output.content == "Done."
+    else:
+        assert output.outcome is not None and output.outcome.status == "failed"
 
 
 @pytest.mark.asyncio
@@ -1474,7 +1537,7 @@ async def test_a_large_result_is_truncated_at_ingestion_relative_to_the_budget()
     # 5% of the 96,000-token budget at 4 characters per token.
     cap = 19_200
 
-    llm, _ = await _run_turn(window=SMALL_WINDOW, tool_cycles=1, output_size=30_000)
+    llm, _ = await _run_turn(window=100_000, tool_cycles=1, output_size=30_000)
 
     result = next(m for m in llm.requests[-1] if m.get("role") == "tool")
     assert len(result["content"]) <= cap

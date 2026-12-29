@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from bs4 import BeautifulSoup
+from pypdf import PdfReader
 
 from cognis.models.deliverable import RichPayloadValidationError, normalize_required_rich_payload
-from cognis.rendering.deliverables import render_standalone_html
+from cognis.rendering.deliverables import render_pdf_bytes, render_standalone_html
 from cognis.rendering.rich_visuals import ResolvedMedia
 from cognis.rendering.table_cards import card_plan, column_definitions, link_parts
 
@@ -81,6 +83,7 @@ def _normalize(*blocks: dict[str, Any]) -> dict[str, Any]:
         {"layout": "cards", "title_column": "name", "chip_columns": ["km"]},
         {"layout": "list", "trailing_column": "km", "status_column": "status"},
         {"layout": "table"},
+        {"layout": "news", "size_column": "status"},
         {"empty": {"title": "No cars", "body": "Add the first.", "run": "add_car"}},
         {
             "layout": "list",
@@ -109,6 +112,9 @@ def test_layout_fields_survive_authoring(changes: dict[str, Any]) -> None:
     [
         ({"layout": "grid"}, "layout"),
         ({"title_column": "missing"}, "title_column"),
+        ({"size_column": "status"}, "size_column"),
+        ({"layout": "cards", "size_column": "status"}, "size_column"),
+        ({"layout": "news", "size_column": "missing"}, "size_column"),
         ({"chip_columns": ["id", "name", "status", "km"]}, "chip_columns"),
         ({"chip_columns": ["id", "id"]}, "chip_columns"),
         ({"chip_columns": ["missing"]}, "chip_columns[0]"),
@@ -219,6 +225,108 @@ def _render(block: dict[str, Any], target: str = "html", hosted: bool = False) -
     assert set(requested) <= {"media_" + "1" * 32}
     assert "art_" + "1" * 32 not in str(page) and "art_" + "2" * 32 not in str(page)
     return page
+
+
+def _news(**changes: Any) -> dict[str, Any]:
+    block = _garage(layout="news", size_column="size")
+    block["columns"] = [
+        {"key": "size", "label": "Size"},
+        {"key": "title", "label": "Title"},
+        {"key": "outlet", "label": "Outlet"},
+        {"key": "consequence", "label": "Consequence"},
+        {"key": "url", "label": "Url"},
+        {"key": "published_at", "label": "Published"},
+        {
+            "key": "photo",
+            "label": "Photo",
+            "format": "image",
+            "images": [{"key": "media_" + "1" * 32}],
+        },
+    ]
+    shown, hidden = "art_" + "1" * 32, "art_" + "2" * 32
+    base = {"outlet": "Daily Post", "consequence": "It matters.", "url": "https://example.org/a"}
+    block["rows"] = [
+        {**base, "size": "hero", "title": "Top story", "photo": shown, "published_at": "08:15"},
+        {**base, "size": "large", "title": "Second story", "photo": hidden},
+        {**base, "size": "large", "title": "Third story", "photo": shown},
+        {**base, "size": "compact", "title": "Quick note", "photo": None, "url": "javascript:x"},
+        {**base, "size": "compact", "title": "Pictured note", "photo": shown},
+        {**base, "size": "weird", "title": "Unknown size", "photo": None},
+    ]
+    return {**block, **changes}
+
+
+def test_sized_news_prints_one_story_per_row_with_its_size_class() -> None:
+    page = _render(_news())
+    stories = page.select("div.news-stories > article.story")
+    by_title = {story.h3.get_text(): story for story in stories}
+
+    assert [story.h3.get_text() for story in stories] == [
+        "Top story",
+        "Second story",
+        "Third story",
+        "Quick note",
+        "Pictured note",
+        "Unknown size",
+    ]
+    assert "lead" in by_title["Top story"]["class"]
+    assert "secondary" in by_title["Second story"]["class"]
+    assert "row" in by_title["Quick note"]["class"] and "row" in by_title["Pictured note"]["class"]
+    assert "secondary" in by_title["Unknown size"]["class"]
+    # Images only for refs the manifest declares; the other row prints no image at all.
+    assert by_title["Top story"].img["src"] == PIXEL
+    assert by_title["Second story"].img is None
+    assert by_title["Third story"].img["src"] == PIXEL
+    assert by_title["Pictured note"].img["src"] == PIXEL
+    assert by_title["Pictured note"].select_one(".story-initial") is None
+    # A compact row without an image shows the outlet's initial and no consequence line.
+    assert by_title["Quick note"].select_one(".story-initial").get_text() == "D"
+    assert by_title["Quick note"].p is None
+    assert by_title["Top story"].p.get_text() == "It matters."
+    assert by_title["Top story"].small.get_text() == "Daily Post \u00b7 08:15"
+    # Only http(s) URLs link the title.
+    assert by_title["Top story"].h3.a["href"] == "https://example.org/a"
+    assert by_title["Quick note"].h3.a is None
+
+
+def test_news_without_size_column_prints_the_brief_lines_as_before() -> None:
+    page = _render(_news(size_column=None))
+    assert page.select("article.story, .news-stories") == []
+    assert "Top story" in page.get_text()
+    # Brief lines print as bare paragraphs, one per row.
+    assert [p.get_text() for p in page.select("p")][:2] == [
+        "Daily Post \u00b7 Top story \u00b7 It matters.",
+        "Daily Post \u00b7 Second story \u00b7 It matters.",
+    ]
+
+
+async def test_sized_news_lays_out_in_a_pdf() -> None:
+    row = SimpleNamespace(
+        deliverable_id="dlv_news",
+        owner_email=None,
+        version=1,
+        format="rich",
+        title="News",
+        content="",
+        content_hash="c",
+        rich_hash="r",
+        rich_payload={
+            "media_manifest": {
+                "media_" + "1" * 32: {"artifact_ref": "art_" + "1" * 32, "mime_type": "image/png"}
+            },
+            "blocks": [_news()],
+        },
+    )
+    html = render_standalone_html(
+        row,
+        media_resolver=lambda _reference, _target: ResolvedMedia(src=PIXEL, mime_type="image/png"),
+        render_target="pdf",
+    )
+    pdf = await render_pdf_bytes(html)
+    text = " ".join(page.extract_text() or "" for page in PdfReader(BytesIO(pdf.content)).pages)
+
+    assert pdf.content.startswith(b"%PDF")
+    assert all(title in text for title in ("Top story", "Third story", "Quick note"))
 
 
 def test_cards_show_cover_title_badge_and_chips_and_only_the_granted_image() -> None:

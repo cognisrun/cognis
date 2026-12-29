@@ -1,0 +1,182 @@
+{
+  "workflow_id": "work-board-act",
+  "name": "Work board act",
+  "description": "Runs the authorized proposal actions of one Work board target, one action per run, as the target's agent (docs/specs/work-board-v2.md §3–§4). Silent when nothing waits. A message in the owner's name pauses on a draft the owner can edit unless the setup's authorize rules let this target send without asking. vars: ledger (lineage ID).",
+  "tags": [
+    "work-board"
+  ],
+  "steps": [
+    {
+      "name": "plan",
+      "type": "tool_call",
+      "tool_call": {
+        "tool": "data_sql",
+        "allow_side_effects": true,
+        "args": {
+          "sources": {
+            "w": "{{ vars.ledger }}"
+          },
+          "params": {
+            "target": "{{ vars.target }}"
+          },
+          "sql": "SELECT count(*) AS due FROM w.proposal_actions WHERE target = $target AND (result = 'pending' OR (result = 'waiting' AND done_at IS NULL AND claimed_at < now() - INTERVAL 4 DAY))"
+        },
+        "outputs": {
+          "due": "{{ result.value.rows[0].due }}"
+        },
+        "fail_on_error": true
+      }
+    },
+    {
+      "name": "has_due",
+      "type": "condition",
+      "condition": {
+        "if": "{{ steps.plan.outputs.due > 0 }}",
+        "then": "claim",
+        "else": "idle"
+      }
+    },
+    {
+      "name": "claim",
+      "type": "tool_call",
+      "tool_call": {
+        "tool": "data_sql",
+        "allow_side_effects": true,
+        "args": {
+          "sources": {
+            "w": "{{ vars.ledger }}"
+          },
+          "params": {
+            "target": "{{ vars.target }}",
+            "authorize": "",
+            "targets": ""
+          },
+          "sql": [],
+          "commit": "work board: claim action"
+        },
+        "outputs": {
+          "found": "{{ result.value.rows | length }}",
+          "proposal_id": "{{ result.value.rows[0].proposal_id if result.value.rows else '' }}",
+          "n": "{{ result.value.rows[0].n if result.value.rows else 0 }}",
+          "kind": "{{ result.value.rows[0].kind if result.value.rows else '' }}",
+          "title": "{{ result.value.rows[0].title if result.value.rows else '' }}",
+          "params": "{{ result.value.rows[0].params if result.value.rows else '{}' }}",
+          "text": "{{ result.value.rows[0].text if result.value.rows else '' }}",
+          "item_id": "{{ result.value.rows[0].item_id if result.value.rows else '' }}",
+          "draft": "{{ result.value.rows[0].draft if result.value.rows else false }}",
+          "target": "{{ result.value.rows[0].target if result.value.rows else '' }}"
+        },
+        "fail_on_error": true
+      }
+    },
+    {
+      "name": "has_action",
+      "type": "condition",
+      "condition": {
+        "if": "{{ steps.claim.outputs.found > 0 }}",
+        "then": "needs_draft",
+        "else": "idle"
+      }
+    },
+    {
+      "name": "idle",
+      "type": "complete",
+      "complete": {
+        "status": "completed",
+        "summary": "No action waits.",
+        "outputs": {},
+        "notification": {
+          "mode": "silent",
+          "reason": "nothing due"
+        }
+      }
+    },
+    {
+      "name": "needs_draft",
+      "type": "condition",
+      "condition": {
+        "if": "{{ steps.claim.outputs.draft }}",
+        "then": "approve",
+        "else": "act"
+      }
+    },
+    {
+      "name": "approve",
+      "type": "gate",
+      "gate": {
+        "message": "",
+        "draft": {
+          "text": "{{ steps.claim.outputs.text }}",
+          "format": "plain",
+          "max_length": 8000
+        },
+        "options": [
+          {
+            "label": "",
+            "action": "continue",
+            "edit": true
+          },
+          {
+            "label": "",
+            "action": "cancel"
+          }
+        ],
+        "timeout_seconds": 259200,
+        "timeout_action": "fail"
+      }
+    },
+    {
+      "name": "act",
+      "type": "run",
+      "objective": "Carry out one approved Work board action in its target.",
+      "prompt": "",
+      "completion": {
+        "evaluate": false,
+        "max_attempts": 1,
+        "on_exhausted": "continue"
+      },
+      "require_deliverable": false
+    },
+    {
+      "name": "record",
+      "type": "tool_call",
+      "tool_call": {
+        "tool": "data_sql",
+        "allow_side_effects": true,
+        "args": {
+          "sources": {
+            "w": "{{ vars.ledger }}"
+          },
+          "params": {
+            "proposal": "{{ steps.claim.outputs.proposal_id }}",
+            "n": "{{ steps.claim.outputs.n }}"
+          },
+          "sql": [
+            "UPDATE w.proposal_actions SET result = 'failed', reason = 'the agent did not record a result', done_at = now() WHERE proposal_id = $proposal AND n = CAST($n AS INTEGER) AND done_at IS NULL AND result IN ('pending', 'waiting')",
+            "INSERT INTO w.log SELECT now(), item_id, current_actor(), 'applied', kind || ': ' || title || ' · ' || result FROM w.proposal_actions WHERE proposal_id = $proposal AND n = CAST($n AS INTEGER)",
+            "UPDATE w.proposals SET state = 'applied', decided_at = now() WHERE id = $proposal AND state = 'open' AND NOT EXISTS (SELECT 1 FROM w.proposal_actions a WHERE a.proposal_id = $proposal AND a.result IS NULL AND a.selected)",
+            "SELECT result, coalesce(reason, '') AS reason FROM w.proposal_actions WHERE proposal_id = $proposal AND n = CAST($n AS INTEGER)"
+          ],
+          "commit": "work board: action result"
+        },
+        "outputs": {
+          "result": "{{ result.value.rows[0].result }}"
+        },
+        "fail_on_error": true
+      }
+    },
+    {
+      "name": "done",
+      "type": "complete",
+      "complete": {
+        "status": "completed",
+        "summary": "{{ steps.claim.outputs.title }}: {{ steps.record.outputs.result }}",
+        "outputs": {},
+        "notification": {
+          "mode": "silent",
+          "reason": "the board shows it"
+        }
+      }
+    }
+  ]
+}

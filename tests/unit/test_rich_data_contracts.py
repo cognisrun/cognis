@@ -30,7 +30,7 @@ def test_bindings_preserve_definitions_and_citations() -> None:
     "block",
     [
         {"type": "metric", "value": {"bind": "{{ 1 }}", "query": "SELECT 1"}},
-        {"type": "markdown", "content": {"query": "SELECT 1"}},
+        {"type": "markdown", "content": {"bind": "{{ 1 }}", "query": "SELECT 1"}},
         {"type": "metric", "title": {"bind": "{{ 1 }}"}, "value": 1},
         {"type": "select", "param": "missing"},
     ],

@@ -47,7 +47,11 @@
     {#if blockTitle(block)}
       {#if block.__document_heading_level === 1}<h1 class:has-title-icon={!!lead}>{#if lead}<RichTitleLead {lead} /><span class="rich-title-text">{@html renderInlineMarkdown(blockTitle(block))}</span>{:else}{@html renderInlineMarkdown(blockTitle(block))}{/if}</h1>{:else}<h2 class:has-title-icon={!!lead}>{#if lead}<RichTitleLead {lead} /><span class="rich-title-text">{@html renderInlineMarkdown(blockTitle(block))}</span>{:else}{@html renderInlineMarkdown(blockTitle(block))}{/if}</h2>{/if}
     {/if}
-    {#if subtitle}<p class="rich-lede">{@html renderInlineMarkdown(subtitle)}</p>{/if}
+    {#if subtitle}<p class="rich-lede">{@html renderInlineMarkdown(subtitle)}</p>
+    {:else if block.__data_status === 'loading' && Array.isArray(block.__pending_fields) && block.__pending_fields.some((key) => key === 'subtitle' || key === 'dek')}
+      <!-- A summary bound to data keeps its line while the data loads, so the page does not move down when it arrives. -->
+      <p class="rich-lede" aria-hidden="true">&nbsp;</p>
+    {/if}
     {#if children.length > 0}<div class="rich-stack"><RichBlockList blocks={children} {sources} {mediaUrlFor} /></div>{/if}
   </div>
   {#if aside}

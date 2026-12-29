@@ -1,7 +1,7 @@
 import { timeZone } from '$lib/rich-chart-time';
 import { shortWhen, zonedDay } from './clock';
 import type { ItemCopy, ItemLanguage } from './copy';
-import { ITEM_SLOTS, type ItemDeclaration, type ItemSlot, type ItemView } from './types';
+import { ITEM_PRIORITIES, ITEM_SLOTS, type ItemDeclaration, type ItemPriority, type ItemSlot, type ItemView } from './types';
 
 const DAY_MS = 86_400_000;
 
@@ -19,7 +19,7 @@ export function listCell(value: unknown): unknown[] {
   return [];
 }
 
-export function slotVisible(slot: ItemSlot | undefined, row: Record<string, unknown>): boolean {
+export function slotVisible(slot: Pick<ItemSlot, 'when'> | undefined, row: Record<string, unknown>): boolean {
   if (!slot) return false;
   if (!slot.when) return true;
   const value = row[slot.when.column];
@@ -59,28 +59,67 @@ export function dueView(value: unknown, now: number, zone: string, language: Ite
 }
 
 const text = (value: unknown) => (typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '');
+/** The group a row is in, as its header names it. */
+export const groupOf = (item: ItemDeclaration, row: Record<string, unknown>) => (item.group ? text(row[item.group.column]) : '');
+/** A key cell as the server reads it (cognis/core/rich_work.py `_cell_key`), untrimmed. */
+const cellKey = (value: unknown) => (typeof value === 'string' || typeof value === 'number') && String(value) ? String(value) : null;
+
+/** The verbs a row offers (each verb's `when`), in the order its `verbs_column` lists them. */
+function orderedVerbs(item: ItemDeclaration, row: Record<string, unknown>) {
+  const offered = item.work?.verbs.filter((verb) => slotVisible({ when: verb.when ?? undefined }, row)) ?? [];
+  const order = item.work?.verbs_column ? listCell(row[item.work.verbs_column]).map(text) : [];
+  const rank = (id: string) => { const at = order.indexOf(id); return at < 0 ? order.length : at; };
+  return order.length ? [...offered].sort((a, b) => rank(a.id) - rank(b.id)) : offered;
+}
 
 export function itemView(
   row: Record<string, unknown>, rowKey: string, item: ItemDeclaration,
-  context: { now: number; zone: string; language: ItemLanguage; copy: ItemCopy },
+  context: { now: number; zone: string; language: ItemLanguage; copy: ItemCopy; images?: ReadonlyMap<string, string> },
 ): ItemView {
   const kindValue = item.kind_column ? text(row[item.kind_column]) : '';
   const declaredKind = kindValue ? item.kinds?.[kindValue] : undefined;
   const sourceLabel = item.source ? text(row[item.source.label_column]) : '';
   const url = item.source?.url_column ? text(row[item.source.url_column]) : '';
+  const sourceIcon = item.source?.icon_column ? text(row[item.source.icon_column]) : '';
+  // A source icon is an image of the list's image column, an https image or a named icon.
+  const sourceImage = context.images?.get(sourceIcon) ?? (/^https:\/\//i.test(sourceIcon) ? sourceIcon : '');
+  const priority = item.priority_column ? text(row[item.priority_column]) : '';
+  const ownIcon = item.icon_column ? text(row[item.icon_column]) : '';
+  const ownTint = item.tint_column ? text(row[item.tint_column]) : '';
   return {
     key: String(row[rowKey]),
     title: text(row[item.title_column]),
-    kind: kindValue ? { value: kindValue, label: declaredKind?.label ?? kindValue, icon: declaredKind?.icon, hue: declaredKind?.hue } : null,
+    kind: kindValue ? {
+      value: kindValue, label: declaredKind?.label ?? kindValue,
+      icon: ownIcon || declaredKind?.icon, hue: ownTint || declaredKind?.hue,
+    } : null,
+    note: item.note_column ? text(row[item.note_column]) : '',
+    badge: item.badge_column ? text(row[item.badge_column]) : '',
+    priority: (ITEM_PRIORITIES as string[]).includes(priority) ? priority as ItemPriority : null,
     due: item.due_column ? dueView(row[item.due_column], context.now, context.zone, context.language, context.copy) : null,
     source: sourceLabel || url ? {
       label: sourceLabel || url,
       // Only web links leave the document; other schemes stay text.
       url: /^https?:\/\//i.test(url) ? url : '',
       kind: item.source?.kind_column ? text(row[item.source.kind_column]) : '',
+      icon: sourceImage ? '' : sourceIcon,
+      image: sourceImage,
+      lead: !!item.source?.lead,
     } : null,
     work: item.work_column ? listCell(row[item.work_column]).map(text).filter(Boolean) : [],
+    muted: item.muted_column ? row[item.muted_column] === true : false,
+    holder: item.holder_column ? {
+      name: text(row[item.holder_column]),
+      kind: item.holder_kind_column ? text(row[item.holder_kind_column]) : '',
+      waitingOn: item.waiting_on_column ? text(row[item.waiting_on_column]) : '',
+    } : null,
+    group: groupOf(item, row),
+    lane: item.group?.lane_column ? text(row[item.group.lane_column]) : '',
+    rank: item.order && typeof row[item.order.rank_column] === 'number' && Number.isFinite(row[item.order.rank_column]) ? row[item.order.rank_column] as number : null,
+    movable: !!item.order && slotVisible(item.order, row),
     options: item.decide?.options_column && slotVisible(item.decide, row) ? listCell(row[item.decide.options_column]).map(text).filter(Boolean).slice(0, 6) : [],
     slots: ITEM_SLOTS.filter((name) => slotVisible(item[name], row)),
+    verbs: orderedVerbs(item, row),
+    externalKey: item.work ? cellKey(row[item.work.context.key_column ?? rowKey]) : null,
   };
 }

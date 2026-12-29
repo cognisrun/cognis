@@ -3874,6 +3874,7 @@
          "name": "Journal collect",
          "workflow_id": "journal-collect-5b5a610afaa1",
          "agent_id": "atlas",
+         "agent_profile_id": null,
          "schedule_type": "cron",
          "cron_expr": "*/20 8-20 * * *",
          "timezone": "Europe/Prague",
@@ -3896,6 +3897,7 @@
          "name": "Journal collect (copy)",
          "workflow_id": "journal-collect-5b5a610afaa1",
          "agent_id": "brook",
+         "agent_profile_id": null,
          "schedule_type": "cron",
          "cron_expr": "15 * * * *",
          "timezone": "Europe/Prague",
@@ -3988,7 +3990,7 @@
   "id": "cognis.journal",
   "name": "Journal",
   "summary": "Open loops (commitments, waiting-for, reminders, decisions) handled by your agents.",
-  "version": "1.4.1",
+  "version": "1.4.4",
   "app": {
    "icon": {
     "name": "check",
@@ -4061,6 +4063,14 @@
         "type": "string",
         "title": "Agent",
         "x-cognis": "agent"
+       },
+       "agent_profile_id": {
+        "type": "string",
+        "title": "Profile",
+        "description": "One of the agent’s profiles, for example a cheaper one for regular follow-up. Leave blank for the agent’s own setting.",
+        "x-cognis": "agent_profile",
+        "x-cognis-profile-of": "agent_id",
+        "default": ""
        },
        "active_days": {
         "type": "array",
@@ -4159,6 +4169,14 @@
        "title": "Agent",
        "description": "Leave blank to use the agent who runs your journal checks.",
        "x-cognis": "agent"
+      },
+      "agent_profile_id": {
+       "type": "string",
+       "title": "Profile",
+       "description": "One of the profiles of the agent chosen here. Leave blank for the agent’s own setting.",
+       "x-cognis": "agent_profile",
+       "x-cognis-profile-of": "agent_id",
+       "default": ""
       },
       "cron": {
        "type": "string",

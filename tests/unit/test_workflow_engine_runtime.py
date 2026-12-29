@@ -525,6 +525,89 @@ async def test_handle_step_outcome_defaults_failed_without_route() -> None:
 
 
 @pytest.mark.asyncio
+async def test_failed_outcome_goes_to_the_agent_not_a_gate_in_an_interactive_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _build_engine()
+    gates: list[object] = []
+
+    async def _handle_gate_step(*args: object, **kwargs: object) -> str:
+        gates.append((args, kwargs))
+        return "paused"
+
+    monkeypatch.setattr(engine, "_handle_gate_step", _handle_gate_step)
+    # Started by another task's step, interactive by default (step_requests).
+    task = TaskModel(
+        task_id="task-1",
+        title="Release new photos",
+        created_by="user@example.com",
+        agent_id="agent-1",
+        source_type="task",
+        source_ref="task-parent",
+    )
+    step = StepDefinition(
+        name="execute",
+        type="run",
+        outcome_routes=[OutcomeRoute(status="failed", action="gate")],
+    )
+    workflow = Workflow(workflow_id="wf:test", name="Test Workflow", steps=[step])
+    output = StepOutput(
+        summary="apply failed",
+        outcome=StepOutcome(status="failed", reason="package_apply rejected the patch"),
+    )
+
+    result = await engine._handle_step_outcome(task, step, output, WorkflowState(), workflow)
+
+    assert result == "failed"
+    assert gates == []
+
+
+@pytest.mark.asyncio
+async def test_failed_outcome_gate_for_direct_failures_keeps_the_raw_reason_as_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cognis.models.workflow import CompletionDeliveryPolicy, CompletionModeFamily
+
+    engine = _build_engine()
+    gates: list[tuple[StepDefinition, dict[str, object]]] = []
+
+    async def _handle_gate_step(
+        _task: object, gate: StepDefinition, *_args: object, **kwargs: object
+    ) -> str:
+        gates.append((gate, kwargs))
+        return "cancel"
+
+    monkeypatch.setattr(engine, "_handle_gate_step", _handle_gate_step)
+    task = TaskModel(
+        task_id="task-1",
+        title="Release new photos",
+        created_by="user@example.com",
+        agent_id="agent-1",
+        completion_delivery=CompletionDeliveryPolicy(
+            completion_mode_family=CompletionModeFamily.DIRECT
+        ),
+    )
+    step = StepDefinition(
+        name="execute",
+        type="run",
+        outcome_routes=[OutcomeRoute(status="failed", action="gate")],
+    )
+    workflow = Workflow(workflow_id="wf:test", name="Test Workflow", steps=[step])
+    output = StepOutput(
+        summary="apply failed",
+        outcome=StepOutcome(status="failed", reason="package_apply rejected the patch"),
+    )
+
+    result = await engine._handle_step_outcome(task, step, output, WorkflowState(), workflow)
+
+    assert result == "cancelled"
+    [(gate, kwargs)] = gates
+    assert gate.gate is not None
+    assert "package_apply" not in gate.gate.message
+    assert kwargs["detail"] == "package_apply rejected the patch"
+
+
+@pytest.mark.asyncio
 async def test_build_result_data_uses_final_deliverable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1723,13 +1806,19 @@ async def test_reuse_boundary_requires_authoritative_durable_stream() -> None:
 async def test_execute_workflow_preserves_cancelled_status_from_outcome_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from cognis.models.workflow import CompletionDeliveryPolicy, CompletionModeFamily
+
     engine = _build_engine()
+    # Failures delivered directly to the person still open the outcome gate.
     task = TaskModel(
         task_id="task-1",
         title="Task",
         created_by="user@example.com",
         agent_id="agent-1",
         workflow_state=WorkflowState(),
+        completion_delivery=CompletionDeliveryPolicy(
+            completion_mode_family=CompletionModeFamily.DIRECT
+        ),
     )
     workflow = Workflow(
         workflow_id="wf:test",
@@ -3040,6 +3129,87 @@ async def test_provider_wait_releases_worker_without_spending_quality_attempts(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("retry_after", "waited", "on_exhausted", "expected"),
+    [
+        (18000, 0, "continue", TaskStatus.COMPLETED),
+        (120, 250, "continue", TaskStatus.COMPLETED),
+        (120, 0, "continue", TaskStatus.READY),
+        (18000, 0, "fail", TaskStatus.FAILED),
+        (60, 43200, "continue", TaskStatus.COMPLETED),
+    ],
+)
+async def test_a_step_gives_up_when_the_wait_for_a_model_exceeds_its_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    retry_after: int,
+    waited: int,
+    on_exhausted: str,
+    expected: TaskStatus,
+) -> None:
+    engine = _build_engine()
+    state = WorkflowState()
+    if waited:
+        since = datetime.now(UTC) - timedelta(seconds=waited)
+        state.loop_iterations["infrastructure_since:read"] = int(since.timestamp())
+    task = TaskModel(
+        task_id="task-model-wait",
+        title="Task",
+        created_by="user@example.com",
+        agent_id="agent-1",
+        status=TaskStatus.RUNNING,
+        workflow_state=state,
+    )
+    completion = CompletionConfig(
+        evaluate=False, on_exhausted=on_exhausted, max_model_wait_seconds=300
+    )
+    workflow = Workflow(
+        workflow_id="wf:test",
+        name="Test",
+        steps=[
+            StepDefinition(name="read", type="run", prompt="Read", completion=completion),
+            StepDefinition(
+                name="write",
+                type="run",
+                prompt="Write",
+                completion=CompletionConfig(evaluate=False),
+            ),
+        ],
+    )
+    failure = StepOutput(
+        summary="Rate limited",
+        error="Rate limited",
+        metadata={"model_error": {"transient": True, "retry_after_seconds": retry_after}},
+    )
+    execute_step = AsyncMock(
+        side_effect=[(failure, "sr-read"), (StepOutput(summary="Written"), "sr-write")]
+    )
+    monkeypatch.setattr(engine, "_execute_run_step", execute_step)
+    monkeypatch.setattr(engine, "_persist_workflow_state", AsyncMock())
+    monkeypatch.setattr(engine, "_persist_task_final", AsyncMock())
+    monkeypatch.setattr(engine, "_cleanup_step_sessions", AsyncMock())
+    monkeypatch.setattr(engine, "_deliver_task_result", AsyncMock())
+    monkeypatch.setattr(workflow_engine_module, "defer_running_task", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        workflow_engine_module, "get_latest_step_run_for_task_step", AsyncMock(return_value=None)
+    )
+
+    result = await engine.execute_workflow(task, workflow)
+
+    assert result.status == expected
+    if expected == TaskStatus.COMPLETED:
+        assert result.result_summary == "Written"
+
+
+def test_a_step_without_a_model_wait_limit_is_stored_as_before() -> None:
+    assert CompletionConfig().model_dump(mode="json") == {
+        "evaluate": True,
+        "evaluator_prompt": None,
+        "max_attempts": 3,
+        "on_exhausted": "gate",
+    }
+
+
+@pytest.mark.asyncio
 async def test_exhausted_provider_failure_preserves_cause_without_quality_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3103,6 +3273,7 @@ async def test_exhausted_provider_cause_reaches_terminal_task_without_accepted_o
     monkeypatch.setattr(engine, "_persist_workflow_state", AsyncMock())
     monkeypatch.setattr(engine, "_persist_task_final", persist)
     monkeypatch.setattr(engine, "_cleanup_step_sessions", AsyncMock())
+    monkeypatch.setattr(engine, "_deliver_task_result", AsyncMock())
 
     result = await engine.execute_workflow(task, workflow)
 

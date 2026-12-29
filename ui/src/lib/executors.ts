@@ -256,6 +256,13 @@ export function executorHealth(executor: ExecutorConfig): ExecutorHealth {
       detail: `The latest resource update is ${formatDuration(snapshot.freshness.age_seconds)} old.`
     };
   }
+  if (snapshot.runtime?.receipt_journal?.state === 'unavailable') {
+    return {
+      state: 'critical',
+      label: 'Refusing tool calls',
+      detail: 'The executor cannot record tool calls. Check its disk space and logs.'
+    };
+  }
 
   const signals = executorPressureSignals(executor);
   const critical = signals.find((signal) => signal.percent >= signal.criticalAt);
@@ -312,6 +319,19 @@ export function executorPressureSignals(executor: ExecutorConfig): PressureSigna
     ),
     95,
     90
+  );
+  // A full /dev/shm stops the executor from starting worker processes.
+  addSignal(
+    signals,
+    'Shared memory',
+    percentUsed(
+      snapshot.shared_memory?.total_bytes != null && snapshot.shared_memory.free_bytes != null
+        ? snapshot.shared_memory.total_bytes - snapshot.shared_memory.free_bytes
+        : null,
+      snapshot.shared_memory?.total_bytes
+    ),
+    95,
+    80
   );
   return signals.sort((left, right) => right.percent - left.percent);
 }

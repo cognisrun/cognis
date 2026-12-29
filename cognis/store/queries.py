@@ -27,6 +27,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from cognis.artifacts.store import sanitize_artifact_filename
 from cognis.core.agent_direct import agent_direct_context_ref
 from cognis.models.agent import strip_retired_execution_settings
+from cognis.models.credential import USER_ONLY_CREDENTIAL_KINDS, CredentialGrantError
 from cognis.models.deliverable import (
     ArtifactRevisionError,
     DeliverableRevisionError,
@@ -36,7 +37,12 @@ from cognis.models.deliverable import (
     rich_render_metadata,
 )
 from cognis.models.session import INTERNAL_CHILD_DELEGATION_MODES, ConversationLineage
-from cognis.models.task import WorkExternal
+from cognis.models.task import (
+    BOARD_ORIGIN_TYPES,
+    WorkExternal,
+    WorkOrigin,
+    conversation_run_usable,
+)
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.store.content_liveness import (
     artifact_has_newer_live_revision,
@@ -57,6 +63,8 @@ from cognis.store.deliverable_storage import (
 from cognis.store.direct_turns import NONTERMINAL_STATUSES, DirectTurnAdmissionRejected
 from cognis.store.models import (
     DELIVERABLE_LIVE_STATUSES,
+    MANAGED_BACKGROUND_TURN_STATE,
+    MANAGED_BUSY_TURN_STATES,
     RECORDING_CHILD_PURPOSES,
     SUPERSEDED_DRAFT_STATUS,
     Agent,
@@ -80,6 +88,7 @@ from cognis.store.models import (
     DeliverableRow,
     DirectTurnRequestRow,
     ExecutorRow,
+    FollowUpIntentRow,
     KnowledgebaseArtifactRow,
     KnowledgebaseChunkRow,
     KnowledgebaseGrantRow,
@@ -1582,6 +1591,33 @@ async def revoke_agent_grant(session: AsyncSession, grant_id: str) -> AgentGrant
     return row
 
 
+async def reject_user_only_credential_grants(
+    session: AsyncSession, *, owner_email: str, permissions: Any
+) -> None:
+    """Refuse an allowlist naming a credential of a user-only kind (``bitwarden_account``).
+
+    Every agent write that carries permissions passes here, so no transport can put such a
+    credential into ``allowed_credentials``; ``resolve_ref`` refuses it independently.
+    """
+
+    allowed = permissions.get("allowed_credentials") if isinstance(permissions, dict) else None
+    if not isinstance(allowed, list) or not allowed:
+        return
+    found = (
+        await session.execute(
+            select(CredentialRow.credential_id)
+            .where(
+                CredentialRow.user_email == owner_email,
+                CredentialRow.credential_id.in_([str(item) for item in allowed]),
+                CredentialRow.kind.in_(USER_ONLY_CREDENTIAL_KINDS),
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if found is not None:
+        raise CredentialGrantError(f"Credential cannot be assigned to an agent: {found}")
+
+
 async def create_agent(
     session: AsyncSession,
     *,
@@ -1606,6 +1642,9 @@ async def create_agent(
     status: str = "draft",
 ) -> Agent:
     """Create an agent row."""
+    await reject_user_only_credential_grants(
+        session, owner_email=owner_email, permissions=permissions
+    )
     row = Agent(
         agent_id=agent_id,
         owner_email=owner_email,
@@ -1653,6 +1692,10 @@ async def update_agent(
     row = await get_agent(session, agent_id)
     if row is None:
         return False
+    if "permissions" in updates:
+        await reject_user_only_credential_grants(
+            session, owner_email=row.owner_email, permissions=updates["permissions"]
+        )
     nullable_fields = {
         "display_name",
         "description",
@@ -1687,6 +1730,14 @@ async def update_agent_if_updated_at(
 ) -> bool:
     """Atomically update an agent only when its revision has not changed."""
 
+    if "permissions" in updates:
+        owner_email = await session.scalar(
+            select(Agent.owner_email).where(Agent.agent_id == agent_id)
+        )
+        if owner_email is not None:
+            await reject_user_only_credential_grants(
+                session, owner_email=owner_email, permissions=updates["permissions"]
+            )
     values = {
         field_name: value for field_name, value in updates.items() if hasattr(Agent, field_name)
     }
@@ -1763,6 +1814,9 @@ async def upsert_system_agent_override(
     owner/agent unique constraint instead of silently updating another row.
     """
 
+    await reject_user_only_credential_grants(
+        session, owner_email=owner_email, permissions=permissions_override
+    )
     row = (
         None
         if create_only
@@ -3199,7 +3253,7 @@ async def create_managed_conversation_link(
     user_email: str,
     controller_agent_id: str,
     controller_conversation_id: str,
-    controller_session_id: str,
+    controller_session_id: str | None,
     target_agent_id: str,
     target_conversation_id: str,
     target_session_id: str,
@@ -3222,6 +3276,7 @@ async def create_managed_conversation_link(
     owner_epoch: int = 1,
     creation_policy_snapshot: dict[str, Any] | None = None,
     external: WorkExternal | None = None,
+    origin: WorkOrigin | None = None,
 ) -> ManagedConversationLink:
     """Create a durable controller-to-target managed conversation link."""
 
@@ -3275,6 +3330,9 @@ async def create_managed_conversation_link(
         external_key=external.key if external else None,
         external_url=external.url if external else None,
         external_title=external.title if external else None,
+        origin_type=origin.type if origin else None,
+        origin_id=origin.id if origin else None,
+        origin_anchor=origin.anchor if origin else None,
         conversation_state="open",
         turn_state=turn_state,
         active_turn_id=active_turn_id,
@@ -3293,6 +3351,95 @@ async def create_managed_conversation_link(
         await session.flush()
         await session.refresh(row)
     return row
+
+
+def _board_link_clause() -> sa.ColumnElement[bool]:
+    # NULL-safe: a chat's own managed conversation has no origin type.
+    return sa.func.coalesce(ManagedConversationLink.origin_type, "").in_(BOARD_ORIGIN_TYPES)
+
+
+def conversation_run_usable_clause() -> sa.ColumnElement[bool]:
+    """``models.task.conversation_run_usable`` as a SQL condition."""
+
+    return sa.or_(
+        ManagedConversationLink.conversation_state == "open",
+        sa.and_(_board_link_clause(), ManagedConversationLink.conversation_state != "closed"),
+    )
+
+
+def _managed_link_admits_turn_clause() -> sa.ColumnElement[bool]:
+    """Closed channel routes and closed board work never reopen; agent work may."""
+
+    return sa.and_(
+        sa.or_(
+            ManagedConversationLink.kind != "channel",
+            ManagedConversationLink.conversation_state == "open",
+        ),
+        sa.or_(
+            sa.not_(_board_link_clause()),
+            ManagedConversationLink.conversation_state != "closed",
+        ),
+    )
+
+
+async def lock_open_origin_link(
+    session: AsyncSession, *, user_email: str, origin: WorkOrigin
+) -> ManagedConversationLink | None:
+    """Serialize link creation for one owner, origin and anchor; return the usable link.
+
+    PostgreSQL holds a transaction advisory lock until the caller commits, so a
+    concurrent start sees the link this transaction inserts. On SQLite a no-op
+    write takes the database write lock before the read, for the same effect.
+    A link whose conversation was deleted no longer counts. A finished run counts
+    only while it is the newest of its anchor: closing that one must start new
+    work, not bring back an older finished run.
+    """
+
+    if session.get_bind().dialect.name == "sqlite":
+        await session.execute(
+            update(ManagedConversationLink)
+            .where(sa.false())
+            .values(link_id=ManagedConversationLink.link_id)
+            .execution_options(synchronize_session=False)
+        )
+    else:
+        await session.execute(
+            sa.text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+            {
+                "key": "\x1f".join(
+                    (
+                        "managed-origin-link",
+                        user_email,
+                        origin.type,
+                        origin.id or "",
+                        origin.anchor or "",
+                    )
+                ),
+            },
+        )
+    links = (
+        select(ManagedConversationLink)
+        .join(
+            Conversation,
+            Conversation.conversation_id == ManagedConversationLink.target_conversation_id,
+        )
+        .where(
+            ManagedConversationLink.user_email == user_email,
+            ManagedConversationLink.origin_type == origin.type,
+            ManagedConversationLink.origin_id == origin.id,
+            ManagedConversationLink.origin_anchor.is_not_distinct_from(origin.anchor),
+            Conversation.status != "deleted",
+        )
+        .order_by(ManagedConversationLink.created_at.desc(), ManagedConversationLink.link_id.desc())
+        .limit(1)
+    )
+    newest: ManagedConversationLink | None = await session.scalar(links)
+    if newest is None or conversation_run_usable(newest):
+        return newest
+    still_open: ManagedConversationLink | None = await session.scalar(
+        links.where(ManagedConversationLink.conversation_state == "open")
+    )
+    return still_open
 
 
 async def get_managed_conversation_ancestry(
@@ -3373,6 +3520,7 @@ async def get_managed_conversation_link_for_target(
     target_conversation_id: str,
     *,
     user_email: str | None = None,
+    for_update: bool = False,
 ) -> ManagedConversationLink | None:
     """Return the latest managed conversation link for a target conversation."""
 
@@ -3384,6 +3532,8 @@ async def get_managed_conversation_link_for_target(
     )
     if user_email is not None:
         query = query.where(ManagedConversationLink.user_email == user_email)
+    if for_update:
+        query = query.with_for_update()
     result = await session.execute(query)
     return result.scalar_one_or_none()
 
@@ -3469,10 +3619,11 @@ async def list_active_managed_conversation_links_for_controller_session(
     user_email: str,
     controller_session_id: str,
 ) -> list[ManagedConversationLink]:
-    """Return managed child turns that still block one controller session.
+    """Return managed child work that still blocks one controller session.
 
-    The session may be named by a record bound before a compaction; links
-    created anywhere in its compaction lineage count.
+    That includes a worker waiting on background commands it started. The
+    session may be named by a record bound before a compaction; links created
+    anywhere in its compaction lineage count.
     """
 
     lineage = await compaction_session_lineage(
@@ -3485,7 +3636,7 @@ async def list_active_managed_conversation_links_for_controller_session(
             ManagedConversationLink.controller_session_id.in_(lineage),
             ManagedConversationLink.conversation_state == "open",
             sa.or_(
-                ManagedConversationLink.turn_state.in_(("queued", "running")),
+                ManagedConversationLink.turn_state.in_(MANAGED_BUSY_TURN_STATES),
                 ManagedConversationLink.active_turn_id.is_not(None),
             ),
         )
@@ -4478,6 +4629,38 @@ async def arm_managed_conversation_notification_if_active(
     return bool(_rowcount(result))
 
 
+async def close_idle_managed_conversation_link(
+    session: AsyncSession, link_id: str, *, reason: str
+) -> bool:
+    """Close a usable link only while no turn is queued, running or bound to it.
+
+    One conditional UPDATE, so it is atomic against a turn admission (an update of
+    the same row) on every database: whichever commits first wins, and a close that
+    finds work admitted meanwhile changes nothing and returns false.
+    """
+
+    now = datetime.now(UTC)
+    result = await session.execute(
+        update(ManagedConversationLink)
+        .where(
+            ManagedConversationLink.link_id == link_id,
+            conversation_run_usable_clause(),
+            ManagedConversationLink.active_turn_id.is_(None),
+            ManagedConversationLink.turn_state.not_in(("queued", "running")),
+        )
+        .values(
+            conversation_state="closed",
+            turn_state="interrupted",
+            last_error=reason[:500],
+            closed_at=now,
+            updated_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    await session.flush()
+    return bool(_rowcount(result))
+
+
 async def set_managed_conversation_turn_control(
     session: AsyncSession,
     link_id: str,
@@ -4521,10 +4704,20 @@ async def begin_managed_conversation_join_handoff(
     controller_turn_id: str,
     tool_call_id: str,
 ) -> ManagedConversationLink | None:
-    """Atomically transfer one active managed turn to a joined parent tool call."""
+    """Atomically transfer one active managed turn to a joined parent tool call.
+
+    The same call may re-enter its join after a controller restart, also when a
+    starting controller claimed the fallback but has not delivered it yet.
+    """
 
     matching_pending_handoff = sa.and_(
-        ManagedConversationLink.handoff_state == "pending",
+        sa.or_(
+            ManagedConversationLink.handoff_state == "pending",
+            sa.and_(
+                ManagedConversationLink.handoff_state == "fallback_claimed",
+                ManagedConversationLink.notify_on_completion.is_(True),
+            ),
+        ),
         ManagedConversationLink.handoff_target_turn_id == target_turn_id,
         ManagedConversationLink.handoff_controller_session_id == controller_session_id,
         ManagedConversationLink.handoff_controller_turn_id == controller_turn_id,
@@ -4536,6 +4729,12 @@ async def begin_managed_conversation_join_handoff(
             ManagedConversationLink.handoff_state.is_(None),
             ManagedConversationLink.handoff_state == "acknowledged",
             matching_pending_handoff,
+            # An earlier turn's fallback notification was already delivered.
+            sa.and_(
+                ManagedConversationLink.handoff_state == "fallback_claimed",
+                ManagedConversationLink.notify_on_completion.is_(False),
+                ManagedConversationLink.handoff_target_turn_id != target_turn_id,
+            ),
         ),
     )
     result = await session.execute(
@@ -4702,15 +4901,28 @@ async def settle_managed_conversation_link(
     clear_active_turn_id: bool,
     clear_notify_on_completion: bool,
     completed: bool,
+    control_metadata_updates: dict[str, Any] | None = None,
 ) -> bool:
-    """Atomically settle a managed link only for its currently admitted turn."""
+    """Atomically settle a managed link only for its currently admitted turn.
+
+    Closed board work records the result and stays closed: a close can race the
+    admission of the turn that settles here.
+    """
 
     if not expected_active_turn_id:
         return False
     existing_link = await get_managed_conversation_link(session, link_id, for_update=True)
     now = datetime.now(UTC)
     values: dict[str, Any] = {
-        "conversation_state": conversation_state,
+        "conversation_state": sa.case(
+            (
+                sa.and_(
+                    _board_link_clause(), ManagedConversationLink.conversation_state == "closed"
+                ),
+                "closed",
+            ),
+            else_=conversation_state,
+        ),
         "turn_state": turn_state,
         "target_session_id": target_session_id,
         "active_turn_id": None if clear_active_turn_id else expected_active_turn_id,
@@ -4722,6 +4934,15 @@ async def settle_managed_conversation_link(
     }
     if clear_notify_on_completion:
         values["notify_on_completion"] = False
+    if control_metadata_updates and existing_link is not None:
+        values["control_metadata"] = {
+            **(
+                existing_link.control_metadata
+                if isinstance(existing_link.control_metadata, dict)
+                else {}
+            ),
+            **control_metadata_updates,
+        }
     result = await session.execute(
         update(ManagedConversationLink)
         .where(
@@ -4835,7 +5056,8 @@ async def admit_managed_conversation_turn(
     A link can represent at most one queued controller admission. Re-admitting
     the same ID is idempotent for scheduler retries, while a different queued
     ID is rejected instead of silently orphaning the earlier turn.
-    Closed channel routes cannot reopen; ordinary managed-agent restart semantics remain unchanged.
+    Closed channel routes and closed board work cannot reopen; ordinary managed-agent
+    restart semantics remain unchanged.
     """
 
     if not created:
@@ -4848,10 +5070,7 @@ async def admit_managed_conversation_turn(
         update(ManagedConversationLink)
         .where(
             ManagedConversationLink.link_id == link_id,
-            sa.or_(
-                ManagedConversationLink.kind != "channel",
-                ManagedConversationLink.conversation_state == "open",
-            ),
+            _managed_link_admits_turn_clause(),
             sa.or_(
                 ManagedConversationLink.active_turn_id.is_(None),
                 ManagedConversationLink.active_turn_id == turn_id,
@@ -4970,10 +5189,7 @@ async def mark_managed_conversation_turn_running(
         update(ManagedConversationLink)
         .where(
             ManagedConversationLink.target_conversation_id == target_conversation_id,
-            sa.or_(
-                ManagedConversationLink.kind != "channel",
-                ManagedConversationLink.conversation_state == "open",
-            ),
+            _managed_link_admits_turn_clause(),
             sa.or_(
                 ManagedConversationLink.active_turn_id.is_(None),
                 ManagedConversationLink.active_turn_id == turn_id,
@@ -5015,6 +5231,152 @@ async def mark_managed_conversation_turn_running(
             },
         )
     return changed
+
+
+def _managed_target_pending_work(
+    target_conversation_id: Any,
+    *,
+    exclude_turn_id: str | None = None,
+    exclude_follow_up_ids: Sequence[str] = (),
+    durable_turns: bool,
+) -> sa.ColumnElement[bool]:
+    """SQL condition: a worker conversation already has its next turn on the way.
+
+    That is a durable direct turn other than ``exclude_turn_id`` that has not
+    ended, or a follow-up (such as a background command result) that no turn
+    has taken yet: not admitted, or, with durable turns, admitted but its
+    direct turn not created yet.
+    """
+
+    direct_turn = sa.exists().where(
+        DirectTurnRequestRow.conversation_id == target_conversation_id,
+        DirectTurnRequestRow.status.in_([status.value for status in NONTERMINAL_STATUSES]),
+        *(
+            (DirectTurnRequestRow.turn_id != exclude_turn_id,)
+            if exclude_turn_id is not None
+            else ()
+        ),
+    )
+    waiting_follow_up: sa.ColumnElement[bool] = FollowUpIntentRow.status.in_(
+        ("pending", "processing")
+    )
+    if durable_turns:
+        waiting_follow_up = sa.or_(
+            waiting_follow_up,
+            sa.and_(
+                FollowUpIntentRow.status == "admitted",
+                ~sa.exists().where(
+                    DirectTurnRequestRow.conversation_id == FollowUpIntentRow.conversation_id,
+                    DirectTurnRequestRow.idempotency_key
+                    == sa.literal("follow-up:").concat(FollowUpIntentRow.follow_up_id),
+                ),
+            ),
+        )
+    follow_up = sa.exists().where(
+        FollowUpIntentRow.conversation_id == target_conversation_id,
+        waiting_follow_up,
+        *(
+            (FollowUpIntentRow.follow_up_id.not_in(list(exclude_follow_up_ids)),)
+            if exclude_follow_up_ids
+            else ()
+        ),
+    )
+    return sa.or_(direct_turn, follow_up)
+
+
+async def managed_target_has_pending_work(
+    session: AsyncSession,
+    target_conversation_id: str,
+    *,
+    exclude_turn_id: str | None = None,
+    exclude_follow_up_ids: Sequence[str] = (),
+    durable_turns: bool,
+) -> bool:
+    """Return whether a worker conversation already has its next turn on the way."""
+
+    return bool(
+        await session.scalar(
+            select(
+                _managed_target_pending_work(
+                    target_conversation_id,
+                    exclude_turn_id=exclude_turn_id,
+                    exclude_follow_up_ids=exclude_follow_up_ids,
+                    durable_turns=durable_turns,
+                )
+            )
+        )
+    )
+
+
+async def list_managed_background_waits(
+    session: AsyncSession,
+    *,
+    updated_before: datetime,
+    after: tuple[datetime, str] | None,
+    limit: int,
+) -> list[ManagedConversationLink]:
+    """Page agent links whose worker has waited on background work since before a time.
+
+    ``after`` is the ``(updated_at, link_id)`` of the previous page's last link.
+    """
+
+    query = select(ManagedConversationLink).where(
+        ManagedConversationLink.kind == "agent",
+        ManagedConversationLink.conversation_state == "open",
+        ManagedConversationLink.turn_state == MANAGED_BACKGROUND_TURN_STATE,
+        ManagedConversationLink.active_turn_id.is_(None),
+        ManagedConversationLink.updated_at <= updated_before,
+    )
+    if after is not None:
+        query = query.where(
+            sa.tuple_(ManagedConversationLink.updated_at, ManagedConversationLink.link_id)
+            > sa.tuple_(sa.literal(after[0]), sa.literal(after[1]))
+        )
+    result = await session.execute(
+        query.order_by(
+            ManagedConversationLink.updated_at.asc(), ManagedConversationLink.link_id.asc()
+        ).limit(max(1, limit))
+    )
+    return list(result.scalars().all())
+
+
+async def fail_lost_managed_background_wait(
+    session: AsyncSession,
+    link_id: str,
+    *,
+    expected_last_result_turn_id: str,
+    error: str,
+    durable_turns: bool,
+) -> bool:
+    """End a background wait whose commands can no longer resume the worker.
+
+    The controller is notified like after a failed turn. A worker turn that
+    started meanwhile, or a result already on its way to the worker, keeps the
+    link.
+    """
+
+    result = await session.execute(
+        update(ManagedConversationLink)
+        .where(
+            ManagedConversationLink.link_id == link_id,
+            ManagedConversationLink.conversation_state == "open",
+            ManagedConversationLink.turn_state == MANAGED_BACKGROUND_TURN_STATE,
+            ManagedConversationLink.active_turn_id.is_(None),
+            ManagedConversationLink.last_result_turn_id == expected_last_result_turn_id,
+            ~_managed_target_pending_work(
+                ManagedConversationLink.target_conversation_id, durable_turns=durable_turns
+            ),
+        )
+        # The caller persists the controller's notification in this transaction.
+        .values(
+            turn_state="failed",
+            last_error=error,
+            notify_on_completion=False,
+            updated_at=datetime.now(UTC),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return int(getattr(result, "rowcount", 0) or 0) == 1
 
 
 async def assign_managed_conversation_recovery_turn_id(
@@ -5250,7 +5612,13 @@ async def mark_conversation_read(session: AsyncSession, conversation_id: str) ->
     row = await get_conversation(session, conversation_id)
     if row is None:
         return False
-    row.last_read_at = datetime.now(UTC)
+    read_at = datetime.now(UTC)
+    if (message_at := row.last_message_at) is not None:
+        # Another replica's clock may be ahead: a read always covers the stored message.
+        if message_at.tzinfo is None:
+            message_at = message_at.replace(tzinfo=UTC)
+        read_at = max(read_at, message_at)
+    row.last_read_at = read_at
     row.updated_at = row.last_read_at
     await session.flush()
     return True
@@ -15126,6 +15494,26 @@ async def suppress_unsent_channel_delivery_outbox(
             last_error=reason,
             updated_at=_utcnow(),
         )
+    )
+    await session.flush()
+    return bool(getattr(result, "rowcount", 0))
+
+
+async def defer_pending_channel_delivery(
+    session: AsyncSession,
+    *,
+    delivery_id: str,
+    next_attempt_at: datetime,
+) -> bool:
+    """Push a not-yet-sent grace delivery's next attempt later."""
+
+    result = await session.execute(
+        update(ChannelDeliveryOutboxRow)
+        .where(
+            ChannelDeliveryOutboxRow.delivery_id == delivery_id,
+            ChannelDeliveryOutboxRow.status == "pending",
+        )
+        .values(next_attempt_at=next_attempt_at, updated_at=_utcnow())
     )
     await session.flush()
     return bool(getattr(result, "rowcount", 0))

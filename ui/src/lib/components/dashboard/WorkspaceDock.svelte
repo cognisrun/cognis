@@ -3,9 +3,13 @@
   import Pin from 'lucide-svelte/icons/pin';
   import Plus from 'lucide-svelte/icons/plus';
   import Search from 'lucide-svelte/icons/search';
+  import ChevronsUp from 'lucide-svelte/icons/chevrons-up';
+  import House from 'lucide-svelte/icons/house';
+  import type { ComponentProps, Snippet } from 'svelte';
   import { goto } from '$app/navigation';
   import AgentAvatar from '$lib/components/AgentAvatar.svelte';
   import AnchoredPanel from '$lib/components/ui/AnchoredPanel.svelte';
+  import DockFan from './DockFan.svelte';
   import { matches as matchesQuery } from '$lib/palette/model';
   import Button from '$lib/components/ui/Button.svelte';
   import AppIcon from '$lib/components/packages/AppIcon.svelte';
@@ -14,7 +18,7 @@
   import { portal } from '$lib/actions/portal';
   import { chatWork } from '$lib/stores/chatWork';
   import type { ActivityAvatarState } from '$lib/conversation-activity';
-  import type { Agent, Conversation, TaskBoardItem } from '$lib/types/api';
+  import type { Agent, Conversation, PackageConfigurationSummary, TaskBoardItem } from '$lib/types/api';
   import {
     workspaceConversationForWindow,
     workspaceWindowActivityState,
@@ -38,11 +42,13 @@
     agentTint,
     dockAgentKey,
     dockChatKey,
+    dockFit,
     dockLeftGroup,
     dockOverflow,
     dockPinPosition,
     dockProjectKey,
     dockStack,
+    isAgentMainChat,
     type DockAgentEntry,
     type DockAppEntry,
     type DockChatEntry,
@@ -53,14 +59,16 @@
     type DockProjectEntry,
   } from '$lib/dashboard/dock';
   import { hscroll } from '$lib/dashboard/hscroll';
+  import HScrollFrame from '$lib/components/ui/HScrollFrame.svelte';
   import { bounceTile, dockTileOf } from '$lib/dashboard/window-motion';
   import WorkspaceDockItem, { type DockTileShape } from './WorkspaceDockItem.svelte';
+  import type { SwitcherTile } from './WindowSwitcher.svelte';
 
   /**
-   * The dashboard dock. Left group: agents, apps and projects (each: pinned, open, then recently active up
-   * to its cap, and what the cap leaves out as one stack that opens upward with search and pin buttons),
-   * the kinds divided by a separator, then the pinned chats (kept only, never stacked). Divider. Right group: the open windows, with a `+N` stack when they
-   * do not fit. Last: *Show dashboard* and the quick new chat. Without a launcher it shows the windows only.
+   * The dashboard dock. Left group: agents, apps and projects (each: pinned, open and current items, which are never stacked,
+   * then recently active ones as far as the row's width allows, and what is left out as one stack that opens upward with
+   * search and pin buttons), the kinds divided by a separator. Divider. Then the pinned chats and the open windows as one
+   * group, with a `+N` stack when the windows alone do not fit. Last: *Show dashboard* and the quick new chat. Without a launcher it shows the windows only.
    * A project dashboard's dock starts with the project chip, which goes back to the main dashboard.
    */
   let {
@@ -72,8 +80,16 @@
     launcher = null,
     project = null,
     left = 12,
-    onCapacityCapped,
+    variant = 'desktop',
+    currentHref = null,
     onTopChange,
+    onOpenWindow,
+    onCloseWindow,
+    onMore,
+    drawerOpen = false,
+    onDashboard,
+    dashboardCurrent = false,
+    loading = false,
   } = $props<{
     windows: WorkspaceWindowState[];
     manager: WorkspaceManager;
@@ -85,8 +101,22 @@
     /** The project whose dashboard this dock belongs to. */
     project?: DockProjectChip | null;
     left?: number;
-    onCapacityCapped?: (limit: number) => void;
+    /** `rows` and `bar` are the phone's: no windows, so a tile opens its page (`onOpenWindow`), in the drawer's rows or the bar's slots. */
+    variant?: 'desktop' | 'rows' | 'bar';
+    /** The page on screen, to mark the tile it belongs to. */
+    currentHref?: string | null;
     onTopChange?: (top: number | null) => void;
+    onOpenWindow?: (window: WorkspaceWindowState) => void;
+    /** The bar's Close: the phone leaves the page of the item it closes. */
+    onCloseWindow?: (window: WorkspaceWindowState) => void;
+    /** The bar's chevrons: open the drawer, or close it while `drawerOpen`. */
+    onMore?: () => void;
+    drawerOpen?: boolean;
+    /** The bar's fixed Dashboard tile on the left edge: the way back to the dashboard of the dock's scope. */
+    onDashboard?: () => void;
+    dashboardCurrent?: boolean;
+    /** The bar has no identity data yet (agents, apps): its slots stay empty rather than show placeholder letters. */
+    loading?: boolean;
   }>();
 
   type WindowTile = {
@@ -94,6 +124,8 @@
     title: string;
     kindLabel: string;
     agent: Agent | null;
+    /** The app whose entry document this window shows: its icon and name stand for the window. */
+    app: PackageConfigurationSummary | null;
     /** A topic chat's generated icon. */
     topicIcon: string | null;
     /** The project a topic chat belongs to, as its second badge. */
@@ -119,8 +151,10 @@
   let wrap = $state<HTMLElement | null>(null);
   let dock = $state<HTMLElement | null>(null);
   let dockStrip = $state<HTMLElement | null>(null);
+  let dockScroller = $state<HTMLElement | null>(null);
   let dashboardSnapshotActive = $state(false);
-  let availableWidth = $state<number | null>(null);
+  /** The row the dock may take, measured; the launcher and the windows are fitted to it. */
+  let rowWidth = $state<number | null>(null);
   let hovered = $state(false);
   let focusWithin = $state(false);
   let pageHidden = $state(false);
@@ -173,7 +207,8 @@
     [...windows].sort((a: WorkspaceWindowState, b: WorkspaceWindowState) => a.switcherOrder - b.switcherOrder),
   );
   const visibleWindowCount = $derived(windows.filter((window: WorkspaceWindowState) => !window.minimized).length);
-  const dockVisible = $derived(launcher !== null || windows.length > 0);
+  // The phone's bar is always there: with nothing open it still says where to find the rest.
+  const dockVisible = $derived(variant === 'bar' || launcher !== null || windows.length > 0);
 
   const agentEntries = $derived(new Map<string, DockAgentEntry>((launcher?.agents ?? []).map((entry: DockAgentEntry) => [entry.key, entry])));
   const appEntries = $derived(new Map<string, DockAppEntry>((launcher?.apps ?? []).map((entry: DockAppEntry) => [entry.key, entry])));
@@ -190,6 +225,10 @@
   function leftKeyOfWindow(window: WorkspaceWindowState): string | null {
     if (window.kind === 'agent' && agentEntries.has(dockAgentKey(window.entityId))) return dockAgentKey(window.entityId);
     if (window.kind === 'conversation' && chatEntries.has(dockChatKey(window.entityId))) return dockChatKey(window.entityId);
+    // A main chat opened by its conversation (not through its agent tile) is still the agent's window.
+    const conversationId = window.kind === 'conversation' ? window.entityId : window.kind === 'agent' ? window.resolvedConversationId : null;
+    const main = conversationId ? (launcher?.agents ?? []).find((entry: DockAgentEntry) => entry.mainConversationId === conversationId) : undefined;
+    if (main) return main.key;
     if (window.kind === 'artifact' || window.kind === 'deliverable') {
       const app = (launcher?.apps ?? []).find((entry: DockAppEntry) => (
         entry.app.id === window.appConfigurationId || entry.app.entry?.id === window.entityId
@@ -205,13 +244,44 @@
     }),
   ));
   /**
-   * An agent's main chat is shown by its agent in the left group (round avatar), and a kept chat by its
-   * pinned tile, never as a window tile as well.
+   * An agent's main chat is shown by its agent in the left group (round avatar), an app's document by its app
+   * tile and a kept chat by its pinned tile, never as a window tile as well. A tile stands for one window: a
+   * second one of the same item keeps its own.
    */
-  const rightWindows = $derived(switcherWindows.filter((window: WorkspaceWindowState) => (
-    !(window.kind === 'agent' && windowOfLeftKey.get(dockAgentKey(window.entityId)) === window)
-    && !(window.kind === 'conversation' && windowOfLeftKey.get(dockChatKey(window.entityId)) === window)
-  )));
+  const rightWindows = $derived(switcherWindows.filter((window: WorkspaceWindowState) => {
+    const key = leftKeyOfWindow(window);
+    return key === null || windowOfLeftKey.get(key) !== window;
+  }));
+
+  const here = (href: string | null | undefined): boolean => Boolean(href && currentHref && (currentHref === href || currentHref.startsWith(`${href}/`)));
+  /**
+   * The phone's open items, whatever their kind (an agent's main chat shows as its avatar), most recently
+   * raised first. The window's z-order is the activity: every kind has it and it is shared across devices.
+   */
+  const recent = $derived<WorkspaceWindowState[]>([...windows].sort((a: WorkspaceWindowState, b: WorkspaceWindowState) => b.zOrder - a.zOrder));
+  // The bar scrolls and has the desktop dock's two groups, none of them capped: the agents whose main chat is open (round avatars,
+  // by recency), then the windows, the pinned chats first and the other open items by recency. A pinned chat that is open is its pinned tile.
+  let barSlots = $state<HTMLElement | null>(null);
+  const barOpen = $derived(recent.filter((window: WorkspaceWindowState) => {
+    const key = leftKeyOfWindow(window);
+    return !(key !== null && chatEntries.has(key) && shownChats.some((entry: DockChatEntry) => entry.key === key));
+  }));
+  const barAgents = $derived(barOpen.filter(isMainChatWindow));
+  const barWindows = $derived(barOpen.filter((window: WorkspaceWindowState) => !isMainChatWindow(window)));
+  // The page on screen is scrolled into view, wherever it sits in the row.
+  $effect(() => {
+    void currentHref;
+    void barOpen.length;
+    void shownChats.length;
+    const node = barSlots;
+    if (variant !== 'bar' || !node) return;
+    void tick().then(() => {
+      const current = node.querySelector<HTMLElement>('[data-current="true"]');
+      if (!current) return;
+      const offset = current.getBoundingClientRect().left - node.getBoundingClientRect().left + node.scrollLeft;
+      node.scrollLeft = Math.max(0, offset - (node.clientWidth - current.offsetWidth) / 2);
+    });
+  });
 
   function agentFor(window: WorkspaceWindowState): Agent | null {
     const conversation = workspaceConversationForWindow(window, conversations);
@@ -230,18 +300,41 @@
     return project?.projectId === projectId ? { name: project.name, avatarUrl: project.avatarUrl, icon: project.icon, color: project.color } : null;
   }
 
-  function windowTile(window: WorkspaceWindowState): WindowTile {
+  /**
+   * An agent's main chat, whichever way it was opened and whether or not its agent is pinned or listed here: the window
+   * itself records it (`mainChat`, from the chat's own read or the shared list of open items).
+   */
+  function isMainChatWindow(window: WorkspaceWindowState): boolean {
+    if (window.kind === 'agent' || window.mainChat) return true;
+    const key = leftKeyOfWindow(window);
+    const conversation = workspaceConversationForWindow(window, conversations);
+    return (key !== null && agentEntries.has(key)) || (conversation !== null && isAgentMainChat(conversation));
+  }
+
+  /**
+   * `appFace`: show an app's window as its app. The desktop dock has an app tile for that; its window tiles stay pages.
+   * Until the app is listed there is no app tile, so the window stands for its app with what it saved itself.
+   */
+  function windowTile(window: WorkspaceWindowState, appFace = variant !== 'desktop'): WindowTile {
     const conversation = workspaceConversationForWindow(window, conversations);
     const task = window.kind === 'task' ? tasks.find((item: TaskBoardItem) => item.task_id === window.entityId) : undefined;
     const summary = task?.progress_summary;
+    const key = leftKeyOfWindow(window);
+    // An agent's main chat is its agent, whichever way it was opened; an app's document is the app.
+    const main = isMainChatWindow(window);
+    const ownApp = key !== null ? appEntries.get(key)?.app ?? null : null;
+    const app = appFace ? ownApp : null;
+    const unlistedApp = !ownApp && Boolean(window.appConfigurationId);
     return {
-      shape: window.kind === 'conversation' ? 'bubble'
-        : window.kind === 'agent' ? 'agent'
-          : window.kind === 'task' ? 'task'
-            : window.kind === 'schedule' ? 'schedule'
-              : window.kind === 'attention' ? 'attention' : 'page',
-      title: workspaceWindowTitle(window, conversation),
-      kindLabel: KIND_LABELS[window.kind],
+      shape: main ? 'agent'
+        : app || unlistedApp ? 'app'
+          : window.kind === 'conversation' ? 'bubble'
+            : window.kind === 'task' ? 'task'
+              : window.kind === 'schedule' ? 'schedule'
+                : window.kind === 'attention' ? 'attention' : 'page',
+      title: app?.title ?? workspaceWindowTitle(window, conversation),
+      kindLabel: app || unlistedApp ? 'App' : KIND_LABELS[window.kind],
+      app,
       agent: agentFor(window),
       topicIcon: conversation?.icon ?? null,
       project: window.kind === 'conversation' && conversation?.project_id ? badgeProject(conversation.project_id) : null,
@@ -252,14 +345,67 @@
     };
   }
 
-  const overflow = $derived(
-    availableWidth === null
-      ? { visible: rightWindows, hidden: [] as WorkspaceWindowState[], urgent: null }
-      : dockOverflow(rightWindows, availableWidth + 8, windowState),
-  );
+  function tileFace(window: WorkspaceWindowState, tile: WindowTile): ComponentProps<typeof WorkspaceDockItem> {
+    return {
+      shape: tile.shape,
+      name: tile.agent ? agentName(tile.agent) : tile.title,
+      app: tile.app,
+      avatarUrl: tile.agent?.avatar_url ?? null,
+      state: tile.state,
+      tint: tile.agent ? agentTint(tile.agent.agent_id) : null,
+      topic: tile.shape === 'bubble' ? { title: tile.title, icon: tile.topicIcon } : null,
+      owner: tile.agent && (tile.shape === 'bubble' || tile.shape === 'task')
+        ? { name: agentName(tile.agent), avatarUrl: tile.agent.avatar_url ?? null } : null,
+      project: tile.project,
+      progress: tile.progress ? (tile.progress.done / tile.progress.total) * 100 : null,
+      documentIcon: window.icon ?? null,
+    };
+  }
+
+  function tileMeta(window: WorkspaceWindowState, tile: WindowTile): string {
+    return [
+      tile.kindLabel,
+      tile.agent ? agentName(tile.agent) : null,
+      window.minimized ? 'minimized' : null,
+      tile.state.label !== 'No new activity' ? tile.state.label : null,
+    ].filter(Boolean).join(' · ');
+  }
+
+  /** How the window switcher shows a window: as its tile here, and an app's window as the app. */
+  export function switcherTile(window: WorkspaceWindowState): SwitcherTile {
+    const tile = windowTile(window, true);
+    return { title: tile.title, meta: tileMeta(window, tile), face: tileFace(window, tile) };
+  }
 
   // Left group: the proposed order, held still by the gate while the person uses the dock.
-  const openLeftKeys = $derived(new Set<string>(windowOfLeftKey.keys()));
+  // An item that is open (has a window) or current is never stacked, as a pinned one is not.
+  const openLeftKeys = $derived(new Set<string>([
+    ...windowOfLeftKey.keys(),
+    ...(launcher?.agents ?? [])
+      .filter((entry: DockAgentEntry) => here(entry.mainConversationId ? `/chat/${entry.mainConversationId}` : null))
+      .map((entry: DockAgentEntry) => entry.key),
+  ]));
+  /** What the row's width leaves each launcher kind, after the items that must show and the windows. */
+  const fit = $derived.by(() => {
+    const count = (entries: ReadonlyArray<{ key: string }>) => ({
+      total: entries.length,
+      forced: entries.filter((entry) => pins.includes(entry.key) || openLeftKeys.has(entry.key)).length,
+    });
+    return dockFit({
+      width: rowWidth,
+      caps: launcher?.caps ?? { agents: 0, apps: 0, projects: 0 },
+      counts: { agents: count(launcher?.agents ?? []), apps: count(launcher?.apps ?? []), projects: count(launcher?.projects ?? []) },
+      pinnedChats: (launcher?.chats ?? []).filter((entry: DockChatEntry) => pins.includes(entry.key)).length,
+      windows: rightWindows.length,
+      chip: project !== null,
+      plus: Boolean(launcher?.newChat),
+    });
+  });
+  const overflow = $derived(
+    rowWidth === null
+      ? { visible: rightWindows, hidden: [] as WorkspaceWindowState[], urgent: null }
+      : dockOverflow(rightWindows, fit.windowSlots * DOCK_TILE_PITCH, windowState),
+  );
   // Each kind ranks by its own activity, so one map holds all three.
   const leftActivity = $derived(new Map<string, number>([
     ...(launcher?.agents ?? []).map((entry: DockAgentEntry) => [entry.key, entry.lastActivity] as const),
@@ -268,7 +414,7 @@
   ]));
   const proposedLeft = $derived.by(() => {
     if (!launcher) return [] as string[];
-    const group = dockLeftGroup(launcher.agents, launcher.apps, launcher.projects, launcher.chats, openLeftKeys, launcher.pins, leftActivity, launcher.caps);
+    const group = dockLeftGroup(launcher.agents, launcher.apps, launcher.projects, launcher.chats, openLeftKeys, launcher.pins, leftActivity, fit.caps);
     return [...group.agents, ...group.apps, ...group.projects, ...group.chats].map((item) => item.key);
   });
   const interacting = $derived(hovered || focusWithin || menu !== null || stackOpen !== null);
@@ -277,8 +423,13 @@
   let resortTick = $state(0);
   // Only the person's own pin change here reorders at once; pins from an agent or another page wait for the gate.
   let ownPinChange: string | undefined;
+  let fittedCaps = '';
   $effect(() => {
     const proposed = proposedLeft;
+    // A new room (resize, a window opening) takes effect at once, keeping the order the items are in.
+    const capacity = JSON.stringify(fit.caps);
+    const refit = fittedCaps !== '' && capacity !== fittedCaps;
+    fittedCaps = capacity;
     const busy = interacting;
     void resortTick;
     const pinChange = ownPinChange;
@@ -288,7 +439,7 @@
     const open = openLeftKeys;
     const exists = (key: string) => agentEntries.has(key) || appEntries.has(key) || projectEntries.has(key) || chatEntries.has(key);
     const mustShow = (key: string) => currentPins.includes(key) || open.has(key);
-    const next = gate.order(proposed, { now, interacting: busy, exists, mustShow, pins: currentPins, pinChange });
+    const next = gate.order(proposed, { now, interacting: busy, exists, mustShow, pins: currentPins, pinChange, refit });
     if (!sameKeys(next, untrack(() => shownLeft))) flipLeft(() => { shownLeft = next; });
     const at = gate.nextAt(proposed);
     if (at === null || busy) return;
@@ -309,9 +460,17 @@
   $effect(() => {
     if (stackOpen && stackSource.length === 0) stackOpen = null;
   });
+  // The phone drawer's rows scroll sideways, so they list every item of a kind in place of its stack.
+  const stacked = $derived(variant !== 'rows');
+  const listedAgents = $derived(stacked ? shownAgents : [...shownAgents, ...hiddenAgents]);
+  const listedApps = $derived(stacked ? shownApps : [...shownApps, ...hiddenApps]);
+  const listedProjects = $derived(stacked ? shownProjects : [...shownProjects, ...hiddenProjects]);
   const hasAgents = $derived(shownAgents.length > 0 || hiddenAgents.length > 0);
   const hasApps = $derived(shownApps.length > 0 || hiddenApps.length > 0);
   const hasProjects = $derived(shownProjects.length > 0 || hiddenProjects.length > 0);
+  const hasLeading = $derived(hasAgents || hasApps || hasProjects);
+  /** The scrolling row: agents, apps, projects, pinned chats and open windows. */
+  const hasScroll = $derived(hasLeading || shownChats.length > 0 || rightWindows.length > 0);
   // Kept chats are never stacked away.
   const hiddenCount = (kind: DockLeftKind): number => (kind === 'agent' ? hiddenAgents : kind === 'app' ? hiddenApps : kind === 'project' ? hiddenProjects : []).length;
 
@@ -427,8 +586,11 @@
   const labelWindow = $derived(label.mode === 'preview' ? windowForKey(label.key) : null);
   const labelPreview = $derived(labelWindow ? windowTile(labelWindow) : null);
 
+  // On the phone a tap opens the item under its own label, so a touch shows no label; the pointer type of the touch is
+  // known (pointerover, captured by the dock) before its enter events.
+  let touchPointer = false;
   function hoverItem(key: string, previewable = false): void {
-    if (draggedKey) return;
+    if (draggedKey || (touchPointer && variant !== 'desktop')) return;
     labels.hover(key, previewable);
   }
 
@@ -440,12 +602,16 @@
       return;
     }
     labels.dismiss();
+    if (onOpenWindow) {
+      const window = windows.find((item: WorkspaceWindowState) => item.key === key);
+      if (window) onOpenWindow(window);
+      return;
+    }
     if (activeWindowKey === key) {
       manager.minimize(key);
       return;
     }
-    const result = manager.restore(key);
-    if (result.status === 'capped') onCapacityCapped?.(result.limit);
+    manager.restore(key);
   }
 
   function activateAgent(entry: DockAgentEntry): void {
@@ -482,9 +648,8 @@
   function toggleDashboard(): void {
     labels.dismiss();
     if (dashboardSnapshotActive) {
-      const result = manager.restoreDashboard();
+      manager.restoreDashboard();
       dashboardSnapshotActive = manager.hasDashboardSnapshot();
-      if (result.status === 'restored' && result.capped) onCapacityCapped?.(result.limit);
       return;
     }
     const result = manager.showDashboard();
@@ -508,8 +673,9 @@
 
   /** What *Keep in Dock* keeps for a window: its chat, its app, else its agent; null when the dock cannot hold it. */
   function pinKeyOfWindow(window: WorkspaceWindowState): string | null {
-    if (window.kind === 'conversation') return dockChatKey(window.entityId);
     const leftKey = leftKeyOfWindow(window);
+    // A main chat's window belongs to its agent tile; any other chat is kept as itself.
+    if (window.kind === 'conversation') return leftKey ?? dockChatKey(window.entityId);
     if (leftKey) return leftKey;
     const agent = agentFor(window);
     const key = agent ? dockAgentKey(agent.agent_id) : null;
@@ -556,8 +722,7 @@
   }
 
   function restoreWindow(key: string): void {
-    const result = manager.restore(key);
-    if (result.status === 'capped') onCapacityCapped?.(result.limit);
+    manager.restore(key);
   }
 
   const menuEntries = $derived.by((): MenuEntry[] => {
@@ -568,7 +733,22 @@
         id: `show-${window.key}`, label: windowTile(window).title, windowKey: window.key, run: () => restoreWindow(window.key),
       }));
     }
-    // An agent's main chat and an app's document have no window tile, so their menus can close the window.
+    // The phone's bar has two kinds of item and one action each: an open item is closed, a pinned chat is unpinned.
+    if (variant === 'bar') {
+      const pinnedChat = chatEntries.get(key);
+      if (pinnedChat) {
+        return [
+          { id: 'open', label: 'Open', run: () => activateChat(pinnedChat) },
+          { id: 'pin', label: 'Unpin', run: () => setPinned(key, false) },
+        ];
+      }
+      const open = windowForKey(key);
+      return open ? [
+        { id: 'open', label: 'Open', run: () => activate(open.key) },
+        { id: 'close', label: 'Close', danger: true, run: () => (onCloseWindow ?? ((item: WorkspaceWindowState) => void manager.close(item.key)))(open) },
+      ] : [];
+    }
+    // An agent's main chat, an app's document and a kept chat have no window tile, so their menus act on the window.
     const leftWindow = windowOfLeftKey.get(key);
     const closeLeft: MenuEntry[] = leftWindow
       ? [{ id: 'close', label: 'Close', danger: true, run: () => void manager.close(leftWindow.key) }]
@@ -591,6 +771,7 @@
       const pinned = pins.includes(key);
       return [
         { id: 'open', label: 'Open', run: () => (leftWindow ? restoreWindow(leftWindow.key) : activateApp(app)) },
+        ...(leftWindow ? [{ id: 'full', label: 'Open full page', run: () => void goto(leftWindow.canonicalHref) }] : []),
         pinned
           ? { id: 'pin', label: 'Remove from Dock', run: () => setPinned(key, false) }
           : { id: 'pin', label: 'Keep in Dock', run: () => setPinned(key, true) },
@@ -658,6 +839,13 @@
   function focusItem(key: string): void {
     rovingKey = key;
     itemElement(key)?.focus();
+  }
+
+  /** Moves the keyboard into the dock, to the item it last was on. */
+  export function focusDock(): void {
+    const keys = itemKeys();
+    const key = rovingKey && keys.includes(rovingKey) ? rovingKey : keys[0];
+    if (key) focusItem(key);
   }
 
   /** The dock buttons that have no item menu: the project chip, the stacks and the two end controls. */
@@ -736,27 +924,20 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent): void {
-    if (event.ctrlKey && !event.altKey && !event.metaKey && event.code === 'Backquote' && dockVisible) {
-      event.preventDefault();
-      const keys = itemKeys();
-      const key = rovingKey && keys.includes(rovingKey) ? rovingKey : keys[0];
-      if (key) focusItem(key);
-      return;
-    }
     if (event.key !== 'Escape' || !drag) return;
     event.preventDefault();
     cancelDrag();
   }
 
-  /** Every enabled dock button in visual order; the tab stop is always one of them. */
-  const enabledKeys = $derived([
+  /** Every enabled dock button in visual order; the tab stop is always one of them. The drawer's rows hold the launcher only. */
+  const enabledKeys = $derived(variant === 'rows' ? [...listedAgents, ...listedApps, ...listedProjects].map((entry) => entry.key) : [
     ...(project ? ['project'] : []),
-    ...shownAgents.map((entry: DockAgentEntry) => entry.key),
-    ...(hiddenAgents.length ? ['more:agent'] : []),
-    ...shownApps.map((entry: DockAppEntry) => entry.key),
-    ...(hiddenApps.length ? ['more:app'] : []),
-    ...shownProjects.map((entry: DockProjectEntry) => entry.key),
-    ...(hiddenProjects.length ? ['more:project'] : []),
+    ...listedAgents.map((entry: DockAgentEntry) => entry.key),
+    ...(stacked && hiddenAgents.length ? ['more:agent'] : []),
+    ...listedApps.map((entry: DockAppEntry) => entry.key),
+    ...(stacked && hiddenApps.length ? ['more:app'] : []),
+    ...listedProjects.map((entry: DockProjectEntry) => entry.key),
+    ...(stacked && hiddenProjects.length ? ['more:project'] : []),
     ...shownChats.map((entry: DockChatEntry) => entry.key),
     ...overflow.visible.map((window: WorkspaceWindowState) => `win:${window.key}`),
     ...(overflow.hidden.length ? ['stack'] : []),
@@ -817,7 +998,7 @@
   }
 
   function shownKeysOf(kind: DockLeftKind): string[] {
-    return (kind === 'agent' ? shownAgents : kind === 'app' ? shownApps : kind === 'project' ? shownProjects : shownChats)
+    return (kind === 'agent' ? listedAgents : kind === 'app' ? listedApps : kind === 'project' ? listedProjects : shownChats)
       .map((entry: { key: string }) => entry.key);
   }
 
@@ -973,11 +1154,11 @@
 
   function autoScroll(): void {
     autoScrollFrame = null;
-    if (!dockStrip || !draggedKey || dragPointerX === null || dragPointerY === null) return;
-    const rect = dockStrip.getBoundingClientRect();
+    if (!dockScroller || !draggedKey || dragPointerX === null || dragPointerY === null) return;
+    const rect = dockScroller.getBoundingClientRect();
     const delta = dragPointerX < rect.left + 32 ? -12 : dragPointerX > rect.right - 32 ? 12 : 0;
     if (!delta) return;
-    dockStrip.scrollLeft += delta;
+    dockScroller.scrollLeft += delta;
     updateInsertion(dragPointerX);
     autoScrollFrame = requestAnimationFrame(autoScroll);
   }
@@ -989,7 +1170,7 @@
   }
 
   function startDrag(event: PointerEvent, key: string): void {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || variant !== 'desktop') return;
     suppressActivationKey = null;
     const initialOrder = overflow.visible.map((window: WorkspaceWindowState) => window.key);
     const slots = stableSlots();
@@ -1142,14 +1323,9 @@
     onTopChange?.(next);
   }
 
-  /** The room the right group may take: the row's width less everything else in the dock. */
+  /** The row the dock may take. */
   function measureRoom(): void {
-    if (!wrap || !dock || !dockStrip || !wrap.clientWidth) {
-      availableWidth = null;
-      return;
-    }
-    const others = dock.offsetWidth - dockStrip.offsetWidth;
-    availableWidth = Math.max(DOCK_TILE_PITCH, wrap.clientWidth - others);
+    rowWidth = variant === 'desktop' && wrap && wrap.clientWidth ? wrap.clientWidth : null;
   }
 
   function measureDock(node: HTMLElement): { destroy(): void } {
@@ -1260,19 +1436,23 @@
 {#if dockVisible}
   <div
     bind:this={wrap}
-    class="workspace-dock-wrap pointer-events-none fixed bottom-[calc(var(--app-shell-bottom-offset,0px)+0.75rem)] right-3 z-[78] flex justify-center motion-safe:transition-[left] motion-safe:duration-220"
-    style={`left:${left}px`}
+    class={variant === 'desktop'
+      ? 'workspace-dock-wrap pointer-events-none fixed bottom-[calc(var(--app-shell-bottom-offset,0px)+0.75rem)] right-3 z-[78] flex justify-center motion-safe:transition-[left] motion-safe:duration-220'
+      : 'workspace-dock-wrap'}
+    style={variant === 'desktop' ? `left:${left}px` : undefined}
   >
     <nav
       use:measureDock
       bind:this={dock}
       aria-label="Workspace windows"
       class="workspace-dock pointer-events-auto relative flex min-w-0 max-w-full items-center"
-      data-testid="workspace-dock"
+      data-testid={variant === 'desktop' ? 'workspace-dock' : `workspace-dock-${variant}`}
+      data-variant={variant}
       data-paused={pageHidden ? 'true' : 'false'}
       data-dragging={draggedKey !== null ? 'true' : 'false'}
       data-keyboard-flip={keyboardFlipActive ? 'true' : 'false'}
       data-provisional-order={provisionalOrder?.join(',') ?? undefined}
+      onpointerovercapture={(event) => { touchPointer = event.pointerType === 'touch'; }}
       onpointerenter={() => { hovered = true; }}
       onpointerleave={() => { hovered = false; labels.leave(); }}
       onfocusin={dockFocusIn}
@@ -1283,29 +1463,7 @@
       onpointercancelcapture={pressEnd}
       onclickcapture={pressClick}
     >
-      {#if project}
-        <Button
-          variant={null}
-          size={null}
-          class="dock-it"
-          data-dock-key="project"
-          data-dock-kind="project"
-          data-testid="workspace-dock-project"
-          aria-label={labelText('project')}
-          tabindex={tabIndexOf('project')}
-          onclick={() => void goto('/')}
-          onpointerenter={() => hoverItem('project')}
-          onkeydown={(event) => itemKeydown(event, 'project')}
-        >
-          <span class="dock-face"><ProjectAvatar name={project.name} avatarUrl={project.avatarUrl} icon={project.icon} color={project.color} class="h-10 w-10" /></span>
-        </Button>
-        <span class="dock-sep" aria-hidden="true"></span>
-      {/if}
-      {#if launcher}
-        <div class="dock-group" role="group" aria-label="Agents, apps, projects and pinned chats" data-testid="workspace-dock-launcher">
-          <!-- Pinned and open items may pass the caps; past half the screen they scroll so the windows keep their place. -->
-          <div class="dock-group dock-left" data-testid="workspace-dock-left" use:hscroll>
-          {#each shownAgents as entry (entry.key)}
+      {#snippet agentTile(entry: DockAgentEntry)}
             {@const window = windowOfLeftKey.get(entry.key)}
             <Button
               variant={null}
@@ -1314,6 +1472,7 @@
               data-dock-key={entry.key}
               data-dock-left-key={entry.key}
               data-dock-kind="agent"
+              data-current={here(entry.mainConversationId ? `/chat/${entry.mainConversationId}` : null) ? 'true' : undefined}
               data-pinned={pins.includes(entry.key) ? 'true' : 'false'}
               data-drop={dropSide(entry.key)}
               data-dock-window-key={window?.key}
@@ -1327,12 +1486,11 @@
               oncontextmenu={(event) => contextMenu(event, entry.key)}
             >
               <span class="dock-face"><WorkspaceDockItem shape="agent" name={agentName(entry.agent)} avatarUrl={entry.agent.avatar_url ?? null} state={entry.state} /></span>
+              {#if variant !== 'desktop'}<span class="dock-cap">{agentName(entry.agent)}</span>{/if}
               {@render indicator(Boolean(window), Boolean(window && window.key === activeWindowKey))}
             </Button>
-          {/each}
-          {@render stack('agent')}
-          {#if hasAgents && hasApps}<span class="dock-sep" aria-hidden="true"></span>{/if}
-          {#each shownApps as entry (entry.key)}
+      {/snippet}
+      {#snippet appTile(entry: DockAppEntry)}
             {@const window = windowOfLeftKey.get(entry.key)}
             <Button
               variant={null}
@@ -1341,6 +1499,7 @@
               data-dock-key={entry.key}
               data-dock-left-key={entry.key}
               data-dock-kind="app"
+              data-current={here(window?.canonicalHref) ? 'true' : undefined}
               data-pinned={pins.includes(entry.key) ? 'true' : 'false'}
               data-drop={dropSide(entry.key)}
               data-dock-window-key={window?.key}
@@ -1355,12 +1514,11 @@
               oncontextmenu={(event) => contextMenu(event, entry.key)}
             >
               <span class="dock-face"><WorkspaceDockItem shape="app" name={entry.app.title} app={entry.app} /></span>
+              {#if variant !== 'desktop'}<span class="dock-cap">{entry.app.title}</span>{/if}
               {@render indicator(Boolean(window), Boolean(window && window.key === activeWindowKey))}
             </Button>
-          {/each}
-          {@render stack('app')}
-          {#if (hasAgents || hasApps) && hasProjects}<span class="dock-sep" aria-hidden="true"></span>{/if}
-          {#each shownProjects as entry (entry.key)}
+      {/snippet}
+      {#snippet projectTile(entry: DockProjectEntry)}
             <Button
               variant={null}
               size={null}
@@ -1380,13 +1538,10 @@
               oncontextmenu={(event) => contextMenu(event, entry.key)}
             >
               <span class="dock-face"><ProjectAvatar name={entry.project.name} avatarUrl={entry.project.avatar_url} icon={entry.project.metadata?.icon} color={entry.project.color ?? null} class="h-10 w-10" /></span>
+              {#if variant !== 'desktop'}<span class="dock-cap">{entry.project.name}</span>{/if}
             </Button>
-          {/each}
-          {@render stack('project')}
-          {#if (hasAgents || hasApps || hasProjects) && shownChats.length}<span class="dock-sep" aria-hidden="true"></span>{/if}
-          {#if shownChats.length}
-            <div class="dock-group" role="group" aria-label="Pinned chats" data-testid="workspace-dock-chats">
-            {#each shownChats as entry (entry.key)}
+      {/snippet}
+      {#snippet chatTile(entry: DockChatEntry)}
               {@const window = windowOfLeftKey.get(entry.key)}
               {@const title = chatTitle(entry)}
               <Button
@@ -1396,6 +1551,7 @@
                 data-dock-key={entry.key}
                 data-dock-left-key={entry.key}
                 data-dock-kind="chat"
+                data-current={here(`/chat/${entry.conversation.conversation_id}`) ? 'true' : undefined}
                 data-pinned="true"
                 data-drop={dropSide(entry.key)}
                 data-dock-window-key={window?.key}
@@ -1420,23 +1576,12 @@
                     project={entry.conversation.project_id && !project ? badgeProject(entry.conversation.project_id) : null}
                   />
                 </span>
+                {#if variant === 'bar'}<span class="dock-pinned" data-testid="dock-pinned-glyph" aria-hidden="true"><Pin class="h-2.5 w-2.5" /></span>{/if}
+                {#if variant !== 'desktop'}<span class="dock-cap">{title}</span>{/if}
                 {@render indicator(Boolean(window), Boolean(window && window.key === activeWindowKey))}
               </Button>
-            {/each}
-            </div>
-          {/if}
-          </div>
-        </div>
-      {/if}
-      {#if launcher && rightWindows.length}<span class="dock-sep" aria-hidden="true"></span>{/if}
-      <div
-        bind:this={dockStrip}
-        class="dock-group workspace-dock-strip"
-        role="group"
-        aria-label="Open windows"
-        data-testid="workspace-dock-strip"
-      >
-        {#each overflow.visible as window (window.key)}
+      {/snippet}
+      {#snippet openItem(window: WorkspaceWindowState)}
           {@const tile = windowTile(window)}
           {@const focused = window.key === activeWindowKey}
           <div
@@ -1454,6 +1599,7 @@
               class="dock-it"
               data-dock-key={`win:${window.key}`}
               data-dock-kind={tile.shape}
+              data-current={here(window.canonicalHref) ? 'true' : undefined}
               data-dock-window-key={window.key}
               aria-current={focused ? 'true' : undefined}
               aria-label={`${window.minimized ? 'Restore' : focused ? 'Minimize' : 'Focus'} ${tile.title}. Alt plus left or right arrow moves this item.`}
@@ -1467,23 +1613,105 @@
               oncontextmenu={(event) => contextMenu(event, `win:${window.key}`)}
             >
               <span class="dock-face">
-                <WorkspaceDockItem
-                  shape={tile.shape}
-                  name={tile.agent ? agentName(tile.agent) : tile.title}
-                  avatarUrl={tile.agent?.avatar_url ?? null}
-                  state={tile.state}
-                  tint={tile.agent ? agentTint(tile.agent.agent_id) : null}
-                  topic={tile.shape === 'bubble' ? { title: tile.title, icon: tile.topicIcon } : null}
-                  owner={tile.agent && (tile.shape === 'bubble' || tile.shape === 'task') ? { name: agentName(tile.agent), avatarUrl: tile.agent.avatar_url ?? null } : null}
-                  project={tile.project}
-                  progress={tile.progress ? (tile.progress.done / tile.progress.total) * 100 : null}
-                  documentIcon={window.icon ?? null}
-                />
+                <WorkspaceDockItem {...tileFace(window, tile)} />
               </span>
-              {@render indicator(true, focused)}
+              {#if variant !== 'desktop'}<span class="dock-cap">{tile.shape === 'agent' && tile.agent ? agentName(tile.agent) : tile.title}</span>{/if}
+              {#if variant !== 'bar'}{@render indicator(true, focused)}{/if}
             </Button>
           </div>
-        {/each}
+      {/snippet}
+      {#snippet section(title: string, id: string, tiles: Snippet)}
+        <section class="dock-section" data-section={id} data-testid={`phone-dock-section-${id}`}>
+          <h3 class="dock-section-title">{title}</h3>
+          <HScrollFrame><div class="dock-group dock-left" use:hscroll>{@render tiles()}</div></HScrollFrame>
+        </section>
+      {/snippet}
+      {#snippet agentRow()}{#each listedAgents as entry (entry.key)}{@render agentTile(entry)}{/each}{/snippet}
+      {#snippet appRow()}{#each listedApps as entry (entry.key)}{@render appTile(entry)}{/each}{/snippet}
+      {#snippet projectRow()}{#each listedProjects as entry (entry.key)}{@render projectTile(entry)}{/each}{/snippet}
+      {#if variant === 'rows'}
+        <!-- The drawer is the launcher: a new chat, then the agents, apps and projects. The pinned chats and the open items are the bar's. -->
+        {#if launcher?.newChat}
+          <Button variant={null} size={null} class="dock-new" data-testid="phone-dock-new-chat" onclick={() => launcher?.newChat?.()}>
+            <Plus class="h-4 w-4" aria-hidden="true" />New chat
+          </Button>
+        {/if}
+        {#if launcher}
+          {#if hasAgents}{@render section('Agents', 'agents', agentRow)}{/if}
+          {#if hasApps}{@render section('Apps', 'apps', appRow)}{/if}
+          {#if hasProjects}{@render section('Projects', 'projects', projectRow)}{/if}
+        {/if}
+      {:else if variant === 'bar'}
+        <!-- The agents whose main chat is open, a separator, then the windows (pinned chats first, then the other open items by recency), scrolling sideways over the whole width. The controls on the right edge sit outside the scroller: home (away from the dashboard) and the chevrons, which open the drawer (or close it, turned down) as a swipe up does. -->
+        <div class="dock-bar" data-testid="phone-dock-slots">
+          <HScrollFrame class="dock-bar-frame">
+            <div class="dock-bar-slots" bind:this={barSlots} use:hscroll>
+              {#if !loading}
+                {#each barAgents as window (window.key)}{@render openItem(window)}{/each}
+                {#if barAgents.length && (shownChats.length || barWindows.length)}<span class="dock-sep" aria-hidden="true"></span>{/if}
+                {#each shownChats as entry (entry.key)}{@render chatTile(entry)}{/each}
+                {#each barWindows as window (window.key)}{@render openItem(window)}{/each}
+                {#if shownChats.length === 0 && barOpen.length === 0}<span class="dock-bar-empty">Nothing open. Swipe up for agents and apps.</span>{/if}
+              {/if}
+            </div>
+          </HScrollFrame>
+          {#if !dashboardCurrent}
+            <Button variant={null} size={null} class="dock-end dock-home" data-dock-key="dashboard" data-dock-kind="home" data-testid="phone-dock-dashboard"
+              aria-label="Dashboard" onclick={() => onDashboard?.()}>
+              <House class="h-[22px] w-[22px]" aria-hidden="true" />
+            </Button>
+          {/if}
+          <Button variant={null} size={null} class="dock-end dock-all" data-dock-key="all" data-dock-kind="all" data-testid="phone-dock-all"
+            aria-label={drawerOpen ? 'Hide all' : 'Show all'} aria-expanded={drawerOpen} data-open={drawerOpen ? 'true' : 'false'} onclick={() => onMore?.()}>
+            <ChevronsUp class="dock-all-chevrons h-[18px] w-[18px]" aria-hidden="true" />
+          </Button>
+        </div>
+      {:else}
+      {#if project}
+        <Button
+          variant={null}
+          size={null}
+          class="dock-it"
+          data-dock-key="project"
+          data-dock-kind="project"
+          data-testid="workspace-dock-project"
+          aria-label={labelText('project')}
+          tabindex={tabIndexOf('project')}
+          onclick={() => void goto('/')}
+          onpointerenter={() => hoverItem('project')}
+          onkeydown={(event) => itemKeydown(event, 'project')}
+        >
+          <span class="dock-face"><ProjectAvatar name={project.name} avatarUrl={project.avatarUrl} icon={project.icon} color={project.color} class="h-10 w-10" /></span>
+        </Button>
+      {/if}
+      {#if hasScroll}
+        {#if project}<span class="dock-sep" aria-hidden="true"></span>{/if}
+        <!-- One scroller for the whole row (agents, apps, projects, pinned chats, open windows): when the open, pinned and current items alone exceed the width, everything scrolls together. The system controls after it stay in place. -->
+        <div class="dock-group" role="group" aria-label="Agents, apps, projects, pinned chats and open windows" data-testid="workspace-dock-launcher">
+          <HScrollFrame><div class="dock-group dock-left" data-testid="workspace-dock-left" bind:this={dockScroller} use:hscroll>
+          {#each shownAgents as entry (entry.key)}{@render agentTile(entry)}{/each}
+          {@render stack('agent')}
+          {#if hasAgents && hasApps}<span class="dock-sep" aria-hidden="true"></span>{/if}
+          {#each shownApps as entry (entry.key)}{@render appTile(entry)}{/each}
+          {@render stack('app')}
+          {#if (hasAgents || hasApps) && hasProjects}<span class="dock-sep" aria-hidden="true"></span>{/if}
+          {#each shownProjects as entry (entry.key)}{@render projectTile(entry)}{/each}
+          {@render stack('project')}
+          {#if hasLeading && shownChats.length}<span class="dock-sep" aria-hidden="true"></span>{/if}
+          {#if shownChats.length}
+            <div class="dock-group" role="group" aria-label="Pinned chats" data-testid="workspace-dock-chats">
+            {#each shownChats as entry (entry.key)}{@render chatTile(entry)}{/each}
+            </div>
+          {/if}
+          {#if (hasLeading || shownChats.length) && rightWindows.length}<span class="dock-sep" aria-hidden="true"></span>{/if}
+      <div
+        bind:this={dockStrip}
+        class="dock-group workspace-dock-strip"
+        role="group"
+        aria-label="Open windows"
+        data-testid="workspace-dock-strip"
+      >
+        {#each overflow.visible as window (window.key)}{@render openItem(window)}{/each}
         {#if overflow.hidden.length}
           <Button
             variant={null}
@@ -1496,7 +1724,7 @@
             aria-label={`${overflow.hidden.length} more windows`}
             aria-haspopup="menu"
             tabindex={tabIndexOf('stack')}
-            onclick={(event) => openMenu('stack', event.currentTarget as HTMLElement)}
+            onclick={(event) => (menu?.key === 'stack' ? closeMenu() : openMenu('stack', event.currentTarget as HTMLElement))}
             onpointerenter={() => hoverItem('stack')}
             onkeydown={(event) => itemKeydown(event, 'stack')}
           >
@@ -1510,7 +1738,11 @@
           <span aria-hidden="true" class="workspace-dock-drop-indicator" data-insertion-index={drag?.insertionIndex} data-testid="workspace-dock-drop-indicator" style={dropIndicatorStyle()}></span>
         {/if}
       </div>
-      {#if launcher || rightWindows.length}<span class="dock-sep" aria-hidden="true"></span>{/if}
+          </div>
+          </HScrollFrame>
+        </div>
+      {/if}
+      {#if project || hasScroll}<span class="dock-sep" aria-hidden="true"></span>{/if}
       <Button
         variant={null}
         size={null}
@@ -1545,6 +1777,7 @@
           <span class="dock-face dock-plus-face"><Plus class="h-4 w-4" aria-hidden="true" /></span>
         </Button>
       {/if}
+      {/if}
 
       {#if label.mode === 'label' && label.key}
         <span
@@ -1567,7 +1800,7 @@
           <b class="dock-preview-title">{labelPreview.title}</b>
           <span class="dock-preview-meta">
             {#if labelPreview.agent}<AgentAvatar name={agentName(labelPreview.agent)} avatarUrl={labelPreview.agent.avatar_url ?? null} draggable={false} class="h-4 w-4 rounded-full" />{/if}
-            {[labelPreview.kindLabel, labelPreview.agent ? agentName(labelPreview.agent) : null, labelWindow.minimized ? 'minimized' : null, labelPreview.state.label !== 'No new activity' ? labelPreview.state.label : null].filter(Boolean).join(' · ')}
+            {tileMeta(labelWindow, labelPreview)}
           </span>
           {#if labelPreview.progress}
             <span class="dock-preview-progress" aria-hidden="true"><i style={`transform:scaleX(${labelPreview.progress.done / labelPreview.progress.total})`}></i></span>
@@ -1589,7 +1822,8 @@
   {#if menu}
   <div use:portal class="contents" data-blocking-overlay>
   <AnchoredPanel open={menu !== null} label={menu ? labelText(menu.key) : ''} width={220} onClose={closeMenu}
-    anchor={() => menu ? [menu.anchor.getBoundingClientRect()] : []} returnFocus={() => dockFocusTarget(menuInvoker)}>
+    anchor={() => menu ? [menu.anchor.getBoundingClientRect()] : []}
+    trigger={() => (menu?.key === 'stack' ? menu.anchor : null)} returnFocus={() => dockFocusTarget(menuInvoker)}>
     {#snippet header()}<p class="dock-menu-title">{menu ? labelText(menu.key) : ''}</p>{/snippet}
     <div role="menu" tabindex="-1" aria-label={menu ? labelText(menu.key) : ''} class="dock-menu" data-testid="workspace-dock-menu" onkeydown={menuKeys}>
       {#each menuEntries as entry (entry.id)}
@@ -1618,12 +1852,8 @@
     {@const kind = stackOpen}
     {@const noun = KIND_NOUN[kind]}
     {@const withSearch = stackSource.length >= STACK_SEARCH_FROM || stackQuery.trim() !== ''}
-    <div use:portal class="contents" data-blocking-overlay>
-    <AnchoredPanel open={true} label={`More ${noun}`} width={320} onClose={() => { stackOpen = null; }}
-      anchor={() => stackButton ? [stackButton.getBoundingClientRect()] : []}
-      initialFocus={withSearch ? "[data-testid='workspace-dock-more-search']" : "[data-testid='workspace-dock-more-panel'] button"}
-      returnFocus={() => dockFocusTarget(`more:${stackOpen ?? ''}`)}>
-      {#snippet header()}<p class="dock-menu-title">More {noun}</p>{/snippet}
+    {#if stackButton}
+    <DockFan anchor={stackButton} label={`More ${noun}`} testId="workspace-dock-more-fan" onClose={() => { stackOpen = null; dockFocusTarget(`more:${kind}`)?.focus({ preventScroll: true }); }}>
       <div class="dock-more-panel" data-testid="workspace-dock-more-panel" data-kind={stackOpen}>
         {#if withSearch}
           <label class="dock-more-search">
@@ -1632,9 +1862,9 @@
           </label>
         {/if}
         <ul class="dock-more-list">
-          {#each stackRows as row (row.key)}
+          {#each stackRows as row, index (row.key)}
             {@const pinned = pins.includes(row.key)}
-            <li class="dock-more-row" data-testid={`workspace-dock-more-row-${row.key}`} data-pinned={pinned ? 'true' : 'false'}>
+            <li class="dock-more-row" data-fan-item style={`--k:${Math.min(8, stackRows.length - 1 - index)}`} data-testid={`workspace-dock-more-row-${row.key}`} data-pinned={pinned ? 'true' : 'false'}>
               <Button variant={null} size={null} class="dock-more-open" onclick={() => { stackOpen = null; if (row.agent) activateAgent(row.agent); else if (row.app) activateApp(row.app); else if (row.project) activateProject(row.project); }}>
                 {#if row.agent}
                   <AgentAvatar name={row.name} avatarUrl={row.agent.agent.avatar_url ?? null} draggable={false} class="h-7 w-7 rounded-full" />
@@ -1660,8 +1890,8 @@
           {/each}
         </ul>
       </div>
-    </AnchoredPanel>
-    </div>
+    </DockFan>
+    {/if}
   {/if}
 {/if}
 
@@ -1674,8 +1904,45 @@
     box-shadow: var(--shadow-overlay);
   }
   .dock-group { display: flex; min-width: 0; align-items: center; gap: 8px; }
+  /* Desktop: tiles sit a macOS-Dock-like distance apart. The gap is wider than two badges' overhang (6 px each), so a count or avatar badge never touches its neighbour; a separator takes 2 px of margin on top of it. Keep in step with DOCK_GAP and DOCK_SEPARATOR in dashboard/dock.ts. */
+  .workspace-dock[data-variant='desktop'], .workspace-dock[data-variant='desktop'] .dock-group { gap: 14px; }
+  .workspace-dock[data-variant='desktop'] .dock-sep { margin: 0 2px; }
+  /* The phone's two renderings of the same tiles: the drawer's rows and the bar's slots. Tiles carry a label. */
+  .workspace-dock:not([data-variant='desktop']) { width: 100%; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
+  .workspace-dock[data-variant='rows'] { flex-direction: column; align-items: stretch; gap: 16px; }
+  .workspace-dock[data-variant='rows'] .dock-left { max-width: none; }
+  .dock-section-title { padding: 0 2px 2px; font-size: 12px; font-weight: 600; color: rgb(var(--color-secondary)); }
+  .dock-bar { display: flex; width: 100%; min-height: 52px; align-items: stretch; }
+  .dock-bar :global(.dock-bar-frame) { flex: 1; min-width: 0; }
+  .workspace-dock :global(.dock-new) { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; border-radius: 12px; font-size: 15px; font-weight: 600; background: rgb(var(--color-accent) / 0.14); color: rgb(var(--color-accent)); }
+  .workspace-dock :global(.dock-new:active) { background: rgb(var(--color-accent) / 0.24); }
+  /* The slots keep one width and the row scrolls; the bar's own touch-action leaves the sideways pan to it. */
+  .dock-bar-slots { display: flex; align-items: center; }
+  .dock-bar-slots > :global(*) { flex: none; }
+  .dock-bar-slots > :global(.workspace-dock-item), .dock-bar-slots > :global(.dock-it) { width: 64px; display: flex; justify-content: center; }
+  .dock-bar :global(.dock-end) { flex: none; width: 44px; min-height: 44px; display: grid; place-items: center; border-radius: 12px; color: rgb(var(--color-secondary)); }
+  .dock-bar :global(.dock-end:active) { color: rgb(var(--color-foreground)); }
+  /* Open, the chevrons point down: the same control closes what it opened. */
+  .dock-bar :global(.dock-all-chevrons) { transition: transform 280ms cubic-bezier(0.32, 0.72, 0, 1); }
+  .dock-bar :global(.dock-all[data-open='true'] .dock-all-chevrons) { transform: rotate(180deg); }
+  @media (prefers-reduced-motion: reduce) { .dock-bar :global(.dock-all-chevrons) { transition: none; } }
+  /* Every icon sits in the same height, so the labels under a round avatar and a square tile line up. */
+  .workspace-dock:not([data-variant='desktop']) .dock-face { min-height: 52px; }
+  /* The count badge hangs below its stack's faces: keep it clear of the label. */
+  .workspace-dock:not([data-variant='desktop']) .dock-pile { margin-bottom: 6px; }
+  .workspace-dock:not([data-variant='desktop']) :global(.dock-it) { width: auto; min-width: 64px; height: auto; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 4px 2px; }
+  .dock-bar-slots > .dock-bar-empty { width: auto; padding: 0 8px; font-size: 12px; color: rgb(var(--color-muted)); }
+  .workspace-dock[data-variant='bar'] :global(.dock-it) { min-width: 0; width: 64px; max-width: 100%; }
+  .workspace-dock[data-variant='rows'] :global(.dock-it) { width: 84px; min-width: 0; }
+  .workspace-dock:not([data-variant='desktop']) .workspace-dock-item :global(.dock-it) { touch-action: manipulation; }
+  .dock-cap { width: 100%; min-width: 0; max-width: 100%; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; line-height: 1.1; color: rgb(var(--color-muted)); }
+  .workspace-dock :global(.dock-it[data-current='true'] .dock-cap) { color: rgb(var(--color-accent)); font-weight: 600; }
   /* The padding keeps the hover lift and the open-window dots inside the scroller. */
-  .dock-left { max-width: 50vw; padding: 6px 0 8px; margin: -6px 0 -8px; }
+  .dock-left { padding: 6px 0 8px; margin: -6px 0 -8px; }
+  /* On the desktop the row is one scroller, so the badges and counts that hang past its tiles sit inside it and do not make it scroll. */
+  .workspace-dock[data-variant='desktop'] .dock-left { padding-inline: 6px; margin-inline: -6px; }
+  /* Nothing in the scrolling row shrinks: what does not fit scrolls, as one. */
+  .dock-left > :global(*) { flex: none; }
   .workspace-dock-strip { position: relative; }
   .workspace-dock-strip:empty { display: none; }
   .dock-sep { width: 1px; height: 36px; flex: none; margin: 0 4px; background: rgb(var(--color-foreground) / 0.16); }
@@ -1690,6 +1957,11 @@
   .dock-face { display: grid; place-items: center; transition: transform 120ms ease; }
   .workspace-dock :global(.dock-it:not(:disabled):hover .dock-face) { transform: translateY(-3px); }
   .workspace-dock-item[data-minimized='true'] .dock-face { opacity: 0.7; }
+  /* The bar's pinned chats carry a small pin at the top corner of the tile. */
+  .dock-pinned {
+    position: absolute; top: 2px; right: 8px; z-index: 1; display: grid; place-items: center; width: 16px; height: 16px;
+    border-radius: 50%; color: rgb(var(--color-secondary)); background: rgb(var(--color-chrome)); box-shadow: 0 0 0 1px rgb(var(--color-separator));
+  }
   .dock-ind {
     position: absolute; bottom: -8px; left: calc(50% - 2px); width: 4px; height: 4px; border-radius: 50%;
     background: rgb(var(--color-foreground) / 0.55);
@@ -1754,16 +2026,17 @@
   .dock-menu :global(.dock-menu-entry:hover:not(:disabled)), .dock-menu :global(.dock-menu-entry:focus-visible) { background: rgb(var(--color-surface-hover)); outline: none; box-shadow: none; }
   .dock-menu :global(.dock-menu-entry:disabled) { opacity: 0.45; cursor: not-allowed; }
   .dock-menu :global(.dock-menu-entry--danger) { color: rgb(var(--color-danger)); }
-  .dock-more-panel { display: flex; flex-direction: column; gap: 10px; }
+  /* A stack's fan: each item is its own pill rising out of the stack (DockFan animates them). */
+  .dock-more-panel { display: flex; flex-direction: column; gap: 4px; }
   .dock-more-search {
-    display: flex; height: 34px; align-items: center; gap: 8px; padding: 0 10px; border-radius: 10px;
-    background: rgb(var(--color-inset)); color: rgb(var(--color-muted));
+    display: flex; height: 36px; align-items: center; gap: 8px; padding: 0 12px; border-radius: 12px;
+    background: rgb(var(--color-elevated)); border: 1px solid rgb(var(--color-separator)); color: rgb(var(--color-muted));
   }
   .dock-more-search input { min-width: 0; flex: 1; background: transparent; color: rgb(var(--color-foreground)); font-size: 0.875rem; outline: none; }
-  .dock-more-list { display: flex; max-height: min(24rem, 60vh); flex-direction: column; overflow-y: auto; }
-  .dock-more-row { display: flex; align-items: center; gap: 4px; }
+  .dock-more-list { display: flex; flex-direction: column; gap: 4px; }
+  .dock-more-row { display: flex; min-height: 44px; align-items: center; gap: 4px; padding: 0 4px; border-radius: 10px; }
   .dock-more-row :global(.dock-more-open) {
-    display: flex; min-height: 40px; min-width: 0; flex: 1; justify-content: flex-start; align-items: center; gap: 10px; padding: 0 8px;
+    display: flex; min-height: 44px; min-width: 0; flex: 1; justify-content: flex-start; align-items: center; gap: 10px; padding: 0 8px;
     border-radius: 8px; font-size: 0.875rem; font-weight: 400;
   }
   .dock-more-row :global(.dock-more-pin) { display: grid; width: 32px; height: 32px; place-items: center; border-radius: 8px; color: rgb(var(--color-muted)); }

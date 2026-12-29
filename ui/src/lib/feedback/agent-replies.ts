@@ -39,7 +39,7 @@ export function commentReplyPresentation(items: TimelineItem[]) {
       ? call.arguments?.arguments as Record<string, unknown> | undefined : call.arguments;
     if (!key || !args || typeof args.comment_id !== 'string'
       || typeof args.reply !== 'string' || !args.reply.trim()) continue;
-    const answer = { callId: call.call_id, commentId: args.comment_id, body: args.reply, resolved: args.resolve === true };
+    const answer = { callId: call.call_id, commentId: args.comment_id, body: args.reply, resolved: args.resolve !== false };
     replies.set(key, [...(replies.get(key) ?? []), answer]);
   }
   return {

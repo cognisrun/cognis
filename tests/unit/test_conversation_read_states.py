@@ -4,7 +4,9 @@ import importlib
 import os
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -13,7 +15,9 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from cognis.api.websocket import WebSocketConnectionManager
 from cognis.bootstrap import run_schema_bootstrap
+from cognis.core.events import Event, EventType
 from cognis.store.conversation_reads import (
     list_conversation_read_markers,
     mark_shared_conversation_read,
@@ -155,3 +159,51 @@ async def test_read_marker_bootstrap_migration_parity_and_preservation(read_engi
         }
     async with read_engine.begin() as connection:
         await connection.run_sync(exercise)
+
+
+@pytest.mark.asyncio
+async def test_a_read_relayed_from_another_replica_reaches_only_that_reader(read_engine):
+    factory = await seed(read_engine)
+    message_at = datetime(2026, 1, 2, tzinfo=UTC)
+    async with factory() as session:
+        row = await get_conversation(session, "shared")
+        row.last_message_at = message_at
+        row.last_read_at = message_at - timedelta(days=1)
+        await mark_shared_conversation_read(
+            session, "shared", "reader@example.com", read_at=message_at + timedelta(minutes=1)
+        )
+        await session.commit()
+    signals = SimpleNamespace(owner_token_matches=lambda email, token: email == token)
+    manager = WebSocketConnectionManager(
+        SimpleNamespace(state=SimpleNamespace(session_factory=factory, cluster_signals=signals))
+    )
+    sent = {}
+    for email in ("author@example.com", "reader@example.com"):
+        sent[email] = AsyncMock()
+        manager._connections[email] = SimpleNamespace(send_json=sent[email])  # noqa: SLF001
+        manager._by_user[email].add(email)  # noqa: SLF001
+
+    async def relay(email: str) -> None:
+        await manager._handle_event(  # noqa: SLF001
+            Event(
+                type=EventType.CLUSTER_SCOPE_INVALIDATED,
+                data={
+                    "kind": "conversation_read_changed",
+                    "revision": "1",
+                    "scope": {"conversation_id": "shared", "owner_token": email},
+                },
+            )
+        )
+
+    await relay("reader@example.com")
+    sent["author@example.com"].assert_not_called()
+    payload = sent["reader@example.com"].await_args.args[0]
+    assert payload["type"] == "conversation_updated"
+    assert payload["conversation_id"] == "shared"
+    assert payload["has_unread"] is False
+    assert datetime.fromisoformat(payload["last_read_at"]) == message_at + timedelta(minutes=1)
+
+    # The author has not read the latest message; the reader's marker is not theirs.
+    await relay("author@example.com")
+    assert sent["author@example.com"].await_args.args[0]["has_unread"] is True
+    assert sent["reader@example.com"].await_count == 1

@@ -1124,12 +1124,18 @@ def validate_gate_action(action: str, *, step_names: list[str], gate_index: int)
 def _validate_workflow(workflow: Workflow) -> None:
     """Validate workflow definition: step references, input sources, and routing targets."""
     seen_names: set[str] = set()
+    seen_wait_keys: set[str] = set()
     step_names = [s.name for s in workflow.steps]
 
     for i, step in enumerate(workflow.steps):
         if step.name in seen_names:
             raise ValueError(f"Duplicate step name: {step.name!r}")
         seen_names.add(step.name)
+        if step.wait is not None:
+            # A resume names its wait by key: two steps with one key are ambiguous.
+            if step.wait.key in seen_wait_keys:
+                raise ValueError(f"Duplicate wait key: {step.wait.key!r}")
+            seen_wait_keys.add(step.wait.key)
         if step.type == "run" and has_template_syntax(step.prompt or ""):
             try:
                 WorkflowRenderer().validate_template(step.prompt)

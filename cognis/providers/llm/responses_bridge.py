@@ -2076,6 +2076,10 @@ def _extract_usage(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _normalize_response_format(response_format: Any) -> dict[str, Any] | None:
     if isinstance(response_format, dict):
+        schema = response_format.get("json_schema")
+        if response_format.get("type") == "json_schema" and isinstance(schema, dict):
+            # Chat Completions nests name, schema and strict; the Responses API takes them flat.
+            return {"type": "json_schema", **schema}
         return response_format
     if isinstance(response_format, str):
         normalized = response_format.strip().lower()

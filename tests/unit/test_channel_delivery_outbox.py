@@ -34,7 +34,12 @@ from cognis.models.channel import (
 )
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.direct_turns import DirectTurnStore
-from cognis.store.models import Base, ChannelAccountRow, DirectTurnRequestRow
+from cognis.store.models import (
+    Base,
+    ChannelAccountRow,
+    DirectTurnRequestRow,
+    FollowUpIntentRow,
+)
 from cognis.store.queries import (
     claim_channel_delivery_outbox,
     create_agent,
@@ -2080,6 +2085,72 @@ async def test_due_task_follow_up_sends_only_generic_grace_notice(tmp_path: Path
         assert "Raw task output" not in calls[0]["content"]
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_failure_grace_notice_waits_while_the_agent_is_on_it(tmp_path: Path) -> None:
+    # A failure's plain notice goes to the channel only once the agent could not
+    # get to it, not while its turn is still waiting to start.
+    engine, factory = await _database(tmp_path)
+    try:
+        conversation_id = await _matrix_follow_up(
+            factory, delivery_id="cdel-fail", source_type="task_result_follow_up"
+        )
+        async with factory() as session:
+            active_session = await create_session(
+                session,
+                conversation_id=conversation_id,
+                user_email="user@example.com",
+                agent_id="agent-follow-up",
+            )
+            await update_conversation_active_session(
+                session, conversation_id, active_session.session_id
+            )
+            row = await get_channel_delivery_outbox(session, "cdel-fail")
+            assert row is not None
+            row.session_id = active_session.session_id
+            row.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+            intent = FollowUpIntentRow(
+                intent_id="fui_fail",
+                conversation_id=conversation_id,
+                follow_up_id="task:task-fail:failed",
+                event_payload={
+                    "conversation_id": conversation_id,
+                    "delivery_id": "cdel-fail",
+                    "follow_up": {"follow_up_id": "task:task-fail:failed", "status": "failed"},
+                },
+                status="pending",
+                attempt_count=0,
+            )
+            session.add(intent)
+            await session.commit()
+
+        service = ChannelDeliveryService(
+            session_factory=factory, event_bus=EventBus(), channel_manager_ref=lambda: None
+        )
+        calls: list[dict[str, Any]] = []
+        service._send_to_route = AsyncMock(side_effect=_successful_route_sender(calls))  # type: ignore[method-assign]
+
+        await service.recover_pending_deliveries()
+        held = list(calls)
+        async with factory() as session:
+            row = await get_channel_delivery_outbox(session, "cdel-fail")
+            assert row is not None
+            held_until = row.next_attempt_at
+            stored = await session.get(FollowUpIntentRow, "fui_fail")
+            assert stored is not None
+            stored.status = "failed"
+            row.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+            await session.commit()
+        await service.recover_pending_deliveries()
+    finally:
+        await engine.dispose()
+
+    assert held == []
+    assert held_until.replace(tzinfo=UTC) > datetime.now(UTC)
+    assert [call["content"] for call in calls] == [
+        "Agent work finished. Open the conversation for details."
+    ]
 
 
 @pytest.mark.asyncio

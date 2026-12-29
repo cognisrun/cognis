@@ -1,5 +1,6 @@
 @import './lib/markdown.css';
 @import './lib/theme/tokens.css';
+@import './lib/theme/button-tokens.css';
 @import './lib/theme/document-toc.css';
 
 :root {

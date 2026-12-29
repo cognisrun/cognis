@@ -10,6 +10,8 @@ import { FOLLOWUP_ID, FOLLOWUP_ISSUES, PROJECT_ID, TEAM_ID, storeFixtures } from
 export const packages = JSON.parse(readFileSync(new URL('./fixtures/packages-api.json', import.meta.url), 'utf8'));
 const mediaRoot = new URL('../../cognis/system_skills/journal/media/', import.meta.url);
 const recorded = JSON.parse(readFileSync(new URL('./fixtures/store-api.json', import.meta.url), 'utf8'));
+/** The bundled Journal release the recording was made with. */
+export const JOURNAL_VERSION: string = recorded.product.installed_version;
 const showcaseRoot = new URL('./fixtures/store-showcase/', import.meta.url);
 const { CAR_ID, showcase, showcaseProduct, PACKAGE_ID, household, productOf, storeCatalog, officialCatalog, unreachableCatalog, officialProduct, followupDetail, followupSummary, personalSummary, teamSummary, teamDetail, notesApp, notesWithGrownUpdate } = storeFixtures({ recorded, configuration: packages.configuration });
 

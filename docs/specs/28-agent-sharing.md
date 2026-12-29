@@ -306,6 +306,85 @@ Secrets are `(user_email, name, scope, agent_id)` today.
   `user_email = caller`. The grantee must have the relevant secrets
   in their own store. The UI warns about this at share time.
 
+Credentials follow the same rule: the executor owner of the turn
+(`executor_owner_email` from executor scope resolution) is the
+credential owner. `$credential` refs, skill program tool credentials,
+`list_credentials` and saved browser auth state all use the credential
+owner's store, always limited by the agent's
+`permissions.allowed_credentials`, which only the agent owner changes.
+
+- Under `owner_executor` a grantee uses the owner's credentials and never
+  their own; `request_credential` does not prompt the grantee and returns
+  `owner_must_provide`, and saved browser auth state is not written.
+- Under `grantee_executor` the grantee's own credentials are used.
+  `request_credential` stores the grantee's value but never changes the
+  allowlist; the result says whether the credential is usable, judged by
+  the resolver's own rule (allowlist, agent scope, status, expiry), or
+  why not (for example `not_allowed_by_agent_owner`).
+- Without a resolved executor owner only the agent owner's own turn uses
+  their store; a shared agent then has no credential owner and every
+  credential use fails closed (`credential_owner_unavailable`).
+- The credential owner is taken from a fresh executor-eligibility
+  observation at every credential use: before each dispatch or
+  redispatch of a call that resolves `$credential` refs or saves browser
+  auth state, and at `list_credentials` and `request_credential`. A
+  redispatch goes only to an executor that observation still allows. When
+  the observation fails, the call fails closed (`credential_owner_unavailable`).
+- Deleting a credential removes its ID, in the same transaction, from every
+  allowlist its owner controls: their agents and their overrides of shipped
+  system agents. Other owners' allowlists name IDs in their own stores and
+  stay. A grant is written only while its credential exists (both take the
+  credential row lock first), so a grant arriving after a deletion is
+  dropped; the REST write with `agent_id`, approval and operator links store
+  and grant in one transaction. Upgrading to migration 233 (or the matching
+  bootstrap step) once removes allowlist entries whose ID no store holds; an
+  owner may still allow an ID before its credential is stored. Accepted
+  limits:
+  - a turn that is already running keeps its agent snapshot, so a
+    credential deleted and recreated under the same ID during that turn is
+    usable until the turn ends;
+  - `request_credential` stores and then grants in two transactions, so if
+    the same user deletes and recreates that ID in between, the grant
+    attaches to the new credential;
+  - a credential deleted through a replica still on an older version keeps
+    its grants, and once the one-time cleanup has run nothing removes them
+    later. Operators who need complete cleanup avoid credential deletes
+    until every replica runs the new version.
+- `change_credential` changes only the acting user's own store, for IDs the
+  agent is granted, and only while that user is the turn's credential owner:
+  a grantee on the owner's executor gets `owner_must_provide`.
+- A non-allowlisted ID is refused before the store is read, with the same
+  result whether or not the row exists. The only exception is the answer
+  to an auth challenge the acting user resolved, read from their own store.
+- The auth-challenge namespace is reserved: ordinary credential writes
+  (REST, `request_credential`, browser auth state) reject IDs starting with
+  `challenge_` and the metadata keys `ephemeral` and `notification_id`; only
+  the challenge resolution writes them.
+- Browser auth state values (cookies, localStorage) are masked in tool
+  output like other credential values, so values shorter than the masker's
+  minimum length (4 characters) are not masked; this is an accepted
+  residual risk. So is a `challenge_*` row written by an ordinary write
+  before the namespace was reserved: it still resolves through the
+  challenge path for its resolved notification, and removing it would need
+  a data migration.
+- A call that resolves `$credential` refs or saves browser auth state is
+  only those the router resolves (executor-routed calls, in `value_ref`,
+  `browser_eval` args, `auth_state_ref` and `env`); a `$credential:`
+  string anywhere else is plain text. Such a call goes only to an executor
+  that is usable in the freshly refreshed scope, on the first dispatch and
+  on a reconnect redispatch (`credential_executor_not_allowed` otherwise).
+  Without assigned executors only the agent owner's own turn may send one.
+- A task dispatch records the credential owner it was sent under. Browser
+  auth state recovered from that dispatch is saved only when that recorded
+  owner is still the current one (`credential_owner_changed`,
+  `credential_owner_unrecorded` otherwise).
+- Credential failures return fixed codes and texts; provider messages are
+  only logged by class.
+
+MCP bearer bindings keep their own rule (server owner, which must also be
+the executor owner). MCP OAuth tokens still follow the acting user, not the
+credential owner; moving them to this rule is a follow-up.
+
 ### Secondary agents
 
 System secondaries (`system:*`) remain universally available. Any

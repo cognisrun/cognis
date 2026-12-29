@@ -30,13 +30,21 @@ from cognis.core.executor_policy import (
 )
 from cognis.core.executor_token_locks import executor_token_lock
 from cognis.core.management_access import ManagementActor, check_updated_at
+from cognis.core.mcp_reference_access import (
+    JudgedServers,
+    MCPReferenceError,
+    require_agent_assignment_access,
+    require_judged_servers,
+)
 from cognis.logging import get_logger
+from cognis.models.credential import EXECUTOR_TOKEN_PURPOSE
 from cognis.models.executor_inference import (
     executor_local_inference_config_status,
     resolve_executor_local_inference_config,
 )
 from cognis.models.executor_resources import normalize_executor_resource_snapshot
 from cognis.models.runtime_capabilities import normalize_runtime_capability_report
+from cognis.models.tool import MCP_SERVER_IDS_KEY
 from cognis.ownership import SYSTEM_USER_EMAIL, is_shared_owner_email
 from cognis.store.local_models import lock_local_model_dispatch_guard
 from cognis.store.models import Agent, CredentialRow, ExecutorRow
@@ -197,12 +205,46 @@ async def get_executor_route(
     return _executor_to_response(row)
 
 
+async def _authorize_mcp_assignment(
+    deps: ExecutorManagementDependencies,
+    owner_email: str,
+    *,
+    config: dict[str, Any] | None,
+    current: dict[str, Any] | None,
+    caller_agent_id: str | None,
+) -> JudgedServers:
+    """An agent may assign only MCP servers whose stored values it may use; see that module."""
+
+    if caller_agent_id is None:
+        return {}
+    assigned = (current or {}).get(MCP_SERVER_IDS_KEY) or []
+    requested = (config or {}).get(MCP_SERVER_IDS_KEY) or []
+    try:
+        return await require_agent_assignment_access(
+            session_factory=deps.session_factory,
+            credentials=deps.credentials,
+            owner_email=owner_email,
+            agent_id=caller_agent_id,
+            server_ids=[str(item) for item in requested if item not in assigned],
+        )
+    except MCPReferenceError as exc:
+        raise api_exception(403, exc.code, exc.message) from None
+
+
+async def _require_judged_servers(session: Any, judged: JudgedServers) -> None:
+    try:
+        await require_judged_servers(session, judged)
+    except MCPReferenceError as exc:
+        raise api_exception(409, exc.code, exc.message) from None
+
+
 async def create_executor_route(
     deps: ExecutorManagementDependencies,
     actor: ManagementActor,
     body: ExecutorCreateRequest,
     *,
     preview: bool = False,
+    caller_agent_id: str | None = None,
 ) -> ExecutorConfigResponse:
     actor.require_mutation()
     try:
@@ -215,8 +257,12 @@ async def create_executor_route(
         ensure_executor_type_allowed(body.executor_type, policy)
     except ValueError as exc:
         raise api_exception(400, "validation_error", str(exc)) from exc
+    judged = await _authorize_mcp_assignment(
+        deps, actor.email, config=body.config, current=None, caller_agent_id=caller_agent_id
+    )
     async with deps.session_factory() as session:
         await lock_local_model_dispatch_guard(session)
+        await _require_judged_servers(session, judged)
         executor_owner = _resolve_executor_owner(actor, body.shared)
         try:
             await validate_executor_mcp_scope(
@@ -365,7 +411,7 @@ async def provision_executor_token(
                     label=f"Executor provisioning: {executor_id}",
                     payload={"token": token},
                     metadata={
-                        "purpose": "executor_provisioning",
+                        "purpose": EXECUTOR_TOKEN_PURPOSE,
                         "executor_id": executor_id,
                         "executor_token_version": int(version),
                         "operation_id": operation_id,
@@ -389,7 +435,7 @@ async def provision_executor_token(
             else:
                 meta = credential.metadata_json or {}
                 if (
-                    meta.get("purpose") != "executor_provisioning"
+                    meta.get("purpose") != EXECUTOR_TOKEN_PURPOSE
                     or meta.get("executor_id") != executor_id
                     or meta.get("operation_id") != operation_id
                     or credential.agent_id != agent_id
@@ -433,6 +479,7 @@ async def update_executor_route(
     *,
     expected_updated_at: str | None = None,
     preview: bool = False,
+    caller_agent_id: str | None = None,
 ) -> ExecutorConfigResponse:
     updates = body.model_dump(exclude_none=True)
     expected_config_version = updates.pop("expected_config_version", None)
@@ -442,9 +489,27 @@ async def update_executor_route(
     if not updates:
         raise api_exception(400, "validation_error", "No fields to update")
     policy = await load_executor_policy(deps.session_factory)
+    judged: JudgedServers = {}
+    if caller_agent_id is not None and "config" in updates:
+        async with deps.session_factory() as session:
+            stored = await get_executor_row(
+                session,
+                executor_id,
+                owner_email=actor.email,
+                include_shared=True,
+                defer_observed_tools=True,
+            )
+        judged = await _authorize_mcp_assignment(
+            deps,
+            actor.email,
+            config=updates["config"],
+            current=stored.config if stored is not None else None,
+            caller_agent_id=caller_agent_id,
+        )
     fence_connection = False
     async with deps.session_factory() as session:
         await lock_local_model_dispatch_guard(session)
+        await _require_judged_servers(session, judged)
         existing = await get_executor_row(
             session, executor_id, owner_email=actor.email, include_shared=True, for_update=True
         )

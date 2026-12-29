@@ -21,11 +21,11 @@ describe('RichDeliverable evidence interactions', () => {
 
     expect(screen.getByRole('dialog', { name: /Source Renderer-owned interactivity notes/i })).toBeTruthy();
     expect(screen.getAllByText(/Interactions are declarative/).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByRole('link', { name: 'Open source' })).toHaveAttribute('href', 'https://cognis.local/docs/rich-renderer');
+    expect(screen.getByRole('link', { name: /^Open source/ })).toHaveAttribute('href', 'https://cognis.local/docs/rich-renderer');
 
     await fireEvent.click(screen.getByRole('button', { name: /Citation 2: Unsafe source should not link/i }));
     const unsafePopover = screen.getByRole('dialog', { name: /Source Unsafe source should not link/i });
-    expect(within(unsafePopover).queryByRole('link', { name: 'Open source' })).toBeNull();
+    expect(within(unsafePopover).queryByRole('link', { name: /^Open source/ })).toBeNull();
   });
 
   it('renders evidence claims with confidence, snippets, caveats, and contradictions', async () => {
@@ -179,6 +179,6 @@ describe('RichDeliverable evidence interactions', () => {
     });
 
     expect(screen.getByRole('button', { name: 'Citation 1: Manufacturer specification' })).toBeTruthy();
-    expect(screen.getByRole('link', { name: 'Manufacturer specification' })).toHaveAttribute('href', 'https://example.test/spec');
+    expect(screen.getByRole('link', { name: /^Manufacturer specification/ })).toHaveAttribute('href', 'https://example.test/spec');
   });
 });

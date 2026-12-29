@@ -1,5 +1,6 @@
 <script lang="ts">
-  import BottomTabBar from '$lib/components/BottomTabBar.svelte';
+  import PhoneDockBar from '$lib/components/PhoneDockBar.svelte';
+  import { publishEmptyPhoneDock } from './phone-dock-fixture';
   import ResourceReader from '$lib/components/library/ResourceReader.svelte';
   import ConversationInfoDrawer from '$lib/components/ConversationInfoDrawer.svelte';
   import WorkView from '$lib/components/work/WorkView.svelte';
@@ -12,6 +13,7 @@
   import { context, scope, projection } from '$lib/components/work/work-event-feedback.fixture';
   import type { ConversationInfoPresentation } from '$lib/stores/conversationInfo.svelte';
   let { mode, shell = true }: { mode: string; shell?: boolean } = $props();
+  $effect(() => { if (shell) publishEmptyPhoneDock(); });
   let presentation = $state<ConversationInfoPresentation>('pinned');
   const item: LibraryItem = {
     id: 'art_87d6238b098f4798919dc4b299894379', kind: 'artifact', title: 'release-review.txt',
@@ -54,6 +56,6 @@
     <main use:adaptiveBottomInset={{ disabled: !shell }} class="min-h-0 flex-1 overflow-y-auto p-3">
       <div class="flex h-full min-h-0 flex-col"><ResourceReader {item} /></div>
     </main>
-    {#if shell}<BottomTabBar />{/if}
+    {#if shell}<PhoneDockBar />{/if}
   {/if}
 </div>

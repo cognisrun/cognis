@@ -121,6 +121,11 @@
      },
      "status": "fresh"
     },
+    "$.pages[1].blocks[10]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    },
     "$.pages[1].blocks[1]": {
      "error": null,
      "fields": {
@@ -297,6 +302,20 @@
       ]
      },
      "status": "fresh"
+    },
+    "$.pages[1].blocks[8]": {
+     "error": null,
+     "fields": {
+      "copy_text": "Ann: Open\nO'Brien: Closed\nDana: Open\nAnna: Open"
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[9]": {
+     "error": null,
+     "fields": {
+      "copy_text": null
+     },
+     "status": "fresh"
     }
    },
    "default_params": {
@@ -453,6 +472,11 @@
      },
      "status": "fresh"
     },
+    "$.pages[1].blocks[10]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    },
     "$.pages[1].blocks[1]": {
      "error": null,
      "fields": {
@@ -583,6 +607,20 @@
         "tone": "positive"
        }
       ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[8]": {
+     "error": null,
+     "fields": {
+      "copy_text": "Ann: Open\nO'Brien: Closed\nDana: Open\nAnna: Open"
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[9]": {
+     "error": null,
+     "fields": {
+      "copy_text": null
      },
      "status": "fresh"
     }
@@ -764,6 +802,11 @@
      },
      "status": "fresh"
     },
+    "$.pages[1].blocks[10]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    },
     "$.pages[1].blocks[1]": {
      "error": null,
      "fields": {
@@ -935,6 +978,20 @@
       ]
      },
      "status": "fresh"
+    },
+    "$.pages[1].blocks[8]": {
+     "error": null,
+     "fields": {
+      "copy_text": "Ann: Open\nO'Brien: Closed\nDana: Open\nAnna: Open"
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[9]": {
+     "error": null,
+     "fields": {
+      "copy_text": null
+     },
+     "status": "fresh"
     }
    },
    "default_params": {
@@ -1078,6 +1135,11 @@
      },
      "status": "fresh"
     },
+    "$.pages[1].blocks[10]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    },
     "$.pages[1].blocks[1]": {
      "error": "no_data_for_selection",
      "fields": {},
@@ -1173,6 +1235,20 @@
         "tone": "positive"
        }
       ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[8]": {
+     "error": null,
+     "fields": {
+      "copy_text": "Ben: Closed"
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[9]": {
+     "error": null,
+     "fields": {
+      "copy_text": null
      },
      "status": "fresh"
     }
@@ -1355,6 +1431,11 @@
      },
      "status": "fresh"
     },
+    "$.pages[1].blocks[10]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    },
     "$.pages[1].blocks[1]": {
      "error": null,
      "fields": {
@@ -1477,6 +1558,20 @@
         "tone": "positive"
        }
       ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[8]": {
+     "error": null,
+     "fields": {
+      "copy_text": "Ann: Open\nO'Brien: Closed\nDana: Open\nAnna: Open"
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[9]": {
+     "error": null,
+     "fields": {
+      "copy_text": "O'Brien"
      },
      "status": "fresh"
     }
@@ -1661,6 +1756,11 @@
      },
      "status": "fresh"
     },
+    "$.pages[1].blocks[10]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    },
     "$.pages[1].blocks[1]": {
      "error": null,
      "fields": {
@@ -1835,6 +1935,20 @@
         "tone": "positive"
        }
       ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[8]": {
+     "error": null,
+     "fields": {
+      "copy_text": "Ann: Open\nO'Brien: Closed\nDana: Open\nAnna: Open"
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[9]": {
+     "error": null,
+     "fields": {
+      "copy_text": null
      },
      "status": "fresh"
     }
@@ -2011,6 +2125,11 @@
      },
      "status": "fresh"
     },
+    "$.pages[1].blocks[10]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    },
     "$.pages[1].blocks[1]": {
      "error": null,
      "fields": {
@@ -2185,6 +2304,20 @@
         "tone": "positive"
        }
       ]
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[8]": {
+     "error": null,
+     "fields": {
+      "copy_text": "Ann: Open\nO'Brien: Closed\nDana: Open\nAnna: Open"
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[9]": {
+     "error": null,
+     "fields": {
+      "copy_text": null
      },
      "status": "fresh"
     }
@@ -2361,6 +2494,11 @@
      },
      "status": "fresh"
     },
+    "$.pages[1].blocks[10]": {
+     "error": "binding_failed",
+     "fields": {},
+     "status": "failed"
+    },
     "$.pages[1].blocks[1]": {
      "error": null,
      "fields": {
@@ -2537,6 +2675,20 @@
       ]
      },
      "status": "fresh"
+    },
+    "$.pages[1].blocks[8]": {
+     "error": null,
+     "fields": {
+      "copy_text": "Ann: Open\nO'Brien: Closed\nDana: Open\nAnna: Open"
+     },
+     "status": "fresh"
+    },
+    "$.pages[1].blocks[9]": {
+     "error": null,
+     "fields": {
+      "copy_text": null
+     },
+     "status": "fresh"
     }
    },
    "default_params": {
@@ -2627,6 +2779,11 @@
      "fields": {},
      "status": "failed"
     },
+    "$.pages[1].blocks[10]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    },
     "$.pages[1].blocks[1]": {
      "error": "invalid_parameters",
      "fields": {},
@@ -2658,6 +2815,16 @@
      "status": "failed"
     },
     "$.pages[1].blocks[7]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[8]": {
+     "error": "invalid_parameters",
+     "fields": {},
+     "status": "failed"
+    },
+    "$.pages[1].blocks[9]": {
      "error": "invalid_parameters",
      "fields": {},
      "status": "failed"
@@ -2799,6 +2966,13 @@
      "series": []
     }
    },
+   "$.pages[1].blocks[10]": {
+    "binds": [],
+    "depends": [],
+    "queries": {
+     "copy_text": []
+    }
+   },
    "$.pages[1].blocks[1]": {
     "binds": [],
     "depends": [
@@ -2867,6 +3041,28 @@
       "search"
      ]
     }
+   },
+   "$.pages[1].blocks[8]": {
+    "binds": [],
+    "depends": [
+     "archived"
+    ],
+    "queries": {
+     "copy_text": [
+      "archived"
+     ]
+    }
+   },
+   "$.pages[1].blocks[9]": {
+    "binds": [],
+    "depends": [
+     "search"
+    ],
+    "queries": {
+     "copy_text": [
+      "search"
+     ]
+    }
    }
   },
   "pages": {
@@ -2877,7 +3073,10 @@
     "$.pages[1].blocks[4]",
     "$.pages[1].blocks[5]",
     "$.pages[1].blocks[6]",
-    "$.pages[1].blocks[7]"
+    "$.pages[1].blocks[7]",
+    "$.pages[1].blocks[8]",
+    "$.pages[1].blocks[9]",
+    "$.pages[1].blocks[10]"
    ],
    "overview": [
     "$.pages[0].blocks[1].blocks[0]",

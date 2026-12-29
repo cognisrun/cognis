@@ -78,9 +78,11 @@ DESCRIBE_TOOL_TOOL = ToolDefinition(
         "calling an unfamiliar tool or a complex mutation to inspect authoritative operations, "
         "mutation kind, omitted/null/array/concurrency semantics, dynamic options, examples, side "
         "effects, and schema version/hash. Accepts callable names and stable tool IDs returned by "
-        "search_tools. For a multi-operation tool, pass the exact operation name from search_tools "
-        "to avoid loading the full schema union. Omit operation for single-operation tools "
+        "search_tools. For a multi-operation tool, pass the exact operation name from search_tools. "
+        "Omit operation for single-operation tools "
         "(including browser tools); do not infer an operation from a tool name. "
+        "A large schema comes back as an outline: open only the parts you need by passing their "
+        "$ref pointers in refs. "
         "It never reveals tools outside the caller's "
         "effective authorization scope."
     ),
@@ -98,6 +100,17 @@ DESCRIBE_TOOL_TOOL = ToolDefinition(
                 "description": (
                     "Optional exact case-sensitive operation name. Use this for multi-operation "
                     "tools to return only that operation's authoritative schema."
+                ),
+            },
+            "refs": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "minItems": 1,
+                "maxItems": 20,
+                "description": (
+                    "Optional $ref pointers from an earlier description of the same tool and "
+                    "operation, for example '#/definitions/block/allOf/3/then'. Returns those "
+                    "parts instead of the outline."
                 ),
             },
         },

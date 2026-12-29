@@ -9,10 +9,12 @@ from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
 
 from cognis import json_codec as json
 from cognis.models.local_models import OllamaRuntimeCapability
+from cognis.value_refs import parse_value_reference
 
 
 class Permission(StrEnum):
@@ -746,9 +748,8 @@ class MCPAuthConfig(BaseModel):
     """MCP auth mode configuration."""
 
     type: Literal["none", "static_headers", "oauth2", "credential_bearer"] = "none"
-    credential_ref: str | None = Field(
-        default=None, pattern=r"^\$credential:[A-Za-z0-9_-]+\.token$"
-    )
+    # ``$credential:<id>.<field>``: any text field, so a linked vault item works too.
+    credential_ref: str | None = Field(default=None, pattern=r"^\$credential:[^.]+\..+$")
     credential_agent_id: str | None = Field(default=None, min_length=1)
     issuer: str | None = None
     authorization_server: str | None = None
@@ -773,6 +774,8 @@ class MCPAuthConfig(BaseModel):
                 raise ValueError(
                     "Credential bearer auth requires credential_ref and credential_agent_id"
                 )
+            # The pattern fixes the shape; the shared grammar rejects bad IDs and one-time codes.
+            parse_value_reference(self.credential_ref)
         elif self.credential_ref is not None or self.credential_agent_id is not None:
             raise ValueError("Credential binding fields require credential_bearer auth")
         return self
@@ -819,6 +822,10 @@ class MCPServerConfig(BaseModel):
     auth_config: MCPAuthConfig | None = Field(default_factory=MCPAuthConfig)
     timeout_seconds: int = 30
     connect_timeout_seconds: int = 15
+    # The controller runs the tool calls itself (OAuth, with the caller's own token); the
+    # executor only discovers the tools and must not offer what it alone can do. Set
+    # while the runtime is configured, so agents do not see it in a schema.
+    called_by_controller: SkipJsonSchema[bool] = False
 
     @model_validator(mode="after")
     def _validate_transport_fields(self) -> MCPServerConfig:
@@ -902,6 +909,14 @@ MCP_SERVER_IDS_KEY = "mcp_server_ids"
 MCP_CREDENTIAL_BINDING_PROTOCOL = "credential-bearer-v1"
 # Executors that answer ``shell.background_stop`` advertise this at executor.ready.
 BACKGROUND_SHELL_STOP_PROTOCOL = "shell-background-stop-v1"
+# Executors that answer ``executor.mcp.replace_server`` advertise this at executor.ready: they
+# start, restart or stop one MCP server without a full configure and never run a stdio server
+# beside its own replacement.
+MCP_SERVER_REPLACE_PROTOCOL = "mcp-server-replace-v1"
+# Executors that mask the credential values the controller resolved for a call
+# out of their streamed output, background jobs, results and receipts advertise
+# this at executor.ready.
+CREDENTIAL_MASKING_PROTOCOL = "credential-masking-v1"
 
 
 class ExecutorCapabilities(BaseModel):
@@ -918,6 +933,10 @@ class ExecutorCapabilities(BaseModel):
     program_environments: bool = False
     # Owner stop of background shells; negotiated with ``BACKGROUND_SHELL_STOP_PROTOCOL``.
     background_shell_stop: bool = False
+    # Replaces one MCP server in place; negotiated with ``MCP_SERVER_REPLACE_PROTOCOL``.
+    mcp_server_replace: bool = False
+    # Masks resolved credential values at the source; ``CREDENTIAL_MASKING_PROTOCOL``.
+    credential_masking: bool = False
     # Returns timed segments, accepts measured audio duration and reports
     # non-delivery evidence for transcription; ``STT_SEGMENTS_PROTOCOL``.
     stt_segments_v1: bool = False

@@ -14,9 +14,10 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from prometheus_client import Counter, Gauge, Histogram
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from cognis.core import work_slots
 from cognis.core.agent_loop import PauseResolution
 from cognis.core.events import Event, EventBus, EventType
 from cognis.core.feedback.admission import FeedbackTaskAdmission
@@ -40,15 +41,24 @@ from cognis.core.workflow_engine import (
 )
 from cognis.core.workflow_registry import WorkflowRegistry
 from cognis.core.workflow_step_scope import AGENT_COMPOSED, OWNER_DELEGATED
+from cognis.core.workflow_waits import (
+    WATCH_PAUSE_TYPE,
+    WaitEvidence,
+    WaitOutcome,
+    WaitResumeResult,
+    resolve_wait,
+)
 from cognis.logging import get_logger
 from cognis.models.session import next_event_page_after_seq
 from cognis.models.task import (
     TaskDelivery,
     TaskModel,
     TaskStatus,
+    WorkAuthorization,
     WorkExternal,
     WorkOrigin,
     task_input_result_data,
+    work_authorization_of,
     work_external_of,
     work_origin_of,
 )
@@ -252,6 +262,10 @@ class TaskQueue:
         self._wake_event.set()
         await publish_queue_wakeup(self._event_bus, self.cluster_signals)
 
+    async def wake(self) -> None:
+        """Wake claimers on every replica after an outside owner readied tasks."""
+        await self._wake_workers()
+
     def set_turn_scheduler(self, turn_scheduler: Any) -> None:
         """Attach the durable turn controller after application wiring completes."""
 
@@ -392,6 +406,8 @@ class TaskQueue:
         creation_participant: TaskCreationParticipant | None = None,
         origin: WorkOrigin | None = None,
         external: WorkExternal | None = None,
+        work_authorization: WorkAuthorization | None = None,
+        work_slot: tuple[str, int] | None = None,
     ) -> TaskModel:
         """Submit a task for execution.
 
@@ -399,7 +415,11 @@ class TaskQueue:
         ``vars`` are the workflow template's ``vars.*``; they live in the task's
         ``result_data`` and survive retries and reruns. ``origin`` must come from
         the creating execution (docs/specs/work-items.md), never from a caller.
+        ``work_slot`` is ``(slot key, max_parallel)`` for board work: the task is
+        then admitted only through ``core/work_slots.py``.
         """
+        if work_slot is not None and status != "queued":
+            raise ValueError("Slotted work must be submitted as queued")
         if status not in {"draft", "queued", "ready"}:
             raise ValueError("Task create status must be draft, queued, or ready")
         if not self._accepting:
@@ -489,6 +509,10 @@ class TaskQueue:
                 row.external_key = external.key
                 row.external_url = external.url
                 row.external_title = external.title
+            if work_authorization is not None:
+                row.work_authorization = work_authorization.model_dump(mode="json")
+            if work_slot is not None:
+                row.work_slot, row.work_slot_limit = work_slot
             if creation_participant is not None:
                 await creation_participant(db_session, row)
             await db_session.commit()
@@ -691,6 +715,33 @@ class TaskQueue:
             control.set()
         return task.model_copy(update={"status": TaskStatus.PAUSED})
 
+    async def resume_wait(
+        self,
+        task_id: str,
+        *,
+        key: str,
+        generation: int,
+        outcome: WaitOutcome,
+        evidence: list[WaitEvidence] | None = None,
+        resolved_by: str,
+    ) -> WaitResumeResult:
+        """Settle a waiting step once and hand the task back to the queue.
+
+        Authority is the caller's (route or tool) check. Raises ``WaitResumeError``.
+        """
+        result = await resolve_wait(
+            self._session_factory,
+            task_id=task_id,
+            key=key,
+            generation=generation,
+            outcome=outcome,
+            evidence=evidence,
+            resolved_by=resolved_by,
+        )
+        if result.resumed:
+            await self._wake_workers()
+        return result
+
     async def resume_task(
         self,
         task_id: str,
@@ -716,6 +767,10 @@ class TaskQueue:
                     raise ValueError("Task not found")
                 if task_row.status != "paused":
                     raise ValueError("Only paused tasks can be resumed")
+                if (task_row.workflow_state or {}).get("pending_pause_type") == WATCH_PAUSE_TYPE:
+                    raise ValueError(
+                        "Task waits for a watched condition; resume that wait with its key"
+                    )
                 task = _row_to_task_model(task_row)
 
             if not await self._has_capacity(agent_id=task.agent_id):
@@ -1408,6 +1463,16 @@ class TaskQueue:
             for dep_id in dependent_ids:
                 unmet = await get_unmet_dependencies(db_session, dep_id)
                 if not unmet:
+                    slot = await db_session.scalar(
+                        select(Task.work_slot).where(Task.task_id == dep_id)
+                    )
+                    if slot is not None:
+                        # Slotted board work becomes ready only through its slot.
+                        admitted = await work_slots.admit(db_session, str(slot))
+                        transitioned.extend(admitted)
+                        for _ in admitted:
+                            TASKS_TOTAL.labels(status="ready").inc()
+                        continue
                     # All dependencies met — transition to ready
                     ok = await update_task_status(db_session, dep_id, "ready")
                     if ok:
@@ -1541,6 +1606,9 @@ class TaskQueue:
         if running is None:
             return "safe_before_tool_dispatch", {}
         runtime_info = dict(running.runtime_info) if isinstance(running.runtime_info, dict) else {}
+        if running.step_type == "wait":
+            # A wait dispatches nothing; re-entry continues from its recorded wait.
+            return "safe_before_tool_dispatch", {"step_run_id": running.step_run_id}
         if runtime_info.get("deterministic_step") is True:
             substate = runtime_info.get("deterministic_substate")
             details = {
@@ -1668,6 +1736,9 @@ class TaskQueue:
             payload = task.workflow_state.pending_pause_payload or {}
             pause_id = str(payload.get("pause_id", f"recovered_{task.task_id}"))
 
+            if pause_type == WATCH_PAUSE_TYPE:
+                # Durable without a waiter: its resolution or timeout readies the task.
+                continue
             if pause_type == "gate":
                 await self._launch_recovered_paused_task(task)
             elif pause_type == "step_input":
@@ -2087,6 +2158,7 @@ class TaskQueue:
             finally:
                 reset_task_execution_fence(fence_token)
                 await fence.close()
+                await self._release_work_slot(task.task_id)
                 await self._wake_workers()
                 self._active_runs.pop(task.task_id, None)
                 self._run_controls.pop(task.task_id, None)
@@ -2149,8 +2221,38 @@ class TaskQueue:
         # acquired with the task claim in TaskExecutionStore.
         return True
 
+    async def _release_work_slot(self, task_id: str) -> None:
+        """After a slotted run ends (paused or terminal), admit the slot's next work.
+
+        Failure is logged, not raised: the slot reconciler admits it on its next pass.
+        """
+        try:
+            slot = await work_slots.slot_of(self._session_factory, task_id)
+            admitted = (
+                await work_slots.admit_slot(self._session_factory, slot) if slot is not None else []
+            )
+            for _ in admitted:
+                TASKS_TOTAL.labels(status="ready").inc()
+        except Exception:
+            logger.warning(
+                "work slots: admission after run failed",
+                extra={"extra_data": {"task_id": task_id}},
+                exc_info=True,
+            )
+
     async def _try_transition_to_ready(self, task_id: str) -> bool:
         """Try to transition a queued task to ready if all deps are met."""
+        slot = await work_slots.slot_of(self._session_factory, task_id)
+        if slot is not None:
+            # Slotted board work becomes ready only through its slot (core/work_slots.py).
+            async with self._session_factory() as db_session:
+                admitted = await work_slots.admit(db_session, slot)
+                await db_session.commit()
+            for _ in admitted:
+                TASKS_TOTAL.labels(status="ready").inc()
+            if admitted:
+                await self._wake_workers()
+            return task_id in admitted
         async with self._session_factory() as db_session:
             unmet = await get_unmet_dependencies(db_session, task_id)
             if not unmet:
@@ -2273,6 +2375,7 @@ def _row_to_task_model(row: Any) -> TaskModel:
         source_session_id=getattr(row, "source_session_id", None),
         origin=work_origin_of(row),
         external=work_external_of(row),
+        work_authorization=work_authorization_of(row),
         delivery=TaskDelivery(
             mode=row.delivery_mode,
             target=row.delivery_target,

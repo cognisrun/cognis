@@ -121,6 +121,10 @@ async def gate_stack(tmp_path):
     engine._pause_waiter = waiter
     engine._create_gate_session = AsyncMock(return_value=None)
     engine._cleanup_step_sessions = AsyncMock()
+    # A pause or failure that needs the owner is explained in the agent's main chat.
+    engine._session_manager.get_or_create_agent_direct_conversation = AsyncMock(
+        return_value=SimpleNamespace(conversation_id=conversation.conversation_id)
+    )
 
     async def load():
         async with factory() as db:

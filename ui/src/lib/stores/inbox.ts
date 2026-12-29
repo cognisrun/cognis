@@ -89,16 +89,15 @@ export function startInbox(): () => void {
   });
   const refresh = () => { if (document.visibilityState === 'visible') void refreshInbox(); };
   window.addEventListener('focus', refresh);
+  // `inbox_changed` keeps an open window current; a reconnect or a return to the window reads
+  // again for what the socket may have missed.
   document.addEventListener('visibilitychange', refresh);
-  // Reconcile missed HA hints without relying on a live socket.
-  const timer = window.setInterval(refresh, 60_000);
   return () => {
     stopAuth();
     stopEvents();
     stopState();
     window.removeEventListener('focus', refresh);
     document.removeEventListener('visibilitychange', refresh);
-    window.clearInterval(timer);
     owner = null;
     generation++;
     inbox.set(empty());

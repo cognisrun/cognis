@@ -496,6 +496,15 @@ export function agentSeedMessage(input: { packageId: string; configurationId?: s
   ].filter(Boolean).join('\n\n');
 }
 
+/** An object with one field changed. Another agent has its own profiles, so its chosen profile is cleared. */
+export function withField(schema: PackageConfigSchema, value: Json, key: string, next: unknown): Json {
+  const changed: Json = { ...value, [key]: next };
+  if (schema.properties?.[key]?.['x-cognis'] === 'agent' && next !== value[key]) {
+    for (const [name, child] of Object.entries(schema.properties)) if (child['x-cognis-profile-of'] === key) changed[name] = '';
+  }
+  return changed;
+}
+
 /** The config with every agent value outside `allowed` cleared; the form then asks for it again. */
 export function dropUnusableAgents<T>(schema: PackageConfigSchema, value: T, allowed: ReadonlySet<string>): T {
   const walk = (node: PackageConfigSchema, current: unknown): unknown => {

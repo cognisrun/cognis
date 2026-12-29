@@ -142,6 +142,7 @@ def _caps(*values: ToolCapability) -> list[ToolCapability]:
 _SEED_DEFERRED_ADMIN_TOOLS = (
     "manage_agents",
     "manage_mcp",
+    "manage_credentials",
     "skill_write",
     "skill_patch",
     "skill_asset_write",
@@ -196,6 +197,10 @@ _SEED_DEFERRED_BUILTINS = (
     "dashboard_dock",
     # Dismissing dashboard notices is occasional.
     "dashboard_notices",
+    # Changing the person's app keyboard shortcuts is occasional.
+    "app_keymap",
+    # Relabelling, revoking or deleting a stored credential is rare.
+    "change_credential",
     # Testing a document's actions and custom views is occasional work.
     "deliverable_action_run",
     "deliverable_action_get",
@@ -365,7 +370,7 @@ SEED_STEP_PROFILES: dict[str, StepProfileDefinition] = {
     "system:document-chat": StepProfileDefinition(
         profile_id="system:document-chat",
         name="Document chat",
-        description="Embedded document chat: read the document, run its declared actions, revise it and its declared data sources when allowed.",
+        description="Embedded document chat: read the document, run its declared actions, start and steer work on its rows for its owner, revise it and its declared data sources when allowed.",
         mode=StepProfileMode.HARD,
         config=StepProfileConfig(
             matrix={},
@@ -374,6 +379,7 @@ SEED_STEP_PROFILES: dict[str, StepProfileDefinition] = {
                     "get_current_datetime",
                     "document_read",
                     "document_action_run",
+                    "document_work",
                     "document_revise",
                     "data_sql",
                     "artifact_write",

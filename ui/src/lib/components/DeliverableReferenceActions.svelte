@@ -3,6 +3,7 @@
   import { readable, type Readable } from 'svelte/store';
   import { api } from '$lib/api/client';
   import { documentLink } from '$lib/share-links';
+  import { recordRecentItem } from '$lib/dashboard/recent-items';
   import type { AssistantDeliverableTimelineItem } from '$lib/chat-v2/types';
   import { loadConversationDeliverable } from '$lib/conversation-deliverables';
   import { DELIVERABLE_SHARING_CONTEXT } from '$lib/deliverable-permissions';
@@ -48,7 +49,7 @@
 <DocumentCommentCount {id} />
 <FeedbackHost source={{ kind: 'document', content_ref: id }}>
 <DocumentActions
-  openFullView={() => { open = true; }}
+  openFullView={() => { open = true; recordRecentItem(internalUrl); }}
   {copyDocument} {copied} {internalUrl}
   pdfUrl={`${download}/download.pdf${downloadQuery}`}
   htmlUrl={`${download}/download.html${downloadQuery}`}

@@ -11,6 +11,14 @@ from cognis.core.cpu_offload import run_cpu_bound
 from cognis.core.executor_connection_ownership import ExecutorConnectionOwner
 from cognis.core.mcp_credentials import executor_supports_mcp_credentials
 from cognis.core.mcp_oauth import MCPOAuthError
+from cognis.core.mcp_values import (
+    MCP_REVISIONS_KEY,
+    ExecutorMCPRuntime,
+    applied_revision,
+    revision_fingerprint,
+    unsettled_servers,
+    with_unsettled,
+)
 from cognis.logging import get_logger
 from cognis.models.agent import AgentDefinition
 from cognis.models.executor_calls import normalize_executor_call_snapshot
@@ -23,6 +31,7 @@ from cognis.models.local_models import OllamaRuntimeCapability
 from cognis.models.runtime_capabilities import normalize_runtime_capability_report
 from cognis.models.tool import ExecutorCapabilities, ToolDefinition
 from cognis.ownership import is_shared_owner_email
+from cognis.providers.executor.delivery import DeliveryState
 from cognis.store.queries import (
     bump_executor_reconfigure_generation,
     get_executor_row,
@@ -30,6 +39,7 @@ from cognis.store.queries import (
     repair_executor_observed_tool_names,
     update_executor_runtime_state,
 )
+from cognis.tools.executor.web.definitions import WEB_KNOB_METADATA_KEYS
 from cognis.tools.skills import executor_recipe_tools, resolve_skills_for_agent
 
 _logger = get_logger(__name__)
@@ -42,6 +52,12 @@ MAX_SAFE_ERROR_LENGTH = 240
 MAX_SAFE_STDERR_LENGTH = 240
 RESOURCE_SNAPSHOT_MIN_PERSIST_INTERVAL_SECONDS = 30
 MCP_RETRY_DELAYS_SECONDS = (5.0, 15.0, 30.0)
+
+
+def executor_replaces_mcp_servers(connection: Any) -> bool:
+    """Whether this connection can replace one MCP server in place (see the protocol constant)."""
+
+    return getattr(getattr(connection, "capabilities", None), "mcp_server_replace", False) is True
 
 
 def _retryable_mcp_server_ids(metadata: dict[str, Any]) -> set[str]:
@@ -90,7 +106,9 @@ def schedule_executor_mcp_retries(
                     failed_ids = _retryable_mcp_server_ids(row.runtime_metadata or {})
                     if not failed_ids:
                         return
-                    payload, metadata = await _build_configure_payload(app, row, version)
+                    payload, metadata, mcp_runtime = await _build_configure_payload(
+                        app, row, version
+                    )
                     servers = [
                         server
                         for server in payload.get("mcp_servers", [])
@@ -105,6 +123,9 @@ def schedule_executor_mcp_retries(
                                 "config_version": version,
                                 "mcp_servers": servers,
                                 "secrets": payload.get("secrets", {}),
+                                "mcp_credential_revisions": payload.get(
+                                    "mcp_credential_revisions", {}
+                                ),
                             },
                             timeout=CONFIGURE_RPC_TIMEOUT_SECONDS,
                         )
@@ -119,6 +140,7 @@ def schedule_executor_mcp_retries(
                         return
                     if result.get("state") != "applied":
                         return
+                    mcp_runtime.record_uses(app.state.providers, sorted(failed_ids))
                     async with app.state.session_factory() as session:
                         current = await get_executor_row(
                             session, executor_id, defer_observed_tools=True
@@ -131,71 +153,16 @@ def schedule_executor_mcp_retries(
                             result.get("runtime_metadata"), received_at=datetime.now(UTC)
                         ),
                     )
-                    observed_tools = list(result.get("observed_tools") or [])
-                    report = normalize_runtime_capability_report(
-                        (result.get("runtime_metadata") or {}).get("observed_capabilities")
-                    )
-                    if report is not None:
-                        runtime_metadata["observed_capabilities"] = report.model_dump(mode="json")
-                        runtime_metadata.pop("observed_capabilities_state", None)
-                    capabilities = ExecutorCapabilities.model_validate(
-                        (row.runtime_metadata or {}).get("capabilities") or {}
-                    )
-                    capabilities.mcp_credential_bindings = executor_supports_mcp_credentials(
-                        getattr(connection, "capabilities", None)
-                    )
-                    capabilities.program_full_results = (
-                        getattr(
-                            getattr(connection, "capabilities", None),
-                            "program_full_results",
-                            False,
-                        )
-                        is True
-                    )
-                    capabilities.program_environments = (
-                        getattr(
-                            getattr(connection, "capabilities", None),
-                            "program_environments",
-                            False,
-                        )
-                        is True
-                    )
-                    capabilities.background_shell_stop = (
-                        getattr(
-                            getattr(connection, "capabilities", None),
-                            "background_shell_stop",
-                            False,
-                        )
-                        is True
-                    )
-                    capabilities.tools = [str(tool["name"]) for tool in observed_tools]
-                    runtime_metadata["capabilities"] = capabilities.model_dump(mode="json")
-                    persisted = await _persist_runtime_state(
+                    runtime_metadata[MCP_REVISIONS_KEY] = _reported_mcp_revisions(row, result)
+                    if not await publish_mcp_runtime_change(
                         app,
-                        executor_id,
-                        connection=connection,
-                        runtime_state=str(result.get("runtime_state") or "degraded"),
-                        applied_config_version=version,
-                        observed_tools=observed_tools,
+                        row,
+                        connection,
+                        result,
                         runtime_metadata=runtime_metadata,
-                    )
-                    if persisted is None or not await _connection_ownership_is_current(
-                        app, connection
+                        version=version,
                     ):
                         return
-                    app.state.providers.executor.websocket.mark_ready(
-                        executor_id,
-                        capabilities,
-                        metadata=_executor_connection_metadata(
-                            labels=row.labels or {},
-                            environment=runtime_metadata.get("environment"),
-                            platform=runtime_metadata.get("platform") or {},
-                            status=row.status,
-                            owner_email=row.owner_email,
-                            runtime_metadata=runtime_metadata,
-                        ),
-                        expected_connection=connection,
-                    )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -209,6 +176,99 @@ def schedule_executor_mcp_retries(
                 tasks.pop(key, None)
 
     tasks[key] = asyncio.create_task(_run(), name=f"executor-mcp-retry-{executor_id}")
+
+
+def _reported_mcp_revisions(row: Any, result: dict[str, Any]) -> dict[str, Any]:
+    """What the executor's MCP servers run with after a change.
+
+    An executor from before in-place replacement does not report it; its own record, the source
+    of truth for a dispatch, then did not change either.
+    """
+
+    reported = result.get(MCP_REVISIONS_KEY)
+    if not isinstance(reported, dict):
+        reported = (getattr(row, "runtime_metadata", None) or {}).get(MCP_REVISIONS_KEY)
+    return normalize_mcp_revisions(reported)
+
+
+def normalize_mcp_revisions(value: Any) -> dict[str, Any]:
+    """Keep only well-formed revisions of a report from an authenticated executor."""
+
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(server_id): {
+            "token_id": str(revision.get("token_id") or ""),
+            "token_version": int(revision.get("token_version") or 0),
+        }
+        for server_id, revision in value.items()
+        if isinstance(server_id, str) and isinstance(revision, dict)
+    }
+
+
+async def publish_mcp_runtime_change(
+    app: Any,
+    row: Any,
+    connection: Any,
+    result: dict[str, Any],
+    *,
+    runtime_metadata: dict[str, Any],
+    version: int,
+) -> bool:
+    """Store and announce the tools and state an executor reported after an MCP server change.
+
+    The caller holds the executor's reconcile lock. Returns whether this connection still owns
+    the executor.
+    """
+
+    executor_id = str(row.executor_id)
+    observed_tools = list(result.get("observed_tools") or [])
+    report = normalize_runtime_capability_report(
+        (result.get("runtime_metadata") or {}).get("observed_capabilities")
+    )
+    if report is not None:
+        runtime_metadata["observed_capabilities"] = report.model_dump(mode="json")
+        runtime_metadata.pop("observed_capabilities_state", None)
+    capabilities = ExecutorCapabilities.model_validate(
+        (row.runtime_metadata or {}).get("capabilities") or {}
+    )
+    live = getattr(connection, "capabilities", None)
+    capabilities.mcp_credential_bindings = executor_supports_mcp_credentials(live)
+    for flag in (
+        "program_full_results",
+        "program_environments",
+        "background_shell_stop",
+        "credential_masking",
+        "mcp_server_replace",
+    ):
+        setattr(capabilities, flag, getattr(live, flag, False) is True)
+    capabilities.tools = [str(tool["name"]) for tool in observed_tools]
+    runtime_metadata["capabilities"] = capabilities.model_dump(mode="json")
+    persisted = await _persist_runtime_state(
+        app,
+        executor_id,
+        connection=connection,
+        runtime_state=str(result.get("runtime_state") or "degraded"),
+        applied_config_version=version,
+        observed_tools=observed_tools,
+        runtime_metadata=runtime_metadata,
+    )
+    if persisted is None or not await _connection_ownership_is_current(app, connection):
+        return False
+    app.state.providers.executor.websocket.mark_ready(
+        executor_id,
+        capabilities,
+        metadata=_executor_connection_metadata(
+            labels=row.labels or {},
+            environment=runtime_metadata.get("environment"),
+            platform=runtime_metadata.get("platform") or {},
+            status=row.status,
+            owner_email=row.owner_email,
+            runtime_metadata=runtime_metadata,
+        ),
+        expected_connection=connection,
+    )
+    return True
 
 
 async def cancel_executor_mcp_retries(app: Any, executor_id: str, connection: Any) -> None:
@@ -285,6 +345,34 @@ def schedule_executor_reconfigure(app: Any, executor_id: str) -> None:
     tasks[executor_id] = asyncio.create_task(_run(), name=f"executor-reconcile-{executor_id}")
 
 
+def may_have_been_delivered(error: BaseException) -> bool:
+    """Whether an executor may have got the values of a call that ended with ``error``.
+
+    Any other end than a certain non-delivery counts, so that a vault's log can name one view too
+    many but never one too few.
+    """
+
+    return getattr(error, "delivery_state", None) is not DeliveryState.NOT_SENT
+
+
+def check_mcp_values_soon(
+    app: Any, *, executor_id: str | None = None, owner_email: str | None = None
+) -> None:
+    """Compare MCP servers with the stored values now instead of at the next interval.
+
+    For one connected executor, for all of an owner, or, without both, for everyone: a system
+    secret serves servers of every owner.
+    """
+
+    watcher = getattr(app.state, "mcp_value_watcher", None)
+    if watcher is None:
+        return
+    if executor_id is not None:
+        watcher.check_soon(executor_id)
+    else:
+        watcher.check_owner_soon(owner_email)
+
+
 def schedule_mcp_credential_reload(app: Any, executor_id: str, server_id: str) -> None:
     """Coalesce credential-only reloads without changing executor availability."""
 
@@ -345,75 +433,94 @@ def schedule_mcp_credential_reload(app: Any, executor_id: str, server_id: str) -
 async def reload_mcp_server_credentials(app: Any, executor_id: str, server_id: str) -> str:
     """Reload one MCP credential while the current executor runtime keeps serving."""
 
-    lock = _get_executor_lock(app, executor_id)
-    async with lock:
-        websocket_provider = app.state.providers.executor.websocket
-        connection = websocket_provider.get_connection(executor_id)
-        if connection is None:
-            return "executor_unavailable"
-        async with app.state.session_factory() as session:
-            row = await get_executor_row(session, executor_id)
-        if row is None:
-            return "executor_missing"
-        payload = await _build_mcp_credential_reload_payload(app, row, server_id)
-        if payload is None:
-            return "server_unavailable"
-        if not _is_current_connection(app, executor_id, connection):
-            return "connection_replaced"
-        try:
-            result = await connection.rpc_call(
-                "executor.mcp.reload_credentials",
-                payload,
-                timeout=MCP_CREDENTIAL_RELOAD_TIMEOUT_SECONDS,
-                stable_call_id=(
-                    f"mcp-credential:{executor_id}:{server_id}:"
-                    f"{payload['credential_revision']['token_id']}:"
-                    f"{payload['credential_revision']['token_version']}"
-                ),
-                replay_safe=True,
-            )
-        except Exception as exc:
-            if getattr(exc, "code", None) == -32601:
-                return "full_reconfigure_required"
-            raise
-        state = str(result.get("state") or "failed")
-        if state == "full_reconfigure_required":
-            return state
-        if state not in {"applied", "unchanged"}:
-            _logger.warning(
-                "executor_runtime: MCP credential reload preserved existing runtime for %s/%s",
-                executor_id,
-                server_id,
-                extra={
-                    "extra_data": {
-                        "executor_id": executor_id,
-                        "server_id": server_id,
-                        "state": state,
-                        "error_class": result.get("error_class"),
-                    }
-                },
-            )
-            return state
-        revision = result.get("credential_revision")
-        if isinstance(revision, dict):
-            await _persist_mcp_credential_revision(
-                app,
-                row,
-                connection=connection,
-                server_id=server_id,
-                revision=revision,
-            )
-        _logger.info(
-            "executor_runtime: MCP credentials reloaded without executor reconfigure",
+    async with _get_executor_lock(app, executor_id):
+        return await reload_mcp_server_credentials_locked(app, executor_id, server_id)
+
+
+async def reload_mcp_server_credentials_locked(app: Any, executor_id: str, server_id: str) -> str:
+    """``reload_mcp_server_credentials`` for a caller that holds the executor's reconcile lock."""
+
+    websocket_provider = app.state.providers.executor.websocket
+    connection = websocket_provider.get_connection(executor_id)
+    if connection is None:
+        return "executor_unavailable"
+    async with app.state.session_factory() as session:
+        row = await get_executor_row(session, executor_id)
+    if row is None:
+        return "executor_missing"
+    built = await _build_mcp_credential_reload_payload(app, row, server_id)
+    if built is None:
+        return "server_unavailable"
+    payload, mcp_runtime = built
+    if not _is_current_connection(app, executor_id, connection):
+        return "connection_replaced"
+    has_values = revision_fingerprint(payload["credential_revision"]) is not None
+    # An unanswered replacement stays unsettled: a reload does not tell whether its server started.
+    # An executor that only reloads can have nothing else to settle.
+    was_unsettled = executor_replaces_mcp_servers(connection) and server_id in unsettled_servers(
+        row.runtime_metadata
+    )
+    if has_values:
+        await _persist_mcp_reload(
+            app, row, connection=connection, server_id=server_id, unsettled=True
+        )
+    try:
+        result = await connection.rpc_call(
+            "executor.mcp.reload_credentials",
+            payload,
+            timeout=MCP_CREDENTIAL_RELOAD_TIMEOUT_SECONDS,
+            # Every attempt has a call ID of its own. With one derived from the revision, a value
+            # changed back within minutes would get the executor's answer to the earlier call.
+            replay_safe=True,
+        )
+    except BaseException as exc:
+        if getattr(exc, "code", None) == -32601:
+            return "full_reconfigure_required"
+        if may_have_been_delivered(exc):
+            mcp_runtime.record_uses(app.state.providers, [server_id])
+        raise
+    state = str(result.get("state") or "failed")
+    if state in {"applied", "failed", "busy", "full_reconfigure_required"}:
+        # The new client connected with the value before the executor decided whether to keep it.
+        mcp_runtime.record_uses(app.state.providers, [server_id])
+    if state == "full_reconfigure_required":
+        return state
+    revision = result.get("credential_revision") if state in {"applied", "unchanged"} else None
+    if has_values or isinstance(revision, dict):
+        await _persist_mcp_reload(
+            app,
+            row,
+            connection=connection,
+            server_id=server_id,
+            unsettled=was_unsettled,
+            revision=revision,
+        )
+    if state not in {"applied", "unchanged"}:
+        _logger.warning(
+            "executor_runtime: MCP credential reload preserved existing runtime for %s/%s",
+            executor_id,
+            server_id,
             extra={
                 "extra_data": {
                     "executor_id": executor_id,
                     "server_id": server_id,
                     "state": state,
+                    "error_class": result.get("error_class"),
                 }
             },
         )
         return state
+    _logger.info(
+        "executor_runtime: MCP credentials reloaded without executor reconfigure",
+        extra={
+            "extra_data": {
+                "executor_id": executor_id,
+                "server_id": server_id,
+                "state": state,
+            }
+        },
+    )
+    return state
 
 
 async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | None = None) -> bool:
@@ -524,6 +631,15 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
                         )
                         is True
                     ),
+                    credential_masking=(
+                        getattr(
+                            getattr(current_conn, "capabilities", None),
+                            "credential_masking",
+                            False,
+                        )
+                        is True
+                    ),
+                    mcp_server_replace=executor_replaces_mcp_servers(current_conn),
                     tools=observed_tool_names,
                     inference=local_inference_enabled,
                     local_inference=local_inference_enabled,
@@ -601,7 +717,7 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
                     executor_id,
                     target_version,
                 )
-                payload, configure_metadata = await _build_configure_payload(
+                payload, configure_metadata, mcp_runtime = await _build_configure_payload(
                     app, row, target_version
                 )
                 _logger.info(
@@ -655,6 +771,7 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
                 connection = None
                 continue
 
+            mcp_runtime.record_uses(app.state.providers)
             caps_raw = configure_result.get("capabilities") or {}
             runtime_state = str(configure_result.get("runtime_state") or "active")
             applied_version = int(configure_result.get("applied_version") or target_version)
@@ -673,6 +790,9 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
             runtime_metadata = _merge_runtime_metadata(
                 configure_metadata,
                 result_runtime_metadata,
+            )
+            runtime_metadata[MCP_REVISIONS_KEY] = normalize_mcp_revisions(
+                payload.get(MCP_REVISIONS_KEY)
             )
             if "observed_capabilities" in configure_result:
                 observed_capabilities = normalize_runtime_capability_report(
@@ -729,6 +849,13 @@ async def reconcile_executor(app: Any, executor_id: str, *, connection: Any | No
                     )
                     is True
                 ),
+                credential_masking=(
+                    getattr(
+                        getattr(current_conn, "capabilities", None), "credential_masking", False
+                    )
+                    is True
+                ),
+                mcp_server_replace=executor_replaces_mcp_servers(current_conn),
                 tools=list(caps_raw.get("tools") or []),
                 inference=bool(caps_raw.get("inference", False)),
                 local_inference=caps_raw.get("local_inference") is True,
@@ -1154,17 +1281,31 @@ async def _build_mcp_credential_reload_payload(
     app: Any,
     row: Any,
     server_id: str,
-) -> dict[str, Any] | None:
+) -> tuple[dict[str, Any], ExecutorMCPRuntime] | None:
+    """Payload of an HTTP client reload.
+
+    ``None`` for a stdio server: a reload starts the new client beside the old one, which is not
+    safe for a process that may hold a port or a lock. The value watcher replaces those.
+    """
+
     from cognis.api.executor_ws import _resolve_executor_mcp_payload
 
-    servers, scoped_secrets, metadata = await _resolve_executor_mcp_payload(
-        row,
-        app.state.providers,
-        server_ids_override=[server_id],
-    )
+    providers = app.state.providers
+    runtime = await _resolve_executor_mcp_payload(row, providers, server_ids_override=[server_id])
+    running = applied_revision(row.runtime_metadata, server_id)
+    if server_id in unsettled_servers(row.runtime_metadata) or revision_fingerprint(
+        applied_revision(runtime.metadata, server_id)
+    ) != revision_fingerprint(running):
+        # Not only a new token: other values than the running ones must be confirmed.
+        runtime = await _resolve_executor_mcp_payload(
+            row, providers, server_ids_override=[server_id], confirm=True
+        )
+    servers = runtime.servers
     if len(servers) != 1 or str(servers[0].server_id or "") != server_id:
         return None
-    revisions = metadata.get("mcp_credential_revisions")
+    if servers[0].transport == "stdio":
+        return None
+    revisions = runtime.metadata.get(MCP_REVISIONS_KEY)
     revision = revisions.get(server_id) if isinstance(revisions, dict) else None
     if not isinstance(revision, dict):
         return None
@@ -1172,32 +1313,37 @@ async def _build_mcp_credential_reload_payload(
     token_version = revision.get("token_version")
     if not isinstance(token_id, str) or not token_id or not isinstance(token_version, int):
         return None
-    return {
+    payload = {
         "server": servers[0].model_dump(mode="json"),
-        "secrets": scoped_secrets,
+        "secrets": runtime.secrets,
         "credential_revision": {
             "token_id": token_id,
             "token_version": token_version,
         },
     }
+    return payload, runtime
 
 
-async def _persist_mcp_credential_revision(
+async def _persist_mcp_reload(
     app: Any,
     row: Any,
     *,
     connection: Any,
     server_id: str,
-    revision: dict[str, Any],
+    unsettled: bool,
+    revision: Any = None,
 ) -> None:
-    runtime_metadata = dict(getattr(row, "runtime_metadata", None) or {})
-    current_value = runtime_metadata.get("mcp_credential_revisions")
-    revisions = dict(current_value) if isinstance(current_value, dict) else {}
-    revisions[server_id] = {
-        "token_id": str(revision.get("token_id") or ""),
-        "token_version": int(revision.get("token_version") or 0),
-    }
-    runtime_metadata["mcp_credential_revisions"] = revisions
+    """Store that the executor is about to reload a server, or the revision it answered."""
+
+    runtime_metadata = with_unsettled(getattr(row, "runtime_metadata", None), server_id, unsettled)
+    if isinstance(revision, dict):
+        current_value = runtime_metadata.get(MCP_REVISIONS_KEY)
+        revisions = dict(current_value) if isinstance(current_value, dict) else {}
+        revisions[server_id] = {
+            "token_id": str(revision.get("token_id") or ""),
+            "token_version": int(revision.get("token_version") or 0),
+        }
+        runtime_metadata[MCP_REVISIONS_KEY] = revisions
     await _persist_runtime_state(
         app,
         row.executor_id,
@@ -1212,14 +1358,14 @@ async def _build_configure_payload(
     app: Any,
     row: Any,
     desired_version: int,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any], ExecutorMCPRuntime]:
     from cognis.api.executor_ws import _resolve_executor_mcp_payload
     from cognis.api.runtime_support import _resolve_web_config
     from cognis.tools.skills import _qualified_skill_tool_name
 
-    mcp_servers, scoped_secrets, mcp_metadata = await _resolve_executor_mcp_payload(
-        row, app.state.providers
-    )
+    mcp_runtime = await _resolve_executor_mcp_payload(row, app.state.providers)
+    mcp_metadata = mcp_runtime.metadata
+    scoped_secrets = dict(mcp_runtime.secrets)
     web_config = await _resolve_web_config(app.state.providers, row.owner_email)
     executor_config = row.config if isinstance(row.config, dict) else {}
     inference_config = resolve_executor_local_inference_config(executor_config)
@@ -1325,10 +1471,12 @@ async def _build_configure_payload(
                 exclude={"endpoint"},
             ),
         },
-        "mcp_servers": [server.model_dump(mode="json") for server in mcp_servers],
-        "mcp_credential_revisions": dict(mcp_metadata.get("mcp_credential_revisions") or {}),
+        "mcp_servers": [server.model_dump(mode="json") for server in mcp_runtime.servers],
+        MCP_REVISIONS_KEY: dict(mcp_metadata.get(MCP_REVISIONS_KEY) or {}),
         "secrets": scoped_secrets,
         "web_config": {
+            "web_search_backends": web_config.get("web_search_backends", ["direct"]),
+            "web_fetch_backends": web_config.get("web_fetch_backends", ["direct"]),
             "web_backend": web_config.get("web_backend", "direct"),
             "web_search_backend": web_config.get("web_search_backend", "direct"),
             "web_fetch_backend": web_config.get("web_fetch_backend", "direct"),
@@ -1355,6 +1503,7 @@ async def _build_configure_payload(
             "web_browser_fetch_headed_fallback_enabled": web_config.get(
                 "web_browser_fetch_headed_fallback_enabled", True
             ),
+            **{key: web_config[key] for key in WEB_KNOB_METADATA_KEYS if key in web_config},
             "web_concurrency": web_config.get("web_concurrency", {}),
             "web_available_backends": web_config.get("web_available_backends", ["direct"]),
             "web_available_search_backends": web_config.get(
@@ -1368,7 +1517,7 @@ async def _build_configure_payload(
         "ollama_runtime": ollama_runtime.model_dump(mode="json"),
         "local_inference_enabled": inference_config.local_inference_enabled,
     }
-    return payload, metadata
+    return payload, metadata, mcp_runtime
 
 
 def _merge_runtime_metadata(base: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:

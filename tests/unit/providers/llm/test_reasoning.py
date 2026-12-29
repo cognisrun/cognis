@@ -10,6 +10,23 @@ from cognis.providers.llm.reasoning import (
 )
 
 
+@pytest.mark.parametrize("requested", ["high", "none", "xhigh"])
+def test_gpt_62_cyber_never_sends_a_reasoning_effort(requested: str) -> None:
+    info = ModelInfo(model_id="gpt-6.2-cyber", supports_reasoning=True, reasoning_efforts=[])
+
+    assert reasoning_efforts_for_model(
+        "gpt-6.2-cyber", provider_preset="openai", model_info=info, supports_reasoning=True
+    ) == ["default"]
+    prepared = apply_reasoning_config(
+        {"reasoning_effort": requested},
+        model_id="gpt-6.2-cyber",
+        provider_preset="openai",
+        model_info=info,
+    )
+    assert "reasoning_effort" not in prepared.request_kwargs
+    assert "reasoning" not in prepared.request_kwargs
+
+
 def _model_info(model_id: str) -> ModelInfo:
     return ModelInfo(
         model_id=model_id,
@@ -26,9 +43,11 @@ def _model_info(model_id: str) -> ModelInfo:
         "claude-opus-4-7",
         "claude-opus-4-6",
         "claude-opus-5-5",
+        "claude-opus-5-6",
         "claude-opus-5",
         "claude-sonnet-4-6",
         "claude-sonnet-5",
+        "claude-sonnet-5-6",
         "claude-fable-5",
         "claude-fable-5-1",
         "claude-fable-5-2",
@@ -67,12 +86,16 @@ def test_adaptive_models_use_adaptive_thinking_for_omitted_and_default_effort(
 
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high", "max"])
-def test_adaptive_models_send_explicit_supported_effort(effort: str) -> None:
+@pytest.mark.parametrize(
+    "model_id",
+    ["claude-sonnet-4-6", "claude-opus-5-6", "claude-sonnet-5-6"],
+)
+def test_adaptive_models_send_explicit_supported_effort(effort: str, model_id: str) -> None:
     prepared = apply_reasoning_config(
         {"reasoning_effort": effort},
-        model_id="claude-sonnet-4-6",
+        model_id=model_id,
         provider_preset="anthropic",
-        model_info=_model_info("claude-sonnet-4-6"),
+        model_info=_model_info(model_id),
     )
 
     assert prepared.request_kwargs["thinking"] == {"type": "adaptive"}
@@ -90,8 +113,10 @@ def test_adaptive_models_send_explicit_supported_effort(effort: str) -> None:
         "claude-opus-4-8",
         "claude-opus-4-7",
         "claude-opus-5-5",
+        "claude-opus-5-6",
         "claude-opus-5",
         "claude-sonnet-5",
+        "claude-sonnet-5-6",
     ],
 )
 def test_xhigh_is_available_only_on_documented_models(model_id: str) -> None:
@@ -125,6 +150,8 @@ def test_xhigh_is_rejected_on_46_models(model_id: str) -> None:
         "claude-mythos-5",
         "claude-mythos-preview",
         "claude-opus-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
     ],
 )
 def test_always_on_models_reject_disabled_thinking(model_id: str) -> None:

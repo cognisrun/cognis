@@ -121,7 +121,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <span
   bind:this={root}
-  class={`group relative inline-flex items-center ${className}`}
+  class={`group inline-flex items-center ${className}`}
   onmouseenter={onEnter}
   onmouseleave={onLeave}
   onfocusin={onFocusIn}

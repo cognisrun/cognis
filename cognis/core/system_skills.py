@@ -250,6 +250,17 @@ linked_tool_ids:
 Build the smallest interface that makes the important things easy to find,
 understand, and use. Remove everything without a user-facing job.
 
+# Design direction
+
+Follow the Apple Human Interface Guidelines (iOS first, macOS second) as the
+reference for components, spacing, typography, motion, materials and interaction
+patterns. Calm, content-first, native-feeling: no heavy shadows, no gradients on
+controls, no skeuomorphism. Use the system font stack and a Dynamic-Type-like scale,
+hairlines and translucent fills instead of drop shadows, bottom sheets, popovers and
+swipe actions as on iOS, 44 pt touch targets, and light and dark that follow the
+system. Where a pattern deviates from the HIG, write down why (a deviation without a
+reason is a bug). A repository's `DESIGN.md` may state its own deviations.
+
 # Before editing
 
 - Identify the primary user, their main job, what they must see to act, the
@@ -284,6 +295,34 @@ understand, and use. Remove everything without a user-facing job.
   text, glow blobs, decorative glass, three-card feature rows, fake charts, or
   ornamental icons. Use depth and translucency only to show layers or focus.
 - Keep operational interfaces quiet, dense where experts need it, and fast.
+
+# Buttons
+
+Use the shared `Button` and its variants; they are the HIG button styles. Never paint
+a button yourself (no local shadow, border, fill or gradient, no hand-styled raw
+`<button>`); add a missing variant to the shared component once. Cognis keeps its
+rules in `ui/DESIGN.md`, section Buttons. In short:
+
+- **Filled** (`primary`): a flat fill in the theme accent (the brand jade in the
+  default theme), one per surface or group; it finishes the task (Save, Done, Send).
+- **Gray** (`secondary`): a translucent neutral fill for every other deliberate
+  action (Edit, Snooze, Cancel). A lone icon-only gray button is 44 pt.
+- **Plain** (`ghost`): text or icon only, for toolbar and header icons, repeated row
+  actions, Close, Dismiss. Never give each toolbar icon a fill.
+- **Destructive**: a gray button with a red label and icon. It is filled red only on
+  the button that confirms a deletion inside its dialog.
+- **Not buttons**: chips, segmented controls, tabs, links and menu items stay flat.
+- Pressed dims the button; nothing moves. No shadow, border or gradient, ever.
+- Show at most about four actions in a sheet row at 390px. Move rare or
+  destructive ones (Delete, Discard) into a ⋯ menu; do not wrap equal buttons onto
+  two lines.
+- Icon + label for a primary, label only in a tight row, icon only for a
+  universally understood glyph (⋯, ×, trash) with an aria-label and tooltip. Add
+  no decorative or default icons.
+- Do: `Done` filled, `Snooze` and `Edit` gray, `Drop` inside ⋯. Don't: five equal
+  buttons, two primaries, or a filled red Delete that only opens a dialog.
+- Print and PDF stay flat. The filled label must keep 4.5:1 on the theme accent in
+  light and dark; measure the rendered result.
 
 # Behavior
 
@@ -419,7 +458,8 @@ skill holds the mechanics.
    - `schedule_disabled`: ask whether to turn it back on (plan the setup again)
      or keep it off (change the config so the setup keeps it off).
    - `task_failed`, `task_waiting`: inspect the `task_id` with `get_task` and the
-     other task tools before saying what went wrong.
+     other task tools before saying what went wrong. Without a `task_id` the runs
+     fail in the schedule's check: read the `schedule_id` with `manage_schedules`.
 6. Report only what the tools confirm.
 
 # Authoring, publishing and installing
@@ -429,8 +469,8 @@ only what the user asked for; never install it for the user on your own.
 
 1. Write the package folder. Start from the skeleton in this skill's assets,
    `templates/package-skeleton/` (load the skill to get its path), and copy it.
-   It holds `cognis-package.json`, `README.md`, `CHANGELOG.md`, `media/icon.svg`
-   and one skill, `skills/notes/`, with one program tool. Rename
+   It holds `cognis-package.json`, `README.md`, `setup.md`, `CHANGELOG.md`,
+   `media/icon.svg` and one skill, `skills/notes/`, with one program tool. Rename
    `skills/notes/assets/note_record.cognis.py.txt` to `note_record.cognis.py`;
    the `.txt` only keeps this skill from treating the example as its own tool.
    Set `publisher` to the user's publisher ID, `local.` and the part of their
@@ -448,6 +488,13 @@ only what the user asked for; never install it for the user on your own.
    is refused. Setup saves it as the user's file and fills in its exact ID. `app.icon` may be `{"image": "<name>"}`
    (an SVG up to 64 KiB is allowed there only); it becomes the entry dashboard's
    header icon when the template sets none. The store tile keeps `media/icon.svg`.
+   Keep the package generic: no user, agent, company or private system in it;
+   those belong to a setup ("Apps Are Frameworks" in the `AGENTS.md` of the
+   Cognis repository). Write its setup guide, `setup.md`, named by
+   `agent_brief_asset`: `package_get` hands it to the agent that sets the app
+   up. As briefly as the app allows, it says what to ask the person, how to
+   connect their sources, how to check that the setup works and how to maintain
+   it. Compare every setting and tool it names with the package.
 2. Pack it: `python -m cognis.packages pack <folder>` writes
    `<id>-<version>.cognispkg`. `python -m cognis.packages validate <folder>`
    checks a folder without a database; it skips the publisher and version-order
@@ -897,7 +944,9 @@ Use this skill when the requested artifact is a Pulse presentation.
    Review a rendered draft including phone and print. The following skeleton
    and rules 2–5 apply only to existing `cognis.rich.pulse.v2` schedules with
    `metadata.pulse_version=2`. Never infer the grammar from an earlier Pulse.
-2. Copy the returned v2 skeleton for the requested variant, set `action` to
+2. Open the v2 skeleton for the requested variant (`describe_tool` with the same
+   operation and `refs: ["#/extensions/presentation_contracts/rich:pulse"]`, then
+   the pointers it returns), copy it, set `action` to
    `rich:pulse`, and replace the sample values while keeping the required block
    types, slot order, and bounds.
 3. Compose: hero; icon signal dashboard; compact agenda; editorial feature
@@ -992,8 +1041,10 @@ send a short summary and link.
   declaration: swipe/keys/menu gestures (`done`, `snooze` with presets,
   `edit`, `decide`, `delegate`, `ask`, `open`, `drop`) run declared actions;
   actions with `optimistic` and `undo` update at once and offer an undo bar.
-  Add `action_history` so readers see and undo what they did. Load
-  `living-apps.md` first.
+  Add `action_history` so readers see and undo what they did. `proposal`
+  lists suggested actions to confirm with one Apply; `work_list` shows the
+  owner the live work the document started; `item_filter` adds filters and
+  search over a page's item lists. Load `living-apps.md` first.
 - **Prose and layout**: `markdown`, `section`, `stack`, `columns`, `grid`,
   `hero`.
   Prefer Markdown over raw HTML: only the inline tags `small`, `sub`, `sup`, `kbd`,
@@ -1020,6 +1071,15 @@ send a short summary and link.
   `last` for cumulative readings like an odometer, `sum` for costs; `fill`
   `connect`, `null` or `zero`) instead of bucketing in SQL.
 - **Reference**: `code`, `kv`/`key_value`, `source_list`, `link`/`link_preview`.
+- **External links**: a link to another site shows the standard external-link icon
+  (box with an arrow to the upper right) after its text, or next to a news or link
+  card's source line, in the viewer, chat and static exports. The renderer adds it
+  and names it for screen readers; authors never type an icon, arrow or "(external)".
+- **Design direction**: Cognis follows the Apple Human Interface Guidelines (iOS,
+  macOS). Compose documents calm and content-first: system fonts, hairlines and
+  translucent fills rather than heavy shadows or gradients, no skeuomorphic
+  controls, generous touch targets. Do not imitate a different UI style in `custom`
+  blocks; match the native look and say why when you deviate.
 - **Emphasis**: one `callout` per deliverable, one `action` for the next step,
   `divider` only between real sections.
 - **Navigation**: use top-level `pages` (2–8 unique id/title/blocks entries,
@@ -1127,7 +1187,8 @@ CSS, SVG, or placement.
   `percent`, `suffix: Kč/m²`, `si:kW`) plus optional `decimals` on chart
   `y_axis`/series, metrics and table columns, and `number_format: {locale,
   grouping?}` on the document. Column `footer: sum|avg|min|max|count` adds a
-  totals row; the full unit catalog is in `describe_tool`. Table columns fit
+  totals row; `describe_tool` with `refs: ["#/extensions/rich_value_format"]` has
+  the full unit catalog. Table columns fit
   their content and wide tables scroll sideways with a frozen first column; set
   `wrap: true` (and `max_width` in characters) on a long free-text column.
   Bindings use the workflow JSON sandbox with analytics filters, `date_bucket`
@@ -1146,7 +1207,18 @@ CSS, SVG, or placement.
   Workflow actions use the separate actions lane. A chat action runs in its own
   conversation per person, document and action; use it for questions and
   explanations, or to pass a notice decision back to you. A decision button
-  passes the caller's selection, not authorization to make a change. Deterministic steps get `inputs`, `params` and
+  passes the caller's selection, not authorization to make a change.
+  Cognis draws every action button as an Apple HIG system button; you choose
+  only the `label` (name the result), an `icon` and the `group`. Leave `icon` out
+  unless the glyph says something the label does not (no decorative or default
+  icons). A bare `action` is the document's one filled primary button, so put one
+  next step in it. Alternatives of one decision share a `group`: every option is
+  then an equal gray button, the chosen one is tinted and marked and the rest are
+  disabled. An `actions` panel is a set of gray buttons that open a form; row
+  actions are small gray buttons (icon-only ones are plain). Never ask for a colour,
+  shadow or style, and never fake a button with a `custom` block or a link. A run of
+  an older revision of the document is history: a failure shows nothing, a success
+  one quiet "Last done" line. Print and PDF show the same buttons flat and outlined. Deterministic steps get `inputs`, `params` and
   `sources.<name>` (the frozen head for `supersedes`). On a CAS conflict read the
   head and rerun with a fresh key.
   Step cost, measured: a deterministic `tool_call` on `artifact_write` with a JSON
@@ -1237,8 +1309,9 @@ CSS, SVG, or placement.
   for that and for a real question to you. Treat a chat selection as the
   caller's answer: check that the caller (`triggered_by`) is the owner before
   treating it as the owner's decision, and follow your normal approval rules. Reference the recommended option in an
-  `action` block's `run` (inline primary button) and the others in one
-  `actions` block's `items[].run` (secondary buttons). Otherwise one `action`
+  `action` block's `run` and the others in one `actions` block's `items[].run`
+  (with a `group` they are all equal secondary buttons; without one the bare
+  `action` is the primary). Otherwise one `action`
   with the next step and its link. Write every phone number as a
   `tel:` link (`[123 456 789](tel:+420123456789)`) and every e-mail address as a
   `mailto:` link. Plain text in facts otherwise; no IDs, raw paths or backticks.
@@ -1475,6 +1548,13 @@ shell commands or a manually installed OfficeCLI.
         "skill_id": "cognis-journal",
         "content": files("cognis.system_skills")
         .joinpath("cognis_journal.md")
+        .read_text(encoding="utf-8"),
+    },
+    # Packaged with its assets (cognis/system_skills/work-board), so setup.md and the presets.
+    "cognis-work-board": {
+        "skill_id": "cognis-work-board",
+        "content": files("cognis.system_skills")
+        .joinpath("cognis_work_board.md")
         .read_text(encoding="utf-8"),
     },
 }

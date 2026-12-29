@@ -97,7 +97,7 @@
         <Button variant="secondary" onclick={onClose}>Close</Button>
       {:else}
         <Button variant="secondary" onclick={onClose} disabled={deleting}>Cancel</Button>
-        <Button type="submit" form="delete-user-data-form" variant="danger" disabled={!confirmed || deleting}>
+        <Button type="submit" form="delete-user-data-form" variant="danger-solid" disabled={!confirmed || deleting}>
           {deleting ? 'Deleting…' : 'Delete user data'}
         </Button>
       {/if}

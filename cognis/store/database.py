@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import sqlite3
+import threading
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from types import TracebackType
@@ -18,7 +20,8 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy.pool import ConnectionPoolEntry, NullPool
+from sqlalchemy.pool import AsyncAdaptedQueuePool, ConnectionPoolEntry
+from sqlalchemy.util.queue import Queue, QueueCommon
 
 from cognis import json_codec
 from cognis.logging import get_logger
@@ -86,19 +89,83 @@ def _instrument_pool(engine: AsyncEngine) -> None:
         DB_POOL_INVALIDATIONS_TOTAL.inc()
 
 
+class _SQLiteConnection(sqlite3.Connection):
+    """Load the schema one connection at a time, and never close with an open transaction.
+
+    SQLite parses the whole schema on the first statement of every connection.
+    Parallel parses contend on SQLite's process-wide allocator mutex: they use many
+    times the CPU and finish no sooner. The lock is taken in the driver's worker
+    thread, so it never blocks the event loop.
+    """
+
+    _schema_load_lock = threading.Lock()
+    _closed = False
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        try:
+            # Never wait for a busy database under the lock: that would stall the
+            # connections to every other database. The first real statement then
+            # loads the schema and waits as usual.
+            (busy_timeout,) = self.execute("PRAGMA busy_timeout").fetchone()
+            self.execute("PRAGMA busy_timeout = 0")
+            try:
+                with self._schema_load_lock:
+                    self.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+            finally:
+                self.execute(f"PRAGMA busy_timeout = {busy_timeout}")
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """Roll back, then close.
+
+        A cancelled write is closed without a rollback, and its cursor can outlive the
+        connection until the next garbage collection. SQLite keeps a closed connection
+        with an unfinished statement alive, and with it the write lock.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.in_transaction:
+                self.rollback()
+        finally:
+            super().close()
+
+
+class _SQLitePool(AsyncAdaptedQueuePool):
+    """A pool that several event loops may use at the same time.
+
+    The asyncio queue of the base class is not thread-safe. This one never waits,
+    because the number of connections has no limit.
+    """
+
+    _queue_class: type[QueueCommon[ConnectionPoolEntry]] = Queue
+
+
 def create_engine(database_url: str, *, pool_size: int = 15, max_overflow: int = 0) -> AsyncEngine:
     """Create an async SQLAlchemy engine.
 
     Configures connection pooling and SQLite-specific settings. ``pool_size``
     connections stay open; up to ``max_overflow`` more serve a burst and are closed
-    when returned.
+    when returned. Both apply to PostgreSQL only.
     """
     connect_args: dict[str, object] = {}
     pool_kwargs: dict[str, object] = {}
 
     if database_url.startswith("sqlite"):
         connect_args["check_same_thread"] = False
-        pool_kwargs["poolclass"] = NullPool
+        connect_args["factory"] = _SQLiteConnection
+        # Keep a few connections, because each new one parses the schema again. Their
+        # number has no limit, so nested sessions can never wait for each other.
+        pool_kwargs["poolclass"] = _SQLitePool
+        pool_kwargs["pool_size"] = 5
+        pool_kwargs["max_overflow"] = -1
     else:
         # By default keep a 15-connection cap instead of discarding burst
         # connections and repeating synchronous driver authentication.

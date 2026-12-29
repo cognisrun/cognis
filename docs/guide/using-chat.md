@@ -507,6 +507,18 @@ available to the conversation author while the assigned executor retains the
 job, including shortly after it finishes. A preview server left running after
 an agent turn still counts as background work and keeps the purple indicator on.
 
+An agent working on a managed conversation for your chat can end its turn while
+background commands it started, such as a test run, still run. Its work stays
+in progress (state `background`): it is listed here and in **Work in flight**,
+and hooks such as Debrief wait for it. The supervising agent is told once, when
+the worker's last turn ends, with that turn's result. Any result that reaches
+the worker on its own later, such as a command or delegated result, is reported
+the same way. A turn the supervising agent waits for directly still returns
+when that turn ends; results of its background commands are reported later. If
+the commands end without their results reaching the worker, for example because
+an executor restarted, the supervising agent is told the work needs attention
+within a few minutes, or after an hour while the executor stays disconnected.
+
 Items that can be stopped show a **Stop** control; it asks for confirmation
 first. Stopping a task cancels it. Stopping agent work interrupts only its
 current turn; messages already queued for it still run, and the supervising
@@ -649,16 +661,27 @@ side threads can run at the same time in one conversation. A side thread that
 is interrupted, for example by a controller restart, is shown as failed.
 Other channels reply to `/btw` that it is available in the web and app chat.
 
-Long-lived ambient chats, such as web direct chats with an agent and external
-channel conversations, can also checkpoint after an idle gap. By default, if the
-active session has been idle for 6 hours and has at least 20 uncompacted events,
-Cognis compacts and rotates the active session before handling the next user
-message. The conversation itself remains continuous; only the active session
-context is refreshed. Normal web topic conversations are not idle-checkpointed.
+Long-lived chats, such as your main chat, web direct chats with an agent and
+external channel conversations, renew their session about once a day. When the
+chat has been quiet for 6 hours, its active session is at least 20 hours old and
+holds at least 20 uncompacted events, Cognis summarizes it by topic (open
+topics, standing preferences, pending requests, background work and the last
+exchanges) and continues in a fresh session that starts with that summary and
+the most recent messages. Cognis does this in the background while the chat is
+quiet, usually at night, so your next message is answered without waiting for
+it; if that was missed, the first message after the quiet period renews the
+session before it is answered. The conversation itself stays continuous and its
+earlier history remains readable and searchable. Background work started before
+a renewal, such as an agent working on your request, still belongs to the chat:
+it stays in the chat's background work, hooks wait for it, and it reports back
+when it finishes. Only `/new` makes earlier work history. A message sent while a
+renewal runs waits until it has finished. Topic conversations and managed agent
+conversations do not renew this way; they are compacted only when their context
+fills up.
 
 Admins can tune or disable this behavior with
-`session.long_lived_chat_idle_compaction_seconds` (`0` disables idle checkpoint
-compaction) and `session.long_lived_chat_idle_compaction_min_events`.
+`session.long_lived_chat_idle_compaction_seconds` (the quiet period; `0`
+disables renewal) and `session.long_lived_chat_idle_compaction_min_events`.
 
 Use `/undo` to remove the last normal user turn and everything the assistant produced after it from the visible timeline. Cognis keeps the underlying Intaris session history for auditability, rebases the same conversation onto a new active session, and reloads the current chat in place without changing the URL or creating a sidebar row. Use `/redo` before sending another normal message to restore the undone session. Sending a new normal message after `/undo` starts a divergent branch and clears redo.
 
@@ -847,8 +870,9 @@ Cognis ships as a Progressive Web App. On desktop browsers (Chrome/Edge/Safari) 
 When installed:
 
 - The app launches in a standalone window with no browser chrome, respecting the safe-area insets on iPhone notches.
-- The app shell (HTML, JS, CSS) is cached so the UI loads even when the network is unavailable. Conversations still require a live WebSocket connection.
-- Updates are applied automatically. When a new version is available, a small banner appears at the top of the screen with a "Reload" action.
+- The app shell (HTML, JS, CSS) is served from the device, so the app starts without waiting for the network and also loads offline. Conversations still require a live WebSocket connection to send.
+- Switching to another app and back keeps the screen as it was. iOS and iPadOS often close an installed app in the background; opening it again then shows the screen you left (the dashboard, open windows, the messages of open conversations and your drafts) from data on the device, without a loading screen, while Cognis confirms your session and refreshes the data in place. Requests and changes wait until the server has confirmed the account. If the session ended, or someone signed in to another account, the app quietly opens the sign-in page or that account's home instead. The device keeps this picture for the last signed-in account only, and signing out removes it.
+- A new version applies by itself only when it interrupts nobody: when the app starts, after a long absence, or on an idle dashboard. If it has waited for ten minutes, a small **Update ready · Reload** appears near the bottom of the screen. **Reload** brings back the same page, your open windows and your drafts. If some text would be lost, it says so and asks once more. **×** hides the offer for four hours.
 
 ## Mobile-specific behavior
 

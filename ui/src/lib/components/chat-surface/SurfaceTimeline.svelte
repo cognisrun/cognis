@@ -138,7 +138,8 @@
     observe = null,
     testId = 'timeline-viewport',
     followPausedLabel = 'Scroll to bottom',
-    class: className = 'relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain [overflow-anchor:auto] px-2.5 pb-1.5 pt-0 sm:px-4 sm:pb-4',
+    // The gutter is kept so a scrollbar appearing as rows load does not narrow and re-wrap every row.
+    class: className = 'relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain [overflow-anchor:auto] [scrollbar-gutter:stable] px-2.5 pb-1.5 pt-0 sm:px-4 sm:pb-4',
     live = false,
     liveLabel = 'Turn running',
     loading = false,
@@ -582,18 +583,22 @@
 
   function shrinkTailWindowIfPinned(): void {
     const total = items.length;
+    // Runs on every streamed frame. Every row depends on the window, so an unchanged window keeps its object.
+    const keep = (next: TimelineWindow) => {
+      if (next.start !== timelineWindow.start || next.end !== timelineWindow.end) timelineWindow = next;
+    };
     if (userScrolledUp) {
       // Membership transitions already map the reading range by identity.
       // Retain the count fallback for initial view/cache positioning.
-      timelineWindow = freezeTailWindow(timelineWindow, total, lastRenderableVisibleCount);
+      keep(freezeTailWindow(timelineWindow, total, lastRenderableVisibleCount));
       establishTimelineWindow();
       return;
     }
-    timelineWindow = reconcileLiveTailWindow(
+    keep(reconcileLiveTailWindow(
       timelineWindow,
       total,
       tailWindowRows,
-    );
+    ));
     establishTimelineWindow();
   }
 
@@ -1100,10 +1105,20 @@
           timelineReadingPosition = captureTimelineAnchor();
         }
       }
-      // Re-pin iff the user is pinned to the tail. tailPinned is always kept
-      // in sync with !userScrolledUp (single source of truth), so this is
-      // equivalent to: if (!userScrolledUp || bottomScrollPending) re-pin.
-      if (
+      // This observer is the one bottom anchor. While the reader follows the tail (also while an opening that
+      // lands at the tail settles), a block that grows after its data, metadata or image arrives is answered in
+      // the same frame, after layout and before paint, so the newest message never visibly moves. A deferred
+      // re-pin painted the grown block first and the last message jumped.
+      // Until an opening settles, its saved mode decides: the live flags may still describe the chat left.
+      const opening = positionSettled ? null : viewportStates.current();
+      const following = opening !== null
+        ? opening.state.mode === 'following'
+        : positionSettled && tailPinned && !userScrolledUp;
+      if (viewportElement && following && !hidden && !timelineWindowPending) {
+        writeProgrammaticScrollTop(viewportElement.scrollHeight);
+        lastDimensions = { scrollHeight: viewportElement.scrollHeight, clientHeight: viewportElement.clientHeight };
+      } else if (
+        // A pending bottom scroll still lands after this resize.
         positionSettled
         && shouldPreserveLiveTailOnResize({ tailPinned, autoScrollPending: bottomScrollPending })
       ) {

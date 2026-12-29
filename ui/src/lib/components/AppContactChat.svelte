@@ -238,12 +238,12 @@
     {/snippet}
     {#snippet actions()}
       {#if contact}
-        <ChatHeaderMenu mobileOnly={false} items={[
+        <ChatHeaderMenu items={[
           ...(contact.conversation_id ? [{ label: 'Rename conversation', icon: 'rename' as const, disabled: busy, run: () => { titleDraft = contact?.title ?? ''; editingTitle = true; } }] : []),
           ...(contact.can_reply ? [{ label: 'End conversation', icon: 'end' as const, disabled: busy, run: () => void end(false) }] : []),
           ...(!contact.blocked ? [{ label: 'Block sender', icon: 'block' as const, disabled: busy, run: () => void end(true) }] : []),
         ]} />
-        <SessionDetailsButton compact open={infoOpen} ariaControls={infoId} testId="app-contact-info-toggle" onclick={() => infoOpen = !infoOpen} />
+        <SessionDetailsButton open={infoOpen} ariaControls={infoId} testId="app-contact-info-toggle" onclick={() => infoOpen = !infoOpen} />
       {/if}
     {/snippet}
   </SessionLogHeader>

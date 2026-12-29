@@ -223,6 +223,8 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(_ensure_task_escalation_timeout_column)
         await conn.run_sync(_ensure_task_creator_agent_column)
         await conn.run_sync(_ensure_work_item_link_columns)
+        await conn.run_sync(_ensure_managed_link_origin_columns)
+        await conn.run_sync(_ensure_task_work_start_columns)
         await conn.run_sync(_ensure_workflow_creation_origin)
         await conn.run_sync(_ensure_configuring_agent_columns)
         await conn.run_sync(_ensure_task_session_policy_column)
@@ -333,6 +335,12 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(_ensure_coordination_leases_table)
         await conn.run_sync(_ensure_controller_instances_table)
         await conn.run_sync(_ensure_controller_instance_role_column)
+        await conn.run_sync(_ensure_credential_source_columns)
+        await conn.run_sync(_ensure_credential_store_connections_table)
+        await conn.run_sync(_ensure_credential_store_operators_table)
+        from cognis.store.credential_grant_cleanup import remove_orphaned_credential_grants
+
+        await conn.run_sync(remove_orphaned_credential_grants)
         await conn.run_sync(_ensure_direct_turn_requests_table)
         await conn.run_sync(_ensure_schedule_fires_table)
         await conn.run_sync(_ensure_schedule_precheck)
@@ -343,6 +351,9 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(ensure_app_channels)
         await conn.run_sync(ensure_app_contact_schema)
         await conn.run_sync(repair_app_contact_titles)
+        from cognis.store.inbox_retirement import retire_comment_reply_notifications
+
+        await conn.run_sync(retire_comment_reply_notifications)
         from cognis.store.feedback_safety_v1 import install_feedback_safety
 
         await conn.run_sync(install_feedback_safety)
@@ -448,6 +459,49 @@ def _ensure_controller_instance_role_column(sync_conn: object) -> None:
         sync_conn.execute(  # type: ignore[attr-defined]
             text("ALTER TABLE controller_instances ADD COLUMN process_role VARCHAR")
         )
+
+
+def _ensure_credential_source_columns(sync_conn: object) -> None:
+    """Add the external credential source columns (migration 230); rows stay built-in."""
+
+    inspector = cast(Any, inspect(sync_conn))
+    if "credentials" not in inspector.get_table_names():
+        return
+    columns = {column["name"] for column in inspector.get_columns("credentials")}
+    execute = sync_conn.execute  # type: ignore[attr-defined]
+    json_type = sa.JSON().compile(dialect=cast(Connection, sync_conn).dialect)
+    # PostgreSQL replicas can bootstrap concurrently, so the check-then-add must be atomic there.
+    if_not_exists = (
+        " IF NOT EXISTS" if cast(Connection, sync_conn).dialect.name == "postgresql" else ""
+    )
+    if "source" not in columns:
+        execute(
+            text(
+                f"ALTER TABLE credentials ADD COLUMN{if_not_exists} "
+                "source VARCHAR NOT NULL DEFAULT 'builtin'"
+            )
+        )
+    if "external_ref" not in columns:
+        execute(text(f"ALTER TABLE credentials ADD COLUMN{if_not_exists} external_ref {json_type}"))
+
+
+def _ensure_credential_store_connections_table(sync_conn: object) -> None:
+    """Create the vault connections table (migration 231) with its composite credential FK.
+
+    A new table carries its constraints from creation, so no ALTER of ``credentials`` is needed.
+    """
+
+    from cognis.store.models import CredentialStoreConnectionRow
+
+    cast(Any, CredentialStoreConnectionRow.__table__).create(bind=sync_conn, checkfirst=True)
+
+
+def _ensure_credential_store_operators_table(sync_conn: object) -> None:
+    """Create the vault connection operators table (migration 232)."""
+
+    from cognis.store.models import CredentialStoreOperatorRow
+
+    cast(Any, CredentialStoreOperatorRow.__table__).create(bind=sync_conn, checkfirst=True)
 
 
 def _ensure_direct_turn_requests_table(sync_conn: object) -> None:
@@ -1226,6 +1280,47 @@ def _ensure_work_item_link_columns(sync_conn: object) -> None:
     ):
         if inspector.has_table(table):
             connection.execute(text(f"CREATE INDEX IF NOT EXISTS {name} ON {table} ({columns})"))
+
+
+def _ensure_managed_link_origin_columns(sync_conn: object) -> None:
+    """Add managed conversation link origin columns and their index (migration 228)."""
+
+    connection = cast(Any, sync_conn)
+    inspector = inspect(connection)
+    if not inspector.has_table("managed_conversation_links"):
+        return
+    existing = {column["name"] for column in inspector.get_columns("managed_conversation_links")}
+    for name in ("origin_type", "origin_id", "origin_anchor"):
+        if name not in existing:
+            connection.execute(
+                text(f"ALTER TABLE managed_conversation_links ADD COLUMN {name} VARCHAR")
+            )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_managed_conversation_links_owner_origin "
+            "ON managed_conversation_links (user_email, origin_type, origin_id)"
+        )
+    )
+
+
+def _ensure_task_work_start_columns(sync_conn: object) -> None:
+    """Add the board work authorization and slot columns and the slot index (migration 234)."""
+
+    connection = cast(Any, sync_conn)
+    inspector = inspect(connection)
+    if not inspector.has_table("tasks"):
+        return
+    existing = {column["name"] for column in inspector.get_columns("tasks")}
+    for name, column_type in (
+        ("work_authorization", "JSON"),
+        ("work_slot", "VARCHAR(64)"),
+        ("work_slot_limit", "INTEGER"),
+    ):
+        if name not in existing:
+            connection.execute(text(f"ALTER TABLE tasks ADD COLUMN {name} {column_type}"))
+    connection.execute(
+        text("CREATE INDEX IF NOT EXISTS ix_tasks_work_slot ON tasks (work_slot, status)")
+    )
 
 
 def _ensure_local_model_runtime_columns(sync_conn: object) -> None:
@@ -3841,26 +3936,29 @@ async def bootstrap_runtime(
         max_overflow=config.db_max_overflow,
     )
     session_factory = create_session_factory(engine)
-    if config.schema_mode == "auto":
-        await run_schema_bootstrap(engine)
-    else:
-        schema_status = await validate_schema(engine)
-        if not schema_status.compatible:
-            await engine.dispose()
-            raise RuntimeError(schema_status.error or "Database schema is incompatible")
+    try:
+        if config.schema_mode == "auto":
+            await run_schema_bootstrap(engine)
+        else:
+            schema_status = await validate_schema(engine)
+            if not schema_status.compatible:
+                raise RuntimeError(schema_status.error or "Database schema is incompatible")
 
-    from cognis.store.step_profiles import seed_step_profiles
+        from cognis.store.step_profiles import seed_step_profiles
 
-    async with session_factory() as session:
-        await _lock_initial_admin_seed(session, config)
-        await seed_default_settings(session)
-        await seed_step_profiles(session)
-        await seed_system_agents(session)
-        await seed_builtin_management_skills(session)
-        from cognis.core.packages.service import seed_bundled_packages
+        async with session_factory() as session:
+            await _lock_initial_admin_seed(session, config)
+            await seed_default_settings(session)
+            await seed_step_profiles(session)
+            await seed_system_agents(session)
+            await seed_builtin_management_skills(session)
+            from cognis.core.packages.service import seed_bundled_packages
 
-        await seed_bundled_packages(session)
-        config = await maybe_seed_initial_admin(session, config, password_hasher)
-        await session.commit()
+            await seed_bundled_packages(session)
+            config = await maybe_seed_initial_admin(session, config, password_hasher)
+            await session.commit()
+    except BaseException:
+        await engine.dispose()
+        raise
 
     return config, engine, session_factory, SetupTokenManager()

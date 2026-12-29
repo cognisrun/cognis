@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from urllib.parse import urlparse
 
 from cognis.core.anchored_output import AnchoredTextBuilder, compact_snippet
@@ -197,6 +198,117 @@ def build_search_tool_result(
             **metadata,
         },
     )
+
+
+def render_backend_provenance(result: ToolResult) -> ToolResult:
+    """Show which backend answered, and what was tried first, in the result text.
+
+    The backend chain owns this: it reads the final chain metadata
+    (``backend``, ``backends_attempted``, ``fallback_reasons``, browser
+    challenge keys) after every fallback has settled. Anchored output gets the
+    lines in its leading ``[[metadata]]`` section, or a new leading ``[[backend]]``
+    section, and the anchors move with them. Other output gets them appended.
+    """
+    metadata = result.metadata or {}
+    lines = _provenance_lines(metadata, is_error=result.is_error)
+    if not lines:
+        return result
+    stored = metadata.get("stored_output")
+    anchors = metadata.get("output_anchors")
+    if result.is_error or not isinstance(stored, str) or not isinstance(anchors, list):
+        result.output = "\n".join([result.output.rstrip(), *lines])
+        return result
+    in_metadata = _first_line(stored) == "[[metadata]]"
+    result.output = _insert_provenance(result.output, lines, in_metadata=in_metadata)
+    result.metadata = {
+        **metadata,
+        "stored_output": _insert_provenance(stored, lines, in_metadata=in_metadata),
+        "output_anchors": _insert_provenance_anchors(anchors, len(lines), in_metadata=in_metadata),
+    }
+    return result
+
+
+def _provenance_lines(metadata: dict[str, Any], *, is_error: bool) -> list[str]:
+    attempted_raw = metadata.get("backends_attempted")
+    attempted = [str(name) for name in attempted_raw] if isinstance(attempted_raw, list) else []
+    reasons_raw = metadata.get("fallback_reasons")
+    reasons = (
+        {str(name): str(reason) for name, reason in reasons_raw.items()}
+        if isinstance(reasons_raw, dict)
+        else {}
+    )
+    reason_text = (
+        f" ({', '.join(f'{name}: {reason}' for name, reason in reasons.items())})"
+        if reasons
+        else ""
+    )
+    path = " → ".join(attempted)
+    gate: list[str] = []
+    if metadata.get("browser_challenge_attempted"):
+        # The browser challenge resolver only handles Cloudflare interstitials.
+        outcome = "resolved" if metadata.get("browser_challenge_resolved") else "unresolved"
+        gate.append(f"Challenge: cloudflare {outcome}")
+    captcha = metadata.get("browser_captcha")
+    if isinstance(captcha, dict) and captcha.get("state"):
+        gate.append(f"Captcha: {captcha.get('provider') or 'unknown'} {captcha['state']}")
+    if is_error:
+        return [*gate, f"Backends attempted: {path or 'none'}{reason_text}"]
+    lines: list[str] = []
+    backend = metadata.get("backend")
+    if isinstance(backend, str) and backend:
+        detail = _backend_detail(backend, metadata)
+        lines.append(f"Backend: {backend}{f' ({detail})' if detail else ''}")
+    if len(attempted) > 1 or (attempted and reasons):
+        lines.append(f"Fallback: {path}{reason_text}")
+    return [*lines, *gate]
+
+
+def _backend_detail(backend: str, metadata: dict[str, Any]) -> str:
+    if backend != "browser":
+        return ""
+    engines = metadata.get("search_engines_succeeded")
+    if isinstance(engines, list) and engines:
+        return ", ".join(str(engine) for engine in engines)
+    mode = metadata.get("browser_fetch_mode")
+    return mode if isinstance(mode, str) else ""
+
+
+def _first_line(text: str) -> str:
+    return text.split("\n", 1)[0].strip()
+
+
+def _insert_provenance(text: str, lines: list[str], *, in_metadata: bool) -> str:
+    if in_metadata:
+        head, _, rest = text.partition("\n")
+        return "\n".join([head, *lines, rest] if rest else [head, *lines])
+    return "\n".join(["[[backend]]", *lines, "", text])
+
+
+def _insert_provenance_anchors(anchors: list[Any], count: int, *, in_metadata: bool) -> list[Any]:
+    """Move anchors for ``count`` inserted lines; a new section also gets its own anchor."""
+    shift = count if in_metadata else count + 2
+    moved: list[Any] = []
+    for item in anchors:
+        if not isinstance(item, dict):
+            moved.append(item)
+            continue
+        entry = dict(item)
+        is_metadata = in_metadata and entry.get("anchor") == "metadata"
+        if isinstance(entry.get("start_line"), int) and not is_metadata:
+            entry["start_line"] += shift
+        if isinstance(entry.get("end_line"), int):
+            entry["end_line"] += shift
+        moved.append(entry)
+    if in_metadata:
+        return moved
+    section = {
+        "anchor": "backend",
+        "label": "Backend",
+        "kind": "backend",
+        "start_line": 1,
+        "end_line": count + 1,
+    }
+    return [section, *moved]
 
 
 def _apply_freshness_contract(
@@ -615,6 +727,7 @@ def _document_metadata_lines(document: dict[str, object]) -> list[str]:
     browser_fetch_mode = document.get("browser_fetch_mode")
     if isinstance(browser_fetch_mode, str) and browser_fetch_mode.strip():
         lines.append(f"Browser mode: {browser_fetch_mode.strip()}")
+    lines.extend(_pagination_lines(document))
     for label, key in fields:
         value = document.get(key)
         if isinstance(value, str) and value.strip():
@@ -623,6 +736,22 @@ def _document_metadata_lines(document: dict[str, object]) -> list[str]:
     hero = next((image for image in images if image.get("role") == "hero"), None)
     if hero and isinstance(hero.get("url"), str):
         lines.append(f"Hero image: {_compact_field(str(hero['url']), max_chars=1000)}")
+    return lines
+
+
+def _pagination_lines(document: dict[str, object]) -> list[str]:
+    current = document.get("current_page")
+    count = document.get("page_count")
+    next_url = document.get("next_page_url")
+    lines: list[str] = []
+    if isinstance(current, int) and isinstance(count, int):
+        lines.append(f"Pages: {current} of {count}")
+    elif isinstance(count, int):
+        lines.append(f"Pages: {count}")
+    elif isinstance(current, int):
+        lines.append(f"Page: {current}")
+    if isinstance(next_url, str) and next_url:
+        lines.append(f"Next page: {_compact_field(next_url, max_chars=1000)}")
     return lines
 
 

@@ -6,27 +6,31 @@
  * Didomi, TrustArc, Iubenda, Usercentrics, CookieYes, Borlabs, plus generic
  * heuristics) and clicks the configured action button.
  *
- * Configuration is supplied by the controller via two globals injected
- * BEFORE this script:
+ * The browser manager replaces the argument slot on the last line with the
+ * configuration before installing the script:
  *
- *   window.__cognis_autoconsent = {
+ *   {
  *     action: "accept" | "reject" | "off",
  *     delayMs: 800,
- *     disabledHosts: ["example.com", ...]
- *   };
+ *     disabledHosts: ["example.com", ...],
+ *     openShadowRoots: true | false
+ *   }
  *
  * If `action === "off"` or the current hostname matches any entry in
  * `disabledHosts` (suffix match), the script no-ops.
+ *
+ * Page scripts share this script's window: define no globals and log nothing,
+ * so that a site cannot tell the script by name.
  *
  * This is a self-contained, runtime-agnostic alternative to a full library
  * like @duckduckgo/autoconsent. It is deliberately small (no
  * controller/page message protocol) so it works identically in headless
  * Playwright, headed Patchright, and inside extensions if reused later.
  */
-(() => {
+((config) => {
   "use strict";
 
-  const cfg = (window.__cognis_autoconsent || {});
+  const cfg = (config || {});
   const action = (cfg.action || "off").toLowerCase();
   if (action !== "accept" && action !== "reject") return;
 
@@ -43,7 +47,8 @@
 
   // Some CMPs render their controls in closed shadow roots. Keep only
   // consent-shaped hosts inspectable so generic rules can reach them without
-  // opening unrelated application components.
+  // opening unrelated application components. A page can read the replaced
+  // function, so the manager turns this off where the browser must look native.
   const nativeAttachShadow = Element.prototype.attachShadow;
   function consentAttachShadow(init) {
     const marker = normalizeText([
@@ -58,8 +63,9 @@
     }
     return nativeAttachShadow.call(this, init);
   }
-  Element.prototype.attachShadow = consentAttachShadow;
+  if (cfg.openShadowRoots) Element.prototype.attachShadow = consentAttachShadow;
   let attemptRoots = null;
+  let clickedAt = 0;
 
   function restoreAttachShadow() {
     if (Element.prototype.attachShadow === consentAttachShadow) {
@@ -209,15 +215,7 @@
     const targets = (action === "accept" ? rule.accept : rule.reject) || [];
     if (!targets.length) return false;
     for (const sel of targets) {
-      if (clickIfVisible(sel)) {
-        try {
-          // eslint-disable-next-line no-console
-          console.debug("[cognis-autoconsent] " + rule.name + " " + action);
-        } catch {
-          /* console may be unavailable in some sandboxed contexts */
-        }
-        return true;
-      }
+      if (clickIfVisible(sel)) return true;
     }
     return false;
   }
@@ -382,7 +380,6 @@
         try {
           btn.click();
           markClicked();
-          try { console.debug("[cognis-autoconsent] heuristic " + action + ": " + label); } catch {}
           return true;
         } catch {
           /* try next */
@@ -421,25 +418,12 @@
     }
   }
 
-  function clickedCookieBannerRecently() {
-    try {
-      const clickedAt = Number(window.__cognis_autoconsent_clicked_at || 0);
-      return clickedAt > 0 && Date.now() - clickedAt < 5000;
-    } catch {
-      return false;
-    }
-  }
-
   function markClicked() {
-    try {
-      window.__cognis_autoconsent_clicked_at = Date.now();
-    } catch {
-      /* ignore */
-    }
+    clickedAt = Date.now();
   }
 
   function cleanupAfterClick() {
-    if (!clickedCookieBannerRecently()) return;
+    if (!clickedAt || Date.now() - clickedAt >= 5000) return;
     restoreAttachShadow();
     setTimeout(removeConsentBackdrops, 250);
     setTimeout(removeConsentBackdrops, 1000);
@@ -480,4 +464,4 @@
   } else {
     start();
   }
-})();
+})(__AUTOCONSENT_CONFIG__);

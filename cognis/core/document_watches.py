@@ -32,6 +32,7 @@ _ACCESS_NEUTRAL_KINDS = frozenset(
         ClusterSignalKind.NOTIFICATION_STATE_CHANGED,
         ClusterSignalKind.INBOX_CHANGED,
         ClusterSignalKind.PREFERENCES_CHANGED,
+        ClusterSignalKind.DOCK_OPEN_ITEMS_CHANGED,
         ClusterSignalKind.SIDE_THREAD_CHANGED,
         ClusterSignalKind.SCHEDULE_ACTION_CHANGED,
         ClusterSignalKind.EXECUTOR_STATE_CHANGED,

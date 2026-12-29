@@ -19,6 +19,7 @@ from sqlalchemy import select
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from cognis import json_codec as json
+from cognis.core.captcha_solving import CaptchaSolveBindings, CaptchaSolver
 from cognis.core.executor_connection_ownership import (
     EXECUTOR_CONNECTION_LEASE_TTL_SECONDS,
     ExecutorConnectionOwner,
@@ -30,6 +31,7 @@ from cognis.executor_transport import (
     JSONMessageSender,
 )
 from cognis.logging import get_logger
+from cognis.models.captcha import CAPTCHA_CANCEL_METHOD, CAPTCHA_SOLVE_METHOD
 from cognis.models.config import ProviderHealth
 from cognis.models.executor_calls import normalize_executor_call_snapshot
 from cognis.models.executor_resources import normalize_executor_resource_snapshot
@@ -55,6 +57,7 @@ from cognis.providers.executor.program_rpc import program_rpc_key, program_rpc_k
 from cognis.providers.executor.shell_status import ShellStatusReads
 from cognis.store.coordination import DatabaseLeaseStore, Lease, database_now_expression
 from cognis.store.models import CoordinationLeaseRow, ExecutorRow, executor_observed_tools_deferred
+from cognis.tool_result_masking import SECRET_VALUES_KEY
 from cognis.tools.executor.lsp.runtime import (
     LSP_STATUS_CAPABILITY,
     LSPStatusReport,
@@ -376,6 +379,10 @@ class WebSocketExecutorConnection:
         self._inference_queues: dict[str, asyncio.Queue[dict[str, Any]]] = {}
         self._inference_overflowed: set[str] = set()
         self._tool_chunk_callbacks: dict[str, ToolOutputChunkCallback] = {}
+        # Calls that carry resolved credential values to an executor that cannot
+        # mask them at the source: their progress is not forwarded and they
+        # cannot move to the background, where unmasked output would persist.
+        self._unmasked_secret_calls: set[str] = set()
         self._tool_progress_tasks: dict[str, set[asyncio.Task[Any]]] = {}
         self._tool_progress_overflowed: set[str] = set()
         self._program_tool_call_handlers: dict[
@@ -383,6 +390,9 @@ class WebSocketExecutorConnection:
             Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
         ] = {}
         self._program_tool_call_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._captcha_solver: CaptchaSolver | None = None
+        self._captcha_bindings = CaptchaSolveBindings()
+        self._captcha_solve_tasks: dict[str, asyncio.Task[Any]] = {}
 
         # Channel adapter notification callbacks (account_id → callback)
         self._channel_message_callbacks: dict[str, Any] = {}
@@ -487,6 +497,25 @@ class WebSocketExecutorConnection:
         finally:
             if self._program_tool_call_tasks.get(request_id) is task:
                 self._program_tool_call_tasks.pop(request_id, None)
+
+    async def _answer_captcha_solve(self, request_id: str, params: dict[str, Any]) -> None:
+        """Answer one executor captcha request outside the receive loop."""
+        task = asyncio.current_task()
+        if task is not None:
+            self._captcha_solve_tasks[request_id] = task
+        try:
+            result = await self._captcha_bindings.solve(self._captcha_solver, params)
+            # The answer no longer needs the image.
+            del params
+            await self._ensure_current_ownership()
+            await self._send_rpc_message({"jsonrpc": "2.0", "id": request_id, "result": result})
+        finally:
+            if self._captcha_solve_tasks.get(request_id) is task:
+                self._captcha_solve_tasks.pop(request_id, None)
+
+    def register_captcha_solver(self, solver: CaptchaSolver | None) -> None:
+        """Set the solver that answers captcha requests of calls on this connection."""
+        self._captcha_solver = solver
 
     @property
     def epoch(self) -> int | None:
@@ -600,7 +629,7 @@ class WebSocketExecutorConnection:
         _retry_attempted: bool = False,
     ) -> dict[str, Any]:
         """Send a JSON-RPC request and await the correlated response."""
-        if method in {"executor.configure", "executor.mcp.retry"}:
+        if method in {"executor.configure", "executor.mcp.retry", "executor.mcp.replace_server"}:
             self._invalidate_tool_catalog()
         if not self._connected:
             raise ExecutorDisconnectedError(
@@ -1011,6 +1040,28 @@ class WebSocketExecutorConnection:
     ) -> ToolResult:
         """Execute a tool call on the remote executor."""
         call_id = tool_call.executor_call_id
+        if (
+            tool_call.runtime_metadata.get(SECRET_VALUES_KEY)
+            and tool_call.arguments.get("run_in_background") is True
+            and not self.capabilities.credential_masking
+        ):
+            # Decided on this physical connection's live capability, not on a
+            # requester's snapshot: a background job's output outlives the call and
+            # only an executor that masks at the source keeps it masked.
+            return ToolResult(
+                output=(
+                    "This executor cannot mask credential values in background output. "
+                    "Run the command in the foreground, or use an executor that supports "
+                    "credential masking."
+                ),
+                is_error=True,
+                metadata={
+                    "code": "credential_masking_unavailable",
+                    "outcome_certainty": "known",
+                    "execution_state": "not_dispatched",
+                    "delivery_state": DeliveryState.NOT_SENT.value,
+                },
+            )
         tracked = False
         if self._tool_call_started is not None:
             tracked = self._tool_call_started()
@@ -1024,16 +1075,25 @@ class WebSocketExecutorConnection:
                         "retryable": False,
                     },
                 )
-        if output_chunk_callback is not None:
+        if tool_call.runtime_metadata.get(SECRET_VALUES_KEY) and not (
+            self.capabilities.credential_masking
+        ):
+            self._unmasked_secret_calls.add(call_id)
+        elif output_chunk_callback is not None:
             self._tool_chunk_callbacks[call_id] = output_chunk_callback
         try:
+            # The physical connection that runs the call owns its captcha binding,
+            # also for calls forwarded from another replica.
+            dispatched = await self._captcha_bindings.bind(
+                self._captcha_solver, tool_call, call_id=call_id
+            )
             result = await self.rpc_call(
                 "tool.execute",
                 {
                     "call_id": call_id,
                     "tool_name": tool_call.name,
                     "arguments": tool_call.arguments,
-                    "runtime_metadata": tool_call.runtime_metadata,
+                    "runtime_metadata": dispatched.runtime_metadata,
                     "execution_scope_id": tool_call.execution_scope_id,
                     "timeout_seconds": timeout_seconds or 300,
                 },
@@ -1126,12 +1186,16 @@ class WebSocketExecutorConnection:
             error_detail = str(exc)[:500]
             return ToolResult(output=f"Tool execution failed: {error_detail}", is_error=True)
         finally:
+            self._captcha_bindings.release(call_id)
             self._tool_chunk_callbacks.pop(call_id, None)
+            self._unmasked_secret_calls.discard(call_id)
             if tracked and self._tool_call_finished is not None:
                 self._tool_call_finished()
 
     async def cancel_call(self, call_id: str) -> None:
         """Cancel a running tool execution on the remote executor."""
+        # A cancelled call may not solve captchas while the executor acknowledges.
+        self._captcha_bindings.release(call_id)
         try:
             await self.rpc_call("tool.cancel", {"call_id": call_id}, timeout=10.0)
         except Exception:
@@ -1149,8 +1213,34 @@ class WebSocketExecutorConnection:
         callers observe a ``TimeoutError`` rather than an RPC error.
         """
 
-        result = await self.rpc_call("tool.background", {"call_id": call_id}, timeout=timeout)
-        return parse_tool_background_rpc_result(result)
+        return parse_tool_background_rpc_result(
+            await self.request_background_reply(call_id, timeout=timeout)
+        )
+
+    async def request_background_reply(
+        self,
+        call_id: str,
+        *,
+        timeout: float = TOOL_BACKGROUND_RPC_TIMEOUT_SECONDS,
+        on_sent: Callable[[], Awaitable[None]] | None = None,
+    ) -> Any:
+        """Send ``tool.background`` and return the executor's full reply.
+
+        The one place that applies the credential-masking guard: a call that
+        carries resolved credential values to an executor that cannot mask them
+        is never moved to the background, and nothing is sent for it. Relays use
+        this reply and ``on_sent`` so delivery facts stay accurate.
+        """
+
+        if call_id in self._unmasked_secret_calls:
+            return {
+                "call_id": call_id,
+                "accepted": False,
+                "outcome": ToolBackgroundRequestOutcome.NOT_BACKGROUNDABLE.value,
+            }
+        return await self.rpc_call(
+            "tool.background", {"call_id": call_id}, timeout=timeout, on_sent=on_sent
+        )
 
     async def cancel_inference(self, request_id: str) -> dict[str, Any] | None:
         try:
@@ -1676,6 +1766,22 @@ class WebSocketExecutorConnection:
                         params.get("request_id") if isinstance(params, dict) else None
                     )
                     task = self._program_tool_call_tasks.get(str(cancel_request_id))
+                    if task is not None and task is not asyncio.current_task():
+                        task.cancel()
+                elif method == CAPTCHA_SOLVE_METHOD:
+                    params = data.get("params", {})
+                    if msg_id is None or not isinstance(params, dict):
+                        continue
+                    self._track_notification_task(
+                        self._answer_captcha_solve(str(msg_id), params),
+                        name=f"executor-captcha-solve-{self.executor_id}",
+                    )
+                elif method == CAPTCHA_CANCEL_METHOD:
+                    params = data.get("params", {})
+                    cancel_request_id = (
+                        params.get("request_id") if isinstance(params, dict) else None
+                    )
+                    task = self._captcha_solve_tasks.get(str(cancel_request_id))
                     if task is not None and task is not asyncio.current_task():
                         task.cancel()
                 elif method == "llm.chunk":
@@ -2237,6 +2343,7 @@ class WebSocketExecutorProvider:
         self._oauth_loopback_callback: Any | None = None
         self._local_model_progress_callback: Any | None = None
         self._local_model_completed_callback: Any | None = None
+        self._captcha_solver: CaptchaSolver | None = None
         self._browser_terminal_state_path = browser_terminal_state_path
         self._pending_browser_terminal = self._load_browser_terminal_pending()
         self._browser_terminal_flush_tasks: dict[str, asyncio.Task[None]] = {}
@@ -2581,6 +2688,7 @@ class WebSocketExecutorProvider:
             on_progress=self._local_model_progress_callback,
             on_completed=self._local_model_completed_callback,
         )
+        conn.register_captcha_solver(self._captcha_solver)
         if start_receiver:
             conn.start_receiver()
 
@@ -2729,6 +2837,13 @@ class WebSocketExecutorProvider:
         for connection in self._connections.values():
             connection.register_oauth_loopback_callback(callback)
 
+    def register_captcha_solver(self, solver: CaptchaSolver | None) -> None:
+        """Set the captcha solver for all current and future executor connections."""
+
+        self._captcha_solver = solver
+        for connection in self._connections.values():
+            connection.register_captcha_solver(solver)
+
     def register_local_model_callbacks(
         self,
         *,
@@ -2873,6 +2988,11 @@ class WebSocketExecutorProvider:
                 "registered_executors": len(self._handles),
             },
         )
+
+    def local_executor_ids(self) -> list[str]:
+        """Executors whose physical connection this controller owns now."""
+
+        return [executor_id for executor_id, conn in self._connections.items() if conn.connected]
 
     def get_local_connection(self, executor_id: str) -> WebSocketExecutorConnection | None:
         """Get only a physical connection owned by this controller."""

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from cognis.tools.executor.browser import manager as manager_module
 from cognis.tools.executor.browser.manager import (
     BrowserLifecycleError,
     BrowserManager,
@@ -105,6 +106,64 @@ async def test_native_bootstrap_warms_new_patchright_chrome_profile_once(
     )
     assert not (profile / ".cognis-native-bootstrap.html").exists()
     assert (profile / ".cognis-native-bootstrap-v1").is_file()
+
+
+@pytest.mark.asyncio
+async def test_native_bootstrap_kills_chrome_when_cancelled_again_while_it_exits(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(manager_module, "_NATIVE_BOOTSTRAP_EXIT_SECONDS", 0.2, raising=False)
+    manager = BrowserManager(runtime="patchright", channel="chrome", native_bootstrap_seconds=30)
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    started = asyncio.Event()
+    exited = asyncio.Event()
+    signals: list[str] = []
+
+    class _Process:
+        returncode: int | None = None
+
+        async def wait(self) -> int | None:
+            await exited.wait()
+            return self.returncode
+
+        def terminate(self) -> None:
+            # This Chrome does not exit on SIGTERM.
+            signals.append("terminate")
+
+        def kill(self) -> None:
+            signals.append("kill")
+            self.returncode = -9
+            exited.set()
+
+    async def _create(*_args: object, **_kwargs: object) -> _Process:
+        started.set()
+        return _Process()
+
+    monkeypatch.setattr(manager, "_native_chrome_executable", lambda: "/chrome")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _create)
+
+    warm_up = asyncio.create_task(
+        manager._bootstrap_native_profile(  # noqa: SLF001
+            user_data_dir=profile,
+            url="https://example.com",
+            display=":99",
+        )
+    )
+    await started.wait()
+    await asyncio.sleep(0.05)
+    warm_up.cancel()
+    await asyncio.sleep(0.05)
+    # Cancelled again while it waits for Chrome to exit after SIGTERM.
+    warm_up.cancel()
+    await asyncio.wait({warm_up}, timeout=5)
+
+    assert warm_up.cancelled()
+    # Chrome was killed before the cancellation propagated, so it no longer
+    # holds the profile when the open releases it.
+    assert signals == ["terminate", "kill"]
+    assert not (profile / ".cognis-native-bootstrap.html").exists()
 
 
 @pytest.mark.asyncio
@@ -203,6 +262,7 @@ async def test_native_bootstrap_is_not_used_for_headless_persistent_context(
     monkeypatch.setattr(manager, "_apply_context_defaults", _defaults)
 
     await manager._open_persistent_context(  # noqa: SLF001
+        session=BrowserSession(session_id="browser", context=None, page=None),
         url="https://example.com",
         headless=True,
         auth_state=None,
@@ -1165,6 +1225,7 @@ def test_browser_manager_response_activity_bump_is_throttled() -> None:
 
 def test_browser_manager_session_settings_override_without_mutating_defaults() -> None:
     manager = BrowserManager(
+        runtime="playwright",
         auto_consent="accept",
         stealth_enabled=True,
         fingerprint_hardening=True,
@@ -1432,6 +1493,152 @@ async def test_open_session_records_returned_display(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.asyncio
+async def test_open_waits_for_its_profile_when_it_starts_closing_during_the_slot_wait(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(manager_module, "_CLOSE_WAIT_SECONDS", 1.0, raising=False)
+    manager = BrowserManager(max_sessions=2, profile_base_dir=str(tmp_path))
+    owner = _browser_owner("owner")
+    release_old_close = asyncio.Event()
+
+    class _Context:
+        def __init__(self, *, slow: bool = False) -> None:
+            self.slow = slow
+
+        async def close(self) -> None:
+            if self.slow:
+                # Chrome holds the profile until it has exited.
+                await release_old_close.wait()
+
+    async def _goto(*_a: object, **_k: object) -> None:
+        return None
+
+    async def _open_context(**_: object) -> tuple[object, object, Path, None, int]:
+        return _Context(), SimpleNamespace(url="", goto=_goto), tmp_path / "site", None, 1
+
+    manager._open_persistent_context = _open_context  # type: ignore[method-assign]  # noqa: SLF001
+    for session_id, profile_id, context in (
+        ("old", "site", _Context(slow=True)),
+        ("other", None, _Context()),
+    ):
+        manager._sessions[session_id] = BrowserSession(  # noqa: SLF001
+            session_id=session_id,
+            context=context,
+            page=SimpleNamespace(url=""),
+            owner=owner,
+            profile_mode="persistent_local" if profile_id else "ephemeral",
+            profile_id=profile_id,
+        )
+
+    opening = asyncio.create_task(
+        manager.open_session(
+            session_id="new",
+            url="https://example.com",
+            profile_mode="persistent_local",
+            profile_id="site",
+            wait_for_slot=True,
+            wait_timeout_seconds=10,
+            owner=owner,
+        )
+    )
+    # The pool is full, longer than the open may wait for closes; waiting
+    # for a slot does not use up that budget.
+    await asyncio.sleep(1.2)
+    assert not opening.done()
+    # While the open waits for a slot, the old session of its profile starts
+    # closing (as the idle reaper does) and another session frees a slot.
+    old_close = asyncio.create_task(manager.close_session("old", owner=owner))
+    await asyncio.sleep(0)
+    assert await manager.close_session("other", owner=owner) is True
+    await asyncio.sleep(0.5)
+    assert not opening.done()
+    release_old_close.set()
+    await asyncio.wait({opening, old_close}, timeout=5)
+
+    assert opening.result().profile_id == "site"
+    assert old_close.result() is True
+
+
+@pytest.mark.asyncio
+async def test_open_waits_for_a_profile_close_within_one_budget(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(manager_module, "_CLOSE_WAIT_SECONDS", 0.3, raising=False)
+    manager = BrowserManager(profile_base_dir=str(tmp_path))
+    owner = _browser_owner("owner")
+    release_close = asyncio.Event()
+
+    class _Context:
+        async def close(self) -> None:
+            await release_close.wait()  # Chrome takes longer than the budget.
+
+    manager._sessions["old"] = BrowserSession(  # noqa: SLF001
+        session_id="old",
+        context=_Context(),
+        page=SimpleNamespace(url=""),
+        owner=owner,
+        profile_mode="persistent_local",
+        profile_id="site",
+    )
+    old_close = asyncio.create_task(manager.close_session("old", owner=owner))
+    await asyncio.sleep(0)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    with pytest.raises(BrowserLifecycleError) as exc_info:
+        await manager.open_session(
+            session_id="new",
+            url="https://example.com",
+            profile_mode="persistent_local",
+            profile_id="site",
+            owner=owner,
+        )
+    elapsed = loop.time() - started
+
+    assert exc_info.value.code == "browser_profile_locked"
+    # The check before the slot and the one at the profile share one budget;
+    # separate budgets would take twice as long.
+    assert 0.25 <= elapsed < 0.5
+    release_close.set()
+    assert await old_close is True
+
+
+@pytest.mark.asyncio
+async def test_cancelled_open_stops_its_unused_runtime_after_waiting_for_a_busy_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(manager_module, "_OPEN_TEARDOWN_SECONDS", 0.2, raising=False)
+    manager = BrowserManager(profile_mode_default="ephemeral")
+    runtime_started = asyncio.Event()
+    runtime_stopped = asyncio.Event()
+
+    class _Playwright:
+        async def stop(self) -> None:
+            runtime_stopped.set()
+
+    async def _ensure_runtime(*, headless: bool) -> None:
+        manager._playwrights[headless] = _Playwright()  # noqa: SLF001
+        runtime_started.set()
+        await asyncio.Event().wait()  # The shared browser never answers.
+
+    monkeypatch.setattr(manager, "ensure_runtime", _ensure_runtime)
+
+    opening = asyncio.create_task(
+        manager.open_session(session_id="s", url="https://example.com", profile_mode="ephemeral")
+    )
+    await runtime_started.wait()
+    # Other work holds the manager lock for longer than the teardown bound.
+    async with manager._lock:  # noqa: SLF001
+        opening.cancel()
+        await asyncio.wait({opening}, timeout=5)
+        assert opening.cancelled()
+        await asyncio.sleep(0.5)
+    await asyncio.wait({asyncio.ensure_future(runtime_stopped.wait())}, timeout=2)
+
+    assert runtime_stopped.is_set()
+
+
+@pytest.mark.asyncio
 async def test_browser_manager_reserve_profile_blocks_duplicate_use() -> None:
     manager = BrowserManager()
     await manager._reserve_profile_id("reddit")  # noqa: SLF001
@@ -1565,7 +1772,7 @@ async def test_open_session_rolls_back_headed_open_counter_when_profile_reserve_
 ) -> None:
     manager = BrowserManager(profile_mode_default="persistent_local")
 
-    async def _fake_reserve_profile_id(_profile_id: str) -> None:
+    async def _fake_reserve_profile_id(_profile_id: str, **_: object) -> None:
         raise RuntimeError("already in use")
 
     monkeypatch.setattr(manager, "_reserve_profile_id", _fake_reserve_profile_id)  # type: ignore[arg-type]
@@ -1760,6 +1967,7 @@ async def test_open_persistent_context_passes_display_env_without_mutating_proce
     )  # type: ignore[arg-type]
 
     _context, _page, _dir, display, runtime_generation = await manager._open_persistent_context(  # noqa: SLF001
+        session=BrowserSession(session_id="browser", context=None, page=None),
         url="https://example.com",
         headless=False,
         auth_state=None,

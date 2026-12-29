@@ -172,3 +172,46 @@ async def test_scope_refresh_revalidates_grant_and_preserves_effective_owner(mon
             conversation_id=None,
             task_id=None,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh_fails", [False, True])
+async def test_refresh_moves_the_turns_credential_owner_with_the_grant(
+    monkeypatch, refresh_fails: bool
+):
+    from cognis.core.agent_loop import AgentLoop
+    from cognis.core.credential_grants import turn_credential_owner_email
+
+    retained = _target("assigned-workstation", ExecutorAvailability.USABLE)
+    # Mid-turn the owner switched the grant to grantee_executor.
+    monkeypatch.setattr(
+        executor_pool, "resolve_executor_pool", AsyncMock(return_value=ExecutorPool())
+    )
+
+    async def refresh(pool: ExecutorPool) -> ExecutorPool:
+        if refresh_fails:
+            raise RuntimeError("Agent 'shared' is not accessible to this user")
+        return await refresh_executor_eligibility(
+            pool,
+            session_factory=Mock(),
+            agent_execution={"executor_id": retained.executor_id},
+            user_email="grantee@cognis.test",
+            executor_owner_email="grantee@cognis.test",
+            policy=ExecutorPolicy(),
+        )
+
+    ctx = SimpleNamespace(
+        refresh_executor_pool=refresh,
+        executor_pool=ExecutorPool(primary=[retained]),
+        runtime_info={"executor_owner_email": "owner@cognis.test"},
+        session=SimpleNamespace(session_id="session-1", user_email="grantee@cognis.test"),
+    )
+
+    refreshed = await AgentLoop.__new__(AgentLoop)._refresh_executor_eligibility(ctx)
+
+    assert refreshed is not refresh_fails
+    assert turn_credential_owner_email(
+        ctx.runtime_info,
+        acting_user_email="grantee@cognis.test",
+        agent_owner_email="owner@cognis.test",
+    ) == (None if refresh_fails else "grantee@cognis.test")

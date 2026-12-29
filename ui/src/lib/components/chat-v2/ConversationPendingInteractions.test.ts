@@ -160,7 +160,7 @@ describe('ConversationPendingInteractions', () => {
     expect(reads[0].signal.aborted).toBe(true);
     expect(reads[1].signal.aborted).toBe(false);
     reads[0].resolve([escalation()]);
-    expect(screen.queryByRole('button', { name: 'Approval required · deploy_service' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Approval required' })).toBeNull();
     // Queue a WS refresh immediately before teardown; it must not create
     // another consumer after the scope's subscription has been released.
     mocks.wsListener?.({ type: 'escalation', conversation_id: 'conversation-two' });
@@ -169,20 +169,23 @@ describe('ConversationPendingInteractions', () => {
     reads[1].resolve([escalation()]);
     await new Promise(resolve => setTimeout(resolve, 100));
     expect(mocks.list).toHaveBeenCalledTimes(2);
-    expect(screen.queryByRole('button', { name: 'Approval required · deploy_service' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Approval required' })).toBeNull();
   });
 
   it('shows safe tool approval details and dispatches the canonical decision', async () => {
     mocks.list.mockResolvedValueOnce([escalation()]).mockResolvedValueOnce([]);
     render(ConversationPendingInteractions, { conversationId: 'conversation-one' });
 
-    expect(await screen.findByRole('button', { name: 'Approval required · deploy_service' })).toBeInTheDocument();
-    expect(screen.getByText(/"environment": "staging"/)).toBeInTheDocument();
-    expect(screen.getByText('Service interruption risk')).toBeInTheDocument();
-    expect(screen.getByText('notification-approval')).toBeInTheDocument();
-    expect(screen.getByText('/approve --id notification-approval')).toBeInTheDocument();
-    expect(screen.getByText('/deny --id notification-approval')).toBeInTheDocument();
-    expect(screen.getByText('Deployment changes external state.').closest('details')).toHaveAttribute('open');
+    expect(await screen.findByRole('button', { name: 'Approval required' })).toBeInTheDocument();
+    // The human summary, the risk and the decision are in view; the tool, the payload and the IDs
+    // sit behind the closed Details disclosure.
+    expect(screen.getByText('Deployment changes external state.').closest('details')).toBeNull();
+    expect(screen.getByText('Service interruption risk').closest('details')).toBeNull();
+    const details = screen.getByText('Details').closest('details')!;
+    expect(details).not.toHaveAttribute('open');
+    for (const internal of ['deploy_service', /"environment": "staging"/, 'notification-approval', '/approve --id notification-approval', '/deny --id notification-approval']) {
+      expect(screen.getByText(internal).closest('details')).toBe(details);
+    }
 
     await fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
 
@@ -191,7 +194,7 @@ describe('ConversationPendingInteractions', () => {
         decision: 'approve',
         note: undefined,
       });
-      expect(screen.queryByRole('button', { name: 'Approval required · deploy_service' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Approval required' })).not.toBeInTheDocument();
     });
   });
 
@@ -213,12 +216,16 @@ describe('ConversationPendingInteractions', () => {
     };
     mocks.list.mockResolvedValue([item]);
     render(ConversationPendingInteractions, { conversationId: 'conversation-one' });
-    expect(await screen.findByText('after:2026/10/12 before:2026/10/14')).toBeInTheDocument();
+    expect(await screen.findByText(item.payload.reasoning)).toBeInTheDocument();
+    // With a reason in view, the query itself is in the raw payload under Details.
+    expect(screen.getByText(/after:2026\/10\/12 before:2026\/10\/14/).closest('details')).not.toBeNull();
     expect(screen.getByText('page size')).toBeInTheDocument();
     expect(screen.getByText('1')).toBeInTheDocument();
     expect(screen.getByText('include headers')).toBeInTheDocument();
     expect(screen.getByText('false')).toBeInTheDocument();
-    expect(screen.getByText(item.payload.reasoning).closest('details')).toHaveAttribute('open');
+    // The reason is in view; the scope fields wait behind Details.
+    expect(screen.getByText(item.payload.reasoning).closest('details')).toBeNull();
+    expect(screen.getByText('page size').closest('details')).not.toHaveAttribute('open');
     expect(mocks.resolve).not.toHaveBeenCalled();
   });
 
@@ -250,7 +257,7 @@ describe('ConversationPendingInteractions', () => {
     await fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Approval failed');
-    expect(screen.getByRole('button', { name: 'Approval required · deploy_service' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Approval required' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
   });
 
@@ -273,12 +280,12 @@ describe('ConversationPendingInteractions', () => {
     vi.useFakeTimers();
     mocks.list.mockResolvedValueOnce([escalation()]).mockResolvedValueOnce([]);
     render(ConversationPendingInteractions, { conversationId: 'conversation-one' });
-    await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Approval required · deploy_service' })).toBeInTheDocument());
+    await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Approval required' })).toBeInTheDocument());
 
     mocks.wsListener?.({ type: 'escalation_resolved', conversation_id: 'conversation-one' });
     await vi.advanceTimersByTimeAsync(50);
 
-    await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'Approval required · deploy_service' })).not.toBeInTheDocument());
+    await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'Approval required' })).not.toBeInTheDocument());
     expect(mocks.list).toHaveBeenCalledTimes(2);
   });
 
@@ -293,7 +300,7 @@ describe('ConversationPendingInteractions', () => {
     }]);
     render(ConversationPendingInteractions, { conversationId: 'conversation-one' });
 
-    expect(await screen.findByRole('button', { name: 'Approval required · deploy_service' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Approval required' })).toBeInTheDocument();
     expect(mocks.list).toHaveBeenCalledWith('conversation-one', { signal: expect.any(AbortSignal) });
   });
 
@@ -309,7 +316,7 @@ describe('ConversationPendingInteractions', () => {
       managed_origin_conversation_id: 'conversation-one',
     });
     await vi.advanceTimersByTimeAsync(50);
-    await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Approval required · deploy_service' })).toBeInTheDocument());
+    await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Approval required' })).toBeInTheDocument());
 
     mocks.wsListener?.({
       type: 'escalation_resolved',
@@ -332,7 +339,7 @@ describe('ConversationPendingInteractions', () => {
       },
     }]).mockResolvedValueOnce([]);
     render(ConversationPendingInteractions, { conversationId: 'conversation-one' });
-    await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Approval required · deploy_service' })).toBeInTheDocument());
+    await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Approval required' })).toBeInTheDocument());
 
     mocks.wsListener?.({
       type: 'escalation_resolved',
@@ -341,7 +348,7 @@ describe('ConversationPendingInteractions', () => {
     });
     await vi.advanceTimersByTimeAsync(50);
 
-    await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'Approval required · deploy_service' })).not.toBeInTheDocument());
+    await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'Approval required' })).not.toBeInTheDocument());
   });
 
   it('refetches after notification invalidation and WebSocket recovery', async () => {
@@ -373,7 +380,7 @@ describe('ConversationPendingInteractions', () => {
   it('ignores ordinary realtime frames', async () => {
     mocks.list.mockResolvedValueOnce([escalation()]);
     render(ConversationPendingInteractions, { conversationId: 'conversation-one' });
-    await screen.findByRole('button', { name: 'Approval required · deploy_service' });
+    await screen.findByRole('button', { name: 'Approval required' });
 
     mocks.wsListener?.({ type: 'chunk', conversation_id: 'conversation-one' });
     await new Promise((done) => setTimeout(done, 75));
@@ -620,5 +627,40 @@ describe('ConversationPendingInteractions', () => {
 
     expect(mocks.resolve).toHaveBeenCalledTimes(1);
     finish();
+  });
+
+  it('approves a link request without any value form and sends no credential payload', async () => {
+    mocks.resolve.mockResolvedValue(undefined);
+    mocks.list.mockResolvedValue([{
+      ...escalation(),
+      notification_id: 'credential-link',
+      notification_type: 'credential_request',
+      payload: {
+        credential_id: 'mail',
+        kind: 'username_password',
+        label: 'Mail account',
+        required_fields: [],
+        link: {
+          connection_id: 'vault',
+          item_id: 'item-1',
+          item_name: 'Mail account',
+          item_type: 'login',
+          field_names: ['password', 'username'],
+        },
+      },
+    }]);
+    render(ConversationPendingInteractions, { conversationId: 'conversation-one' });
+
+    const summary = await screen.findByTestId('credential-link-summary');
+    expect(summary).toHaveTextContent('Vaultwarden');
+    expect(summary).toHaveTextContent('password, username');
+    expect(document.querySelectorAll('input, textarea')).toHaveLength(0);
+    expect(screen.queryByRole('button', { name: 'Save and resume' })).toBeNull();
+
+    expect(screen.queryByRole('button', { name: /cancel/i })).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    await waitFor(() => expect(mocks.resolve).toHaveBeenCalledTimes(1));
+    expect(mocks.resolve).toHaveBeenCalledWith('credential-link', { decision: 'approve' });
+    expect(screen.getByRole('button', { name: 'Deny' })).toBeInTheDocument();
   });
 });

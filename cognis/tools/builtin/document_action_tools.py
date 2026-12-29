@@ -14,7 +14,7 @@ from cognis.models.rich_actions import (
     ACTION_ADAPTER,
     ActionRunRequest,
     ActionRunResponse,
-    FileInput,
+    gives_person_files,
 )
 from cognis.models.tool import NativeToolDefinition as ToolDefinition
 from cognis.models.tool import ToolResult, ToolSource
@@ -49,8 +49,8 @@ DELIVERABLE_ACTION_RUN_TOOL = ToolDefinition(
             "action": {"type": "string", "minLength": 1, "maxLength": 64},
             "inputs": {
                 "type": "object",
-                "description": "Values for the action's declared inputs (file inputs are "
-                "not supported).",
+                "description": "Values for the action's declared inputs (file inputs, and "
+                "files or recordings of an intake input, are not supported).",
             },
             "params": {
                 "type": "object",
@@ -117,16 +117,42 @@ class _GetArguments(BaseModel):
     run_id: str = Field(min_length=1, max_length=64)
 
 
+def _note_actions(payload: Any) -> set[str]:
+    """The actions that write a person's private notes on an item (``item.detail.notes``)."""
+    found: set[str] = set()
+    if isinstance(payload, dict):
+        item = payload.get("item")
+        detail = item.get("detail") if isinstance(item, dict) else None
+        notes = detail.get("notes") if isinstance(detail, dict) else None
+        for name in ("add", "edit", "delete"):
+            change = notes.get(name) if isinstance(notes, dict) else None
+            if isinstance(change, dict) and isinstance(change.get("run"), str):
+                found.add(change["run"])
+        payload = list(payload.values())
+    if isinstance(payload, list):
+        for value in payload:
+            found |= _note_actions(value)
+    return found
+
+
 def _without_file_inputs(action: str, inputs: dict[str, Any]) -> Callable[[DeliverableRow], bool]:
-    """Refuse values for file inputs: an agent has no upload of its own to give."""
+    """Refuse values for file inputs: an agent has no upload of its own to give.
+
+    An intake takes text and links from an agent, never files or Library recordings: the
+    admission checks those against the person, not the agent's narrower document scope.
+    """
 
     def admits(head: DeliverableRow) -> bool:
+        if action in _note_actions(head.rich_payload or {}):
+            # The run would carry the person's name, and these are the person's own words.
+            raise FeedbackError(
+                403,
+                "notes_by_person",
+                "Private notes are written only by the person, in the document",
+            )
         definitions = ACTION_ADAPTER.validate_python((head.rich_payload or {}).get("actions", {}))
         definition = definitions.get(action)
-        if definition is not None and any(
-            isinstance(field, FileInput) and name in inputs
-            for name, field in definition.inputs.items()
-        ):
+        if definition is not None and gives_person_files(definition, inputs):
             raise FeedbackError(
                 422, "file_inputs_unsupported", "File inputs cannot be given through this tool"
             )
@@ -141,8 +167,7 @@ async def authorize_document_head(
     """Require the agent's revision access and the person's read access to a lineage head.
 
     The agent needs the write access a revision needs; the person must be able to read
-    the head from the calling conversation (a managed output stays fenced to its own
-    conversation for the person's read).
+    the head from the calling conversation.
     """
     from cognis.core.content_refs import authorize_supersedes_target
     from cognis.core.deliverable_reads import readable_deliverables
@@ -233,14 +258,6 @@ async def handle_document_action_tool(
     """
     if actions is None or session_factory is None or not user_email:
         return _error("unavailable", "Document actions are not available here.")
-    if tool_name == DELIVERABLE_ACTION_RUN_TOOL.name and not runtime_metadata.get(
-        "intaris_decided"
-    ):
-        # A run starts the owner's workflow; an agent without guardrails has no
-        # Intaris decision behind the call, so it may not start one.
-        return _error(
-            "guardrails_required", "Running document actions requires Intaris guardrails."
-        )
     conversation_id = runtime_metadata.get("conversation_id")
     try:
         parsed: _RunArguments | _GetArguments = (

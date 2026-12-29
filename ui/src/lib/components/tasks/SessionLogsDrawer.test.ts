@@ -97,11 +97,13 @@ describe('SessionLogsDrawer', () => {
     render(SessionLogsDrawer, {
       conversationId: 'conversation-one', sessionId: 'session-one', onclose: vi.fn(),
     });
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Approval required · root-action' })).toBeTruthy());
+    // The tool sits behind the card's Details disclosure; it tells the approvals apart here.
+    await waitFor(() => expect(screen.getByText('root-action')).toBeTruthy());
     await fireEvent.click(screen.getByRole('button', { name: 'View child session' }));
     // The root's request is still pending; opening a child never hides it.
-    expect(screen.getByRole('button', { name: 'Approval required · root-action' })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Approval required · other-action' })).toBeNull();
+    expect(screen.getByText('root-action')).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: 'Approval required' })).toHaveLength(1);
+    expect(screen.queryByText('other-action')).toBeNull();
   });
 
   it('shows the approval of a delegate in the work tree of the displayed session', async () => {
@@ -118,7 +120,8 @@ describe('SessionLogsDrawer', () => {
     render(SessionLogsDrawer, {
       conversationId: 'conversation-two', sessionId: 'session-two', onclose: vi.fn(),
     });
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Approval required · child-action' })).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('child-action')).toBeTruthy());
+    expect(screen.getByRole('button', { name: 'Approval required' })).toBeTruthy();
   });
 
   it('shows the questions of its step from the task, not those of the task\'s other steps', async () => {

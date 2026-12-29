@@ -447,6 +447,8 @@ async def create_user_workflow(
     }
     if payload.get("presentation") is not None:
         definition["presentation"] = payload["presentation"]
+    if payload.get("work") is not None:
+        definition["work"] = payload["work"]
     if definition["lifecycle"] == "ephemeral" and not allow_ephemeral:
         raise ValueError("Ephemeral lifecycle is reserved for composed workflows")
     definition = validate_workflow_definition(definition)
@@ -559,8 +561,9 @@ async def update_user_workflow(
                 raise ValueError("Send either steps or step_patches, not both")
             payload["steps"] = apply_step_patches(list(definition.get("steps") or []), step_patches)
         definition.update({key: value for key, value in payload.items() if value is not None})
-        if "presentation" in payload and payload["presentation"] is None:
-            definition.pop("presentation", None)
+        for field in ("presentation", "work"):
+            if field in payload and payload[field] is None:
+                definition.pop(field, None)
         definition["workflow_id"] = workflow_id
         definition["is_system"] = False
         definition["owner_email"] = owner_email
@@ -629,7 +632,7 @@ async def update_user_workflow(
         return row
 
 
-_STEP_CONFIG_FIELDS = ("tool_call", "program", "condition", "complete", "on_skip")
+_STEP_CONFIG_FIELDS = ("tool_call", "program", "condition", "complete", "wait", "stage", "on_skip")
 _STEP_FIELDS = frozenset(field.alias or name for name, field in StepDefinition.model_fields.items())
 
 

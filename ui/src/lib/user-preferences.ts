@@ -12,6 +12,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
     conversation_sidebar_sections: true,
     conversation_project_badge: 'name',
     conversation_sidebar_dense: false,
+    keymap: 'standard',
     dock_pins: [],
     dismissed_notices: {}
   },
@@ -78,6 +79,7 @@ export function normalizeUserPreferences(value: unknown): UserPreferences {
       conversation_sidebar_dense: typeof display.conversation_sidebar_dense === 'boolean'
         ? display.conversation_sidebar_dense
         : DEFAULT_USER_PREFERENCES.display.conversation_sidebar_dense,
+      keymap: display.keymap === 'vim' ? 'vim' : 'standard',
       dock_pins: Array.isArray(display.dock_pins)
         ? [...new Set(display.dock_pins.filter((pin): pin is string => typeof pin === 'string'
           && /^(agent|app|project|conversation):./.test(pin)))]

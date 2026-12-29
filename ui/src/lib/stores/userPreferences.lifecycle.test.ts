@@ -72,6 +72,18 @@ describe('authenticated document preference lifecycle', () => {
     expect(get(store.userPreferencesReady)).toBe(false);
   });
 
+  it('is ready with this account saved preferences before the server answers', async () => {
+    await start();
+    stop?.(); stop = undefined;
+    vi.resetModules();
+    const { api } = await import('$lib/api/client');
+    const store = await import('./userPreferences');
+    vi.mocked(api.userPreferences.get).mockReturnValue(new Promise(() => {}));
+    stop = store.startUserPreferences();
+    expect(get(store.userPreferencesReady)).toBe(true);
+    expect(get(store.userPreferences)).toEqual(prefs(true));
+  });
+
   it('resets synchronously on anonymous auth and never adopts the same email cache from another profile', async () => {
     const store = await start();
     const { auth } = await import('$lib/stores/auth');

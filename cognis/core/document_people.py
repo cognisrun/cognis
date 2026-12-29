@@ -15,10 +15,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from cognis.core.document_sharing import owned_document
 from cognis.core.feedback.primitives import FeedbackError, affected
 from cognis.core.packages.privacy import personal_setup
-from cognis.store.document_visibility import (
-    person_grant_deliverable_clause,
-    unmanaged_deliverable_clause,
-)
 from cognis.store.models import (
     ArtifactRecordRow,
     AuditLog,
@@ -61,10 +57,6 @@ class PeoplePage(BaseModel):
 async def people(db: AsyncSession, email: str, kind: DocumentKind, ref: str) -> PeoplePage:
     """Only the owner can enumerate direct recipients."""
     row = await owned_document(db, kind, ref, email)
-    if kind == "deliverable" and not await db.scalar(
-        sa.select(person_grant_deliverable_clause(row, None))
-    ):
-        raise LookupError("Document not found")
     lineage = row.lineage_id or ref
     grants = (
         await db.scalars(
@@ -103,16 +95,6 @@ async def set_person(
     if await personal_setup(db, row):
         raise LookupError("Personal app documents cannot be shared.")
     principal = request.principal_email.strip().lower()
-    # A channel output's existing participant grant can be changed or revoked;
-    # sharing it with anyone new needs a regular chat to publish it first.
-    if kind == "deliverable" and not await db.scalar(
-        sa.select(
-            unmanaged_deliverable_clause(row)
-            if request.expected_version == 0
-            else person_grant_deliverable_clause(row, principal)
-        )
-    ):
-        raise LookupError("Document not found")
     if principal == email or (not request.revoked and await get_active_user(db, principal) is None):
         raise FeedbackError(422, "invalid_recipient", "Choose another active Cognis user")
     values = dict(
@@ -250,17 +232,12 @@ async def grant_person_on_send(
 
     Existing grants keep their permissions; a revoked grant is never reopened and is
     reported as ``"revoked"`` without an audit entry. The lineage lock serializes this
-    with revisions and owner edits; the caller's transaction owns the commit. A channel
-    output is shared only with its own channel's participant.
+    with revisions and owner edits; the caller's transaction owns the commit.
     """
     row = await owned_document(db, kind, ref, owner_email, lock=True)
     if await personal_setup(db, row):
         raise LookupError("Personal app documents cannot be shared.")
     principal = principal_email.strip().lower()
-    if kind == "deliverable" and not await db.scalar(
-        sa.select(person_grant_deliverable_clause(row, principal))
-    ):
-        raise LookupError("Document not found")
     lineage_id = row.lineage_id or ref
     outcome: Literal["created", "existing", "revoked"] = "existing"
     existing = await db.get(DocumentUserGrant, (kind, lineage_id, principal))

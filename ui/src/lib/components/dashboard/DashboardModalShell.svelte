@@ -1,11 +1,11 @@
 <script lang="ts">
-  import type { Snippet } from 'svelte';
+  import { untrack, type Snippet } from 'svelte';
   import X from 'lucide-svelte/icons/x';
   import ExternalLink from 'lucide-svelte/icons/external-link';
 
   import BlockingDialog from '$lib/components/ui/BlockingDialog.svelte';
   import Button from '$lib/components/ui/Button.svelte';
-  import SessionDetailsButton from '$lib/components/session/SessionDetailsButton.svelte';
+  import { provideChatHeaderSlot } from '$lib/components/chat/chat-header-slot';
 
   let {
     title,
@@ -14,9 +14,6 @@
     dismissible = true,
     embedded = false,
     onExternal,
-    inspectorOpen,
-    inspectorControlsId,
-    onToggleInspector,
     onClose,
     onEscape,
     testId,
@@ -28,14 +25,13 @@
     dismissible?: boolean;
     embedded?: boolean;
     onExternal?: ((event: MouseEvent) => void) | undefined;
-    inspectorOpen?: boolean;
-    inspectorControlsId?: string;
-    onToggleInspector?: () => void;
     onClose: () => void;
     onEscape?: (() => boolean) | undefined;
     testId: string;
     children: Snippet;
   }>();
+  // A chat in the dialog puts its header actions in the dialog header; embedded, the window lends its own.
+  const headerSlot = untrack(() => embedded) ? null : provideChatHeaderSlot();
 </script>
 
 {#snippet body()}
@@ -67,14 +63,7 @@
         {#if status}<p class="mt-0.5 text-xs uppercase tracking-wide text-muted">{status}</p>{/if}
       </div>
       <div class="flex shrink-0 items-center gap-1">
-        {#if onToggleInspector && inspectorControlsId}
-          <SessionDetailsButton
-            open={inspectorOpen === true}
-            ariaControls={inspectorControlsId}
-            testId={`${testId}-inspector`}
-            onclick={onToggleInspector}
-          />
-        {/if}
+        {#if headerSlot}<div bind:this={$headerSlot} class="contents"></div>{/if}
         {#if onExternal}
           <Button aria-label={externalLabel} size="icon" variant="ghost" data-testid={`${testId}-external-link`} onclick={onExternal}>
             <ExternalLink class="h-4 w-4" />

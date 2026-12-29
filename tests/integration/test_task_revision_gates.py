@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -127,6 +128,10 @@ async def test_legacy_unsupported_gate_action_pauses_without_advancing(database)
     )
     engine = _build_engine()
     engine._session_factory = database
+    # A pause that needs the owner is explained in the agent's main chat.
+    engine._session_manager.get_or_create_agent_direct_conversation = AsyncMock(
+        return_value=SimpleNamespace(conversation_id=uuid4().hex)
+    )
     async with database() as db:
         task = _row_to_task_model(await db.get(Task, task_id))
     result = await engine.execute_workflow(task, workflow)

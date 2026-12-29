@@ -1,0 +1,39 @@
+/* Button tokens (see button-styles.css and ui/DESIGN.md, "Buttons"). Cognis buttons follow the Apple
+   Human Interface Guidelines: flat, calm, no border, no shadow, no gradient.
+   Filled (primary) uses the theme's own accent (--color-accent) with its label (--color-on-accent), so each
+   family keeps its identity. Gray (secondary) is a translucent neutral over whatever is behind it, light
+   and dark alike. Every label keeps 4.5:1: the destructive label and the confirm-deletion fill move away
+   from the surface (towards black in light, white in dark). */
+:where(:root, [data-theme-family][data-resolved-theme]) {
+  --button-radius: 11px;
+  --button-press-ms: 120ms;
+  --button-pressed-opacity: .72;
+  --button-primary-bg: rgb(var(--color-accent));
+  --button-primary-fg: rgb(var(--color-on-accent));
+  --button-gray-bg: rgb(var(--color-foreground) / .07);
+  --button-gray-bg-hover: rgb(var(--color-foreground) / .11);
+  --button-gray-fg: rgb(var(--color-foreground));
+  --button-hover-tint: black;
+  --button-destructive-fg: color-mix(in srgb, rgb(var(--color-danger)), black 35%);
+  --button-destructive-solid-bg: color-mix(in srgb, rgb(var(--color-danger)), black 25%);
+}
+
+[data-resolved-theme='dark'] {
+  --button-gray-bg: rgb(var(--color-foreground) / .12);
+  --button-gray-bg-hover: rgb(var(--color-foreground) / .17);
+  --button-hover-tint: white;
+  --button-destructive-fg: color-mix(in srgb, rgb(var(--color-danger)), white 45%);
+  --button-destructive-solid-bg: color-mix(in srgb, rgb(var(--color-danger)), white 25%);
+}
+
+/* The default family (Porcelain) wears the brand jade, the base colour of the logo gradient
+   (static/brand/cognis-mark-color.svg), darkened so the white label keeps 4.5:1 in light and dark.
+   It is a button token only: the global accent stays as the theme defines it. */
+[data-theme-family='porcelain'][data-resolved-theme] {
+  --brand-jade: 36 138 120;
+  --button-primary-bg: color-mix(in srgb, rgb(var(--brand-jade)), black 20%);
+  --button-primary-fg: white;
+}
+[data-theme-family='porcelain'][data-resolved-theme='dark'] {
+  --button-primary-bg: color-mix(in srgb, rgb(var(--brand-jade)), black 14%);
+}

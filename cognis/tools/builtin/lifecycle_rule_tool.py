@@ -5,8 +5,7 @@ person's own rules, and the instance rules when the person is an instance admin.
 The admin role is read from the person's account on every call, never from the
 arguments, and the service enforces it. Every rule an agent creates starts in
 monitor; it activates one only after a sweep monitored it (plus 7 days for an
-instance rule that trashes documents). Instance rules change only when Intaris
-decided the call, which the tool router records. The rule draft schema is derived from
+instance rule that trashes documents). The rule draft schema is derived from
 :class:`LifecycleRuleInput`, the model the service validates, so the model-facing
 schema and validation cannot diverge.
 
@@ -152,8 +151,7 @@ ARTIFACT_LIFECYCLE_RULE_TOOL = ToolDefinition(
         "to state=active need a preview of the same level, mode, conditions and action in "
         "this turn. Every new rule starts in monitor (records what it would do, changes "
         "nothing); activate it only after a run has monitored it, and an instance rule "
-        "with trash_documents only after 7 days in monitor. Changes to instance rules need "
-        "an Intaris decision and are refused while guardrails are off for the agent. "
+        "with trash_documents only after 7 days in monitor. "
         "runs/run_items: run history. Conditions are "
         "all/any/not groups (at most 4 deep, 32 conditions) of {field, op, value}: kind, "
         "purpose, format, presentation, status, content_kind (eq, ne, in, not_in); "
@@ -374,9 +372,7 @@ async def handle_lifecycle_rule_tool(
     viewer = await acting_viewer(session_factory, user_email)
     try:
         if action in WRITE_ACTIONS:
-            refused = await _write_refusal(rules, viewer, arguments, draft, runtime_metadata)
-            if refused is not None:
-                return refused
+            await _require_write_levels(rules, viewer, arguments, draft)
         if action == "list":
             views = await rules.list_rules(viewer, arguments.get("level", "user"))
             return _result({"rules": [view.model_dump(mode="json") for view in views]})
@@ -449,20 +445,16 @@ async def handle_lifecycle_rule_tool(
         return _refusal("invalid_cursor", "Invalid cursor; start without one.")
 
 
-async def _write_refusal(
+async def _require_write_levels(
     rules: ContentLifecycleRuleService,
     viewer: RuleViewer,
     arguments: dict[str, Any],
     draft: LifecycleRuleInput | None,
-    runtime_metadata: dict[str, Any] | None,
-) -> ToolResult | None:
+) -> None:
     """Refuse a write the person may not make, before any preview is asked for.
 
     The levels a write touches are the stored rule's (update, delete; looking it up
-    also gives a non-admin the real refusal), the draft's and the order's. Instance
-    rules change only after Intaris decided the call: an agent with guardrails off is
-    approved without it (``intaris_decided`` is set by the tool router, never by the
-    call), and that must not reach rules over everyone's content.
+    also gives a non-admin the real refusal), the draft's and the order's.
     """
     levels: set[RuleLevel] = set()
     if arguments["action"] in {"update", "delete"}:
@@ -473,14 +465,6 @@ async def _write_refusal(
         levels.add(draft.level)
     for level in sorted(levels):
         rules.require_level(viewer, level)
-    if "instance" in levels and (runtime_metadata or {}).get("intaris_decided") is not True:
-        return _refusal(
-            "evaluation_required",
-            "Instance lifecycle rules change only after Intaris approves the change, and "
-            "guardrails are off for this agent. Make the change in Library → Lifecycle "
-            "rules, or turn guardrails on for the agent.",
-        )
-    return None
 
 
 async def _saved_draft(

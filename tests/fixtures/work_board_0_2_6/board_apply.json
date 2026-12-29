@@ -1,0 +1,64 @@
+{
+  "workflow_id": "work-board-apply",
+  "name": "Work board apply",
+  "description": "Runs the authorized proposal actions a Work board takes itself (items, links, plan, promises, watches) with one deterministic commit (docs/specs/work-board-v2.md §2, §4). Silent when nothing waits. vars: ledger (lineage ID).",
+  "tags": ["work-board", "deterministic"],
+  "interaction": {"mode": "none"},
+  "steps": [
+    {
+      "name": "plan",
+      "type": "tool_call",
+      "tool_call": {
+        "tool": "data_sql",
+        "allow_side_effects": true,
+        "args": {
+          "sources": {"w": "{{ vars.ledger }}"},
+          "sql": "SELECT count(*) AS due FROM w.proposal_actions WHERE target = 'board' AND result = 'pending'"
+        },
+        "outputs": {"due": "{{ result.value.rows[0].due }}"},
+        "fail_on_error": true
+      }
+    },
+    {
+      "name": "has_due",
+      "type": "condition",
+      "condition": {"if": "{{ steps.plan.outputs.due > 0 }}", "then": "apply", "else": "idle"}
+    },
+    {
+      "name": "idle",
+      "type": "complete",
+      "complete": {
+        "status": "completed",
+        "summary": "No action waits.",
+        "outputs": {},
+        "notification": {"mode": "silent", "reason": "nothing due"}
+      }
+    },
+    {
+      "name": "apply",
+      "type": "tool_call",
+      "tool_call": {
+        "tool": "data_sql",
+        "allow_side_effects": true,
+        "args": {
+          "sources": {"w": "{{ vars.ledger }}"},
+          "params": {"authorize": "", "targets": ""},
+          "sql": [],
+          "commit": "work board: apply"
+        },
+        "outputs": {"done": "{{ result.value.rows[0].done }}", "failed": "{{ result.value.rows[0].failed }}"},
+        "fail_on_error": true
+      }
+    },
+    {
+      "name": "done",
+      "type": "complete",
+      "complete": {
+        "status": "completed",
+        "summary": "Applied {{ steps.apply.outputs.done }} actions, {{ steps.apply.outputs.failed }} failed.",
+        "outputs": {},
+        "notification": {"mode": "silent", "reason": "the board shows it"}
+      }
+    }
+  ]
+}

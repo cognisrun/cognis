@@ -336,6 +336,36 @@ test.describe('full-screen reader on a phone', () => {
     });
   }
 
+  // The colour belongs to the page that is mounted: leaving it for another page (here the gallery switching the
+  // standalone reader for an embedded one without a reload) gives the theme's colour back, on the meta and on the
+  // strip iOS samples, and returning to the app gives the app's colour again.
+  test('the status bar returns to the theme colour when the app page goes and takes the app colour when it is back', async ({ page }) => {
+    test.skip(!isPhone(page), 'a phone reader fills the screen');
+    await page.goto('/rich-deliverable-fixture?fixture=bandBlue&surface=embedded');
+    await expect(page.getByTestId('rich-deliverable-fixture-page')).toBeVisible({ timeout: 45_000 });
+    const colours = () => page.evaluate(() => {
+      const hex = (rgb: string) => '#' + (rgb.match(/\d+/g) ?? []).slice(0, 3).map(value => Number(value).toString(16).padStart(2, '0')).join('');
+      const strip = document.querySelector<HTMLElement>('[data-status-bar-colour]');
+      return { meta: document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.content.toLowerCase() ?? '', strip: strip ? hex(getComputedStyle(strip).backgroundColor) : '' };
+    });
+    const surface = page.getByLabel('Preview surface');
+    await expect.poll(colours).toMatchObject({ strip: expect.stringMatching(/^#[0-9a-f]{6}$/) });
+    const theme = await colours();
+    expect(theme.strip, 'the strip carries the theme colour').toBe(theme.meta);
+
+    await surface.selectOption('standalone');
+    await accentStylesLoaded(page);
+    await expect.poll(async () => (await colours()).meta, { message: 'the app colour' }).not.toBe(theme.meta);
+    const app = await colours();
+    expect(app.strip).toBe(app.meta);
+
+    await surface.selectOption('embedded');
+    await expect.poll(colours, { message: 'the theme colour again' }).toEqual(theme);
+
+    await surface.selectOption('standalone');
+    await expect.poll(colours, { message: 'the app colour again' }).toEqual(app);
+  });
+
   // iOS paints the status bar as one flat colour (the fixed strip's background-colour) directly above the page, so
   // the page's first rows have to be that colour across the whole width, at rest, partly scrolled and collapsed.
   // The check reads the rows the page paints at the top (what meets the status bar), not the strip.

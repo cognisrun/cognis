@@ -16,8 +16,9 @@ from cognis.tools.executor.definitions import (
 )
 from cognis.tools.executor.web.backends import (
     available_backends,
+    backend_chain,
     resolve_fetch_backend,
-    resolve_search_backend,
+    search_backend_for,
 )
 from cognis.tools.executor.web.backends.direct import (
     DirectBackend,
@@ -211,7 +212,7 @@ class TestHeaders:
         assert clamp_timeout(None) == 30
 
     def test_clamp_timeout_max(self) -> None:
-        assert clamp_timeout(999) == 120
+        assert clamp_timeout(999) == 300
 
     def test_clamp_timeout_min(self) -> None:
         assert clamp_timeout(-5) == 1
@@ -509,8 +510,30 @@ class TestBackendResolution:
         assert isinstance(backend, DirectBackend)
 
     def test_search_default_is_direct(self) -> None:
-        backend = resolve_search_backend({})
-        assert isinstance(backend, DirectBackend)
+        chain, reasons = backend_chain({}, "search", None)
+        assert chain == ["direct"]
+        assert reasons == {}
+        assert isinstance(search_backend_for({}, "direct"), DirectBackend)
+
+    def test_requested_backend_moves_to_front_of_active_order(self) -> None:
+        metadata = {"web_search_backends": ["browser", "searxng", "direct"]}
+        assert backend_chain(metadata, "search", "direct") == (
+            ["direct", "browser", "searxng"],
+            {},
+        )
+
+    def test_requested_backend_outside_active_order_is_unavailable(self) -> None:
+        metadata = {"web_search_backends": ["searxng", "direct"]}
+        assert backend_chain(metadata, "search", "brave") == (
+            ["searxng", "direct"],
+            {"brave": "unavailable"},
+        )
+
+    def test_unconfigured_search_backends_cannot_run(self) -> None:
+        assert search_backend_for({}, "browser") is None
+        assert search_backend_for({}, "searxng") is None
+        assert search_backend_for({}, "brave") is None
+        assert search_backend_for({}, "tavily") is None
 
     def test_available_backends_direct_only(self) -> None:
         result = available_backends({})
@@ -556,7 +579,7 @@ class TestDynamicWebDefinitions:
 
         # web_crawl and web_map are now always available (W3 makes them
         # backend-agnostic). web_research stays Tavily-only.
-        defs = web_tool_definitions(["direct"])
+        defs = web_tool_definitions(["direct"], ["direct"])
         names = {d.name for d in defs}
         assert names == {"web_fetch", "web_search", "web_crawl", "web_map"}
 
@@ -569,7 +592,7 @@ class TestDynamicWebDefinitions:
     def test_direct_only_no_tavily_params(self) -> None:
         from cognis.tools.executor.web.definitions import web_tool_definitions
 
-        defs = web_tool_definitions(["direct"])
+        defs = web_tool_definitions(["direct"], ["direct"])
         search = next(d for d in defs if d.name == "web_search")
         props = search.parameters.get("properties", {})
         assert "search_depth" not in props
@@ -587,18 +610,13 @@ class TestDynamicWebDefinitions:
             "document",
         ]
 
-    def test_tavily_adds_params_without_backend_override(self) -> None:
+    def test_tavily_adds_params(self) -> None:
         from cognis.tools.executor.web.definitions import web_tool_definitions
 
-        defs = web_tool_definitions(
-            ["direct", "tavily"],
-            default_backend="tavily",
-            available_search_backends=["direct", "tavily"],
-            available_fetch_backends=["direct", "tavily"],
-        )
+        defs = web_tool_definitions(["tavily", "direct"], ["direct", "tavily"])
         search = next(d for d in defs if d.name == "web_search")
         props = search.parameters.get("properties", {})
-        assert "backend" not in props
+        assert props["backend"]["enum"] == ["tavily", "direct"]
         assert "search_depth" in props
         assert "include_answer" in props
         assert "include_domains" in props
@@ -608,68 +626,45 @@ class TestDynamicWebDefinitions:
         assert "start_date" in props
         assert "end_date" in props
         assert "topic" in props
-        assert "using Tavily" in search.description
 
-    def test_fetch_uses_configured_default_backend_in_description(self) -> None:
+    def test_backend_enum_follows_priority_order(self) -> None:
         from cognis.tools.executor.web.definitions import web_tool_definitions
 
-        defs = web_tool_definitions(
-            ["direct", "tavily"],
-            default_backend="tavily",
-            available_search_backends=["direct", "tavily"],
-            available_fetch_backends=["direct", "tavily"],
-            default_fetch_backend="tavily",
-        )
-        fetch = next(d for d in defs if d.name == "web_fetch")
-        props = fetch.parameters.get("properties", {})
-        assert "backend" not in props
-        assert "configured tavily fetch backend" in fetch.description
-
-    def test_invalid_default_backend_falls_back_to_first_available(self) -> None:
-        from cognis.tools.executor.web.definitions import web_tool_definitions
-
-        defs = web_tool_definitions(
-            ["direct", "tavily"],
-            default_backend="brave",
-            available_search_backends=["direct", "tavily"],
-            available_fetch_backends=["direct", "tavily"],
-        )
-        fetch = next(d for d in defs if d.name == "web_fetch")
+        defs = web_tool_definitions(["browser", "searxng", "direct"], ["browser", "direct"])
         search = next(d for d in defs if d.name == "web_search")
-        fetch_props = fetch.parameters.get("properties", {})
-        search_props = search.parameters.get("properties", {})
-        # When the supplied default isn't in either axis, we land on the
-        # first axis-relevant option (direct here).
-        assert "backend" not in fetch_props
-        assert "backend" not in search_props
-        assert "configured direct fetch backend" in fetch.description
-        assert "using DDGS metasearch" in search.description
+        fetch = next(d for d in defs if d.name == "web_fetch")
+        search_backend = search.parameters["properties"]["backend"]
+        assert search_backend["enum"] == ["browser", "searxng", "direct"]
+        assert "Omit to use the configured priority order" in search_backend["description"]
+        assert "searxng: fast self-hosted metasearch" in search_backend["description"]
+        assert fetch.parameters["properties"]["backend"]["enum"] == ["browser", "direct"]
+        assert "browser, searxng, direct" in search.description
+        assert "using the" not in search.description
 
-    def test_fetch_brave_default_falls_back_to_direct_description(self) -> None:
+    def test_single_active_backend_has_no_selector(self) -> None:
         from cognis.tools.executor.web.definitions import web_tool_definitions
 
-        # Brave is search-only; supplied as a search backend, fetch only has
-        # 'direct' available, so no backend selector renders for fetch.
-        defs = web_tool_definitions(
-            ["direct", "brave"],
-            default_backend="brave",
-            available_search_backends=["direct", "brave"],
-            available_fetch_backends=["direct"],
-        )
+        defs = web_tool_definitions(["searxng"], ["direct"])
+        search = next(d for d in defs if d.name == "web_search")
         fetch = next(d for d in defs if d.name == "web_fetch")
-        props = fetch.parameters.get("properties", {})
-        assert "backend" not in props
+        assert "backend" not in search.parameters["properties"]
+        assert "backend" not in fetch.parameters["properties"]
+        assert "searxng backend" in search.description
+
+    def test_search_has_bounded_timeout(self) -> None:
+        from cognis.tools.executor.web.definitions import web_tool_definitions
+
+        defs = web_tool_definitions(["direct"], ["direct"])
+        search = next(d for d in defs if d.name == "web_search")
+        timeout = search.parameters["properties"]["timeout"]
+        assert "default: 120, max 300" in timeout["description"]
+        assert search.timeout_seconds > 300
 
     def test_tavily_only_tools_included(self) -> None:
         from cognis.tools.executor.web.definitions import web_tool_definitions
 
-        defs_direct = web_tool_definitions(["direct"])
-        defs_tavily = web_tool_definitions(
-            ["direct", "tavily"],
-            default_backend="tavily",
-            available_search_backends=["direct", "tavily"],
-            available_fetch_backends=["direct", "tavily"],
-        )
+        defs_direct = web_tool_definitions(["direct"], ["direct"])
+        defs_tavily = web_tool_definitions(["tavily", "direct"], ["direct", "tavily"])
         names_direct = {d.name for d in defs_direct}
         names_tavily = {d.name for d in defs_tavily}
         # Crawl/map are now always available; only research is Tavily-gated.
@@ -683,13 +678,9 @@ class TestDynamicWebDefinitions:
     def test_brave_adds_search_params(self) -> None:
         from cognis.tools.executor.web.definitions import web_tool_definitions
 
-        defs = web_tool_definitions(
-            ["direct", "brave"],
-            default_search_backend="brave",
-        )
+        defs = web_tool_definitions(["brave"], ["direct"])
         search = next(d for d in defs if d.name == "web_search")
         props = search.parameters.get("properties", {})
-        assert "backend" not in props
         assert "freshness" in props
         assert "extra_snippets" in props
         assert "safesearch" in props
@@ -697,39 +688,35 @@ class TestDynamicWebDefinitions:
         assert "search_depth" not in props
         assert "include_answer" not in props
 
-    def test_brave_fetch_excludes_brave_from_backend(self) -> None:
-        from cognis.tools.executor.web.definitions import web_tool_definitions
-
-        defs = web_tool_definitions(["direct", "brave"])
-        fetch = next(d for d in defs if d.name == "web_fetch")
-        props = fetch.parameters.get("properties", {})
-        # brave has no fetch — should not appear in fetch backend enum
-        if "backend" in props:
-            assert "brave" not in props["backend"].get("enum", [])
-
     def test_fetch_timeout_allows_slow_browser_fallback(self) -> None:
         from cognis.tools.executor.web.definitions import web_tool_definitions
 
-        defs = web_tool_definitions(["direct", "browser"])
+        defs = web_tool_definitions(["direct"], ["direct", "browser"])
         fetch = next(d for d in defs if d.name == "web_fetch")
         timeout = fetch.parameters["properties"]["timeout"]
 
-        assert fetch.timeout_seconds == 130
-        assert "default: 60" in timeout["description"]
-        assert "Use 90 or more" in timeout["description"]
+        assert fetch.timeout_seconds > 300
+        assert "default: 120, max 300" in timeout["description"]
 
     def test_all_web_tools_are_read_only(self) -> None:
         from cognis.tools.executor.web.definitions import web_tool_definitions
 
-        defs = web_tool_definitions(["direct", "tavily", "brave"])
+        defs = web_tool_definitions(["direct", "tavily", "brave"], ["direct", "tavily"])
         for d in defs:
             assert d.read_only, f"{d.name} should be read_only"
             assert not d.non_bypassable, f"{d.name} should not be non_bypassable"
 
+    def test_knob_metadata_keys_match_the_controller_settings(self) -> None:
+        from cognis.core.web_management import WEB_BROWSER_KNOB_KEYS, web_knob_metadata_key
+        from cognis.tools.executor.web.definitions import WEB_KNOB_METADATA_KEYS
+
+        metadata_keys = tuple(web_knob_metadata_key(key) for key in WEB_BROWSER_KNOB_KEYS)
+        assert metadata_keys == WEB_KNOB_METADATA_KEYS
+
     def test_maximal_set_has_five_tools(self) -> None:
         from cognis.tools.executor.web.definitions import web_tool_definitions
 
-        defs = web_tool_definitions(["direct", "tavily", "brave"])
+        defs = web_tool_definitions(["direct", "tavily", "brave"], ["direct", "tavily"])
         assert len(defs) == 5
 
 
@@ -748,7 +735,7 @@ class TestWebFetchHandler:
     async def test_fetch_dispatches_to_direct(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_fetch
 
-        with patch("cognis.tools.executor.web.handlers.resolve_fetch_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.fetch_backend_for") as mock_resolve:
             mock_backend = AsyncMock()
             mock_backend.fetch.return_value = ToolResult(output="test content")
             mock_resolve.return_value = mock_backend
@@ -762,13 +749,13 @@ class TestWebFetchHandler:
             assert (result.metadata or {}).get("stored_output")
             assert (result.metadata or {}).get("output_anchors")
             mock_backend.fetch.assert_awaited_once()
-            assert mock_backend.fetch.await_args.kwargs["timeout"] == 60
+            assert mock_backend.fetch.await_args.kwargs["timeout"] == 120
 
     @pytest.mark.asyncio()
     async def test_fetch_honors_explicit_timeout(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_fetch
 
-        with patch("cognis.tools.executor.web.handlers.resolve_fetch_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.fetch_backend_for") as mock_resolve:
             mock_backend = AsyncMock()
             mock_backend.fetch.return_value = ToolResult(output="test content")
             mock_resolve.return_value = mock_backend
@@ -785,7 +772,7 @@ class TestWebFetchHandler:
     async def test_fetch_omitted_backend_uses_runtime_default(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_fetch
 
-        with patch("cognis.tools.executor.web.handlers.resolve_fetch_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.fetch_backend_for") as mock_resolve:
             mock_backend = AsyncMock()
             mock_backend.fetch.return_value = ToolResult(output="test content")
             mock_resolve.return_value = mock_backend
@@ -796,8 +783,10 @@ class TestWebFetchHandler:
             )
 
             assert not result.is_error
-            mock_resolve.assert_called_once_with(_CONTEXT_WITH_TAVILY.runtime_metadata)
+            mock_resolve.assert_called_once_with(_CONTEXT_WITH_TAVILY.runtime_metadata, "tavily")
             mock_backend.fetch.assert_awaited_once()
+            assert result.metadata["backend"] == "tavily"
+            assert result.metadata["backends_attempted"] == ["tavily"]
 
 
 class TestWebSearchHandler:
@@ -815,7 +804,7 @@ class TestWebSearchHandler:
     async def test_search_dispatches_to_backend(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock()
             mock_backend.search.return_value = ToolResult(output="search results")
             mock_resolve.return_value = mock_backend
@@ -824,14 +813,14 @@ class TestWebSearchHandler:
                 {"query": "test query", "num_results": 5}, _DUMMY_CONTEXT
             )
             assert not result.is_error
-            assert result.output == "search results"
+            assert result.output.splitlines() == ["search results", "Backend: direct"]
             mock_backend.search.assert_awaited_once()
 
     @pytest.mark.asyncio()
     async def test_search_omitted_backend_uses_runtime_default(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock(spec=TavilyBackend)
             mock_backend.search.return_value = ToolResult(output="search results")
             mock_resolve.return_value = mock_backend
@@ -839,32 +828,17 @@ class TestWebSearchHandler:
             result = await handle_web_search({"query": "test query"}, _CONTEXT_WITH_TAVILY)
 
             assert not result.is_error
-            mock_resolve.assert_called_once_with(_CONTEXT_WITH_TAVILY.runtime_metadata)
+            mock_resolve.assert_called_once_with(_CONTEXT_WITH_TAVILY.runtime_metadata, "tavily")
             mock_backend.search.assert_awaited_once()
             assert result.metadata["tavily_query_normalized"] is False
-
-    @pytest.mark.asyncio()
-    async def test_search_ignores_stale_backend_override(self) -> None:
-        from cognis.tools.executor.web.handlers import handle_web_search
-
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
-            mock_backend = AsyncMock(spec=TavilyBackend)
-            mock_backend.search.return_value = ToolResult(output="search results")
-            mock_resolve.return_value = mock_backend
-
-            result = await handle_web_search(
-                {"query": "test query", "backend": "direct"},
-                _CONTEXT_WITH_TAVILY,
-            )
-
-            assert not result.is_error
-            mock_resolve.assert_called_once_with(_CONTEXT_WITH_TAVILY.runtime_metadata)
+            assert result.metadata["backend"] == "tavily"
+            assert result.metadata["requested_backend"] is None
 
     @pytest.mark.asyncio()
     async def test_search_passes_options(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock(spec=TavilyBackend)
             mock_backend.search.return_value = ToolResult(output="results")
             mock_resolve.return_value = mock_backend
@@ -893,7 +867,7 @@ class TestWebSearchHandler:
     async def test_search_omits_empty_optional_strings(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock(spec=TavilyBackend)
             mock_backend.search.return_value = ToolResult(output="results")
             mock_resolve.return_value = mock_backend
@@ -926,7 +900,7 @@ class TestWebSearchHandler:
     async def test_search_preserves_explicit_false_flags(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock(spec=TavilyBackend)
             mock_backend.search.return_value = ToolResult(output="results")
             mock_resolve.return_value = mock_backend
@@ -953,7 +927,7 @@ class TestWebSearchHandler:
     async def test_search_drops_country_for_non_general_tavily_topics(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock(spec=TavilyBackend)
             mock_backend.search.return_value = ToolResult(output="results")
             mock_resolve.return_value = mock_backend
@@ -977,7 +951,7 @@ class TestWebSearchHandler:
     async def test_search_normalizes_general_tavily_country_and_dates(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock(spec=TavilyBackend)
             mock_backend.search.return_value = ToolResult(output="results")
             mock_resolve.return_value = mock_backend
@@ -1005,7 +979,7 @@ class TestWebSearchHandler:
     async def test_search_drops_chunks_when_tavily_depth_is_not_advanced(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock(spec=TavilyBackend)
             mock_backend.search.return_value = ToolResult(output="results")
             mock_resolve.return_value = mock_backend
@@ -1029,7 +1003,7 @@ class TestWebSearchHandler:
     async def test_search_normalizes_tavily_site_filters_into_include_domains(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock(spec=TavilyBackend)
             mock_backend.search.return_value = ToolResult(output="results")
             mock_resolve.return_value = mock_backend
@@ -1051,7 +1025,7 @@ class TestWebSearchHandler:
     async def test_search_merges_explicit_include_domains_with_normalized_sites(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock(spec=TavilyBackend)
             mock_backend.search.return_value = ToolResult(output="results")
             mock_resolve.return_value = mock_backend
@@ -1073,7 +1047,7 @@ class TestWebSearchHandler:
     async def test_search_accepts_string_include_domains_for_tavily(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock(spec=TavilyBackend)
             mock_backend.search.return_value = ToolResult(output="results")
             mock_resolve.return_value = mock_backend
@@ -1095,7 +1069,7 @@ class TestWebSearchHandler:
     async def test_search_retries_empty_tavily_result_with_simpler_query(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock(spec=TavilyBackend)
             mock_backend.search.side_effect = [
                 ToolResult(output="No search results found."),
@@ -1113,7 +1087,7 @@ class TestWebSearchHandler:
             )
 
             assert not result.is_error
-            assert result.output == "results"
+            assert result.output.splitlines()[0] == "results"
             assert mock_backend.search.await_count == 2
             first_call = mock_backend.search.await_args_list[0]
             second_call = mock_backend.search.await_args_list[1]
@@ -1127,7 +1101,7 @@ class TestWebSearchHandler:
     async def test_search_adds_tavily_metadata_without_retry(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock(spec=TavilyBackend)
             mock_backend.search.return_value = ToolResult(output="results")
             mock_resolve.return_value = mock_backend
@@ -1147,7 +1121,7 @@ class TestWebSearchHandler:
     async def test_search_does_not_normalize_when_resolved_backend_is_not_tavily(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock()
             mock_backend.search.return_value = ToolResult(output="results")
             mock_resolve.return_value = mock_backend
@@ -1162,13 +1136,15 @@ class TestWebSearchHandler:
 
             call_args = mock_backend.search.call_args
             assert call_args.args[0] == "site:example.com compliance"
-            assert result.metadata == {"attempts": 1, "backend": "direct"}
+            assert result.metadata["backend"] == "direct"
+            assert result.metadata["fallback_reasons"] == {"tavily": "unavailable"}
+            assert "tavily_query_normalized" not in result.metadata
 
     @pytest.mark.asyncio()
     async def test_search_does_not_rewrite_complex_boolean_tavily_query(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock(spec=TavilyBackend)
             mock_backend.search.return_value = ToolResult(output="results")
             mock_resolve.return_value = mock_backend
@@ -1189,7 +1165,7 @@ class TestWebSearchHandler:
     async def test_search_does_not_rewrite_mixed_or_query(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock(spec=TavilyBackend)
             mock_backend.search.return_value = ToolResult(output="results")
             mock_resolve.return_value = mock_backend
@@ -1210,7 +1186,7 @@ class TestWebSearchHandler:
     async def test_search_does_not_lift_path_qualified_site_filter(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_backend = AsyncMock(spec=TavilyBackend)
             mock_backend.search.return_value = ToolResult(output="results")
             mock_resolve.return_value = mock_backend
@@ -1233,7 +1209,7 @@ class TestWebSearchHandler:
     async def test_search_rejects_invalid_tavily_date(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_resolve.return_value = AsyncMock(spec=TavilyBackend)
 
             result = await handle_web_search(
@@ -1252,7 +1228,7 @@ class TestWebSearchHandler:
     async def test_search_rejects_impossible_tavily_date(self) -> None:
         from cognis.tools.executor.web.handlers import handle_web_search
 
-        with patch("cognis.tools.executor.web.handlers.resolve_search_backend") as mock_resolve:
+        with patch("cognis.tools.executor.web.handlers.search_backend_for") as mock_resolve:
             mock_resolve.return_value = AsyncMock(spec=TavilyBackend)
 
             result = await handle_web_search(
@@ -1636,9 +1612,7 @@ class TestDirectBackend:
         controller.acquire.return_value = gate
 
         with (
-            patch(
-                "cognis.tools.executor.web.handlers.resolve_search_backend", return_value=backend
-            ),
+            patch("cognis.tools.executor.web.handlers.search_backend_for", return_value=backend),
             patch(
                 "cognis.tools.executor.web.handlers._concurrency_controller",
                 return_value=controller,
@@ -1667,15 +1641,16 @@ class TestDirectBackend:
             },
         )
 
-        with patch(
-            "cognis.tools.executor.web.handlers.resolve_search_backend", return_value=backend
-        ):
+        with patch("cognis.tools.executor.web.handlers.search_backend_for", return_value=backend):
             result = await handle_web_search({"query": "retry me"}, _DUMMY_CONTEXT)
 
         assert result.is_error
         assert backend.search.await_count == 1
         assert result.metadata == {
-            "backend": "direct",
+            "backend": None,
+            "requested_backend": None,
+            "backends_attempted": ["direct"],
+            "fallback_reasons": {"direct": "error"},
             "provider": "ddgs",
             "attempts": 1,
             "failure_category": "rate_limited",
@@ -1694,7 +1669,7 @@ class TestDirectBackend:
         )
 
         with patch(
-            "cognis.tools.executor.web.handlers.resolve_search_backend",
+            "cognis.tools.executor.web.handlers.search_backend_for",
             return_value=backend,
         ):
             result = await handle_web_search({"query": "retry me"}, _DUMMY_CONTEXT)
@@ -2846,17 +2821,29 @@ class TestRetryLogic:
 class TestSettingsSchema:
     """Test web backend settings validation."""
 
-    def test_valid_backends(self) -> None:
+    def test_valid_backend_orders(self) -> None:
         from cognis.settings_schema import validate_setting_value
 
-        for backend in ("direct", "tavily", "brave"):
-            validate_setting_value("web.search_backend", backend)
+        validate_setting_value("web.search_backends", ["searxng", "browser", "direct"])
+        validate_setting_value("web.fetch_backends", ["browser", "direct", "tavily"])
 
-    def test_invalid_backend_rejected(self) -> None:
+    def test_invalid_backend_orders_rejected(self) -> None:
         from cognis.settings_schema import validate_setting_value
 
         with pytest.raises(ValueError, match="must be one of"):
-            validate_setting_value("web.search_backend", "grok")
+            validate_setting_value("web.search_backends", ["direct", "grok"])
+        with pytest.raises(ValueError, match="must be one of"):
+            validate_setting_value("web.fetch_backends", ["brave"])
+        with pytest.raises(ValueError, match="duplicates"):
+            validate_setting_value("web.search_backends", ["direct", "direct"])
+        with pytest.raises(ValueError, match="non-empty list"):
+            validate_setting_value("web.search_backends", [])
+
+    def test_legacy_single_backend_keys_are_read_only(self) -> None:
+        from cognis.settings_schema import validate_setting_value
+
+        with pytest.raises(ValueError, match="Unknown setting key"):
+            validate_setting_value("web.search_backend", "tavily")
 
     def test_web_backend_in_default_settings(self) -> None:
         from cognis.bootstrap import DEFAULT_SETTINGS

@@ -1,10 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { beforeNavigate } from '$app/navigation';
+  import { beforeNavigate, goto } from '$app/navigation';
   import { get } from 'svelte/store';
   import DashboardEntityModal from '$lib/components/dashboard/DashboardEntityModal.svelte';
   import WorkspaceLayer from '$lib/components/dashboard/WorkspaceLayer.svelte';
-  import { WorkspaceManager, serializeWorkspaceWindows, workspaceDeviceClass } from '$lib/dashboard/workspace';
+  import { WorkspaceManager, workspaceDeviceClass, type WorkspaceWindowState } from '$lib/dashboard/workspace';
+  import { holdWorkspace } from '$lib/dashboard/workspace-session';
+  import { phoneProjectDock, phoneWindowHref } from '$lib/dashboard/phone-dock';
   import { loadUserPreferences, moveDockPin, setDockPinned, userPreferences } from '$lib/stores/userPreferences';
   import { addToast } from '$lib/stores/toasts';
   import { workspaceOpenFailureMessage } from '$lib/dashboard/workspace-open-result';
@@ -12,15 +14,16 @@
   import type { ProjectDockInput } from '$lib/dashboard/dock-entries';
   import { wsClient } from '$lib/ws/client';
   import { dashboardConversationPatch, dashboardRealtimeLoads } from '$lib/dashboard/realtime';
-  import { DashboardConversationReadTracker } from '$lib/dashboard/conversation-read';
+  import { nativeVisibility } from '$lib/native/host';
+  import { DashboardConversationReadTracker, withConversationRead, withKnownRead } from '$lib/dashboard/conversation-read';
   import { api, asApiError } from '$lib/api/client';
   import { blockingOverlayActive } from '$lib/stores/overlays';
   import { auth } from '$lib/stores/auth';
   import { openHrefInWorkspace, registerDashboardLauncher, type DashboardLaunchInput } from '$lib/dashboard/launcher';
   import { DOCK_CAPS, dockChatPinIds, type DockLauncher } from '$lib/dashboard/dock';
   import { dockAgentEntry, dockAppEntries, dockChangeSaved, dockChatEntries } from '$lib/dashboard/dock-entries';
-  import { dockChatSummaries, followDockChats, loadDockChats } from '$lib/dashboard/dock-chats';
-  import { recentItems } from '$lib/dashboard/recent-items';
+  import { dockChatSummaries, followDockChats, loadDockChats, markDockChatRead } from '$lib/dashboard/dock-chats';
+  import { recentItems, recordRecentItem } from '$lib/dashboard/recent-items';
   import { appLaunchHref } from '$lib/packages';
   import { backgroundWork } from '$lib/stores/backgroundWork';
   import ResourceModal from '$lib/components/library/ResourceModal.svelte';
@@ -58,13 +61,14 @@
     requests.set(id, request);
     try {
       const detail = await api.conversations.detail(id, { includeState: false });
-      if (alive && requests.get(id) === request) summaries = { ...summaries, [id]: detail };
+      if (alive && requests.get(id) === request) summaries = { ...summaries, [id]: withKnownRead(detail) };
     } catch { /* Existing window renders its own load error. */ }
   }
   const readTracker = new DashboardConversationReadTracker({
     markRead: (id) => api.conversations.markRead(id),
     optimisticRead: (id, through) => {
-      summaries = { ...summaries, [id]: { ...summaries[id], has_unread: false, ...(through ? { last_read_at: through } : {}) } };
+      summaries = { ...summaries, [id]: withConversationRead(summaries[id], through) };
+      markDockChatRead(id, through);
     },
     reconcile: async () => { await onRefresh(); },
     isRetryable: (error) => {
@@ -72,11 +76,22 @@
       return status === 0 || status === 408 || status === 429 || status >= 500;
     },
   });
-  const manager = new WorkspaceManager('desktop', { x: 0, y: 0, width: 1440, height: 900 }, (closed) => {
-    if (reconcilingHistory) return;
-    if (closed.entityId === entityId && closed.kind === kind) onClose();
-    else void onRefresh();
-  });
+  // With windows on, the project's saved workspace has one manager, held with the phone's dock bar: it loads and saves
+  // the open set. With windows off the page shows no windows and writes nothing. The page is keyed by project and
+  // person, so a hold lasts until it unmounts.
+  const measureDevice = () => workspaceDeviceClass(window.innerWidth, window.matchMedia('(pointer: coarse)').matches);
+  let manager = $state(new WorkspaceManager('desktop', { x: 0, y: 0, width: 1440, height: 900 }));
+  function holdProjectWorkspace(): () => void {
+    const workspace = holdWorkspace(userEmail, projectId, measureDevice());
+    manager = workspace.manager;
+    manager.setDevice(device);
+    const stopClosed = manager.whenClosed((closed) => {
+      if (reconcilingHistory) return;
+      if (closed.entityId === entityId && closed.kind === kind) onClose();
+      else void onRefresh();
+    });
+    return () => { stopClosed(); workspace.release(); };
+  }
   const useWindows = $derived(windowsEnabled && device !== 'phone');
   $effect(() => { docked = ready && useWindows && dock !== null; });
   const openConversationIds = $derived($manager.filter((item) => !item.minimized).flatMap((item) => item.kind === 'conversation'
@@ -100,14 +115,22 @@
     for (const entry of kept) chats.add(entry.conversation.conversation_id);
     const work = $backgroundWork.items.filter((item) => item.controller_conversation_id && chats.has(item.controller_conversation_id));
     return {
-      agents: dock.agents.map((agent: Agent) => dockAgentEntry({
-        agent,
-        directActivity: 0,
-        chats: dock.waiting.filter((conversation: Conversation) => conversation.agent_id === agent.agent_id),
-        topics: dock.conversations.filter((conversation: Conversation) => conversation.agent_id === agent.agent_id),
-        work,
-        openConversationIds,
-      }, now)),
+      agents: dock.agents.map((agent: Agent) => {
+        // The tile opens the agent's latest writable web chat in this project (as `openDockAgent` does):
+        // that chat's state is the tile's; the agent's other project chats are topics.
+        const own = [...dock.conversations, ...dock.waiting].filter((conversation: Conversation) => conversation.agent_id === agent.agent_id);
+        const main = dock.conversations.find((conversation: Conversation) => (
+          conversation.agent_id === agent.agent_id && !conversation.is_readonly_for_caller && (conversation.context?.type ?? 'web') === 'web'
+        )) ?? null;
+        return dockAgentEntry({
+          agent,
+          directActivity: 0,
+          chats: main ? [main] : [],
+          topics: own.filter((conversation: Conversation) => conversation.conversation_id !== main?.conversation_id),
+          work,
+          openConversationIds,
+        }, now);
+      }),
       apps: dockAppEntries(dock.apps, $recentItems, now),
       projects: [],
       chats: kept,
@@ -123,6 +146,21 @@
       movePin: (key, position) => dockChangeSaved(moveDockPin(key, position), reportDockError),
       newChat: dock.newChat,
     };
+  });
+  // On a phone this project's dock is the bar's and drawer's while the project is on screen, as the desktop dock is the
+  // windows' own; the items opened from here keep to the project's own set of open items.
+  $effect(() => {
+    if (!ready || device !== 'phone' || !dock || !dockLauncher) return;
+    const launcher = dockLauncher;
+    phoneProjectDock.set({
+      manager, active: false, scope: projectId, agents: dock.agents,
+      conversations: [...dock.conversations, ...dock.waiting], tasks: [], launcher,
+      openWindow: (window: WorkspaceWindowState) => {
+        const agent = window.kind === 'agent' ? dock.agents.find((item: Agent) => item.agent_id === window.entityId) : undefined;
+        if (agent) dock.openAgent(agent);
+        else if (window.canonicalHref) void goto(phoneWindowHref(window, launcher));
+      },
+    });
   });
   $effect(() => { if (dock) loadDockChats($auth.user?.email ?? null, dockChatPinIds($userPreferences.display.dock_pins)); });
   onMount(followDockChats);
@@ -143,6 +181,7 @@
     });
   });
   $effect(() => {
+    void $nativeVisibility;
     const visible = useWindows && documentVisible && !$blockingOverlayActive
       ? $manager.filter((item) => !item.minimized).flatMap((item) => item.kind === 'conversation'
         ? [item.entityId] : item.resolvedConversationId ? [item.resolvedConversationId] : [])
@@ -169,7 +208,7 @@
 
   onMount(() => {
     alive = true;
-    let unsubscribe = () => {};
+    let releaseWorkspace = () => {};
     const stopEvents = wsClient.subscribe((event) => {
       const patch = dashboardConversationPatch(event);
       if (patch && summaries[patch.conversation_id]) summaries = {
@@ -184,7 +223,7 @@
     });
     const refresh = () => { for (const id of loadedChats) void refreshConversation(id); };
     window.addEventListener('focus', refresh);
-    const measure = () => { device = workspaceDeviceClass(window.innerWidth, window.matchMedia('(pointer: coarse)').matches); };
+    const measure = () => { device = measureDevice(); manager.setDevice(device); };
     const visibility = () => { documentVisible = document.visibilityState === 'visible'; };
     visibility();
     document.addEventListener('visibilitychange', visibility);
@@ -193,17 +232,11 @@
     void loadUserPreferences(userEmail).then(() => {
       if (!alive) return;
       windowsEnabled = get(userPreferences).display.dashboard_workspace_windows;
-      const key = `cognis-project-workspace:${encodeURIComponent(userEmail)}:${encodeURIComponent(projectId)}`;
-      if (windowsEnabled) {
-        try { manager.hydrate(localStorage.getItem(key)); } catch { /* Storage may be disabled. */ }
-        unsubscribe = manager.subscribe((windows) => {
-          try { localStorage.setItem(key, serializeWorkspaceWindows(windows)); } catch { /* Optional layout persistence. */ }
-        });
-      }
+      if (windowsEnabled) releaseWorkspace = holdProjectWorkspace();
       ready = true;
     }).catch(() => { if (alive) ready = true; });
     return () => {
-      alive = false; unsubscribe(); stopEvents(); readTracker.close();
+      alive = false; stopEvents(); readTracker.close(); releaseWorkspace();
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', visibility);
       window.removeEventListener('resize', measure);
@@ -219,8 +252,12 @@
         ? libraryHref({ kind: nextKind, id: nextId })
         : `/${nextKind === 'conversation' ? 'chat' : nextKind === 'task' ? 'tasks' : 'schedules'}/${encodeURIComponent(nextId)}`
     });
-    if (result.status === 'opened' || result.status === 'focused') urlWindowKey = result.key;
-    else if (result.status === 'failed' || result.status === 'capped') addToast(workspaceOpenFailureMessage(result), 'info');
+    if (result.status === 'opened' || result.status === 'focused') {
+      urlWindowKey = result.key;
+      // The project's address names the window, not the document, so the layout's navigation hook does not see it.
+      if (nextKind === 'artifact' || nextKind === 'deliverable') recordRecentItem(`/d/${nextId}`);
+    }
+    else if (result.status === 'failed') addToast(workspaceOpenFailureMessage(result), 'info');
   }
   $effect(() => {
     if (!kind || !entityId) return;

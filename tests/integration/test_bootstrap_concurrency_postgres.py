@@ -25,6 +25,7 @@ from cognis.core.system_skills import SYSTEM_SKILL_DEFAULTS
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.settings_schema import DEFAULT_SETTINGS
 from cognis.store.content_trash_schema import CHAT_ATTACHMENTS_BACKFILLED_KEY
+from cognis.store.credential_grant_cleanup import CLEANUP_DONE_KEY
 from cognis.store.database import create_session_factory
 from cognis.store.models import Agent, ExecutorRow, Setting, SkillRow, SkillVersionRow, User
 from cognis.store.queries import ensure_default_executor, upsert_setting
@@ -88,9 +89,12 @@ async def test_concurrent_controller_startup_seeds_are_idempotent() -> None:
 
         async with factory() as session:
             # Every default once, plus the marker migration 210 writes on a database
-            # without chats so that a new installation never waits for the backfill.
+            # without chats so that a new installation never waits for the backfill, and
+            # the marker of the one-time removal of orphaned credential grants.
             keys = list(await session.scalars(sa.select(Setting.key).order_by(Setting.key)))
-            assert keys == sorted([*DEFAULT_SETTINGS, CHAT_ATTACHMENTS_BACKFILLED_KEY])
+            assert keys == sorted(
+                [*DEFAULT_SETTINGS, CHAT_ATTACHMENTS_BACKFILLED_KEY, CLEANUP_DONE_KEY]
+            )
             assert (
                 await session.scalar(
                     sa.select(sa.func.count())

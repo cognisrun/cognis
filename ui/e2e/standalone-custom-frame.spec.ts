@@ -7,7 +7,7 @@ import { expect, test, type Page } from '@playwright/test';
 // pairing of the reader's theme preference and the device appearance. A transparent custom
 // view must show the viewer's own surface, never a white or dark canvas of its own.
 const ID = 'dlv_' + 'd'.repeat(32);
-const card = '<div style="margin:20px;height:60px;border-radius:30px;background:rgb(0,160,0)"></div>';
+const card = '<div style="margin:20px;height:60px;border-radius:30px;background:rgb(0,160,0);color:#fff">Water the garden</div>';
 const payload = {
   type: 'report', title: 'Planner',
   blocks: [{
@@ -104,3 +104,50 @@ for (const preference of ['dark', 'light']) {
     }
   }
 }
+
+// A native copy carries the view's colors: white text pastes invisibly into a light mail.
+test('text copied from a view carries no styles', async ({ page, browserName }) => {
+  await open(page, 'dark', 'dark', 'dark');
+  // Focuses the view, so the copy key reaches it.
+  await page.frameLocator('[data-testid="rich-custom-frame"]').frameLocator('iframe').locator('div').click();
+  const view = page.frames().find(frame => frame.url() === 'about:srcdoc')!;
+  await view.evaluate(() => {
+    const card = document.querySelector('div')!;
+    const range = document.createRange();
+    range.selectNodeContents(card);
+    getSelection()!.removeAllRanges();
+    getSelection()!.addRange(range);
+    window.addEventListener('copy', event => {
+      (window as unknown as { copied: unknown }).copied = {
+        intercepted: event.defaultPrevented,
+        plainText: event.clipboardData?.getData('text/plain'),
+        types: Array.from(event.clipboardData?.types ?? []),
+      };
+    }, { once: true });
+  });
+  if (browserName === 'webkit') {
+    // Playwright's mobile WebKit keyboard does not dispatch the native Copy command.
+    await view.evaluate(() => document.execCommand('copy'));
+  } else {
+    await page.keyboard.press('ControlOrMeta+C');
+  }
+  const copied = await view.evaluate(() => (window as unknown as { copied: unknown }).copied);
+  expect(copied).toEqual({ intercepted: true, plainText: 'Water the garden', types: ['text/plain'] });
+});
+
+test('a view passes on the window switcher keys the person presses in it, and none it makes up', async ({ page }) => {
+  await open(page, 'light', 'light', '');
+  await page.evaluate(() => {
+    const log: unknown[] = [];
+    (window as unknown as { switched: unknown[] }).switched = log;
+    window.addEventListener('cognis:window-switch', event => log.push((event as CustomEvent).detail));
+  });
+  const switched = () => page.evaluate(() => (window as unknown as { switched: unknown[] }).switched);
+  await page.frameLocator('[data-testid="rich-custom-frame"]').frameLocator('iframe').locator('div').click();
+  const view = page.frames().find(frame => frame.url() === 'about:srcdoc')!;
+  await view.evaluate(() => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', ctrlKey: true, bubbles: true })); });
+  await page.keyboard.down('Control');
+  await page.keyboard.press('Shift+Backquote');
+  await page.keyboard.up('Control');
+  await expect.poll(switched).toEqual([{ back: true, held: true }, { back: false, held: false }]);
+});

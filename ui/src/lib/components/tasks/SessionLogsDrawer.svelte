@@ -282,7 +282,6 @@
       agents={displayedAgent && !agents.some((item: Agent) => item.agent_id === displayedAgent.agent_id)
         ? [displayedAgent, ...agents] : agents}
       inspectorOpen={false}
-      inspectorControlInHeader
       onInspectorStateChange={(open) => { sessionDetailsOpen = open; }}
       onRuntimeActiveChange={(active) => { runtimeActive = active; }}
       emptyLabel="No events recorded yet."

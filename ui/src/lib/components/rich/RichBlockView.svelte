@@ -1,8 +1,8 @@
 <script lang="ts">
   import { blockType, type RichBlock, type RichMediaUrlFor } from '$lib/rich-deliverable';
   import { getRichViewerContext } from './viewer-context';
-  import { tableNeedsValueFormat, tableRows } from './block-helpers';
-  import { dataFailureText } from './data-failure';
+  import { isBareAction, tableNeedsValueFormat, tableRows } from './block-helpers';
+  import { dataFailureText, staleDataText } from './data-failure';
   import CalloutBlock from './blocks/CalloutBlock.svelte';
   import CardBlock from './blocks/CardBlock.svelte';
   import ChartBlock from './blocks/ChartBlock.svelte';
@@ -27,11 +27,13 @@
   import QuoteBlock from './blocks/QuoteBlock.svelte';
   import RawHtmlBlock from './blocks/RawHtmlBlock.svelte';
   import { isSpecializedBlockType, loadedSpecializedBlock, loadSpecializedBlock } from './specialized-blocks';
+  import { loadAnalyticsBlock, loadedAnalyticsBlock } from './analytics-blocks';
   import SectionBlock from './blocks/SectionBlock.svelte';
   import SectionHeaderBlock from './blocks/SectionHeaderBlock.svelte';
   import TableBlock from './blocks/TableBlock.svelte';
   import TimelineBlock from './blocks/TimelineBlock.svelte';
   import UnsupportedBlock from './blocks/UnsupportedBlock.svelte';
+  import { asyncBlockWaiter } from '$lib/chat-v2/row-heights';
 
   export let block: RichBlock;
   export let sources: Record<string, unknown>[] = [];
@@ -40,9 +42,8 @@
   $: type = blockType(block);
   // A gallery authored with data items (marked by `applyEvaluation`); figures stay a gallery.
   $: queryGallery = type === 'gallery' && block.__gallery_rows === true;
-  $: analyticsComponent = type === 'metric' ? import('./blocks/MetricBlock.svelte')
-    : type === 'data_table' ? import('./blocks/DataTableBlock.svelte')
-    : ['select', 'date_range', 'toggle', 'search', 'segmented'].includes(type) ? import('./blocks/FilterBlock.svelte') : null;
+  $: analyticsReady = loadedAnalyticsBlock(type);
+  $: analyticsComponent = analyticsReady ? null : loadAnalyticsBlock(type);
   // Image-heavy blocks load on demand to keep the standalone entry small.
   $: mediaComponent = type === 'product_comparison' ? import('./blocks/ProductComparisonBlock.svelte')
     : type === 'gallery' && !queryGallery ? import('./blocks/GalleryBlock.svelte') : null;
@@ -69,6 +70,10 @@
     ? import('$lib/rich-value-format').then(module => module ?? Promise.reject(new Error('The value formatter did not load')))
     : null;
   const viewer = getRichViewerContext();
+  // In a chat row, the row keeps its settled height while a renderer or the block's data loads.
+  const waiter = asyncBlockWaiter();
+  $: waiter.until(analyticsComponent ?? mediaComponent ?? genealogyComponent ?? specializedLoad ?? tableValueFormat);
+  $: waiter.waiting(block.__data_status === 'loading');
 </script>
 
 {#if type === 'custom'}
@@ -97,10 +102,17 @@
     <CustomFallback {block} {mediaUrlFor} />
   {/if}
 {:else}
+{#if type === 'item_filter'}
+  <!-- Only its saved filters are data: the bar works while they load and without them. -->
+  {#if analyticsReady}<svelte:component this={analyticsReady.default} {block} />
+  {:else}{#await analyticsComponent then component}<svelte:component this={component?.default} {block} />{/await}{/if}
+{:else}
 {#if block.__data_status === 'stale'}
-  <p role="status">Data is stale · {String(block.__data_error ?? 'Evaluation failed')} · {String(block.__source_time ?? '')}</p>
+  <p class="rich-stale-note" role="status">{staleDataText(block.__data_error, block.__source_time, viewer?.language() === 'cs', viewer?.timezone())}</p>
 {/if}
-{#if block.__data_status === 'loading' && !['metric', 'dashboard', 'step_timer', 'hero'].includes(type)}
+{#if block.__data_status === 'loading' && block.hide_when_empty === true}
+  <!-- Shown only with rows: no placeholder that would collapse when the data comes back empty. -->
+{:else if block.__data_status === 'loading' && !['metric', 'dashboard', 'step_timer', 'hero'].includes(type)}
   <div class="rich-data-placeholder" data-loading-type={type} role="status" aria-label="Loading data"
     style:--rich-loading-rows={Array.isArray(block.items) ? Math.max(1, block.items.length) : 1}>
     <span>Loading data…</span>
@@ -109,11 +121,13 @@
   <!-- Bound text with nothing to say for this selection renders nothing. -->
 {:else if type !== 'hero' && (block.__data_status === 'unavailable' || block.__data_status === 'failed' || (block.__data_status === 'empty' && type !== 'data_table'))}
   <p role="status">{block.__data_status === 'empty' ? 'No data for this selection.' : dataFailureText(block.__data_status, block.__data_error, viewer?.language() === 'cs')}</p>
+{:else if analyticsReady}
+  <svelte:component this={analyticsReady.default} {block} />
 {:else if analyticsComponent}
   {#await analyticsComponent}
     {#if type === 'metric'}<p role="status">Loading metric…</p>{/if}
   {:then component}
-    <svelte:component this={component.default} {block} />
+    <svelte:component this={component?.default} {block} />
   {/await}
 {:else if mediaComponent}
   {#await mediaComponent}
@@ -159,6 +173,8 @@
   <CardBlock {block} {sources} {mediaUrlFor} />
 {:else if type === 'actions'}
   {#await import('./blocks/ActionsBlock.svelte') then module}<svelte:component this={module.default} {block} />{/await}
+{:else if type === 'action' && isBareAction(block)}
+  {#await import('./blocks/ActionOptionBlock.svelte') then module}<svelte:component this={module.default} {block} />{/await}
 {:else if type === 'action'}
   <CardBlock
     block={{ ...block, variant: typeof block.variant === 'string' ? block.variant : 'action' }}
@@ -243,5 +259,6 @@
   <LinkBlock {block} {type} />
 {:else}
   <UnsupportedBlock {block} {type} />
+{/if}
 {/if}
 {/if}

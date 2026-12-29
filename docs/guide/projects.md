@@ -176,10 +176,40 @@ keyboard and hover highlighting never outlines the wider edge hit area.
 then prioritize status and recent activity. Disable it to preserve stable pin
 order while activity indicators and attention nudges continue updating.
 
-Agent pins, tucked state, right-edge position and per-dashboard layouts are saved per account in this
-browser, not synced between devices. Existing saved main-dashboard chat windows
-are imported once; project layouts remain separate. Phones do not display the
-dock or its pin control.
+### Open items on every device
+
+The dock's open items (chats, agents' main chats, tasks, schedules and documents)
+are one list per account and dashboard, the main dashboard's and each project's,
+and every device shows the same list. Opening something on any device adds it
+and makes it the most recent item; closing it on any device closes it
+everywhere. Each list keeps at most 30 items: opening one more closes the least
+recently used, except a chat that holds a draft or an unsent message, which
+stays on the device until that input is sent or cleared. Minimized items cost
+nothing; a screen shows only as many windows at once as fits it (about six on an
+iPad), and opening another minimizes the least recently used one. An item you can no longer read leaves the list by itself.
+
+Layout stays on each device: window positions, sizes, stacking and minimized
+state on a desktop or iPad, and the scroll position of the phone's bar. An item
+opened on another device arrives on a desktop as a minimized window in the dock,
+so nothing covers your work; clicking it opens it where a new window would go.
+On a phone it appears in the bar in order of recent use. An agent's main chat
+always shows as that agent's avatar, whether or not the agent is kept in the
+dock.
+
+An agent's work conversation (a managed conversation or sub-session) that you
+open from its parent chat is part of the parent's item: it adds nothing to the
+dock, and back returns to the parent. Opened on its own (from Work, Needs you,
+a notification or search) it is an open item; close it like any other, and its
+back button returns to the parent and closes it.
+
+The first time a device loads a dashboard after this change, the items it had
+open on its own join the shared list once, except ones you can no longer read
+and agent work conversations.
+Agents can read and close open items with the `dashboard_dock` tool
+(`list_open`, `close_open`).
+
+Kept items (**Keep in Dock**) are saved per account and shared by all devices.
+Tucked state and right-edge position are saved in this browser.
 
 The **Agents** tab assigns agents you own to the project. An assigned agent works
 with the project's documents and knowledge, and **Default project** classifies its

@@ -3,11 +3,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import socket
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -22,6 +25,7 @@ from cognis.core.tool_router import (
     _ProgramExecutionDeadline,
     caller_assignable_tools,
 )
+from cognis.core.untrusted_content import unwrap_untrusted_tool_output
 from cognis.executor.tool_definitions_runtime import BASH_TOOL
 from cognis.mcp_runtime import MCPClientError
 from cognis.models.agent import AgentCapabilities, AgentDefinition, AgentPermissions
@@ -38,7 +42,10 @@ from cognis.models.tool import (
     ToolSource,
     sanitize_mcp_tool_name,
 )
-from cognis.store.models import ArtifactRecordRow, AuditLog
+from cognis.providers.credentials.encrypted_db import EncryptedDBCredentialsProvider
+from cognis.store.database import create_engine, create_session_factory
+from cognis.store.models import ArtifactRecordRow, AuditLog, Base
+from cognis.store.queries import create_user
 from cognis.tools.builtin.agent_management import MANAGE_AGENTS_TOOL
 from cognis.tools.builtin.mcp_management import MANAGE_MCP_TOOL
 from cognis.tools.builtin.schedule import MANAGE_SCHEDULES_TOOL
@@ -630,8 +637,11 @@ class _BrowserAuthStateCredentialProvider:
         self.existing = existing
         self.upserts: list[dict[str, object]] = []
 
+    async def credential_exists(self, credential_id: str, user_email: str) -> bool:
+        return self.existing or bool(self.upserts)
+
     async def get_credential(self, credential_id: str, user_email: str) -> CredentialRecord | None:
-        if not self.existing:
+        if not await self.credential_exists(credential_id, user_email):
             return None
         return CredentialRecord(
             credential_id=credential_id,
@@ -640,7 +650,16 @@ class _BrowserAuthStateCredentialProvider:
             label="Existing browser state",
         )
 
+    async def list_credentials_for_agent(
+        self, user_email: str, agent: AgentDefinition
+    ) -> list[CredentialRecord]:
+        return []
+
     async def upsert_credential(self, **kwargs: object) -> CredentialRecord:
+        if kwargs.get("create_only") and await self.credential_exists(
+            str(kwargs["credential_id"]), str(kwargs["user_email"])
+        ):
+            raise CredentialAccessError("credential_not_allowed", "")
         self.upserts.append(kwargs)
         return CredentialRecord(
             credential_id=str(kwargs["credential_id"]),
@@ -1661,7 +1680,7 @@ async def test_plan_mode_bash_reaches_guard_before_executor(command, approval_mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("guard_outcome", ["deny", "failure", "disabled"])
+@pytest.mark.parametrize("guard_outcome", ["deny", "failure"])
 async def test_plan_mode_bash_cannot_execute_without_guard_approval(guard_outcome) -> None:
     guardrails = _Guardrails()
     if guard_outcome == "failure":
@@ -1682,10 +1701,7 @@ async def test_plan_mode_bash_cannot_execute_without_guard_approval(guard_outcom
     registry.register(RegisteredTool(definition=BASH_TOOL))
     executor = _Executor()
     agent = _agent()
-    if guard_outcome == "disabled":
-        agent.capabilities.guardrails_backend = "none"
-    else:
-        agent.capabilities.maximum_outcome = "approve"
+    agent.capabilities.maximum_outcome = "approve"
     call = ToolCall(
         call_id="plan-mutating-bash",
         name="bash",
@@ -1699,10 +1715,54 @@ async def test_plan_mode_bash_cannot_execute_without_guard_approval(guard_outcom
         result = await router.execute(call, _session(), agent, registry, executor)
         assert result.is_error is True
         assert result.metadata["evaluation"]["decision"] == "deny"
-        if guard_outcome == "disabled":
-            assert "contextual assessment" in result.output
-            guardrails.evaluate.assert_not_awaited()
     assert executor.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_plan_mode_bash_runs_when_guardrails_are_off() -> None:
+    guardrails = _Guardrails()
+    guardrails.evaluate = AsyncMock()
+    router = ToolRouter(guardrails=guardrails, non_bypassable_patterns=[])
+    registry = ToolRegistry()
+    registry.register(RegisteredTool(definition=BASH_TOOL))
+    executor = _Executor()
+    agent = _agent()
+    agent.capabilities.guardrails_backend = "none"
+    call = ToolCall(
+        call_id="plan-bash-unguarded",
+        name="bash",
+        arguments={"command": "ls"},
+        runtime_metadata={"read_only_required": True, "chat_mode": "plan"},
+    )
+    result = await router.execute(call, _session(), agent, registry, executor)
+    assert result.is_error is False
+    assert executor.calls == 1
+    guardrails.evaluate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", ["chat", "program"])
+async def test_an_explicit_deny_holds_when_guardrails_are_off(caller) -> None:
+    guardrails = _Guardrails()
+    guardrails.evaluate = AsyncMock()
+    router = ToolRouter(guardrails=guardrails, non_bypassable_patterns=[])
+    registry = ToolRegistry()
+    registry.register(RegisteredTool(definition=BASH_TOOL))
+    executor = _Executor()
+    agent = _agent({"bash": Permission.DENY})
+    agent.capabilities.guardrails_backend = "none"
+    program = {"_program_caller": {"program_id": "program-1", "parent_call_id": "parent-1"}}
+    call = ToolCall(
+        call_id="denied-bash",
+        name="bash",
+        arguments={"command": "ls"},
+        runtime_metadata=program if caller == "program" else {},
+    )
+    result = await router.execute(call, _session(), agent, registry, executor)
+    assert result.is_error is True
+    assert result.metadata["evaluation"]["source"] == "agent"
+    assert executor.calls == 0
+    guardrails.evaluate.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1771,6 +1831,13 @@ async def test_plan_mode_file_mutation_stays_denied_before_guard(name) -> None:
     assert executor.calls == 0
 
 
+# A read and a write action of the management tools that do not call them list and update.
+_MANAGEMENT_ACTIONS = {
+    "manage_routes": ("named_list", "named_update"),
+    "manage_credentials": ("credentials_list", "credentials_update"),
+}
+
+
 @pytest.mark.parametrize(
     ("definition", "read_action", "write_action"),
     [
@@ -1778,9 +1845,7 @@ async def test_plan_mode_file_mutation_stays_denied_before_guard(name) -> None:
         (MANAGE_MCP_TOOL, "servers_get", "servers_update"),
         (MANAGE_SCHEDULES_TOOL, "get", "update"),
         *[
-            (tool, "named_list", "named_update")
-            if tool.name == "manage_routes"
-            else (tool, "list", "update")
+            (tool, *_MANAGEMENT_ACTIONS.get(tool.name, ("list", "update")))
             for tool in system_management_tools()
         ],
     ],
@@ -1803,9 +1868,7 @@ def test_plan_mode_uses_native_operation_mutation_kind_for_mixed_tools(
         (MANAGE_MCP_TOOL, "servers_get", "servers_update"),
         (MANAGE_SCHEDULES_TOOL, "get", "update"),
         *[
-            (tool, "named_list", "named_update")
-            if tool.name == "manage_routes"
-            else (tool, "list", "update")
+            (tool, *_MANAGEMENT_ACTIONS.get(tool.name, ("list", "update")))
             for tool in system_management_tools()
         ],
     ],
@@ -2869,7 +2932,7 @@ async def test_system_management_routes_require_opt_in_and_evaluation(
     registry = ToolRegistry()
     registry.register(RegisteredTool(definition=definition))
     agent = _agent({"*": Permission.ALLOW})
-    action = "named_list" if definition.name == "manage_routes" else "list"
+    action, _ = _MANAGEMENT_ACTIONS.get(definition.name, ("list", "update"))
     call = ToolCall(call_id="management-read", name=definition.name, arguments={"action": action})
     executor = _Executor()
     denied = await router.execute(call, _session(), agent, registry, executor)
@@ -3150,7 +3213,7 @@ async def test_tool_router_returns_recoverable_result_for_credential_resolution_
     assert result.metadata["code"] == "credential_not_allowed"
     assert result.metadata["recoverable"] is True
     assert result.metadata["credential_id"] == "rohlik"
-    assert "Credential not allowed for agent" in result.output
+    assert "Credential 'rohlik' is not allowed for this agent." in result.output
 
 
 @pytest.mark.asyncio
@@ -3201,6 +3264,300 @@ async def test_tool_router_preserves_external_mcp_value_ref() -> None:
     assert guardrails.last_evaluate_call is not None
     assert guardrails.last_evaluate_call[2]["value_ref"] == external_ref
     assert executor.tool_calls[0].arguments == {"value_ref": external_ref}
+
+
+async def _shared_agent_credentials(tmp_path: Path) -> EncryptedDBCredentialsProvider:
+    """Alice's and bob's stores both hold `team-token` and `extra`."""
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/credentials.db")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = create_session_factory(engine)
+    async with factory() as db:
+        for user in ("alice@example.com", "bob@example.com"):
+            await create_user(db, user, user, "test-hash")
+        await db.commit()
+    key_path = tmp_path / "credential-key"
+    key_path.write_bytes(base64.urlsafe_b64encode(b"k" * 32))
+    provider = EncryptedDBCredentialsProvider(factory, str(key_path))
+    for user in ("alice@example.com", "bob@example.com"):
+        for credential_id in ("team-token", "extra"):
+            await provider.upsert_credential(
+                credential_id=credential_id,
+                user_email=user,
+                kind="token",
+                label=credential_id,
+                payload={"token": f"{credential_id}-of-{user}"},
+            )
+    return provider
+
+
+async def _bobs_vault_call(
+    router: ToolRouter,
+    ref: str,
+    executor: _Executor,
+    *,
+    credential_owner: str | None,
+) -> ToolResult:
+    """Bob uses alice's agent (allowlist: `team-token`) with one credential ref."""
+    registry = ToolRegistry()
+    registry.register(
+        RegisteredTool(
+            definition=ToolDefinition(
+                name="vault_use",
+                description="use a token",
+                parameters={
+                    "type": "object",
+                    "properties": {"value_ref": {"type": "string"}},
+                    "required": ["value_ref"],
+                },
+                source=ToolSource(type="local_mcp", server_name="vault", raw_tool_name="use"),
+                non_bypassable=True,
+                timeout_seconds=1,
+            )
+        )
+    )
+    agent = AgentDefinition(
+        agent_id="shared-agent",
+        owner_email="alice@example.com",
+        name="Shared",
+        tools={},
+        permissions=AgentPermissions(
+            tool_permissions={"*": Permission.ALLOW}, allowed_credentials=["team-token"]
+        ),
+    )
+    bobs_session = SessionModel(
+        session_id="session-bob",
+        conversation_id="conv-bob",
+        user_email="bob@example.com",
+        agent_id="shared-agent",
+    )
+    return await router.execute(
+        ToolCall(
+            call_id=f"vault-{uuid.uuid4().hex[:8]}",
+            name="vault_use",
+            arguments={"value_ref": ref},
+            runtime_metadata=(
+                {"credential_owner_email": credential_owner} if credential_owner else {}
+            ),
+        ),
+        bobs_session,
+        agent,
+        registry,
+        executor,
+    )
+
+
+@pytest.mark.asyncio
+async def test_tool_router_refuses_unlisted_ephemeral_rows_without_revealing_them(
+    tmp_path: Path,
+) -> None:
+    provider = await _shared_agent_credentials(tmp_path)
+    router = ToolRouter(
+        guardrails=_Guardrails(), non_bypassable_patterns=[], credentials_provider=provider
+    )
+    executor = _CapturingExecutor()
+
+    async def refusal() -> tuple[str, dict[str, Any]]:
+        result = await _bobs_vault_call(
+            router,
+            "$credential:challenge_planted.value",
+            executor,
+            credential_owner="alice@example.com",
+        )
+        assert result.is_error is True
+        return result.output, dict(result.metadata or {})
+
+    without_row = await refusal()
+    # Alice's own answer to one of her challenges: ephemeral, never allowlisted.
+    await provider.store_prepared_credential(
+        provider.prepare_auth_challenge_response_write(
+            notification_id="planted",
+            user_email="alice@example.com",
+            value="planted-secret-value",
+            idempotency_key=None,
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+        )
+    )
+    with_row = await refusal()
+
+    # Only the per-result frame ID differs; the refusal itself is the same.
+    assert unwrap_untrusted_tool_output(with_row[0]) == unwrap_untrusted_tool_output(without_row[0])
+    assert with_row[1]["code"] == without_row[1]["code"] == "credential_not_allowed"
+    assert "planted-secret-value" not in with_row[0]
+    assert executor.tool_calls == []
+
+
+@pytest.mark.asyncio
+async def test_tool_router_shared_agent_without_credential_owner_fails_closed(
+    tmp_path: Path,
+) -> None:
+    executor = _CapturingExecutor()
+
+    result = await _bobs_vault_call(
+        ToolRouter(
+            guardrails=_Guardrails(),
+            non_bypassable_patterns=[],
+            credentials_provider=await _shared_agent_credentials(tmp_path),
+        ),
+        "$credential:team-token.token",
+        executor,
+        credential_owner=None,
+    )
+
+    assert result.is_error is True
+    assert result.metadata is not None
+    assert result.metadata["code"] == "credential_owner_unavailable"
+    assert "team-token-of-" not in result.output
+    assert executor.tool_calls == []
+
+
+class _LeakyCredentialProvider:
+    """A provider whose failures quote a stored payload."""
+
+    def __init__(self, failure: Exception) -> None:
+        self.failure = failure
+
+    async def resolve_ref(self, ref: str, *, agent: AgentDefinition, user_email: str) -> object:
+        del ref, agent, user_email
+        raise self.failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [
+        (
+            RuntimeError("decrypt failed near payload sk-test-Leak0123456789"),
+            "credential_unavailable",
+        ),
+        (ValueError("bad payload sk-test-Leak0123456789"), "credential_unavailable"),
+        (
+            CredentialAccessError(
+                "credential_invalid",
+                "Unsupported TOTP algorithm: sk-test-Leak0123456789",
+                hint="sk-test-Leak0123456789",
+            ),
+            "credential_invalid",
+        ),
+        (CredentialAccessError("made_up_code", "sk-test-Leak0123456789"), "credential_unavailable"),
+    ],
+)
+async def test_tool_router_never_echoes_credential_provider_error_text(
+    failure: Exception, code: str
+) -> None:
+    executor = _CapturingExecutor()
+
+    result = await _bobs_vault_call(
+        ToolRouter(
+            guardrails=_Guardrails(),
+            non_bypassable_patterns=[],
+            credentials_provider=_LeakyCredentialProvider(failure),
+        ),
+        "$credential:team-token.token",
+        executor,
+        credential_owner="alice@example.com",
+    )
+
+    assert result.is_error is True
+    assert result.metadata is not None
+    assert result.metadata["code"] == code
+    assert "sk-test-Leak" not in result.output
+    assert "sk-test-Leak" not in json.dumps(result.metadata, default=str)
+    assert executor.tool_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("notification", "resolves"),
+    [
+        (
+            {"notification_type": "auth_challenge", "user_email": "bob@example.com"},
+            True,
+        ),
+        # Someone else's challenge, or a different kind of notification, is no
+        # exemption: the ref is an ordinary credential outside the allowlist.
+        ({"notification_type": "auth_challenge", "user_email": "eve@example.com"}, False),
+        ({"notification_type": "credential_request", "user_email": "bob@example.com"}, False),
+        (None, False),
+    ],
+)
+async def test_tool_router_resolves_only_this_users_resolved_challenge_answer(
+    tmp_path: Path, notification: dict[str, str] | None, resolves: bool
+) -> None:
+    provider = await _shared_agent_credentials(tmp_path)
+    await provider.store_prepared_credential(
+        provider.prepare_auth_challenge_response_write(
+            notification_id="auth_1",
+            user_email="bob@example.com",
+            value="123456",
+            idempotency_key=None,
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+        )
+    )
+    ref = "$credential:challenge_auth_1.value"
+    notifications = SimpleNamespace(
+        get=AsyncMock(
+            return_value=None
+            if notification is None
+            else SimpleNamespace(
+                status="resolved", resolution={"response_ref": ref}, **notification
+            )
+        )
+    )
+    router = ToolRouter(
+        guardrails=_Guardrails(),
+        non_bypassable_patterns=[],
+        credentials_provider=provider,
+        notification_service=notifications,
+    )
+    executor = _CapturingExecutor()
+
+    result = await _bobs_vault_call(router, ref, executor, credential_owner="alice@example.com")
+
+    if resolves:
+        assert result.is_error is False
+        assert executor.tool_calls[0].arguments["value"] == "123456"
+    else:
+        assert result.is_error is True
+        assert result.metadata is not None
+        assert result.metadata["code"] == "credential_not_allowed"
+        assert executor.tool_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("executor_owner", "credential_id", "expected"),
+    [
+        ("alice@example.com", "team-token", "team-token-of-alice@example.com"),
+        ("bob@example.com", "team-token", "team-token-of-bob@example.com"),
+        ("alice@example.com", "extra", None),
+        ("bob@example.com", "extra", None),
+    ],
+)
+async def test_tool_router_resolves_credential_refs_from_the_executor_owner(
+    tmp_path: Path, executor_owner: str, credential_id: str, expected: str | None
+) -> None:
+    executor = _CapturingExecutor()
+
+    result = await _bobs_vault_call(
+        ToolRouter(
+            guardrails=_Guardrails(),
+            non_bypassable_patterns=[],
+            credentials_provider=await _shared_agent_credentials(tmp_path),
+        ),
+        f"$credential:{credential_id}.token",
+        executor,
+        credential_owner=executor_owner,
+    )
+
+    if expected is None:
+        assert result.is_error is True
+        assert result.metadata is not None
+        assert result.metadata["code"] == "credential_not_allowed"
+        assert executor.tool_calls == []
+    else:
+        assert result.is_error is False
+        assert executor.tool_calls[0].arguments["value"] == expected
 
 
 @pytest.mark.asyncio
@@ -3323,12 +3680,14 @@ async def test_tool_router_persist_browser_auth_state_grants_new_credential_to_a
         ),
         _session(),
         agent,
+        ToolCall(call_id="browser-auth-1", name="browser_navigate", arguments={}),
     )
 
     assert result.is_error is False
     assert result.metadata is not None
     assert result.metadata["saved_credential_id"] == "bazos-browser"
-    assert result.metadata["credential_granted_to_agent"] is True
+    assert result.metadata["credential_usable_by_agent"] is True
+    assert result.metadata["credential_agent_access"] == "granted"
     assert provider.upserts[0]["credential_id"] == "bazos-browser"
     assert agent.permissions is not None
     assert "bazos-browser" in agent.permissions.allowed_credentials
@@ -3341,7 +3700,7 @@ async def test_tool_router_persist_browser_auth_state_rejects_existing_ungranted
     provider = _BrowserAuthStateCredentialProvider(existing=True)
     router = ToolRouter(guardrails=_Guardrails(), credentials_provider=provider)
 
-    with pytest.raises(CredentialAccessError, match="Credential not allowed"):
+    with pytest.raises(CredentialAccessError, match="is not allowed for this agent"):
         await router._persist_browser_auth_state_if_needed(  # noqa: SLF001
             ToolResult(
                 output="captured",
@@ -3355,6 +3714,7 @@ async def test_tool_router_persist_browser_auth_state_rejects_existing_ungranted
             ),
             _session(),
             _agent(),
+            ToolCall(call_id="browser-auth-2", name="browser_navigate", arguments={}),
         )
 
     assert provider.upserts == []

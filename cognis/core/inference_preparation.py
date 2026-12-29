@@ -1,5 +1,6 @@
 """Typed agent request/decoder handoff at the inference attempt boundary."""
 
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
@@ -73,6 +74,7 @@ def prepare_native_account_replay(
             or _cache_neutral_bundle(target_bundle) != _cache_neutral_bundle(source_bundle)
         ):
             raise IncompatibleCandidate("Native fallback account has an incompatible wire contract")
+        target_bundle_fingerprint = target_bundle.fingerprint
         result = deepcopy(messages)
         last_assistant = max(
             (i for i, message in enumerate(result) if message.get("role") == "assistant"),
@@ -99,7 +101,7 @@ def prepare_native_account_replay(
                         thinking_fingerprint=source.thinking_fingerprint,
                     )
                     raw["provider_fingerprint"] = target.chain_id
-                    raw["bundle_fingerprint"] = target_bundle.fingerprint
+                    raw["bundle_fingerprint"] = target_bundle_fingerprint
                     if anthropic_model_policy(envelope.model_fingerprint).binds_thinking_to_account:
                         # Rebinding hides the producing account from the replay
                         # proof; the target account cannot read these blocks.
@@ -109,6 +111,14 @@ def prepare_native_account_replay(
                             if block.get("type") not in THINKING_TYPES
                         ]
                         raw.pop("thinking_prefix_fingerprints", None)
+                # The transport binds tool-search history to the exact bundle,
+                # cache TTL included; reject the account here so recovery tries
+                # the next one instead of failing the request.
+                if raw.get("bundle_fingerprint") != target_bundle_fingerprint and any(
+                    block.get("type") in {"server_tool_use", "tool_search_tool_result"}
+                    for block in envelope.native_blocks
+                ):
+                    raise IncompatibleCandidate("Tool search history is bound to another bundle")
         return result
     except IncompatibleCandidate:
         raise
@@ -145,3 +155,8 @@ class AuxiliaryInference:
     request_kwargs: dict[str, Any]
     # Prompt budget of the target's window, when measured.
     prompt_budget_tokens: int | None = None
+    # The session's own selection and a per-target preparer: sent through them,
+    # the request can move to another account when its target is unavailable.
+    selection_model: str | None = None
+    selection_provider_id: str | None = None
+    prepare_candidate: Callable[[Any], Awaitable[Any]] | None = None

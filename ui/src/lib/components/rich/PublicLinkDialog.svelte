@@ -5,10 +5,11 @@
   import Link from 'lucide-svelte/icons/link';
   import UsersRound from 'lucide-svelte/icons/users-round';
   import Copy from 'lucide-svelte/icons/copy';
+  import ViewerIcon from './ViewerIcon.svelte';
   import { captureSharingLease, getDocumentSharing, notifyDocumentAccessChanged } from '$lib/document-sharing-context';
   const sharing = getDocumentSharing();
   import type { ShareLinkOptions } from './share-options';
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import type { ResolvedFeedbackSource } from '$lib/feedback/types';
   let { createLink, internalUrl = '', onClose, allowModeChoice = true, defaultMode = 'view', onCopied, feedbackSource = null, permissionsError = '', returnFocus }: {
     createLink?: ((options: ShareLinkOptions) => Promise<string>) | null; internalUrl?: string; onClose: () => void;
@@ -28,6 +29,10 @@
   let url = $state('');
   let error = $state('');
   let copied = $state(false);
+  // Each successful copy shows a check on the copy button for a moment, even when the link was copied before.
+  let justCopied = $state(false);
+  let justCopiedTimer: ReturnType<typeof setTimeout> | undefined;
+  onDestroy(() => clearTimeout(justCopiedTimer));
   let comments = $state(false);
   let actions = $state(false);
   let accessVersion = $state(0);
@@ -35,7 +40,7 @@
   const canShareComments = $derived(!!sharing?.canManage && !!createLink && feedbackSource?.source.kind === 'document' && feedbackSource.capabilities.disclose);
   const isPrivate = $derived(!canSharePeople && expiration === 'private');
   $effect(() => { if (canSharePeople && expiration === 'private') expiration = '7'; });
-  $effect(() => { void internalUrl; void expiration; void mode; void comments; void actions; void tab; void feedbackSource?.source_token; void canSharePeople; url = ''; error = ''; copied = false; });
+  $effect(() => { void internalUrl; void expiration; void mode; void comments; void actions; void tab; void feedbackSource?.source_token; void canSharePeople; url = ''; error = ''; copied = false; justCopied = false; });
   $effect(() => {
     if (!canSharePeople) return;
     try {
@@ -52,8 +57,13 @@
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   function close() { if (!busy) onClose(); }
   async function copy() {
-    try { await navigator.clipboard.writeText(url); copied = true; onCopied?.(); }
-    catch { error = 'Select the link below and copy it manually.'; }
+    try {
+      await navigator.clipboard.writeText(url);
+      copied = true; error = ''; justCopied = true;
+      clearTimeout(justCopiedTimer);
+      justCopiedTimer = setTimeout(() => { justCopied = false; }, 2000);
+      onCopied?.();
+    } catch { error = 'Select the link below and copy it manually.'; }
   }
   async function copyPrivate() {
     error = ''; copied = false;
@@ -156,8 +166,11 @@
       <label class="block text-xs text-secondary" for="public-link-result">{isPrivate ? 'Private link' : 'Public link'} · {copied ? 'Copied' : 'Ready to copy'}</label>
       <div class="flex items-center gap-2">
         <input id="public-link-result" aria-label={isPrivate ? 'Private link URL' : 'Public link URL'} readonly value={url} onfocus={(event) => event.currentTarget.select()} class="min-h-11 min-w-0 flex-1 rounded-xl border border-control-border bg-surface px-3 text-xs text-foreground" />
-        <Button variant="secondary" size="icon-mobile" aria-label={isPrivate ? 'Copy private link again' : 'Copy public link'} onclick={copy}><Copy size={17} /></Button>
+        <Button variant="secondary" size="icon-mobile" aria-label={isPrivate ? 'Copy private link again' : 'Copy public link'} onclick={copy}>
+          <span data-testid={justCopied ? 'public-link-copied-icon' : 'public-link-copy-icon'}><ViewerIcon name={justCopied ? 'check' : 'copy'} /></span>
+        </Button>
       </div>
+      {#if justCopied}<p role="status" class="text-xs text-muted">Link copied.</p>{/if}
     </div>
   {/if}
   {#if error}<p role="alert" class="text-sm text-danger">{error}</p>{/if}

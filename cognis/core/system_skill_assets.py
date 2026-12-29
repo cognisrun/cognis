@@ -14,6 +14,7 @@ from typing import Any
 SYSTEM_SKILL_ASSET_DIRECTORIES: dict[str, Traversable] = {
     "cognis-rich-deliverable": files("cognis.core").joinpath("rich_assets"),
     "cognis-journal": files("cognis.system_skills").joinpath("journal"),
+    "cognis-work-board": files("cognis.system_skills").joinpath("work-board"),
     "cognis-packages": files("cognis.system_skills").joinpath("packages"),
 }
 # Fixed here, not guessed from the host: the type is part of the version's content hash.

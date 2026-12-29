@@ -370,18 +370,40 @@ test('a row that waits for you snoozes from a left swipe, and Undo brings it bac
   await expect(page.getByTestId('dashboard-needs-you-work:task:t-ask')).toBeVisible();
 });
 
-test('work in flight never cancels from a swipe: the menu asks first', async ({ page }) => {
+test('a work row names its kind, opens on tap, and keeps Cancel behind a left swipe that asks first', async ({ page }) => {
   await seed(page);
   const cancelled: string[] = [];
   await page.route('**/api/v1/work-items/*/cancel', (route) => { cancelled.push(route.request().url()); return route.fulfill({ json: workItem('t-run', 'Checkout review', 'cancelled') }); });
   await page.goto('/');
   await page.getByTestId('dashboard-work-strip').click();
   const row = page.getByTestId('dashboard-task-row-task:t-run');
+  await expect(row.getByTestId('work-kind')).toHaveText('· Task');
+  // The row is the action: no inline Open or Cancel, and a right swipe does nothing.
+  await expect(row.getByRole('button', { name: /^(Open|Cancel)$/ })).toHaveCount(0);
+  await swipe(row, 150);
+  await expect(page).toHaveURL(/\/$/);
+
   await swipe(row, -150);
-  // Stopping is the row's only action, so the swipe goes straight to its confirmation.
-  await expect(page.getByTestId('row-menu')).toHaveCount(0);
-  await expect(page.getByRole('alertdialog').or(page.getByRole('dialog')).filter({ hasText: 'Cancel this work?' })).toBeVisible();
+  // Open full page and Cancel apply (a phone opens work in a modal); only Cancel is destructive.
+  const sheet = page.getByTestId('row-menu');
+  await expect(sheet.getByRole('button', { name: 'Open full page' })).toBeVisible();
+  await expect(sheet.getByRole('button', { name: 'Retry' })).toHaveCount(0);
+  await sheet.getByRole('button', { name: 'Cancel…' }).click();
+  const confirm = page.getByRole('alertdialog').or(page.getByRole('dialog')).filter({ hasText: 'Cancel this work?' });
+  await expect(confirm).toBeVisible();
   expect(cancelled).toEqual([]);
+  await confirm.getByRole('button', { name: 'Cancel work' }).click();
+  await expect.poll(() => cancelled.length).toBe(1);
+});
+
+test('tapping a work row opens the work', async ({ page }) => {
+  await seed(page);
+  await page.goto('/');
+  await page.getByTestId('dashboard-work-strip').click();
+  await page.getByTestId('dashboard-task-row-task:t-run').getByRole('button', { name: 'Checkout review' }).click();
+  // A phone has no windows: the task is its own page, in the dashboard's context with the dock bar under it.
+  await expect(page).toHaveURL(/\/tasks\/t-run$/);
+  await expect(page.getByTestId('phone-dock-bar')).toBeVisible();
 });
 
 test('a read conversation is kept in the dock straight from a left swipe, and Undo takes it out', async ({ page }) => {
@@ -400,7 +422,10 @@ test('a read conversation is kept in the dock straight from a left swipe, and Un
   await expect.poll(() => live.dockPosts).toEqual([{ action: 'pin', item: 'conversation:conv-sync' }, { action: 'unpin', item: 'conversation:conv-sync' }]);
   await expect(row.getByText('Pinned')).toHaveCount(0);
 
+  // The row is the way in: tapping it opens the chat, and there is no swipe-right Open.
   await swipe(row, 150);
+  await expect(page).toHaveURL(/\/$/);
+  await row.getByRole('button').first().click();
   await expect(page).toHaveURL(/\/chat\/conv-sync/);
 });
 

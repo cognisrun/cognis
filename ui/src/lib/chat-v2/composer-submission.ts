@@ -1,6 +1,6 @@
 import type { AttachmentRef } from '$lib/types/api';
 import { CoordinationUnavailableError, type DocumentLease } from '$lib/document-coordination';
-import type { DocumentDrafts, CompositeSubmission } from '$lib/offline/document-drafts';
+import type { DocumentDrafts, CompositeInput, CompositeSubmission } from '$lib/offline/document-drafts';
 import { compositeDraftKey } from '$lib/offline/document-drafts';
 import type { ChatV2Outbox, OutboxEntry } from './outbox';
 import { attachmentUploads, isUnsendableAttachment, type AttachmentPreparation } from './attachment-uploads';
@@ -66,6 +66,14 @@ export class AttachmentPreparationError extends Error {
   }
 }
 
+/** The draft changed in another window; the input is kept and the user picks which text to send. */
+export class DraftConflictError extends Error {
+  constructor() {
+    super('Draft changed in another window. Input retained; review it before sending.');
+    this.name = 'DraftConflictError';
+  }
+}
+
 /** The normal composer's persistence/consumption boundary. */
 export class ComposerSubmission {
   readonly view: ComposerView;
@@ -97,7 +105,7 @@ export class ComposerSubmission {
     if (!this.view.input_revision) throw new Error('Input revision is unavailable');
     this.draft = await drafts.persistComposite(this.view.draftKey, this.view);
     await this.lease.validate();
-    if (!this.draft) throw new Error('Draft changed in another window. Input retained; review it before sending.');
+    if (!this.draft) throw new DraftConflictError();
     this.entry = await outbox.reserve(this.entry, { version: 1, draft_key: compositeDraftKey(this.view.draftKey),
       input_revision: this.view.input_revision, input: {
         text: this.view.text, attachments: this.view.attachments, chat_mode: this.view.chat_mode, feedback: this.view.feedback,
@@ -120,12 +128,22 @@ export class ComposerSubmission {
     this.prepared = true;
     return this.entry;
   }
-  async consume(drafts: DocumentDrafts, current: () => ComposerView, clear: () => void): Promise<boolean> {
-    if (!this.prepared || !this.draft || !this.matchesInput(current())) return false;
-    const consumed = await drafts.consumeComposite(this.draft, () => this.matchesInput(current()));
-    if (!consumed || !this.matchesInput(current())) return false;
-    clear();
-    this.clearedRevision = current().revision;
+  /**
+   * Consume the sent input's draft while `holds` reports it is still the conversation's input (by
+   * default: while this view shows it). With the conversation's own check this includes a view that
+   * closed or moved to another conversation meanwhile, since the activated message goes out either way.
+   * `next` (attachments the send left out) is stored as the draft's input in the same write.
+   * `clear` empties the conversation's input, and this view when it is still `showing` that input.
+   */
+  async consume(drafts: DocumentDrafts, current: () => ComposerView, clear: (showing: boolean) => void,
+    { holds = () => this.matchesInput(current()), next = null }: { holds?: () => boolean; next?: CompositeInput | null } = {},
+  ): Promise<boolean> {
+    const sent = () => this.leaseCurrent() && holds();
+    if (!this.prepared || !this.draft || !sent()) return false;
+    if (!await drafts.consumeComposite(this.draft, sent, next)) return false;
+    const showing = this.matchesInput(current());
+    clear(showing);
+    if (showing) this.clearedRevision = current().revision;
     return true;
   }
   canResize(current: ComposerView): boolean {
@@ -134,9 +152,12 @@ export class ComposerSubmission {
       && current.revision === this.clearedRevision && current.text === ''
       && current.attachments.every(isUnsendableAttachment) && !current.feedback;
   }
-  isCurrentView(current: ComposerView): boolean {
+  private leaseCurrent(): boolean {
     try { this.lease.assertCurrent(); } catch { return false; }
-    return current.conversationId === this.view.conversationId
+    return true;
+  }
+  isCurrentView(current: ComposerView): boolean {
+    return this.leaseCurrent() && current.conversationId === this.view.conversationId
       && current.generation === this.view.generation && current.draftKey === this.view.draftKey;
   }
   matchesInput(current: ComposerView): boolean {

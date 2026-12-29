@@ -493,6 +493,7 @@ class CompletionConfig:
     evaluator_prompt: str | None  # custom evaluator prompt (optional)
     max_attempts: int = 3      # max step attempts before exhaustion
     on_exhausted: str = "gate" # "continue" | "fail" | "gate"
+    max_model_wait_seconds: int | None  # longest wait for an unavailable model; omitted when unset
 ```
 
 ### GateConfig
@@ -504,6 +505,7 @@ class GateConfig:
     message: str               # displayed to caller
     context_from: list[str]    # step names whose outputs are included in gate context
     options: list[GateOption]
+    draft: GateDraft | None    # text to approve; omitted when unset
 ```
 
 ```python
@@ -511,7 +513,16 @@ class GateOption:
     label: str
     action: str                # "continue" | "revise(step_name)" | "cancel"
     prompt: bool = False       # ask caller for feedback text
+    edit: bool = False         # caller may replace the draft; continue only, omitted when false
+
+class GateDraft:
+    text: str                  # template, rendered once when the gate pauses
+    format: "markdown" | "plain" = "markdown"
+    max_length: int = 20000    # limit for an edited draft (at most 100000)
 ```
+
+Unset `draft` and `edit` are left out of the serialized definition, so pinned
+workflow digests of existing gates do not change.
 
 ### InteractionMode
 
@@ -821,6 +832,51 @@ Read-only deterministic tool calls may be retried after restart. Side-effecting
 tool calls must not be silently retried unless the tool exposes an idempotency
 contract and the same idempotency key can be reused safely.
 
+### Wait steps
+
+A `wait` step (`StepDefinition.wait`: `key`, `until_text`, `timeout_seconds`
+60 s to 90 days, `on_timeout` `fail | continue | gate`) pauses the task until
+something outside the workflow happens. Contract:
+[`work-board-v2.md`](work-board-v2.md) §5. Owner: `cognis/core/workflow_waits.py`.
+
+- **Entry.** The engine records `runtime_info.wait` on the step run (`key`,
+  `generation`, `until_text`, `on_timeout`, `opened_at`, `deadline`), sets the
+  run `paused`, then pauses the task with `pending_pause_type = "watch"` and the
+  same identity in `pending_pause_payload` (`pause_id` and `step_run_id` are the
+  run). No step session, no agent turn, nothing in memory. `generation` is the
+  ordinal of that step's runs in the task, so every entry (backward jump, retry,
+  revision, new attempt) gets a new one.
+- **Restart.** A re-entered run that already has a wait record keeps its
+  generation and deadline and pauses again; `when` is not evaluated again.
+  Startup recovery leaves watch pauses alone (no in-memory waiter), and the
+  owner's generic resume refuses them: only the wait's key ends it.
+- **Resolution.** `resolve_wait` is the only writer of an outcome. One
+  transaction locks the task row, writes `runtime_info.wait.resolution`
+  (`outcome`, `evidence`, `resolved_at`, `resolved_by`) on the paused run and
+  moves the task `paused → ready`, both with compare-and-set predicates (task
+  status, attempt, `pause_id`, workflow-state version; run status). Concurrent
+  resolvers on any replica, including the timeout reconciler, end a wait once;
+  a repeat of the recorded outcome answers `resumed: false`, another outcome
+  `409 wait_already_resolved`, any other key or generation `409 stale_wait`.
+  The queue then claims the ready task as usual.
+- **Continuation.** The engine reads the resolution from the run: `met`, and
+  `timeout` with `on_timeout: continue`, approve the step and advance; `failed`
+  fails it through `on_error`; `timeout` fails it through `on_timeout` (`gate`
+  pauses on the deterministic error gate, whose retry opens a new generation;
+  like `on_error: gate`, an unattended workflow (interaction `none`) fails
+  instead). To route a `failed` outcome elsewhere, use `on_error: continue` and
+  a following `condition` on `steps.<name>.outputs.outcome`.
+  The step output carries `outputs = {key, generation, outcome, evidence}`.
+- **Who resumes.** `POST /api/v1/work-items/{id}/resume` for the task owner, and
+  the controller tool `work_resume` (schema only in
+  `cognis/tools/builtin/workflow.py`) from a deterministic `tool_call` step of a
+  task with the same owner, origin (`app` or `document`, same ID) and project.
+  The tool is never in a model's schema.
+- **Timeouts.** `cognis/core/invariants/workflow_waits.py` runs every 60 s under
+  the shared maintenance lease and ends expired waits through `resolve_wait`
+  with outcome `timeout`; the lease only spreads the scan, correctness comes
+  from the compare-and-set.
+
 ## Workflow Presentation and Task Cockpit
 
 Execution remains an ordered sequence of steps. User-facing **phases** group
@@ -1055,6 +1111,45 @@ Controller resumes workflow:
   revise(X) → re-run step X with caller feedback
   cancel → abort workflow
 ```
+
+### Gates with a draft
+
+A gate with `draft` shows text for approval, for example a reply that a later
+step posts:
+
+```json
+"gate": {
+  "message": "Post this reply?",
+  "draft": {"text": "{{ steps.draft.outputs.text }}", "max_length": 20000},
+  "options": [{"label": "Post", "action": "continue", "edit": true},
+              {"label": "Discard", "action": "cancel"}]
+}
+```
+
+- The draft renders once when the gate pauses and is stored on the pause and
+  its notification with the SHA-256 of the rendered text. A re-entered gate
+  (restart, replica takeover) shows the stored draft; it is never re-rendered.
+  A draft that cannot render, or renders over `max_length`, blocks the task for
+  the owner to fix instead of showing unrendered text.
+- A response names the draft it was shown with `draft_sha256` and may carry
+  `draft_text` (gate-response, attention action, work item `approve`/`deny`,
+  notification resolve). A digest of another draft is a 409, so a stale view
+  never approves or edits a newer draft. `draft_text` needs `draft_sha256`, an
+  option with `edit: true` and at most `max_length` characters, otherwise 422.
+  A stale `expected_revision` is still a 409, and a replayed attention
+  submission with different text is a 409.
+- Only a person's `continue` approves a draft: the gate's own step output is
+  `steps.<gate>.outputs.draft_text` (the edited text, or the original) and
+  `steps.<gate>.outputs.draft_edited`. It is written in the same state write
+  that consumes the gate, so the next step reads exactly the approved version.
+  An edit whose digest does not match the stored draft blocks the task.
+  Autonomous runs (`interaction.mode: none`) and a gate skipped by its
+  condition record no draft output, so a step that posts `draft_text` fails
+  instead of posting unseen text; a gate with a draft cannot use
+  `timeout_action: continue`.
+- Work items show the draft to the owner as `waiting.draft = {text, format,
+  editable, sha256}`; `GET /tasks/{id}` shows it as `pending_pause.draft` and
+  the attention action detail as `display.draft` with `edit` on each choice.
 
 ### Who is the caller?
 

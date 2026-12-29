@@ -129,7 +129,7 @@
         {#if loadError}<Button onclick={() => void preview()}>Try again</Button>{/if}
       {:else}
         <Button variant="secondary" onclick={onClose}>Cancel</Button>
-        <Button variant="danger" disabled={!impact || busy} onclick={() => void remove()}>{busy ? 'Deleting…' : 'Move to Trash'}</Button>
+        <Button variant="danger-solid" disabled={!impact || busy} onclick={() => void remove()}>{busy ? 'Deleting…' : 'Move to Trash'}</Button>
       {/if}
     </div>
   {/snippet}

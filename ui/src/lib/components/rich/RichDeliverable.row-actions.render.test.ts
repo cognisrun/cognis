@@ -259,4 +259,18 @@ describe('Rich actions panel', () => {
     expect(screen.getByRole('button', { name: /^Started · .+ · View run$/ })).toBeVisible();
     expect(screen.getByRole('button', { name: 'Koupil jsem kávu' })).toBeDisabled();
   });
+
+  it('opens a launcher\'s form from the app\'s shortcut', async () => {
+    render(RichDeliverable, { props: {
+      instanceId: id, surface: 'standalone',
+      payload: { title: 'Káva', actions, shortcuts: [{ key: 'b', label: 'Nákup', run: 'edit_purchase' }],
+        blocks: [{ type: 'actions', items: [{ run: 'edit_purchase', label: 'Koupil jsem kávu' }] }] },
+    } });
+    const launcher = await screen.findByRole('button', { name: 'Koupil jsem kávu' });
+    await waitFor(() => expect(launcher).toBeEnabled());
+    expect(launcher.closest('[data-action-launcher]')).not.toBeNull();
+    launcher.focus();
+    await fireEvent.keyDown(launcher, { key: 'b' });
+    expect(await screen.findByRole('dialog', { name: 'Upravit nákup' })).toBeVisible();
+  });
 });

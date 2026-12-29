@@ -99,6 +99,11 @@ def render_message_envelope(content: str, metadata: dict[str, Any]) -> str:
     return f"<message{suffix}>{escape(content)}</message>"
 
 
+def rendered_message_contains(rendered: str, content: str) -> bool:
+    """Return whether *rendered* holds *content*, bare or inside an escaped envelope."""
+    return content in rendered or escape(content) in rendered
+
+
 ATTACHMENT_CONTEXT_KEY = "attachment_context"
 # Recorded on the user message event. Intaris limits event data to 1 MiB of
 # ASCII-escaped JSON, so the budget counts escaped characters (a non-ASCII

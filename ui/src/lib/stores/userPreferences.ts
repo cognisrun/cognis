@@ -80,6 +80,9 @@ function bind(userEmail?: string | null): PreferenceOwner | null {
     store.set(cached ?? defaults());
     // After the value, so owned subscribers never observe the reset defaults.
     ownedStore.set(cached !== null);
+    // This account's saved preferences are usable at once (a resumed app restores its windows); the load
+    // below confirms them in place.
+    if (cached) readyStore.set(true);
     return owner;
   } catch { reset(); return null; }
 }
@@ -112,7 +115,8 @@ export async function loadUserPreferences(userEmail?: string | null): Promise<Us
       await scope.lease.validate();
       if (current(scope) && mutation === scope.mutation) {
         scope.confirmed = value;
-        store.set(value);
+        // A refresh that found nothing new must not make every subscriber (theme, dock, chats) project again.
+        if (JSON.stringify(value) !== JSON.stringify(get(store))) store.set(value);
         ownedStore.set(true);
         cache(value, scope);
         readyStore.set(true);

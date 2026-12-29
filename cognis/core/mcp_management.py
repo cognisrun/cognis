@@ -11,6 +11,20 @@ from sqlalchemy import delete, select, update
 
 from cognis.core.mcp_credentials import resolve_mcp_credential
 from cognis.core.mcp_oauth import MCPOAuthError
+from cognis.core.mcp_reference_access import (
+    JudgedServers,
+    MCPReferenceError,
+    check_server_references,
+    require_agent_assignment_access,
+    require_agent_reference_access,
+    require_judged_servers,
+)
+from cognis.core.mcp_values import (
+    preserve_masked_auth,
+    preserve_masked_values,
+    visible_auth_config,
+    visible_config_values,
+)
 from cognis.models.credential import CredentialAccessError
 from cognis.models.tool import MCP_SERVER_IDS_KEY, MCPServerConfig, effective_mcp_auth_config
 from cognis.ownership import is_shared_owner_email
@@ -27,6 +41,10 @@ from cognis.store.queries import (
 
 class MCPManagementError(ValueError):
     """Expected user-facing MCP management failure."""
+
+    def __init__(self, message: str, *, code: str = "mcp_management_error") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 ReconfigureCallback = Callable[[str, str], Awaitable[None]]
@@ -46,32 +64,11 @@ class MCPManagementDependencies:
     oauth_disconnect: OAuthDisconnectCallback | None = None
 
 
-_SECRET_PATTERNS = {"KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "AUTHORIZATION"}
-
-
-def _redact_secret_mapping(values: dict[str, str] | None) -> dict[str, str]:
-    redacted: dict[str, str] = {}
-    for key, value in (values or {}).items():
-        if value.startswith("$secret:"):
-            redacted[key] = value
-        elif any(pattern in key.upper() for pattern in _SECRET_PATTERNS):
-            redacted[key] = "***"
-        else:
-            redacted[key] = value
-    return redacted
-
-
 def _server_payload(row: Any) -> dict[str, Any]:
     auth = effective_mcp_auth_config(row.auth_config, row.headers)
-    auth_payload = auth.model_dump(mode="json", exclude_none=True)
-    if auth_payload.get("client_secret_ref") and not str(
-        auth_payload["client_secret_ref"]
-    ).startswith("$secret:"):
-        auth_payload["client_secret_ref"] = "***"
-    if isinstance(auth_payload.get("authorization_params"), dict):
-        auth_payload["authorization_params"] = _redact_secret_mapping(
-            auth_payload["authorization_params"]
-        )
+    auth_payload = {
+        key: value for key, value in visible_auth_config(auth).items() if value is not None
+    }
     return {
         "server_id": row.server_id,
         "name": row.name,
@@ -80,8 +77,8 @@ def _server_payload(row: Any) -> dict[str, Any]:
         "command": row.command,
         "url": row.url,
         "args": list(row.args or []),
-        "env": _redact_secret_mapping(row.env),
-        "headers": _redact_secret_mapping(row.headers),
+        "env": visible_config_values(row.env),
+        "headers": visible_config_values(row.headers),
         "auth_config": auth_payload,
         "timeout_seconds": row.timeout_seconds,
         "status": row.status,
@@ -182,7 +179,7 @@ async def handle_mcp_management_action(
             config = MCPServerConfig.model_validate(candidate)
         except ValueError as exc:
             raise MCPManagementError(str(exc)) from exc
-        await _validate_binding(deps, actor_email, config)
+        await _authorize_write(deps, actor_email, config)
         async with deps.session_factory() as session:
             row = await create_mcp_server(
                 session,
@@ -228,25 +225,10 @@ async def handle_mcp_management_action(
         }
         for field in ("env", "headers"):
             if isinstance(updates.get(field), dict):
-                current_values = getattr(existing, field) or {}
-                updates[field] = {
-                    key: current_values.get(key, "") if value == "***" else value
-                    for key, value in updates[field].items()
-                }
+                updates[field] = preserve_masked_values(updates[field], getattr(existing, field))
+        stored_auth = effective_mcp_auth_config(existing.auth_config, existing.headers)
         if isinstance(updates.get("auth_config"), dict):
-            current_auth = effective_mcp_auth_config(
-                existing.auth_config, existing.headers
-            ).model_dump(mode="json")
-            next_auth = dict(updates["auth_config"])
-            if next_auth.get("client_secret_ref") == "***":
-                next_auth["client_secret_ref"] = current_auth.get("client_secret_ref")
-            if isinstance(next_auth.get("authorization_params"), dict):
-                current_params = current_auth.get("authorization_params") or {}
-                next_auth["authorization_params"] = {
-                    key: current_params.get(key, "") if value == "***" else value
-                    for key, value in next_auth["authorization_params"].items()
-                }
-            updates["auth_config"] = next_auth
+            updates["auth_config"] = preserve_masked_auth(updates["auth_config"], stored_auth)
         merged = {
             key: updates.get(key, getattr(existing, key))
             for key in (
@@ -265,7 +247,9 @@ async def handle_mcp_management_action(
             config = MCPServerConfig.model_validate(merged)
         except ValueError as exc:
             raise MCPManagementError(str(exc)) from exc
-        await _validate_binding(deps, actor_email, config)
+        # The row judged here is the row written: the update below matches its revision.
+        if _runtime_config(config) != _runtime_config(existing):
+            await _authorize_write(deps, actor_email, config, previous=existing)
         revision = _parse_revision(str(expected))
         async with deps.session_factory() as session:
             result = await session.execute(
@@ -341,6 +325,18 @@ async def handle_mcp_management_action(
             }
         expected = int(arguments["expected_config_version"])
         requested = list(dict.fromkeys(str(item) for item in arguments["server_ids"]))
+        judged: JudgedServers = {}
+        if action != "assignments_remove":
+            assigned = (executor.config or {}).get(MCP_SERVER_IDS_KEY, [])
+            judged = await _require_reference_access(
+                require_agent_assignment_access(
+                    session_factory=deps.session_factory,
+                    credentials=deps.credentials,
+                    owner_email=actor_email,
+                    agent_id=deps.caller_agent_id or "",
+                    server_ids=[item for item in requested if item not in assigned],
+                )
+            )
         async with deps.session_factory() as session:
             requested_rows = (
                 (
@@ -359,6 +355,7 @@ async def handle_mcp_management_action(
             )
             if {item.server_id for item in requested_rows} != set(requested):
                 raise MCPManagementError("MCP server not found")
+            await _require_reference_access(require_judged_servers(session, judged))
             row = (
                 await session.execute(
                     select(ExecutorRow)
@@ -454,6 +451,53 @@ async def handle_mcp_management_action(
             raise MCPManagementError("MCP server not found")
         return payload
     raise MCPManagementError(f"Unknown action: {action}")
+
+
+def _runtime_config(server: Any) -> dict[str, Any]:
+    """Everything of a server except what no value depends on: name, description, timeout."""
+
+    return {
+        "transport": server.transport,
+        "command": server.command,
+        "url": server.url,
+        "args": list(server.args or []),
+        "env": dict(server.env or {}),
+        "headers": dict(server.headers or {}),
+        "auth_config": effective_mcp_auth_config(server.auth_config, server.headers),
+    }
+
+
+async def _authorize_write(
+    deps: MCPManagementDependencies,
+    actor: str,
+    config: MCPServerConfig,
+    *,
+    previous: Any | None = None,
+) -> None:
+    """Refuse a server whose stored values the calling agent may not use."""
+
+    try:
+        check_server_references(config, shared=False)
+    except MCPReferenceError as exc:
+        raise MCPManagementError(exc.message, code=exc.code) from None
+    await _validate_binding(deps, actor, config)
+    await _require_reference_access(
+        require_agent_reference_access(
+            session_factory=deps.session_factory,
+            credentials=deps.credentials,
+            owner_email=actor,
+            agent_id=deps.caller_agent_id or "",
+            server=config,
+            previous=previous,
+        )
+    )
+
+
+async def _require_reference_access[T](check: Awaitable[T]) -> T:
+    try:
+        return await check
+    except MCPReferenceError as exc:
+        raise MCPManagementError(exc.message, code=exc.code) from None
 
 
 async def _validate_binding(

@@ -4,7 +4,10 @@
  * and the socket are fakes; expected values come from the synthetic server responses.
  */
 import { expect, test, type Page } from '@playwright/test';
-import { CONVERSATION, NOW, ROTATED_SESSION, SCOPE, SESSION, expectCaretAtPlaceholder, message, mockConversation } from './chat-surface-contract-fixture';
+import {
+  CHAT_INVENTORY, CONVERSATION, NOW, ROTATED_SESSION, SCOPE, SESSION, chatInventory, expectCaretAtPlaceholder,
+  expectTranscriptUnderHeader, message, mockConversation,
+} from './chat-surface-contract-fixture';
 
 test.use({ serviceWorkers: 'block', viewport: { width: 1440, height: 900 } });
 
@@ -301,6 +304,19 @@ test('the page sends a message with an attachment through the shared composer, i
   await expect(page.getByRole('button', { name: /remove notes\.txt/i })).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+for (const [device, viewport] of [['desktop', { width: 1440, height: 900 }], ['phone', { width: 390, height: 844 }]] as const) {
+  test(`the page offers every chat's header actions, menu, composer and reply actions, ${device}`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await mockConversation(page);
+    await mockShell(page);
+    await page.goto(`/chat/${CONVERSATION}`);
+    const chat = page.getByTestId('chat-main');
+    await expect(chat.getByText('Earlier synthetic reply')).toBeVisible();
+    await expectTranscriptUnderHeader(page, chat);
+    expect(await chatInventory(page, chat, 'Earlier synthetic reply')).toEqual(CHAT_INVENTORY[device]);
+  });
+}
 
 test('the page queues a message behind the running turn and shows it in the queue', async ({ page }) => {
   const errors: string[] = [];

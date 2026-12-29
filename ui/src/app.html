@@ -40,6 +40,12 @@
         const dark = hint && hint.theme !== 'system' ? hint.theme === 'dark' : osDark;
         const palette = hint && hint[dark ? 'dark' : 'light'];
         const root = document.documentElement;
+        // A start with a verified account paints its last screen from local data as soon as the app runs
+        // (stores/auth.ts provisional): no splash in between, unless that takes unusually long.
+        try {
+          const last = JSON.parse(localStorage.getItem('cognis-auth-last-verified-user') || 'null');
+          if (last && last.user && typeof last.verified_at === 'number' && Date.now() - last.verified_at < 30 * 24 * 3600 * 1000) root.dataset.coldResume = '';
+        } catch {}
         root.dataset.themeFamily = palette ? palette.family : 'porcelain';
         root.dataset.resolvedTheme = dark ? 'dark' : 'light';
         root.classList.toggle('dark', dark);
@@ -323,6 +329,8 @@
         justify-items: center; gap: 24px; background: var(--startup-bg); color: var(--startup-text);
         font: 16px system-ui, sans-serif;
       }
+      :root[data-cold-resume] #cognis-startup-loading { visibility: hidden; animation: cognis-late-splash 0s linear 1.5s forwards; }
+      @keyframes cognis-late-splash { to { visibility: visible; } }
       #cognis-startup-loading img { width: 96px; height: 96px; }
       #cognis-startup-loading .progress {
         width: 24px; height: 24px; border: 2px solid var(--startup-border);

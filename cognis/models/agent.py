@@ -34,6 +34,11 @@ def strip_retired_execution_settings(
 _KNOWN_GUARDRAILS_BACKENDS = {"intaris", "none"}
 
 
+# Written explicitly to every new agent. The AgentCapabilities defaults instead give the
+# meaning of a missing value in stored agents, so they must not follow this default.
+NEW_AGENT_CAPABILITIES: dict[str, Any] = {"analytics_enabled": False}
+
+
 class AgentCapabilities(BaseModel):
     """Per-agent backend selection.
 
@@ -66,16 +71,6 @@ class AgentCapabilities(BaseModel):
     # session of this agent unless a task explicitly overrides interaction mode.
     approval_mode: Literal["ask", "unattended"] = "ask"
     escalation_timeout_seconds: int | None = Field(default=None, ge=1, le=86400, strict=True)
-
-    @model_validator(mode="after")
-    def _validate_outcome_backend(self) -> AgentCapabilities:
-        if self.guardrails_backend == "none" and (
-            self.minimum_outcome is not None or self.maximum_outcome is not None
-        ):
-            raise ValueError("Evaluation outcome bounds require the Intaris guardrails backend")
-        if self.guardrails_backend == "none" and self.approval_mode != "ask":
-            raise ValueError("Unattended approvals require the Intaris guardrails backend")
-        return self
 
     @field_validator("memory_backend")
     @classmethod

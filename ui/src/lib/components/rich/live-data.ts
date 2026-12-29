@@ -156,6 +156,7 @@ export function applyEvaluation(payload: unknown, result: RichDataResponse | nul
       __data_status: data.status, __data_error: data.error, __source_time: data.source_time,
     });
     let pending = false;
+    const pendingFields: string[] = [];
     for (const [key, field] of Object.entries(block)) {
       // A query `when` is a visibility rule the viewer reads from `block_visibility`, not data.
       if ((data && Object.hasOwn(data.fields, key)) || key === 'when') continue;
@@ -165,10 +166,14 @@ export function applyEvaluation(payload: unknown, result: RichDataResponse | nul
       // is the gallery's own data.
       const childBlocks = key === 'blocks' || key === 'children'
         || (key === 'items' && layouts.has(String(block.type)) && Array.isArray(field));
-      if (!childBlocks) pending ||= unresolved;
+      if (!childBlocks && unresolved) { pending = true; pendingFields.push(key); }
     }
     // A failed request is a failure to load, not a missing source: only ended access is.
-    if (pending && !data) block.__data_status = ended ? 'unavailable' : error ? 'failed' : 'loading';
+    if (pending && !data) {
+      block.__data_status = ended ? 'unavailable' : error ? 'failed' : 'loading';
+      // Renderers can keep room for the fields that are still on their way.
+      block.__pending_fields = pendingFields;
+    }
     return [block, pending];
   }
   if (Array.isArray(copy.pages)) {

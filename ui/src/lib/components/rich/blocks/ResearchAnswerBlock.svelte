@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import { renderInlineMarkdown, renderInlineMarkdownNoLinks, stripMarkdown } from '$lib/markdown';
   import { blockText, blockTitle, type RichBlock } from '$lib/rich-deliverable';
   import { objectList, stringList } from '../block-helpers';
@@ -94,7 +95,7 @@
                     <strong>{@html renderInlineMarkdown(source.title)}</strong>
                     {#if sourceDetails(source)}<small>{sourceDetails(source)}</small>{/if}
                     {#if source.snippet}<span>{@html renderInlineMarkdown(source.snippet)}</span>{/if}
-                    {#if source.url}<a href={source.url} target="_blank" rel="noreferrer">Open source</a>{/if}
+                    {#if source.url}<a href={source.url} target="_blank" rel="noreferrer">Open source<ExternalLinkMark href={source.url} /></a>{/if}
                   </span>
                 {/if}
               </span>
@@ -132,7 +133,7 @@
                   <strong>{@html renderInlineMarkdown(source.title)}</strong>
                   {#if sourceDetails(source)}<small>{sourceDetails(source)}</small>{/if}
                   {#if source.snippet}<span>{@html renderInlineMarkdown(source.snippet)}</span>{/if}
-                  {#if source.url}<a href={source.url} target="_blank" rel="noreferrer">Open source</a>{/if}
+                  {#if source.url}<a href={source.url} target="_blank" rel="noreferrer">Open source<ExternalLinkMark href={source.url} /></a>{/if}
                 </span>
               {/if}
             </span>
@@ -156,7 +157,7 @@
           <li>
             <span>[{sourceLabel(source, index)}]</span>
             {#if safeSourceUrl(source)}
-              <a href={safeSourceUrl(source)} target="_blank" rel="noreferrer">{@html renderInlineMarkdownNoLinks(source.title)}</a>
+              <a href={safeSourceUrl(source)} target="_blank" rel="noreferrer">{@html renderInlineMarkdownNoLinks(source.title)}<ExternalLinkMark href={safeSourceUrl(source)} /></a>
             {:else}
               <em>{@html renderInlineMarkdown(source.title)}</em>
             {/if}

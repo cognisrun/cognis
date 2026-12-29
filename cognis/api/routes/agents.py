@@ -65,7 +65,11 @@ from cognis.core.system_agent_overrides import (
     update_system_agent_override,
 )
 from cognis.logging import get_logger
-from cognis.models.agent import MIN_CONTEXT_WINDOW_LIMIT, AgentDefinition
+from cognis.models.agent import (
+    MIN_CONTEXT_WINDOW_LIMIT,
+    NEW_AGENT_CAPABILITIES,
+    AgentDefinition,
+)
 from cognis.ownership import normalize_executor_scope
 from cognis.providers.backends import get_backend
 from cognis.providers.memory.policy import memory_backend_descriptors
@@ -361,7 +365,7 @@ async def create_agent_route(request: Request, payload: AgentCreateRequest) -> A
         "tools": payload.tools,
         "permissions": payload.permissions,
         "llm_config": payload.llm_config,
-        "capabilities": payload.capabilities,
+        "capabilities": {**NEW_AGENT_CAPABILITIES, **(payload.capabilities or {})},
         "agent_profiles": payload.agent_profiles or {},
         "default_agent_profile_id": payload.default_agent_profile_id,
         "execution": payload.execution,
@@ -550,6 +554,9 @@ async def update_agent_route(
             )
             updates["capabilities"].setdefault(
                 "approval_mode", previous_definition.capabilities.approval_mode
+            )
+            updates["capabilities"].setdefault(
+                "analytics_enabled", previous_definition.capabilities.analytics_enabled
             )
         profile_fields = {"name", "display_name", "avatar_image_id"}
         identity_fields = {"system_prompt", "personality"}
@@ -751,7 +758,10 @@ async def duplicate_agent_route(request: Request, agent_id: str) -> AgentRespons
                 llm_config=definition.llm_config.model_dump(mode="json", exclude_none=True)
                 if definition.llm_config
                 else None,
-                capabilities=definition.capabilities.model_dump(mode="json"),
+                capabilities={
+                    **definition.capabilities.model_dump(mode="json"),
+                    **NEW_AGENT_CAPABILITIES,
+                },
                 agent_profiles={
                     profile_id: profile.model_dump(mode="json", exclude_none=True)
                     for profile_id, profile in definition.agent_profiles.items()

@@ -18,5 +18,6 @@ export default defineConfig({
     { name: 'chromium-390', use: { ...devices['Pixel 7'], viewport: { width: 390, height: 844 } } },
     { name: 'chromium-1440', use: { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 900 } } },
     { name: 'webkit-iphone', use: { ...devices['iPhone 13'] } },
+    { name: 'webkit-1366', use: { ...devices['Desktop Safari'], viewport: { width: 1366, height: 900 } } },
   ],
 });

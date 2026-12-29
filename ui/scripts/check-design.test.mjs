@@ -24,6 +24,15 @@ test('allows primitive buttons, comments, ordinary prose and test fixtures', () 
   assert.equal(lintDiff(diff('+<p>May 2026 · 42 requests</p>')).length, 0);
   assert.equal(lintDiff(diff('+<button class="text-[10px]">Test</button>', 'ui/src/lib/View.test.ts')).length, 0);
 });
+test('flags a local shadow on a button rule, but not the primitive, focus rings or other rules', () => {
+  const css = (rule, file = 'ui/src/lib/components/rich/rich-controls.css') => diff(rule, file);
+  assert.equal(lintDiff(css('+.row-action-cell button {\n+  box-shadow: 0 2px 4px #000;\n+}')).filter((item) => /box-shadow/.test(item.rule)).length, 1);
+  assert.equal(lintDiff(css('+.row-action-cell .primitive-button { box-shadow: var(--x); }')).filter((item) => /box-shadow/.test(item.rule)).length, 1);
+  assert.equal(lintDiff(css('+button:focus-visible { box-shadow: 0 0 0 2px var(--x); }')).length, 0);
+  assert.equal(lintDiff(css('+.card { box-shadow: var(--shadow-surface); }')).length, 0);
+  assert.equal(lintDiff(css('+.primitive-button.button-raised { box-shadow: var(--tb-rest); }', 'ui/src/lib/theme/button-styles.css')).length, 0);
+  assert.equal(lintDiff(diff('+<style>\n+  .x button {\n+    box-shadow: none;\n+  }\n+  .card { box-shadow: none; }\n+</style>')).filter((item) => /box-shadow/.test(item.rule)).length, 1);
+});
 test('flags multiline markup and RGB literals but allows colour tokens', () => {
   assert.equal(lintDiff(diff('+<button\n+ class="rounded-xl border\n+ bg-surface">Action</button>')).length, 2);
   assert.equal(lintDiff(diff('+<span class="\n+ rounded-full px-2\n+ text-xs">State</span>')).length, 1);

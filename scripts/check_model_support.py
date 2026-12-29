@@ -28,6 +28,7 @@ SOURCES = {
     "claude": "https://platform.claude.com/docs/en/models/overview.md",
     "openai": "https://developers.openai.com/api/docs/models.md",
     "openai_catalog": "https://developers.openai.com/api/docs/models/all.md",
+    "openai_access": "https://developers.openai.com/api/docs/guides/daybreak.md",
     "codex": "https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json",
 }
 OPENAI_MODEL_ID = r"gpt-(?:\d|image-\d)[\w.-]*"
@@ -266,9 +267,14 @@ def openai_model_details(markdown: str, model_id: str) -> dict[str, Any]:
     pricing = section("Pricing")
     prices = {
         label.lower().replace(" ", "_"): match[1]
-        for label in ("Input", "Cached input", "Output")
+        for label in ("Input", "Cached input", "Cache writes", "Output")
         if (match := re.search(rf"^\| {label} \| ([\$\d.]+) \|", pricing, re.MULTILINE))
     }
+    pricing_notes = re.search(
+        r"^### Pricing notes\s*\n(.*?)(?=^### |\Z)",
+        pricing,
+        re.MULTILINE | re.DOTALL,
+    )
     efforts = re.search(
         r"^`reasoning\.effort` supports (.*?)(?:\.|\n## |\Z)",
         markdown,
@@ -296,10 +302,42 @@ def openai_model_details(markdown: str, model_id: str) -> dict[str, Any]:
         "features": bullets("Supported features"),
         "tools": bullets("Supported tools"),
     }
-    if model_id == "gpt-6-cyber":
+    if pricing_notes:
+        details["pricing_notes"] = " ".join(pricing_notes[1].split())
+    if model_id in {"gpt-6-cyber", "gpt-6.2-cyber"}:
         notice = markdown.partition(f"Model ID: `{model_id}`")[2].partition("## Model details\n")[0]
         details["access_requirements"] = " ".join(notice.split())
+        if re.search(r"^- \[PSP required for ZDR\]", markdown, re.MULTILINE):
+            details["data_retention_requirements"] = "Private Safety Processing required for ZDR"
     return details
+
+
+def openai_access_requirements(markdown: str) -> dict[str, str]:
+    """Track model-specific Daybreak authorization and project safety prerequisites."""
+    model_access = next(
+        (
+            line.strip()
+            for line in markdown.splitlines()
+            if line.lstrip().startswith("| `gpt-6.2-cyber`")
+        ),
+        None,
+    )
+    requirements = {
+        "api_access": "For API access, OpenAI must approve",
+        "project_setup": "1. **Choose a project.**",
+        "data_retention": "3. **Check data retention.**",
+    }
+    if model_access is None:
+        raise ValueError("Daybreak model access table missing GPT-6.2 Cyber")
+    result = {"model_access": " ".join(model_access.split())}
+    for key, marker in requirements.items():
+        start = markdown.find(marker)
+        if start < 0:
+            raise ValueError(f"Daybreak access requirement missing: {key}")
+        end = markdown.find("\n\n", start)
+        paragraph = markdown[start:] if end < 0 else markdown[start:end]
+        result[key] = " ".join(paragraph.split())
+    return result
 
 
 def codex_models(payload: Any) -> dict[str, dict[str, Any]]:
@@ -424,6 +462,7 @@ async def check(
         "openai": openai_ids,
         "openai_status": catalog,
         "openai_details": await fetch_openai_details(openai_ids),
+        "openai_access": openai_access_requirements(pages["openai_access"]),
     }
     live_catalog = codex_models(json.loads(pages["codex"]))
     diff = {
@@ -435,6 +474,10 @@ async def check(
         "openai_details": difference(
             old_docs.get("openai_details", {}),
             live_docs["openai_details"],
+        ),
+        "openai_access": difference(
+            old_docs.get("openai_access", {}),
+            live_docs["openai_access"],
         ),
         "openai_status": difference(old_status, catalog),
         "codex": difference(old_catalog, live_catalog),

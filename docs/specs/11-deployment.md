@@ -270,7 +270,7 @@ disables dependency downloads with their own switches
 (`LITELLM_LOCAL_MODEL_COST_MAP=True`, `HF_HUB_OFFLINE=1`, `TIKTOKEN_CACHE_DIR`);
 `cognis.offline_runtime` applies the same defaults outside the image and makes
 unbundled tiktoken encodings fail fast. Outbound traffic goes only to configured
-services and to features whose purpose is a fetch (web search and fetch, skill
+services (including the vault servers users connect, see Vault Connections) and to features whose purpose is a fetch (web search and fetch, skill
 import, the Hugging Face model search, image-generation result URLs, Rich map
 tiles). Executor images start and register offline; downloads they make for
 their configuration (language servers, OfficeCLI, browsers, MCP packages, skill
@@ -549,6 +549,49 @@ environment variables and database-stored settings.
 Set before the process starts. See "Local Deployment > Environment
 Variables" above for the full reference.
 
+### Vault Connections (Application)
+
+Connections to Bitwarden-compatible vaults are not infrastructure. Each user
+creates them in Settings (REST: `/api/v1/credential-stores`); the vault account
+is a `bitwarden_account` credential stored encrypted like any other. The feature
+adds no new runtime environment reads and requires no deployment variable,
+mounted file or Helm value.
+
+Deployment requirements:
+
+- **Egress.** Every controller replica needs outbound HTTPS to each vault: the
+  host and port of a `custom` base URL, or `identity.`, `api.` and `events.`
+  under `bitwarden.com` / `bitwarden.eu`. Executors never contact a vault.
+  Standard proxy variables are honored.
+- **TLS.** Certificates are checked against the `certifi` bundle that `httpx`
+  uses, not the operating system store. A private certificate authority is
+  trusted through the standard `SSL_CERT_FILE` or `SSL_CERT_DIR` of the
+  controller process, which replaces the bundle.
+- **Replica identity.** Each replica signs in as its own vault device, derived
+  from the connection ID and the replica identity: `COGNIS_CONTROLLER_ID` when
+  set, otherwise the hostname. Set a stable `COGNIS_CONTROLLER_ID` (the Helm chart
+  uses the pod name) so a restart does not register a new device. The existing
+  variable is the only one involved; the controller only records internally
+  whether it was set explicitly.
+- **Schema.** Migrations 230 (`credentials.source`, `external_ref`), 231
+  (`credential_store_connections`) and 232 (`credential_store_operators`), each
+  with an idempotent bootstrap path. In `auto` schema mode startup bootstrap
+  creates the equivalent schema (without running the Alembic revisions); in
+  `validate` mode (required for HA) startup does not change the schema, so run
+  `cognis-controller db upgrade` first (the Helm migration Job does when
+  `migration.enabled` is set, which HA requires).
+- **State.** Each replica keeps its vault clients in memory and closes a client
+  after about an hour of disuse; a change to a connection applies on every
+  replica at its next use. Each connection's last outcome is persisted and shown
+  to its owner; the unauthenticated `/api/health` endpoints report only the
+  number of connections per state, never a connection ID or error code.
+- **Verification.** Only `custom` servers (Vaultwarden 1.38.0) are covered by a
+  contract test; the Bitwarden cloud servers have never been tested against a
+  live account.
+
+See [Browser Automation and Credentials](15-browser-credentials.md#vault-connections)
+and the [operator guide](../guide/deployment.md#vault-connections).
+
 ### Database Settings (Application)
 
 Managed via the UI Settings page or `GET/PUT/DELETE /api/v1/settings`.
@@ -605,8 +648,13 @@ Legacy keys `session.idle_timeout_seconds`,
 `session.max_session_age_seconds`, `session.stale_after_seconds`, and
 `security.max_connections` remain stored for compatibility but are hidden
 because they do not have restartless runtime semantics. The legacy
-`web.backend` aggregate key is also hidden; use `web.search_backend` and
-`web.fetch_backend`.
+`web.backend` aggregate key and the single-backend keys `web.search_backend` /
+`web.fetch_backend` are also hidden; use the priority lists
+`web.search_backends` and `web.fetch_backends` (and
+`web.browser_search_enabled`). While a priority list has never been written, an
+explicitly chosen legacy single backend leads the default order. The legacy keys
+and that derivation go away once every executor reads the ordered lists from
+runtime metadata.
 
 ### Production Deployment Patterns
 

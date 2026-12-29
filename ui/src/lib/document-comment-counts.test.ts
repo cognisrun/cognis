@@ -23,16 +23,16 @@ describe('Document listing comment counts', () => {
     const first = vi.fn(), copy = vi.fn(), second = vi.fn();
     stops.push(watchDocumentCommentCount('first', first), watchDocumentCommentCount('first', copy), watchDocumentCommentCount('second', second));
     await flush();
-    expect(first).toHaveBeenLastCalledWith(2, false);
-    expect(copy).toHaveBeenLastCalledWith(2, false);
-    expect(second).toHaveBeenLastCalledWith(1, false);
+    expect(first).toHaveBeenLastCalledWith(2, false, true);
+    expect(copy).toHaveBeenLastCalledWith(2, false, true);
+    expect(second).toHaveBeenLastCalledWith(1, false, true);
     expect(mocks.commentCounts.mock.calls).toEqual([[['first', 'second']]]);
     mocks.commentCounts.mockResolvedValue({ counts: { first: 1, second: 1 } });
     installFeedbackTransport(async <T>() => ({ state: 'resolved' } as T));
     await request('/api/v1/feedback/threads/thread/resolution', { method: 'POST' });
     await flush();
-    expect(first).toHaveBeenLastCalledWith(1, false);
-    expect(copy).toHaveBeenLastCalledWith(1, false);
+    expect(first).toHaveBeenLastCalledWith(1, false, true);
+    expect(copy).toHaveBeenLastCalledWith(1, false, true);
   });
   it('discards counts after account changes and shows failed refreshes as unknown, not zero', async () => {
     let finish!: (value: { counts: Record<string, number> }) => void;
@@ -45,7 +45,7 @@ describe('Document listing comment counts', () => {
     await flush();
     finish({ counts: { private: 8 } });
     await flush();
-    expect(listener).toHaveBeenLastCalledWith(undefined, true);
+    expect(listener).toHaveBeenLastCalledWith(undefined, true, true);
     expect(listener.mock.calls.some(([count]) => count === 8)).toBe(false);
   });
   it('ignores a pre-mutation response that arrives after the refreshed result', async () => {
@@ -59,7 +59,25 @@ describe('Document listing comment counts', () => {
     await flush();
     finish({ counts: { document: 3 } });
     await flush();
-    expect(listener).toHaveBeenLastCalledWith(0, false);
+    expect(listener).toHaveBeenLastCalledWith(0, false, true);
+  });
+  it('shows the last count at once when a badge mounts again and keeps it while it refreshes', async () => {
+    mocks.commentCounts.mockResolvedValue({ counts: { plan: 5 } });
+    const before = vi.fn();
+    const stop = watchDocumentCommentCount('plan', before);
+    await flush();
+    stop();
+    let finish!: (value: { counts: Record<string, number> }) => void;
+    mocks.commentCounts.mockReturnValue(new Promise(done => { finish = done; }));
+    const again = vi.fn();
+    stops.push(watchDocumentCommentCount('plan', again));
+    expect(again.mock.calls).toEqual([[5, false, true]]);
+    window.dispatchEvent(new Event('focus'));
+    await flush();
+    expect(again.mock.calls).toEqual([[5, false, true]]);
+    finish({ counts: { plan: 6 } });
+    await flush();
+    expect(again).toHaveBeenLastCalledWith(6, false, true);
   });
   it('does not let an older request replace a newer mounted copy result', async () => {
     let reject!: (error: Error) => void;
@@ -72,7 +90,7 @@ describe('Document listing comment counts', () => {
     await flush();
     reject(new Error('Older request failed'));
     await flush();
-    expect(first).toHaveBeenLastCalledWith(4, false);
-    expect(second).toHaveBeenLastCalledWith(4, false);
+    expect(first).toHaveBeenLastCalledWith(4, false, true);
+    expect(second).toHaveBeenLastCalledWith(4, false, true);
   });
 });

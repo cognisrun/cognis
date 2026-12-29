@@ -247,6 +247,56 @@ _GUARD = (
 
 
 @pytest.mark.asyncio
+async def test_a_guard_that_names_its_rules_reports_the_rule_and_its_row_count(
+    tmp_path: Path,
+) -> None:
+    base = _ledger(tmp_path / "base.duckdb", [("beans", 3), ("milk", 1)])
+    with duckdb.connect(str(base)) as connection:
+        connection.execute(
+            "CREATE VIEW cognis_guard AS "
+            "SELECT 'item_listed_twice' AS rule, 'Item ' || name || ' is listed twice.' AS problem "
+            "FROM items GROUP BY name HAVING count(*) > 1"
+        )
+    transfers = _Transfers({"base": base})
+
+    result = await handle_data_sql(
+        {
+            "sources": {"j": BASE},
+            "sql": "INSERT INTO j.items VALUES ('beans', 1), ('milk', 2), ('jam', 4)",
+            "commit": "Restock",
+        },
+        _context(transfers, {"downloads": {"j": _download("base")}}),
+    )
+
+    assert result.is_error
+    assert json.loads(result.output) == {
+        "code": "sql_user_error",
+        "message": json.loads(result.output)["message"],
+        "rule": "item_listed_twice",
+        "rows": 2,
+    }
+
+    # A rule column that carries a row's value names no rule.
+    with duckdb.connect(str(base)) as connection:
+        connection.execute(
+            "CREATE OR REPLACE VIEW cognis_guard AS "
+            "SELECT name AS rule, 'Item ' || name || ' is listed twice.' AS problem "
+            "FROM items GROUP BY name HAVING count(*) > 1"
+        )
+    result = await handle_data_sql(
+        {
+            "sources": {"j": BASE},
+            "sql": "INSERT INTO j.items VALUES ('beans', 1)",
+            "commit": "Restock",
+        },
+        _context(transfers, {"downloads": {"j": _download("base")}}),
+    )
+    assert result.is_error
+    assert set(json.loads(result.output)) == {"code", "message"}
+    assert transfers.uploaded == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("conflicting", [False, True])
 async def test_a_rebased_session_replays_each_batch_as_its_caller_under_the_new_guard(
     tmp_path: Path, conflicting: bool

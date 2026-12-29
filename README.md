@@ -20,7 +20,7 @@ desk or your phone.
 [Live demos](https://docs.cognis.run/showcase/) ·
 [2-minute video](https://youtu.be/fjPwNEow7h4) ·
 [Docs](https://docs.cognis.run/) ·
-source-available (BSL 1.1, Apache 2.0 from 2030)
+open source (Apache-2.0)
 
 ## What makes it different
 
@@ -34,9 +34,12 @@ source-available (BSL 1.1, Apache 2.0 from 2030)
   calls, Python programs and conditions. Agent steps run only where a step
   needs judgment, so an unchanged scheduled check finishes without starting
   an agent.
-- **Open loops do not get lost.** An optional journal tracks commitments,
-  reminders, things you wait for and watches. The agent that owns an item picks
-  it up when it is due.
+- **Three apps are included.** [Work board](docs/guide/work-board.md) collects
+  work from many places and says what is yours now. The
+  [Journal](docs/guide/journal.md) tracks promises, reminders and things you wait
+  for, and wakes the right agent when one is due. [My Day](docs/guide/my-day.md)
+  writes a morning and an evening page.
+  [How Cognis apps work](docs/guide/how-apps-work.md).
 - **A crew, not a chatbot.** Agents have their own identity, memory, skills and
   tool boundaries. They delegate to each other in visible conversations.
   Projects share agents, documents and knowledge with other people.
@@ -74,7 +77,7 @@ their data, their models and their infrastructure.
 | Where it runs | Your server, home lab or cloud account. Executors on any machine you connect. | Anthropic cloud. Team and Enterprise can run sessions in a local VM. | OpenAI cloud. The desktop app can use local files and apps. |
 | Where data lives | Your databases and object storage. Model calls go to the provider you configure. | Your Claude account in Anthropic's cloud. Local folders stay local. | Your ChatGPT workspace in OpenAI's cloud. Data residency on Business and up. |
 | Models | OpenAI, Anthropic, OpenAI-compatible APIs, LiteLLM or Ollama, with routing and failover. | Claude models. | OpenAI GPT models. |
-| Price model | Free to self-host for internal use (BSL 1.1). You pay your model provider, or nothing with local models. | Subscription from $20 a month, Team per seat, usage limits. | Subscription from $20 a month, Business per seat, usage credits. |
+| Price model | Free and open source (Apache-2.0). You pay your model provider, or nothing with local models. | Subscription from $20 a month, Team per seat, usage limits. | Subscription from $20 a month, Business per seat, usage credits. |
 | Setup | You run a few services with Docker Compose and keep them updated. | Nothing to run. Sign in. | Nothing to run. Sign in. |
 
 Vendor facts from their own documentation and pricing pages, checked 9 December
@@ -353,10 +356,10 @@ in Cognis. The same guides live in this repository:
 
 ## License
 
-Business Source License 1.1.
+Cognis is open source under the Apache License 2.0. You may use, change and
+redistribute it, also commercially. The license does not grant rights to the
+Cognis name and logo.
 
-- Free for your own internal business operations, including internal deployment
-- Modifications and redistribution allowed when not used commercially
-- Converts to Apache License 2.0 on 2030-03-15
+Versions up to 0.26.0 were released under the Business Source License 1.1.
 
 See [`LICENSE`](LICENSE) for the full terms.

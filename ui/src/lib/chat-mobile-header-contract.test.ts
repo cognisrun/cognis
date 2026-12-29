@@ -23,12 +23,10 @@ describe('mobile chat header contract', () => {
     expect(headerStart).toBeGreaterThan(-1);
     expect(headerEnd).toBeGreaterThan(headerStart);
     expect(header).toContain('data-testid="chat-header-controls"');
-    expect(header).toContain('<SessionDetailsButton ');
-    expect(header).toContain('testId="chat-header-info"');
-    expect(header).toContain('ariaControls="conversation-info-drawer"');
-    expect(header).toContain('onclick={toggleHeaderInfo}');
-    expect(header).not.toContain('conversation-mobile-inspector-control');
-    expect(header.match(/testId="chat-header-info"/g)).toHaveLength(1);
+    expect(header).toContain('<ChatHeaderActions ');
+    expect(header).toContain('infoControls="conversation-info-drawer"');
+    expect(header).toContain('onToggleInfo={toggleHeaderInfo}');
+    expect(header.match(/<ChatHeaderActions /g)).toHaveLength(1);
   });
 
   it('renders the shared inspector action with the drawer binding and toggle semantics', async () => {
@@ -40,7 +38,7 @@ describe('mobile chat header contract', () => {
     expect(screen.getAllByTestId('chat-header-info')).toHaveLength(1);
     expect(button).toHaveAttribute('aria-controls', 'conversation-info-drawer');
     expect(button).toHaveAttribute('aria-expanded', 'false');
-    expect(button).toHaveClass('touch-target-compact');
+    expect(button).toHaveClass('button-glyph', 'h-11', 'w-11');
     await fireEvent.click(button);
     expect(onclick).toHaveBeenCalledTimes(1);
     await view.rerender({ open: true });

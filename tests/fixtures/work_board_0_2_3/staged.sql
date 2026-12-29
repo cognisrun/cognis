@@ -1,0 +1,86 @@
+-- The stage as the merge and the guard read it. Text columns are read as plain text:
+-- a value that arrived as a JSON string ('"abc"', e.g. inserted from a JSON source
+-- without ->>) is unquoted and a JSON null becomes NULL, so keys join and statuses
+-- match whatever wrote the stage. `rid` is the stage row, for deleting it.
+-- lane: the lane_map lane of the pair, except that an item waiting on others that
+-- the person owns needs them when it is their move (the rule of w.item_lanes).
+-- updated_at, last_activity_at, last_actor: when the object last changed in its
+-- source, when someone last acted on it, and who; ranking and stale detection read
+-- them. `undated` marks a row without either time (the merge counts it per source).
+-- thread: the conversation the object belongs to; closes: the key of an object it
+-- closes (an object that closes another one). The merge links by them (§1).
+-- labels: a JSON list of strings; attrs: a JSON object of source facts, completed
+-- with the keys the presets map from source fields (w.attr_map, §14.2).
+-- fingerprint: the one formula the merge compares links by (setup.md, version 3:
+-- kind, status, owner, waiting_on and url, so a reworded title or summary is not a
+-- change); a stager never computes it. problem: why the merge rejects the row (unknown source, or a
+-- key without the source's key_prefix, default "<system>:"). A `manual:` key is the generic
+-- class of items a person entered by hand before their source had keys; every source
+-- may carry it (setup.md, "Keys").
+CREATE OR REPLACE VIEW w.staged AS
+WITH cfg AS (
+  SELECT coalesce(from_json(max(value) FILTER (WHERE key = 'owners'), '["varchar"]'), []) AS owners,
+         coalesce(from_json(max(value) FILTER (WHERE key = 'owner_statuses'), '["varchar"]'), []) AS owner_statuses,
+         coalesce(max(value) FILTER (WHERE key = 'sources'), '[]') AS sources,
+         coalesce(TRY_CAST(TRY_CAST(max(value) FILTER (WHERE key = 'curation') AS JSON)->>'request_reviewer_after_days' AS INTEGER), 2) AS chase_days
+  FROM meta
+),
+src AS (
+  SELECT CAST(s->>'id' AS VARCHAR) AS id,
+         CAST(coalesce(s->>'key_prefix', (s->>'system') || ':') AS VARCHAR) AS prefix
+  FROM (SELECT unnest(from_json(sources, '["json"]')) AS s FROM cfg)
+),
+n AS (
+  SELECT rowid AS rid,
+         list_transform(
+            [sweep_id, source, key, system, kind, url, title, summary_md, status, owner, waiting_on, evidence_line, thread, closes, last_actor],
+           x -> CASE WHEN json_type(TRY_CAST(x AS JSON)) IN ('VARCHAR', 'NULL') THEN TRY_CAST(x AS JSON)->>'$' ELSE x END
+         ) AS v,
+         due_at, priority, last_verified_at, updated_at, last_activity_at,
+         CASE json_type(TRY_CAST(labels AS JSON)) WHEN 'ARRAY' THEN TRY_CAST(labels AS JSON) END AS labels,
+         CASE json_type(TRY_CAST(attrs AS JSON)) WHEN 'OBJECT' THEN TRY_CAST(attrs AS JSON) END AS attrs
+  FROM stage_items
+),
+r AS (
+  SELECT rid, v[1] AS sweep_id, v[2] AS source, v[3] AS key, v[4] AS system, v[5] AS kind,
+         v[6] AS url, v[7] AS title, v[8] AS summary_md, v[9] AS status, v[10] AS owner,
+         v[11] AS waiting_on, due_at, priority, last_verified_at, v[12] AS evidence_line,
+         v[13] AS thread, v[14] AS closes, labels, updated_at, last_activity_at, v[15] AS last_actor,
+         CASE WHEN attrs IS NULL THEN NULL
+              ELSE json_merge_patch(attrs, coalesce((
+                SELECT json_group_object(m.attr, json_extract(attrs, '$."' || m.field || '"'))
+                FROM attr_map m
+                WHERE m.kind = v[5] AND json_extract(attrs, '$."' || m.field || '"') IS NOT NULL
+                  AND json_extract(attrs, '$."' || m.attr || '"') IS NULL), '{}'))
+         END AS attrs
+  FROM n
+)
+SELECT r.*,
+       l.lane AS mapped_lane,
+       CASE WHEN l.lane = 'waiting' AND list_contains(cfg.owners, r.owner)
+                 AND (list_contains(cfg.owners, r.waiting_on)
+                      OR list_contains(cfg.owner_statuses, r.kind || '/' || r.status)
+                      OR (coalesce(r.waiting_on, '') = '' AND len(list_filter(
+                            range(0, least(greatest(date_diff('day', a.at, now()), 0), 60)),
+                            x -> isodow(a.at + x * INTERVAL 1 DAY) < 6)) >= cfg.chase_days))
+            THEN 'needs_you' ELSE l.lane END AS lane,
+       r.updated_at IS NULL AND r.last_activity_at IS NULL AS undated,
+       md5(concat_ws('|', r.kind, r.status, coalesce(r.owner, ''), coalesce(r.waiting_on, ''),
+                     coalesce(r.url, ''))) AS fingerprint,
+       CASE WHEN src.id IS NULL THEN 'unknown source'
+             WHEN r.key IS NULL OR NOT (starts_with(r.key, src.prefix) OR starts_with(r.key, 'manual:'))
+               THEN 'key must start with ' || src.prefix
+             -- A prefix keeps sources apart; a `manual:` key stays with the source that has it.
+             WHEN starts_with(r.key, 'manual:')
+                  AND (EXISTS (SELECT 1 FROM links k WHERE k.key = r.key AND k.source <> r.source)
+                       OR EXISTS (SELECT 1 FROM n o WHERE o.v[1] = r.sweep_id AND o.v[3] = r.key
+                                    AND o.v[2] <> r.source))
+               THEN 'key ' || r.key || ' belongs to another source'
+       END AS problem
+FROM r JOIN cfg ON true
+-- The time the chase rule counts from: as in w.item_lanes, the first sighting when
+-- the source gives no time.
+JOIN LATERAL (SELECT coalesce(r.last_activity_at, r.updated_at,
+                              (SELECT min(k.first_seen_at) FROM links k WHERE k.key = r.key), now()) AS at) a ON true
+LEFT JOIN lane_map l ON l.kind = r.kind AND l.status = r.status
+LEFT JOIN src ON src.id = r.source

@@ -26,6 +26,7 @@ from cognis.core.feedback.primitives import (
 )
 from cognis.core.feedback.sources import SOURCE_ADAPTER, SourceEvidence, Sources
 from cognis.core.feedback.threads import Threads, packet_subjects
+from cognis.core.initial_profile_selection import SELECTION_KEY, initial_profile_metadata
 from cognis.core.message_envelope import message_metadata
 from cognis.core.project_access import (
     resolve_agent_use_grant,
@@ -33,6 +34,7 @@ from cognis.core.project_access import (
     role_satisfies,
 )
 from cognis.models import feedback as dto
+from cognis.models.agent import AgentDefinition
 from cognis.models.workflow import Workflow, WorkflowState, canonical_workflow_digest
 from cognis.store import feedback_models as rows
 from cognis.store.models import (
@@ -789,6 +791,9 @@ class Submissions:
             raise FeedbackError(409, "invalid_context", "Feedback belongs to another composer")
         submission_id = identifier("fbsu")
         destination = review.request.destination
+        # Imported here: the API package imports this module.
+        from cognis.api.serializers import agent_to_response
+
         async with self.factory() as db:
             target_conversation = await self._validate_review(db, actor, review)
             conversation_id = None
@@ -799,6 +804,8 @@ class Submissions:
                 # A deliverable action conversation carries caller inputs from people
                 # other than the owner, so it stays private to the owner in the project.
                 action = review.manifest.action_context is not None
+                agent = await db.get(Agent, destination.agent_id)
+                definition = AgentDefinition.model_validate(agent_to_response(agent).model_dump())
                 conversation = await create_conversation(
                     db,
                     actor.identity,
@@ -808,7 +815,11 @@ class Submissions:
                     title_source="manual" if action and destination.title else "unset",
                     project_id=destination.project_id,
                     visibility="private" if action else None,
-                    context_data={"feedback_submission_id": submission_id},
+                    context_data={
+                        "feedback_submission_id": submission_id,
+                        # The agent's own startup setting, as for a new chat.
+                        SELECTION_KEY: initial_profile_metadata(definition, None, None),
+                    },
                 )
                 conversation_id, agent_id = conversation.conversation_id, conversation.agent_id
             elif destination.kind == "task_revision":
@@ -1084,6 +1095,7 @@ class Submissions:
                         "feedback": {
                             "submission_id": row.submission_id,
                             "manifest_hash": row.manifest_hash,
+                            **self.comments_layout(review.manifest),
                         },
                     },
                     contextual_messages=[
@@ -1130,6 +1142,25 @@ class Submissions:
             raise
         # Sending does not resolve comments: the receiving agent answers or resolves each one.
         return await self.receipt(actor, submission_id)
+
+    @staticmethod
+    def comments_layout(manifest: dto.SubmissionManifest) -> dict[str, Any]:
+        """Content-free sizes of the sent-comment list, so the chat reserves its height.
+
+        The list loads through the access-checked feedback API; the message keeps only
+        counts: the instruction count and, for each of the first three shown, whether a
+        target label line shows, the quote and body lengths and the body's line breaks.
+        """
+        shown = [item for item in manifest.entries if item.role == "instruction"]
+        layout = []
+        for item in shown[:3]:
+            locator = item.anchor.locator
+            text_range = getattr(locator, "range", None)
+            quote = len(text_range.exact.strip()) if text_range is not None else 0
+            label = 0 if quote and locator.kind in ("text", "html") else 1
+            body = item.entry.body
+            layout.append([label, quote, len(body), body.count("\n")])
+        return {"count": len(shown), "layout": layout}
 
     @staticmethod
     def comments_digest(manifest: dto.SubmissionManifest, limit: int = 24_000) -> str:

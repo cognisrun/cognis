@@ -11,7 +11,7 @@
 
 import { scopedTransaction } from './scoped-idb';
 
-export type OfflineCacheKind = 'conversation-view' | 'scoped-view' | 'timeline' | 'sidebar' | 'meta';
+export type OfflineCacheKind = 'conversation-view' | 'conversation' | 'scoped-view' | 'timeline' | 'sidebar' | 'meta';
 
 interface OfflineCacheRecord {
   key: string;
@@ -32,6 +32,8 @@ export const OFFLINE_MEDIA_CACHE = 'cognis-media-v1';
 /** Max entries kept per kind; least recently written are evicted. */
 export const OFFLINE_CACHE_LIMITS: Record<OfflineCacheKind, number> = {
   'conversation-view': 20,
+  // Conversation records of chat windows, so a restored window opens before the server answers.
+  conversation: 20,
   // Timelines shown in compact chats (dashboard/project modals, task views).
   'scoped-view': 20,
   timeline: 20,

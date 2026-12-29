@@ -5,6 +5,7 @@
 
 <script lang="ts">
   import ListChecks from 'lucide-svelte/icons/list-checks';
+  import LayoutGrid from 'lucide-svelte/icons/layout-grid';
   import FileText from 'lucide-svelte/icons/file-text';
   import Clock from 'lucide-svelte/icons/clock';
   import TriangleAlert from 'lucide-svelte/icons/triangle-alert';
@@ -65,6 +66,13 @@
     <AppIcon app={app.app} src={app.icon_url} class="h-11 w-11" />
     {#if app.badge}<span class="dock-app-badge tabular-nums" data-testid="dock-app-badge">{app.badge}<span class="sr-only"> need you</span></span>{/if}
     {#if app.health_status && app.health_status !== 'ok'}<HealthDot status={app.health_status} class="absolute -bottom-0.5 -right-0.5" />{/if}
+  </span>
+{:else if shape === 'app'}
+  <!-- An app's window whose app is not listed (yet): the icon its document has, in the app's shape. -->
+  <span class="dock-app h-11 w-11 rounded-[22%] bg-inset text-secondary" data-dock-shape="app">
+    <DeliverableIcon icon={documentIcon ? { ...documentIcon, alt: '' } : null} size="fill">
+      {#snippet fallback()}<LayoutGrid class="h-5 w-5" aria-hidden="true" />{/snippet}
+    </DeliverableIcon>
   </span>
 {:else}
   <span

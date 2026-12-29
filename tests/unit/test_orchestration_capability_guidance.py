@@ -99,6 +99,83 @@ def test_main_and_channel_describe_visible_async_actions_only() -> None:
         assert "workflow authoring" not in content.lower()
 
 
+def test_main_and_channel_name_the_handoffs_they_coordinate_through() -> None:
+    tools = {
+        "delegate",
+        "agent_conversation_create",
+        "agent_conversation_send",
+        "agent_conversation_list",
+    }
+    for context in (
+        ConversationContext(
+            type="web",
+            ref="web:agent_direct:user@example.com:agent",
+            platform_data={"kind": "agent_direct"},
+        ),
+        ConversationContext(type="signal"),
+    ):
+        content = _guidance(
+            context, OrchestrationMode.FULL, tools, async_delegate=True, async_managed=True
+        )
+        assert content is not None
+        assert "agent_conversation_create(wait=false)" in content
+        assert "agent_conversation_send(wait=false)" in content
+        # Existing workers come from the per-turn background work status, not a listing call.
+        assert "as listed in the background work status" in content
+        assert "agent_conversation_list" not in content
+        assert "delegate(wait=false)" in content
+        assert "do not wait for it, poll it" in content
+        # One owner for diagnosis: the worker, not the coordinating chat.
+        assert "Hand substantive diagnosis to the worker" in content
+        assert "You keep complex diagnosis" not in content
+
+    # Only visible tools are named; joined-only tools get no handoff lines.
+    create_only = _guidance(
+        ConversationContext(type="signal"),
+        OrchestrationMode.FULL,
+        {"agent_conversation_create"},
+        async_managed=True,
+    )
+    assert create_only is not None
+    assert "agent_conversation_create(wait=false)" in create_only
+    assert "agent_conversation_send" not in create_only
+    joined = _guidance(ConversationContext(type="signal"), OrchestrationMode.FULL, tools)
+    assert joined is not None
+    assert "wait=false" not in joined
+    topic = _guidance(
+        ConversationContext(type="web"),
+        OrchestrationMode.FULL,
+        tools,
+        async_delegate=True,
+        async_managed=True,
+    )
+    assert topic is not None
+    assert "Hand off work" not in topic
+    assert "You keep complex diagnosis" in topic
+
+
+def test_chats_with_a_background_work_status_are_told_not_to_list_children_first() -> None:
+    def guidance(tools: set[str], *, shown: bool) -> str:
+        content = build_orchestration_capability_guidance(
+            policy=orchestration_surface_policy(ConversationContext(type="web")),
+            orchestration_mode=OrchestrationMode.FULL,
+            visible_tool_names=tools,
+            background_work_status_shown=shown,
+        )
+        assert content is not None
+        return content
+
+    tools = {"delegate", "agent_conversation_create", "agent_conversation_list", "list_subsessions"}
+    shown = guidance(tools, shown=True)
+    assert "when it is absent, there are none" in shown
+    assert "Call agent_conversation_list or list_subsessions only for items it omits" in shown
+
+    # Listing tools that are not exposed are never named.
+    assert "agent_conversation_list" not in guidance({"delegate"}, shown=True)
+    # Where no status is injected (tasks, nested children), absence proves nothing.
+    assert "background work status" not in guidance(tools, shown=False)
+
+
 def test_topic_exposes_async_managed_conversations_but_joined_delegates() -> None:
     content = _guidance(
         ConversationContext(type="web"),

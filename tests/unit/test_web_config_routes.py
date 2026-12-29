@@ -226,9 +226,12 @@ async def test_web_config_status_separates_configured_and_enabled(
     async def _get_setting_value(_session: object, key: str, default: object = None) -> object:
         return values.get(key, default)
 
+    async def _get_setting(_session: object, _key: str) -> None:
+        return None
+
     monkeypatch.setattr(settings_routes, "require_admin", lambda _request: None)
     monkeypatch.setattr(store_queries, "get_setting_value", _get_setting_value)
-    monkeypatch.setattr("cognis.core.web_management.get_setting_value", _get_setting_value)
+    monkeypatch.setattr(store_queries, "get_setting", _get_setting)
     response = await settings_routes.web_config_status(
         _request([], _Secrets([], {"tavily_api_key"}))
     )
@@ -237,10 +240,75 @@ async def test_web_config_status_separates_configured_and_enabled(
     assert response.tavily_enabled is False
     assert response.searxng_configured is True
     assert response.searxng_enabled is False
-    assert response.search_backend == "direct"
+    # The legacy tavily choice leads the derived order but is skipped while disabled.
+    assert response.search_backends == ["tavily", "browser", "searxng", "brave", "direct"]
+    assert response.active_search_backends == ["browser", "direct"]
+    assert response.search_backend == "browser"
+    assert response.fetch_backends == ["tavily", "direct", "browser"]
+    assert response.active_fetch_backends == ["direct", "browser"]
     assert response.fetch_backend == "direct"
-    assert response.available_search_backends == ["direct"]
+    assert response.available_search_backends == ["browser", "direct"]
+    assert response.browser_search_enabled is True
     assert response.searxng_engines == "google"
+
+
+@pytest.mark.asyncio
+async def test_web_config_status_reports_an_order_with_no_active_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    values: dict[str, object] = {
+        "web.search_backends": ["browser"],
+        "web.browser_search_enabled": False,
+    }
+
+    async def _get_setting_value(_session: object, key: str, default: object = None) -> object:
+        return values.get(key, default)
+
+    async def _get_setting(_session: object, key: str) -> object:
+        if key not in values:
+            return None
+        return SimpleNamespace(value=values[key], updated_by="admin@example.com")
+
+    monkeypatch.setattr(settings_routes, "require_admin", lambda _request: None)
+    monkeypatch.setattr(store_queries, "get_setting_value", _get_setting_value)
+    monkeypatch.setattr(store_queries, "get_setting", _get_setting)
+    response = await settings_routes.web_config_status(_request([], _Secrets([], set())))
+
+    assert response.search_backends == ["browser"]
+    assert response.active_search_backends == []
+
+
+@pytest.mark.asyncio
+async def test_web_config_status_reports_browser_search_knobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    values: dict[str, object] = {
+        "web.browser_search.engines": ["brave", "google"],
+        "web.browser_search.session_idle_seconds": 10,  # below the range: default applies
+        "web.browser.human_timing": "off",
+        "web.fetch_primary_budget_ratio": 0.5,
+    }
+
+    async def _get_setting_value(_session: object, key: str, default: object = None) -> object:
+        return values.get(key, default)
+
+    async def _get_setting(_session: object, _key: str) -> None:
+        return None
+
+    monkeypatch.setattr(settings_routes, "require_admin", lambda _request: None)
+    monkeypatch.setattr(store_queries, "get_setting_value", _get_setting_value)
+    monkeypatch.setattr(store_queries, "get_setting", _get_setting)
+    response = await settings_routes.web_config_status(_request([], _Secrets([], set())))
+
+    assert response.browser_search_engines == ["brave", "google"]
+    assert response.browser_search_parallel == 2
+    assert response.browser_search_max_sessions_per_user == 4
+    assert response.browser_search_session_idle_seconds == 900
+    assert response.browser_search_min_interval_seconds == 3
+    assert response.browser_search_captcha_cooldown_seconds == 1800
+    assert response.browser_human_timing == "off"
+    assert response.search_browser_budget_seconds == 75
+    assert response.fetch_primary_budget_ratio == 0.5
 
 
 @pytest.mark.asyncio
@@ -292,7 +360,7 @@ async def test_web_backend_update_stores_key_before_enabling_backend(
 
 
 @pytest.mark.asyncio
-async def test_web_backend_removal_disables_and_falls_back_before_deleting_key(
+async def test_web_backend_removal_disables_before_deleting_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events: list[str] = []
@@ -334,11 +402,8 @@ async def test_web_backend_removal_disables_and_falls_back_before_deleting_key(
         WebBackendUpdateRequest(enabled=False, remove_configuration=True),
     )
 
-    assert updated == {
-        "web.tavily_enabled": False,
-        "web.search_backend": "direct",
-        "web.fetch_backend": "direct",
-    }
+    # The priority order stays as configured; a disabled backend is skipped.
+    assert updated == {"web.tavily_enabled": False}
     assert events == ["settings.commit", "secret.delete:tavily_api_key"]
 
 
@@ -348,15 +413,6 @@ async def test_web_defaults_update_writes_only_canonical_keys_atomically(
 ) -> None:
     events: list[str] = []
     updated: dict[str, object] = {}
-    statuses = iter(
-        [
-            WebConfigStatusResponse(
-                available_search_backends=["direct", "brave"],
-                available_fetch_backends=["direct", "browser"],
-            ),
-            WebConfigStatusResponse(search_backend="brave", fetch_backend="browser"),
-        ]
-    )
 
     async def _upsert_setting(
         _session: object,
@@ -369,7 +425,7 @@ async def test_web_defaults_update_writes_only_canonical_keys_atomically(
         return SimpleNamespace()
 
     async def _status(_request: object) -> WebConfigStatusResponse:
-        return next(statuses)
+        return WebConfigStatusResponse(search_backend="brave", fetch_backend="browser")
 
     async def _schedule(_app: object, *, reason: str) -> list[str]:
         events.append(f"executor.reconfigure:{reason}")
@@ -386,14 +442,18 @@ async def test_web_defaults_update_writes_only_canonical_keys_atomically(
 
     response = await settings_routes.web_defaults_update(
         _request(events, _Secrets(events, set())),
-        WebDefaultsUpdateRequest(search_backend="brave", fetch_backend="browser"),
+        WebDefaultsUpdateRequest(
+            search_backends=["brave", "direct"],
+            fetch_backends=["browser", "direct"],
+            browser_search_enabled=False,
+        ),
     )
 
     assert updated == {
-        "web.search_backend": "brave",
-        "web.fetch_backend": "browser",
+        "web.search_backends": ["brave", "direct"],
+        "web.fetch_backends": ["browser", "direct"],
+        "web.browser_search_enabled": False,
     }
-    assert "web.backend" not in updated
     assert events == [
         "settings.commit",
         "executor.reconfigure:web_defaults_update",
@@ -403,27 +463,29 @@ async def test_web_defaults_update_writes_only_canonical_keys_atomically(
 
 
 @pytest.mark.asyncio
-async def test_web_defaults_update_rejects_unavailable_backend(
+async def test_web_defaults_update_rejects_duplicate_backend(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def _status(_request: object) -> WebConfigStatusResponse:
-        return WebConfigStatusResponse(
-            available_search_backends=["direct"],
-            available_fetch_backends=["direct", "browser"],
-        )
-
+    events: list[str] = []
     monkeypatch.setattr(
         settings_routes,
         "require_admin",
         lambda _request: SimpleNamespace(email="admin@example.com"),
     )
-    monkeypatch.setattr(settings_routes, "web_config_status", _status)
 
-    with pytest.raises(Exception, match="not configured and enabled"):
+    with pytest.raises(Exception) as exc_info:
         await settings_routes.web_defaults_update(
-            _request([], _Secrets([], set())),
-            WebDefaultsUpdateRequest(search_backend="brave", fetch_backend="browser"),
+            _request(events, _Secrets(events, set())),
+            WebDefaultsUpdateRequest(search_backends=["direct", "brave", "direct"]),
         )
+
+    assert exc_info.value.status_code == 400
+    assert events == []
+
+
+def test_web_defaults_request_rejects_unknown_backend() -> None:
+    with pytest.raises(ValueError):
+        WebDefaultsUpdateRequest(fetch_backends=["direct", "brave"])
 
 
 @pytest.mark.asyncio
@@ -441,10 +503,7 @@ async def test_web_defaults_update_does_not_commit_partial_write(
         return SimpleNamespace()
 
     async def _status(_request: object) -> WebConfigStatusResponse:
-        return WebConfigStatusResponse(
-            available_search_backends=["direct", "brave"],
-            available_fetch_backends=["direct", "browser"],
-        )
+        return WebConfigStatusResponse()
 
     monkeypatch.setattr(
         settings_routes,
@@ -457,7 +516,9 @@ async def test_web_defaults_update_does_not_commit_partial_write(
     with pytest.raises(RuntimeError, match="second write failed"):
         await settings_routes.web_defaults_update(
             _request(events, _Secrets(events, set())),
-            WebDefaultsUpdateRequest(search_backend="brave", fetch_backend="browser"),
+            WebDefaultsUpdateRequest(
+                search_backends=["brave", "direct"], fetch_backends=["browser", "direct"]
+            ),
         )
 
     assert calls == 2
@@ -471,17 +532,9 @@ async def test_web_defaults_update_finishes_commit_and_reconfigure_after_cancell
     events: list[str] = []
     commit_started = asyncio.Event()
     release_commit = asyncio.Event()
-    statuses = iter(
-        [
-            WebConfigStatusResponse(
-                available_search_backends=["direct", "brave"],
-                available_fetch_backends=["direct", "browser"],
-            ),
-        ]
-    )
 
     async def _status(_request: object) -> WebConfigStatusResponse:
-        return next(statuses)
+        return WebConfigStatusResponse()
 
     async def _upsert_setting(*_args: object, **_kwargs: object) -> SimpleNamespace:
         return SimpleNamespace()
@@ -512,7 +565,7 @@ async def test_web_defaults_update_finishes_commit_and_reconfigure_after_cancell
     task = asyncio.create_task(
         settings_routes.web_defaults_update(
             request,
-            WebDefaultsUpdateRequest(search_backend="brave", fetch_backend="browser"),
+            WebDefaultsUpdateRequest(search_backends=["brave", "direct"]),
         )
     )
     await commit_started.wait()

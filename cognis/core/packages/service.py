@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import secrets
 import uuid
 from collections.abc import Collection
@@ -43,15 +42,23 @@ from cognis.api.package_models import (
     PackageSummary,
     ProjectApp,
 )
+from cognis.core.data_sql import authorized_source
 from cognis.core.packages.access import readable_configurations
 from cognis.core.packages.adoption import (
     KIND_NAMES,
     REFUSALS,
+    adopted_write,
     adoption_refusal,
     adopts_in_place,
     in_place,
 )
-from cognis.core.packages.applier import Applier, ApplyFenced, OutOfScope
+from cognis.core.packages.applier import (
+    Applier,
+    ApplyFenced,
+    IncompleteApply,
+    OutOfScope,
+    failure_text,
+)
 from cognis.core.packages.audiences import covering_audiences, plan_audience
 from cognis.core.packages.config_schema import (
     ConfigErrors,
@@ -62,13 +69,17 @@ from cognis.core.packages.config_schema import (
     widget_values,
 )
 from cognis.core.packages.health import (
+    DataAge,
     Finding,
+    agent_has_profile,
     check_health,
-    grant_permissions,
+    data_ages,
     health_status,
     package_health,
+    pending_updates,
+    stale_data,
 )
-from cognis.core.packages.live import LiveReader, LiveReadError, PackageFailure
+from cognis.core.packages.live import LiveReader, LiveReadError, owner_actor
 from cognis.core.packages.locales import (
     LANGUAGE_FIELD,
     Catalogs,
@@ -112,8 +123,11 @@ from cognis.core.workflow_step_scope import (
     OWNER_CONFIGURED,
     OWNER_DELEGATED,
 )
+from cognis.models.deliverable import ArtifactRevisionError
+from cognis.store.coordination import database_now_expression
 from cognis.store.models import (
     Agent,
+    CoordinationLeaseRow,
     DeliverableRow,
     PackageAudienceRow,
     PackageClaimRow,
@@ -128,11 +142,19 @@ from cognis.store.models import (
     WorkflowRow,
 )
 from cognis.store.package_fences import lock_package
-from cognis.store.queries import lock_project
+from cognis.store.queries import get_artifact_lineage_head, lock_project
+from cognis.store.schedule_fires import schedule_lease_key
 
 logger = logging.getLogger(__name__)
 
 APPLY_LEASE = timedelta(minutes=10)
+# Data file revisions whose health rows a controller keeps.
+_DATA_HEALTH_KEPT = 64
+# How long a claimed apply waits for the setup's running scheduled work to finish.
+# The claim already stops new fires, so only work that started before it is waited
+# for; well below APPLY_LEASE, so recovery never takes a waiting claim.
+TASK_DRAIN_WAIT = timedelta(minutes=2)
+TASK_DRAIN_POLL_SECONDS = 2.0
 PLAN_TTL = timedelta(hours=24)
 _RECOVERY_DETAIL = "Setup was interrupted. Review the changes again to finish."
 
@@ -216,6 +238,8 @@ class PackageService:
         self.store = StoreOperations(
             runtime.session_factory, runtime.artifact_store, runtime.official_store
         )
+        # Rows of an app's health query by data file revision, which never changes.
+        self._data_health: dict[tuple[str, str], list[DataAge]] = {}
 
     # -- catalog ------------------------------------------------------------------------
 
@@ -466,12 +490,69 @@ class PackageService:
         ledgers: dict[str, dict[str, PackageLedgerRow]],
     ) -> dict[str, list[Finding]]:
         """The health findings of the configurations, checked together."""
-        checked = [
-            (row, ledgers[row.configuration_id], grant_permissions(package))
-            for row, package in rows
-        ]
         async with self.factory() as db:
-            return await check_health(db, checked)
+            findings = await check_health(db, rows, ledgers)
+        stale = await asyncio.gather(
+            *(
+                self._stale_data(row, package, ledgers[row.configuration_id])
+                for row, package in rows
+            )
+        )
+        for (row, _), found in zip(rows, stale, strict=True):
+            findings[row.configuration_id] += found
+        return findings
+
+    async def _stale_data(
+        self,
+        row: PackageConfigurationRow,
+        package: LoadedPackage | None,
+        ledger: dict[str, PackageLedgerRow],
+    ) -> list[Finding]:
+        """What the app's own data says it has not read for too long (``DataHealthSpec``).
+
+        One query per revision of the data file; a file that cannot be read now says
+        nothing, since its other findings tell whether it is there.
+        """
+        if package is None or package.manifest.version != row.package_version:
+            return []
+        found: list[Finding] = []
+        for spec in package.manifest.resources:
+            item = ledger.get(spec.key)
+            if not isinstance(spec, DuckDBArtifactSpec) or spec.health is None or item is None:
+                continue
+            # The owner's access can end while the rows are kept, so it is checked each time.
+            async with self.factory() as db:
+                head = await get_artifact_lineage_head(db, item.resource_id)
+                if head is None:
+                    continue
+                try:
+                    await authorized_source(db, owner_actor(row.owner_email), head.artifact_id)
+                except ArtifactRevisionError:
+                    continue
+            key = (head.artifact_id, spec.health.sql)
+            ages = self._data_health.get(key)
+            if ages is None:
+                reader = LiveReader(self.factory, self.runtime.artifact_store, row.owner_email)
+                try:
+                    result = await reader.sql(
+                        {spec.alias: head.artifact_id}, spec.health.sql, read_only=True
+                    )
+                    ages = data_ages(result["rows"])
+                except LiveReadError as exc:
+                    if exc.code != "data_invalid":
+                        continue
+                    ages = []
+                except ValueError:
+                    logger.warning(
+                        "package health query gave no usable rows",
+                        extra={"extra_data": {"package_id": row.package_id, "resource": spec.key}},
+                    )
+                    ages = []
+                self._data_health[key] = ages
+                while len(self._data_health) > _DATA_HEALTH_KEPT:
+                    self._data_health.pop(next(iter(self._data_health)))
+            found += stale_data(spec.key, ages, _now())
+        return found
 
     def _configuration_summary(
         self,
@@ -685,7 +766,7 @@ class PackageService:
         ID and name).
         """
         from cognis.store.document_people import person_may_read_document
-        from cognis.store.queries import get_artifact_lineage_head, get_deliverable_lineage_head
+        from cognis.store.queries import get_deliverable_lineage_head
 
         hidden: dict[str, set[str]] = {}
         seen: dict[tuple[str, str], Any] = {}
@@ -1081,6 +1162,22 @@ class PackageService:
             # Reuse the validated agent for display copy. Planning does no extra lookup.
             if name := agent_label(value, agent):
                 agent_names[value] = name
+        elif widget == "agent_profile":
+            if found.agent is None:
+                return "Choose the agent first."
+            async with self.factory() as db:
+                agent = await db.get(Agent, found.agent)
+            # Another person's agent is refused by its own field; say nothing about it here.
+            if (
+                agent is not None
+                and agent.owner_email == owner
+                and not agent_has_profile(agent, value)
+            ):
+                return (
+                    f"{agent_label(found.agent, agent) or found.agent} has no usable profile "
+                    f"named “{value}”. Choose another one, or leave it empty for the "
+                    "agent’s own setting."
+                )
         elif widget == "artifact":
             if await reader.artifact(value) is None:
                 return "Choose one of your own documents."
@@ -1169,6 +1266,12 @@ class PackageService:
             catalogs = await asyncio.to_thread(package_catalogs, package.manifest, package.files)
             if catalogs is not None and catalogs.offered:
                 setup_language = await self._setup_language(configuration, ledger, catalogs)
+        pending: list[str] = []
+        if configuration is not None and configuration.status == "needs_attention":
+            async with self.factory() as db:
+                pending = (await pending_updates(db, owner, [configuration.configuration_id])).get(
+                    configuration.configuration_id, []
+                )
         adopt_in_place = False
         if package.manifest.adopted and request.action != "remove":
             async with self.factory() as db:
@@ -1207,6 +1310,7 @@ class PackageService:
                 setup_language=setup_language,
                 adopt_in_place=adopt_in_place,
                 trash_data=request.trash_data,
+                pending_resources=frozenset(pending),
             ),
             lifecycle=self.runtime.content_lifecycle,
         )
@@ -1538,6 +1642,28 @@ class PackageService:
             raise PackageError(
                 409, "plan_stale", "These are not the changes you reviewed. Review them again."
             )
+        blocked = [op for op in plan.operations if op.get("blocked")]
+        runnable = [
+            op
+            for op in plan.operations
+            if op["action"] not in {"noop", "kept", "delete"} and not op.get("blocked")
+        ]
+        if any(not op["blocked"].get("pending") for op in blocked) or (blocked and not runnable):
+            # The plan's binding check found a document that would fail on the data as
+            # this plan leaves it (``Planner._check_bindings``): nothing is applied. One
+            # an incomplete setup already waits for is left waiting while the rest
+            # applies, unless nothing else would.
+            raise PackageError(
+                409,
+                "plan_blocked",
+                f"{blocked[0]['title']} would not work with your data after this update, "
+                "so nothing was changed. Wait for a fixed version of the app.",
+                details={
+                    "blocked": [
+                        {"resource_key": op["resource_key"], **op["blocked"]} for op in blocked
+                    ]
+                },
+            )
         if agent_id is not None and adopts_in_place(plan.operations):
             # Only the owner, or one of the owner's own agents, adopts their objects; the
             # claim checks this again with the release rules under the package fence.
@@ -1553,9 +1679,25 @@ class PackageService:
         plan = await self._owned_plan(owner, plan_id)
         package, package_version = await self._plan_package(plan)
         token = secrets.token_hex(32)
-        configuration_id, ledger_version = await self._claim(
+        configuration_id, ledger_version, running = await self._claim(
             plan, plan_hash, token, package, applied_by_agent_id=agent_id
         )
+        if running:
+            try:
+                running = await self._drain_tasks(plan)
+            except BaseException:
+                await self._release(plan, token, configuration_id, "pending")
+                raise
+            if running:
+                # Nothing was applied: the plan stays pending for another try.
+                await self._release(plan, token, configuration_id, "pending")
+                raise PackageError(
+                    409,
+                    "tasks_running",
+                    f"{running} task(s) started by this app are still running. "
+                    "Try again when they finish.",
+                    details={"count": running},
+                )
         applier = Applier(
             runtime=self.runtime,
             plan=plan,
@@ -1564,9 +1706,15 @@ class PackageService:
             primary_key=self._primary_key(package),
             agent_id=agent_id,
             creation_origin=origin,
-            # Picks count only in the document fields of the reviewed config.
+            # Picks count only in the document fields of the reviewed config. A bundled app
+            # records none: every document field of its config is the person's (checked as
+            # theirs when planned). A published plan without a record picked nothing.
             picked=frozenset(
-                set(plan.config_picks or ())
+                set(
+                    widget_values(package.manifest.config_schema, plan.config, "artifact")
+                    if package.source == "bundled"
+                    else plan.config_picks or ()
+                )
                 & set(widget_values(package.manifest.config_schema, plan.config, "artifact"))
             ),
             package_files=package.files,
@@ -1595,6 +1743,8 @@ class PackageService:
             await applier.run()
         except ApplyFenced:
             logger.warning("package apply fenced", extra={"extra_data": {"plan_id": plan_id}})
+        except IncompleteApply as exc:
+            await self._incomplete(plan, token, configuration_id, applier, exc.failed)
         except Exception as exc:
             index = next(
                 (
@@ -1604,7 +1754,7 @@ class PackageService:
                 ),
                 None,
             )
-            code, message = _failure_text(exc)
+            code, message = failure_text(exc)
             logger.warning(
                 "package apply failed",
                 extra={
@@ -1629,7 +1779,12 @@ class PackageService:
         package: LoadedPackage,
         *,
         applied_by_agent_id: str | None,
-    ) -> tuple[str, int]:
+    ) -> tuple[str, int, int]:
+        """Claim the plan and its configuration; also count the setup's running work.
+
+        The claim fences new fires of the setup's schedules (``admit_package_fire``),
+        so the count can only go down while the caller waits for it.
+        """
         now = _now()
         async with self.factory() as db:
             # The fence first: it orders this claim against lifecycle changes of the
@@ -1666,7 +1821,7 @@ class PackageService:
                     )
             await self._check_release_binding(db, current)
             await self._check_adoption(db, current, applied_by_agent_id)
-            await self._check_tasks_running(db, current)
+            running = await self._running_tasks(db, current)
             claimed = await db.execute(
                 sa.update(PackagePlanRow)
                 .where(
@@ -1762,7 +1917,23 @@ class PackageService:
                 raise PackageError(
                     409, "adopt_conflict", "Another setup already manages this."
                 ) from exc
-        return configuration_id, ledger_version
+        return configuration_id, ledger_version, running
+
+    async def _drain_tasks(self, plan: PackagePlanRow) -> int:
+        """Wait, bounded by ``TASK_DRAIN_WAIT``, until the setup's running work ends.
+
+        Runs while holding the claim and outside any transaction; returns what still
+        runs at the deadline (0 when the apply may go on).
+        """
+        deadline = _now() + TASK_DRAIN_WAIT
+        while True:
+            await asyncio.sleep(TASK_DRAIN_POLL_SECONDS)
+            async with self.factory() as db:
+                current = await db.get(PackagePlanRow, plan.plan_id)
+                assert current is not None
+                running = await self._running_tasks(db, current)
+            if not running or _now() >= deadline:
+                return running
 
     @staticmethod
     async def _check_release_binding(db: Any, plan: PackagePlanRow) -> None:
@@ -1831,20 +2002,20 @@ class PackageService:
             raise PackageError(409, "plan_stale", REFUSALS[refusal])
 
     @staticmethod
-    async def _check_tasks_running(db: Any, plan: PackagePlanRow) -> None:
-        """Refuse an upgrade or remove while work started from the setup's schedules runs.
+    async def _running_tasks(db: Any, plan: PackagePlanRow) -> int:
+        """Count work started from the setup's schedules that an upgrade or remove waits for.
 
         Counts unfinished scheduler tasks of the ledger's schedules and their claimed
         fires; fire admission reserves a fire under the same package fence. Rich action
         tasks are not counted: they use the release current when they start.
         """
         if plan.configuration_id is None:
-            return
+            return 0
         configuration = await db.get(PackageConfigurationRow, plan.configuration_id)
         if configuration is None:
-            return
+            return 0
         if plan.action != "remove" and plan.package_version == configuration.package_version:
-            return
+            return 0
         # A schedule the setup adopted in place runs on as before: the plan never changes
         # it, so its work does not hold the plan back.
         schedule_ids = [
@@ -1858,7 +2029,7 @@ class PackageService:
             if not in_place(detail)
         ]
         if not schedule_ids:
-            return
+            return 0
         # One statement, so one snapshot: a claimed fire that turns into its task
         # between two separate counts would otherwise be missed by both.
         tasks = (
@@ -1870,23 +2041,24 @@ class PackageService:
             )
             .scalar_subquery()
         )
+        # A claimed fire is work in flight only while a controller holds its schedule's
+        # lease (it renews it until the fire is dispatched). A fire whose controller
+        # stopped keeps the claimed row until the scheduler picks it up again; it does
+        # not hold the plan back.
         fires = (
             sa.select(sa.func.count())
             .where(
                 ScheduleFireRow.schedule_id.in_(schedule_ids),
                 ScheduleFireRow.status == "claimed",
+                sa.exists().where(
+                    CoordinationLeaseRow.resource_key
+                    == sa.literal(schedule_lease_key("")) + ScheduleFireRow.schedule_id,
+                    CoordinationLeaseRow.lease_expires_at > database_now_expression(db),
+                ),
             )
             .scalar_subquery()
         )
-        running = int(await db.scalar(sa.select(tasks + fires)) or 0)
-        if running:
-            raise PackageError(
-                409,
-                "tasks_running",
-                f"{running} task(s) started by this app are still running. "
-                "Try again when they finish.",
-                details={"count": running},
-            )
+        return int(await db.scalar(sa.select(tasks + fires)) or 0)
 
     async def _release(
         self, plan: PackagePlanRow, token: str, configuration_id: str, status: str
@@ -1955,6 +2127,49 @@ class PackageService:
                 configuration.status_detail = message
                 configuration.claim_plan_id = None
                 configuration.updated_at = _now()
+            await db.commit()
+
+    async def _incomplete(
+        self,
+        plan: PackagePlanRow,
+        token: str,
+        configuration_id: str,
+        applier: Applier,
+        failed: list[int],
+    ) -> None:
+        """End a plan that applied everything but the updates in ``failed`` (``Applier.run``).
+
+        What applied is the setup's now: its ledger says so, and the saved settings are
+        the reviewed ones the applied resources were made from. The setup stays on its
+        version until a later plan applies the rest, which is all such a plan then holds.
+        """
+        changes = [op for op in applier.operations if op["action"] not in {"noop", "kept"}]
+        applied = sum(1 for op in changes if applier.results[op["index"]].get("status") == "done")
+        first = applier.operations[failed[0]]
+        name = "The app's document" if adopted_write(first) else f"“{first['title']}”"
+        async with self.factory() as db:
+            if not await self._settle(db, plan.plan_id, token, status="failed"):
+                return
+            configuration = await db.get(
+                PackageConfigurationRow, configuration_id, with_for_update=True
+            )
+            assert configuration is not None
+            change = (
+                f"The update to version {plan.package_version} is incomplete"
+                if plan.package_version != configuration.package_version
+                else "The change is incomplete"
+            )
+            configuration.status = "needs_attention"
+            configuration.status_detail = (
+                f"{change}: {applied} of {len(changes)} changes applied. {name} did not "
+                f"update: {applier.results[failed[0]].get('error')} The setup stays on "
+                f"version {configuration.package_version} until the rest applies."
+            )[:1000]
+            configuration.config = plan.config
+            if plan.config_picks is not None:
+                configuration.picks = plan.config_picks
+            configuration.claim_plan_id = None
+            configuration.updated_at = _now()
             await db.commit()
 
     async def _succeed(
@@ -2102,6 +2317,14 @@ class PackageService:
                 await applier.settle(None)
             except ApplyFenced:
                 return 0
+            # A worker lost after its last operation of an incomplete apply was recorded:
+            # end the plan as that worker would have (``_incomplete``).
+            waiting = [item["index"] for item in applier.results if item.get("pending")]
+            if waiting and all(
+                item.get("status") == "done" or item.get("pending") for item in applier.results
+            ):
+                await self._incomplete(row, token, row.configuration_id, applier, waiting)
+                return 1
         async with self.factory() as db:
             if not await self._settle(db, row.plan_id, token, status="interrupted"):
                 return 0
@@ -2146,37 +2369,6 @@ _PERMISSION_LINES = {
     "rich_document": "Publishes a document run by one of your agents.",
     "duckdb_rows": "Stores its settings in its data.",
 }
-
-
-def _failure_text(exc: Exception) -> tuple[str, str]:
-    """The code and message of a failed apply that people read.
-
-    Rich diagnostics and user-defined path segments can quote private data.
-    """
-    from cognis.models.deliverable import RichPayloadValidationError
-
-    if isinstance(exc, PackageFailure | PackageError):
-        return exc.code, exc.message[:500]
-    if isinstance(exc, RichPayloadValidationError):
-        messages = {
-            "rich_binding_failed": "could not evaluate a data binding",
-            "rich_options_failed": "could not load the choices for a parameter",
-            "rich_source_unavailable": "cannot access a data source",
-            "rich_media_not_accessible": "cannot access a media file",
-            "invalid_rich_action_target": "refers to an unavailable action workflow",
-        }
-        code = exc.reason if exc.reason in messages else "invalid_rich_document"
-        message = messages.get(code, "failed validation")
-        # Keep only structural locations, never arbitrary keys or evaluator text.
-        match = re.match(
-            r"\$(?:\.(?:pages|blocks|items|children|columns|params|data_sources|actions|"
-            r"metadata|viewer_identity|icon|media|ref|layout|title|type|query|rows)\b"
-            r"|\[[0-9]{1,5}\])*",
-            exc.path[:160],
-        )
-        where = f" at {match[0]}" if match and match[0] != "$" else ""
-        return code, f"The app's document {message}{where}."
-    return "unexpected_error", "Something went wrong while saving the changes."
 
 
 def _permissions(manifest: Any) -> list[str]:

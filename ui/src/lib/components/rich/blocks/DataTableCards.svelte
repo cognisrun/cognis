@@ -2,6 +2,7 @@
   // The picture-card and list-row presentations of a data_table. DataTableBlock owns the rows,
   // paging, pending state and number formats; this only lays one page of them out.
   import Button from '../../ui/Button.svelte';
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import ImageIcon from 'lucide-svelte/icons/image';
   import Circle from 'lucide-svelte/icons/circle';
   import CircleCheck from 'lucide-svelte/icons/circle-check';
@@ -178,7 +179,7 @@
               {#each more.prose as { column } (column.key)}
                 <p class="prose">
                   {#if column.link}<DataTableCell {column} value={item.row[column.key]} {formats} {numberFormat} {openImage} linkValue={linkOf(item.row, column)} />
-                  {:else}{#each linkParts(text(item.row, column)) as part}{#if part.href}<a href={part.href} target="_blank" rel="noopener noreferrer">{part.text}</a>{:else}{part.text}{/if}{/each}{/if}
+                  {:else}{#each linkParts(text(item.row, column)) as part}{#if part.href}<a href={part.href} target="_blank" rel="noopener noreferrer">{part.text}<ExternalLinkMark href={part.href} /></a>{:else}{part.text}{/if}{/each}{/if}
                 </p>
               {/each}
               {@render state(item)}
@@ -245,12 +246,9 @@
   .row-state.failed { color: var(--rich-tone-danger-fg); }
   .actions { display: flex; flex-wrap: wrap; gap: var(--rich-space-2); }
   .actions :global(.row-actions) { flex-wrap: wrap; gap: var(--rich-space-2); }
-  .actions :global(.row-action-submit:not(.row-action-icon)) { min-height: 2.5rem; padding: 0 var(--rich-space-4); border-radius: var(--rich-radius-md); white-space: nowrap; }
-  /* In an opened row every action is a bordered button, the first (the one that finishes the item) filled. */
+  .actions :global(.row-action-submit:not(.row-action-icon)) { min-height: 2.5rem; padding: 0 var(--rich-space-4); white-space: nowrap; }
+  /* In an opened row every action is a button; the shared Button owns how it looks. */
   .row-more .actions { gap: var(--rich-space-2); }
-  .row-more .actions :global(.row-action-submit:not(.row-action-icon)) {
-    background: var(--rich-accent); color: rgb(var(--color-on-accent, 255 255 255)); font-weight: var(--rich-fw-semibold); text-decoration: none;
-  }
   .row-more .actions :global(.row-action-menu summary:not(.row-action-icon)) {
     display: inline-flex; align-items: center; min-height: 2.5rem; padding: 0 var(--rich-space-4); border-radius: var(--rich-radius-md);
     background: var(--rich-surface-raised); box-shadow: inset 0 0 0 1px var(--rich-line); color: var(--rich-text); font-weight: var(--rich-fw-semibold); cursor: pointer; list-style: none;

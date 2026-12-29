@@ -1,0 +1,74 @@
+WITH settings AS (
+  SELECT coalesce(max(value) FILTER (WHERE key = 'sources'), '[]') AS sources,
+         TRY_CAST(max(value) FILTER (WHERE key = 'hours') AS JSON) AS hours,
+         coalesce(max(value) FILTER (WHERE key = 'timezone'), 'UTC') AS zone,
+         max(value) FILTER (WHERE key = 'request') AS request
+  FROM w.meta
+),
+src AS (
+  SELECT s->>'id' AS id, s->>'label' AS label, s->>'system' AS system,
+         s->'collect'->>'kind' AS kind, s->'collect'->>'ref' AS ref,
+         s->'collect'->>'transform' AS transform,
+         coalesce(s->>'key_prefix', (s->>'system') || ':') AS key_prefix,
+         s->>'key_rule' AS key_rule,
+         coalesce(TRY_CAST(s->>'delta_minutes' AS INTEGER), 30) AS delta,
+         coalesce(TRY_CAST(s->>'cleanup' AS BOOLEAN), false) AS cleanup,
+         CAST(coalesce(s->'kinds', '[]') AS VARCHAR) AS kinds
+  FROM (SELECT unnest(from_json(settings.sources, '["json"]')) AS s FROM settings)
+),
+eff AS (
+  SELECT CASE WHEN $mode = 'full' THEN 'full'
+              WHEN j IS NOT NULL THEN coalesce(j->>'mode', 'full') ELSE 'delta' END AS mode,
+         CASE WHEN $mode <> 'full' THEN request END AS request,
+         CASE WHEN $mode <> 'full' THEN j->>'source' END AS only,
+         CASE WHEN $mode <> 'full' THEN j->>'key' END AS item_key,
+         CASE WHEN $mode <> 'full' AND (j->>'mode') = 'seed' THEN j->>'sweep_id' END AS seed_sweep
+  FROM (SELECT request, TRY_CAST(request AS JSON) AS j FROM settings)
+),
+tried AS (
+  SELECT src.id,
+         max(sw.started_at) AS tried_at,
+         max(sw.started_at) FILTER (WHERE list_contains(from_json(coalesce(sw.coverage, '[]'), '["varchar"]'), src.id)) AS ok_at
+  -- A one-item refresh reads one key and a seed reads an export, not the source:
+  -- neither makes the source due later nor moves its since cursor.
+  FROM src LEFT JOIN w.sweeps sw ON list_contains(from_json(sw.sources, '["varchar"]'), src.id)
+                                 AND sw.item_key IS NULL AND sw.mode <> 'seed'
+  GROUP BY src.id
+),
+hours AS (
+  -- Working hours in the setup's time zone; a delta collects nothing outside them.
+  SELECT coalesce(list_contains(from_json(hours->'days', '["integer"]'), isodow(t))
+                  AND strftime(t, '%H:%M') >= (hours->>'start') AND strftime(t, '%H:%M') < (hours->>'end'), false) AS open
+  FROM (SELECT hours, timezone(zone, now()) AS t FROM settings)
+),
+due AS (
+  SELECT src.*, tried.ok_at AS since
+  FROM src JOIN tried USING (id) JOIN eff ON true JOIN hours ON true
+  WHERE src.kind IN ('program', 'feed', 'skill')
+    AND CASE eff.mode
+      WHEN 'full' THEN eff.only IS NULL OR src.id = eff.only
+      WHEN 'item' THEN eff.only IS NULL OR src.id = eff.only
+      WHEN 'seed' THEN false
+      -- A minute of slack keeps a source due on the cron tick that ends its cadence.
+      -- Skill sources need the agent: at most every 30 minutes, and only when their
+      -- cadence asks for 30 minutes or less.
+      ELSE hours.open AND CASE WHEN src.kind = 'skill'
+        THEN src.delta <= 30 AND coalesce(tried.tried_at <= now() - INTERVAL 29 MINUTE, true)
+        ELSE coalesce(tried.tried_at <= now() - (src.delta - 1) * INTERVAL 1 MINUTE, true) END
+    END
+)
+SELECT
+  (SELECT count(*) FROM due) + CASE WHEN eff.seed_sweep IS NOT NULL THEN 1 ELSE 0 END AS due,
+  eff.mode AS mode,
+  eff.request AS request,
+  eff.item_key AS key,
+  coalesce(eff.seed_sweep, 'sw_' || replace(CAST(uuid() AS VARCHAR), '-', '')) AS sweep_id,
+  -- A seed reads the sources it staged rows for.
+  CASE WHEN eff.seed_sweep IS NOT NULL
+       THEN CAST(to_json(coalesce((SELECT list(DISTINCT source ORDER BY source) FROM w.staged WHERE sweep_id = eff.seed_sweep), [])) AS VARCHAR)
+       ELSE CAST(to_json(coalesce((SELECT list(id ORDER BY id) FROM due), [])) AS VARCHAR) END AS sources,
+  CAST(to_json(coalesce((SELECT list({'id': id, 'ref': ref, 'system': system, 'transform': transform, 'since': CAST(since AS VARCHAR)} ORDER BY id) FROM due WHERE kind = 'program'), [])) AS VARCHAR) AS programs,
+  CAST(to_json(coalesce((SELECT list({'id': id, 'ref': ref, 'system': system} ORDER BY id) FROM due WHERE kind = 'feed'), [])) AS VARCHAR) AS feeds,
+  CAST(to_json(coalesce((SELECT list({'id': id, 'label': label, 'skill': ref, 'system': system, 'key_prefix': key_prefix, 'key_rule': key_rule, 'kinds': kinds, 'cleanup': cleanup AND eff.mode = 'full', 'since': CAST(since AS VARCHAR)} ORDER BY id) FROM due WHERE kind = 'skill'), [])) AS VARCHAR) AS skills,
+  (SELECT count(*) FROM due WHERE kind = 'skill') AS skill_count
+FROM eff

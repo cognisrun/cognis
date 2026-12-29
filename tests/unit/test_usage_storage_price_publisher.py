@@ -268,6 +268,39 @@ def test_context_and_cache_rates_preserve_rules_and_unknown_tiers() -> None:
     assert unsupported is None
 
 
+def test_gpt_62_cyber_publishes_context_tiers_without_flat_cache_write_rates() -> None:
+    info = ModelInfo(
+        model_id="gpt-6.2-cyber",
+        **resolve_model_metadata(
+            "gpt-6.2-cyber",
+            preset="openai",
+            remote={"tier": "standard"},
+        ),
+    )
+    _, definition = metadata_price(
+        provider_id="openai",
+        model=info.model_id,
+        info=info,
+        config={},
+        now=datetime.now(UTC),
+    )
+
+    assert definition is not None
+    assert any(
+        rate.dimension == "input" and rate.input_threshold == 272001 and rate.per_million == 80
+        for rate in definition.rates
+    )
+    assert any(
+        rate.dimension == "cache_read" and rate.input_threshold == 272001 and rate.per_million == 4
+        for rate in definition.rates
+    )
+    assert any(
+        rate.dimension == "output" and rate.input_threshold == 272001 and rate.per_million == 300
+        for rate in definition.rates
+    )
+    assert not any(rate.dimension.startswith("cache_write") for rate in definition.rates)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "tier", [None, "auto", "unknown", "default", "standard", "priority", "flex"]

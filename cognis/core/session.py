@@ -528,8 +528,6 @@ class SessionManager:
                 raise RuntimeError("Active conversation session changed")
             previous_data = dict(row.context_data or {})
             project_paths = await _project_source_paths(db_session, row.project_id)
-        if not agent.capabilities.guardrails_enabled:
-            raise ValueError("Yolo requires the Intaris guardrails backend")
         intaris_id = session.intaris_session_id or session.session_id
         remote = await self.providers.guardrails.get_session(
             intaris_id,
@@ -2243,10 +2241,13 @@ class SessionManager:
                     delegation_task=current_session.delegation_task,
                     delegation_metadata=dict(current_session.delegation_metadata),
                     mnemory_session_id=None,
+                    # A renewal continues the chat like a compaction: work
+                    # started before it still belongs to the chat. Only a
+                    # reset starts a new activity scope.
                     activity_scope_id=(
-                        current_session.activity_scope_id
-                        if transition is SessionTransition.COMPACT
-                        else None
+                        None
+                        if transition is SessionTransition.RESET
+                        else current_session.activity_scope_id
                     ),
                 )
                 if transition is SessionTransition.COMPACT:

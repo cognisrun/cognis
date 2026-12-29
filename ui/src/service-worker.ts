@@ -14,21 +14,25 @@
 //     would break JSON-consuming code paths).
 //   - WebSocket upgrades and /api/* POST/PUT/PATCH/DELETE requests pass
 //     through unchanged.
-//   - Navigation requests fall back to the precached app shell so the SPA
-//     still boots offline.
+//   - Navigation requests are answered from the precached app shell first,
+//     so launch and offline boot need no network (signed /s/ links excepted).
 //
 // Update UX:
-//   - New SW versions activate themselves and notify clients. The page is the
-//     single reload owner so activation cannot race a service-worker-driven
-//     navigation against a page-side reload.
+//   - A new SW version installs (precaches) and then WAITS. The old worker keeps
+//     serving the running build's precache, so lazy chunks of an open page keep
+//     loading. The page decides when to apply the update (stores/pwa.ts) and
+//     sends SKIP_WAITING at a natural boundary; with no open window the
+//     browser activates the waiting worker on the next launch.
 //   - `clients.claim()` is called on activate so the newly-activated SW takes
 //     control of already-open tabs immediately.
 //   - When this is an update over a previous Cognis app-shell cache, controlled
-//     windows are notified so they cross to the new JS runtime.
+//     windows are notified; they mark the update pending and reload only at a
+//     boundary, never immediately.
 
 import { build, files, prerendered, version } from '$service-worker';
 import { PushObservationRegistry } from '$lib/push-observation';
 import { MediaScopes } from '$lib/offline/media-scope';
+import { putShare } from '$lib/share-inbox';
 const mediaScopes = new MediaScopes();
 
 const sw = self as unknown as ServiceWorkerGlobalScope;
@@ -156,7 +160,6 @@ sw.addEventListener('install', (event) => {
     (async () => {
       const cache = await caches.open(PRECACHE);
       await populatePrecache(cache);
-      await sw.skipWaiting();
     })()
   );
 });
@@ -174,19 +177,25 @@ sw.addEventListener('activate', (event) => {
           && !n.startsWith('cognis-media-')
         ));
       const isUpdate = staleCognisCaches.length > 0;
+      // Keep the precache of the build being replaced: windows that have not reloaded yet still
+      // run it and load its lazy chunks through this worker (immutableAssetFirst). The next
+      // update drops it.
+      const previousPrecache = staleCognisCaches.filter((n) => n.startsWith('cognis-precache-')).at(-1);
 
       await sw.clients.claim();
 
       if (isUpdate) {
-        await reloadControlledWindowClients();
+        await notifyControlledWindowClients();
       }
 
-      await Promise.all(staleCognisCaches.map((n) => caches.delete(n)));
+      await Promise.all(
+        staleCognisCaches.filter((n) => n !== previousPrecache).map((n) => caches.delete(n)),
+      );
     })()
   );
 });
 
-async function reloadControlledWindowClients(): Promise<void> {
+async function notifyControlledWindowClients(): Promise<void> {
   const clients = await sw.clients.matchAll({ type: 'window', includeUncontrolled: true });
   await Promise.all(
     clients.map(async (client) => {
@@ -194,7 +203,8 @@ async function reloadControlledWindowClients(): Promise<void> {
       try {
         const url = new URL(windowClient.url);
         if (url.origin !== sw.location.origin) return;
-        windowClient.postMessage({ type: 'COGNIS_SW_UPDATED', version });
+        // Pages of older builds reload at once on COGNIS_SW_UPDATED; they ignore this name.
+        windowClient.postMessage({ type: 'COGNIS_SW_ACTIVATED', version });
       } catch {
         // The client may close during activation. Other clients should still
         // update, and a future navigation will use this SW.
@@ -649,9 +659,10 @@ sw.addEventListener('notificationclick', (event) => {
         const windowClient = client as WindowClient;
         try {
           if (new URL(windowClient.url).origin !== sw.location.origin) continue;
+          // The page opens the target through its router. Navigating the client here would reload the document
+          // it is already navigating, in the middle of its own start.
           windowClient.postMessage({ type: 'OPEN_NOTIFICATION_TARGET', url: resolvedTarget });
-          const navigated = await windowClient.navigate(resolvedTarget);
-          await (navigated ?? windowClient).focus();
+          await windowClient.focus();
           return;
         } catch {
           // Try the next window client.
@@ -704,8 +715,9 @@ function isImmutableAsset(url: URL): boolean {
 
 async function runtimeCacheFirst(request: Request): Promise<Response> {
   try {
-    const cache = await openCacheWithTimeout(RUNTIME);
-    const cached = await matchCacheWithTimeout(cache, request);
+    // Every Cognis cache, so a window still running the previous build gets its chunks from that
+    // build's retained precache after the server stopped serving them.
+    const cached = await withTimeout(caches.match(request), CACHE_OPERATION_TIMEOUT_MS, 'Cache match');
     if (cached) return cached;
   } catch {
     // Treat a wedged CacheStorage as a miss.
@@ -853,10 +865,38 @@ async function mediaCacheFirst(request: Request, url: URL, clientId: string): Pr
   return response;
 }
 
+const SERVER_OWNED_PREFIXES = ['/api/', '/v1/', '/.well-known/', '/s/'];
+
+/** The precached page for this path, else the generic app shell. */
+async function cachedShell(url: URL): Promise<Response | undefined> {
+  const cache = await openCacheWithTimeout(PRECACHE);
+  const path = url.pathname.length > 1 ? url.pathname.replace(/\/$/, '') : url.pathname;
+  return (PRECACHE_URL_SET.has(path) ? await matchCacheWithTimeout(cache, path) : undefined)
+    ?? (await matchCacheWithTimeout(cache, '/index.html'))
+    ?? (await matchCacheWithTimeout(cache, '/'));
+}
+
+async function receiveShare(request: Request): Promise<Response> {
+  let stored = true;
+  try {
+    await putShare(await request.formData());
+  } catch (error) {
+    stored = false;
+    console.warn('[sw] shared content could not be kept', error instanceof Error ? error.name : 'unknown');
+  }
+  return Response.redirect(stored ? '/share' : '/share?error=1', 303);
+}
+
 sw.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (isCacheableMediaRequest(event.request, url)) {
     event.respondWith(mediaCacheFirst(event.request, url, event.clientId));
+    return;
+  }
+  // The manifest's share_target posts here: keep what was shared on this device and let /share
+  // ask which app takes it. Only this exact POST is handled; every other request is unchanged.
+  if (event.request.method === 'POST' && url.origin === sw.location.origin && url.pathname === '/share') {
+    event.respondWith(receiveShare(event.request));
     return;
   }
   if (isPassthrough(event.request, url)) return;
@@ -879,27 +919,29 @@ sw.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Navigation requests (SPA): try network first; fall back to precached
-  // shell so the app still boots offline. Non-navigation requests fall
-  // through untouched.
+  // Navigation requests (SPA): the app shell of this worker's version comes
+  // from the precache, so a launch (also a cold start after the system
+  // discarded the installed app) needs no network round trip before it
+  // paints, and the HTML always matches the cached chunks. Signed share links
+  // (/s/...) are resolved by the server and stay network-first. Without a
+  // cached shell, the network answers. Non-navigation requests fall through
+  // untouched.
   if (event.request.mode === 'navigate') {
+    // Paths the server answers itself (cognis/ui_assets.py _API_PREFIXES and signed /s/ links) never get the shell.
+    const serverOwned = SERVER_OWNED_PREFIXES.some((prefix) => url.pathname === prefix.replace(/\/$/, '') || url.pathname.startsWith(prefix));
     event.respondWith(
       (async () => {
+        if (!serverOwned) {
+          const shell = await cachedShell(url).catch(() => undefined);
+          if (shell) return shell;
+        }
         try {
           return await withTimeout(fetch(event.request), NAVIGATION_FETCH_TIMEOUT_MS, 'Navigation fetch');
         } catch {
-          try {
-            const cache = await openCacheWithTimeout(PRECACHE);
-            const shell =
-              (await matchCacheWithTimeout(cache, '/index.html')) ??
-              (await matchCacheWithTimeout(cache, '/')) ??
-              (await withTimeout(caches.match('/index.html'), CACHE_OPERATION_TIMEOUT_MS, 'Global shell cache match'));
-            if (shell) return shell;
-          } catch {
-            // If CacheStorage itself is wedged, do not keep the navigation
-            // request pending; return an explicit offline response.
-          }
-          return new Response('Offline', { status: 503 });
+          // If CacheStorage itself is wedged, do not keep the navigation
+          // request pending; return an explicit offline response.
+          if (serverOwned) return new Response('Offline', { status: 503 });
+          return (await cachedShell(url).catch(() => undefined)) ?? new Response('Offline', { status: 503 });
         }
       })()
     );

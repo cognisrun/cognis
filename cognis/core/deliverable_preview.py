@@ -17,7 +17,7 @@ from cognis.rendering.deliverables import (
 from cognis.rendering.render_worker import RenderWorkerError, run_render_worker
 from cognis.rendering.rich_visuals import MediaReference, MediaResolver, ResolvedMedia
 
-PREVIEW_POLICY = "rich-preview-v7-first4-1280x1800-6MiB"
+PREVIEW_POLICY = "rich-preview-v10-first4-1280x1800-6MiB"
 PREVIEW_MAX_PAGES = 4
 PREVIEW_MAX_WIDTH = 1280
 PREVIEW_MAX_HEIGHT = 1800
@@ -74,6 +74,54 @@ async def embedded_media_resolver(
     return resolve
 
 
+async def live_rich_payload(
+    row: Any,
+    *,
+    session_factory: Any,
+    params: dict[str, Any] | None = None,
+    viewer_email: str | None = None,
+    embedded: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """The Rich payload as a reader sees it now.
+
+    A live document (one with ``data_sources``) evaluates its bindings at read time,
+    as its viewer does; the rows stored with a revision are a snapshot of its last
+    write. The PDF, page previews and text forms read this.
+    The caller has authorized the row and closed its database session.
+    """
+    payload: dict[str, Any] | None = row.rich_payload
+    if payload is None or not payload.get("data_sources"):
+        return payload
+    from cognis.core.rich_data import (
+        DOCUMENT_EVALUATION_TIMEOUT_SECONDS,
+        data_service,
+        evaluated_payload,
+    )
+
+    evaluation = await data_service(session_factory).evaluate(
+        row,
+        params or {},
+        timeout=DOCUMENT_EVALUATION_TIMEOUT_SECONDS,
+        viewer_email=viewer_email,
+    )
+    if embedded is not None:
+        embedded.extend(source.artifact_id for source in evaluation.source_vector.values())
+    return evaluated_payload(payload, evaluation)
+
+
+async def current_text(row: Any, *, session_factory: Any, viewer_email: str | None = None) -> str:
+    """A deliverable's text as a reader sees it now (see ``live_rich_payload``)."""
+    if row.format != "rich" or not (row.rich_payload or {}).get("data_sources"):
+        content: str = row.content
+        return content
+    from cognis.core.deliverable_authoring import rich_document_text
+
+    payload = await live_rich_payload(
+        row, session_factory=session_factory, viewer_email=viewer_email
+    )
+    return rich_document_text(payload or {}, title=row.title)
+
+
 async def prepare_deliverable_html(
     row: Any,
     *,
@@ -92,19 +140,11 @@ async def prepare_deliverable_html(
     serving it to a reader can count them once the export succeeded.
     """
     if (row.rich_payload or {}).get("data_sources"):
-        from cognis.core.rich_data import (
-            DOCUMENT_EVALUATION_TIMEOUT_SECONDS,
-            data_service,
-            evaluated_payload,
+        payload = await live_rich_payload(
+            row, session_factory=session_factory, params=params, embedded=embedded
         )
-
-        evaluation = await data_service(session_factory).evaluate(
-            row, params or {}, timeout=DOCUMENT_EVALUATION_TIMEOUT_SECONDS
-        )
-        if embedded is not None:
-            embedded.extend(source.artifact_id for source in evaluation.source_vector.values())
         row = copy.copy(row)
-        row.rich_payload = evaluated_payload(row.rich_payload, evaluation)
+        row.rich_payload = payload
     resolver = await embedded_media_resolver(
         row,
         artifact_store=artifact_store,

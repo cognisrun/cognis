@@ -25,5 +25,7 @@ export default defineConfig({
   ],
   projects: [
     { name: 'chromium-1440', use: { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 900 } } },
+    // Safari's engine, for the captures and the iOS scroll rules the work result box relies on.
+    { name: 'webkit', use: { ...devices['Desktop Safari'], viewport: { width: 1440, height: 900 } } },
   ],
 });

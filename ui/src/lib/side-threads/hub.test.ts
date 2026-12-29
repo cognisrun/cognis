@@ -1,4 +1,6 @@
+import { get } from 'svelte/store';
 import { describe, expect, it, vi } from 'vitest';
+import { miniChatRequest } from '$lib/chat/mini-chat';
 import { SideThreadHub } from './hub.svelte';
 import { SideThreadStore } from './store.svelte';
 import type { SideThread } from './types';
@@ -58,16 +60,13 @@ describe('SideThreadHub', () => {
       quote: 'quote',
     });
     expect(createSideThread).toHaveBeenCalledWith('c1', expect.objectContaining({ kind: 'explain', quote: 'quote' }));
-    expect(store.openPanelId).toBe('e1');
+    expect(get(miniChatRequest)).toMatchObject({ sideThreadId: 'e1' });
   });
 
-  it('opens a /btw card through the store, and does nothing for a normal message before the store has loaded', async () => {
-    const { hub, store } = setup();
-    hub.noteNormalMessageSent();
+  it('opens a /btw question through the store once it has loaded', async () => {
+    const { hub } = setup();
     hub.bind('c1', true);
     await hub.startBtw(thread());
-    expect(store.isCardOpen('t1')).toBe(true);
-    hub.noteNormalMessageSent();
-    expect(store.isCardOpen('t1')).toBe(false);
+    expect(get(miniChatRequest)).toMatchObject({ conversationId: 'c1', sideThreadId: 't1' });
   });
 });

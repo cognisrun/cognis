@@ -39,6 +39,12 @@ from cognis.core.executor_recovery import (
     clear_executor_recovery,
 )
 from cognis.core.mcp_oauth import MCPOAuthError, oauth_required_mcp_status
+from cognis.core.mcp_values import (
+    ExecutorMCPRuntime,
+    resolve_mcp_server_values,
+    value_failure_status,
+    value_failure_warning,
+)
 from cognis.core.program_config import (
     PROGRAM_RUNTIME_TOOL_NAMES,
     program_runtime_executor_enabled,
@@ -54,9 +60,11 @@ from cognis.core.runtime import (
     environment_from_metadata,
 )
 from cognis.core.turn_timing import turn_stage
+from cognis.core.value_references import ValueReferenceResolver
 from cognis.logging import get_logger
 from cognis.mcp_runtime import disambiguate_mcp_tool_name_collisions
 from cognis.models.agent import AgentDefinition
+from cognis.models.credential import CredentialAccessError
 from cognis.models.skill import ResolvedSkillSet
 from cognis.models.tool import (
     MCP_SERVER_IDS_KEY,
@@ -77,6 +85,7 @@ from cognis.runtime_context import (
     current_workspace_root,
 )
 from cognis.tools.builtin.agent_management import agent_management_tools
+from cognis.tools.builtin.app_keymap import app_keymap_tools, build_app_keymap_tool_handlers
 from cognis.tools.builtin.artifact_tools import artifact_tools
 from cognis.tools.builtin.channels import (
     build_channel_tool_handlers,
@@ -86,6 +95,7 @@ from cognis.tools.builtin.conversations import (
     build_conversation_tool_handlers,
     conversation_tools,
 )
+from cognis.tools.builtin.credential_management import CHANGE_CREDENTIAL, credential_tools
 from cognis.tools.builtin.dashboard_dock import (
     build_dashboard_dock_tool_handlers,
     dashboard_dock_tools,
@@ -135,6 +145,7 @@ logger = get_logger(__name__)
 
 
 MCP_TOOL_SOURCE_TYPES = frozenset({"local_mcp", "intaris_mcp"})
+
 LEGACY_DISABLED_CATEGORY_IGNORES = frozenset({"mcp"})
 
 
@@ -1006,7 +1017,7 @@ def static_tool_definitions(*, knowledgebase_enabled: bool = False) -> list[Tool
 
     # Schemas are portable. Remote executors can provide their handlers even
     # when this controller does not have the local executor distribution.
-    all_web = web_tool_definitions(["direct", "tavily", "brave"], default_backend="direct")
+    all_web = web_tool_definitions(["direct"], ["direct", "tavily"])
     from cognis.tools.builtin.schedule import schedule_tools
     from cognis.tools.builtin.speech import speech_tools
     from cognis.tools.builtin.workflow import (
@@ -1024,11 +1035,15 @@ def static_tool_definitions(*, knowledgebase_enabled: bool = False) -> list[Tool
         PACKAGE_UNINSTALL_TOOL,
         PACKAGE_UPDATE_TOOL,
         QUERY_USAGE_TOOL,
+        WORK_RESUME_TOOL,
+        WORK_START_TOOL,
     )
     from cognis.tools.executor.definitions import OFFICE_EXECUTOR_TOOLS
 
     return [
         QUERY_USAGE_TOOL,
+        WORK_RESUME_TOOL,
+        WORK_START_TOOL,
         PACKAGE_LIST_TOOL,
         PACKAGE_GET_TOOL,
         PACKAGE_PLAN_TOOL,
@@ -1051,10 +1066,12 @@ def static_tool_definitions(*, knowledgebase_enabled: bool = False) -> list[Tool
         *agent_management_tools(),
         *mcp_management_tools(),
         *system_management_tools(),
+        *credential_tools(),
         *conversation_tools(),
         *project_tools(),
         *dashboard_dock_tools(),
         *dashboard_notices_tools(),
+        *app_keymap_tools(),
         *channel_tools(),
         *(knowledgebase_tools() if knowledgebase_enabled else []),
         *task_continuation_tools(),
@@ -1395,6 +1412,7 @@ def _build_handler_map(
     event_bus: Any | None = None,
     user_preferences_service: Any | None = None,
     llm: Any | None = None,
+    dock_open_items_service: Any | None = None,
 ) -> dict[str, Any]:
     """Build a combined handler map for all tool sources."""
     handlers: dict[str, Any] = {}
@@ -1439,14 +1457,20 @@ def _build_handler_map(
         build_task_continuation_tool_handlers(session_factory, artifact_store=artifact_store)
     )
     handlers.update(build_datetime_tool_handlers())
-    if user_preferences_service is not None:
+    if user_preferences_service is not None and dock_open_items_service is not None:
         handlers.update(
-            build_dashboard_dock_tool_handlers(user_preferences_service, usage_access_context)
+            build_dashboard_dock_tool_handlers(
+                user_preferences_service, dock_open_items_service, usage_access_context
+            )
         )
+    if user_preferences_service is not None:
         handlers.update(
             build_dashboard_notices_tool_handlers(
                 user_preferences_service, session_factory, usage_access_context
             )
+        )
+        handlers.update(
+            build_app_keymap_tool_handlers(user_preferences_service, usage_access_context)
         )
     if is_executor_type_available("in_process"):
         try:
@@ -2076,12 +2100,8 @@ def build_step_runtime_factory(
             from cognis.tools.executor.web.definitions import web_tool_definitions
 
             dynamic_web_tools = web_tool_definitions(
-                web_config["web_available_backends"],
-                default_backend=web_config.get("web_backend"),
-                available_search_backends=web_config.get("web_available_search_backends"),
-                available_fetch_backends=web_config.get("web_available_fetch_backends"),
-                default_search_backend=web_config.get("web_search_backend"),
-                default_fetch_backend=web_config.get("web_fetch_backend"),
+                web_config.get("web_search_backends", ["direct"]),
+                web_config.get("web_fetch_backends", ["direct"]),
             )
             allowed_web_tool_names = {
                 tool.name
@@ -2236,7 +2256,7 @@ def build_step_runtime_factory(
         mcp_servers: list[MCPServerConfig] = []
         if resolved_type == "in_process":
             mcp_diagnostics: dict[str, Any] = {}
-            mcp_servers = await _resolve_executor_mcp_servers(
+            mcp_runtime = await _resolve_executor_mcp_servers(
                 executor_config,
                 session_factory,
                 providers=providers,
@@ -2249,6 +2269,7 @@ def build_step_runtime_factory(
                 delivery_mode="default" if task_id else "silent",
                 diagnostics=mcp_diagnostics,
             )
+            mcp_servers = mcp_runtime.servers
             if mcp_diagnostics:
                 runtime_metadata["mcp_servers"] = list(mcp_diagnostics.get("mcp_servers") or [])
                 runtime_metadata["warnings"] = list(mcp_diagnostics.get("warnings") or [])
@@ -2267,6 +2288,10 @@ def build_step_runtime_factory(
                 if getattr(access_context, "control_surface", None) == "task_control"
                 else await providers.secrets.resolve_for_execution(tool_agent, secret_owner_email)
             )
+            if mcp_servers:
+                # The server owner's values, not the agent's ``allowed_secrets``: the same rule as
+                # on a WebSocket executor.
+                secrets = {**secrets, **mcp_runtime.secrets}
             handler_map = _build_handler_map(
                 session_factory,
                 getattr(providers.executor, "status_provider", None),
@@ -2285,6 +2310,7 @@ def build_step_runtime_factory(
                 event_bus=event_bus,
                 user_preferences_service=getattr(providers, "user_preferences", None),
                 llm=getattr(providers, "llm", None),
+                dock_open_items_service=getattr(providers, "dock_open_items", None),
             )
             handle = await providers.executor.spawn(
                 ExecutorConfig(
@@ -2302,6 +2328,9 @@ def build_step_runtime_factory(
                 )
             )
             connection = await providers.executor.get_executor(handle)
+            mcp_runtime.record_uses(
+                providers, [str(server.server_id) for server in mcp_servers if server.server_id]
+            )
             program_policy = ProgramPolicyResolver(
                 session_factory,
                 executor_config.get("executor_owner_email", user_email),
@@ -2469,6 +2498,7 @@ def build_step_runtime_factory(
                             event_bus=event_bus,
                             user_preferences_service=getattr(providers, "user_preferences", None),
                             llm=getattr(providers, "llm", None),
+                            dock_open_items_service=getattr(providers, "dock_open_items", None),
                         )
                     )
                     with turn_stage("runtime.registry_build"):
@@ -2742,13 +2772,27 @@ async def _resolve_web_config(
 ) -> dict[str, Any]:
     """Resolve web backend configuration from settings and secrets.
 
-    Search and fetch are now selected independently. The legacy single
-    ``web.backend`` setting is honoured as a fallback for executors that
-    have not yet been migrated.
+    ``web_search_backends`` / ``web_fetch_backends`` carry the active backends
+    in priority order. The single-backend keys (``web_backend``,
+    ``web_search_backend``, ``web_fetch_backend``) repeat the first item for
+    executors that predate the ordered lists.
     """
-    legacy_backend = "direct"
-    search_backend = "direct"
-    fetch_backend = "direct"
+    from cognis.core.web_management import (
+        WEB_BROWSER_KNOB_KEYS,
+        active_web_backends,
+        configured_web_backend_order,
+        web_browser_knobs,
+        web_knob_metadata_key,
+    )
+    from cognis.settings_schema import (
+        DEFAULT_SETTINGS,
+        DEFAULT_WEB_FETCH_BACKENDS,
+        DEFAULT_WEB_SEARCH_BACKENDS,
+    )
+
+    search_order = list(DEFAULT_WEB_SEARCH_BACKENDS)
+    fetch_order = list(DEFAULT_WEB_FETCH_BACKENDS)
+    browser_search_enabled = True
     fetch_fallback_browser = True
     searxng_url = ""
     searxng_engines = ""
@@ -2763,6 +2807,10 @@ async def _resolve_web_config(
     browser_fetch_wait_until = "domcontentloaded"
     browser_fetch_network_idle = 3
     browser_fetch_headed_fallback = True
+    # Browser-search and budget knobs, passed to the executor as stored.
+    web_knobs: dict[str, Any] = {
+        web_knob_metadata_key(key): DEFAULT_SETTINGS[key][1] for key in WEB_BROWSER_KNOB_KEYS
+    }
     concurrency: dict[str, Any] = {
         "global_cap": 32,
         "per_host_cap": 4,
@@ -2791,18 +2839,13 @@ async def _resolve_web_config(
             from cognis.store.queries import get_setting_value
 
             async with session_factory() as session:
-                legacy_value = await get_setting_value(session, "web.backend", "direct")
-                if isinstance(legacy_value, str) and legacy_value:
-                    legacy_backend = legacy_value
-                # Split keys win when set; fall back to legacy single axis.
-                search_value = await get_setting_value(
-                    session, "web.search_backend", legacy_backend
+                search_order = await configured_web_backend_order(session, "search")
+                fetch_order = await configured_web_backend_order(session, "fetch")
+                browser_search_value = await get_setting_value(
+                    session, "web.browser_search_enabled", True
                 )
-                if isinstance(search_value, str) and search_value:
-                    search_backend = search_value
-                fetch_value = await get_setting_value(session, "web.fetch_backend", legacy_backend)
-                if isinstance(fetch_value, str) and fetch_value:
-                    fetch_backend = fetch_value
+                if isinstance(browser_search_value, bool):
+                    browser_search_enabled = browser_search_value
                 fallback_value = await get_setting_value(
                     session, "web.fetch_fallback_browser", True
                 )
@@ -2868,6 +2911,10 @@ async def _resolve_web_config(
                 )
                 if isinstance(headed_value, bool):
                     browser_fetch_headed_fallback = headed_value
+                web_knobs = {
+                    web_knob_metadata_key(key): value
+                    for key, value in (await web_browser_knobs(session)).items()
+                }
 
                 async def _read_int(key: str, default: int) -> int:
                     raw = await get_setting_value(session, key, default)
@@ -2932,34 +2979,35 @@ async def _resolve_web_config(
         searxng_categories = ""
         searxng_language = ""
 
-    available_search = ["direct"]
+    # ``browser`` is allowed by configuration here; whether an executor can
+    # run it (an enabled BrowserManager) is decided on the executor, which
+    # skips it and falls back to the next backend.
+    enabled_search = {"direct"}
+    if browser_search_enabled:
+        enabled_search.add("browser")
     if tavily_enabled and web_secrets.get("tavily_api_key"):
-        available_search.append("tavily")
+        enabled_search.add("tavily")
     if brave_enabled and web_secrets.get("brave_api_key"):
-        available_search.append("brave")
+        enabled_search.add("brave")
     if searxng_enabled and searxng_url.strip():
-        available_search.append("searxng")
-
-    available_fetch = ["direct"]
+        enabled_search.add("searxng")
+    enabled_fetch = {"direct", "browser"}
     if tavily_enabled and web_secrets.get("tavily_api_key"):
-        available_fetch.append("tavily")
-    # ``browser`` becomes available iff the executor exposes a BrowserManager,
-    # which we resolve at executor configure time. Add a hint here so the
-    # remote executor knows it's allowed once it has a manager.
-    available_fetch.append("browser")
+        enabled_fetch.add("tavily")
 
-    available_union = sorted({*available_search, *available_fetch})
-    if legacy_backend not in available_union:
-        legacy_backend = "direct"
-    if search_backend not in available_search:
-        search_backend = "direct"
-    if fetch_backend not in available_fetch:
-        fetch_backend = "direct"
+    search_backends = active_web_backends(search_order, enabled_search)
+    fetch_backends = active_web_backends(fetch_order, enabled_fetch)
+    # Executors that predate the ordered lists read only these single keys and
+    # cannot express "no backend"; they keep their old "direct" default then.
+    search_first = search_backends[0] if search_backends else "direct"
+    fetch_first = fetch_backends[0] if fetch_backends else "direct"
 
     return {
-        "web_backend": legacy_backend,
-        "web_search_backend": search_backend,
-        "web_fetch_backend": fetch_backend,
+        "web_search_backends": search_backends,
+        "web_fetch_backends": fetch_backends,
+        "web_backend": search_first,
+        "web_search_backend": search_first,
+        "web_fetch_backend": fetch_first,
         "web_fetch_fallback_browser": fetch_fallback_browser,
         "web_searxng_url": searxng_url,
         "web_searxng_engines": searxng_engines,
@@ -2971,11 +3019,12 @@ async def _resolve_web_config(
         "web_browser_fetch_wait_until": browser_fetch_wait_until,
         "web_browser_fetch_network_idle_after_dom_seconds": browser_fetch_network_idle,
         "web_browser_fetch_headed_fallback_enabled": browser_fetch_headed_fallback,
+        **web_knobs,
         "web_concurrency": concurrency,
         "web_secrets": web_secrets,
-        "web_available_backends": available_union,
-        "web_available_search_backends": available_search,
-        "web_available_fetch_backends": available_fetch,
+        "web_available_backends": sorted({*search_backends, *fetch_backends}),
+        "web_available_search_backends": search_backends,
+        "web_available_fetch_backends": fetch_backends,
     }
 
 
@@ -2992,18 +3041,23 @@ async def _resolve_executor_mcp_servers(
     session_id: str | None = None,
     delivery_mode: str | None = "silent",
     diagnostics: dict[str, Any] | None = None,
-) -> list[MCPServerConfig]:
-    """Resolve MCP servers assigned to an executor via config.mcp_server_ids."""
+) -> ExecutorMCPRuntime:
+    """Resolve MCP servers assigned to an executor via config.mcp_server_ids, with their values."""
     from cognis.store.queries import get_mcp_server, get_setting_value
 
     if not executor_config:
-        return []
+        return ExecutorMCPRuntime()
     config = executor_config.get("config") or {}
     server_ids = config.get(MCP_SERVER_IDS_KEY, [])
     if not isinstance(server_ids, list) or not server_ids:
-        return []
+        return ExecutorMCPRuntime()
 
-    servers: list[MCPServerConfig] = []
+    runtime = ExecutorMCPRuntime(owner_email=str(executor_config.get("executor_owner_email") or ""))
+    resolver = ValueReferenceResolver(
+        secrets=getattr(providers, "secrets", None),
+        credentials=getattr(providers, "credentials", None),
+    )
+    servers = runtime.servers
     skipped_statuses: list[dict[str, Any]] = []
     warnings: list[str] = []
     async with session_factory() as session:
@@ -3053,15 +3107,38 @@ async def _resolve_executor_mcp_servers(
                     extra={"extra_data": {"server_id": sid, "reason": invalid_reason}},
                 )
                 continue
-            headers = row.headers or {}
-            auth_config = effective_mcp_auth_config(row.auth_config, headers)
+            auth_config = effective_mcp_auth_config(row.auth_config, row.headers)
             if auth_config.type == "credential_bearer":
                 from cognis.core.mcp_credentials import mcp_credential_failure_status
 
                 skipped_statuses.append(
-                    mcp_credential_failure_status(row, "mcp_credential_websocket_required")
+                    mcp_credential_failure_status(
+                        row,
+                        CredentialAccessError(
+                            "mcp_credential_websocket_required",
+                            "Credential bearer auth needs a WebSocket executor.",
+                        ),
+                    )
                 )
                 continue
+            values = await resolve_mcp_server_values(
+                row, executor_owner_email=runtime.owner_email, resolver=resolver
+            )
+            if values.issues:
+                runtime.issues[row.server_id] = list(values.issues)
+                skipped_statuses.append(value_failure_status(row, values.issues))
+                warnings.append(value_failure_warning(row, values.issues))
+                logger.warning(
+                    "Skipping MCP server without its values",
+                    extra={
+                        "extra_data": {
+                            "server_id": sid,
+                            "codes": sorted({issue.code for issue in values.issues}),
+                        }
+                    },
+                )
+                continue
+            headers = values.headers
             oauth_service = None
             if providers is not None:
                 oauth_service = getattr(providers, "mcp_oauth_service", None) or getattr(
@@ -3178,13 +3255,15 @@ async def _resolve_executor_mcp_servers(
                     command=row.command,
                     url=row.url,
                     args=row.args or [],
-                    env=row.env or {},
+                    env=values.env,
                     headers=headers,
                     auth_config=auth_config,
                     timeout_seconds=max(int(row.timeout_seconds or 0), tool_timeout),
                     connect_timeout_seconds=connect_timeout,
                 )
             )
+            runtime.secrets.update(values.secrets)
+            runtime.uses[row.server_id] = [value for _, value in values.references]
     if servers:
         logger.debug(
             "Resolved executor MCP servers",
@@ -3195,7 +3274,7 @@ async def _resolve_executor_mcp_servers(
             diagnostics.setdefault("mcp_servers", []).extend(skipped_statuses)
         if warnings:
             diagnostics.setdefault("warnings", []).extend(warnings)
-    return servers
+    return runtime
 
 
 def _parse_local_mcp_servers(agent: AgentDefinition) -> list[MCPServerConfig]:
@@ -3247,7 +3326,7 @@ async def _merge_remote_runtime_inventory(
         ],
         key=_tool_collision_identity,
     )
-    reserved_controller_names = set(DEFAULT_OFF_BUILTIN_TOOLS)
+    reserved_controller_names = {*DEFAULT_OFF_BUILTIN_TOOLS, CHANGE_CREDENTIAL}
 
     # An executor advertises the skills its owner could see when it was last
     # configured. Only skills in this plan count: a revoked share or deleted
@@ -3264,8 +3343,7 @@ async def _merge_remote_runtime_inventory(
         if tool_def.source.type == "skill" and tool_def.source.skill_id not in planned_skill_ids:
             continue
         if tool_def.source.type == "local_mcp" and tool_def.source.server_id:
-            from cognis.core.mcp_credentials import resolve_mcp_credential
-            from cognis.models.credential import CredentialAccessError
+            from cognis.core.mcp_credentials import authorize_mcp_binding
             from cognis.store.queries import get_mcp_server
 
             sid = tool_def.source.server_id
@@ -3279,7 +3357,7 @@ async def _merge_remote_runtime_inventory(
                         auth = effective_mcp_auth_config(server.auth_config, server.headers)
                         if auth.type == "credential_bearer":
                             try:
-                                await resolve_mcp_credential(
+                                await authorize_mcp_binding(
                                     session_factory=factory,
                                     credentials=getattr(providers, "credentials", None),
                                     owner_email=server.owner_email,

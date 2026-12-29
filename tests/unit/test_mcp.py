@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import importlib
 import json
+import os
 import sys
 from builtins import BaseExceptionGroup, ExceptionGroup
 from pathlib import Path
@@ -1098,3 +1100,21 @@ def test_strip_empty_optionals_unknown_keys_pass_through() -> None:
     assert result["extra"] == "value"
     # "another" is not required and is empty -> stripped
     assert "another" not in result
+
+
+def test_a_closed_stderr_pipe_never_closes_the_file_that_got_its_number() -> None:
+    """The next server's pipe reuses the number, so a second close would break that server."""
+
+    stderr = mcp_module._StderrLogger("probe")
+    number = stderr.fileno()
+    stderr.close()
+    opened: list[int] = []
+    while number not in opened:
+        opened.extend(os.pipe())
+    try:
+        del stderr
+        gc.collect()
+        os.fstat(number)
+    finally:
+        for descriptor in opened:
+            os.close(descriptor)

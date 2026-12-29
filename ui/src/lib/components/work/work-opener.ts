@@ -19,6 +19,11 @@ export function workOpenTarget(openUrl: string): WorkOpenTarget | null {
   return { kind: match[1] === 'tasks' ? 'task' : 'conversation', id: decodeURIComponent(match[2]) };
 }
 
+/** Whether the row's default open goes somewhere other than its full page (a dashboard window or modal). */
+export function opensInWorkspace(openUrl: string): boolean {
+  return !!opener && workOpenTarget(openUrl) !== null;
+}
+
 /** Opens in a dashboard window when one is available; false means follow the route. */
 export function openWorkInWorkspace(openUrl: string): boolean {
   const target = workOpenTarget(openUrl);

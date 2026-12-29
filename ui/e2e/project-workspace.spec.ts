@@ -2,6 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { installTaskCockpitFixture, TASK_ID } from './task-cockpit-fixture';
 import { installLibraryRoutes, libraryCatalog } from './library-fixture';
 import type { PaletteItem } from '../src/lib/palette/model';
+import { newWorkspaceWindow, serializeWorkspaceWindows } from '../src/lib/dashboard/workspace';
 
 // Keep deterministic HTTP fixtures authoritative against production preview builds.
 test.use({
@@ -796,6 +797,133 @@ for (const theme of ['dark', 'light'] as const) {
     expect(browserErrors.get(page)).toEqual([]);
   });
 }
+
+test('a phone inside a project has the project\'s dock in its bar and drawer, and the main dock outside', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await projectFixture(page, true);
+  await page.route('**/api/v1/user-preferences', route => route.fulfill({ json: {
+    display: { theme: 'dark', theme_family: 'classic', language: 'en', dashboard_workspace_windows: true, dock_pins: [] },
+    chat: { show_thinking_blocks: true, group_tool_calls: true, keep_assistant_messages_separate: false, show_internal_tool_calls: false },
+  } }));
+  // Only the project has this app.
+  await page.route('**/api/v1/package-configurations**', route => route.fulfill({ json: new URL(route.request().url()).searchParams.get('project_id') === 'proj_home' ? [{
+    id: 'pc_budget', package_id: 'example.budget', package_version: '1.0.0', title: 'Renovation budget',
+    status: 'active', project_id: 'proj_home', app: { accent: 'green', icon: 'lucide:wallet' }, icon_url: null,
+    entry: null, badge: null, health_status: 'ok',
+  }] : [] }));
+  const drawerKeys = async () => {
+    await page.getByTestId('phone-dock-bar').getByTestId('phone-dock-all').click();
+    const drawer = page.getByTestId('phone-dock-drawer');
+    await expect(drawer).toBeVisible();
+    const keys = await drawer.locator('[data-dock-key]').evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-dock-key')));
+    await page.getByTestId('phone-dock-bar').getByTestId('phone-dock-all').click();
+    await expect(page.getByTestId('phone-dock-drawer-panel')).toHaveCount(0);
+    return keys;
+  };
+
+  // Each scope keeps its own open items, as on a desktop: one task in the project's, another in the main dashboard's.
+  const rect = { x: 0, y: 0, width: 600, height: 600 };
+  const saved = (id: string) => serializeWorkspaceWindows([
+    { ...newWorkspaceWindow({ kind: 'task', entityId: id, title: id, canonicalHref: `/tasks/${id}` }, rect, 1, 1), minimized: true },
+  ]);
+  await page.addInitScript(([project, main]) => {
+    localStorage.setItem('cognis-project-workspace:owner%40cognis.test:proj_home', project);
+    localStorage.setItem('cognis.dashboard.workspace.v1:owner%40cognis.test', main);
+  }, [saved('task-in-project'), saved('task-on-main')]);
+  const barKeys = () => page.getByTestId('phone-dock-bar').locator('[data-workspace-switcher-key]')
+    .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-workspace-switcher-key')));
+
+  await page.goto('/projects/proj_home');
+  await expect(page.getByTestId('phone-dock-bar')).toBeVisible();
+  await expect.poll(barKeys).toEqual(['task:task-in-project']);
+  await expect.poll(drawerKeys).toContain('app:pc_budget');
+  expect(await drawerKeys()).toContain('agent:agent-stage39');
+
+  // An item opened from the project is still the project's: its drawer has the project's sections, and its open items.
+  await page.evaluate((href) => {
+    const link = Object.assign(document.createElement('a'), { href, id: 'to-item', textContent: 'item' });
+    link.style.cssText = 'position:fixed;top:60px;left:10px;z-index:1';
+    document.body.append(link);
+  }, `/tasks/${TASK_ID}`);
+  await page.locator('#to-item').click();
+  await expect(page).toHaveURL(new RegExp(`/tasks/${TASK_ID}$`));
+  await expect(page.getByTestId('phone-dock-bar')).toBeVisible();
+  await expect.poll(barKeys).toEqual([`task:${TASK_ID}`, 'task:task-in-project']);
+  const itemDrawer = await drawerKeys();
+  expect(itemDrawer).toContain('app:pc_budget');
+  expect(itemDrawer).toContain('agent:agent-stage39');
+
+  // The home icon and tapping the item on screen again go to the project's dashboard, not the main one; there the icon is gone.
+  const bar = page.getByTestId('phone-dock-bar');
+  const tile = bar.getByTestId('phone-dock-dashboard');
+  const item = bar.getByTestId(`workspace-dock-restore-task:${TASK_ID}`);
+  await expect(tile).toBeVisible();
+  await tile.click();
+  await expect(page).toHaveURL(/\/projects\/proj_home$/);
+  await expect(tile).toHaveCount(0);
+  await item.click();
+  await expect(page).toHaveURL(new RegExp(`/tasks/${TASK_ID}$`));
+  await item.click();
+  await expect(page).toHaveURL(/\/projects\/proj_home$/);
+
+  // Back on the main dashboard the dock and its open items are the main ones again.
+  await page.goto('/');
+  await expect(page.getByTestId('control-center')).toBeVisible();
+  await expect.poll(barKeys).toEqual(['task:task-on-main']);
+  await expect.poll(drawerKeys).not.toContain('app:pc_budget');
+});
+
+test('a Close in the phone bar inside a project stays closed when the project page widens', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await projectFixture(page, true);
+  await page.route('**/api/v1/user-preferences', route => route.fulfill({ json: {
+    display: { theme: 'dark', theme_family: 'classic', language: 'en', dashboard_workspace_windows: true, dock_pins: [] },
+    chat: { show_thinking_blocks: true, group_tool_calls: true, keep_assistant_messages_separate: false, show_internal_tool_calls: false },
+  } }));
+  const KEY = 'cognis-project-workspace:owner%40cognis.test:proj_home';
+  const rect = { x: 0, y: 0, width: 600, height: 600 };
+  const task = (id: string, order: number) => ({
+    ...newWorkspaceWindow({ kind: 'task', entityId: id, title: id, canonicalHref: `/tasks/${id}` }, rect, order, order), minimized: true,
+  });
+  await page.addInitScript(([key, value]) => { if (!localStorage.getItem(key)) localStorage.setItem(key, value); },
+    [KEY, serializeWorkspaceWindows([task('task-first', 1), task('task-second', 2)])] as const);
+  const saved = () => page.evaluate((key) => (JSON.parse(localStorage.getItem(key) ?? '{"windows":[]}').windows as Array<{ key: string }>)
+    .map((window) => window.key).sort(), KEY);
+  const bar = page.getByTestId('phone-dock-bar');
+
+  await page.goto('/projects/proj_home');
+  await expect(bar.getByTestId('workspace-dock-restore-task:task-first')).toBeVisible();
+  // The project page is up: its dock is the drawer's.
+  await expect.poll(async () => {
+    await bar.getByTestId('phone-dock-all').click();
+    const keys = await page.getByTestId('phone-dock-drawer').locator('[data-dock-key]')
+      .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-dock-key')));
+    await bar.getByTestId('phone-dock-all').click();
+    await expect(page.getByTestId('phone-dock-drawer-panel')).toHaveCount(0);
+    return keys;
+  }).toContain('agent:agent-stage39');
+  // A finger held on the tile opens its menu.
+  const tile = bar.getByTestId('workspace-dock-restore-task:task-first');
+  await tile.dispatchEvent('pointerdown', { pointerType: 'touch', pointerId: 5, isPrimary: true, button: 0 });
+  await expect(page.getByTestId('workspace-dock-menu')).toBeVisible();
+  await tile.dispatchEvent('pointerup', { pointerType: 'touch', pointerId: 5, isPrimary: true, button: 0 });
+  await page.getByTestId('workspace-dock-menu').getByRole('menuitem', { name: 'Close' }).click();
+  await expect(tile).toHaveCount(0);
+  await expect.poll(saved).toEqual(['task:task-second']);
+
+  // The same page on a wide screen: its windows are the project's open set, without the closed one.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const dock = page.getByTestId('workspace-dock');
+  await expect(dock.locator('[data-workspace-switcher-key="task:task-second"]')).toHaveCount(1);
+  await page.waitForTimeout(800);
+  await expect(dock.locator('[data-workspace-switcher-key="task:task-first"]')).toHaveCount(0);
+  expect(await saved()).toEqual(['task:task-second']);
+  await page.reload();
+  await expect(dock.locator('[data-workspace-switcher-key="task:task-second"]')).toHaveCount(1);
+  await page.waitForTimeout(500);
+  await expect(dock.locator('[data-workspace-switcher-key="task:task-first"]')).toHaveCount(0);
+  expect(await saved()).toEqual(['task:task-second']);
+});
 
 test('project dock agent opens its project chat, and a viewer gets no agents even when pinned', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });

@@ -140,7 +140,7 @@ test('Apps → Store → search → product → Set up → review → app detail
     await expect(page.getByTestId('screenshots-computer').getByRole('figure')).toHaveCount(4);
     await expect(page.getByTestId('screenshots')).toBeHidden();
   }
-  await expect(page.getByTestId('whats-new')).toContainText('no longer count snoozed items');
+  await expect(page.getByTestId('whats-new')).toContainText('goes to your preferred channel');
   // What it can do reads in plain words; the raw identifiers wait behind Technical details.
   const abilities = page.getByRole('list', { name: 'What it can do' });
   await expect(abilities).toContainText('Add check');
@@ -152,9 +152,9 @@ test('Apps → Store → search → product → Set up → review → app detail
   await page.getByRole('button', { name: 'Technical details' }).click();
   await expect(page.getByText('Included with Cognis').first()).toBeVisible();
   await expect(page.getByText('Bundled')).toHaveCount(0);
-  await expect(page.getByTestId('product-information')).toContainText('BSL-1.1');
+  await expect(page.getByTestId('product-information')).toContainText('Apache-2.0');
   await expect(page.getByTestId('product-open')).toHaveAttribute('href', '/apps');
-  await expect(page.getByTestId('product-facts').getByRole('definition')).toHaveText(['Productivity', '1.4.1', 'Any', 'BSL-1.1']);
+  await expect(page.getByTestId('product-facts').getByRole('definition')).toHaveText(['Productivity', '1.4.4', 'Any', 'Apache-2.0']);
   const headings = await page.locator('h2, h3').allTextContents();
   expect(headings.filter((text) => ['What’s New', 'Information', 'What it can do'].includes(text))).toEqual(['What’s New', 'Information', 'What it can do']);
   await imagesLoaded(page);
@@ -734,11 +734,11 @@ test('bundled update is visible across Apps and Store and opens the upgraded das
   await expect(yours).toBeVisible();
   await expect(yours).toHaveAttribute('href', href);
   await page.goto('/store?tab=installed');
-  await expect(page.getByTestId('installed-row').getByRole('link', { name: 'Update to 1.4.1' })).toHaveAttribute('href', href);
+  await expect(page.getByTestId('installed-row').getByRole('link', { name: 'Update to 1.4.4' })).toHaveAttribute('href', href);
   await page.goto(`/apps/${PERSONAL_ID}`);
   await page.getByTestId('app-update').click();
   await expect(page).toHaveURL(href);
-  const update = page.getByRole('button', { name: 'Update to 1.4.1' });
+  const update = page.getByRole('button', { name: 'Update to 1.4.4' });
   await expect(update).toBeVisible();
   await update.click();
   await expect(page).toHaveURL(new RegExp(`/d/${ENTRY_ID}\\?from=apps$`));
@@ -747,7 +747,7 @@ test('bundled update is visible across Apps and Store and opens the upgraded das
     { plan_hash: packages.plans.new.plan_hash },
   ]);
   await page.goto(`/apps/${PERSONAL_ID}`);
-  await expect(page.getByTestId('app-header')).toContainText('1.4.1');
+  await expect(page.getByTestId('app-header')).toContainText('1.4.4');
   await expect(page.getByTestId('app-update')).toHaveCount(0);
 });
 

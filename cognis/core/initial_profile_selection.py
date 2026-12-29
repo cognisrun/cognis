@@ -27,6 +27,8 @@ from cognis.providers.llm.systemone import (
 logger = get_logger(__name__)
 ProfileSelectionMode = Literal["auto", "default"]
 SELECTION_KEY = "initial_agent_profile_selection"
+# Tasks a button or menu of a document starts; they follow the startup setting like a chat.
+DOCUMENT_TASK_SOURCES = frozenset({"deliverable_action", "deliverable_work"})
 
 
 def initial_profile_metadata(
@@ -175,7 +177,7 @@ async def classify_initial_profile(
     user_request: str,
     *,
     user_email: str,
-    session_id: str,
+    session_id: str | None,
 ) -> InitialProfileDecision:
     """Select the best-fitting eligible profile, retaining the default when uncertain."""
     default = _default_profile_pin(agent)

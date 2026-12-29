@@ -482,12 +482,14 @@ async def controller_sql(
     save_purpose: str | None = None,
     on_save: SaveParticipant | None = None,
     apply_claim: ApplyClaim | None = None,
+    rehearsal: bool = False,
 ) -> ToolResult:
     """Run an executor-independent SQL call, or the artifact_read query alias.
 
     ``project_id`` is the project of a ``save_as`` output (a human actor's write).
     ``apply_claim`` is a package applier's, the one caller that may change the schema
-    of its own app's data.
+    of its own app's data. ``rehearsal`` marks a write tried without publishing, which
+    gets the time the write itself would get.
     """
     refs = arguments.get("sources", {})
     expected = arguments.get("expected", {})
@@ -525,7 +527,9 @@ async def controller_sql(
                     continue
                 return sql_error("conflict", heads=heads)
             app_data = None
-            if not read_only:
+            # A batch that publishes nothing runs on a throwaway copy, so it may try a
+            # schema change of an app's data (a plan's preflight of its migration).
+            if publishes and not read_only:
                 refusal, app_data = await app_schema_refusal(
                     factory, arguments["sql"], bases, apply_claim
                 )
@@ -536,6 +540,7 @@ async def controller_sql(
                 {
                     **arguments,
                     "read_only": read_only,
+                    "rehearsal": rehearsal,
                     "actor": sql_actor(actor, initiated_by),
                 },
                 pinned=pinned,

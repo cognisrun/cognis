@@ -20,6 +20,7 @@ from cognis.core.workflow_step_scope import (
     WorkflowStepReceipt,
     canonical_digest,
 )
+from cognis.http_keepalive import service_limits
 from cognis.logging import get_logger
 from cognis.models.config import ProviderHealth
 from cognis.models.search import (
@@ -193,7 +194,7 @@ class IntarisProvider:
         self.auth_provider = auth_provider
         self._process_scope_supported: bool | None = None
         self.user_email = user_email
-        self.client = httpx.AsyncClient(base_url=self.base_url, timeout=10)
+        self.client = httpx.AsyncClient(base_url=self.base_url, timeout=10, limits=service_limits())
         # Only evaluation needs the sequential review budget; other endpoints
         # retain 10 s. This exceeds Intaris's shared 60 s request deadline.
         self._evaluation_timeout = evaluation_timeout

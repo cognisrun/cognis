@@ -29,6 +29,8 @@ Deterministic tool-call steps declare their pinned workflow scope to Intaris
 before execution, without creating synthetic user messages. Declaration failures
 stop the step before dispatch. Persisted owner-created tasks and schedules can
 supply owner-configured scope; legacy records with no origin remain non-granting.
+A step whose agent has guardrails **None** runs without asking Intaris, like that
+agent's chats. A specialist step follows the setting of the task's agent.
 See the [declaration contract](../specs/workflow-step-declaration-v1.md) for
 rollout requirements, provenance revocation and argument-projection limits.
 
@@ -62,6 +64,12 @@ interrupted tool work is reconciled before any retry. A retry may run at the
 deadline even if a dependency requested a longer delay. If it is still unavailable,
 interactive tasks retain their existing handling. Unattended tasks fail unless
 their current attempt has unsettled calls, in which case they pause for reconciliation.
+
+A run step that the workflow can do without need not hold it up that long. Set
+`completion.max_model_wait_seconds` (1 to 43200): when the wait for an unavailable
+model would exceed it, the step follows its `on_exhausted` at once. With `continue`,
+the workflow goes on and the run does not count as failed because of it. Executor
+and Intaris outages, and steps with unsettled tool calls, keep the 12-hour window.
 
 For a deterministic `skill_load` whose assets are consumed by later steps, add
 `require_assets_ready: true` to its `tool_call.args` and keep `fail_on_error: true`

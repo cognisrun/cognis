@@ -92,6 +92,28 @@ describe('createLinkPreviewResolver', () => {
     expect(fetcher).toHaveBeenCalledTimes(3);
   });
 
+  it('remembers the last answer past its freshness, takes kept answers from an earlier visit and drops them for another account', async () => {
+    let now = 0;
+    const fetcher = vi.fn(async (links: string[]) => links.map((link) => item({ link, kind: 'document', app: null })));
+    const resolver = createLinkPreviewResolver(fetcher, () => now);
+    const kept = item({ link: ART });
+    resolver.restore([kept], resolver.generation);
+    expect(resolver.remembered(ART)).toEqual(kept);
+    // Restoring for an account that is no longer signed in changes nothing.
+    const stale = resolver.generation;
+    resolver.clear();
+    resolver.restore([kept], stale);
+    expect(resolver.remembered(ART)).toBeUndefined();
+
+    await resolver.resolve(`/d/${DLV}`);
+    now += 10 * 60_000;
+    expect(resolver.peek(`/d/${DLV}`)).toBeUndefined();
+    expect(resolver.remembered(`/d/${DLV}`)?.kind).toBe('document');
+    // A kept answer never replaces one already seen in this visit.
+    resolver.restore([item({ link: `/d/${DLV}` })], resolver.generation);
+    expect(resolver.remembered(`/d/${DLV}`)?.kind).toBe('document');
+  });
+
   it('keeps a newer answer when an older question fails late', async () => {
     let fail!: (error: Error) => void;
     const fetcher = vi.fn()

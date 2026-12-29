@@ -40,6 +40,7 @@ from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import Agent, Conversation, Session, StepRun, Task, User
 from cognis.store.queries import (
     create_conversation,
+    create_managed_conversation_link,
     create_session,
     get_child_session_continuation_chain,
     get_conversation,
@@ -47,7 +48,9 @@ from cognis.store.queries import (
     get_session_row,
     list_conversation_sessions,
     list_conversation_todos,
+    list_open_managed_conversation_links,
     list_session_todos,
+    origin_session_is_in_active_scope,
     replace_conversation_todos,
     replace_session_todos,
 )
@@ -1098,6 +1101,29 @@ async def test_yolo_sync_persists_conversation_policy_and_restores_agent_default
         assert stored.context_data["maximum_outcome_override"] == "approve"
     await manager.set_conversation_yolo(conversation, root, enabled=False)
     assert providers.guardrails.last_policy["maximum_outcome"] == "escalate"
+    async with session_factory() as db_session:
+        stored = await get_conversation(db_session, conversation.conversation_id)
+        assert "maximum_outcome_override" not in stored.context_data
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_yolo_works_for_agent_without_guardrails(tmp_path) -> None:
+    engine, session_factory = await _session_factory(
+        tmp_path, capabilities={"guardrails_backend": "none"}
+    )
+    providers = _Providers()
+    manager = SessionManager(session_factory, providers, _Cache())
+    conversation, root = await manager.create_conversation_with_root_session(
+        user_email="user@example.com",
+        agent_id="agent-1",
+        context=ConversationContext(type="web"),
+    )
+    await manager.set_conversation_yolo(conversation, root, enabled=True)
+    async with session_factory() as db_session:
+        stored = await get_conversation(db_session, conversation.conversation_id)
+        assert stored.context_data["maximum_outcome_override"] == "approve"
+    await manager.set_conversation_yolo(conversation, root, enabled=False)
     async with session_factory() as db_session:
         stored = await get_conversation(db_session, conversation.conversation_id)
         assert "maximum_outcome_override" not in stored.context_data
@@ -2275,7 +2301,7 @@ async def test_reset_does_not_inherit_old_intention(tmp_path, monkeypatch):
     ("transition", "preserves_scope", "preserves_todos", "preserves_context"),
     [
         (SessionTransition.COMPACT, True, True, True),
-        (SessionTransition.RENEW, False, False, True),
+        (SessionTransition.RENEW, True, False, True),
         (SessionTransition.RESET, False, False, False),
     ],
 )
@@ -2347,6 +2373,88 @@ async def test_rotate_session_transition_matrix(
     }
     assert any("compaction_summary" in key for key in recorded_keys) is preserves_context
     assert any("compaction_tail" in key for key in recorded_keys) is preserves_context
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_work_started_before_renewals_stays_attached_until_a_reset(tmp_path) -> None:
+    """Regression: after a long-lived chat's daily renewal, a managed conversation
+    it started earlier was neither attached work (hooks ran over it) nor allowed
+    to report its result to the chat."""
+
+    engine, session_factory = await _session_factory(tmp_path)
+    manager = SessionManager(session_factory, _Providers(), _Cache())
+    conversation, started = await manager.create_conversation_with_root_session(
+        user_email="user@example.com",
+        agent_id="agent-1",
+        context=ConversationContext(type="web"),
+        title="Long-lived chat",
+    )
+    conversation_id = conversation.conversation_id
+    worker, worker_session = await manager.create_conversation_with_root_session(
+        user_email="user@example.com",
+        agent_id="agent-1",
+        context=ConversationContext(type="agent_work"),
+        title="Worker",
+    )
+    async with session_factory() as db:
+        link = await create_managed_conversation_link(
+            db,
+            user_email="user@example.com",
+            controller_agent_id="agent-1",
+            controller_conversation_id=conversation_id,
+            controller_session_id=started.session_id,
+            target_agent_id="agent-1",
+            target_conversation_id=worker.conversation_id,
+            target_session_id=worker_session.session_id,
+            title="Worker",
+            turn_state="running",
+            active_turn_id="turn-worker",
+            notify_on_completion=True,
+        )
+        await db.commit()
+
+    async def attached_links() -> list[str]:
+        async with session_factory() as db:
+            rows = await list_open_managed_conversation_links(
+                db, user_email="user@example.com", controller_conversation_id=conversation_id
+            )
+        return [row.link_id for row in rows]
+
+    async def rotate(current: SessionModel, transition: SessionTransition) -> SessionModel:
+        return await manager.rotate_session(
+            conversation_id=conversation_id,
+            current_session=current,
+            intention="Continue",
+            completion_reason=(
+                "user_reset" if transition is SessionTransition.RESET else "compacted"
+            ),
+            transition=transition,
+            compaction_summary="Prior conversational summary",
+            tail_events=[],
+        )
+
+    async def reports_back(origin: SessionModel) -> bool:
+        async with session_factory() as db:
+            return await origin_session_is_in_active_scope(
+                db, conversation_id=conversation_id, origin_session_id=origin.session_id
+            )
+
+    compacted = await rotate(started, SessionTransition.COMPACT)
+    renewed = await rotate(compacted, SessionTransition.RENEW)
+    renewed_again = await rotate(renewed, SessionTransition.RENEW)
+    assert await attached_links() == [link.link_id]
+    assert [await reports_back(origin) for origin in (started, compacted, renewed)] == [
+        True,
+        True,
+        True,
+    ]
+
+    after_reset = await rotate(renewed_again, SessionTransition.RESET)
+    assert await attached_links() == []
+    assert [
+        await reports_back(origin) for origin in (started, renewed, renewed_again, after_reset)
+    ] == [False, False, False, True]
     await engine.dispose()
 
 

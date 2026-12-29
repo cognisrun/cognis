@@ -8,17 +8,17 @@
       "context_window": "1M tokens",
       "max_output": "128K tokens"
     },
-    "claude-opus-5-5": {
+    "claude-opus-5-6": {
       "pricing": "$4 / input MTok, $20 / output MTok",
       "thinking": "Adaptive (always on)",
       "default_effort": "`medium`",
       "context_window": "1M tokens",
       "max_output": "128K tokens"
     },
-    "claude-sonnet-5-5": {
+    "claude-sonnet-5-6": {
       "pricing": "$2 / input MTok, $10 / output MTok",
-      "thinking": "Adaptive",
-      "default_effort": "`high`",
+      "thinking": "Adaptive (always on)",
+      "default_effort": "`medium`",
       "context_window": "1M tokens",
       "max_output": "128K tokens"
     },
@@ -85,6 +85,7 @@
     "gpt-6.1-sol",
     "gpt-6.1-terra",
     "gpt-6.2-astra",
+    "gpt-6.2-cyber",
     "gpt-6.2-sol",
     "gpt-6.3-astra",
     "gpt-image-1",
@@ -151,6 +152,7 @@
     "gpt-6.1-sol": "listed",
     "gpt-6.1-terra": "listed",
     "gpt-6.2-astra": "listed",
+    "gpt-6.2-cyber": "listed",
     "gpt-6.2-sol": "listed",
     "gpt-6.3-astra": "listed",
     "gpt-image-1": "shutdown",
@@ -195,7 +197,8 @@
         "skills",
         "tool_search",
         "web_search"
-      ]
+      ],
+      "pricing_notes": "- Prompts with >272K input tokens are priced at 2x input and 1.5x output for the full request. - Cache writes are billed at 1.25x the uncached input token rate."
     },
     "gpt-5.6-luna": {
       "context_window": 1050000,
@@ -229,7 +232,8 @@
         "skills",
         "tool_search",
         "web_search"
-      ]
+      ],
+      "pricing_notes": "- Prompts with >272K input tokens are priced at 2x input and 1.5x output for the full request. - Cache writes are billed at 1.25x the uncached input token rate."
     },
     "gpt-5.6-sol": {
       "context_window": 1050000,
@@ -240,6 +244,7 @@
       "pricing": {
         "input": "$5",
         "cached_input": "$0.5",
+        "cache_writes": "$6.25",
         "output": "$30"
       },
       "reasoning_efforts": [],
@@ -263,7 +268,8 @@
         "skills",
         "tool_search",
         "web_search"
-      ]
+      ],
+      "pricing_notes": "- Prompts with >272K input tokens are priced at 2x input and 1.5x output for the full request. - Cache writes cost 1.25\u00d7 the uncached input rate for a 30-minute lifetime and 2.5\u00d7 for a 12-hour lifetime."
     },
     "gpt-5.6-terra": {
       "context_window": 1050000,
@@ -297,7 +303,8 @@
         "skills",
         "tool_search",
         "web_search"
-      ]
+      ],
+      "pricing_notes": "- Prompts with >272K input tokens are priced at 2x input and 1.5x output for the full request. - Cache writes are billed at 1.25x the uncached input token rate."
     },
     "gpt-6-astra": {
       "context_window": 1050000,
@@ -308,6 +315,7 @@
       "pricing": {
         "input": "$10",
         "cached_input": "$1",
+        "cache_writes": "$12.5",
         "output": "$50"
       },
       "reasoning_efforts": [
@@ -337,7 +345,8 @@
         "skills",
         "tool_search",
         "web_search"
-      ]
+      ],
+      "pricing_notes": "- Prompts with more than 272K input tokens are priced at 2x input and cache rates and 1.5x output for the full request. - Cache writes are billed at 1.25x the uncached input token rate. - Batch and Flex are priced at 50% of Standard rates. Fast mode is priced at 2x the applicable rates."
     },
     "gpt-6-cyber": {
       "context_window": 1050000,
@@ -348,6 +357,7 @@
       "pricing": {
         "input": "$20",
         "cached_input": "$2",
+        "cache_writes": "$25",
         "output": "$100"
       },
       "reasoning_efforts": [],
@@ -371,7 +381,9 @@
         "tool_search",
         "web_search"
       ],
-      "access_requirements": "Your organization needs Daybreak Red access and approval to use GPT-6 Cyber. Your account team can confirm access. The standard rate limits below apply to approved organizations and may differ if your organization has custom limits. [Set up your organization and project](/api/docs/guides/daybreak#set-up-gpt-6-cyber) before sending your first request."
+      "pricing_notes": "- The table shows Standard prices for requests with up to 272K input tokens. - For requests with more than 272K input tokens, Standard prices per 1M tokens are $40 for input, $4 for cached input, and $150 for output. - Short-context cache writes cost $25 per 1M tokens for 30 minutes or $50 per 1M tokens for 12 hours. - For requests with more than 272K input tokens, cache writes cost $50 per 1M tokens for 30 minutes or $100 per 1M tokens for 12 hours.",
+      "access_requirements": "GPT-6 Cyber is available to all API organizations with Daybreak Red. The standard rate limits below apply unless your organization has custom limits. [Set up your organization and project](/api/docs/guides/daybreak#set-up-gpt-6-cyber) before sending your first request.",
+      "data_retention_requirements": "Private Safety Processing required for ZDR"
     },
     "gpt-6-luna": {
       "context_window": 1050000,
@@ -382,6 +394,7 @@
       "pricing": {
         "input": "$0.1",
         "cached_input": "$0.01",
+        "cache_writes": "$0.125",
         "output": "$0.5"
       },
       "reasoning_efforts": [
@@ -412,7 +425,8 @@
         "skills",
         "tool_search",
         "web_search"
-      ]
+      ],
+      "pricing_notes": "- Cached input tokens are priced at 10% of the uncached input token rate. - Cache writes are billed at 1.25x the uncached input token rate. - Prompts with more than 272K input tokens are priced at 2x input and cache rates and 1.5x output for the full request. - Regional processing adds a 10% premium where available. EU data residency is available with Standard, Fast, Flex, and Batch processing. - Batch and Flex are priced at 50% of Standard rates. Fast mode is priced at 2x the applicable rates."
     },
     "gpt-6-sol": {
       "context_window": 1050000,
@@ -423,6 +437,7 @@
       "pricing": {
         "input": "$2",
         "cached_input": "$0.2",
+        "cache_writes": "$2.5",
         "output": "$10"
       },
       "reasoning_efforts": [
@@ -453,7 +468,8 @@
         "skills",
         "tool_search",
         "web_search"
-      ]
+      ],
+      "pricing_notes": "- Cached input tokens are priced at 10% of the uncached input token rate. - Cache writes are billed at 1.25x the uncached input token rate. - Prompts with more than 272K input tokens are priced at 2x input and cache rates and 1.5x output for the full request. - Regional processing adds a 10% premium where available. - Batch and Flex are priced at 50% of Standard rates. Fast mode is priced at 2x the applicable rates."
     },
     "gpt-6.1-sol": {
       "context_window": 1050000,
@@ -464,6 +480,7 @@
       "pricing": {
         "input": "$2",
         "cached_input": "$0.1",
+        "cache_writes": "$2.5",
         "output": "$10"
       },
       "reasoning_efforts": [
@@ -493,7 +510,8 @@
         "skills",
         "tool_search",
         "web_search"
-      ]
+      ],
+      "pricing_notes": "- Cached input tokens are priced at 5% of the uncached input token rate. - Cache writes are billed at 1.25x the uncached input token rate. - API prompts with more than 272K input tokens are priced at 2x input and cache rates and 1.5x output for the full request. - Fast mode prices are 2x Standard. Batch and Flex prices are 50% lower than Standard. - Ultrafast mode prices are 6x Standard. - Regional processing adds a 10% premium where available. - GPT-6.1 Sol uses a default context window of 500K tokens for tasks in Codex and ChatGPT. Usage drawn from your subscription has no long-context surcharge. See [Codex pricing](/codex/pricing)."
     },
     "gpt-6.1-terra": {
       "context_window": 1050000,
@@ -504,6 +522,7 @@
       "pricing": {
         "input": "$1",
         "cached_input": "$0.05",
+        "cache_writes": "$1.25",
         "output": "$5"
       },
       "reasoning_efforts": [
@@ -534,7 +553,8 @@
         "skills",
         "tool_search",
         "web_search"
-      ]
+      ],
+      "pricing_notes": "- Cached input tokens are priced at 5% of the uncached input token rate. - Cache-write prices shown use 30-minute retention. Standard cache writes cost $1.25 per million tokens for 30-minute retention and $2.50 for 12-hour retention, before long-context adjustments. - Prompts with more than 272K input tokens are priced at 2x input and cache rates and 1.5x output for the full request. - Batch and Flex prices are 50% lower than Standard. - Regional processing adds a 10% premium where available. - Fast mode prices are 2x Standard."
     },
     "gpt-6.2-astra": {
       "context_window": 1050000,
@@ -545,6 +565,7 @@
       "pricing": {
         "input": "$8",
         "cached_input": "$0.4",
+        "cache_writes": "$10",
         "output": "$40"
       },
       "reasoning_efforts": [],
@@ -568,7 +589,30 @@
         "skills",
         "tool_search",
         "web_search"
-      ]
+      ],
+      "pricing_notes": "- The cache write price is for 30 minutes of retention. A 12-hour cache write costs $20 per million tokens for short-context requests at Standard pricing. - For requests with more than 272K input tokens, input and cache rates double and output costs 1.5 times the short-context rate for the full request. - Batch costs 50% of Standard rates. Fast mode costs twice the Standard rate for the same context length. - Ultrafast costs 3 times the Standard rate through February 28, 2027, and 6 times the Standard rate starting March 1, 2027 (Pacific time)."
+    },
+    "gpt-6.2-cyber": {
+      "context_window": 1050000,
+      "max_input_tokens": 922000,
+      "max_output_tokens": 128000,
+      "input_modalities": "text",
+      "responses_api": true,
+      "pricing": {
+        "input": "$40",
+        "cached_input": "$2",
+        "cache_writes": "$50",
+        "output": "$200"
+      },
+      "reasoning_efforts": [],
+      "features": [
+        "prompt_caching",
+        "structured_outputs"
+      ],
+      "tools": [],
+      "pricing_notes": "- The table shows Standard prices for up to 272,000 input tokens. Cache writes cost $50 per million tokens for 30 minutes or $100 for 12 hours. - Above 272,000 input tokens, the rates per million tokens are $80 for input, $4 for cached input, and $300 for output. Cache writes cost $100 for 30 minutes or $200 for 12 hours.",
+      "access_requirements": "GPT-6.2 Cyber is a reasoning model for authorized security research. For example, you can give it a patch and a failing test and ask which inputs could still trigger the vulnerability. Your API organization needs Daybreak Red and approval for GPT-6.2 Cyber. [Check your project and credentials](/api/docs/guides/daybreak#set-up-gpt-62-cyber) before you send a request. In the Responses API, set `model` to `gpt-6.2-cyber` and `access_programs.cyber` to `daybreak_red`.",
+      "data_retention_requirements": "Private Safety Processing required for ZDR"
     },
     "gpt-6.2-sol": {
       "context_window": 1050000,
@@ -579,6 +623,7 @@
       "pricing": {
         "input": "$2",
         "cached_input": "$0.1",
+        "cache_writes": "$2.5",
         "output": "$10"
       },
       "reasoning_efforts": [],
@@ -602,7 +647,8 @@
         "skills",
         "tool_search",
         "web_search"
-      ]
+      ],
+      "pricing_notes": "- The cache write price is for 30 minutes of retention. A 12-hour cache write costs $5 per million tokens for short-context requests at Standard pricing. - For requests with more than 272K input tokens, input and cache rates double and output costs 1.5 times the short-context rate for the full request. - Batch costs 50% of Standard rates. Fast mode costs twice the Standard rate for the same context length. - Ultrafast costs 3 times the Standard rate through February 28, 2027, and 6 times the Standard rate starting March 1, 2027 (Pacific time)."
     },
     "gpt-6.3-astra": {
       "context_window": 1050000,
@@ -613,6 +659,7 @@
       "pricing": {
         "input": "$8",
         "cached_input": "$0.4",
+        "cache_writes": "$10",
         "output": "$40"
       },
       "reasoning_efforts": [],
@@ -637,7 +684,8 @@
         "tool_search",
         "video_read",
         "web_search"
-      ]
+      ],
+      "pricing_notes": "- The cache write price covers 30 minutes of retention. A 12-hour cache write costs $20 per million tokens for short-context requests at Standard pricing. - Above 272,000 input tokens, long-context rates apply to the entire request. Standard input costs $16, cached input costs $0.80, and output costs $60 per million tokens. Cache writes cost $20 for 30 minutes or $40 for 12 hours per million tokens. - Batch costs half the Standard rate. Fast mode costs twice the Standard rate for the same context length."
     },
     "gpt-image-2.6-flare": {
       "input_modalities": "text, image",
@@ -649,12 +697,10 @@
         "v1/realtime": false,
         "v1/realtime/translations": false,
         "v1/realtime/transcription_sessions": false,
-        "v1/assistants": false,
         "v1/batches": false,
         "v1/fine-tuning": false,
         "v1/embeddings": false,
         "v1/images/generations": true,
-        "v1/videos": false,
         "v1/images/edits": true,
         "v1/audio/speech": false,
         "v1/audio/transcriptions": false,
@@ -684,12 +730,10 @@
         "v1/realtime": false,
         "v1/realtime/translations": false,
         "v1/realtime/transcription_sessions": false,
-        "v1/assistants": false,
         "v1/batches": false,
         "v1/fine-tuning": false,
         "v1/embeddings": false,
         "v1/images/generations": true,
-        "v1/videos": false,
         "v1/images/edits": true,
         "v1/audio/speech": false,
         "v1/audio/transcriptions": false,
@@ -709,5 +753,11 @@
         }
       }
     }
+  },
+  "openai_access": {
+    "model_access": "| `gpt-6.2-cyber` | Red + [model approval](#set-up-cyber-models) | `daybreak_red` |",
+    "api_access": "For API access, OpenAI must approve your API organization for Daybreak. Ask an organization owner to [enable the approved access level](https://help.openai.com/en/articles/20001531-openai-daybreak-set-up-access-for-your-team#set-up-api-project-access) in a named (non-default) project. Use credentials from that project.",
+    "project_setup": "1. **Choose a project.** Use a named project with Daybreak Red enabled in the approved organization. 2. **Choose how to authenticate.** If you use a project API key, [allowlist the public IP addresses](https://developers.openai.com/api/docs/guides/ip-allowlist.md) your application sends requests from. To use [workload identity federation](https://developers.openai.com/api/docs/guides/workload-identity-federation.md#use-workload-identity-with-the-openai-api) without an IP allowlist, ask your account team to confirm the exception for your project. 3. **Check data retention.** If your project uses Zero Data Retention or Modified Abuse Monitoring, [configure Private Safety Processing](https://developers.openai.com/api/docs/guides/private-safety-processing.md) and verify that storage shows **Validated**.",
+    "data_retention": "3. **Check data retention.** If your project uses Zero Data Retention or Modified Abuse Monitoring, [configure Private Safety Processing](https://developers.openai.com/api/docs/guides/private-safety-processing.md) and verify that storage shows **Validated**."
   }
 }

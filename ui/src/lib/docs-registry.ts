@@ -30,20 +30,52 @@ export interface DocMeta {
 
 export const embeddedDocsMeta: DocMeta[] = [
   {
+    slug: 'how-apps-work',
+    title: 'How Cognis apps work',
+    description: 'The building blocks of an app, what is generic, preset and yours, and what happens after a tap.',
+    category: 'getting-started',
+    sourcePath: 'docs/guide/how-apps-work.md',
+    relatedSlugs: ['work-board', 'journal', 'my-day', 'rich-at-a-glance', 'packages', 'architecture']
+  },
+  {
+    slug: 'work-board',
+    title: 'Work board',
+    description: 'See work from many places on one board, give it to agents and get a recap.',
+    category: 'workspace',
+    sourcePath: 'docs/guide/work-board.md',
+    relatedSlugs: ['how-apps-work', 'journal', 'my-day', 'projects']
+  },
+  {
+    slug: 'my-day',
+    title: 'My Day',
+    description: 'A morning edition and an evening recap about your day.',
+    category: 'workspace',
+    sourcePath: 'docs/guide/my-day.md',
+    relatedSlugs: ['how-apps-work', 'journal', 'packages']
+  },
+  {
+    slug: 'rich-at-a-glance',
+    title: 'Rich documents at a glance',
+    description: 'What a document can contain, how data gets in, what buttons do and where it can be shown.',
+    category: 'workspace',
+    sourcePath: 'docs/guide/rich-at-a-glance.md',
+    relatedSlugs: ['how-apps-work', 'rich-deliverables', 'rich-deliverable-composition']
+  },
+  {
     slug: 'journal',
     title: 'Journal',
-    description: 'Set up shared agent state, open loops, and deterministic checks.',
+    description: 'Promises, reminders and things you wait for, handled by the right agent when they are due.',
     category: 'workspace',
     sourcePath: 'docs/guide/journal.md',
-    relatedSlugs: ['packages', 'schedules', 'tools-and-skills', 'rich-deliverables']
+    relatedSlugs: ['how-apps-work', 'packages', 'schedules', 'my-day']
   },
   {
     slug: 'packages',
     title: 'Packages and apps',
-    description: 'Set up bundled packages such as Journal, review their plans and manage the apps they create.',
+    description: 'Find, set up, update, share and remove apps.',
     category: 'workspace',
     sourcePath: 'docs/guide/packages.md',
-    relatedSlugs: ['journal', 'tools-and-skills', 'schedules']
+    relatedSlugs: ['how-apps-work', 'work-board', 'journal', 'my-day']
   },
   {
     slug: 'speech',
@@ -89,7 +121,7 @@ export const embeddedDocsMeta: DocMeta[] = [
     description: 'See how Cognis works with Mnemory, Intaris, and executors.',
     category: 'getting-started',
     sourcePath: 'docs/guide/architecture.md',
-    relatedSlugs: ['executors', 'deployment', 'security-and-privacy']
+    relatedSlugs: ['how-apps-work', 'executors', 'deployment', 'security-and-privacy']
   },
   {
     slug: 'configuring-providers',
@@ -233,7 +265,7 @@ export const embeddedDocsMeta: DocMeta[] = [
     description: 'Create structured, durable Cognis outputs with interactive and fallback renderers.',
     category: 'workspace',
     sourcePath: 'docs/guide/rich-deliverables.md',
-    relatedSlugs: ['content-and-sharing', 'rich-deliverable-composition', 'tools-and-skills']
+    relatedSlugs: ['rich-at-a-glance', 'content-and-sharing', 'rich-deliverable-composition', 'tools-and-skills']
   },
   {
     slug: 'rich-deliverable-composition',
@@ -340,6 +372,7 @@ export const ONBOARDING_DOC_SLUGS = [
   'usage-accounting',
   'local-compose',
   'architecture',
+  'how-apps-work',
   'configuring-providers',
   'creating-agents',
   'agent-hooks',
@@ -364,8 +397,11 @@ export const ONBOARDING_DOC_SLUGS = [
   'tools-and-skills',
   'content-and-sharing',
   'packages',
+  'work-board',
   'journal',
+  'my-day',
   'work-feedback',
+  'rich-at-a-glance',
   'rich-deliverables',
   'rich-deliverable-composition',
   'rich-deliverable-blocks-layout',

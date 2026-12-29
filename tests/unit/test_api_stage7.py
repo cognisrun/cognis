@@ -17,6 +17,7 @@ from cognis.api.app import create_app
 from cognis.api.chat_v2.work_materializer import WORK_MATERIALIZER_VERSION
 from cognis.api.middleware import AuthenticatedUser
 from cognis.api.models import TaskCommentCreateRequest, TaskCreateRequest
+from cognis.api.routes import conversations as conversations_routes
 from cognis.api.routes.sessions import _token_usage_for_session
 from cognis.api.routes.tasks import (
     _continuation_context_event,
@@ -966,6 +967,188 @@ def test_managed_conversation_stop_uses_stop_dispatcher_and_marks_manual_cancel(
         assert "cancelled_by_user" not in control_metadata
         assert "cancel_source" not in control_metadata
         assert "cancelled_at" not in control_metadata
+
+
+def _seed_close_target(
+    client: object,
+    *,
+    turn_state: str = "idle",
+    active_turn_id: str | None = None,
+    kind: str = "agent",
+) -> str:
+    """Seed one open managed link and return its target conversation ID."""
+
+    async def _seed() -> str:
+        async with client.app.state.session_factory() as session:  # type: ignore[attr-defined]
+            await create_user(
+                session,
+                email="owner@example.com",
+                name="Owner",
+                password_hash=client.app.state.password_hasher.hash("password123"),  # type: ignore[attr-defined]
+                role="user",
+            )
+            for agent_id in ("controller-agent", "target-agent"):
+                await create_agent(
+                    session,
+                    agent_id=agent_id,
+                    owner_email="owner@example.com",
+                    name=agent_id,
+                    status="active",
+                )
+            controller = await create_conversation(
+                session,
+                user_email="owner@example.com",
+                agent_id="controller-agent",
+                context_type="web",
+            )
+            target = await create_conversation(
+                session,
+                user_email="owner@example.com",
+                agent_id="target-agent",
+                context_type="agent_work",
+            )
+            await create_managed_conversation_link(
+                session,
+                user_email="owner@example.com",
+                controller_agent_id="controller-agent",
+                controller_conversation_id=controller.conversation_id,
+                controller_session_id="controller-session",
+                target_agent_id="target-agent",
+                target_conversation_id=target.conversation_id,
+                target_session_id="target-session",
+                title="Target",
+                turn_state=turn_state,
+                active_turn_id=active_turn_id,
+                kind=kind,
+            )
+            await session.commit()
+            return target.conversation_id
+
+    return client.portal.call(_seed)  # type: ignore[attr-defined]
+
+
+def _close_link_state(client: object, conversation_id: str) -> tuple[str, str]:
+    async def _load() -> tuple[str, str]:
+        async with client.app.state.session_factory() as session:  # type: ignore[attr-defined]
+            link = await get_managed_conversation_link_for_target(
+                session, conversation_id, user_email="owner@example.com"
+            )
+            assert link is not None
+            return link.conversation_state, link.turn_state
+
+    return client.portal.call(_load)  # type: ignore[attr-defined]
+
+
+def _scheduler(*, active: bool, cancel_turn: AsyncMock) -> SimpleNamespace:
+    return SimpleNamespace(
+        has_active_turn=lambda _conversation_id: active,
+        running_turn_state=lambda _conversation_id: None,
+        active_turn_id=lambda _conversation_id: None,
+        cancel_turn=cancel_turn,
+    )
+
+
+@pytest.mark.parametrize(
+    ("busy_signal", "turn_state", "active_turn_id", "scheduler_active"),
+    [
+        ("scheduler", "idle", None, True),
+        ("link_turn_state", "running", None, False),
+        ("link_queued", "queued", None, False),
+        ("link_active_turn", "idle", "turn-1", False),
+    ],
+)
+def test_managed_conversation_close_only_when_idle_leaves_a_busy_turn_alone(
+    monkeypatch: object,
+    tmp_path: Path,
+    busy_signal: str,
+    turn_state: str,
+    active_turn_id: str | None,
+    scheduler_active: bool,
+) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        conversation_id = _seed_close_target(
+            client, turn_state=turn_state, active_turn_id=active_turn_id
+        )
+        cancel_turn = AsyncMock()
+        client.app.state.turn_scheduler = _scheduler(
+            active=scheduler_active, cancel_turn=cancel_turn
+        )
+
+        refused = client.post(
+            f"/api/v1/conversations/{conversation_id}/managed/close",
+            headers=_auth_headers(client.app, email="owner@example.com"),
+            json={"only_when_idle": True},
+        )
+
+        assert refused.status_code == 409, busy_signal
+        assert refused.json()["error"]["code"] == "active_turn_running"
+        cancel_turn.assert_not_awaited()
+        assert _close_link_state(client, conversation_id) == ("open", turn_state)
+
+
+def test_managed_conversation_close_only_when_idle_is_one_conditional_update(
+    monkeypatch: object,
+    tmp_path: Path,
+) -> None:
+    """A turn admitted after the first read is still refused: the conditional update decides."""
+
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        conversation_id = _seed_close_target(client, turn_state="running", active_turn_id="turn-2")
+        cancel_turn = AsyncMock()
+        client.app.state.turn_scheduler = _scheduler(active=False, cancel_turn=cancel_turn)
+        # The first, unlocked read saw an idle link; the admission committed after it.
+        monkeypatch.setattr(  # type: ignore[attr-defined]
+            conversations_routes, "_require_inactive_managed_conversation", lambda *_a, **_k: None
+        )
+
+        refused = client.post(
+            f"/api/v1/conversations/{conversation_id}/managed/close",
+            headers=_auth_headers(client.app, email="owner@example.com"),
+            json={"only_when_idle": True},
+        )
+
+        assert refused.status_code == 409
+        cancel_turn.assert_not_awaited()
+        assert _close_link_state(client, conversation_id) == ("open", "running")
+
+
+def test_managed_conversation_close_only_when_idle_closes_idle_work_without_cancelling(
+    monkeypatch: object,
+    tmp_path: Path,
+) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        conversation_id = _seed_close_target(client)
+        cancel_turn = AsyncMock()
+        client.app.state.turn_scheduler = _scheduler(active=False, cancel_turn=cancel_turn)
+
+        closed = client.post(
+            f"/api/v1/conversations/{conversation_id}/managed/close",
+            headers=_auth_headers(client.app, email="owner@example.com"),
+            json={"only_when_idle": True},
+        )
+
+        assert closed.status_code == 200
+        assert closed.json()["status"] == "closed"
+        cancel_turn.assert_not_awaited()
+        assert _close_link_state(client, conversation_id)[0] == "closed"
+
+
+def test_managed_conversation_close_only_when_idle_is_refused_for_channels(
+    monkeypatch: object,
+    tmp_path: Path,
+) -> None:
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        conversation_id = _seed_close_target(client, kind="channel")
+        client.app.state.turn_scheduler = _scheduler(active=False, cancel_turn=AsyncMock())
+
+        refused = client.post(
+            f"/api/v1/conversations/{conversation_id}/managed/close",
+            headers=_auth_headers(client.app, email="owner@example.com"),
+            json={"only_when_idle": True},
+        )
+
+        assert refused.status_code == 422
+        assert _close_link_state(client, conversation_id)[0] == "open"
 
 
 @pytest.mark.parametrize("initial_conversation_state", ["open", "closed"])
@@ -2371,6 +2554,96 @@ def test_gate_response_conflict_when_already_resolved(monkeypatch: object, tmp_p
         assert second.status_code == 409
 
 
+def test_gate_response_refuses_draft_edits_the_gate_does_not_offer(
+    monkeypatch: object, tmp_path: Path
+) -> None:
+    from cognis.store.models import NotificationRow
+
+    draft = {"text": "Original", "format": "markdown", "max_length": 10, "editable": True}
+    options = [
+        {"label": "Post", "action": "continue", "edit": True},
+        {"label": "Discard", "action": "cancel"},
+    ]
+    with _create_test_client(monkeypatch, tmp_path) as client:
+        app = client.app
+
+        async def _seed() -> str:
+            async with app.state.session_factory() as session:
+                await create_user(
+                    session,
+                    email="user@example.com",
+                    name="User",
+                    password_hash=app.state.password_hasher.hash("password123"),
+                    role="user",
+                )
+                await create_agent(
+                    session,
+                    agent_id="agent-1",
+                    owner_email="user@example.com",
+                    name="Agent 1",
+                    status="active",
+                )
+                payload = {
+                    "pause_id": "gate_1",
+                    "step_name": "review",
+                    "options": options,
+                    "draft": {**draft, "sha256": "0" * 64},
+                }
+                task = await create_task(
+                    session,
+                    created_by="user@example.com",
+                    agent_id="agent-1",
+                    title="Paused task",
+                    status="paused",
+                    workflow_state={
+                        "status": "paused",
+                        "pending_pause_type": "gate",
+                        "pending_pause_payload": payload,
+                    },
+                )
+                session.add(
+                    NotificationRow(
+                        notification_id="gate_1",
+                        notification_type="gate",
+                        user_email="user@example.com",
+                        conversation_id="gate-review",
+                        task_id=task.task_id,
+                        status="pending",
+                        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                        payload=payload,
+                    )
+                )
+                await session.commit()
+                return task.task_id
+
+        task_id = client.portal.call(_seed)
+        headers = _auth_headers(app, email="user@example.com")
+        url = f"/api/v1/tasks/{task_id}/gate-response"
+        task = client.get(f"/api/v1/tasks/{task_id}", headers=headers).json()
+        assert task["pending_pause"]["draft"] == {
+            "text": "Original",
+            "format": "markdown",
+            "editable": True,
+            "sha256": "0" * 64,
+        }
+        shown = {"pause_id": "gate_1", "draft_sha256": "0" * 64}
+        discard = client.post(
+            url, headers=headers, json={**shown, "action": "cancel", "draft_text": "x"}
+        )
+        too_long = client.post(
+            url, headers=headers, json={**shown, "action": "continue", "draft_text": "x" * 11}
+        )
+        unbound = client.post(
+            url,
+            headers=headers,
+            json={"pause_id": "gate_1", "action": "continue", "draft_text": "x"},
+        )
+        stale = client.post(
+            url, headers=headers, json={**shown, "action": "continue", "draft_sha256": "1" * 64}
+        )
+        assert [r.status_code for r in (discard, too_long, unbound, stale)] == [422, 422, 422, 409]
+
+
 def test_task_mutation_rejects_non_owner(monkeypatch: object, tmp_path: Path) -> None:
     with _create_test_client(monkeypatch, tmp_path) as client:
         app = client.app
@@ -3155,97 +3428,6 @@ def test_websocket_direct_chat_step_response_resolves_notification(
             "state": "resolved",
             "human_answer": True,
         }
-
-
-def test_websocket_direct_chat_step_response_resolves_auth_challenge(
-    monkeypatch: object, tmp_path: Path
-) -> None:
-    with _create_test_client(monkeypatch, tmp_path) as client:
-        app = client.app
-
-        async def _seed() -> tuple[str, str]:
-            async with app.state.session_factory() as session:
-                await create_user(
-                    session,
-                    email="user@example.com",
-                    name="User",
-                    password_hash=app.state.password_hasher.hash("password123"),
-                    role="user",
-                )
-                await create_agent(
-                    session,
-                    agent_id="agent-1",
-                    owner_email="user@example.com",
-                    name="Agent 1",
-                    status="active",
-                )
-                conversation = await create_conversation(
-                    session,
-                    user_email="user@example.com",
-                    agent_id="agent-1",
-                    context_type="web",
-                    title="Conversation",
-                )
-                session_row = await create_session(
-                    session,
-                    conversation_id=conversation.conversation_id,
-                    user_email="user@example.com",
-                    agent_id="agent-1",
-                )
-                await session.commit()
-                return conversation.conversation_id, session_row.session_id
-
-        conversation_id, session_id = client.portal.call(_seed)
-        notification = client.portal.call(
-            lambda: app.state.notification_service.create(
-                notification_type="auth_challenge",
-                user_email="user@example.com",
-                conversation_id=conversation_id,
-                session_id=session_id,
-                notification_id="auth_direct_ok",
-                payload={"kind": "otp_code", "required_fields": ["code"], "message": "OTP"},
-            )
-        )
-
-        class _Manager:
-            def __init__(self) -> None:
-                self.errors: list[dict[str, object]] = []
-
-            async def send_error(self, _: object, **kwargs: object) -> None:
-                self.errors.append(kwargs)
-
-        manager = _Manager()
-        connection = AuthenticatedWebSocket(
-            connection_id="conn-1",
-            websocket=object(),
-            user_email="user@example.com",
-            role="user",
-        )
-
-        client.portal.call(
-            _handle_step_response,
-            app,
-            manager,
-            connection,
-            {
-                "type": "step_response",
-                "notification_id": notification.notification_id,
-                "response": "123456",
-            },
-        )
-
-        assert manager.errors == []
-        resolved = client.portal.call(
-            app.state.notification_service.get, notification.notification_id
-        )
-        assert resolved is not None
-        assert resolved.status == "resolved"
-        assert resolved.resolution is not None
-        assert resolved.resolution["decision"] == "continue"
-        assert resolved.resolution["challenge_completed"] is True
-        assert str(resolved.resolution["response_ref"]).startswith(
-            "$credential:challenge_auth_direct_ok"
-        )
 
 
 def test_websocket_escalation_resolve_tolerates_same_decision_duplicate() -> None:

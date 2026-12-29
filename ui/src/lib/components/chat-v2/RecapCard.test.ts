@@ -29,7 +29,7 @@ describe('RecapCard', () => {
   it('renders sanitized Markdown with clickable links and no spurious Read more', () => {
     const { container } = render(RecapCard, { item: recap });
     expect(container.querySelector('.chat-markdown strong')?.textContent).toBe('rendering');
-    const link = screen.getByRole('link', { name: 'change' });
+    const link = screen.getByRole('link', { name: /^change/ });
     expect(link.getAttribute('href')).toBe('https://example.org/change');
     expect(screen.queryByRole('button', { name: /read more|show less/i })).toBeNull();
   });

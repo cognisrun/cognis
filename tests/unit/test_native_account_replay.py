@@ -78,6 +78,56 @@ def test_destination_ttl_change_preserves_signed_active_history():
     assert compiled.wire_tools[0]["cache_control"]["ttl"] == "5m"
 
 
+@pytest.mark.parametrize(("target_ttl", "portable"), [("1h", True), ("5m", False)])
+def test_earlier_tool_search_history_moves_only_to_an_account_with_its_exact_bundle(
+    target_ttl, portable
+):
+    # An earlier, completed tool search stays bound to its exact bundle, cache
+    # TTL included. Recovery must be able to skip an account whose TTL differs.
+    source, _ = chain("primary", ttl="1h")
+    target, info = chain("backup", ttl=target_ttl)
+    context = source[NATIVE_REQUEST_CONTEXT_KWARG]
+    searched = AnthropicNativeEnvelope(
+        native_blocks=(
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_1",
+                "name": "tool_search_tool_regex",
+                "input": {"pattern": "weather"},
+            },
+            {
+                "type": "tool_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": {"type": "tool_search_tool_search_result", "tool_references": []},
+            },
+            {"type": "text", "text": "Found nothing."},
+        ),
+        stop_reason="end_turn",
+        stop_details={},
+        usage={},
+        pending_client_message_id=None,
+        pending_server_message_id=None,
+        bundle_fingerprint=source[NATIVE_TOOL_BUNDLE_KWARG]["fingerprint"],
+        provider_fingerprint=context["chain_id"],
+        model_fingerprint=context["model"],
+        thinking_fingerprint=context["thinking_fingerprint"],
+    ).to_dict()
+    messages = [
+        {"role": "user", "content": "Find a tool"},
+        {"role": "assistant", "content": "Found nothing.", "_anthropic_native_envelope": searched},
+        {"role": "user", "content": "Summarize."},
+    ]
+
+    if not portable:
+        with pytest.raises(IncompatibleCandidate):
+            prepare_native_account_replay(messages, source, target, continuation_required=False)
+        return
+    replay = prepare_native_account_replay(messages, source, target, continuation_required=False)
+    envelope = replay[1]["_anthropic_native_envelope"]
+    assert envelope["bundle_fingerprint"] == target[NATIVE_TOOL_BUNDLE_KWARG]["fingerprint"]
+    assert envelope["native_blocks"] == searched["native_blocks"]
+
+
 def history(source):
     context = source[NATIVE_REQUEST_CONTEXT_KWARG]
     envelope = AnthropicNativeEnvelope(

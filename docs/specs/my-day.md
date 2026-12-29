@@ -48,6 +48,24 @@ The evening edition stores the narrative and decision on the edition row and
 `evening:<receipt>` (`done`, `open`, `tomorrow`), `sections:<receipt>` and
 `refused:<receipt>` in `meta`. Feed `evening` rows are re-read at publish.
 
+## Coverage comes from the setup (0.4.7)
+
+The editor's prompt names no country, topic or outlet. Coverage is `sources.interests`, `rss`, `exclude` and `limit`,
+the language and the time zone, which also stands for "domestic" when an
+interest names no place. The prompt keeps only general rules: split compound
+interests, share the limit between them, and draw on several publishers. A
+prepared story carries its feed's date, so publish does not require one on the
+article page; a search hit must still show it there.
+
+`sources.markets` takes any `AAA/BBB` pair. `*/CZK` reads the Czech National
+Bank; other pairs, and currencies its list lacks, read
+`api.frankfurter.dev/v2/rate/AAA/BBB` (central-bank reference rates, no key).
+A symbol without a quote stays in `evidence.sources` as `failed: …`.
+
+`morning_sections` rows for the day are usable evidence on their own, in
+`prepare` and in `publish`, which reads them again. A morning whose only
+source has no rows for the day ends as `unavailable` in `prepare`.
+
 ## Shared counts and channel message (0.3.8)
 
 Overdue, due today, on you and waiting for others are defined once in the

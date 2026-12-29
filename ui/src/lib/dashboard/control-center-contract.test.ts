@@ -18,7 +18,6 @@ describe('Control Center route contract', () => {
     expect(source('../navigation.ts')).toContain("{ href: '/', label: 'Dashboard'");
     expect(navigationItems.find(item => item.href === '/')).toMatchObject({ label: 'Dashboard' });
     expect(layout).not.toContain("href: '/work'");
-    expect(source('../components/BottomTabBar.svelte')).not.toContain("href: '/work'");
   });
 
   it('does not use owner-wide work activity requests', () => {

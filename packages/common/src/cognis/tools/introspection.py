@@ -11,6 +11,7 @@ from jsonschema import Draft7Validator, SchemaError
 
 from cognis import json_codec
 from cognis.models.tool import (
+    NativeToolOperation,
     ToolDefinition,
     derive_native_input_schema,
     finalize_tool_descriptor,
@@ -25,10 +26,16 @@ from cognis.tools.native_validation import (
     registered_native_validator_ids,
     validate_native_operation_domains,
 )
+from cognis.tools.schema_outline import json_size, outline, resolve_pointer
 
 _REGISTRATION_AUDIT_LIMIT = 512
-# Largest full multi-operation descriptor returned without an operation.
-FULL_DESCRIPTOR_MAX_BYTES = 256_000
+# Size of one tool description, about 5k tokens. Larger contracts are outlined.
+DESCRIPTION_MAX_CHARS = 20_000
+# Operation fields an outlined description references when they are larger than this.
+_OPERATION_DETAILS = ("semantics", "dynamic_options", "examples")
+_DETAIL_INLINE_MAX_CHARS = 4_000
+# A schema error quotes the rejected value, which can be a whole document.
+_SCHEMA_ERROR_MAX_CHARS = 600
 _registration_audits: OrderedDict[bytes, None] = OrderedDict()
 _registration_audit_lock = threading.Lock()
 
@@ -96,8 +103,13 @@ def describe_available_tool(
     tools: list[ToolDefinition],
     identifier: str,
     operation: str | None = None,
+    refs: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Return the authoritative descriptor for one currently available tool."""
+    """Describe one currently available tool within ``DESCRIPTION_MAX_CHARS``.
+
+    A contract that does not fit is returned as an outline whose ``$ref`` pointers
+    the caller opens with ``refs``. Validation always uses the complete schema.
+    """
 
     tool = resolve_available_tool(tools, identifier)
     if tool is None:
@@ -107,26 +119,32 @@ def describe_available_tool(
             "message": "No unique currently authorized tool matches the supplied identifier.",
         }
     assert tool.descriptor is not None
+    operations = tool.descriptor.operations
+    identity = {
+        "tool_id": stable_tool_id(tool),
+        "name": tool_display_name(tool),
+        "callable_name": tool.name,
+        "source": tool.source.model_dump(mode="json"),
+        "category": tool.category,
+        "read_only": tool.read_only,
+    }
+    selected = operations[0] if len(operations) == 1 else None
+    correction: dict[str, Any] = {}
     if operation is not None:
-        identity = {
-            "tool_id": stable_tool_id(tool),
-            "name": tool_display_name(tool),
-            "callable_name": tool.name,
-            "source": tool.source.model_dump(mode="json"),
-            "category": tool.category,
-            "read_only": tool.read_only,
-        }
-        selected = next(
-            (
-                candidate
-                for candidate in tool.descriptor.operations
-                if candidate.operation == operation
-            ),
-            None,
-        )
-        correction: dict[str, Any] = {}
-        if selected is None and len(tool.descriptor.operations) == 1:
-            selected = tool.descriptor.operations[0]
+        exact = next((item for item in operations if item.operation == operation), None)
+        if exact is None and selected is None:
+            return {
+                "valid": False,
+                "error": "operation_not_available",
+                "requested_operation": operation,
+                "message": (
+                    "The tool is available, but this operation name is not. "
+                    "Use an exact name from available_operations."
+                ),
+                **identity,
+                "available_operations": sorted(item.operation for item in operations),
+            }
+        if exact is None and selected is not None:
             correction = {
                 "requested_operation": operation,
                 "resolved_operation": selected.operation,
@@ -135,74 +153,143 @@ def describe_available_tool(
                     "Omit operation when describing single-operation tools."
                 ),
             }
-        if selected is None:
-            return {
-                "valid": False,
-                "error": "operation_not_available",
-                "requested_operation": operation,
-                "message": (
-                    "The tool is available, but this operation name is not. "
-                    "Use an exact name from available_operations or omit operation "
-                    "to inspect the full descriptor."
-                ),
-                **identity,
-                "available_operations": sorted(
-                    candidate.operation for candidate in tool.descriptor.operations
-                ),
-            }
-        descriptor = {
-            "schema_version": tool.descriptor.schema_version,
-            "schema_hash": tool.descriptor.schema_hash,
-            "authority": tool.descriptor.authority,
-            "operation": selected.model_dump(mode="json"),
-        }
-        if tool.descriptor.output_schema is not None:
-            descriptor["output_schema"] = tool.descriptor.output_schema
-        if tool.descriptor.annotations:
-            descriptor["annotations"] = tool.descriptor.annotations
+        selected = exact or selected
+    if refs:
+        return _describe_parts(tool, selected, refs, {**identity, **correction})
+    if operation is not None and selected is not None:
         return {
             "valid": True,
             **identity,
-            "descriptor": descriptor,
+            "descriptor": _operation_descriptor(tool, selected),
             **correction,
         }
-    full_descriptor = tool.descriptor.model_dump(mode="json")
+    return _describe_whole_tool(tool, selected, identity)
+
+
+def _describe_whole_tool(
+    tool: ToolDefinition,
+    only_operation: NativeToolOperation | None,
+    identity: dict[str, Any],
+) -> dict[str, Any]:
+    assert tool.descriptor is not None
+    full = tool.descriptor.model_dump(mode="json")
+    if only_operation is not None and full["operations"][0]["input_schema"] == full["input_schema"]:
+        # The only operation's schema is the tool's schema; do not send it twice.
+        del full["operations"][0]["input_schema"]
     described = {
         "valid": True,
-        "tool_id": stable_tool_id(tool),
-        "name": tool_display_name(tool),
-        "callable_name": tool.name,
+        **identity,
         "description": tool.description,
-        "source": tool.source.model_dump(mode="json"),
-        "category": tool.category,
-        "read_only": tool.read_only,
-        "descriptor": full_descriptor,
+        "descriptor": full,
     }
-    if (
-        len(tool.descriptor.operations) > 1
-        and len(json_codec.encode(full_descriptor)) > FULL_DESCRIPTOR_MAX_BYTES
-    ):
-        # A tool result must stay recordable and readable; the operation
-        # union of a large multi-operation tool is neither.
-        slim: dict[str, Any] = {
-            "schema_version": tool.descriptor.schema_version,
-            "schema_hash": tool.descriptor.schema_hash,
-            "authority": tool.descriptor.authority,
-        }
-        extensions = full_descriptor.get("extensions")
-        if (
-            extensions is not None
-            and len(json_codec.encode(extensions)) <= FULL_DESCRIPTOR_MAX_BYTES // 4
-        ):
-            slim["extensions"] = extensions
-        described["descriptor"] = slim
-        described["operation_required"] = True
-        described["message"] = (
-            "This descriptor is too large to return whole. Call describe_tool again "
-            "with one exact operation name from operations."
-        )
-        described.update(tool_operation_index(tool, limit=len(tool.descriptor.operations)))
+    if json_size(full) <= DESCRIPTION_MAX_CHARS:
+        return described
+    if only_operation is not None:
+        described["descriptor"] = _operation_descriptor(tool, only_operation)
+        return described
+    described["descriptor"] = {
+        **_descriptor_identity(tool),
+        **_extension_refs(tool),
+    }
+    described["operation_required"] = True
+    described["message"] = (
+        "This tool has several operations. Call describe_tool again with one exact "
+        "operation name from operations."
+    )
+    described.update(tool_operation_index(tool, limit=len(tool.descriptor.operations)))
     return described
+
+
+def _descriptor_identity(tool: ToolDefinition) -> dict[str, Any]:
+    assert tool.descriptor is not None
+    return {
+        "schema_version": tool.descriptor.schema_version,
+        "schema_hash": tool.descriptor.schema_hash,
+        "authority": tool.descriptor.authority,
+    }
+
+
+def _extension_refs(tool: ToolDefinition) -> dict[str, Any]:
+    assert tool.descriptor is not None
+    if not tool.descriptor.extensions:
+        return {}
+    return {
+        "extensions": {
+            name: {"$ref": f"#/extensions/{name}"} for name in tool.descriptor.extensions
+        }
+    }
+
+
+def _operation_descriptor(tool: ToolDefinition, operation: NativeToolOperation) -> dict[str, Any]:
+    assert tool.descriptor is not None
+    contract = operation.model_dump(mode="json")
+    descriptor: dict[str, Any] = {
+        **_descriptor_identity(tool),
+        "operation": contract,
+        **_extension_refs(tool),
+    }
+    if tool.descriptor.output_schema is not None:
+        descriptor["output_schema"] = tool.descriptor.output_schema
+    if tool.descriptor.annotations:
+        descriptor["annotations"] = tool.descriptor.annotations
+    if json_size(descriptor) <= DESCRIPTION_MAX_CHARS:
+        return descriptor
+    if "output_schema" in descriptor:
+        descriptor["output_schema"] = {"$ref": "#/extensions/output_schema"}
+    for name in _OPERATION_DETAILS:
+        if json_size(contract[name]) > _DETAIL_INLINE_MAX_CHARS:
+            contract[name] = {"$ref": f"#/extensions/{name}"}
+    schema = contract.pop("input_schema")
+    contract["input_schema"] = outline(
+        schema, ["#"], max_chars=DESCRIPTION_MAX_CHARS - json_size(descriptor)
+    )["#"]
+    descriptor["outline"] = (
+        'Parts shown as {"$ref": "#/..."} are left out. Open the ones you need: call '
+        "describe_tool again with the same tool and operation and refs=[pointers]. "
+        "validate_tool_call checks the complete schema."
+    )
+    return descriptor
+
+
+def _describe_parts(
+    tool: ToolDefinition,
+    operation: NativeToolOperation | None,
+    refs: list[str],
+    identity: dict[str, Any],
+) -> dict[str, Any]:
+    assert tool.descriptor is not None
+    extensions = dict(tool.descriptor.extensions)
+    document: dict[str, Any] = {}
+    if operation is not None:
+        contract = operation.model_dump(mode="json")
+        document.update(contract["input_schema"])
+        extensions.update({name: contract[name] for name in _OPERATION_DETAILS})
+        if tool.descriptor.output_schema is not None:
+            extensions["output_schema"] = tool.descriptor.output_schema
+        identity = {**identity, "operation": operation.operation}
+    document["extensions"] = extensions
+    unknown = []
+    for ref in refs:
+        try:
+            resolve_pointer(document, ref)
+        except KeyError:
+            unknown.append(ref)
+    if unknown:
+        return {
+            "valid": False,
+            "error": "schema_ref_not_found",
+            "unknown_refs": unknown,
+            "message": (
+                "Use $ref pointers exactly as describe_tool returned them, with the same operation."
+            ),
+            **identity,
+        }
+    return {
+        "valid": True,
+        **identity,
+        "schema_hash": tool.descriptor.schema_hash,
+        "parts": outline(document, refs, max_chars=DESCRIPTION_MAX_CHARS),
+    }
 
 
 def tool_operation_index(
@@ -457,6 +544,16 @@ def _schema_errors(schema: dict[str, Any], arguments: dict[str, Any]) -> list[st
         return [f"<schema>: {exc.message}"]
     errors = sorted(validator.iter_errors(arguments), key=lambda error: list(error.absolute_path))
     return [
-        f"{'.'.join(str(part) for part in error.absolute_path) or '<root>'}: {error.message}"
+        f"{'.'.join(str(part) for part in error.absolute_path) or '<root>'}: "
+        f"{_bounded_error(error.message)}"
         for error in errors[:10]
     ]
+
+
+def _bounded_error(message: str) -> str:
+    """Keep both ends: the quoted value comes first, the reason last."""
+
+    if len(message) <= _SCHEMA_ERROR_MAX_CHARS:
+        return message
+    half = _SCHEMA_ERROR_MAX_CHARS // 2
+    return f"{message[:half]} … {message[-half:]}"

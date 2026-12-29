@@ -543,22 +543,6 @@ async def _writers(
             )
 
 
-async def _project_reads(db: Any, head: DeliverableRow, project_id: str) -> bool:
-    """Whether every member of the project may open this revision of the document: it
-    is in the project and not a managed conversation's own output (``human_content_clause``)."""
-    from cognis.store.document_visibility import unmanaged_deliverable_clause
-
-    return head.project_id == project_id and (
-        await db.scalar(
-            sa.select(DeliverableRow.deliverable_id).where(
-                DeliverableRow.deliverable_id == head.deliverable_id,
-                unmanaged_deliverable_clause(DeliverableRow),
-            )
-        )
-        is not None
-    )
-
-
 def _configuration_id(inspection: _Inspection) -> str:
     configuration = inspection.configuration
     return configuration.configuration_id if configuration is not None else ""
@@ -602,7 +586,7 @@ async def _inspect(service: Any, owner: str, document_id: str, agent_id: str | N
     project_id = configuration.project_id if configuration is not None else head.project_id
     icon_image = await _icon_image(service, head, icon, name)
     async with service.factory() as db:
-        if project_id is not None and not await _project_reads(db, head, project_id):
+        if project_id is not None and head.project_id != project_id:
             # The app's name and ID come from the document: everyone the project app is
             # shown to must be able to open the document itself.
             raise PackageError(

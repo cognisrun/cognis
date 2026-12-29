@@ -17,6 +17,7 @@
   import { feedbackDiffViewer } from './feedback/diff-viewer-definition';
   import { packagePlanCard } from './packages/plan-card-definition';
   import LiveDots from '$lib/components/LiveDots.svelte';
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import MessageAttachments from '$lib/components/MessageAttachments.svelte';
   import TodoProgressPopover from '$lib/components/TodoProgressPopover.svelte';
   import TodoStatusDot from '$lib/components/TodoStatusDot.svelte';
@@ -86,10 +87,6 @@
   let bashExpandTimer: number | null = null;
   let bashCollapseTimer: number | null = null;
   let bashAutoExpanded = false;
-  // A running Python execution opens on its own; once it succeeds it closes
-  // like a finished shell command, unless the user has toggled it.
-  let pythonAutoExpanded = false;
-  let pythonCollapseTimer: number | null = null;
   let copyResetTimer: number | null = null;
   let timingNowMs = $state(Date.now());
   let nowDate = $state(new Date());
@@ -128,27 +125,7 @@
       if (isDelegateTool() && isDelegationActive()) {
         delegateAutoExpanded = true;
       }
-      if (isPythonExecution() && isActiveToolStatus(item.status)) {
-        pythonAutoExpanded = true;
-      }
     }
-  });
-
-  $effect(() => {
-    if (
-      !isPythonExecution()
-      || !pythonAutoExpanded
-      || isActiveToolStatus(item.status)
-      || item.isError
-      || pythonCollapseTimer !== null
-    ) return;
-    pythonCollapseTimer = window.setTimeout(() => {
-      pythonCollapseTimer = null;
-      if (pythonAutoExpanded && !isActiveToolStatus(item.status) && !item.isError) {
-        expanded = false;
-        pythonAutoExpanded = false;
-      }
-    }, BASH_AUTO_COLLAPSE_DELAY_MS);
   });
 
   $effect(() => {
@@ -241,7 +218,6 @@
       }
       clearBashExpandTimer();
       clearBashCollapseTimer();
-      clearPythonCollapseTimer();
     };
   });
 
@@ -249,10 +225,6 @@
     if (isBashTool()) {
       terminalPinned = true;
       clearBashCollapseTimer();
-    }
-    if (isPythonExecution()) {
-      pythonAutoExpanded = false;
-      clearPythonCollapseTimer();
     }
     if (isDelegateTool()) {
       delegateAutoExpanded = false;
@@ -278,13 +250,6 @@
     }
   }
 
-  function clearPythonCollapseTimer(): void {
-    if (pythonCollapseTimer !== null) {
-      window.clearTimeout(pythonCollapseTimer);
-      pythonCollapseTimer = null;
-    }
-  }
-
   function pinTerminal(): void {
     terminalPinned = true;
     clearBashCollapseTimer();
@@ -301,10 +266,6 @@
   function isBashTool(target: ToolCallTimelineItem = item): boolean {
     const name = normalizedToolName(target);
     return name.includes('bash') || name.includes('shell');
-  }
-
-  function isPythonExecution(target: ToolCallTimelineItem = item): boolean {
-    return normalizedToolName(target) === 'pythonexecute';
   }
 
   function conversationId(): string | null {
@@ -1454,7 +1415,7 @@
                 <div class="min-w-0 flex-1">
                   <p class={`text-xs font-medium uppercase tracking-widest ${webPresentation.error ? 'legacy-error-heading text-danger' : 'text-violet-tone'}`}>{webPresentation.title}</p>
                   {#if webPresentation.requestText}
-                    <a href={webPresentation.webKind === 'fetch' ? webPresentation.requestText : undefined} target="_blank" rel="noreferrer" class={`mt-1 block truncate text-sm font-semibold ${webPresentation.error ? 'legacy-error-title text-danger' : 'legacy-web-title text-accent hover:text-accent-hover'} ${webPresentation.webKind === 'fetch' ? 'hover:underline' : ''}`}>{webPresentation.requestText}</a>
+                    <a href={webPresentation.webKind === 'fetch' ? webPresentation.requestText : undefined} target="_blank" rel="noreferrer" class={`mt-1 block truncate text-sm font-semibold ${webPresentation.error ? 'legacy-error-title text-danger' : 'legacy-web-title text-accent hover:text-accent-hover'} ${webPresentation.webKind === 'fetch' ? 'hover:underline' : ''}`}>{webPresentation.requestText}{#if webPresentation.webKind === 'fetch'}<ExternalLinkMark href={webPresentation.requestText} />{/if}</a>
                   {/if}
                   <p class={`mt-2 text-xs leading-5 ${webPresentation.error ? 'legacy-error-summary text-danger' : 'legacy-web-summary text-secondary'}`}>{webPresentation.summary}</p>
                 </div>
@@ -1489,7 +1450,7 @@
                   {#each webPresentation.results as result, index (`${result.url}:${index}`)}
                     <article class="legacy-tool edge-violet-15 rounded-xl border border-violet-border bg-inset/30 px-3 py-2">
                       <div class="flex flex-wrap items-start justify-between gap-2">
-                        <a href={result.url} target="_blank" rel="noreferrer" class="min-w-0 text-sm font-semibold text-accent hover:text-accent-hover hover:underline [overflow-wrap:anywhere]">{result.title}</a>
+                        <a href={result.url} target="_blank" rel="noreferrer" class="min-w-0 text-sm font-semibold text-accent hover:text-accent-hover hover:underline [overflow-wrap:anywhere]">{result.title}<ExternalLinkMark href={result.url} /></a>
                         {#if result.domain || result.score || result.resultType || result.publishedDate || result.freshness || result.sourceEngine}
                           <div class="flex flex-wrap gap-2 text-[10px] text-muted">
                             {#if result.domain}<span>{result.domain}</span>{/if}
@@ -1521,7 +1482,7 @@
                   <div class="grid gap-2 md:grid-cols-2">
                     {#each webPresentation.media as media, index (`${media.url}:${index}`)}
                       <article class="legacy-tool edge-violet-15 rounded-xl border border-violet-border bg-inset/30 px-3 py-2">
-                        <a href={media.url} target="_blank" rel="noreferrer" class="block truncate text-sm font-medium text-accent hover:text-accent-hover hover:underline" title={media.url}>{media.label}</a>
+                        <a href={media.url} target="_blank" rel="noreferrer" class="block truncate text-sm font-medium text-accent hover:text-accent-hover hover:underline" title={media.url}>{media.label}<ExternalLinkMark href={media.url} /></a>
                         {#if media.source || media.sourcePageUrl}
                           <p class="mt-1 truncate text-[11px] text-muted">{media.sourcePageUrl || media.source}</p>
                         {/if}

@@ -48,8 +48,7 @@ for (const width of [1440, 390]) {
       await expect(summary.locator('..')).toHaveAttribute('open', '');
       await expect(page.getByText('Synthetic source ledger.')).toBeVisible();
       const nested = page.locator('summary').filter({ hasText: 'Source details' });
-      await expect(nested.locator('.when-closed')).toBeVisible();
-      await expect(nested.locator('.when-open')).toBeHidden();
+      await expect(nested.locator('..')).not.toHaveAttribute('open', '');
       await page.keyboard.press('Space');
       await expect(summary.locator('..')).not.toHaveAttribute('open', '');
       await page.evaluate(() => document.fonts.ready);

@@ -63,7 +63,7 @@
       streamer = createMarkdownStreamer();
       markdownStreamers.set(key, streamer);
     }
-    return streamer.render(content);
+    return streamer.renderBlocks(content);
   };
 
   $effect(() => {

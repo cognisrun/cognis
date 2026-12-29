@@ -3,21 +3,43 @@
   "id": "cognis.my-day",
   "publisher": "cognis",
   "name": "My Day",
-  "version": "0.4.3",
+  "version": "0.4.8",
   "default_language": "en",
-  "license": "BSL-1.1",
+  "license": "Apache-2.0",
   "summary": "Start with an agenda and a decision. Close the day with a short recap and a first step for tomorrow.",
   "store": {
     "tagline": "One place for what matters now",
     "category": "productivity",
-    "keywords": ["agenda","journal","news","daily brief"],
+    "keywords": [
+      "agenda",
+      "journal",
+      "news",
+      "daily brief"
+    ],
     "icon": "media/icon.svg",
     "screenshots": [
-      {"src":"media/morning-phone.png","caption":"Morning edition on mobile"},
-      {"src":"media/evening-phone.png","caption":"Evening recap on mobile"},
-      {"src":"media/morning-desktop.png","caption":"Agenda and priorities on desktop"},
-      {"src":"media/evening-desktop.png","caption":"Reflection and tomorrow on desktop"}
-    ]
+      {
+        "src": "media/panel-morning.webp",
+        "caption": "Start with one decision. See what needs an answer before your first meeting."
+      },
+      {
+        "src": "media/panel-tasks.webp",
+        "caption": "Act on your Journal. Finish an item with a tap or snooze it."
+      },
+      {
+        "src": "media/panel-news.webp",
+        "caption": "Catch up on the news. Read the headlines and why they matter."
+      },
+      {
+        "src": "media/panel-evening.webp",
+        "caption": "Look back on today. See what you finished and what can wait."
+      },
+      {
+        "src": "media/desktop.webp",
+        "caption": "Desktop view of My Day"
+      }
+    ],
+    "banner": "media/store-banner.webp"
   },
   "description_asset": "README.md",
   "changelog_asset": "CHANGELOG.md",
@@ -49,8 +71,8 @@
         "properties":{
         "rss":{"type":"array","title":"RSS URLs","items":{"type":"string","pattern":"^https://[^\\s]+$"},"default":[]},
         "location":{"type":"string","title":"Open-Meteo coordinates / Souřadnice (50.08,14.42)","maxLength":40,"default":""},
-        "markets":{"type":"string","title":"Currencies and indices / Měny a indexy (EUR/CZK, ^GSPC)","maxLength":100,"default":""},
-        "interests":{"type":"string","title":"Public news topics / Témata pro veřejné vyhledávání","maxLength":160,"default":""},
+        "markets":{"type":"string","title":"Exchange rates and indices / Kurzy měn a indexy (EUR/USD, ^GSPC)","maxLength":100,"default":""},
+        "interests":{"type":"string","title":"Public news topics / Témata pro veřejné vyhledávání","maxLength":300,"default":""},
         "feeds":{"type":"array","title":"Feeds (morning, evening) / Zdroje dat (ráno, večer)","items":{"type":"string","x-cognis":"artifact","pattern":"^art_[a-f0-9]{32}$"},"default":[]},
         "news":{"type":"boolean","title":"News / Zprávy","default":false},
         "calendar":{"type":"boolean","title":"Calendar / Kalendář","default":false},

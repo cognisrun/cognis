@@ -15,6 +15,28 @@ _INSTRUCTION_SECTIONS = re.compile(
 )
 
 
+def _deduplicate_skill_template(
+    result: ToolResult, context: str, messages: list[dict[str, Any]]
+) -> ToolResult:
+    """Do not repeat a template whose exact text the model still has."""
+    if not any(
+        message.get("role") in {"system", "developer"}
+        and isinstance(message.get("content"), str)
+        and context in message["content"]
+        for message in messages
+    ):
+        return result
+    output = json.loads(result.output)
+    output["status"] = "already_loaded"
+    output["message"] = "This template is already loaded and remains current."
+    metadata = {
+        key: value for key, value in (result.metadata or {}).items() if key != "protected_context"
+    }
+    return result.model_copy(
+        update={"output": json.dumps(output, indent=2, default=str), "metadata": metadata}
+    )
+
+
 def deduplicate_skill_instructions(
     result: ToolResult, messages: list[dict[str, Any]]
 ) -> ToolResult:
@@ -27,6 +49,8 @@ def deduplicate_skill_instructions(
         return result
     activation = result.metadata.get("skill_activation")
     context = result.metadata.get("protected_context")
+    if isinstance(context, str) and "skill_template" in result.metadata:
+        return _deduplicate_skill_template(result, context, messages)
     if not isinstance(activation, dict) or not isinstance(context, str):
         return result
     skill_id = activation.get("skill_id")

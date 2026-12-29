@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.core.artifact_access import readable_deliverable_ids
@@ -14,11 +14,6 @@ from cognis.core.content_refs import authorize_deliverable_access
 from cognis.store.content_liveness import deliverable_readable_clause
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.document_people import person_may_read_document
-from cognis.store.document_visibility import (
-    person_grant_deliverable_clause,
-    published_lineage_clause,
-    unmanaged_deliverable_clause,
-)
 from cognis.store.models import Conversation, DeliverableRow
 from cognis.store.queries import get_conversation
 
@@ -43,7 +38,8 @@ async def readable_deliverables(
     """Apply the detail-read policy without loading bytes or retaining a DB lease.
 
     Timeline membership is not authority. Ordinary owner reads are resolved in
-    bulk; task, managed, and project references use the existing access policy.
+    bulk, whichever of the owner's conversations wrote them; task and project
+    references use the existing access policy.
     The caller must finish the transaction before loading returned payloads.
     """
     ids = list(dict.fromkeys(deliverable_ids))
@@ -63,37 +59,19 @@ async def readable_deliverables(
     }
     if not rows:
         return {}
-    # A channel output opens for a person only when they are its participant;
-    # project membership or another lineage grant never admits it.
-    fences = (
-        await session.execute(
-            select(
-                DeliverableRow.deliverable_id,
-                unmanaged_deliverable_clause(DeliverableRow),
-                person_grant_deliverable_clause(DeliverableRow, caller_email),
-            ).where(DeliverableRow.deliverable_id.in_(rows))
-        )
-    ).all()
-    unmanaged = {id for id, is_unmanaged, _ in fences if is_unmanaged}
-    person_readable = {id for id, _, is_person_readable in fences if is_person_readable}
+    # The owner, and the person whose conversation wrote the revision, read it whichever
+    # kind of conversation that was.
     directly_owned = set(
         await session.scalars(
             select(DeliverableRow.deliverable_id)
-            .join(Conversation, Conversation.conversation_id == DeliverableRow.conversation_id)
+            .outerjoin(Conversation, Conversation.conversation_id == DeliverableRow.conversation_id)
             .where(
                 DeliverableRow.deliverable_id.in_(rows),
                 DeliverableRow.step_run_id.is_(None),
-                Conversation.user_email == caller_email,
-            )
-        )
-    )
-    # The owner's own earlier revisions of a document a regular conversation has published.
-    owner_history = set(
-        await session.scalars(
-            select(DeliverableRow.deliverable_id).where(
-                DeliverableRow.deliverable_id.in_(directly_owned),
-                DeliverableRow.owner_email == caller_email,
-                published_lineage_clause(DeliverableRow),
+                or_(
+                    DeliverableRow.owner_email == caller_email,
+                    Conversation.user_email == caller_email,
+                ),
             )
         )
     )
@@ -105,8 +83,7 @@ async def readable_deliverables(
     scoped_owned = {
         id
         for id, row in rows.items()
-        if row.owner_email == caller_email
-        and not (id in directly_owned and (id in unmanaged or id in owner_history))
+        if row.owner_email == caller_email and id not in directly_owned
     }
     scoped_readable = (
         await readable_deliverable_ids(
@@ -124,7 +101,7 @@ async def readable_deliverables(
         row = rows.get(id)
         if row is None:
             continue
-        if id in directly_owned and (id in unmanaged or id in owner_history):
+        if id in directly_owned:
             readable[id] = AuthorizedDeliverableRead(row, "owned")
             continue
         if accessor_conversation_id or allow_unscoped_ref:
@@ -140,23 +117,20 @@ async def readable_deliverables(
                 accessor_agent_id=accessor_agent_id,
             )
             if access is not None:
-                if accessor_conversation_id or id in unmanaged:
-                    # The detail route previously fell through to explicit
-                    # sharing after a missing reference payload.
-                    project_readable = (
-                        allow_project_reader
-                        and row.owner_email != caller_email
-                        and id in person_readable
-                        and await person_may_read_document(session, row, caller_email)
-                    )
-                    readable[id] = AuthorizedDeliverableRead(
-                        row, "project" if project_readable else "reference"
-                    )
+                # The detail route previously fell through to explicit
+                # sharing after a missing reference payload.
+                project_readable = (
+                    allow_project_reader
+                    and row.owner_email != caller_email
+                    and await person_may_read_document(session, row, caller_email)
+                )
+                readable[id] = AuthorizedDeliverableRead(
+                    row, "project" if project_readable else "reference"
+                )
                 continue
         if (
             allow_project_reader
             and row.owner_email != caller_email
-            and id in person_readable
             and await person_may_read_document(session, row, caller_email)
         ):
             readable[id] = AuthorizedDeliverableRead(row, "project")

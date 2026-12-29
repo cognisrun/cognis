@@ -7,12 +7,14 @@ export const INSTANCE_MANAGEMENT_TOOLS = [
   { id: 'manage_providers', label: 'Manage providers', description: 'Configure model providers and authentication.' },
   { id: 'manage_routes', label: 'Manage routes', description: 'Configure custom inference routes and system model bindings.' },
   { id: 'manage_settings', label: 'Manage settings', description: 'Configure system settings and workflow step profiles.' },
-  { id: 'manage_executors', label: 'Manage executors', description: 'Configure executor connections and availability.' }
+  { id: 'manage_executors', label: 'Manage executors', description: 'Configure executor connections and availability.' },
+  { id: 'manage_credentials', label: 'Manage credentials', description: 'Edit, revoke, and delete every stored credential and secret. Values stay hidden.' }
 ];
 
 export const INSTANCE_MANAGEMENT_SKILLS = [
   'cognis-agent-manager', 'cognis-mcp-manager', 'cognis-provider-manager',
-  'cognis-route-manager', 'cognis-settings-manager', 'cognis-executor-manager'
+  'cognis-route-manager', 'cognis-settings-manager', 'cognis-executor-manager',
+  'cognis-credential-manager'
 ];
 
 /** Explicit instance opt-in; this does not bypass owner, role, or approval checks. */

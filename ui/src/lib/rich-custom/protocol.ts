@@ -31,6 +31,8 @@ export type FrameMessage =
   | { type: 'keep_awake'; request: number; on: boolean; activated: boolean }
   /** Declared asset names the view wants as blobs; the frame batches its calls. */
   | { type: 'assets'; request: number; names: string[] }
+  /** Ctrl+Tab or Ctrl+` pressed inside the view, or with `held` false Ctrl released after it; `activated` as above. */
+  | { type: 'switch_window'; back: boolean; held: boolean; activated: boolean }
   | { type: 'error'; message: string }
   | { type: 'navigated' };
 
@@ -42,6 +44,7 @@ const KEYS: Record<FrameMessage['type'], string> = {
   open_link: 'activated,channel,instance,request,type,url',
   keep_awake: 'activated,channel,instance,on,request,type',
   assets: 'channel,instance,names,request,type',
+  switch_window: 'activated,back,channel,held,instance,type',
   error: 'channel,instance,message,type',
   navigated: 'channel,instance,type',
 };
@@ -101,6 +104,9 @@ export function parseFrameMessage(data: unknown, instance: string | null): Frame
       return validRequest && Array.isArray(data.names) && data.names.length > 0
         && data.names.every(name => typeof name === 'string' && NAME.test(name))
         ? { type, request: request as number, names: data.names as string[] } : null;
+    case 'switch_window':
+      return typeof data.back === 'boolean' && typeof data.held === 'boolean' && typeof data.activated === 'boolean'
+        ? { type, back: data.back, held: data.held, activated: data.activated } : null;
     case 'error':
       return typeof data.message === 'string' && data.message.length <= 300 ? { type, message: data.message } : null;
     case 'navigated':

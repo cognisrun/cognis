@@ -30,6 +30,8 @@ from cognis.core.feedback.service import FeedbackService
 from cognis.core.image_variants import heif_to_jpeg, is_heif
 from cognis.core.packages.ownership import app_owner
 from cognis.core.project_access import resolve_project_role_by_id
+from cognis.core.recordings.service import readable_recording
+from cognis.core.recordings.transcripts import agent_text
 from cognis.core.rich_data import RichDataService
 from cognis.core.staged_attachments import stage_attachment
 from cognis.core.task_queue import TaskQueue
@@ -48,6 +50,8 @@ from cognis.models.rich_actions import (
     ActionUndo,
     FileInput,
     InlineActionWorkflow,
+    IntakeInput,
+    action_file_ids,
     unmet_require_any,
 )
 from cognis.models.rich_data import SourceRevision
@@ -62,7 +66,7 @@ from cognis.models.workflow import (
     pin_effective_workflow,
 )
 from cognis.rendering.render_worker import RenderWorkerError
-from cognis.store.content_liveness import deliverable_row_is_readable
+from cognis.store.content_liveness import artifact_row_is_live, deliverable_row_is_readable
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.feedback_models import FeedbackSubmissionRow
 from cognis.store.models import (
@@ -99,7 +103,12 @@ _UNDO_REFUSALS = {
         "so it can no longer be undone."
     ),
 }
+_NOT_A_FAILURE = "This did not fail, so there is nothing to try again."
+_FILE_TAKEN = "A newer attempt already uses the files sent with this."
 HISTORY_PAGE_MAX = 50
+# Encoded run request bounds: an intake carries up to two texts and its links.
+ACTION_REQUEST_MAX_BYTES = 32_000
+INTAKE_REQUEST_MAX_BYTES = 160_000
 
 
 def _check_key_binding(run: DeliverableActionRun, request: ActionRunRequest) -> None:
@@ -110,6 +119,68 @@ def _check_key_binding(run: DeliverableActionRun, request: ActionRunRequest) -> 
     """
     if run.undo_of != request.undo_of:
         raise FeedbackError(409, "idempotency_conflict", "This request key was already used.")
+
+
+def _retry_key(run_id: str) -> str:
+    """The key of the one run that tries a failed run again unchanged.
+
+    Derived, so repeated requests meet in one run and a failed run finds its retry.
+    """
+    return f"retry:{run_id}"
+
+
+def _retry_id(run: DeliverableActionRun) -> str:
+    return _run_id(run.lineage_id, run.action, run.triggered_by, _retry_key(run.run_id))
+
+
+def _may_have_acted(step: StepRun) -> bool:
+    """Whether running a step again could repeat something it already did.
+
+    Unlike a task retry, trying an action again runs its workflow from the start, so a step
+    that completed counts too. Safe are reads, calls that never left and writes the document
+    itself turned down (its own check, or a newer revision).
+    """
+    info = step.runtime_info if isinstance(step.runtime_info, dict) else {}
+    if step.step_type == "run":
+        return True
+    return (
+        info.get("allow_side_effects") is True
+        and info.get("dispatch_started") is not False
+        and not (info.get("tool_read_only") is True and not info.get("program_execution"))
+        and not (
+            step.status == "failed"
+            and (info.get("revision_conflict_head") or info.get("sql_user_error"))
+        )
+    )
+
+
+def _entered(inputs: dict[str, Any]) -> dict[str, Any]:
+    """A run's recorded inputs as a person submits them: files and recordings by ID."""
+    entered: dict[str, Any] = {}
+    for name, value in inputs.items():
+        if isinstance(value, list):
+            entered[name] = [
+                item["artifact_id"] if isinstance(item, dict) and "artifact_id" in item else item
+                for item in value
+            ]
+        elif isinstance(value, dict):
+            entered[name] = {
+                **value,
+                "files": [item["artifact_id"] for item in value.get("files") or []],
+                "recordings": [item["recording_id"] for item in value.get("recordings") or []],
+            }
+        else:
+            entered[name] = value
+    return entered
+
+
+def _kept_files(inputs: dict[str, Any]) -> set[str]:
+    """The uploads a run holds, without transcripts: those follow the access to their recording."""
+    uploads: dict[str, Any] = {
+        name: value.get("files") or [] if isinstance(value, dict) else value
+        for name, value in inputs.items()
+    }
+    return action_file_ids(uploads)
 
 
 class _Joined(Exception):
@@ -192,7 +263,11 @@ def action_identity(actor: Actor) -> str:
 
 def action_run_id(actor: Actor, lineage: str, action: str, key: str) -> str:
     """Use the same identity for staging and admission."""
-    return "run_" + digest(encode([lineage, action, action_identity(actor), key]))[:32]
+    return _run_id(lineage, action, action_identity(actor), key)
+
+
+def _run_id(lineage: str, action: str, identity: str, key: str) -> str:
+    return "run_" + digest(encode([lineage, action, identity, key]))[:32]
 
 
 def _row_key_inputs(payload: dict[str, Any], action: str) -> set[str]:
@@ -226,8 +301,39 @@ def _row_key_inputs(payload: dict[str, Any], action: str) -> set[str]:
                     keyed(mapping, row_key)
                 item = block.get("item")
                 if isinstance(item, dict):
-                    for slot in ITEM_SLOTS:
+                    for slot in (*ITEM_SLOTS, "order"):
                         keyed(item.get(slot), row_key)
+            for key in ("blocks", "children", "items"):
+                if isinstance(block.get(key), list):
+                    visit(block[key])
+
+    for blocks, _path in rich_block_roots(payload):
+        visit(blocks)
+    return found
+
+
+def work_finish_actions(payload: dict[str, Any]) -> dict[str, set[str | None]]:
+    """The ``item.work.on_finish`` of every item list declaring a work verb, by verb.
+
+    ``None`` stands for a list that declares the verb without ``on_finish``.
+    """
+    from cognis.rendering.rich_pages import rich_block_roots
+
+    found: dict[str, set[str | None]] = {}
+
+    def visit(blocks: list[Any]) -> None:
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            item = block.get("item")
+            work = item.get("work") if isinstance(item, dict) else None
+            if block.get("type") == "data_table" and isinstance(work, dict):
+                on_finish = work.get("on_finish")
+                for verb in work.get("verbs") or []:
+                    if isinstance(verb, dict) and isinstance(verb.get("id"), str):
+                        found.setdefault(verb["id"], set()).add(
+                            on_finish if isinstance(on_finish, str) else None
+                        )
             for key in ("blocks", "children", "items"):
                 if isinstance(block.get(key), list):
                     visit(block[key])
@@ -257,11 +363,27 @@ def action_work_anchor(payload: dict[str, Any], action: str, inputs: dict[str, A
     return f"action:{action}:{value}"
 
 
+def document_work_origin(app: Any, lineage_id: str, anchor: str | None = None) -> WorkOrigin:
+    """An installed app's document runs the app's work; any other document its own."""
+    if app is not None:
+        return WorkOrigin(type="app", id=app.configuration_id, anchor=anchor)
+    return WorkOrigin(type="document", id=lineage_id, anchor=anchor)
+
+
 def file_binding(actor: Actor, run_id: str, revision: str, name: str) -> str:
     return digest(encode([run_id, revision, name, actor.share_id, actor.guest_session_id]))
 
 
-def file_size_limit(actor: Actor, definition: FileInput) -> int:
+def _file_ref(row: ArtifactRecordRow) -> dict[str, Any]:
+    return ActionFileRef(
+        artifact_id=row.artifact_id,
+        filename=row.filename,
+        mime_type=row.mime_type,
+        size_bytes=row.size_bytes,
+    ).model_dump()
+
+
+def file_size_limit(actor: Actor, definition: FileInput | IntakeInput) -> int:
     return (
         min(definition.max_bytes, ACTION_GUEST_FILE_MAX_BYTES)
         if actor.share_id
@@ -269,7 +391,7 @@ def file_size_limit(actor: Actor, definition: FileInput) -> int:
     )
 
 
-def file_mime_allowed(field: FileInput, mime: str) -> bool:
+def file_mime_allowed(field: FileInput | IntakeInput, mime: str) -> bool:
     return not field.accept or any(
         mime == pattern or (pattern.endswith("/*") and mime.startswith(pattern[:-1]))
         for pattern in field.accept
@@ -369,6 +491,8 @@ class RichActions:
         request: ActionRunRequest,
         admits: Callable[[DeliverableRow], bool] | None = None,
         authorize: Callable[[AsyncSession, str], Awaitable[None]] | None = None,
+        *,
+        work_finish: bool = False,
     ) -> ActionRunResponse:
         """Admit once, before dispatch, with no caller authority over owner execution.
 
@@ -376,10 +500,19 @@ class RichActions:
         then requires to still be the lineage head (the document chat's own action list).
         ``authorize`` rechecks a caller's own authority over that head inside the
         admission transaction (an agent's write access), raising FeedbackError to refuse.
+        ``work_finish`` marks the server's finish hook (core/work_finish_hooks.py): an
+        action an item list declares as ``on_finish`` runs only that way, so no reader,
+        chat or agent can record a result the work did not have.
         """
-        if len(encode(request.model_dump(mode="json"))) > 32_000:
+        request_bytes = len(encode(request.model_dump(mode="json")))
+        if request_bytes > INTAKE_REQUEST_MAX_BYTES:
             raise FeedbackError(422, "inputs_too_large", "Action inputs exceed the size limit")
         subject, head, surface, _ = await self.read(actor, subject_id, act=True)
+        unchanged = request.retry_of is not None and not request.inputs
+        if request.retry_of is not None and unchanged:
+            request = request.model_copy(
+                update={"idempotency_key": _retry_key(request.retry_of), "item_label": None}
+            )
         run_id = action_run_id(actor, subject.lineage_id, action_name, request.idempotency_key)
         async with self.factory() as db:
             existing = await db.get(DeliverableActionRun, run_id)
@@ -392,6 +525,15 @@ class RichActions:
                     existing.submission_id,
                 )
             return await self.get(actor, subject_id, run_id)
+        failed: DeliverableActionRun | None = None
+        if request.retry_of is not None:
+            failed, request = await self._retry_request(
+                actor, head, action_name, request, unchanged=unchanged
+            )
+            if unchanged:
+                # The same data runs on the document as it is now, whichever revision failed.
+                viewed = head
+        kept_files = _kept_files(failed.inputs) if failed is not None else set()
         undone: tuple[DeliverableActionRun, ActionUndo] | None = None
         if request.undo_of is not None:
             undone, request = await self._undo_request(
@@ -421,6 +563,19 @@ class RichActions:
         definition = actions.get(action_name)
         if definition is None:
             raise FeedbackError(404, "not_found", "Action not found")
+        if definition.person_only:
+            raise FeedbackError(
+                409, "action_removed", "This action was removed; update the app this belongs to"
+            )
+        finish_actions = set().union(*work_finish_actions(head.rich_payload or {}).values())
+        if (action_name in finish_actions) != work_finish:
+            raise FeedbackError(
+                403, "action_not_declared", "This action runs only when board work finishes"
+            )
+        if request_bytes > ACTION_REQUEST_MAX_BYTES and not any(
+            isinstance(field, IntakeInput) for field in definition.inputs.values()
+        ):
+            raise FeedbackError(422, "inputs_too_large", "Action inputs exceed the size limit")
         origin = str((head.render_metadata or {}).get("actions_origin", "agent_composed"))
         try:
             workflow = await resolve_action_workflow(
@@ -451,34 +606,64 @@ class RichActions:
                 422, "missing_inputs", f"Provide at least one of: {', '.join(missing)}."
             )
         files: list[ArtifactRecordRow] = []
+        recordings: list[str] = []
         try:
             async with self.factory() as db:
                 for name, field in definition.inputs.items():
-                    if not isinstance(field, FileInput):
-                        continue
-                    refs = []
-                    for artifact_id in evaluated.inputs[name]:
-                        row = await db.get(ArtifactRecordRow, artifact_id)
-                        self._validate_file(
-                            row,
-                            actor,
-                            run_id,
-                            head.deliverable_id,
-                            name,
-                            field,
-                            subject.owner_email,
-                        )
-                        assert row is not None
-                        files.append(row)
-                        refs.append(
-                            ActionFileRef(
-                                artifact_id=row.artifact_id,
-                                filename=row.filename,
-                                mime_type=row.mime_type,
-                                size_bytes=row.size_bytes,
-                            ).model_dump()
-                        )
-                    evaluated.inputs[name] = refs
+                    if isinstance(field, FileInput):
+                        refs = []
+                        for artifact_id in evaluated.inputs[name]:
+                            row = await db.get(ArtifactRecordRow, artifact_id)
+                            if failed is not None and artifact_id in kept_files:
+                                self._validate_kept_file(row, actor, failed, field)
+                            else:
+                                self._validate_file(
+                                    row,
+                                    actor,
+                                    run_id,
+                                    head.deliverable_id,
+                                    name,
+                                    field,
+                                    subject.owner_email,
+                                )
+                            assert row is not None
+                            files.append(row)
+                            refs.append(_file_ref(row))
+                        evaluated.inputs[name] = refs
+                    elif isinstance(field, IntakeInput):
+                        value = evaluated.inputs[name]
+                        intake_files = []
+                        for artifact_id in value["files"]:
+                            row = await db.get(ArtifactRecordRow, artifact_id)
+                            if failed is not None and artifact_id in kept_files:
+                                self._validate_kept_file(row, actor, failed, field)
+                            else:
+                                try:
+                                    self._validate_file(
+                                        row,
+                                        actor,
+                                        run_id,
+                                        head.deliverable_id,
+                                        name,
+                                        field,
+                                        subject.owner_email,
+                                    )
+                                except FeedbackError as exc:
+                                    # Anything but the caller's own upload for this run,
+                                    # including another person's file, is refused alike.
+                                    raise FeedbackError(
+                                        403, "file_not_allowed", "A file is not available to you"
+                                    ) from exc
+                            assert row is not None
+                            files.append(row)
+                            intake_files.append(_file_ref(row))
+                        value["files"] = intake_files
+                        recordings.extend(value["recordings"])
+            files.extend(
+                await self._intake_recordings(
+                    actor, run_id, head.deliverable_id, subject.owner_email, definition, evaluated
+                )
+            )
         except FeedbackError:
             async with self.factory() as db:
                 winner = await db.get(DeliverableActionRun, run_id)
@@ -543,18 +728,61 @@ class RichActions:
                 )
             if authorize is not None:
                 await authorize(db, head.deliverable_id)
+            # Under the admission transaction: a recording shared with the caller a moment
+            # ago may have been unshared since its transcript was copied.
+            for recording_id in recordings:
+                if await readable_recording(db, recording_id, actor.user_email or "") is None:
+                    raise FeedbackError(
+                        403, "recording_not_allowed", "A recording is not available to you"
+                    )
             if undone is not None:
                 # Under the lineage lock: a concurrent change or undo of the item wins.
                 blocked = await self._undo_blocked(db, *undone)
                 if blocked is not None:
                     raise FeedbackError(409, "undo_unavailable", _UNDO_REFUSALS[blocked])
+            if failed is not None and failed.task_id is not None:
+                # Locked: resuming the failed task itself must not run beside this.
+                task_status = await db.scalar(
+                    select(Task.status).where(Task.task_id == failed.task_id).with_for_update()
+                )
+                if task_status not in {None, "failed", "cancelled"}:
+                    raise FeedbackError(409, "not_a_failure", _NOT_A_FAILURE)
             # An undo is its own run: joining an identical direct run would record no reversal.
-            if not definition.confirm_in_view and undone is None:
+            # A finish run records one result; joining another result's run would drop it.
+            # A retry would join the very run it tries again.
+            if (
+                not definition.confirm_in_view
+                and undone is None
+                and failed is None
+                and not work_finish
+            ):
                 # Under the lineage lock, so identical concurrent requests serialize here.
                 await self._join_identical(db, head, context, evaluated.source_vector, reuse_digest)
             # Adoption competes with expiry cleanup through the same conditional
             # update. Run/task creation owns commit, so rejection releases every file.
             for row in files:
+                if failed is not None and row.artifact_id in kept_files:
+                    # The new run takes the file over: a file belongs to one run at a time.
+                    binding = (row.source_anchor or "").split(":", 1)[1]
+                    moved = await db.scalar(
+                        update(ArtifactRecordRow)
+                        .where(
+                            ArtifactRecordRow.artifact_id == row.artifact_id,
+                            ArtifactRecordRow.status == "attached",
+                            ArtifactRecordRow.deleted_at.is_(None),
+                            ArtifactRecordRow.source_anchor == row.source_anchor,
+                        )
+                        .values(
+                            source_anchor=f"{run_id}:{binding}",
+                            owner_agent_id=head.owner_agent_id,
+                            conversation_id=conversation_id or head.conversation_id,
+                            project_id=head.project_id,
+                        )
+                        .returning(ArtifactRecordRow.artifact_id)
+                    )
+                    if moved is None:
+                        raise FeedbackError(409, "upload_unavailable", _FILE_TAKEN)
+                    continue
                 adopted = await db.scalar(
                     update(ArtifactRecordRow)
                     .where(
@@ -787,7 +1015,7 @@ class RichActions:
             (head.rich_payload or {}).get("actions", {})
         ).get(action)
         field = definition.inputs.get(name) if definition else None
-        if not isinstance(field, FileInput):
+        if not isinstance(field, FileInput | IntakeInput):
             raise FeedbackError(422, "invalid_input", "File input not found")
         assert definition is not None
         if not 0 <= slot < field.max_files:
@@ -813,14 +1041,7 @@ class RichActions:
                 )
             if previous.status == "attached":
                 run = await self.get(actor, subject_id, run_id)
-                if any(
-                    isinstance(value, list)
-                    and any(
-                        isinstance(item, dict) and item.get("artifact_id") == artifact_id
-                        for item in value
-                    )
-                    for value in run.inputs.values()
-                ):
+                if artifact_id in action_file_ids(run.inputs):
                     return ActionFileRef(
                         artifact_id=previous.artifact_id,
                         filename=previous.filename,
@@ -836,12 +1057,22 @@ class RichActions:
                 mime_type=previous.mime_type,
                 size_bytes=previous.size_bytes,
             )
-        await self.feedback.public.rate(
-            actor,
-            f"action:{subject.lineage_id}:{action}",
+        # One submission may stage every upload slot it declares, so uploads have their own
+        # action-wide budget: the action's rate times all its slots, apart from the run rate.
+        runs_per_minute = (
             min(definition.limit_per_minute or 6, 4)
             if actor.share_id
-            else definition.limit_per_minute or 6,
+            else definition.limit_per_minute or 6
+        )
+        await self.feedback.public.rate(
+            actor,
+            f"action-upload:{subject.lineage_id}:{action}",
+            runs_per_minute
+            * sum(
+                slot.max_files
+                for slot in definition.inputs.values()
+                if isinstance(slot, FileInput | IntakeInput)
+            ),
         )
         total = 0
         # The first bytes tell a HEIF photo apart whatever type the browser declared.
@@ -957,13 +1188,7 @@ class RichActions:
     ) -> dict[str, str]:
         """Expose only an input of a run the caller can currently read."""
         run = await self.get(actor, subject_id, run_id)
-        if not any(
-            isinstance(value, list)
-            and any(
-                isinstance(item, dict) and item.get("artifact_id") == artifact_id for item in value
-            )
-            for value in run.inputs.values()
-        ):
+        if artifact_id not in action_file_ids(run.inputs):
             raise FeedbackError(404, "not_found", "Action file not found")
         async with self.factory() as db:
             row = await db.get(ArtifactRecordRow, artifact_id)
@@ -991,7 +1216,7 @@ class RichActions:
         run_id: str,
         revision: str,
         name: str,
-        field: FileInput,
+        field: FileInput | IntakeInput,
         owner: str,
     ) -> None:
         if (
@@ -1007,6 +1232,124 @@ class RichActions:
             or not file_mime_allowed(field, row.mime_type)
         ):
             raise FeedbackError(422, "invalid_upload", "Invalid or expired action upload")
+
+    @staticmethod
+    def _validate_kept_file(
+        row: ArtifactRecordRow | None,
+        actor: Actor,
+        failed: DeliverableActionRun,
+        field: FileInput | IntakeInput,
+    ) -> None:
+        """A file of the failed run, still there, unused by a newer one and still accepted."""
+        if row is None or row.status != "attached" or not artifact_row_is_live(row):
+            raise FeedbackError(
+                409, "upload_unavailable", "A file sent with this is gone. Choose it again."
+            )
+        if not (row.source_anchor or "").startswith(f"{failed.run_id}:"):
+            raise FeedbackError(409, "upload_unavailable", _FILE_TAKEN)
+        if row.size_bytes > file_size_limit(actor, field) or not file_mime_allowed(
+            field, row.mime_type
+        ):
+            raise FeedbackError(
+                422, "invalid_inputs", "This action no longer takes a file sent with it."
+            )
+
+    async def _intake_recordings(
+        self,
+        actor: Actor,
+        run_id: str,
+        revision: str,
+        owner: str,
+        definition: ActionDefinition,
+        evaluated: Any,
+    ) -> list[ArtifactRecordRow]:
+        """Resolve each intake recording the caller may read to a run-bound transcript copy.
+
+        The workflow runs with the app owner's authority, not the caller's, so it gets a
+        copy of the transcript text staged like an upload for this run instead of the
+        recording. A recording without a transcript yet is handed over as its ID with
+        ``transcript_pending``.
+        """
+        staged: list[ArtifactRecordRow] = []
+        for name, field in definition.inputs.items():
+            if not isinstance(field, IntakeInput):
+                continue
+            value = evaluated.inputs[name]
+            resolved = []
+            for recording_id in value["recordings"]:
+                async with self.factory() as db:
+                    readable = await readable_recording(db, recording_id, actor.user_email or "")
+                    transcript = (
+                        await db.get(ArtifactRecordRow, readable[0].transcript_artifact_id)
+                        if readable is not None and readable[0].transcript_artifact_id
+                        else None
+                    )
+                if readable is None or actor.user_email is None:
+                    raise FeedbackError(
+                        403, "recording_not_allowed", "A recording is not available to you"
+                    )
+                text = (
+                    await agent_text(self.factory, self.store, recording_id)
+                    if transcript is not None and artifact_row_is_live(transcript)
+                    else None
+                )
+                if text is None:
+                    resolved.append({"recording_id": recording_id, "transcript_pending": True})
+                    continue
+                body = ("\n".join([text[0], "", *text[1]]) + "\n").encode()
+                # Its own anchor: a copy left by a refused admission never passes as an upload
+                # of ``files``, which would skip the recording check at admission.
+                binding = f"{file_binding(actor, run_id, revision, name)}:recording"
+                assert transcript is not None
+                artifact_id = (
+                    "art_"
+                    + digest(encode([binding, recording_id, transcript.artifact_id, len(body)]))[
+                        :32
+                    ]
+                )
+                async with self.factory() as db:
+                    row = await db.get(ArtifactRecordRow, artifact_id)
+                if row is None:
+
+                    async def chunks(data: bytes = body) -> AsyncIterator[bytes]:
+                        yield data
+
+                    try:
+                        await stage_attachment(
+                            factory=self.factory,
+                            store=self.store,
+                            artifact_id=artifact_id,
+                            filename=f"transcript-{recording_id}.txt",
+                            mime_type="text/plain",
+                            kind="file",
+                            size_bytes=len(body),
+                            chunks=chunks(),
+                            owner_email=owner,
+                            author_email=actor.user_email,
+                            purpose="action_input",
+                            binding=binding,
+                        )
+                    except IntegrityError as exc:
+                        raise FeedbackError(
+                            409, "upload_in_progress", "Upload is still in progress. Try again."
+                        ) from exc
+                    async with self.factory() as db:
+                        row = await db.get(ArtifactRecordRow, artifact_id)
+                assert row is not None
+                if row.status != "temporary" or not row.content_hash:
+                    raise FeedbackError(
+                        409, "upload_in_progress", "Upload is still in progress. Try again."
+                    )
+                staged.append(row)
+                resolved.append(
+                    {
+                        "recording_id": recording_id,
+                        "transcript_pending": False,
+                        "transcript": _file_ref(row),
+                    }
+                )
+            value["recordings"] = resolved
+        return staged
 
     async def _workflow(
         self,
@@ -1025,12 +1368,10 @@ class RichActions:
             if run is not None and run.task_id:
                 return
             app = await app_owner(db, ("rich_document",), lineage_id)
-        # An installed app's document runs the app's work; any other document its own.
-        anchor = action_work_anchor(head.rich_payload or {}, context.action, context.inputs)
-        work_origin = (
-            WorkOrigin(type="app", id=app.configuration_id, anchor=anchor)
-            if app is not None
-            else WorkOrigin(type="document", id=lineage_id, anchor=anchor)
+        work_origin = document_work_origin(
+            app,
+            lineage_id,
+            action_work_anchor(head.rich_payload or {}, context.action, context.inputs),
         )
         state = pin_effective_workflow(WorkflowState(action_context=context), workflow)
         assert head.owner_agent_id is not None
@@ -1157,7 +1498,7 @@ class RichActions:
 
     async def get(self, actor: Actor, subject_id: str, run_id: str) -> ActionRunResponse:
         """Read one run under current document access and reconcile canonical state."""
-        subject, _, _, _ = await self.read(actor, subject_id)
+        subject, _, _, caps = await self.read(actor, subject_id)
         async with self.factory() as db:
             row = await db.get(DeliverableActionRun, run_id)
             if (
@@ -1172,6 +1513,7 @@ class RichActions:
         response = await self._sync(row)
         actions = await self._head_actions(subject.lineage_id)
         response = await self._with_undo(actions, actor, row, response, {})
+        [response] = await self._with_retry(actor, caps.act, [row], [response])
         return self._visible(actor, subject.owner_email, response)
 
     async def _head_actions(self, lineage_id: str) -> dict[str, ActionDefinition]:
@@ -1229,6 +1571,119 @@ class RichActions:
                 payload.get("data_sources", {}),
             )
         return revisions[deliverable_id]
+
+    async def _retry_request(
+        self,
+        actor: Actor,
+        head: DeliverableRow,
+        action_name: str,
+        request: ActionRunRequest,
+        *,
+        unchanged: bool,
+    ) -> tuple[DeliverableActionRun, ActionRunRequest]:
+        """Resolve a retry: the caller's own failed run and, when unchanged, what they entered."""
+        assert request.retry_of is not None
+        async with self.factory() as db:
+            failed = await db.get(DeliverableActionRun, request.retry_of)
+        if (
+            failed is None
+            or failed.lineage_id != head.lineage_id
+            or failed.action != action_name
+            or failed.triggered_by != action_identity(actor)
+        ):
+            raise FeedbackError(404, "not_found", "Action run not found")
+        synced = await self._sync(failed)
+        if (
+            synced.status not in {"failed", "cancelled"}
+            or failed.undo_of is not None
+            or request.undo_of is not None
+        ):
+            raise FeedbackError(409, "not_a_failure", _NOT_A_FAILURE)
+        if not request.confirm_repeat:
+            reason = await self._repeat_reason(head, failed)
+            if reason is not None:
+                raise FeedbackError(409, "repeat_unconfirmed", reason)
+        if not unchanged:
+            return failed, request
+        return failed, request.model_copy(
+            update={
+                "inputs": _entered(failed.inputs),
+                "params": dict(failed.params or {}),
+                "item_label": failed.item_label,
+            }
+        )
+
+    async def _repeat_reason(
+        self, head: DeliverableRow, failed: DeliverableActionRun
+    ) -> str | None:
+        """Why running a failed run's data again needs the person's word, if it does."""
+        await hydrate_deliverable_payload(head, self.store)
+        payload = head.rich_payload or {}
+        async with self.factory() as db:
+            later = await db.scalars(
+                select(DeliverableActionRun).where(
+                    DeliverableActionRun.lineage_id == failed.lineage_id,
+                    DeliverableActionRun.action == failed.action,
+                    DeliverableActionRun.triggered_by == failed.triggered_by,
+                    DeliverableActionRun.created_at > failed.created_at,
+                    DeliverableActionRun.status == "completed",
+                )
+            )
+            place = action_work_anchor(payload, failed.action, failed.inputs)
+            if any(action_work_anchor(payload, run.action, run.inputs) == place for run in later):
+                return "You did this again since, and it went through. Run it with this data too?"
+            if failed.submission_id is not None:
+                submission = await db.get(FeedbackSubmissionRow, failed.submission_id)
+                acted = submission is None or submission.delivery != "rejected"
+            elif await db.get(Task, failed.task_id or "") is None:
+                acted = True
+            else:
+                steps = await db.scalars(select(StepRun).where(StepRun.task_id == failed.task_id))
+                acted = any(_may_have_acted(step) for step in steps)
+        return "Part of this may already have been done. Run it again?" if acted else None
+
+    async def _with_retry(
+        self,
+        actor: Actor,
+        can_act: bool,
+        rows: Sequence[DeliverableActionRun],
+        responses: Sequence[ActionRunResponse],
+    ) -> Sequence[ActionRunResponse]:
+        """Say which unsuccessful runs this caller may try again, and which already were."""
+        retries = {
+            row.run_id: _retry_id(row)
+            for row, response in zip(rows, responses, strict=True)
+            if response.status in {"failed", "cancelled"}
+        }
+        async with self.factory() as db:
+            started = (
+                set(
+                    await db.scalars(
+                        select(DeliverableActionRun.run_id).where(
+                            DeliverableActionRun.run_id.in_(retries.values())
+                        )
+                    )
+                )
+                if retries
+                else set()
+            )
+        result = []
+        for row, response in zip(rows, responses, strict=True):
+            retry = retries.get(row.run_id)
+            result.append(
+                response
+                if retry is None
+                else response.model_copy(
+                    update={
+                        "retried_by": retry if retry in started else None,
+                        "can_retry": can_act
+                        and retry not in started
+                        and row.undo_of is None
+                        and row.triggered_by == action_identity(actor),
+                    }
+                )
+            )
+        return result
 
     async def _undo_request(
         self,
@@ -1420,19 +1875,14 @@ class RichActions:
             if actions:
                 response = await self._with_undo(actions, actor, row, response, revisions)
             items.append(self._visible(actor, subject.owner_email, response))
+        items = [*await self._with_retry(actor, caps.act, rows, items)]
         return ActionRunsResponse(
             items=items,
             agent_name=(agent.display_name or agent.name) if agent else None,
             can_act=caps.act,
             can_inspect=owner,
             next_cursor=rows[-1].run_id if more else None,
-            work_origin=(
-                None
-                if not owner
-                else WorkOrigin(type="app", id=app.configuration_id)
-                if app is not None
-                else WorkOrigin(type="document", id=subject.lineage_id)
-            ),
+            work_origin=document_work_origin(app, subject.lineage_id) if owner else None,
         )
 
     async def _sync(self, row: DeliverableActionRun) -> ActionRunResponse:

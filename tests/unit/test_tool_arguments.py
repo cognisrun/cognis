@@ -437,5 +437,7 @@ def test_request_credential_schema_explains_approval_continuation() -> None:
     description = REQUEST_CREDENTIAL_TOOL.description
 
     assert "suspends the current turn" in description
-    assert "granted to the current agent before this call returns" in description
+    assert "granted to the agent before this call returns" in description
+    assert "not_allowed_by_agent_owner" in description
+    assert "owner_must_provide" in description
     assert "do not ask the user for the same credential again" in description

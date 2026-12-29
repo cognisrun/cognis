@@ -5,25 +5,25 @@
   let {
     window,
     manager,
-    largeControls = false,
     inspectorExpanded,
     inspectorControlsId,
     onToggleInspector,
     parkWhenMinimized = false,
     canPark = () => true,
+    holdsUnsentWork,
   } = $props<{
     window: WorkspaceWindowState;
     manager: WorkspaceManager;
-    largeControls?: boolean;
     inspectorExpanded?: boolean;
     inspectorControlsId?: string;
     onToggleInspector?: () => void;
     parkWhenMinimized?: boolean;
     canPark?: () => boolean;
+    holdsUnsentWork?: () => Promise<boolean>;
   }>();
 </script>
 
-<WorkspaceWindow {window} {manager} {largeControls} {inspectorExpanded} {inspectorControlsId} {onToggleInspector} {parkWhenMinimized} {canPark}>
+<WorkspaceWindow {window} {manager} {inspectorExpanded} {inspectorControlsId} {onToggleInspector} {parkWhenMinimized} {canPark} {holdsUnsentWork}>
   {#snippet children()}
     <input data-testid="workspace-child-state" value="preserved" />
   {/snippet}

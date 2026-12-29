@@ -13,6 +13,8 @@ from cognis.api.chat_v2.schemas import MessageTimelineItem, ToolCallTimelineItem
 from cognis.core.document_chat_policy import (
     DOCUMENT_ACTION_RUN,
     DOCUMENT_REVISE,
+    DOCUMENT_WORK,
+    only_reads_work,
 )
 from cognis.core.step_profiles import STEP_PROFILE_UNAVAILABLE
 from cognis.models.document_chat import DocumentChatItem
@@ -24,6 +26,7 @@ TRANSCRIPT_ITEMS = 100
 # The document tools readers see as events, by the event they show.
 EVENT_TOOLS: dict[str, Literal["revised", "action", "source"]] = {
     DOCUMENT_ACTION_RUN: "action",
+    DOCUMENT_WORK: "action",
     DOCUMENT_REVISE: "revised",
     "document_source_write": "source",  # Historical transcript only.
     "data_sql": "source",
@@ -92,7 +95,11 @@ def project_items(timeline: list[Any]) -> list[DocumentChatItem]:
                     created_at=item.created_at,
                 )
             )
-        elif isinstance(item, ToolCallTimelineItem) and item.tool_name in EVENT_TOOLS:
+        elif (
+            isinstance(item, ToolCallTimelineItem)
+            and item.tool_name in EVENT_TOOLS
+            and not only_reads_work(item.tool_name, item.arguments)
+        ):
             items.append(_event(item))
     return items
 
@@ -116,6 +123,7 @@ def _event(item: ToolCallTimelineItem) -> DocumentChatItem:
     label = str(
         result.get("label")
         or arguments.get("action")
+        or arguments.get("operation")
         or arguments.get("source")
         or arguments.get("summary")
         or ""

@@ -20,6 +20,9 @@ export const SUPPORTED_RICH_BLOCK_TYPES = new Set([
   'action',
   'actions',
   'action_history',
+  'proposal',
+  'work_list',
+  'item_filter',
   'metric',
   'kv',
   'key_value',
@@ -62,6 +65,8 @@ export const SUPPORTED_RICH_BLOCK_TYPES = new Set([
 
 export interface RichPage {
   layout?: 'board';
+  /** `compact`: the reader's header is one low row of title and tabs on this page. */
+  header?: 'compact';
   when?: { query: string } | { param: string; equals: boolean | number | string };
   /** One tab per row of the query; the tab sets `param` to the row's value. */
   repeat?: { query: string; param: string };
@@ -77,6 +82,8 @@ export interface RichDeliverablePayload {
   follow_ups?: RichFollowUp[];
   actions?: Record<string, import('./components/rich/actions').ActionDefinition>;
   chat?: import('./components/rich/document-chat').DocumentChatDeclaration;
+  /** Keyboard shortcuts the document adds to the reader's keymap (validated on publish). */
+  shortcuts?: import('./rich/keymap').DeclaredShortcut[];
   data_sources?: Record<string, { artifact: string; pinned?: string }>;
   params?: Record<string, RichParameter>;
   timezone?: string;
@@ -129,7 +136,7 @@ export function privateDeliverableMediaUrl(
 
 /** Widths the deliverable media routes serve as downscaled copies (`?w=`). */
 export type RichMediaWidth = 160 | 320 | 640 | 960 | 1280 | 1920;
-const DELIVERABLE_MEDIA_PATH = /^\/api\/v1\/deliverables\/(?:share\/[^/]+|[^/]+)\/media\/media_[0-9a-f]+$/;
+const DELIVERABLE_MEDIA_PATH = /^\/api\/v1\/(?:deliverables\/(?:share\/[^/]+|[^/]+)|public\/feedback)\/media\/media_[0-9a-f]+$/;
 
 /**
  * URL of a deliverable image sized for a slot `width` pixels wide (device
@@ -314,6 +321,7 @@ export function normalizeRichDeliverable(value: unknown): RichDeliverablePayload
     actions: raw.actions as RichDeliverablePayload['actions'],
     chat: raw.chat && typeof raw.chat === 'object' && !Array.isArray(raw.chat)
       ? raw.chat as RichDeliverablePayload['chat'] : undefined,
+    shortcuts: list('shortcuts').filter((item) => typeof item.key === 'string' && typeof item.label === 'string') as unknown as RichDeliverablePayload['shortcuts'],
     metadata,
     media_manifest: raw.media_manifest && typeof raw.media_manifest === 'object' && !Array.isArray(raw.media_manifest)
       ? Object.fromEntries(Object.entries(raw.media_manifest as Record<string, unknown>)
@@ -324,12 +332,16 @@ export function normalizeRichDeliverable(value: unknown): RichDeliverablePayload
 }
 
 export type RichBinding<T> = T | { bind: string } | { query: string };
-export type RichParameter =
-  | { type: 'enum'; history?: boolean; multiple?: boolean; options: (string | number)[] | { bind: string } | { query: string }; default?: string | number | (string | number)[] | null }
+export type RichParameter = (
+  | { type: 'enum'; history?: boolean; transient?: boolean; multiple?: boolean; options: (string | number)[] | { bind: string } | { query: string }; default?: string | number | (string | number)[] | null }
   | { type: 'date_range'; default: string | [string, string]; max_span_days: number; presets?: string[] | null; transient?: boolean }
   | { type: 'number'; min: number; max: number; default: number }
   | { type: 'boolean'; default?: boolean }
-  | { type: 'text'; max_length: number; default?: string; transient?: boolean };
+  | { type: 'text'; max_length: number; default?: string; transient?: boolean }
+) & {
+  /** `page`: each document page remembers its own value (cognis/models/rich_data.py `scope`). */
+  scope?: 'document' | 'page';
+};
 
 /**
  * The data response as sent: each distinct enum choice list once in `action_choice_sets`,

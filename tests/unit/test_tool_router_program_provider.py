@@ -14,6 +14,7 @@ from cognis.api import runtime_support
 from cognis.bootstrap import bootstrap_runtime
 from cognis.config import load_config
 from cognis.core.executor_policy import ExecutorPolicy
+from cognis.core.mcp_values import ExecutorMCPRuntime
 from cognis.core.program_config import PROGRAM_RUNTIME_TOOL_NAMES
 from cognis.core.program_plan import build_effective_program_plan, describe_program_tool
 from cognis.core.tool_router import ToolRouter
@@ -367,8 +368,8 @@ async def test_runtime_factory_retains_program_state_across_turn_cleanup(
     async def _skills(*_: object, **__: object) -> ResolvedSkillSet:
         return ResolvedSkillSet()
 
-    async def _mcp_servers(*_: object, **__: object) -> list[object]:
-        return []
+    async def _mcp_servers(*_: object, **__: object) -> ExecutorMCPRuntime:
+        return ExecutorMCPRuntime()
 
     async def _secrets(*_: object) -> dict[str, str]:
         return {}

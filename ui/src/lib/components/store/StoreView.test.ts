@@ -183,7 +183,7 @@ describe('store', () => {
     const { rerender } = render(StoreView, { tab: 'installed', onSelect: vi.fn() });
     const row = await screen.findByTestId('installed-row');
     expect(row).toHaveTextContent('Journal');
-    expect(row).toHaveTextContent('1.4.1');
+    expect(row).toHaveTextContent('1.4.4');
     expect(row).toHaveTextContent('Included with Cognis');
     expect(row).toHaveTextContent('2 apps · Error');
     expect(screen.queryByText(/^Update to/)).not.toBeInTheDocument();

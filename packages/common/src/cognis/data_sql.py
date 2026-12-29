@@ -53,9 +53,11 @@ GUARD_VIEW = "cognis_guard"
 class SQLUserError(ValueError):
     """A statement's own error() call stopped the batch; ``message`` is display-safe."""
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
         super().__init__(SQL_USER_ERROR)
         self.message = message
+        # A guard's rule ID and how many rows broke it: package-defined, never row values.
+        self.details = details or {}
 
 
 class SQLError(ValueError):
@@ -291,7 +293,14 @@ def _check_guards(
     sources: dict[str, dict[str, Any]],
     user_errors: UserErrors,
 ) -> None:
-    """Reject the open transaction when a written DuckDB source's guard view returns a row."""
+    """Reject the open transaction when a written DuckDB source's guard view returns a row.
+
+    A guard with a ``rule`` column names its checks: the error then carries the first
+    problem's rule ID and how many rows break that rule, so a caller that must not
+    show the problem text (it holds row values) can still say which check failed.
+    A rule ID counts only when it is a string literal of the view's own definition,
+    so a value read from a row is never reported as one.
+    """
     import duckdb
 
     for alias in sorted(dirty):
@@ -299,17 +308,35 @@ def _check_guards(
             continue
         found = connection.execute(
             # DuckDB matches identifiers case-insensitively, and so does this lookup.
-            "SELECT database_name, schema_name, view_name FROM duckdb_views() "
+            "SELECT database_name, schema_name, view_name, sql FROM duckdb_views() "
             "WHERE lower(database_name) = ? AND lower(schema_name) = 'main' "
             "AND lower(view_name) = ?",
             [alias.lower(), GUARD_VIEW],
         ).fetchone()
         if found is None:
             continue
+        view = ".".join(map(quote, found[:3]))
+        named = connection.execute(
+            "SELECT 1 FROM duckdb_columns() WHERE lower(database_name) = ? "
+            "AND lower(schema_name) = 'main' AND lower(table_name) = ? AND lower(column_name) = 'rule'",
+            [alias.lower(), GUARD_VIEW],
+        ).fetchone()
+        details: dict[str, Any] = {}
         try:
             row = connection.execute(
-                f"SELECT CAST(problem AS VARCHAR) FROM {'.'.join(map(quote, found))} LIMIT 1"
+                f"SELECT CAST(problem AS VARCHAR), "
+                f"{'CAST(rule AS VARCHAR)' if named else 'NULL'} FROM {view} LIMIT 1"
             ).fetchone()
+            if (
+                row is not None
+                and row[1]
+                and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", row[1])
+                and f"'{row[1]}'" in (found[3] or "")
+            ):
+                count = connection.execute(
+                    f"SELECT count(*) FROM {view} WHERE rule = ?", [row[1]]
+                ).fetchone()
+                details = {"rule": row[1], "rows": int(count[0]) if count else 0}
         except duckdb.OutOfMemoryException:
             raise
         except duckdb.Error as exc:
@@ -325,7 +352,8 @@ def _check_guards(
             raise SQLUserError(
                 user_error_text(row[0])
                 if row[0]
-                else f"The {GUARD_VIEW} view of source '{alias}' rejected the batch."
+                else f"The {GUARD_VIEW} view of source '{alias}' rejected the batch.",
+                details,
             )
 
 

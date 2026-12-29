@@ -105,7 +105,7 @@ async def fetch_reddit_thread(
         response = await client.get(json_url, headers=json_headers)
         response.raise_for_status()
     data = response.json()
-    document = _reddit_document(
+    document = reddit_thread_document(
         data, requested_url=url, json_url=json_url, output_format=output_format
     )
     if document is None:
@@ -121,13 +121,14 @@ async def fetch_reddit_thread(
     )
 
 
-def _reddit_document(
+def reddit_thread_document(
     data: Any,
     *,
     requested_url: str,
     json_url: str,
     output_format: str,
 ) -> ExtractedDocument | None:
+    """Format an already-fetched thread ``.json`` payload, or ``None`` if it has no post."""
     post = _first_post(data)
     if not post:
         return None

@@ -100,7 +100,7 @@ describe('Ongoing work navigation and details', () => {
       work('loop', { work_id: 'loop-1', title: 'Check CI', status: 'waiting', subtitle: 'Every 10 minutes' }),
     ] });
     const headings = screen.getAllByRole('heading', { level: 3 }).map((heading) => heading.textContent?.replace(/\s+/g, ' ').trim());
-    expect(headings).toEqual(['Todos', 'Loops & goals (1)', 'Tasks (1)', 'Background commands (1)']);
+    expect(headings).toEqual(['Loops & goals (1)', 'Tasks (1)', 'Background commands (1)']);
     expect(screen.queryByRole('region', { name: 'Agent sessions' })).not.toBeInTheDocument();
     expect(within(screen.getByRole('region', { name: 'Loops & goals' })).getByText('Every 10 minutes')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Ongoing work/ })).toHaveTextContent(

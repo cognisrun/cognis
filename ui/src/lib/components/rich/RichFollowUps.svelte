@@ -13,10 +13,13 @@
   import type { RichFollowUp } from '$lib/rich-deliverable';
   import WorkAnchor from '$lib/components/work/WorkAnchor.svelte';
   import { insertOptimisticWork, type ShownWorkItem } from '$lib/stores/workItems';
+  import { conversationOpener, elementAnchor } from '$lib/feedback/conversation-opener';
+  import { ACTION_OVERLAY_TARGET } from './actions';
 
   let { revision, items }: { revision: string; items: RichFollowUp[] } = $props();
   const surface = getFeedbackSurface();
   const loadOutbox = getContext<LoadFeedbackOutbox | undefined>(CHAT_FEEDBACK_OUTBOX);
+  const overlayTarget = getContext<(() => HTMLElement | null) | undefined>(ACTION_OVERLAY_TARGET);
   const bound = $derived(surface?.binding?.source);
   let source = $state.raw<ResolvedFeedbackSource | null>(null);
   let scope: Map<string, FollowUpSend>;
@@ -27,6 +30,8 @@
   let pending = $state.raw<FollowUpSend | null>(null);
   let lastSend = 0;
   let online = $state(navigator.onLine);
+  let section = $state<HTMLElement>();
+  const openConversation = conversationOpener();
 
   onMount(() => { if (online && surface?.available) void surface.prepare?.(); });
   $effect(() => {
@@ -81,6 +86,15 @@
         notice = result.work === 'queued' ? 'Follow-up queued.' : 'Follow-up sent.';
         pending = null;
         showStarted(action, result.admission);
+        // The conversation it went to opens next to the buttons: the person stays in the document.
+        if (result.admission?.kind === 'conversation_turn' && openConversation) {
+          openConversation({
+            conversationId: result.admission.conversation_id,
+            anchor: elementAnchor(() => section, overlayTarget),
+            title: items[action.index]?.label ?? 'Follow-up',
+            context: action.comment,
+          });
+        }
       } else if (result.delivery === 'rejected') {
         notice = 'Comment saved but not sent. Review it in Comments.';
         pending = null;
@@ -109,7 +123,7 @@
 
 <svelte:window ononline={() => { online = true; void surface?.prepare?.(); }} onoffline={() => { online = false; }} />
 {#if producer && (items.length || pending || notice)}
-  <section class="mt-5 print:hidden" aria-label="Send a follow-up">
+  <section bind:this={section} class="mt-5 print:hidden" aria-label="Send a follow-up">
     <p class="mb-2 text-sm text-secondary">Send a follow-up</p>
     <div class="flex flex-wrap gap-2">
       {#each items as item}

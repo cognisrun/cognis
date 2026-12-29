@@ -5,9 +5,10 @@ from __future__ import annotations
 import base64
 import html
 import json
+import time
 from collections.abc import Callable, Coroutine
 from types import SimpleNamespace
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Query, Request, Response
@@ -26,7 +27,7 @@ from cognis.core.feedback.service import FeedbackService
 from cognis.core.feedback.sources import SOURCE_ADAPTER, SourceEvidence
 from cognis.core.feedback.submissions import DispatchCommand
 from cognis.core.public_document_audio import public_audio_job, public_audio_request
-from cognis.core.rich_data import data_service
+from cognis.core.rich_data import data_service, item_notes_for
 from cognis.core.speech_models import (
     AudioJobCreate,
     AudioJobView,
@@ -54,6 +55,9 @@ from cognis.models.rich_quiz import reader_payload
 from cognis.rendering.deliverables import render_standalone_shell
 from cognis.store import feedback_models as rows
 from cognis.store.content_liveness import deliverable_row_is_readable
+
+if TYPE_CHECKING:
+    from cognis.store.models import DeliverableRow
 
 
 class FeedbackRoute(APIRoute):
@@ -216,7 +220,7 @@ async def public_rich_data(
         note_contents_access(
             "artifact", (item.artifact_id for item in evaluated.source_vector.values()), "public"
         )
-        return evaluated
+        return item_notes_for(head.rich_payload, evaluated, None)
     except EvaluationError as exc:
         if str(exc) != "invalid_page":
             raise
@@ -265,6 +269,69 @@ async def public_custom_asset(artifact_id: str, request: Request) -> Response:
         raise FeedbackError(404, "not_found", "Custom block asset unavailable") from exc
     note_content_access("artifact", artifact_id, "public")
     return Response(content, media_type=mime_type, headers=CUSTOM_ASSET_HEADERS)
+
+
+@public_router.get(
+    "/media/{media_key}",
+    response_class=Response,
+    responses={200: {"content": {"image/*": {}}}},
+)
+async def public_media(
+    media_key: str,
+    request: Request,
+    capability: str = Query(min_length=1, max_length=4096),
+    w: str | None = None,
+) -> Response:
+    """Serve one image of the shared document to a link reader.
+
+    Images load through plain ``<img>`` requests, which cannot carry the capability header,
+    so the short-lived capability travels in the query instead.
+    """
+    from cognis.api.routes.deliverables import _media_response
+
+    row = await _shared_document(request, capability, "public_media")
+    return await _media_response(
+        request, row, media_key, cache_control="private, max-age=60", width=w
+    )
+
+
+@public_router.get(
+    "/map-tiles/{z}/{x}/{y}.png",
+    response_class=Response,
+    responses={200: {"content": {"image/png": {}}}},
+)
+async def public_map_tile(
+    z: int,
+    x: int,
+    y: int,
+    request: Request,
+    capability: str = Query(min_length=1, max_length=4096),
+) -> Response:
+    """Serve a base-map tile for a map in the shared document, like its images."""
+    from cognis.api.routes.deliverables import _map_tile_response
+
+    row = await _shared_document(request, capability, "public_map_tile")
+    return await _map_tile_response(request, row, z, x, y, expires_at=int(time.time()) + 60)
+
+
+async def _shared_document(request: Request, capability: str, operation: str) -> DeliverableRow:
+    """The deliverable revision a link reader sees, for media requests that carry no header.
+
+    Views load images and tiles in bursts; they get their own budget, as custom assets do.
+    """
+    from cognis.store.deliverable_storage import hydrate_deliverable_payload
+    from cognis.store.models import DeliverableRow
+
+    actor = await public(request, rate=False, capability=capability)
+    await service(request).public.rate(actor, operation, 600)
+    async with service(request).sources.factory() as db:
+        share = await db.get(rows.FeedbackShareRow, actor.share_id)
+        content_ref = str(share.source["content_ref"]) if share is not None else ""
+        row = await db.get(DeliverableRow, content_ref) if content_ref.startswith("dlv_") else None
+    if row is None or not deliverable_row_is_readable(row):
+        raise FeedbackError(404, "not_found", "Shared document is unavailable")
+    await hydrate_deliverable_payload(row, request.app.state.artifact_store)
+    return row
 
 
 @public_router.get("/events")
@@ -392,9 +459,11 @@ async def link_identity(request: Request) -> str | None:
     return user.email
 
 
-async def public(request: Request, *, guest: bool = False, rate: bool = True) -> Actor:
+async def public(
+    request: Request, *, guest: bool = False, rate: bool = True, capability: str | None = None
+) -> Actor:
     verified_email = await link_identity(request)
-    capability = request.headers.get(CAPABILITY_HEADER)
+    capability = capability or request.headers.get(CAPABILITY_HEADER)
     if not capability:
         raise FeedbackError(401, "capability_required", "A comment-share capability is required")
     actor, _ = await service(request).public.actor(

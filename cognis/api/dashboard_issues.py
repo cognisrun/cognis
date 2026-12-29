@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, get_args
@@ -23,14 +23,18 @@ from cognis.api.models import (
     DashboardIssuesSummary,
     DismissedNotice,
 )
+from cognis.core.failure_fixes import failure_fix_target
+from cognis.core.mcp_values import runtime_value_issues
 from cognis.core.packages.health import (
     configuration_health,
     incident_token,
     package_health,
+    superseded_failures,
 )
 from cognis.core.packages.manifest import bundled_packages
 from cognis.core.provider_monitor import REAUTHORIZATION_REQUIRED_ERROR, project_monitor
 from cognis.models.tool import effective_mcp_auth_config
+from cognis.models.workflow import CompletionModeFamily
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.store.models import (
     ExecutorRow,
@@ -134,6 +138,43 @@ async def _app_issues(
             )
         )
     return issues, candidate_limit is not None and len(rows) == candidate_limit
+
+
+async def _repaired_app_schedules(
+    session: AsyncSession, user_email: str, rows: Sequence[Any]
+) -> set[str]:
+    # Each row unpacks as (Schedule, Task | None).
+    """Schedules of installed apps whose last failed run a newer run of the same work repaired.
+
+    An app's health decides this (``superseded_failures``); the schedule's own
+    ``last_run_status`` only follows its own runs, so it stays failed until the next fire.
+    """
+    failed = {
+        schedule.schedule_id: task.task_id
+        for schedule, task in rows
+        if task is not None and task.status == "failed"
+    }
+    if not failed:
+        return set()
+    in_apps = set(
+        await session.scalars(
+            select(PackageLedgerRow.resource_id)
+            .join(
+                PackageConfigurationRow,
+                PackageConfigurationRow.configuration_id == PackageLedgerRow.configuration_id,
+            )
+            .where(
+                PackageLedgerRow.kind == "schedule",
+                PackageLedgerRow.resource_id.in_(failed),
+                PackageConfigurationRow.owner_email == user_email,
+                PackageConfigurationRow.status != "removed",
+            )
+        )
+    )
+    superseded = await superseded_failures(
+        session, user_email, [failed[schedule_id] for schedule_id in in_apps]
+    )
+    return {schedule_id for schedule_id in in_apps if failed[schedule_id] in superseded}
 
 
 async def dismiss_app_issue(
@@ -324,6 +365,9 @@ async def collect_dashboard_issues(
                         sa.and_(
                             Schedule.last_run_status == "failed",
                             Schedule.enabled.is_(True),
+                            # Otherwise the schedule's agent handles its failures;
+                            # the person hears only when it switches itself off.
+                            Schedule.completion_mode_family == CompletionModeFamily.DIRECT.value,
                         ),
                         Schedule.disabled_reason.like("auto_consecutive_failures:%"),
                     ),
@@ -350,11 +394,20 @@ async def collect_dashboard_issues(
             issue = _oauth_issue(rows, server)
             if issue is not None:
                 issues.append(issue)
+    repaired = await _repaired_app_schedules(session, user_email, schedule_rows)
     for schedule, task in schedule_rows:
+        if schedule.schedule_id in repaired:
+            continue
         issue = _schedule_issue(schedule)
         if task is not None:
             issue.task_id = task.task_id
             issue.task_retry_available = task.status == "failed"
+            target = await failure_fix_target(session, task)
+            if target is not None:
+                issue.agent_id = target.agent_id
+                issue.agent_name = target.agent_name
+                issue.agent_conversation_id = target.conversation_id
+                issue.agent_fix = target.state
         issues.append(issue)
 
     issues.extend(app_issues)
@@ -527,6 +580,7 @@ def _executor_issues(
                 )
             )
     metadata = row.runtime_metadata if isinstance(row.runtime_metadata, dict) else {}
+    unavailable: set[str] = set()
     for item in metadata.get("mcp_servers", []):
         if not isinstance(item, dict) or item.get("status") in {None, "ready", "disabled"}:
             continue
@@ -536,7 +590,9 @@ def _executor_issues(
         server = server_by_id.get(server_id)
         if server is None or server.status != "active":
             continue
+        unavailable.add(server_id)
         auth_fault = item.get("authorization_required") is True
+        value_issues = runtime_value_issues(metadata, server_id)
         mcp_resource = DashboardIssueResource(
             type="mcp_server", id=server.server_id, label=server.name
         )
@@ -553,6 +609,8 @@ def _executor_issues(
                 detail=(
                     f"The MCP server failed on executor {row.name} because authorization is required."
                     if auth_fault
+                    else f"It does not run on executor {row.name}. {value_issues[0]['message']}"
+                    if value_issues
                     else f"The MCP server reported status {item.get('status')} on executor {row.name}."
                 ),
                 observed_at=observed_at,
@@ -560,6 +618,25 @@ def _executor_issues(
                 discriminator=row.executor_id,
             )
         )
+    for server_id, server in server_by_id.items():
+        # The server runs, but not with the value its configuration names now.
+        if server_id in unavailable or server.status != "active":
+            continue
+        for value_issue in runtime_value_issues(metadata, server_id)[:1]:
+            issues.append(
+                _issue(
+                    kind="mcp_runtime_fault",
+                    severity="warning",
+                    resource=DashboardIssueResource(
+                        type="mcp_server", id=server.server_id, label=server.name
+                    ),
+                    title=f"{server.name} runs with an older stored value",
+                    detail=f"On executor {row.name}: {value_issue['message']}",
+                    observed_at=observed_at,
+                    action_url="/settings?tab=tools",
+                    discriminator=row.executor_id,
+                )
+            )
     return issues
 
 

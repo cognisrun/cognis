@@ -32,7 +32,8 @@
   import Input from '$lib/components/ui/Input.svelte';
   import { confirmScheduleRunNow } from '$lib/schedules';
   import StatusBadge from '$lib/components/ui/StatusBadge.svelte';
-  import { formatAbsoluteTime, formatRelativeTime } from '$lib/time';
+  import { formatAbsoluteTime, formatRelativeTime, formatShortTime } from '$lib/time';
+  import { anchoredMenu } from '$lib/actions/anchored-menu';
   import { normalizeSelectedAgentProfileId } from '$lib/agents';
   import { policyFromText, policyText, policyEvaluation } from '$lib/session-policy';
   import { confirmAction } from '$lib/stores/confirm';
@@ -43,11 +44,10 @@ import ArrowLeft from 'lucide-svelte/icons/arrow-left';
 import Calendar from 'lucide-svelte/icons/calendar';
 import Check from 'lucide-svelte/icons/check';
 import Clock from 'lucide-svelte/icons/clock';
-import Pause from 'lucide-svelte/icons/pause';
+import Ellipsis from 'lucide-svelte/icons/ellipsis';
 import Play from 'lucide-svelte/icons/play';
 import Save from 'lucide-svelte/icons/save';
 import Timer from 'lucide-svelte/icons/timer';
-import Trash2 from 'lucide-svelte/icons/trash-2';
 import X from 'lucide-svelte/icons/x';
 import Zap from 'lucide-svelte/icons/zap';
 
@@ -129,7 +129,41 @@ import Zap from 'lucide-svelte/icons/zap';
     if (outcome === 'idle') return 'Nothing to do';
     if (outcome === 'dispatched') return 'Started a task';
     if (outcome === 'bypassed') return 'Started a task without a precheck';
+    if (outcome === 'skipped') return `Skipped. ${schedule?.last_check_summary ?? ''}`.trim();
     return '—';
+  }
+
+  const failedRunStatuses = ['failed', 'error'];
+
+  /** One plain sentence for a schedule that is paused; the stored reason code stays under Technical details. */
+  function pausedSentence(reason: string | null): string | null {
+    if (!reason || reason === 'disabled_by_user') return null;
+    if (reason.startsWith('auto_precheck_failures')) return 'Paused: its check kept failing.';
+    if (reason.startsWith('auto_consecutive_failures')) return 'Paused: its runs kept failing.';
+    if (reason === 'access_revoked') return 'Paused: its agent no longer has access.';
+    return 'This schedule is paused.';
+  }
+
+  let technicalOpen = $state(false);
+  let actionsMenu = $state<HTMLDetailsElement>();
+
+  function closeActions(restoreFocus = false): void {
+    if (!actionsMenu?.open) return;
+    actionsMenu.open = false;
+    if (restoreFocus) actionsMenu.querySelector('summary')?.focus();
+  }
+  function actionsOutside(event: PointerEvent): void {
+    if (actionsMenu?.open && event.target instanceof Node && !actionsMenu.contains(event.target)) actionsMenu.open = false;
+  }
+  function actionsKeydown(event: KeyboardEvent): void {
+    if (!actionsMenu?.open) return;
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeActions(true); return; }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    const items = [...actionsMenu.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    if (!items.length) return;
+    event.preventDefault();
+    const index = items.indexOf(document.activeElement as HTMLElement);
+    items[(index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
   }
 
   function cancelEditing(): void {
@@ -417,6 +451,8 @@ import Zap from 'lucide-svelte/icons/zap';
   {#if !embedded}<title>{schedule?.name ?? 'Schedule'} - Cognis</title>{/if}
 </svelte:head>
 
+<svelte:window onpointerdown={actionsOutside} onkeydown={actionsKeydown} />
+
 {#if loading}
   <LoadingState />
 {:else if error}
@@ -435,45 +471,45 @@ import Zap from 'lucide-svelte/icons/zap';
       </button>
       <div class="min-w-0 flex-1">
         <div class="flex min-w-0 flex-wrap items-center gap-2">
-          <h1 class="min-w-0 break-words text-2xl font-bold text-strong [overflow-wrap:anywhere]">{schedule.name}</h1>
+          <h1 class="min-w-0 break-words text-2xl font-bold text-strong ">{schedule.name}</h1>
           {#if !schedule.enabled}
             <Badge class="bg-inset/50 text-muted">Disabled</Badge>
           {/if}
           {#if schedule.completion_mode_family !== 'auto'}
             <Badge class="bg-cyan-subtle text-cyan-tone">{completionModeLabel(schedule.completion_mode_family)} delivery</Badge>
           {/if}
-          {#if schedule.allow_silent_completion}
-            <Badge class="bg-cyan-subtle text-cyan-tone">Silent allowed</Badge>
-          {/if}
         </div>
         <p class="mt-0.5 text-sm text-muted">{schedule.human_schedule ?? schedule.cron_expr}</p>
       </div>
-      {#if editable}<div class="flex gap-2">
-        <Button size="sm" variant="secondary" onclick={toggleEnabled}>
-          {#if schedule.enabled}<Pause class="mr-1.5 h-3.5 w-3.5" />Disable{:else}<Play class="mr-1.5 h-3.5 w-3.5" />Enable{/if}
-        </Button>
+      {#if editable}<div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+        {#if !schedule.enabled}
+          <Button size="sm" variant="secondary" onclick={toggleEnabled}>
+            <Play class="mr-1.5 h-3.5 w-3.5" />Enable
+          </Button>
+        {/if}
         <Button size="sm" variant="secondary" onclick={triggerNow}>
           <Zap class="mr-1.5 h-3.5 w-3.5" />Run now
         </Button>
-        <Button size="sm" variant="ghost" aria-label="Delete schedule" onclick={handleDelete}>
-          <Trash2 class="mr-1.5 h-3.5 w-3.5 text-danger" /><span class="text-danger">Delete</span>
-        </Button>
+        <details bind:this={actionsMenu} class="schedule-actions">
+          <summary class="primitive-button button-style" aria-label="More actions" aria-haspopup="menu">
+            <Ellipsis class="h-4 w-4" aria-hidden="true" />
+          </summary>
+          <div use:anchoredMenu role="menu" aria-label="Schedule actions" class="schedule-actions-menu">
+            {#if schedule.enabled}
+              <Button variant="ghost" size="sm" role="menuitem" data-menu-close class="w-full justify-start text-foreground" onclick={toggleEnabled}>Disable</Button>
+            {/if}
+            <Button variant="ghost" size="sm" role="menuitem" data-menu-close class="w-full justify-start text-danger" onclick={handleDelete}>Delete</Button>
+          </div>
+        </details>
       </div>{/if}
     </div>
 
     <!-- Status card -->
-    {#if schedule.disabled_reason || schedule.consecutive_errors > 0}
+    {#if pausedSentence(schedule.disabled_reason) || schedule.consecutive_errors > 0}
       <Card class="border-danger-border bg-danger-subtle p-4">
         <div class="flex items-start gap-3">
           <AlertTriangle class="mt-0.5 h-5 w-5 shrink-0 text-danger" />
-          <div>
-            {#if schedule.disabled_reason}
-              <p class="font-medium text-danger">{schedule.disabled_reason}</p>
-            {/if}
-            {#if schedule.consecutive_errors > 0}
-              <p class="text-sm text-danger/80">{schedule.consecutive_errors} consecutive error(s)</p>
-            {/if}
-          </div>
+          <p class="font-medium text-danger">{pausedSentence(schedule.disabled_reason) ?? "Recent runs didn't go through."}</p>
         </div>
       </Card>
     {/if}
@@ -491,7 +527,9 @@ import Zap from 'lucide-svelte/icons/zap';
       <Card class="p-4">
         <p class="text-xs font-medium uppercase tracking-widest text-quiet">Last run outcome</p>
         <p class="mt-1">
-          {#if schedule.last_run_status}
+          {#if schedule.last_run_status && failedRunStatuses.includes(schedule.last_run_status)}
+            <span class="text-sm text-danger">Last run didn't go through</span>
+          {:else if schedule.last_run_status}
             <StatusBadge status={runStatus(schedule.last_run_status)} />
           {:else}
             <span class="text-sm text-quiet">Never run</span>
@@ -509,26 +547,41 @@ import Zap from 'lucide-svelte/icons/zap';
         <p class="text-xs font-medium uppercase tracking-widest text-quiet">Last check</p>
         {#if schedule.last_checked_at}
           <p class="mt-1 flex flex-wrap items-center gap-2 text-sm text-strong">
-            <span>{formatDate(schedule.last_checked_at)}</span>
             {#if schedule.last_check_outcome === 'failed'}
-              <StatusBadge status="failed" />
+              <span class="text-danger">Couldn't check at {formatShortTime(schedule.last_checked_at)}</span>
             {:else}
+              <span>{formatDate(schedule.last_checked_at)}</span>
               <span>{checkOutcomeLabel(schedule.last_check_outcome)}</span>
             {/if}
           </p>
-          {#if schedule.last_check_summary}
-            <p class="mt-1 text-sm text-secondary">{schedule.last_check_summary}</p>
-          {/if}
-          {#if schedule.idle_checks_since_run > 0}
-            <p class="mt-1 text-xs text-quiet">
-              {schedule.idle_checks_since_run} idle {schedule.idle_checks_since_run === 1 ? 'check' : 'checks'} since the last run
-            </p>
-          {/if}
         {:else}
           <p class="mt-1 text-sm text-quiet">Not checked yet</p>
         {/if}
       </Card>
     {/if}
+
+    <div>
+      <Button class="text-xs text-muted" variant="ghost" size="inline" aria-expanded={technicalOpen} aria-controls="schedule-technical-details" onclick={() => (technicalOpen = !technicalOpen)}>
+        Technical details
+      </Button>
+      {#if technicalOpen}
+        <Card class="mt-2 p-4"><dl id="schedule-technical-details" class="grid gap-3 text-xs sm:grid-cols-2" data-testid="schedule-technical-details">
+          {#if schedule.last_check_summary}
+            <div class="sm:col-span-2"><dt class="text-quiet">Last check</dt><dd class="mt-1 whitespace-pre-wrap break-words font-mono text-foreground">{schedule.last_check_summary}</dd></div>
+          {/if}
+          {#if schedule.disabled_reason}
+            <div><dt class="text-quiet">Paused reason</dt><dd class="mt-1 break-words font-mono text-foreground">{schedule.disabled_reason}</dd></div>
+          {/if}
+          <div><dt class="text-quiet">Consecutive errors</dt><dd class="mt-1 text-foreground">{schedule.consecutive_errors}</dd></div>
+          {#if schedule.precheck}
+            <div><dt class="text-quiet">Consecutive check errors</dt><dd class="mt-1 text-foreground">{schedule.consecutive_check_errors}</dd></div>
+            <div><dt class="text-quiet">Idle checks since the last run</dt><dd class="mt-1 text-foreground">{schedule.idle_checks_since_run}</dd></div>
+          {/if}
+          <div><dt class="text-quiet">Silent completion allowed</dt><dd class="mt-1 text-foreground">{schedule.allow_silent_completion ? 'Yes' : 'No'}</dd></div>
+          <div><dt class="text-quiet">Schedule ID</dt><dd class="mt-1 break-all font-mono text-foreground">{schedule.schedule_id}</dd></div>
+        </dl></Card>
+      {/if}
+    </div>
 
     <!-- Edit form -->
     {#if !editing}
@@ -786,3 +839,15 @@ import Zap from 'lucide-svelte/icons/zap';
     </Card>
   </div>
 {/if}
+
+<style>
+  .schedule-actions summary { display: inline-flex; align-items: center; justify-content: center; width: 2.5rem; min-height: 36px; list-style: none; cursor: pointer; }
+  .schedule-actions summary::-webkit-details-marker { display: none; }
+  .schedule-actions summary:focus-visible { outline: 2px solid rgb(var(--color-accent)); outline-offset: 2px; }
+  @media (min-width: 768px) { .schedule-actions summary { min-height: 30px; } }
+  .schedule-actions-menu {
+    display: flex; flex-direction: column; min-width: 10rem; padding: 0.25rem;
+    border: 1px solid rgb(var(--color-control-border)); border-radius: 0.75rem;
+    background: rgb(var(--color-elevated)); color: rgb(var(--color-foreground)); font-size: 0.875rem; box-shadow: 0 8px 24px #0003;
+  }
+</style>

@@ -55,6 +55,7 @@ function executor(overrides: Partial<ExecutorConfig> = {}): ExecutorConfig {
       memory: null,
       accelerators: null,
       ollama_model_store: null,
+      shared_memory: null,
       ollama: {
         status: 'reachable',
         version: '0.10.1',

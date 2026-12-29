@@ -22,6 +22,7 @@ from cognis.core.step_profiles import STEP_PROFILE_REVISION_KEY
 from cognis.core.system_skills import get_system_skill_default
 from cognis.security import create_password_hasher
 from cognis.store.content_trash_schema import CHAT_ATTACHMENTS_BACKFILLED_KEY
+from cognis.store.credential_grant_cleanup import CLEANUP_DONE_KEY
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.queries import (
     create_skill,
@@ -71,11 +72,13 @@ async def test_bootstrap_creates_keys_db_and_settings(monkeypatch: object, tmp_p
         step_timeout = await get_setting(session, "session.step_timeout_seconds")
         evaluator_timeout = await get_setting(session, "evaluator.timeout_ms")
     # Default settings, the change token written by seeding the step profiles, and
-    # the chat attachments marker of a new installation (no chats to backfill).
+    # the one-time markers of a new installation (no chats to backfill, no orphaned
+    # credential grants left to remove).
     assert {row.key for row in settings} == {
         *DEFAULT_SETTINGS,
         STEP_PROFILE_REVISION_KEY,
         CHAT_ATTACHMENTS_BACKFILLED_KEY,
+        CLEANUP_DONE_KEY,
     }
     assert step_timeout is not None
     assert step_timeout.value == 14400
@@ -145,11 +148,13 @@ async def test_validation_mode_seeds_without_running_schema_bootstrap(
     try:
         schema_bootstrap.assert_not_awaited()
         async with factory() as session:
-            # Migrations mark a database without chats: no backfill to wait for.
+            # Migrations mark a database without chats (no backfill to wait for) and
+            # run the one-time orphaned credential grant cleanup.
             assert {row.key for row in await list_settings(session)} == {
                 *DEFAULT_SETTINGS,
                 STEP_PROFILE_REVISION_KEY,
                 CHAT_ATTACHMENTS_BACKFILLED_KEY,
+                CLEANUP_DONE_KEY,
             }
     finally:
         await runtime_engine.dispose()
@@ -378,7 +383,7 @@ async def test_bootstrap_backfills_existing_legacy_management_skill(tmp_path: Pa
         await session.commit()
 
     password_hasher = create_password_hasher()
-    _, _, session_factory_after, _ = await bootstrap_runtime(config, password_hasher)
+    _, engine_after, session_factory_after, _ = await bootstrap_runtime(config, password_hasher)
 
     async with session_factory_after() as session:
         task_skill = await get_skill(session, "cognis-task-manager")
@@ -390,6 +395,7 @@ async def test_bootstrap_backfills_existing_legacy_management_skill(tmp_path: Pa
     assert task_skill.tags == ["cognis", "management", "tasks"]
     assert task_skill.current_version_id is not None
 
+    await engine_after.dispose()
     await engine.dispose()
 
 

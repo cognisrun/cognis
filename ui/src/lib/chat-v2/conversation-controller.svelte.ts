@@ -5,8 +5,9 @@ import { DocumentDrafts } from '$lib/offline/document-drafts';
 import { wsClient } from '$lib/ws/client';
 import { getActivityOverviewEntry, requestActivityOverview } from '$lib/activityOverviewCache';
 import { recordRuntimeForSession, type RuntimeBySession } from '$lib/agent-quick-switch';
-import type { Agent, AttachmentRef, Conversation, RuntimeSelection, Session } from '$lib/types/api';
+import type { Agent, AttachmentRef, Conversation, ConversationContext, RuntimeSelection, Session } from '$lib/types/api';
 import { chatV2Api } from './api';
+import { conversationOrigin, type ConversationOrigin } from './conversation-origin';
 import { dispatchChatComposerMessage } from './composer-dispatch';
 import { createIndexedDbChatV2Outbox, createMemoryChatV2Outbox, type ChatV2Outbox, type OutboxEntry } from './outbox';
 import { OutboxRetryScheduler } from './outbox-retry';
@@ -64,6 +65,15 @@ export class ConversationController {
   /** Disposed, or invalidated with its account or document authority. A closed controller never acts. */
   closed = $state(false);
   private detail: ConversationSummary | null = $state.raw(null);
+  /** The task or controlling conversation behind this one, from the same detail read. */
+  private detailOrigin: ConversationOrigin | null = $state.raw(null);
+  /** The channel context, from the same detail read; the sync stream does not carry it. */
+  private detailContext: ConversationContext | null = $state.raw(null);
+  /**
+   * The work item that controls this conversation (agent work started from a document), from the same detail
+   * read: its owner writes to the agent through the item, never to the conversation. Null for any other chat.
+   */
+  workItem: { id: string; closed: boolean } | null = $state.raw(null);
   private readOnly: boolean | null = $state(null);
   private detailRequested = false;
   /** Bumped after a failed detail read's backoff, so the read runs again while a view still shows the conversation. */
@@ -109,6 +119,14 @@ export class ConversationController {
   /** The conversation scope's timeline, which also carries the live summary. */
   get conversationTimeline(): TimelineController {
     return this.rootTimeline.controller;
+  }
+
+  get origin(): ConversationOrigin | null {
+    return this.detailOrigin;
+  }
+
+  get context(): ConversationContext | null {
+    return this.detailContext;
   }
 
   /** The live summary from the sync stream; a detail read only when the stream has none. */
@@ -258,10 +276,16 @@ export class ConversationController {
     untrack(() => {
       if (this.detailRequested) return;
       this.detailRequested = true;
-      void api.conversations.detail(this.conversationId, { includeState: false }).then((detail) => {
+      // The state snapshot names the task a task chat belongs to; the header links back to it.
+      void api.conversations.detail(this.conversationId, { includeState: true }).then((detail) => {
         if (!this.current) return;
         this.detailFailures = 0;
         this.detail = summaryOf(detail);
+        this.detailOrigin = conversationOrigin(detail);
+        this.detailContext = detail.context ?? null;
+        const workItemId = detail.managed_agent?.work_item_id;
+        this.workItem = workItemId
+          ? { id: workItemId, closed: detail.managed_agent?.conversation_state === 'closed' } : null;
         this.readOnly = Boolean(detail.is_readonly_for_caller);
       }).catch(() => {
         // Access stays unknown, and views offer no composer until it is confirmed: read again after a backoff

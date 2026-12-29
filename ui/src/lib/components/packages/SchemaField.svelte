@@ -1,16 +1,17 @@
 <script lang="ts">
   import Plus from 'lucide-svelte/icons/plus';
   import Trash2 from 'lucide-svelte/icons/trash-2';
+  import { profileOptionsForAgent } from '$lib/agents';
   import AgentSelect from '$lib/components/AgentSelect.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import Input from '$lib/components/ui/Input.svelte';
-  import { cronHint, defaultValue, isNullable, looksLikeCron, primaryType, type SchemaChoices } from '$lib/packages';
+  import { cronHint, defaultValue, isNullable, looksLikeCron, primaryType, withField, type SchemaChoices } from '$lib/packages';
   import { localTimezone, timezoneOptions } from '$lib/timezones';
   import type { PackageConfigSchema } from '$lib/types/api';
   import ArtifactPicker from './ArtifactPicker.svelte';
   import SchemaField from './SchemaField.svelte';
 
-  let { schema, value, path, name, required = false, errors, choices, locked = false, bare = false, onchange }: {
+  let { schema, value, path, name, required = false, errors, choices, locked = false, bare = false, agentId = '', onchange }: {
     schema: PackageConfigSchema;
     value: unknown;
     /** Dotted path from the config root, matching server error paths. */
@@ -23,6 +24,8 @@
     locked?: boolean;
     /** An array item is titled by its own header, so its object skips the group heading. */
     bare?: boolean;
+    /** For a profile field: the agent chosen in the field it belongs to. */
+    agentId?: string;
     onchange: (next: unknown) => void;
   } = $props();
 
@@ -67,7 +70,7 @@
 
   function setChild(key: string, next: unknown): void {
     const base = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-    onchange({ ...base, [key]: next });
+    onchange(withField(schema, base, key, next));
   }
 
   function setItem(index: number, next: unknown): void {
@@ -101,7 +104,8 @@
     <div class="min-w-0 space-y-3 border-l border-separator pl-3">
       {#each Object.entries(schema.properties ?? {}) as [key, child] (key)}
         <SchemaField schema={child} name={key} path={`${path}.${key}`} value={(value as Record<string, unknown>)[key]}
-          required={schema.required?.includes(key) ?? false} {errors} {choices} {locked} onchange={(next) => setChild(key, next)} />
+          required={schema.required?.includes(key) ?? false} {errors} {choices} {locked}
+          agentId={(value as Record<string, unknown>)[child['x-cognis-profile-of'] ?? ''] as string | undefined} onchange={(next) => setChild(key, next)} />
       {/each}
     </div>
   {:else if freeObject && enabled}
@@ -139,6 +143,15 @@
     </Button>
   {:else if widget === 'agent'}
     <AgentSelect id={fieldId} agents={choices.agents} value={text} disabled={readOnly} onchange={(next) => onchange(next)} />
+  {:else if widget === 'agent_profile'}
+    {@const profiles = profileOptionsForAgent(choices.agents.find((agent) => agent.agent_id === agentId) ?? null)}
+    <select id={fieldId} value={text} disabled={readOnly || !agentId} aria-invalid={error ? 'true' : undefined}
+      class="w-full rounded-xl border border-control-border bg-canvas/80 px-3 py-2 text-sm text-foreground"
+      onchange={(event) => onchange(event.currentTarget.value)}>
+      <option value="">The agent’s own setting</option>
+      {#if text && !profiles.some((profile) => profile.profileId === text)}<option value={text}>{text} (not available)</option>{/if}
+      {#each profiles as profile (profile.profileId)}<option value={profile.profileId}>{profile.label}</option>{/each}
+    </select>
   {:else if widget === 'artifact'}
     <ArtifactPicker id={fieldId} value={text} mimeType={schema['x-cognis-filter']?.mime_type} invalid={Boolean(error)} onchange={(next) => onchange(next)} />
   {:else if widget === 'timezone'}

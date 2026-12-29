@@ -379,7 +379,9 @@ describe('empty states', () => {
 
   it('shows one empty state for a grid the author gave an empty text', async () => {
     renderBlock({ type: 'grid', children: [], empty: { title: 'No numbers yet' } });
-    expect(await screen.findByRole('status')).toHaveTextContent('No numbers yet');
+    await screen.findByText('No numbers yet');
+    // The viewer's toolbar has its own status line; the grid shows exactly one empty state.
+    expect(screen.getAllByRole('status').filter(status => status.textContent?.includes('No numbers yet'))).toHaveLength(1);
   });
 
   it('shows a dashboard\'s populated items next to an empty metrics list, not its empty state', async () => {

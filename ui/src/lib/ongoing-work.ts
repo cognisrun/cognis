@@ -59,7 +59,8 @@ export function chatWorkFromWorkItems(items: readonly WorkItem[]): BackgroundWor
       kind: item.kind === 'task' ? 'task' : 'managed_conversation',
       ...target,
       work_id: item.id, actions: [], controller_conversation_id: chatId, title: item.title,
-      agent_id: item.agent_id ?? '', status: item.state, started_at: item.started_at, updated_at: item.updated_at, todos: [],
+      agent_id: item.agent_id ?? '', status: item.state, started_at: item.started_at, updated_at: item.updated_at,
+      todos: normalizeTodos(item.todos),
     }];
   });
 }

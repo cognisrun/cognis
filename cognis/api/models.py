@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
+    ConfigDict,
     EmailStr,
     Field,
     StringConstraints,
@@ -21,16 +22,18 @@ from cognis.api.datetimes import utc_datetime
 from cognis.api.package_models import ProjectApp
 from cognis.core.conversation_icons import normalize_icon_input
 from cognis.core.deliverable_icon import DeliverableIcon
+from cognis.core.gate_drafts import GateDraftView
 from cognis.core.question_sets import normalize_questions, normalize_reply
-from cognis.core.work_items import WorkItem
+from cognis.core.work_items import TaskWorkContext, WorkItem
 from cognis.models.config import GenerationPerformanceSnapshot, TokenUsage
 from cognis.models.conversation_state import ConversationStateEnvelope
 from cognis.models.deliverable import TaskDeliverableFreshness, TaskOutputPresentation
 from cognis.models.executor_resources import ExecutorResourceSnapshot
+from cognis.models.rich_actions import AgentFixState
 from cognis.models.runtime_capabilities import RuntimeCapabilityReport
 from cognis.models.skill import ProjectSkill, SkillShareAudience
 from cognis.models.task import TaskDelivery, WorkExternal, WorkOrigin
-from cognis.models.workflow import SessionPolicy, WorkflowState
+from cognis.models.workflow import GATE_DRAFT_MAX_LENGTH, SessionPolicy, WorkflowState
 from cognis.providers.llm.monitoring import MonitoringOptions
 
 InteractionModeOverride = Literal["none", "explicit_gates", "step_requests"]
@@ -40,6 +43,19 @@ DockPin = Annotated[
     str,
     StringConstraints(
         pattern=r"^(agent|app|project|conversation):[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$"
+    ),
+]
+# The open items one dock scope keeps. Minimized items cost a device nothing, so this only bounds the list.
+# Keep it equal to MAX_RETAINED_WORKSPACE_WINDOWS in ui/src/lib/dashboard/workspace.ts.
+MAX_DOCK_OPEN_ITEMS = 30
+DockOpenItemKind = Literal["conversation", "agent", "task", "schedule", "artifact", "deliverable"]
+DockOpenItemKey = Annotated[
+    str,
+    StringConstraints(
+        pattern=(
+            r"^(conversation|agent|task|schedule|artifact|deliverable):"
+            r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,159}$"
+        )
     ),
 ]
 MAX_DISMISSED_NOTICES = 200
@@ -99,8 +115,23 @@ class DashboardIssue(BaseModel):
     dismiss_token: str | None = None
     task_id: str | None = None
     task_retry_available: bool = False
+    # A schedule failure: the agent that handles it, the conversation it does so in (the
+    # incident's, else its main chat) and how far the person's request to fix it got.
+    agent_id: str | None = None
+    agent_name: str | None = None
+    agent_conversation_id: str | None = None
+    agent_fix: AgentFixState | None = None
     # The key the person's dismissal of this notice is stored under (see ``notice_key``).
     notice_key: str = ""
+
+
+class TaskAgentFix(BaseModel):
+    """Where the person's request to a failed task's agent to fix it stands."""
+
+    agent_id: str
+    agent_name: str
+    conversation_id: str | None = None
+    state: AgentFixState
 
 
 class DismissedNotice(BaseModel):
@@ -415,6 +446,8 @@ class UserDisplayPreferences(BaseModel):
     conversation_sidebar_sections: bool = True
     conversation_project_badge: Literal["name", "icon", "monochrome", "hidden"] = "name"
     conversation_sidebar_dense: bool = False
+    # The keys apps (Rich documents) answer to on every device: the standard map or Vim's.
+    keymap: Literal["standard", "vim"] = "standard"
     # Agents, apps and projects kept in the dashboard dock, in the person's order:
     # ``agent:<agent_id>``, ``app:<package configuration id>`` or ``project:<project_id>``.
     dock_pins: list[DockPin] = Field(default_factory=list, max_length=MAX_DOCK_PINS)
@@ -454,6 +487,41 @@ class DockPinChangeRequest(BaseModel):
     item: DockPin
     # Zero-based place among the kept items for pin; omitted adds it last.
     position: int | None = Field(default=None, ge=0)
+
+
+class DockOpenItem(BaseModel):
+    """One item open in a dock scope on all of the person's devices."""
+
+    item: DockOpenItemKey
+    kind: DockOpenItemKind
+    id: str
+    opened_at: datetime
+    last_active_at: datetime
+    # What a device needs to show an item it did not open itself.
+    title: str | None = None
+    agent_id: str | None = None
+    # A conversation that is its agent's main chat; the dock shows it as the agent.
+    main_chat: bool = False
+
+
+class DockOpenItemsResponse(BaseModel):
+    """The open items of one dock scope, most recently active first."""
+
+    project_id: str | None = None
+    # Grows with every change of the scope's list: a device keeps the list of the highest revision it saw.
+    revision: int
+    items: list[DockOpenItem]
+
+
+class DockOpenItemChangeRequest(BaseModel):
+    """Open, touch or close one item in a dock scope."""
+
+    model_config = {"extra": "forbid"}
+
+    action: Literal["open", "touch", "close"]
+    item: DockOpenItemKey
+    # The project whose dock this is; omitted for the main dashboard.
+    project_id: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class DismissedNoticeChangeRequest(BaseModel):
@@ -603,9 +671,16 @@ class WebConfigStatusResponse(BaseModel):
 
     # Legacy single-axis backend, retained for back-compat.
     backend: str = "direct"
-    # Split axes: search and fetch are independently configurable.
+    # First active backend of each axis (what older executors use).
     search_backend: str = "direct"
     fetch_backend: str = "direct"
+    # Configured priority order, including backends that are not usable yet.
+    search_backends: list[str] = Field(default_factory=lambda: ["direct"])
+    fetch_backends: list[str] = Field(default_factory=lambda: ["direct"])
+    # Priority order filtered to enabled and configured backends.
+    active_search_backends: list[str] = Field(default_factory=lambda: ["direct"])
+    active_fetch_backends: list[str] = Field(default_factory=lambda: ["direct"])
+    browser_search_enabled: bool = True
     fetch_fallback_browser: bool = True
     browser_fetch_session_idle_seconds: int = 60
     browser_fetch_wait_timeout_seconds: int = 30
@@ -613,6 +688,17 @@ class WebConfigStatusResponse(BaseModel):
     browser_fetch_wait_until: str = "domcontentloaded"
     browser_fetch_network_idle_after_dom_seconds: int = 3
     browser_fetch_headed_fallback_enabled: bool = True
+    browser_search_engines: list[str] = Field(
+        default_factory=lambda: ["google", "duckduckgo", "brave", "startpage"]
+    )
+    browser_search_parallel: int = 2
+    browser_search_max_sessions_per_user: int = 4
+    browser_search_session_idle_seconds: int = 900
+    browser_search_min_interval_seconds: int = 3
+    browser_search_captcha_cooldown_seconds: int = 1800
+    browser_human_timing: str = "normal"
+    search_browser_budget_seconds: int = 75
+    fetch_primary_budget_ratio: float = 0.4
     tavily_configured: bool = False
     tavily_enabled: bool = True
     brave_configured: bool = False
@@ -641,10 +727,11 @@ class WebBackendUpdateRequest(BaseModel):
 
 
 class WebDefaultsUpdateRequest(BaseModel):
-    """Canonical default web backend selections."""
+    """Web backend priority order; omitted fields stay unchanged."""
 
-    search_backend: Literal["direct", "tavily", "brave", "searxng"]
-    fetch_backend: Literal["direct", "tavily", "browser"]
+    search_backends: list[Literal["browser", "searxng", "brave", "tavily", "direct"]] | None = None
+    fetch_backends: list[Literal["direct", "browser", "tavily"]] | None = None
+    browser_search_enabled: bool | None = None
 
 
 class ConversationContextModel(BaseModel):
@@ -838,6 +925,8 @@ class AttentionActionChoice(BaseModel):
     label: str
     intent: Literal["primary", "secondary", "danger"] = "secondary"
     input: Literal["none", "note", "feedback", "structured", "credential", "auth_fields"]
+    #: The gate option accepts an edited draft.
+    edit: bool = False
 
 
 class AttentionQuestionOption(BaseModel):
@@ -856,6 +945,16 @@ class AttentionQuestion(BaseModel):
     required: bool = True
 
 
+class AttentionCredentialLink(BaseModel):
+    """A Vaultwarden item an agent asks to link: display data, never a value."""
+
+    connection_id: str
+    item_id: str
+    item_name: str
+    item_type: str
+    field_names: list[str] = Field(default_factory=list)
+
+
 class AttentionActionDisplay(BaseModel):
     message: str | None = None
     tool_name: str | None = None
@@ -868,11 +967,18 @@ class AttentionActionDisplay(BaseModel):
     credential_kind: str | None = None
     credential_label: str | None = None
     credential_scope: str | None = None
+    credential_link: AttentionCredentialLink | None = None
     authorization_url: str | None = None
     user_code: str | None = None
     callback_mode: str | None = None
     executor_name: str | None = None
     mcp_server_id: str | None = None
+    #: A gate's draft text.
+    draft: GateDraftView | None = None
+    #: A gate's technical evidence (a raw error), shown behind a disclosure.
+    detail: str | None = None
+    #: The task the action belongs to, by title and origin.
+    work: TaskWorkContext | None = None
 
 
 class AttentionActionDetail(AttentionActionSummary):
@@ -957,6 +1063,8 @@ class ManagedConversationActionRequest(BaseModel):
     reason: str | None = None
     instruction: str | None = None
     wait: bool = False
+    only_when_idle: bool = False
+    """``close`` only: refuse (409) instead of cancelling a turn that is queued or running."""
 
 
 class ManagedConversationActionResponse(BaseModel):
@@ -1896,6 +2004,7 @@ class ModelRoutingResponse(CompanionRoutingEntries):
     audio_narrative: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     image_generation: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     attachment_analysis: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
+    captcha_solving: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     embedding: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
 
 
@@ -1914,6 +2023,7 @@ class ModelRoutingUpdateRequest(CompanionRoutingEntries):
     audio_narrative: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     image_generation: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     attachment_analysis: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
+    captcha_solving: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
     embedding: ModelRoutingEntry = Field(default_factory=ModelRoutingEntry)
 
 
@@ -1980,6 +2090,10 @@ class PendingPauseResponse(BaseModel):
     questions: list[QuestionSetQuestion] | None = None
     options: list[dict[str, Any]] | None = None
     context: dict[str, Any] | None = None
+    #: A gate's draft text, for its owner to approve or edit.
+    draft: GateDraftView | None = None
+    #: A gate's technical evidence (a raw error), shown behind a disclosure.
+    detail: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -2687,7 +2801,7 @@ class ScheduleResponse(BaseModel):
     # Runs the workflow's leading deterministic steps before creating a task.
     precheck: bool = False
     last_checked_at: datetime | None = None
-    last_check_outcome: Literal["idle", "dispatched", "failed", "bypassed"] | None = None
+    last_check_outcome: Literal["idle", "dispatched", "failed", "bypassed", "skipped"] | None = None
     last_check_summary: str | None = None
     consecutive_check_errors: int = 0
     # Idle checks since the last fire that created a task.
@@ -2714,6 +2828,19 @@ class GateResponseRequest(BaseModel):
     step_name: str | None = None
     action: str
     feedback: str | None = None
+    draft_text: str | None = Field(
+        default=None,
+        max_length=GATE_DRAFT_MAX_LENGTH,
+        description=(
+            "Edited draft that replaces the gate's draft; only for an option with"
+            " edit=true and within the draft's max_length. Omit to approve the draft as shown."
+        ),
+    )
+    draft_sha256: str | None = Field(
+        default=None,
+        max_length=64,
+        description="pending_pause.draft.sha256 of the draft shown; another draft gives 409.",
+    )
 
 
 class TaskRetryRequest(BaseModel):
@@ -2753,6 +2880,7 @@ class WorkflowRequest(BaseModel):
     defaults: dict[str, Any] = Field(default_factory=dict)
     steps: list[dict[str, Any]] = Field(default_factory=list)
     presentation: dict[str, Any] | None = None
+    work: dict[str, str] | None = None
     lifecycle: str = "persistent"
     lineage: dict[str, Any] | None = None
 
@@ -2767,6 +2895,7 @@ class WorkflowUpdateRequest(BaseModel):
     defaults: dict[str, Any] | None = None
     steps: list[dict[str, Any]] | None = None
     presentation: dict[str, Any] | None = None
+    work: dict[str, str] | None = None
     lifecycle: str | None = None
     lineage: dict[str, Any] | None = None
 
@@ -2823,6 +2952,7 @@ class WorkflowResponse(BaseModel):
     presentation: dict[str, Any] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    work: dict[str, str] | None = Field(default=None, exclude_if=lambda value: value is None)
     is_system: bool = False
     owner_email: str | None = None
     lifecycle: str = "persistent"
@@ -2850,6 +2980,8 @@ class SecretResponse(BaseModel):
     scope: str
     agent_id: str | None = None
     description: str | None = None
+    # A revoked secret keeps its record without a value.
+    revoked: bool = False
 
 
 class CredentialUpsertRequest(BaseModel):
@@ -2870,6 +3002,10 @@ class CredentialResponse(BaseModel):
     label: str
     metadata: dict[str, Any] = Field(default_factory=dict)
     field_names: list[str] = Field(default_factory=list)
+    # "builtin" holds the value in Cognis; any other source (e.g. "vaultwarden") is linked.
+    source: str = "builtin"
+    # The vault connection of a linked credential; null when built in.
+    connection_id: str | None = None
     scope: str = "user"
     agent_id: str | None = None
     description: str | None = None
@@ -2880,6 +3016,128 @@ class CredentialResponse(BaseModel):
     revoked_at: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+
+class CredentialLinkCreateRequest(BaseModel):
+    """A vault item the owner picked, to be used through a credential reference."""
+
+    connection_id: str = Field(min_length=1, max_length=200)
+    item_id: str = Field(min_length=1, max_length=200)
+
+
+class CredentialStoreItemResponse(BaseModel):
+    """One vault item: names only, never a value."""
+
+    item_id: str
+    name: str
+    item_type: str
+    field_names: list[str] = Field(default_factory=list)
+    collection_ids: list[str] = Field(default_factory=list)
+    # The credential that already stands for the item, if there is a usable one.
+    linked_credential_id: str | None = None
+
+
+class CredentialStoreCollectionResponse(BaseModel):
+    collection_id: str
+    # Null when the account may not read the collection's name.
+    name: str | None = None
+
+
+class CredentialStoreItemsResponse(BaseModel):
+    # "ok", "source_stale" or "source_unavailable"; items are only listed with "ok".
+    state: str
+    items: list[CredentialStoreItemResponse] = Field(default_factory=list)
+    collections: list[CredentialStoreCollectionResponse] = Field(default_factory=list)
+    truncated: bool = False
+
+
+class CredentialStoreOperatorPayload(BaseModel):
+    """An agent that links items of a connection without per-item approval."""
+
+    agent_id: str
+    # Only ``read`` is accepted today; ``read_write`` is answered with a typed 400.
+    mode: str = "read"
+
+
+class CredentialStoreOperatorRequest(BaseModel):
+    mode: str = "read"
+
+
+class CredentialStoreCreateRequest(BaseModel):
+    """Connect a Bitwarden-compatible vault; the account secrets are a ``bitwarden_account``."""
+
+    name: str
+    credential_id: str
+    # ``bitwarden_us``, ``bitwarden_eu`` or ``custom``; the service validates and answers 400.
+    server: str
+    # Required (https only) for ``custom``, refused otherwise.
+    base_url: str | None = None
+    provider: str = "bitwarden"
+    enabled: bool = True
+    # Written in the same transaction as the connection; each must be one of your own agents.
+    operators: list[CredentialStoreOperatorPayload] = Field(default_factory=list)
+
+
+class CredentialStoreUpdateRequest(BaseModel):
+    """Only the fields present change; ``base_url`` null clears it."""
+
+    name: str | None = None
+    credential_id: str | None = None
+    server: str | None = None
+    base_url: str | None = None
+
+
+class CredentialStoreEnabledRequest(BaseModel):
+    enabled: bool
+
+
+class CredentialStoreResponse(BaseModel):
+    """A vault connection: never a credential value, only the credential it references."""
+
+    connection_id: str
+    name: str
+    provider: str
+    server: str
+    base_url: str | None = None
+    credential_id: str
+    credential_label: str | None = None
+    enabled: bool
+    revision: int
+    link_count: int
+    last_ok_at: datetime | None = None
+    last_error_code: str | None = None
+    last_error_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+    # idle | unlocking | ready | stale | error: what the answering replica holds, not persisted.
+    replica_state: str = "idle"
+    operators: list[CredentialStoreOperatorPayload] = Field(default_factory=list)
+
+
+class CredentialStoreServerResponse(BaseModel):
+    """A selectable vault server. ``verified`` is false for what no test has exercised."""
+
+    id: str
+    label: str
+    verified: bool
+    requires_base_url: bool
+
+
+class CredentialStoreTestDraftRequest(BaseModel):
+    """Test a connection that is not saved yet; validated like a create."""
+
+    server: str
+    base_url: str | None = None
+    credential_id: str
+
+
+class CredentialStoreTestResponse(BaseModel):
+    """Outcome of a connection test: counts or a typed error code, never a name or message."""
+
+    ok: bool
+    item_count: int | None = None
+    collection_count: int | None = None
+    error_code: str | None = None
 
 
 class ToolResponse(BaseModel):
@@ -3293,6 +3551,18 @@ class ExecutorTokenResponse(BaseModel):
 # --- MCP Servers ---
 
 
+class MCPValueIssueResponse(BaseModel):
+    """Why a stored value of an MCP server is not used on one executor. Holds no value."""
+
+    # ``env.API_KEY``, ``headers.X-Token``, ``auth_config.credential_ref`` or ``values``.
+    field: str
+    executor_id: str
+    executor_name: str
+    code: str
+    message: str
+    severity: Literal["error", "warning"] = "error"
+
+
 class MCPServerConfigResponse(BaseModel):
     server_id: str
     name: str
@@ -3309,6 +3579,7 @@ class MCPServerConfigResponse(BaseModel):
     owner_email: str
     status: str = "active"
     invalid_reason: str | None = None
+    value_issues: list[MCPValueIssueResponse] = Field(default_factory=list)
     created_at: str | None = None
     updated_at: str | None = None
 
@@ -3473,6 +3744,14 @@ class WorkItemListResponse(BaseModel):
     revision: int
 
 
+class WorkItemSendRequest(BaseModel):
+    """The owner's message to agent work they started from a document (a work board)."""
+
+    text: str = Field(min_length=1, max_length=8000)
+    # One submission: repeating it to a conversation after a lost reply sends nothing twice.
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
+
+
 class WorkItemActionRequest(BaseModel):
     """Input for one work item action; each action reads only its own fields."""
 
@@ -3487,3 +3766,43 @@ class WorkItemActionRequest(BaseModel):
     )
     note: str | None = Field(default=None, max_length=4000)
     instruction: str | None = Field(default=None, min_length=1)
+    draft_text: str | None = Field(
+        default=None,
+        max_length=GATE_DRAFT_MAX_LENGTH,
+        description="Edited gate draft for approve with an option that has edit=true.",
+    )
+    draft_sha256: str | None = Field(
+        default=None,
+        max_length=64,
+        description="waiting.draft.sha256 of the draft shown; another draft gives 409.",
+    )
+
+
+class StartWorkRequest(BaseModel):
+    """Start work on one row of a document's item list (docs/specs/work-items.md).
+
+    Only the row key travels: the server reads the row itself, so a title, link or
+    field the caller sends is ignored. ``params`` are the document params the list
+    is shown with, read like ``GET .../data`` reads them.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    block_id: str = Field(min_length=1, max_length=128)
+    key: str = Field(min_length=1, max_length=512)
+    verb: str = Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")
+    text: str | None = Field(default=None, max_length=4000)
+    agent_id: str | None = Field(default=None, min_length=1, max_length=128)
+    idempotency_key: str = Field(min_length=1, max_length=128)
+    params: dict[str, Any] = Field(default_factory=dict, max_length=64)
+    # docs/specs/work-board-v2.md §9: the pipeline a task verb runs, and the stages
+    # the person allows without asking (omitted: the pipeline's authorize_default).
+    pipeline: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_]{0,31}$")
+    authorize: list[str] | None = Field(default=None, max_length=12)
+
+
+class StartWorkResponse(BaseModel):
+    """The started work, or the active work already started for this row and verb."""
+
+    work_item: WorkItem
+    created: bool

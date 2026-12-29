@@ -162,6 +162,30 @@ class GateOption(BaseModel):
     label: str
     action: str  # "continue" | "revise(step_name)" | "cancel" — free-form for revise()
     prompt: bool = False
+    #: The person may replace the gate's draft text when choosing this option.
+    edit: bool = False
+
+    @model_serializer(mode="wrap")
+    def _omit_default_edit(self, handler: Any) -> dict[str, Any]:
+        # Omitted when false so existing gates and their pinned digests keep their bytes.
+        data: dict[str, Any] = handler(self)
+        if data.get("edit") is False:
+            data.pop("edit", None)
+        return data
+
+
+GATE_DRAFT_MAX_LENGTH = 100_000
+
+
+class GateDraft(BaseModel):
+    """Text a gate shows for approval; an ``edit`` option may replace it.
+
+    ``text`` is a workflow template rendered once when the gate pauses.
+    """
+
+    text: str = Field(min_length=1)
+    format: Literal["markdown", "plain"] = "markdown"
+    max_length: int = Field(default=20_000, ge=1, le=GATE_DRAFT_MAX_LENGTH)
 
 
 def effective_gate_options(options: object) -> list[Any]:
@@ -199,6 +223,21 @@ class GateConfig(BaseModel):
     thresholds: dict[str, Any] = Field(default_factory=dict)
     timeout_seconds: int = 3600
     timeout_action: Literal["fail", "continue", "cancel"] = "fail"
+    draft: GateDraft | None = None
+
+    @model_validator(mode="after")
+    def _edit_needs_draft(self) -> GateConfig:
+        if self.draft is not None and self.timeout_action == "continue":
+            # Only a person approves a draft; expiry must not post it.
+            raise ValueError("a gate with a draft cannot use timeout_action 'continue'")
+        for option in self.options:
+            if not option.edit:
+                continue
+            if self.draft is None:
+                raise ValueError("gate option 'edit' requires gate.draft")
+            if option.action != "continue":
+                raise ValueError("gate option 'edit' is only allowed on a continue action")
+        return self
 
 
 class CompletionConfig(BaseModel):
@@ -208,6 +247,17 @@ class CompletionConfig(BaseModel):
     evaluator_prompt: str | None = None
     max_attempts: int = 3
     on_exhausted: Literal["continue", "fail", "gate"] = "gate"
+    #: The longest the step may wait for an unavailable model, in seconds; a longer wait
+    #: follows ``on_exhausted`` at once. Unset: the task waits (12 hours at most).
+    max_model_wait_seconds: int | None = Field(default=None, ge=1, le=43200)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_model_wait(self, handler: Any) -> dict[str, Any]:
+        # Omitted when unset so stored workflows and their pinned digests keep their bytes.
+        data: dict[str, Any] = handler(self)
+        if data.get("max_model_wait_seconds") is None:
+            data.pop("max_model_wait_seconds", None)
+        return data
 
 
 class OnRejectConfig(BaseModel):
@@ -576,11 +626,48 @@ class CompleteStepConfig(BaseModel):
         return value
 
 
+WAIT_TIMEOUT_MAX_SECONDS = 90 * 24 * 3600
+# Steps the controller runs without an agent turn; they share the deterministic
+# control fields (when, on_skip, on_error, next).
+_CONTROLLER_STEP_TYPES = frozenset({"tool_call", "program", "condition", "complete", "wait"})
+
+
+class WaitStepConfig(BaseModel):
+    """Pause without an agent until a resume (met or failed) or the timeout."""
+
+    # docs/specs/work-board-v2.md §5; core/workflow_waits.py owns the resolution.
+
+    model_config = {"extra": "forbid"}
+
+    key: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+    until_text: str = Field(min_length=1, max_length=500)
+    timeout_seconds: int = Field(ge=60, le=WAIT_TIMEOUT_MAX_SECONDS)
+    on_timeout: Literal["fail", "continue", "gate"] = "fail"
+
+
+StageKind = Literal["agent", "gate", "watch", "communication", "action"]
+StageOwnerHint = Literal["agent", "person", "other"]
+
+
+class StepStage(BaseModel):
+    """Pipeline stage of the step; steps may share an id."""
+
+    # docs/specs/work-board-v2.md §7; core/work_stages.py projects it. Execution reads only
+    # the id, and only to pass the gate of a stage the start authorized (§4, §9).
+
+    model_config = {"extra": "forbid"}
+
+    id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$")
+    label: str = Field(min_length=1, max_length=120)
+    kind: StageKind
+    owner_hint: StageOwnerHint | None = None
+
+
 class StepDefinition(BaseModel):
     """A single step within a workflow."""
 
     name: str
-    type: Literal["run", "gate", "tool_call", "program", "condition", "complete"]
+    type: Literal["run", "gate", "tool_call", "program", "condition", "complete", "wait"]
     description: str = ""
     prompt: str = ""
     objective: str | None = None
@@ -609,6 +696,14 @@ class StepDefinition(BaseModel):
     program: ProgramStepConfig | None = None
     condition: ConditionStepConfig | None = None
     complete: CompleteStepConfig | None = None
+    wait: WaitStepConfig | None = None
+    stage: StepStage | None = None
+
+    @field_validator("agent_profile_id", mode="before")
+    @classmethod
+    def _blank_profile_is_none(cls, value: Any) -> Any:
+        """An empty profile (an app setting left empty) means the agent's own setting."""
+        return None if isinstance(value, str) and not value.strip() else value
 
     @model_validator(mode="after")
     def _validate_step_type_contract(self) -> StepDefinition:
@@ -618,9 +713,10 @@ class StepDefinition(BaseModel):
             "program": self.program,
             "condition": self.condition,
             "complete": self.complete,
+            "wait": self.wait,
         }
         required = configs.get(self.type)
-        if self.type in {"tool_call", "program", "condition", "complete"} and required is None:
+        if self.type in _CONTROLLER_STEP_TYPES and required is None:
             raise ValueError(f"{self.type} step {self.name!r} requires {self.type} configuration")
         mixed = [
             name for name, config in configs.items() if config is not None and name != self.type
@@ -630,7 +726,7 @@ class StepDefinition(BaseModel):
                 f"{self.type} step {self.name!r} has incompatible configuration: {mixed}"
             )
 
-        deterministic = self.type in {"tool_call", "program", "condition", "complete"}
+        deterministic = self.type in _CONTROLLER_STEP_TYPES
         if not deterministic and any(
             value is not None for value in (self.when, self.on_skip, self.on_error, self.next)
         ):
@@ -818,6 +914,10 @@ class Workflow(BaseModel):
     defaults: WorkflowDefaults = WorkflowDefaults()
     steps: list[StepDefinition]
     presentation: WorkflowPresentation | None = None
+    # Which step output reports the work a run did, by var name: {"mode": "plan.mode"}
+    # makes the `mode` output of step `plan` the run's mode when runs are compared
+    # (app health: a later run of the same work repairs a failed one).
+    work: dict[str, str] | None = None
     is_system: bool = False
     owner_email: str | None = None
     lifecycle: WorkflowLifecycle = WorkflowLifecycle.PERSISTENT
@@ -829,6 +929,15 @@ class Workflow(BaseModel):
     has_overrides: bool = Field(default=False, exclude=True)
     disabled: bool = Field(default=False, exclude=True)
     override_warnings: list[str] = Field(default_factory=list, exclude=True)
+
+    @model_validator(mode="after")
+    def _validate_work(self) -> Workflow:
+        names = {step.name for step in self.steps}
+        for var, ref in (self.work or {}).items():
+            step, _, output = ref.partition(".")
+            if step not in names or not output:
+                raise ValueError(f"work.{var} must name a step output as <step>.<output>")
+        return self
 
     @model_validator(mode="after")
     def _validate_presentation(self) -> Workflow:
@@ -954,7 +1063,9 @@ class WorkflowState(BaseModel):
     last_revision_context: str | None = None  # Full reviewer output for backward revisions
     last_operator_instruction: str | None = None  # One-shot human instruction for next step
     pending_pause_type: (
-        Literal["gate", "step_input", "agent_question", "credential_request", "auth_challenge"]
+        Literal[
+            "gate", "step_input", "agent_question", "credential_request", "auth_challenge", "watch"
+        ]
         | None
     ) = None
     pending_pause_payload: dict[str, Any] | None = None
@@ -962,6 +1073,8 @@ class WorkflowState(BaseModel):
     resume_failed_step: bool = False
     action_context: DeliverableActionContext | None = None
     package_release: PinnedPackageRelease | None = None
+    # What Auto chose for work started from a document (content-free decision metadata).
+    startup_profile: dict[str, Any] | None = None
 
     @field_validator("current_step_status", mode="before")
     @classmethod

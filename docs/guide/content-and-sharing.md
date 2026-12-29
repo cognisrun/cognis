@@ -484,9 +484,8 @@ moves documents to Trash only after its 7 days in monitor. Before it creates a
 rule or activates one, it must preview the same level, mode, conditions and
 action in the same turn. Changes (`create`, `update`, `delete`, `reorder`) go
 to Intaris the same way as `artifact_delete`; reads and previews change nothing
-and are not evaluated. Changes to instance rules always need an Intaris
-decision: an agent whose guardrails are turned off is refused them, though it
-can still change your own rules.
+and are not evaluated. An agent whose guardrails are turned off
+can change rules too; the Intaris decision applies when guardrails are on.
 
 ## Artifacts
 

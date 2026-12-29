@@ -198,9 +198,8 @@
   </details>
   {@render detailsToggle?.()}
   {#if onClose}
-    {#await import('$lib/components/ui/Button.svelte') then module}
-      <svelte:component this={module.default} variant="ghost" size="icon" class="document-icon-action" type="button" aria-label="Close" title="Close" onclick={onClose}><X aria-hidden="true" /></svelte:component>
-    {/await}
+    <!-- Drawn with the toolbar, not after a lazy Button, so the toolbar keeps its width. -->
+    <button class="document-icon-action" type="button" aria-label="Close" title="Close" on:click={onClose}><X aria-hidden="true" /></button>
   {/if}
   <span class="sr-only" role="status">{copied ? 'Document copied' : ''}</span>
   {#if copyError}<span role="alert">{copyError}</span>{/if}

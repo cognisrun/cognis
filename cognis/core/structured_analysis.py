@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from itertools import islice
-from typing import Any
+from typing import Any, cast
 
 from jsonschema import Draft202012Validator, SchemaError
 
@@ -89,6 +89,87 @@ def analysis_schema(value: Any) -> dict[str, Any]:
     return schema
 
 
+def _accepts_null(node: dict[str, Any]) -> bool:
+    types = node["type"]
+    return "null" in ([types] if isinstance(types, str) else types) and (
+        "enum" not in node or None in node["enum"]
+    )
+
+
+def strict_schema(schema: dict[str, Any]) -> dict[str, Any] | None:
+    """Express a normalized schema for a strict response format, or None if it cannot be.
+
+    Strict formats require every property and allow no others, so an optional
+    property becomes nullable; validated_analysis drops those nulls again.
+    """
+    types = [schema["type"]] if isinstance(schema["type"], str) else schema["type"]
+    # Strict formats do not document maxLength. The prompt states it and the
+    # answer is still validated against the original schema.
+    result = {key: value for key, value in schema.items() if key != "maxLength"}
+    if "enum" in schema and ("object" in types or "array" in types):
+        # Its listed values would lack the properties a strict format adds.
+        return None
+    if "object" in types:
+        properties = schema.get("properties")
+        required = schema.get("required", [])
+        if not properties or set(required) - properties.keys():
+            return None
+        converted = {}
+        for name, child in properties.items():
+            node = strict_schema(child)
+            if node is None:
+                return None
+            if name not in required and not _accepts_null(child):
+                child_types = [node["type"]] if isinstance(node["type"], str) else node["type"]
+                node["type"] = list(dict.fromkeys([*child_types, "null"]))
+                if "enum" in node:
+                    node["enum"] = [*node["enum"], None]
+            converted[name] = node
+        result.update(properties=converted, required=list(converted), additionalProperties=False)
+    if "array" in types:
+        items = strict_schema(schema["items"]) if "items" in schema else None
+        if items is None:
+            return None
+        result["items"] = items
+    return result
+
+
+def _without_absent(value: Any, schema: dict[str, Any]) -> Any:
+    """Drop nulls that stand for an absent optional property."""
+    if isinstance(value, list) and "items" in schema:
+        return [_without_absent(item, schema["items"]) for item in value]
+    if not isinstance(value, dict):
+        return value
+    properties = schema.get("properties", {})
+    required = schema.get("required", [])
+    return {
+        key: _without_absent(item, properties[key]) if key in properties else item
+        for key, item in value.items()
+        if item is not None
+        or key in required
+        or key not in properties
+        or _accepts_null(properties[key])
+    }
+
+
+def answer_shape(text: str, schema: dict[str, Any]) -> dict[str, Any]:
+    """Describe an invalid answer for the log, without its keys or values."""
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        return {"root_type": "not_json"}
+    if not isinstance(value, dict):
+        return {"root_type": type(value).__name__}
+    required = set(schema.get("required", []))
+    return {
+        "root_type": "object",
+        "root_keys": len(value),
+        "required_missing": len(required - value.keys()),
+        "required_one_level_deeper": bool(required)
+        and any(isinstance(child, dict) and required <= child.keys() for child in value.values()),
+    }
+
+
 def validated_analysis(text: str, schema: dict[str, Any]) -> dict[str, Any]:
     """Parse one complete JSON object and validate it without coercion."""
     if len(text.encode()) > MAX_RESULT_BYTES:
@@ -107,6 +188,7 @@ def validated_analysis(text: str, schema: dict[str, Any]) -> dict[str, Any]:
         json.dumps(value, allow_nan=False)
     except (ValueError, RecursionError) as exc:
         raise ValueError("Analysis must contain finite JSON values.") from exc
+    value = cast(dict[str, Any], _without_absent(value, schema))
     errors = list(islice(Draft202012Validator(schema).iter_errors(value), 8))
     if errors:
         # Do not echo model values or source document content in errors.

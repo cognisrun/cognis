@@ -339,14 +339,7 @@ async def resolve_deliverable_authoring(
             timeout=DOCUMENT_EVALUATION_TIMEOUT_SECONDS,
         )
         snapshot = evaluated_payload(normalized, evaluated)
-    content = render_rich_markdown(
-        snapshot,
-        title=title,
-        full_view_link=None,
-        deliverable_id="",
-        fallback_text="",
-    )
-    content = content.removesuffix("\n\n_Open the full version in Cognis ()._")
+    content = rich_document_text(snapshot, title=title)
     outputs = normalized.get("outputs")
     return ResolvedDeliverableAuthoring(
         content=content,
@@ -359,6 +352,18 @@ async def resolve_deliverable_authoring(
         supersedes=supersedes,
         project_id=project_id,
     )
+
+
+def rich_document_text(payload: dict[str, Any], *, title: str) -> str:
+    """The Markdown text of a Rich document whose bindings are evaluated."""
+    content = render_rich_markdown(
+        payload,
+        title=title,
+        full_view_link=None,
+        deliverable_id="",
+        fallback_text="",
+    )
+    return content.removesuffix("\n\n_Open the full version in Cognis ()._")
 
 
 def _resolve_text(arguments: dict[str, Any]) -> ResolvedDeliverableAuthoring:

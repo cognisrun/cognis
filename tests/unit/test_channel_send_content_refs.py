@@ -600,7 +600,7 @@ async def test_explicit_recipient_replay_of_a_refused_delivery_reports_the_refus
     )
 
 
-@pytest.mark.parametrize("ref", ["drf_0123456789abcdef", "dlv_missing", "managed", "foreign"])
+@pytest.mark.parametrize("ref", ["drf_0123456789abcdef", "dlv_missing", "foreign"])
 async def test_unsendable_deliverables_are_refused_before_enqueue(env, ref):
     if ref == "foreign":
         async with env.factory() as db:
@@ -615,40 +615,63 @@ async def test_unsendable_deliverables_are_refused_before_enqueue(env, ref):
             )
             await db.commit()
             ref = row.deliverable_id
-    elif ref == "managed":
-        async with env.factory() as db:
-            controller = await create_session(
-                db, conversation_id=CONVERSATION, user_email=OWNER, agent_id=AGENT
-            )
-            child = await create_conversation(db, OWNER, AGENT, "agent_work")
-            child_session = await create_session(
-                db, conversation_id=child.conversation_id, user_email=OWNER, agent_id=AGENT
-            )
-            await create_managed_conversation_link(
-                db,
-                user_email=OWNER,
-                controller_agent_id=AGENT,
-                controller_conversation_id=CONVERSATION,
-                controller_session_id=controller.session_id,
-                target_agent_id=AGENT,
-                target_conversation_id=child.conversation_id,
-                target_session_id=child_session.session_id,
-                title="Child",
-            )
-            row = await create_deliverable(
-                db,
-                conversation_id=child.conversation_id,
-                content="Child output",
-                published_owner_email=OWNER,
-                artifact_store=env.store,
-            )
-            await db.commit()
-            ref = row.deliverable_id
     with pytest.raises(ValueError, match="unavailable"):
         await _send(env, [ref], f"refused-{ref}")
     async with env.factory() as db:
         assert list(await db.scalars(select(ChannelDeliveryOutboxRow))) == []
         assert list(await db.scalars(select(DocumentUserGrant))) == []
+
+
+async def test_a_chat_sends_the_document_its_managed_child_wrote(env):
+    """A document is sendable whichever conversation wrote it, by an agent that may read it."""
+    async with env.factory() as db:
+        for agent_id in ("agent-child", "agent-unrelated"):
+            await create_agent(db, agent_id=agent_id, owner_email=OWNER, name=agent_id)
+        controller = await create_session(
+            db, conversation_id=CONVERSATION, user_email=OWNER, agent_id=AGENT
+        )
+        child = await create_conversation(db, OWNER, "agent-child", "agent_work")
+        child_session = await create_session(
+            db, conversation_id=child.conversation_id, user_email=OWNER, agent_id="agent-child"
+        )
+        await create_managed_conversation_link(
+            db,
+            user_email=OWNER,
+            controller_agent_id=AGENT,
+            controller_conversation_id=CONVERSATION,
+            controller_session_id=controller.session_id,
+            target_agent_id="agent-child",
+            target_conversation_id=child.conversation_id,
+            target_session_id=child_session.session_id,
+            title="Child",
+        )
+        row = await create_deliverable(
+            db,
+            conversation_id=child.conversation_id,
+            content="Child output",
+            title="Child result",
+            published_owner_email=OWNER,
+            artifact_store=env.store,
+        )
+        # The same person's other agent, outside this chat's work: its document stays out of reach.
+        unrelated = await create_conversation(db, OWNER, "agent-unrelated", "web")
+        foreign = await create_deliverable(
+            db,
+            conversation_id=unrelated.conversation_id,
+            content="Other work",
+            title="Other result",
+            published_owner_email=OWNER,
+            artifact_store=env.store,
+        )
+        await db.commit()
+    with pytest.raises(ValueError, match="unavailable"):
+        await _send(env, [foreign.deliverable_id], "unrelated-agent-document")
+    sent = await _send(env, [row.deliverable_id], "managed-child-document")
+    assert [item["access"] for item in sent["attachment_delivery"]] == ["lineage_share_pending"]
+    await _deliver_outbox(env, sent["delivery_id"])
+    async with env.factory() as db:
+        stored = await db.get(DeliverableRow, row.deliverable_id)
+        assert await person_may_read_document(db, stored, RECIPIENT)
 
 
 async def test_app_image_sends_keep_their_bytes_and_share_only_library_images(env):

@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlparse
 import httpx
 
 from cognis.models.tool import ToolResult
+from cognis.tools.executor.web.definitions import MAX_WEB_TIMEOUT_SECONDS
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +41,8 @@ BROWSER_HEADERS: dict[str, str] = {
 }
 
 _DEFAULT_TIMEOUT = 30
-_MAX_TIMEOUT = 120
+# The tool-level maximum; a backend never cuts a call's budget below it.
+_MAX_TIMEOUT = MAX_WEB_TIMEOUT_SECONDS
 _MAX_RESPONSE_SIZE = 64 * 1024 * 1024
 _MAX_BINARY_ATTACHMENT_SIZE = 25 * 1024 * 1024
 _MAX_PDF_PAGES = 2_000

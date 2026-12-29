@@ -118,7 +118,9 @@
     /* One gradient from the reader's left edge to its right edge (RichDeliverable's bandSpan measures them). */
     &::before {
       content: ''; position: absolute; z-index: -1; top: -8rem; bottom: 0;
-      left: calc(-1 * var(--app-band-offset, 50vw - 50%)); width: var(--app-band-span, 100vw);
+      /* Until bandSpan measures, assume a band centred in the viewport; the fallback is its own calc() so the
+         -1 applies to the whole difference. */
+      left: calc(-1 * var(--app-band-offset, calc(50vw - 50%))); width: var(--app-band-span, 100vw);
       /* The solid layer holds the screen's top edge: it follows the scroll (--app-shift is minus the scroll
          offset, see document-toolbar-scroll.ts), so the band slides away under a colour that stays put until
          the compact row, which starts with the same colour, takes over. It is solid through the 8rem above the
@@ -162,6 +164,10 @@
       top: calc(var(--doc-toolbar-inset, 0px) + 1.25rem);
       translate: 0 var(--app-shift,0px);
     }
+    /* Outside a document column (the page of its own) the capsule keeps the content's gutter itself (app-band-span.ts). */
+    .rich-deliverable:not(.embedded) > & .document-toolbar.compact:not([data-find-open]) {
+      right: var(--app-band-gutter, 1rem);
+    }
     &:has(.floating)::before {
       content: ''; position: absolute; inset: 0 0 auto; height: var(--app-height);
       background: var(--app-compact-paint); inset-inline: -16px;
@@ -183,5 +189,36 @@
         & .count { display:none; }
       }
     }
+  }
+  /* `header: "compact"` of a page: title and tabs in one low row, on a phone in two. The lede stays on the full header. */
+  & .rich-app-band.compact {
+    display: flex; align-items: center; gap: .25rem 1rem; padding-block: .375rem; margin-bottom: .75rem;
+    & .rich-paged-header { flex: 0 1 auto; min-width: 3rem; min-height: 0; margin: 0; padding: 0; display: flex; align-items: center; gap: .5rem; }
+    & :is(.rich-hero,.rich-hero-content) { margin: 0; padding: 0; gap: 0; min-height: 0; }
+    & .has-title-icon { gap: .5rem; }
+    & :is(.rich-lede,.document-lede,.rich-eyebrow,.rich-badges,.rich-dashboard-summary) { display: none; }
+    /* In a window or a chat the document's title is an h2. */
+    & :is(h1,h2,.document-title,.rich-header-title,.rich-dashboard-title) { font-size: 17px !important; letter-spacing: -.015em; }
+    & :is(.rich-title-lead,.app-entry-icon,.rich-title-icon,.rich-title-icon .deliverable-icon) { position: static !important; flex: none; width: 28px; height: 28px; margin: 0; border-radius: 8px; }
+    & > :not(.rich-page-navigation) { margin-inline-end: 0; }
+    & .rich-page-navigation {
+      flex: 0 1 auto; min-width: 0; margin: 0; margin-inline-end: var(--app-tools); padding: 2px;
+      & [role=tab] { min-height: 32px; }
+    }
+    @media (pointer: coarse) { & .rich-page-navigation [role=tab] { min-height: 44px; } }
+    @media (width < 768px) {
+      flex-wrap: wrap;
+      & > :not(.rich-page-navigation) { flex-basis: calc(100% - var(--app-tools)); min-height: 48px; }
+      & .rich-page-navigation { margin-inline-end: 0; }
+    }
+    /* A narrow window on a wide screen: the same two rows, so the title is never cut to make room for the tabs. */
+    @container rich-inline (width < 640px) {
+      flex-wrap: wrap;
+      & > :not(.rich-page-navigation) { flex-basis: calc(100% - var(--app-tools)); }
+      & .rich-page-navigation { margin-inline-end: 0; }
+    }
+  }
+  &:has(.rich-app-band.compact) [data-app-toolbar] .document-toolbar.compact:not([data-find-open]) {
+    top: calc(var(--doc-toolbar-inset, 0px) + .25rem);
   }
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -298,6 +299,7 @@ async def test_the_package_skeleton_packs_and_validates(tmp_path: Path) -> None:
     assert set(skeleton) == {
         "cognis-package.json",
         "README.md",
+        "setup.md",
         "CHANGELOG.md",
         "media/icon.svg",
         "skills/notes/skill.yaml",
@@ -313,6 +315,8 @@ async def test_the_package_skeleton_packs_and_validates(tmp_path: Path) -> None:
     archive = _pack_dir(root)
     report: ValidationReport = validate_archive(archive)
     assert report.errors == [] and report.ok
+    # The setup guide is what package_get hands to the agent that sets the app up.
+    assert json.loads(skeleton["cognis-package.json"])["agent_brief_asset"] == "setup.md"
     assert (report.package_id, report.version) == ("local.your-name.my-app", "1.0.0")
     assert report.executable is True
     assert {item.code for item in report.capabilities} == {"runs_program_tools"}

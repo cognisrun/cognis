@@ -331,3 +331,12 @@ def test_handler_prompt_carries_the_decided_by_owner_rule() -> None:
     assert "one journal decision action per option" in text
     assert "never a `chat` action" in text
     assert OWNER not in text
+
+
+def test_handler_prompt_delivers_task_work_to_the_preferred_channel() -> None:
+    # Work started for a decision reaches the person on their preferred channel,
+    # not the conversation the item happened to be recorded in.
+    text = act_prompt({"due": 1, "decisions_only": False, "triage_rules": ""})
+
+    assert "otherwise to the preferred channel" in text
+    assert "else the source conversation" not in text

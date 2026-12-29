@@ -160,6 +160,30 @@ incident checklist is intended for operational response.
 ![Checklist block](../assets/screenshots/rich-deliverables/checklist.png)
 ![Incident checklist block](../assets/screenshots/rich-deliverables/incident_checklist.png)
 
+### Item filter
+Purpose: search and filters over the item lists (`data_table` with
+`layout: "items"`) of the same page. It needs `facets` (columns to filter by),
+`search_columns`, or both. `quick_column` shows the most common values of one
+facet as buttons, `lists` limits it to certain lists by block ID, and `saved` with
+`save` and `remove` keeps the reader's own filters.
+
+It narrows rows the page already has, so it runs no query. A facet shows only
+while the rows hold more than one value for it. Static renderers print a note
+instead.
+
+### Proposal
+Purpose: let the reader pick from suggested actions and apply them together.
+`rows` (a list, a binding or a query) needs `n`, `title` and `proposal_id`; rows
+can have `group`, `reason`, `mode` (`auto` or `ask`), `selected` and `result`.
+`apply` names the action that runs the selected rows, `dismiss` an optional one that
+drops the proposal.
+
+### Work list
+Purpose: show the live agent work that this document or its app started, grouped
+by state. `limit` sets how many items a group shows, `filter` narrows them, and
+`hide_when_empty` removes the block when there is no work. It is live
+only: static renderers print a note or leave it out.
+
 ### Key-value blocks
 Purpose: list compact facts. `kv` and `key_value` are supported aliases; use
 `key_value` in new payloads.

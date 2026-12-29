@@ -171,7 +171,9 @@ function syncViewportVariables(metrics = readViewportMetrics()): void {
   const root = document.documentElement;
   const standalonePwa = isIosStandalonePwa();
   const policy = viewportCssPolicy(metrics, standalonePwa);
-  root.dataset.standalonePwa = standalonePwa ? 'true' : 'false';
+  // Writing a data attribute notifies root observers even when the value is the same.
+  const standaloneValue = standalonePwa ? 'true' : 'false';
+  if (root.dataset.standalonePwa !== standaloneValue) root.dataset.standalonePwa = standaloneValue;
   if (policy.height === null) {
     root.style.removeProperty('--app-viewport-height');
   } else {
@@ -187,7 +189,8 @@ function syncViewportVariables(metrics = readViewportMetrics()): void {
   root.style.setProperty('--app-viewport-offset-top', '0px');
   root.style.setProperty('--app-visual-viewport-offset-top', `${Math.round(metrics.offsetTop)}px`);
   root.style.setProperty('--app-bottom-inset', '0px');
-  root.dataset.keyboard = metrics.keyboardOpen ? 'open' : 'closed';
+  const keyboard = metrics.keyboardOpen ? 'open' : 'closed';
+  if (root.dataset.keyboard !== keyboard) root.dataset.keyboard = keyboard;
 }
 
 export const viewportMetrics = readable<ViewportMetrics>(

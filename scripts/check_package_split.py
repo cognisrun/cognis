@@ -21,10 +21,13 @@ COMMON_ALLOWED_PREFIXES = (
     "cognis/executor_transport.py",
     "cognis/guardrails_redaction.py",
     "cognis/logging.py",
+    "cognis/login_binding.py",
     "cognis/mcp_runtime.py",
     "cognis/ownership.py",
     "cognis/program_guidance.py",
     "cognis/text_patches.py",
+    "cognis/tool_result_masking.py",
+    "cognis/value_refs.py",
     "cognis/providers/retry.py",
     "cognis/providers/circuit_breaker.py",
     "cognis/core/anchored_output.py",
@@ -81,6 +84,7 @@ COMMON_ALLOWED_PREFIXES = (
     "cognis/tools/introspection.py",
     "cognis/tools/native_validation.py",
     "cognis/tools/registry.py",
+    "cognis/tools/schema_outline.py",
     "cognis/transfers/",
 )
 COMMON_FORBIDDEN_IMPORTS = (

@@ -37,6 +37,7 @@ function credentialAction(): AttentionActionDetail {
       credential_kind: 'token',
       credential_label: 'Service token',
       credential_scope: 'user',
+      credential_link: null,
       authorization_url: null,
       user_code: null,
       callback_mode: null,
@@ -64,4 +65,34 @@ it('renders credential fields without network behavior and submits only entered 
     action: 'approve',
     response_fields: { token: 'secret-value' },
   });
+});
+
+it('shows the linked item and offers only approve and deny, with no value fields', async () => {
+  const onSubmit = vi.fn();
+  const action = credentialAction();
+  action.display.message = 'Needed to read the weekly invoices.';
+  action.display.required_fields = [];
+  action.display.credential_link = {
+    connection_id: 'vault',
+    item_id: 'item-1',
+    item_name: 'Mail account',
+    item_type: 'login',
+    field_names: ['password', 'username'],
+  };
+  action.allowed_actions = [
+    { action: 'approve', label: 'Approve', intent: 'primary', input: 'none' },
+    { action: 'deny', label: 'Deny', intent: 'danger', input: 'none' },
+  ];
+  render(AttentionActionRenderer, { action, onSubmit });
+
+  // Only the item summary is shown: the agent's free-text reason is not.
+  expect(screen.queryByText('Needed to read the weekly invoices.')).toBeNull();
+  const summary = screen.getByTestId('credential-link-summary');
+  expect(summary).toHaveTextContent('Mail account');
+  expect(summary).toHaveTextContent('Login');
+  expect(summary).toHaveTextContent('password, username');
+  expect(document.querySelectorAll('input, textarea')).toHaveLength(0);
+
+  await fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+  expect(onSubmit).toHaveBeenCalledWith({ action: 'approve' });
 });

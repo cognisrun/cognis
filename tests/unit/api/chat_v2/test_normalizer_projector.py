@@ -101,6 +101,41 @@ def test_compaction_copied_recaps_are_hidden_but_original_recaps_remain(auto: bo
                 "feedback": {"submission_id": "fbsu_1", "manifest_hash": "a" * 64},
             },
         ),
+        (
+            {
+                "ts": "2026-10-28T20:00:00Z",
+                "feedback": {
+                    "submission_id": "fbsu_1",
+                    "manifest_hash": "a" * 64,
+                    "count": 4,
+                    "layout": [[0, 27, 9, 0], [1, 0, 40, 2]],
+                },
+            },
+            {
+                "ts": "2026-10-28T20:00:00Z",
+                "feedback": {
+                    "submission_id": "fbsu_1",
+                    "manifest_hash": "a" * 64,
+                    "count": 4,
+                    "layout": [[0, 27, 9, 0], [1, 0, 40, 2]],
+                },
+            },
+        ),
+        (
+            {
+                "ts": "2026-10-28T20:00:00Z",
+                "feedback": {
+                    "submission_id": "fbsu_1",
+                    "manifest_hash": "a" * 64,
+                    "count": 1,
+                    "layout": [[0, "quoted words", 9, 0]],
+                },
+            },
+            {
+                "ts": "2026-10-28T20:00:00Z",
+                "feedback": {"submission_id": "fbsu_1", "manifest_hash": "a" * 64},
+            },
+        ),
     ],
 )
 def test_message_provenance_survives_canonical_replay_without_arbitrary_metadata(

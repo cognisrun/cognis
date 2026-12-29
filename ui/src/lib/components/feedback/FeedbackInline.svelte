@@ -8,7 +8,7 @@
   import { surfacePortal } from '$lib/feedback/surface-portal';
   import { inlinePortal } from '$lib/feedback/inline-portal';
   import { feedbackOverlayBounds, type FeedbackOverlayBounds } from '$lib/feedback/overlay-bounds';
-  import { viewportMetrics } from '$lib/stores/viewport';
+  import { isMobile, viewportMetrics } from '$lib/stores/viewport';
   import { avatarClusters, contentObstacles, floatingPlacement, targetPaint, MARKER_HIT, MARKER_SIZE,
     type AvatarCluster, type FloatingOffset } from '$lib/feedback/floating-layout';
   import FeedbackComments from './FeedbackComments.svelte';
@@ -47,7 +47,8 @@
   const paint = $derived(targetPaint(geometry?.rects ?? []));
   let placement: { key: string; offset: FloatingOffset | null } = { key: '', offset: null };
   let left = $state(8), top = $state(80), width = $state(344), maxHeight = $state(700), narrow = $state(false);
-  const SELECTION_ICON = 28;
+  // A finger needs a 44px target on a phone.
+  const selectionIcon = $derived($isMobile ? 44 : 28);
   // Explain sits beside Add comment for text selections of a chat transcript message.
   const sideThreads = getSideThreads();
   const explainable = $derived(!!sideThreads?.enabled && $snapshot.source?.source.kind === 'transcript'
@@ -71,7 +72,7 @@
     const owner = port, target = $session.target, candidate = composed, source = $session.bounds;
     const composing = $session.composer, selected = thread, hover = preview, surface = $session.surface, threads = $snapshot.threads;
     const boundary = constraints, element = card, keyboard = $viewportMetrics;
-    const iconsWidth = explainable ? SELECTION_ICON * 2 : SELECTION_ICON;
+    const iconsWidth = explainable ? selectionIcon * 2 : selectionIcon;
     if (!active) return;
     let frame = 0;
     function update() {
@@ -116,14 +117,14 @@
         slotted = !!slot && slot.width > 0 && slot.height > 0 && slot.left >= usable.left && slot.top >= usable.top
           && slot.left + slot.width <= usable.right && slot.top + slot.height <= usable.bottom;
         if (slot && slotted) {
-          left = slot.left; top = slot.top; width = Math.min(SELECTION_ICON, slot.width);
-          maxHeight = Math.min(SELECTION_ICON, slot.height);
+          left = slot.left; top = slot.top; width = Math.min(selectionIcon, slot.width);
+          maxHeight = Math.min(selectionIcon, slot.height);
         } else if (last) {
           const beside = last.left + last.width + 4 + iconsWidth <= usable.right;
           left = beside ? last.left + last.width + 4 : Math.max(usable.left, usable.right - iconsWidth);
-          top = Math.max(usable.top, Math.min(usable.bottom - SELECTION_ICON,
-            beside ? last.top + last.height - SELECTION_ICON * 0.7 : last.top + last.height + 4));
-          width = iconsWidth; maxHeight = SELECTION_ICON;
+          top = Math.max(usable.top, Math.min(usable.bottom - selectionIcon,
+            beside ? last.top + last.height - selectionIcon * 0.7 : last.top + last.height + 4));
+          width = iconsWidth; maxHeight = selectionIcon;
         } else {
         const obstacles = content();
         const key = composing ? 'compose' : target ? 'target' : hover ? `preview:${hover.thread_id}` : `${surface ?? ''}:${selected?.thread_id ?? ''}`;
@@ -244,7 +245,8 @@
 }} onkeydown={event => { if (active && event.key === 'Escape' && showing) { event.stopPropagation(); close(); } }} />
 <div use:surfacePortal={value => active = value} class="contents" data-feedback-overlay hidden={!active} inert={!active} style:display={active ? undefined : 'none'}>
   <div bind:this={constraints} aria-hidden="true" class="pointer-events-none fixed" style:top="var(--app-floating-overlay-top)" style:bottom="var(--app-floating-overlay-bottom)" style:left="var(--app-floating-overlay-left)" style:right="var(--app-floating-overlay-right)"></div>
-  <div class="pointer-events-none fixed z-[2147483098] overflow-hidden" aria-hidden="true" style:left={`${usable.left}px`} style:top={`${usable.top}px`} style:width={`${usable.width}px`} style:height={`${usable.height}px`}>
+  <!-- Placed by transform: following the chat as it opens or scrolls is not a layout shift of the page. -->
+  <div class="pointer-events-none fixed left-0 top-0 z-[2147483098] overflow-hidden" aria-hidden="true" style:transform={`translate(${usable.left}px, ${usable.top}px)`} style:width={`${usable.width}px`} style:height={`${usable.height}px`}>
     {#each paint.rects as rect}<span data-feedback-target-highlight class="absolute rounded-[3px] bg-accent/20" class:ring-1={paint.block} class:ring-accent={paint.block} style:left={`${rect.left - usable.left}px`} style:top={`${rect.top - usable.top}px`} style:width={`${rect.width}px`} style:height={`${rect.height}px`}></span>{/each}
   </div>
   {#each $snapshot.source?.source.kind === 'work_diff' ? [] : avatars as avatar (avatar.ids.join('/'))}
@@ -270,11 +272,11 @@
         {#if !$snapshot.loading}<button type="button" class="feedback-action text-accent" onclick={port.reload}>Retry loading comments</button>{/if}
       {:else if $session.target && !$session.composer}
         <div class={`flex items-center${slotted ? ' w-full' : ''}`}>
-        <button type="button" class="selection-comment flex items-center justify-center rounded-full text-muted hover:text-accent" style:width={slotted ? '100%' : `${SELECTION_ICON - 2}px`} style:height={slotted ? `${maxHeight - 2}px` : `${SELECTION_ICON - 2}px`} aria-label="Add comment" title="Add comment" disabled={accepting} onpointerdown={event => event.preventDefault()} onclick={add}>
+        <Button variant="ghost" size="inline" class="selection-comment rounded-full text-muted hover:text-accent" style={`width:${slotted ? '100%' : `${selectionIcon - 2}px`};height:${slotted ? maxHeight - 2 : selectionIcon - 2}px`} aria-label="Add comment" title="Add comment" disabled={accepting} onpointerdown={(event: PointerEvent) => event.preventDefault()} onclick={add}>
           <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 15a3 3 0 0 1-3 3H8l-5 4V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3zM12 7v7m-3.5-3.5h7" stroke-linecap="round" stroke-linejoin="round" /></svg>
-        </button>
+        </Button>
         {#if explainable}
-          <Button variant="ghost" size="inline" class="selection-comment rounded-full text-muted hover:text-accent" style={`width:${SELECTION_ICON - 2}px;height:${SELECTION_ICON - 2}px`} aria-label="Explain" title="Explain" disabled={accepting} onpointerdown={(event: PointerEvent) => event.preventDefault()} onclick={explain}>
+          <Button variant="ghost" size="inline" class="selection-comment rounded-full text-muted hover:text-accent" style={`width:${selectionIcon - 2}px;height:${selectionIcon - 2}px`} aria-label="Explain" title="Explain" disabled={accepting} onpointerdown={(event: PointerEvent) => event.preventDefault()} onclick={explain}>
             <Sparkles class="h-3.5 w-3.5" aria-hidden="true" />
           </Button>
         {/if}

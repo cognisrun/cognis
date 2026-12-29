@@ -12,6 +12,7 @@ import pytest
 from cognis.api import executor_runtime
 from cognis.api.executor_ws import _resolve_executor_mcp_payload
 from cognis.core.mcp_oauth import MCPOAuthError
+from cognis.core.mcp_values import ExecutorMCPRuntime
 from cognis.models.executor_inference import (
     executor_local_inference_config_confirmed,
     resolve_executor_local_inference_config,
@@ -82,7 +83,13 @@ async def test_background_mcp_retries_are_bounded_and_cancelled_on_disconnect(
     monkeypatch.setattr(
         executor_runtime,
         "_build_configure_payload",
-        AsyncMock(return_value=({"mcp_servers": [{"server_id": "hass"}], "secrets": {}}, {})),
+        AsyncMock(
+            return_value=(
+                {"mcp_servers": [{"server_id": "hass"}], "secrets": {}},
+                {},
+                ExecutorMCPRuntime(),
+            )
+        ),
     )
     persisted = AsyncMock(return_value=row)
     monkeypatch.setattr(executor_runtime, "_persist_runtime_state", persisted)
@@ -241,9 +248,9 @@ async def test_reload_mcp_credentials_keeps_executor_available_and_persists_revi
     monkeypatch.setattr(
         executor_runtime,
         "_build_mcp_credential_reload_payload",
-        AsyncMock(return_value=payload),
+        AsyncMock(return_value=(payload, ExecutorMCPRuntime())),
     )
-    monkeypatch.setattr(executor_runtime, "_persist_mcp_credential_revision", persisted)
+    monkeypatch.setattr(executor_runtime, "_persist_runtime_state", persisted)
 
     result = await executor_runtime.reload_mcp_server_credentials(
         app,
@@ -259,16 +266,15 @@ async def test_reload_mcp_credentials_keeps_executor_available_and_persists_revi
         "executor.mcp.reload_credentials",
         payload,
         timeout=executor_runtime.MCP_CREDENTIAL_RELOAD_TIMEOUT_SECONDS,
-        stable_call_id="mcp-credential:remote-1:mcp-1:token-1:2",
         replay_safe=True,
     )
-    persisted.assert_awaited_once_with(
-        app,
-        row,
-        connection=connection,
-        server_id="mcp-1",
-        revision={"token_id": "token-1", "token_version": 2},
-    )
+    persisted.assert_awaited_once()
+    stored = persisted.await_args.kwargs
+    assert stored["connection"] is connection
+    assert (stored["runtime_state"], stored["applied_config_version"]) == ("active", 7)
+    assert stored["runtime_metadata"]["mcp_credential_revisions"] == {
+        "mcp-1": {"token_id": "token-1", "token_version": 2}
+    }
 
 
 async def _wait_for_call_count(calls: list[str], expected: int) -> None:
@@ -280,8 +286,8 @@ async def _wait_for_call_count(calls: list[str], expected: int) -> None:
 async def test_configure_payload_derives_custom_loopback_endpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def _resolve_mcp(*_: object) -> tuple[list[object], dict[str, str], dict[str, object]]:
-        return [], {}, {}
+    async def _resolve_mcp(*_: object) -> ExecutorMCPRuntime:
+        return ExecutorMCPRuntime()
 
     async def _resolve_web(*_: object) -> dict[str, object]:
         return {}
@@ -298,7 +304,7 @@ async def test_configure_payload_derives_custom_loopback_endpoint(
         enabled_tool_groups=[],
     )
 
-    payload, _ = await executor_runtime._build_configure_payload(
+    payload, _, _ = await executor_runtime._build_configure_payload(
         _app_with_ws_connection(),
         row,
         2,
@@ -310,6 +316,38 @@ async def test_configure_payload_derives_custom_loopback_endpoint(
     assert "endpoint" not in payload["config"]["ollama_runtime"]
     resolved = resolve_executor_local_inference_config(payload["config"])
     assert resolved.ollama_runtime.endpoint == "http://127.0.0.1:22434"
+
+
+@pytest.mark.asyncio
+async def test_configure_payload_forwards_browser_search_knobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    knobs = {
+        "web_browser_search_engines": ["duckduckgo"],
+        "web_browser_search_captcha_cooldown_seconds": 600,
+        "web_browser_human_timing": "low",
+        "web_search_browser_budget_seconds": 45,
+    }
+
+    async def _resolve_mcp(*_: object) -> ExecutorMCPRuntime:
+        return ExecutorMCPRuntime()
+
+    async def _resolve_web(*_: object) -> dict[str, object]:
+        return {"web_fetch_backends": ["direct"], **knobs}
+
+    async def _resolve_skills(*_: object, **__: object) -> SimpleNamespace:
+        return SimpleNamespace(skills=[])
+
+    monkeypatch.setattr("cognis.api.executor_ws._resolve_executor_mcp_payload", _resolve_mcp)
+    monkeypatch.setattr("cognis.api.runtime_support._resolve_web_config", _resolve_web)
+    monkeypatch.setattr(executor_runtime, "resolve_skills_for_agent", _resolve_skills)
+    row = _executor_row(config={}, enabled_tools=[], enabled_tool_groups=[])
+
+    payload, _, _ = await executor_runtime._build_configure_payload(
+        _app_with_ws_connection(), row, 2
+    )
+
+    assert {key: payload["web_config"][key] for key in knobs} == knobs
 
 
 @pytest.mark.asyncio
@@ -408,8 +446,8 @@ async def test_legacy_generation_normalizes_confirms_and_is_restart_idempotent(
         _app: object,
         _row: object,
         desired_version: int,
-    ) -> tuple[dict[str, object], dict[str, object]]:
-        return {"config_version": desired_version}, dict(runtime_metadata)
+    ) -> tuple[dict[str, object], dict[str, object], ExecutorMCPRuntime]:
+        return {"config_version": desired_version}, dict(runtime_metadata), ExecutorMCPRuntime()
 
     monkeypatch.setattr(executor_runtime, "get_executor_row", _get_executor_row)
     monkeypatch.setattr(
@@ -617,7 +655,9 @@ async def test_reconcile_preserves_negotiated_protocol_capabilities(
         executor_runtime, "_connection_ownership_is_current", AsyncMock(return_value=True)
     )
     monkeypatch.setattr(
-        executor_runtime, "_build_configure_payload", AsyncMock(return_value=({}, {}))
+        executor_runtime,
+        "_build_configure_payload",
+        AsyncMock(return_value=({}, {}, ExecutorMCPRuntime())),
     )
     monkeypatch.setattr(
         executor_runtime, "_invalidate_mcp_oauth_tokens_for_runtime_failures", AsyncMock()
@@ -731,10 +771,13 @@ async def test_fast_resume_cannot_promote_replacement_executor_protocol(
         ),
     )
     row.config = {"mcp_server_ids": ["mcp_music"]}
-    servers, _, metadata = await executor_ws._resolve_executor_mcp_payload(row, providers)
-    assert not servers
+    runtime = await executor_ws._resolve_executor_mcp_payload(row, providers)
+    assert not runtime.servers
     providers.credentials.resolve_ref.assert_not_awaited()
-    assert metadata["mcp_servers"][0]["error_class"] == "mcp_credential_executor_upgrade_required"
+    assert (
+        runtime.metadata["mcp_servers"][0]["error_class"]
+        == "mcp_credential_executor_upgrade_required"
+    )
 
 
 @pytest.mark.asyncio
@@ -1009,13 +1052,14 @@ async def test_executor_mcp_payload_skips_unresolved_oauth_server(
         secrets=SimpleNamespace(get_secret=None),
     )
 
-    servers, secrets, metadata = await _resolve_executor_mcp_payload(row, providers)
+    runtime = await _resolve_executor_mcp_payload(row, providers)
+    metadata = runtime.metadata
 
-    assert secrets == {}
+    assert runtime.secrets == {}
     assert seen_server_lookups
     assert all(item["owner_email"] == "alice@example.com" for item in seen_server_lookups)
     assert all(item["include_shared"] is True for item in seen_server_lookups)
-    assert [server.server_id for server in servers] == ["mcp-stdio"]
+    assert [server.server_id for server in runtime.servers] == ["mcp-stdio"]
     assert metadata["mcp_servers"][0]["server_id"] == "mcp-oauth"
     assert metadata["mcp_servers"][0]["status"] == "authorization_required"
     assert metadata["warnings"] == [
@@ -1102,13 +1146,62 @@ async def test_executor_mcp_payload_propagates_runtime_authorization_challenge(
         secrets=SimpleNamespace(get_secret=None),
     )
 
-    servers, secrets, metadata = await _resolve_executor_mcp_payload(row, providers)
+    runtime = await _resolve_executor_mcp_payload(row, providers)
+    metadata = runtime.metadata
 
-    assert servers == []
-    assert secrets == {}
+    assert runtime.servers == []
+    assert runtime.secrets == {}
     assert seen_challenges == [challenge]
     assert metadata["mcp_servers"][0]["scopes"] == ["tools.write", "tools.read"]
     assert metadata["mcp_servers"][0]["resource"] == "https://mcp.example/mcp"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("auth", "expected"), [("oauth2", True), ("static_headers", False)])
+async def test_executor_mcp_payload_tells_which_calls_the_controller_makes(
+    monkeypatch: pytest.MonkeyPatch, auth: str, expected: bool
+) -> None:
+    row = _executor_row(config={"mcp_server_ids": ["mcp-http"]}, owner_email="alice@example.com")
+    server = SimpleNamespace(
+        server_id="mcp-http",
+        name="http",
+        transport="streamable_http",
+        command=None,
+        url="https://mcp.example/mcp",
+        args=[],
+        env={},
+        headers={},
+        auth_config={"type": auth},
+        timeout_seconds=30,
+        status="active",
+    )
+
+    async def _get_mcp_server(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        return server
+
+    async def _get_setting_value(_session: object, _key: str, default: object) -> object:
+        return default
+
+    class _OAuthService:
+        async def inject_authorization_header(self, **_: object) -> object:
+            return SimpleNamespace(
+                authorization_required=False,
+                headers={"Authorization": "Bearer synthetic"},
+                token_id="token-1",
+                token_version=1,
+            )
+
+    monkeypatch.setattr("cognis.api.executor_ws.get_mcp_server", _get_mcp_server)
+    monkeypatch.setattr("cognis.api.executor_ws.get_setting_value", _get_setting_value)
+    providers = SimpleNamespace(
+        _session_factory=lambda: _RuntimeSessionFactory(),
+        mcp_oauth_service=_OAuthService(),
+        secrets=SimpleNamespace(get_secret=None),
+    )
+
+    runtime = await _resolve_executor_mcp_payload(row, providers)
+
+    assert [server.called_by_controller for server in runtime.servers] == [expected]
 
 
 def test_merge_runtime_metadata_preserves_controller_and_executor_mcp_diagnostics() -> None:

@@ -150,6 +150,24 @@ describe('Rich live viewer', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Calibrate stock' })).toBeEnabled());
     expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull();
   });
+  it.each([
+    ['en', 'evaluation_timeout', 'Showing earlier data from Dec 27, 6:02 PM. Loading newer data took too long.'],
+    ['en', 'sql_json_not_tabular', 'Showing earlier data from Dec 27, 6:02 PM. Newer data could not be loaded.'],
+    ['cs', 'evaluation_timeout', 'Starší data: 27. 12. 18:02. Načítání novějších trvalo příliš dlouho.'],
+  ])('says in plain words that data is old (%s, %s)', async (language, error, text) => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      ...result(750),
+      blocks: { '$.blocks[0]': { status: 'stale', fields: { value: 750 }, error, source_time: '2026-12-27T17:02:11.482113Z' } },
+    })));
+    render(RichDeliverable, { props: {
+      instanceId: id, surface: 'standalone', standaloneUrl: '/coffee/view',
+      payload: { ...payload, params: {}, language, timezone: 'Europe/Prague', blocks: [payload.blocks[1]] },
+    } });
+    const note = await screen.findByText(/Showing earlier data|Starší data/);
+    expect(note.textContent!.replace(/\s/g, ' ')).toBe(text);
+    // The value it still shows stays on screen.
+    expect(screen.getByText('750')).toBeVisible();
+  });
   it('marks a chat action as a question to the agent and links its conversation', async () => {
     const run = {
       run_id: 'run_1', deliverable_id: id, action: 'explain', triggered_by: 'user:owner@test.invalid',
@@ -178,7 +196,8 @@ describe('Rich live viewer', () => {
       expect(await screen.findByText('Asks LaForge · answer appears in a conversation')).toBeVisible();
       expect(ask.querySelector('svg')?.classList.contains('lucide-message-square')).toBe(true);
       const workflow = screen.getByRole('button', { name: 'Refresh stock' });
-      expect(workflow.querySelector('svg')?.classList.contains('lucide-play')).toBe(true);
+      // A workflow button shows an icon only when the author gave one.
+      expect(workflow.querySelector('svg')).toBeNull();
       expect(screen.getAllByText(/answer appears in a conversation/)).toHaveLength(1);
       await waitFor(() => expect(ask).toBeEnabled());
       await fireEvent.click(ask);

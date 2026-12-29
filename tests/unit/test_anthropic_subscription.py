@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from cognis.providers.llm import anthropic_subscription as subject
+from cognis.providers.llm.anthropic.model_policy import anthropic_model_policy
 from cognis.providers.llm.anthropic_subscription import (
     AnthropicSubscriptionAuth,
     parse_callback_input,
@@ -31,8 +32,10 @@ def test_bundled_anthropic_model_catalog_includes_current_aliases() -> None:
     assert "claude-mythos-5" in ids
     assert "claude-opus-4-8" in ids
     assert "claude-opus-5" in ids
+    assert "claude-opus-5-6" in ids
     assert "claude-opus-5-5" in ids
     assert "claude-sonnet-5" in ids
+    assert "claude-sonnet-5-6" in ids
     assert "claude-haiku-5-5" in ids
     assert "claude-haiku-4-5" in ids
     haiku_5_5 = next(entry for entry in entries if entry["model_id"] == "claude-haiku-5-5")
@@ -57,6 +60,31 @@ def test_bundled_anthropic_model_catalog_includes_current_aliases() -> None:
     assert opus_5_5["max_output_tokens"] == 128_000
     assert opus_5_5["input_cost_per_mtok"] == 4.0
     assert opus_5_5["output_cost_per_mtok"] == 20.0
+    for model_id, input_cost, output_cost in (
+        ("claude-opus-5-6", 4.0, 20.0),
+        ("claude-sonnet-5-6", 2.0, 10.0),
+    ):
+        model = next(entry for entry in entries if entry["model_id"] == model_id)
+        assert model["context_window"] == 1_000_000
+        assert model["max_input_tokens"] == 872_000
+        assert model["max_output_tokens"] == 128_000
+        assert model["input_cost_per_mtok"] == input_cost
+        assert model["output_cost_per_mtok"] == output_cost
+        assert model["supports_vision"] is True
+        assert model["supports_pdf_input"] is True
+        assert model["supports_extended_thinking"] is False
+        policy = anthropic_model_policy(model_id)
+        assert policy.default_effort == "medium"
+        assert policy.supports_per_message_effort is True
+        assert policy.binds_thinking_to_account is True
+    opus_5_6 = next(entry for entry in entries if entry["model_id"] == "claude-opus-5-6")
+    sonnet_5_6 = next(entry for entry in entries if entry["model_id"] == "claude-sonnet-5-6")
+    assert opus_5_6["cache_write_cost_per_mtok"] == 5.0
+    assert opus_5_6["cache_read_cost_per_mtok"] == 0.2
+    assert opus_5_6["pricing"]["cache_creation_input_token_cost_1hr"] == 0.000008
+    assert sonnet_5_6["cache_write_cost_per_mtok"] == 2.5
+    assert sonnet_5_6["cache_read_cost_per_mtok"] == 0.1
+    assert sonnet_5_6["pricing"]["cache_creation_input_token_cost_1hr"] == 0.000004
     assert all(entry["supports_strict_tools"] is True for entry in entries)
     assert all(entry["supports_pause_turn"] is True for entry in entries)
 

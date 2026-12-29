@@ -833,6 +833,95 @@ agent-facing structured auth records used for browser automation, saved auth
 state, and controller-mediated auth flows. Credential payload values are never
 returned by the REST API.
 
+Credential responses carry `source`: `builtin`, or `vaultwarden` for a credential
+that links a vault item (it stores no value, and `credential_externally_managed`
+refuses writes of one), and `connection_id`, the vault connection of a linked
+credential (`null` when built in; the item ID is never returned). The kind `bitwarden_account` (the vault login: `email`,
+`client_id`, `client_secret`, `master_password`) can be written only through
+`POST /api/v1/credentials` by its owner; an agent can never request, be granted
+or read it. A credential that a vault connection uses cannot be revoked or deleted
+(`409 credential_in_use_by_store`).
+
+### Credential Stores
+
+User-owned connections to a Bitwarden-compatible vault (Bitwarden cloud or
+Vaultwarden) and the agents that may link their items without approval. Every
+route is scoped to the current user; another user's connection is `404 not_found`,
+whatever the role. Mutations are refused for viewers. Values are never returned.
+
+```
+GET    /api/v1/credential-stores                           → List the user's connections
+GET    /api/v1/credential-stores/servers                   → Selectable servers (id, label, verified, requires_base_url)
+POST   /api/v1/credential-stores                           → Create a connection
+GET    /api/v1/credential-stores/:id                       → Get a connection
+PATCH  /api/v1/credential-stores/:id                       → Change name, credential_id, server or base_url
+POST   /api/v1/credential-stores/:id/enabled               → Enable or disable ({enabled})
+DELETE /api/v1/credential-stores/:id?remove_links=bool     → Delete; with links, only with remove_links=true
+POST   /api/v1/credential-stores/test                      → Test an unsaved connection (server, base_url, credential_id)
+POST   /api/v1/credential-stores/:id/test                  → Test a saved connection and persist the outcome
+GET    /api/v1/credential-stores/:id/items                 → Items by name (?query, ?collection_id), at most 200
+GET    /api/v1/credential-stores/:id/operators             → List operators
+PUT    /api/v1/credential-stores/:id/operators/:agent_id   → Add an operator or change its mode ({mode})
+DELETE /api/v1/credential-stores/:id/operators/:agent_id   → Remove an operator
+```
+
+Create takes `name` (1–80 printable characters, unique per user), `credential_id`
+(one of the user's active `bitwarden_account` credentials), `server`
+(`bitwarden_us`, `bitwarden_eu` or `custom`), `base_url` (required for `custom`,
+an `https` URL; refused otherwise), `provider` (default `bitwarden`, the only
+value), `enabled` (default `true`) and optional `operators` (`[{agent_id, mode}]`,
+written in the same transaction). The `bitwarden_us` and `bitwarden_eu` servers
+are `verified: false`.
+
+`PATCH` changes only the fields present, and `revision` grows only when a value
+really changes. An explicit `null` for `name`, `credential_id` or `server` is
+ignored (the field stays as it is). `base_url` is applied when present, `null`
+included, but a `custom` server always needs one: `null` clears it only when the
+resulting server is not `custom`, and otherwise answers `400 validation_error`.
+Switching away from `custom` without sending `base_url` drops the URL; switching
+to `custom` needs one. `enabled` is changed only through its own route.
+
+A connection response has `connection_id`, `name`, `provider`, `server`,
+`base_url`, `credential_id`, `credential_label`, `enabled`, `revision`,
+`link_count`, `last_ok_at`, `last_error_code`, `last_error_at`, `created_at`,
+`updated_at`, `operators` (`[{agent_id, mode}]`) and `replica_state`
+(`idle`, `unlocking`, `ready`, `stale` or `error`: what the answering replica
+holds, not persisted). Operator routes return the full operator list.
+
+Items answer `{state, items, collections, truncated}`. Each item has `item_id`, `name`,
+`item_type`, `field_names`, `collection_ids` and `linked_credential_id` (the credential
+that already stands for it, or `null`). `state` is `ok`, `source_stale` or
+`source_unavailable`; only `ok` lists items, so an unreachable vault is never shown as
+an empty one. `POST /api/v1/credentials/link` with `{connection_id, item_id}` returns
+the credential of an item and creates it on the first request, without granting it to
+any agent; repeating the request returns the same credential.
+
+A test that reaches the vault code returns `200` with `{ok, item_count,
+collection_count, error_code}`, whether it succeeded or not; `error_code` is one
+of `auth_failed`, `unreachable`, `tls_error`, `unsupported_kdf`, `protocol_error`,
+`rate_limited`, `account_missing`, `account_invalid`, `snapshot_expired`. A draft
+test is validated like a create (so it can answer `400`/`409` before contacting the
+vault). For a saved connection the outcome is also persisted on the connection,
+like the managed client's: at most once a minute per connection and state, and
+only while the connection still has the revision the test started with. Tests are
+limited to 5 per minute per user and replica (`429 rate_limited`).
+
+| Status | Code | Meaning |
+|---|---|---|
+| 422 | `validation_error` | The request body does not match the schema (`details.errors` has the locations, never the submitted values) |
+| 400 | `validation_error` | The service refused a value: name, server, `base_url` or mode invalid |
+| 400 | `invalid_credential` | `credential_id` is not the user's own `bitwarden_account` |
+| 400 | `credential_store_operator_not_allowed` | The agent is not one of the user's own, non-system agents |
+| 400 | `credential_store_mode_not_supported` | `read_write` is reserved; only `read` is accepted |
+| 404 | `not_found` | Unknown or foreign connection, or unknown operator |
+| 409 | `name_conflict` | The user already has a connection with this name |
+| 409 | `credential_inactive` | The account credential is not active |
+| 409 | `credential_store_has_links` | Credentials are linked to the connection; `details.link_count` has the count |
+| 503 | `vault_runtime_unavailable` | The vault runtime is not available |
+
+Deleting with `remove_links=true` also deletes the linked credentials and their
+agent grants, in one transaction. Operators are never managed by an agent tool.
+
 ### Tasks (Kanban / Work Queue)
 
 ```

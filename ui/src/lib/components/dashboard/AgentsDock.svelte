@@ -1,6 +1,7 @@
 <script lang="ts">
   import ActivityAvatar from '$lib/components/ActivityAvatar.svelte';
   import Button from '$lib/components/ui/Button.svelte';
+  import HScrollFrame from '$lib/components/ui/HScrollFrame.svelte';
   import { conversationActivityState, type ActivityAvatarState } from '$lib/conversation-activity';
   import { flip } from 'svelte/animate';
   import { hscroll } from '$lib/dashboard/hscroll';
@@ -49,7 +50,8 @@
 </script>
 
 {#if entries.length}
-  <nav class={`flex min-w-0 gap-3 px-1 py-1.5 ${className}`} aria-label="Agents" data-testid="dashboard-agent-strip" use:hscroll use:list.attach>
+  <HScrollFrame class={className}>
+  <nav class="flex min-w-0 gap-3 px-1 py-1.5" aria-label="Agents" data-testid="dashboard-agent-strip" use:hscroll use:list.attach>
     {#each ordered as entry (entry.agent.agent_id)}
       {@const name = entry.agent.display_name ?? entry.agent.name}
       {@const state = stateOf(entry)}
@@ -64,4 +66,5 @@
       </div>
     {/each}
   </nav>
+  </HScrollFrame>
 {/if}

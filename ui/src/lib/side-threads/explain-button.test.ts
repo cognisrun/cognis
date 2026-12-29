@@ -1,4 +1,6 @@
+import { get } from 'svelte/store';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { miniChatRequest } from '$lib/chat/mini-chat';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import ExplainHarness from './ExplainHarness.test-fixture.svelte';
 import { renderMarkdown } from '$lib/markdown';
@@ -84,7 +86,7 @@ describe('Explain selection button', () => {
       kind: 'explain', quote: sourceText.slice(start, end),
       anchor: expect.objectContaining({ source_item_id: 'msg-7', source_event_id: 'ev-9', field_path: ['content'], start, end }),
     }));
-    expect(store.openPanelId).toBe('sess_x');
+    expect(get(miniChatRequest)).toMatchObject({ sideThreadId: 'sess_x', title: 'Explanation' });
     expect(screen.queryByRole('textbox', { name: 'Comment' })).toBeNull();
   }, 20_000);
 

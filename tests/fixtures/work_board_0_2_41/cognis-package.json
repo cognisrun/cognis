@@ -1,0 +1,587 @@
+{
+  "schema_version": 1,
+  "id": "cognis.work-board",
+  "publisher": "cognis",
+  "name": "Work board",
+  "version": "0.2.41",
+  "default_language": "en",
+  "license": "Apache-2.0",
+  "summary": "One board for work that arrives in many places: what needs you now, what waits on others and what to watch.",
+  "store": {
+    "tagline": "What needs you, from all the places you connect",
+    "category": "productivity",
+    "keywords": [
+      "work",
+      "requests",
+      "follow-ups",
+      "triage"
+    ],
+    "icon": "media/icon.svg",
+    "banner": "media/store-banner.webp",
+    "screenshots": [
+      {
+        "src": "media/panel-today.webp",
+        "caption": "Know what to do next. The three most important things, and why."
+      },
+      {
+        "src": "media/panel-board.webp",
+        "caption": "All your work, one board. Mail, chats, approvals and documents side by side."
+      },
+      {
+        "src": "media/panel-recap.webp",
+        "caption": "Yesterday, ready to read aloud. A short recap for your next team meeting."
+      },
+      {
+        "src": "media/panel-agents.webp",
+        "caption": "See what agents did. Read each result and decide what comes next."
+      },
+      {
+        "src": "media/desktop.webp",
+        "caption": "Desktop view of Work board"
+      }
+    ]
+  },
+  "description_asset": "README.md",
+  "changelog_asset": "CHANGELOG.md",
+  "skills": ["cognis-work-board"],
+  "agent_brief_asset": "setup.md",
+  "app": {"entry": "board", "personal_only": false, "icon": {"name": "check"}, "accent": "indigo", "category": "work"},
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["agent", "timezone", "sources"],
+    "properties": {
+      "agent": {"type": "string", "title": "Board agent / Agent nástěnky", "description": "Collects every source and runs the board's actions.", "x-cognis": "agent", "x-cognis-create-only": true},
+      "quick_reading_profile_id": {"type": "string", "title": "Profile for quick reads / Profil pro rychlé čtení", "description": "One of the board agent’s profiles, for example a cheaper one, for collecting recent changes. Judging the items and the recap keep the agent’s own setting. Leave blank for the agent’s own setting.", "x-cognis": "agent_profile", "x-cognis-profile-of": "agent", "default": ""},
+      "full_reading_profile_id": {"type": "string", "title": "Profile for full reads / Profil pro úplné čtení", "description": "One of the board agent’s profiles for reading all open items of a source. A full read can close items it does not find, so choose a cheaper one only after a trial. Leave blank for the agent’s own setting.", "x-cognis": "agent_profile", "x-cognis-profile-of": "agent", "default": ""},
+      "workers": {"type": "array", "title": "Agents that may start work / Agenti, kteří mohou začít práci", "description": "At most 4; empty means the board agent.", "items": {"type": "string", "x-cognis": "agent"}, "default": []},
+      "timezone": {"type": "string", "title": "Time zone / Časové pásmo", "x-cognis": "timezone"},
+      "presets": {
+        "type": "array", "title": "Presets / Předvolby", "description": "Kinds, statuses, areas, link roles and source actions of a domain, in order; the setup's own kinds, lanes and areas come after them. Without a preset the board knows only the kinds you declare.",
+        "items": {"type": "string", "enum": ["engineering", "general"]}
+      },
+      "kinds": {
+        "type": "array", "title": "Own kinds / Vlastní druhy", "description": "Kinds beyond the presets, or changes of a preset's kind. Every kind belongs to one family.", "default": [],
+        "items": {
+          "type": "object", "additionalProperties": false, "required": ["kind", "family"],
+          "properties": {
+            "kind": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$"},
+            "family": {"type": "string", "enum": ["task", "request", "commitment", "thread", "meeting", "signal", "document", "update"]},
+            "label": {"type": "string", "pattern": "\\S", "maxLength": 60},
+            "icon": {"type": "string", "title": "Icon of the board's set / Ikona ze sady nástěnky", "pattern": "^[a-z][a-z0-9_]{0,39}$"},
+            "verbs": {"type": "array", "title": "What you can start on it / Co na tom jde spustit", "items": {"type": "string", "enum": ["review", "reply", "implement", "plan", "investigate", "follow_up", "track", "explain"]}},
+            "person_is": {"type": "string", "title": "You are its / Vy jste jeho", "description": "owner: your own item (you are its owner, someone else may be in waiting_on); waiting_on: a request of you (someone else owns it). The guard refuses a collected item with the two swapped.", "enum": ["owner", "waiting_on"]},
+            "evidence": {"type": "string", "title": "How the collector reads it / Jak ho sběrač čte", "description": "What to read first and what each status needs, for the collecting agent.", "pattern": "\\S", "maxLength": 800},
+            "statuses": {
+              "type": "array",
+              "items": {
+                "type": "object", "additionalProperties": false, "required": ["status", "lane"],
+                "properties": {
+                  "status": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$"},
+                  "lane": {"type": "string", "enum": ["needs_you", "waiting", "watch", "done"]},
+                  "label": {"type": "string", "pattern": "\\S", "maxLength": 60},
+                  "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+                  "definition": {"type": "string", "pattern": "\\S", "maxLength": 200},
+                  "reason": {"type": "string", "enum": ["requested_of_me", "assigned_to_me", "asked_me", "my_item_blocked", "ready", "due", "decision_pending", "high_severity_signal", "chase", "unreadable"]},
+                  "cleanup": {"type": "boolean", "description": "An item in this status shows under cleanup."},
+                  "icon": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$"},
+                  "tint": {"type": "string", "enum": ["blue", "sky", "teal", "green", "lime", "amber", "orange", "red", "rose", "pink", "violet", "indigo", "slate", "gray"]}
+                }
+              }
+            }
+          }
+        }
+      },
+      "areas": {
+        "type": "array", "title": "Areas / Oblasti", "description": "Where items go on the board, first match wins; anything unmatched is in Other. Empty means the presets' areas, else one area per source.",
+        "items": {
+          "type": "object", "additionalProperties": false, "required": ["id", "label", "match"],
+          "properties": {
+            "id": {"type": "string", "pattern": "^(?!other$)[a-z][a-z0-9_]{0,31}$"},
+            "label": {"type": "string", "pattern": "\\S", "maxLength": 40},
+            "match": {
+              "type": "object", "additionalProperties": false,
+              "properties": {
+                "families": {"type": "array", "items": {"type": "string", "enum": ["task", "request", "commitment", "thread", "meeting", "signal", "document", "update"]}},
+                "kinds": {"type": "array", "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$"}},
+                "systems": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}},
+                "link_systems": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}},
+                "labels_any": {"type": "array", "items": {"type": "string", "maxLength": 60}},
+                "owners": {"type": "array", "items": {"type": "string", "maxLength": 200}},
+                "waiting_on": {"type": "array", "items": {"type": "string", "maxLength": 200}}
+              }
+            },
+            "presentation": {"type": "string", "enum": ["page", "tab"], "default": "tab"},
+            "lanes": {"type": "array", "items": {"type": "string", "enum": ["needs_you", "waiting", "watch"]}},
+            "sort": {
+              "type": "array",
+              "items": {
+                "type": "object", "additionalProperties": false, "required": ["column"],
+                "properties": {
+                  "column": {"type": "string", "enum": ["severity", "first_seen_at", "updated_at", "due_at", "priority", "title"]},
+                  "dir": {"type": "string", "enum": ["asc", "desc"]}
+                }
+              }
+            },
+            "group_by": {"type": "array", "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$"}},
+            "today": {"type": "string", "enum": ["all", "high_collapsed", "none"], "default": "all"}
+          }
+        }
+      },
+      "working_hours": {
+        "type": "object", "title": "Working hours / Pracovní doba", "additionalProperties": false,
+        "default": {"days": [1, 2, 3, 4, 5], "start": "08:00", "end": "18:00"},
+        "properties": {
+          "days": {"type": "array", "title": "Days (1 = Monday) / Dny (1 = pondělí)", "items": {"type": "integer", "enum": [1, 2, 3, 4, 5, 6, 7]}, "minItems": 1, "default": [1, 2, 3, 4, 5]},
+          "start": {"type": "string", "title": "From / Od", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$", "default": "08:00"},
+          "end": {"type": "string", "title": "To / Do", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$", "default": "18:00"}
+        }
+      },
+      "sources": {
+        "type": "array", "title": "Sources / Zdroje", "description": "At most 16.", "minItems": 1,
+        "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["id", "label", "system", "agent", "collect", "kinds"],
+          "properties": {
+            "id": {"type": "string", "title": "ID", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"},
+            "label": {"type": "string", "title": "Label / Název", "pattern": "\\S", "maxLength": 60},
+            "system": {"type": "string", "title": "System / Systém", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+            "agent": {"type": "string", "title": "Reading agent (the board agent) / Čtoucí agent (agent nástěnky)", "x-cognis": "agent"},
+            "collect": {
+              "type": "object", "additionalProperties": false, "required": ["kind", "ref"],
+              "properties": {
+                "kind": {"type": "string", "title": "Collected by / Sbírá", "enum": ["skill", "program", "feed"]},
+                "ref": {"type": "string", "title": "Skill ID, read-only builtin or MCP tool ID (builtin:… or mcp:…) or feed artifact of this project / ID dovednosti, nástroje jen pro čtení (builtin:… nebo mcp:…) nebo artefaktu tohoto projektu", "pattern": "^(?!skill:)\\S+$", "maxLength": 200},
+                "transform": {"type": "string", "title": "Program only: one SQL SELECT over result.data that yields stage columns / Jen program: jeden SQL SELECT nad result.data, který vrací sloupce stage", "pattern": "^\\s*([Ss][Ee][Ll][Ee][Cc][Tt]|[Ww][Ii][Tt][Hh])\\s[^;]*$", "maxLength": 4000},
+                "args": {"type": "object", "title": "Program only: fixed arguments of every call / Jen program: pevné argumenty každého volání", "description": "Merged with the mode, since and key the tool declares; these win."}
+              }
+            },
+            "kinds": {"type": "array", "title": "Kinds (calendar: the source's events) / Druhy (calendar: události zdroje)", "minItems": 1, "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$"}},
+            "key_prefix": {"type": "string", "title": "Every key starts with (default: system and a colon) / Každý klíč začíná (výchozí: systém a dvojtečka)", "pattern": "^\\S{1,80}$"},
+            "key_rule": {"type": "string", "title": "How a key is built / Jak se klíč skládá", "maxLength": 300},
+            "icon": {"type": "string", "title": "Icon: a name of the board's icon set or an https image / Ikona: název ze sady nástěnky nebo https obrázek", "description": "Without one the row shows the source's initial. The board does not load an https image; pick an image file instead.", "pattern": "^([a-z][a-z0-9_]{0,39}|https://\\S{1,400})$"},
+            "image": {"type": "string", "title": "Image: the source's own icon, an image file of yours (PNG, JPEG or WebP) / Obrázek: vlastní ikona zdroje, tvůj obrázek (PNG, JPEG nebo WebP)", "description": "Wins over icon. The setup saves the service's icon once; the board never loads images from the web.", "x-cognis": "artifact"},
+            "scope": {"type": "string", "title": "What this source covers / Co tento zdroj pokrývá", "description": "What a complete read of this source is, e.g. 'direct chats only, not channels'. The collector reads exactly this, and the board counts a read that covered it as complete.", "maxLength": 400},
+            "delta_minutes": {"type": "integer", "title": "Quick sweep every (minutes) / Rychlý průchod každých (minut)", "enum": [5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240], "default": 30},
+            "cleanup": {"type": "boolean", "title": "Let the skill clean up the source / Nechat dovednost uklidit zdroj", "default": false},
+            "conversations": {"type": "boolean", "title": "Holds messages between people / Obsahuje zprávy mezi lidmi", "description": "For the recap. false: no chats here, so its items and acts may be told. Empty or true: only acts from conversations of three or more people are used."},
+            "activity": {
+              "type": "object", "title": "What the person does there (recap) / Co tam člověk dělá (ohlédnutí)", "additionalProperties": false, "required": ["what"],
+              "description": "Skill sources only: the skill must be able to list what the person did between two days (see the setup guide, Recap). Without it the recap knows only what the board itself recorded.",
+              "properties": {
+                "what": {"type": "string", "title": "Which acts to read / Které činy číst", "pattern": "\\S", "maxLength": 600},
+                "performer": {"type": "string", "title": "Who acts under the person's account there / Kdo tam jedná pod účtem člověka", "description": "me: only the person. unknown: an agent may use the account too, so the recap names nobody unless the board knows.", "enum": ["me", "unknown"], "default": "unknown"},
+                "parts": {"type": "array", "title": "Parts read separately / Části čtené zvlášť", "description": "Names of the lists, folders or channels a complete read must cover, when one search does not. A day without a report of each is partial.", "items": {"type": "string", "pattern": "\\S", "maxLength": 120}},
+                "spaces": {"type": "array", "title": "Channels and shared rooms / Kanály a sdílené místnosti", "description": "Which of the parts are a channel or another shared room of a team. What the person did there counts however few people are in it. Never name a search or a list that may return one-to-one chats.", "items": {"type": "string", "pattern": "\\S", "maxLength": 120}}
+              }
+            },
+            "retire_unseen": {"type": "boolean", "title": "Close what a full read no longer finds / Uzavřít, co úplné čtení už nenajde", "description": "On a complete full read, open items of this source that the read did not see close as no longer in source. Turn it off for a source whose read covers only recent messages.", "default": true},
+            "pages": {"type": "integer", "title": "Pages read per sweep / Stránek na průchod", "description": "A skill source with more results continues where it stopped on the next sweep.", "enum": [1, 2, 3, 5, 10, 20, 30, 50], "default": 10},
+            "actions": {
+              "type": "array", "title": "Actions the source offers / Akce, které zdroj nabízí", "description": "Verbs such as acknowledge that the board agent may run in the source with the source's tool once a proposal is authorized (source.action, target source:<id>). A preset gives a known verb its label and kinds.",
+              "items": {
+                "type": "object", "additionalProperties": false, "required": ["verb"],
+                "properties": {
+                  "verb": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$"},
+                  "label": {"type": "string", "pattern": "\\S", "maxLength": 40},
+                  "kinds": {"type": "array", "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$"}}
+                }
+              }
+            }
+          }
+        }
+      },
+      "lanes": {
+        "type": "array", "title": "Lane overrides / Úpravy sloupců", "description": "Adds or overrides kind/status pairs of the presets and own kinds.", "default": [],
+        "items": {
+          "type": "object", "additionalProperties": false, "required": ["kind", "status", "lane"],
+          "properties": {
+            "kind": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$"},
+            "status": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$"},
+            "lane": {"type": "string", "enum": ["needs_you", "waiting", "watch", "done"]},
+            "label": {"type": "string", "pattern": "\\S", "maxLength": 60},
+            "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+            "definition": {"type": "string", "title": "What it means and the evidence it needs / Co znamená a jaký důkaz potřebuje", "pattern": "\\S", "maxLength": 200},
+            "reason": {"type": "string", "title": "Why it needs you (needs_you only) / Proč vás potřebuje (jen needs_you)", "enum": ["requested_of_me", "assigned_to_me", "asked_me", "my_item_blocked", "ready", "due", "decision_pending", "high_severity_signal", "chase", "unreadable"]},
+            "cleanup": {"type": "boolean", "title": "Show under cleanup / Zobrazit v úklidu"},
+            "icon": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$"},
+            "tint": {"type": "string", "enum": ["blue", "sky", "teal", "green", "lime", "amber", "orange", "red", "rose", "pink", "violet", "indigo", "slate", "gray"]}
+          }
+        }
+      },
+      "owners": {
+        "type": "array", "title": "Your IDs in the sources / Vaše ID ve zdrojích", "description": "An item you own that waits on nobody or on you needs you.", "default": [],
+        "items": {"type": "string", "pattern": "^\\S.{0,199}$"}
+      },
+      "owner_statuses": {
+        "type": "array", "title": "Statuses where your own item is your move / Stavy, kdy je vaše položka na tahu u vás", "description": "kind/status pairs mapped to waiting, e.g. task/in_progress: an item you own in one of them needs you even when it names someone in waiting_on.", "default": [],
+        "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}/[a-z][a-z0-9_]{0,39}$"}
+      },
+      "workflows": {
+        "type": "object", "title": "Work workflows / Pracovní postupy", "additionalProperties": false, "default": {},
+        "properties": {
+          "review": {"type": "string", "maxLength": 200},
+          "reply": {"type": "string", "maxLength": 200},
+          "implement": {"type": "string", "maxLength": 200}
+        }
+      },
+      "targets": {
+        "type": "array", "title": "Targets / Cíle", "description": "Where proposals act outside the board: records, notes, chat, mail. At most 12. The board itself is the target board.", "default": [],
+        "items": {
+          "type": "object", "additionalProperties": false, "required": ["id", "type", "label", "agent"],
+          "properties": {
+            "id": {"type": "string", "title": "ID", "pattern": "^(?!board$)[a-z0-9][a-z0-9_-]{0,39}$"},
+            "type": {"type": "string", "title": "Type / Typ", "enum": ["records", "notes", "chat", "mail"]},
+            "label": {"type": "string", "title": "Label / Název", "pattern": "\\S", "maxLength": 60},
+            "agent": {"type": "string", "title": "Acting agent (the board agent or one that may start work) / Jednající agent (agent nástěnky nebo ten, který může začít práci)", "x-cognis": "agent"},
+            "skill": {"type": "string", "title": "Skill ID / ID dovednosti", "maxLength": 200},
+            "tool": {"type": "string", "title": "Tool ID (builtin:… or mcp:…) / ID nástroje", "pattern": "^(builtin|mcp):\\S+$", "maxLength": 200},
+            "system": {"type": "string", "title": "System / Systém", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
+          }
+        }
+      },
+      "authorize": {
+        "type": "array", "title": "What may run without asking / Co smí běžet bez ptání", "description": "A rule for a kind and a target wins over a rule for the kind; without a rule the board asks.", "default": [],
+        "items": {
+          "type": "object", "additionalProperties": false, "required": ["kind", "mode"],
+          "properties": {
+            "kind": {"type": "string", "enum": ["item.create", "item.update", "item.link", "item.plan", "pipeline.start", "promise.add", "watch.add", "record.create", "record.update", "source.action", "note.write", "message.draft", "message.send", "journal.capture"]},
+            "target": {"type": "string", "pattern": "^(source:)?[a-z0-9][a-z0-9_-]{0,39}$"},
+            "mode": {"type": "string", "enum": ["auto", "ask", "never"]}
+          }
+        }
+      },
+      "pipelines": {
+        "type": "array", "title": "Pipelines (run after the next board update) / Postupy (poběží po příští aktualizaci)", "default": [],
+        "items": {
+          "type": "object", "additionalProperties": false, "required": ["id", "label", "stages"],
+          "properties": {
+            "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$"},
+            "label": {"type": "string", "pattern": "\\S", "maxLength": 60},
+            "stages": {
+              "type": "array", "minItems": 1,
+              "items": {
+                "type": "object", "additionalProperties": false, "required": ["id", "kind"],
+                "properties": {
+                  "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$"},
+                  "kind": {"type": "string", "enum": ["agent", "gate", "wait", "action"]},
+                  "label": {"type": "string", "maxLength": 60},
+                  "agent": {"type": "string", "x-cognis": "agent"},
+                  "action": {"type": "string", "maxLength": 40},
+                  "target": {"type": "string", "maxLength": 40},
+                  "until": {"type": "array", "items": {"type": "string", "maxLength": 40}},
+                  "fail_on": {"type": "array", "items": {"type": "string", "maxLength": 40}}
+                }
+              }
+            }
+          }
+        }
+      },
+      "morning_sweep": {"type": "string", "title": "Morning sweep at / Ranní průchod v", "description": "On workdays, in the setup's time zone. The day's curation and the recap are ready 10 to 30 minutes later.", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$", "default": "08:30"},
+      "recap": {
+        "type": "object", "title": "Recap / Ohlédnutí", "additionalProperties": false, "default": {},
+        "description": "What the person did yesterday, last week and last month, written after the morning sweep from recorded facts.",
+        "properties": {
+          "language": {"type": "string", "title": "Language of the recap / Jazyk ohlédnutí", "description": "Empty means the board's language. The checks of who did what and what did not happen know these two.", "enum": ["en", "cs"]},
+          "history_from": {"type": "string", "title": "History from (YYYY-MM-DD) / Historie od (RRRR-MM-DD)", "description": "The first day whose activity is read; empty means the first day of last month.", "pattern": "^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"},
+          "agents": {"type": "array", "title": "Agents that record their own work here / Agenti, kteří si sem zapisují vlastní práci", "description": "They get write access to the board's data so the recap can tell their work from the person's.", "items": {"type": "object", "additionalProperties": false, "required": ["agent"], "properties": {"agent": {"type": "string", "title": "Agent", "x-cognis": "agent"}}}, "default": []}
+        }
+      },
+      "curation": {
+        "type": "object", "title": "Curation / Výběr", "additionalProperties": false, "default": {},
+        "description": "After each full sweep the board agent judges the open items by these criteria: what is the person's move, why, the next step, Today's top and Next up. Quick sweeps never call a model.",
+        "properties": {
+          "criteria": {"type": "string", "title": "Criteria / Kritéria", "description": "Free text; empty means the presets' criteria.", "maxLength": 8000},
+          "evidence": {"type": "string", "title": "Where the person keeps their own work / Kde si člověk vede vlastní práci", "description": "Free text naming what the board agent may read for deferrals and items tracked elsewhere: a journal, a todo list, a notes document (ids or names). The agent needs read access to them.", "maxLength": 2000},
+           "top_n": {"type": "integer", "title": "Today's top / Dnešní top", "description": "1 to 5.", "default": 3},
+           "next_up_max": {"type": "integer", "title": "Next up at most / Na řadě nejvýše", "description": "1 to 12.", "default": 7},
+            "stale_days": {"type": "integer", "title": "Stale after (days) / Bez pohybu po (dnech)", "description": "An item without activity this long is stale for the curation.", "default": 14},
+            "update_expire_days": {"type": "integer", "title": "Updates expire after (days) / Novinky vyprší po (dnech)", "description": "An update this old is closed as expired.", "default": 7},
+           "request_reviewer_after_days": {"type": "integer", "title": "Your item waiting on nobody needs you after (working days) / Vaše položka, na kterou nikdo nečeká, vás potřebuje po (pracovních dnech)", "default": 2},
+           "cleanup_after_days": {"type": "integer", "title": "Old items go to cleanup after (days) / Staré položky jdou do úklidu po (dnech)", "default": 30},
+           "budget": {"type": "integer", "title": "Items judged per sweep at most / Nejvýše položek na průchod", "description": "10 to 300.", "default": 120}
+        }
+      },
+      "signals": {
+        "type": "object", "title": "Signals / Signály", "additionalProperties": false, "default": {},
+        "properties": {
+          "promote_only": {
+            "type": "object", "title": "Promote only / Povýšit jen", "additionalProperties": false,
+            "description": "Which signals may ever reach Today's top: those whose attribute has one of the values, or that carry one of the labels (case-insensitive). Any other signal stays in its area's line. Empty means every signal.",
+            "properties": {
+              "attribute": {"type": "string", "title": "Attribute / Atribut", "maxLength": 60},
+              "values": {"type": "array", "title": "Values / Hodnoty", "items": {"type": "string", "maxLength": 80}},
+              "labels": {"type": "array", "title": "Labels / Štítky", "items": {"type": "string", "maxLength": 80}}
+            }
+          }
+        }
+      },
+      "calendar": {
+        "type": "object", "title": "Meetings / Schůzky", "additionalProperties": false, "default": {"prep_hours": 12},
+        "properties": {
+          "prep_hours": {"type": "integer", "title": "Prepare this many hours ahead / Připravit tolik hodin předem", "enum": [1, 2, 4, 6, 12, 24, 48], "default": 12}
+        }
+      },
+      "my_day_feed": {"type": "boolean", "title": "Offer today's plan to My Day / Nabídnout dnešní plán Mému dni", "default": false}
+    }
+  },
+  "resources": [
+    {
+      "key": "ledger", "kind": "duckdb_artifact", "alias": "w", "title": "Work board ledger",
+      "use_package_label": true,
+      "meta": {"table": "meta", "key_column": "key", "value_column": "value"},
+      "version": {"key": "schema_version", "value": "4", "upgrade_from": ["1", "3"], "message": "The Work board ledger is not in the version this app reads."},
+      "maintain": [
+        {"name": "migrate", "sql": {"$asset": "migrate.json", "as": "json"}, "digest_row": "migrate_digest"},
+        {"name": "lane_map", "sql": {"$asset": "lanes.sql"}, "digest_row": "lane_map_digest"},
+        {"name": "item_lanes", "sql": {"$asset": "item_lanes.sql"}, "digest_row": "item_lanes_digest"},
+        {"name": "staged", "sql": {"$asset": "staged.sql"}, "digest_row": "staged_digest"},
+        {"name": "source_health", "sql": {"$asset": "source_health.sql"}, "digest_row": "source_health_digest"},
+        {"name": "links", "sql": {"$asset": "links.json", "as": "json"}, "digest_row": "links_digest"},
+        {"name": "reopen", "sql": {"$asset": "reopen.json", "as": "json"}, "digest_row": "reopen_digest"},
+        {"name": "focus", "sql": {"$asset": "focus.sql"}, "digest_row": "focus_digest"},
+        {"name": "views", "sql": {"$asset": "views.sql"}, "digest_row": "views_digest"},
+        {"name": "recap", "sql": {"$asset": "recap.sql"}, "digest_row": "recap_digest"},
+        {"name": "policy", "sql": {"$asset": "policy.sql"}, "digest_row": "policy_digest"},
+        {"name": "notes", "sql": {"$asset": "notes.sql"}, "digest_row": "notes_digest"},
+        {"name": "guard", "sql": {"$asset": "guard.sql"}, "digest_row": "guard_digest"}
+      ],
+      "health": {"sql": "SELECT coalesce(s->>'label', s->>'id') AS label, strftime(timezone(coalesce((SELECT value FROM w.meta WHERE key = 'timezone'), 'UTC'), h.gap_from), '%d.%m. %H:%M') AS since, strftime(timezone('UTC', h.overdue_at), '%Y-%m-%dT%H:%M:%S+00:00') AS stale_at FROM (SELECT unnest(from_json(coalesce((SELECT value FROM w.meta WHERE key = 'sources'), '[]'), '[\"json\"]')) AS s) JOIN (SELECT source, overdue_at, base AS gap_from FROM w.source_health) h ON h.source = (s->>'id') ORDER BY label"},
+      "rehearse": [
+        {"name": "merge", "title": "A sweep's merge", "sql": [{"$asset": "rehearse.json", "as": "json"}, {"$asset": "merge.json", "as": "json"}], "params": {"sweep": {"$text": "plan_rehearsal_{{ configuration_id }}"}}, "agent": {"$eval": "config.agent"}}
+      ],
+      "create_sql": [
+        {"$asset": "schema.sql"},
+        "INSERT INTO meta VALUES ('schema_version', '4')"
+      ]
+    },
+    {
+      "key": "writer", "kind": "artifact_grant", "artifact": {"$eval": "res.ledger.id"},
+      "agent_id": {"$eval": "config.agent"}, "permission": "write"
+    },
+    {
+      "key": "settings", "kind": "duckdb_rows", "artifact": {"$eval": "res.ledger.id"}, "alias": "w",
+      "table": "meta", "key_column": "key", "value_column": "value",
+      "rows": {
+        "agent": {"$eval": "config.agent"},
+        "sources": {"$text": "{{ config.sources | tojson }}"},
+        "hours": {"$text": "{{ (config.working_hours | default({'days': [1, 2, 3, 4, 5], 'start': '08:00', 'end': '18:00'})) | tojson }}"},
+        "timezone": {"$eval": "config.timezone"},
+        "workers": {"$text": "{{ (config.workers or [config.agent]) | tojson }}"},
+        "workflows": {"$text": "{{ config.workflows | default({}) | tojson }}"},
+        "presets": {"$text": "{{ config.presets | tojson if config.presets is defined else 'null' }}"},
+        "preset_engineering": {"$asset": "presets/engineering.json"},
+        "preset_engineering/kinds-1": {"$asset": "presets/engineering/kinds-1.json"},
+        "preset_engineering/kinds-2": {"$asset": "presets/engineering/kinds-2.json"},
+        "preset_engineering/kinds-3": {"$asset": "presets/engineering/kinds-3.json"},
+        "preset_general": {"$asset": "presets/general.json"},
+        "preset_general/kinds-1": {"$asset": "presets/general/kinds-1.json"},
+        "preset_general/kinds-2": {"$asset": "presets/general/kinds-2.json"},
+        "kinds": {"$text": "{{ config.kinds | default([]) | tojson }}"},
+        "areas": {"$text": "{{ config.areas | tojson if config.areas is defined and config.areas else 'null' }}"},
+        "lanes": {"$text": "{{ config.lanes | default([]) | tojson }}"},
+        "owners": {"$text": "{{ config.owners | default([]) | tojson }}"},
+        "owner_statuses": {"$text": "{{ config.owner_statuses | default([]) | tojson }}"},
+        "targets": {"$text": "{{ config.targets | default([]) | tojson }}"},
+        "authorize": {"$text": "{{ config.authorize | default([]) | tojson }}"},
+        "pipelines": {"$text": "{{ config.pipelines | default([]) | tojson }}"},
+        "calendar": {"$text": "{{ config.calendar | default({'prep_hours': 12}) | tojson }}"},
+        "curation": {"$text": "{{ config.curation | default({}) | tojson }}"},
+        "recap": {"$text": "{{ config.recap | default({}) | tojson }}"},
+        "language": "${t:lang}",
+        "recap_language": {"$text": "{{ (config.recap | default({})).language | default('${t:lang}') }}"},
+        "signals": {"$text": "{{ config.signals | default({}) | tojson }}"},
+        "my_day_feed": {"$text": "{{ (config.my_day_feed | default(false)) | tojson }}"}
+      },
+      "event_sql": [
+        "INSERT INTO w.log VALUES (now(), NULL, current_actor(), 'setup', 'cognis.work-board')",
+        "DELETE FROM w.source_added WHERE source NOT IN (SELECT source FROM w.source_cadence)",
+        "INSERT INTO w.source_added SELECT DISTINCT source, now() FROM w.source_cadence ON CONFLICT (source) DO NOTHING",
+        "INSERT INTO w.known_sources SELECT s->>'id', any_value(coalesce(s->>'label', s->>'id')), bool_or(coalesce(TRY_CAST(s->>'conversations' AS BOOLEAN), true)) FROM (SELECT unnest(from_json(coalesce((SELECT max(value) FROM w.meta WHERE key = 'sources'), '[]'), '[\"json\"]')) AS s) WHERE (s->>'id') IS NOT NULL GROUP BY 1 ON CONFLICT (source) DO UPDATE SET label = excluded.label, conversations = excluded.conversations",
+        "UPDATE w.proposal_actions SET result = 'failed', done_at = now(), reason = 'its target was removed from the board setup' WHERE done_at IS NULL AND result IN ('pending', 'waiting') AND target NOT IN (SELECT target FROM w.action_policy)"
+      ]
+    },
+    {
+      "key": "sweep", "kind": "workflow",
+      "digest_tag": "cognis-work-board:",
+      "workflow_id": {"$text": "work-board-sweep-{{ res.ledger.id[4:16] }}"},
+      "definition": {"$asset": "sweep.json", "as": "json"},
+      "overrides": {
+        "/steps/0/tool_call/args/sql": {"$asset": "plan.sql"}, "/steps/2/tool_call/args/sql": {"$asset": "refresh.json", "as": "json"}, "/steps/21/tool_call/args/sql": {"$asset": "refresh.json", "as": "json"}, "/steps/12/tool_call/args/sql": {"$asset": "refresh.json", "as": "json"},
+        "/steps/6/program/code": {"$asset": "collect.py"},
+        "/steps/6/program/tools": {"$eval": "((['builtin:data_sql', 'builtin:artifact_get_metadata'] + (config.sources | selectattr('collect.kind', 'equalto', 'program') | map(attribute='collect.ref') | list)) | unique | list) if (config.sources | rejectattr('agent', 'equalto', config.agent) | list | length) == 0 and (config.sources | length) <= 16 and (config.workers | default([]) | length) <= 4 else every_source_must_be_read_by_the_board_agent_with_at_most_16_sources_and_4_workers"},
+        "/steps/11/tool_call/args/sql": {"$asset": "merge.json", "as": "json"},
+        "/steps/8/prompt": {"$asset": "collect.md"},
+        "/steps/8/agent_profile_id": {"$eval": "config.quick_reading_profile_id | default('')"},
+        "/steps/10/prompt": {"$asset": "collect.md"},
+        "/steps/10/agent_profile_id": {"$eval": "config.full_reading_profile_id | default('')"},
+        "/steps/14/agent_profile_id": {"$eval": "config.quick_reading_profile_id | default('')"},
+        "/steps/14/prompt": {"$asset": "enrich.md"},
+        "/steps/15/tool_call/args/sql": {"$asset": "settle.json", "as": "json"},
+        "/steps/15/tool_call/args/params/authorize": {"$text": "{{ config.authorize | default([]) | tojson }}"},
+        "/steps/15/tool_call/args/params/targets": {"$text": "{{ config.targets | default([]) | tojson }}"},
+        "/steps/19/prompt": {"$asset": "curate.md"},
+        "/steps/20/tool_call/args/sql": {"$asset": "curated.json", "as": "json"},
+        "/steps/22/tool_call/args/sql": {"$asset": "acts.json", "as": "json"},
+        "/steps/23/tool_call/args/sql": {"$asset": "recap_open.json", "as": "json"},
+        "/steps/25/prompt": {"$asset": "recap.md"},
+        "/steps/26/tool_call/args/sql": {"$asset": "recaps.json", "as": "json"}
+      }
+    },
+    {
+      "key": "interpret", "kind": "workflow",
+      "digest_tag": "cognis-work-board:",
+      "workflow_id": {"$text": "work-board-interpret-{{ res.ledger.id[4:16] }}"},
+      "definition": {"$asset": "interpret.json", "as": "json"},
+      "overrides": {
+        "/steps/3/prompt": {"$asset": "interpret.md"},
+        "/steps/4/tool_call/args/sql": {"$asset": "settle.json", "as": "json"},
+        "/steps/4/tool_call/args/params/authorize": {"$text": "{{ config.authorize | default([]) | tojson }}"},
+        "/steps/4/tool_call/args/params/targets": {"$text": "{{ config.targets | default([]) | tojson }}"}
+      }
+    },
+    {
+      "key": "apply", "kind": "workflow",
+      "digest_tag": "cognis-work-board:",
+      "workflow_id": {"$text": "work-board-apply-{{ res.ledger.id[4:16] }}"},
+      "definition": {"$asset": "board_apply.json", "as": "json"},
+      "overrides": {
+        "/steps/3/tool_call/args/sql": {"$asset": "apply.json", "as": "json"},
+        "/steps/3/tool_call/args/params/authorize": {"$text": "{{ config.authorize | default([]) | tojson }}"},
+        "/steps/3/tool_call/args/params/targets": {"$text": "{{ config.targets | default([]) | tojson }}"}
+      }
+    },
+    {
+      "key": "act", "kind": "workflow",
+      "when": {"$eval": "(config.targets | default([]) | length) > 0 or (config.sources | selectattr('actions', 'defined') | selectattr('actions') | list | length) > 0"},
+      "digest_tag": "cognis-work-board:",
+      "workflow_id": {"$text": "work-board-act-{{ res.ledger.id[4:16] }}"},
+      "definition": {"$asset": "act.json", "as": "json"},
+      "overrides": {
+        "/steps/2/tool_call/args/sql": {"$asset": "claim.json", "as": "json"},
+        "/steps/2/tool_call/args/params/authorize": {"$text": "{{ config.authorize | default([]) | tojson }}"},
+        "/steps/2/tool_call/args/params/targets": {"$text": "{{ config.targets | default([]) | tojson }}"},
+        "/steps/6/gate/message": "${t:gate_message}",
+        "/steps/6/gate/options/0/label": "${t:gate_send}",
+        "/steps/6/gate/options/1/label": "${t:gate_cancel}",
+        "/steps/7/prompt": {"$asset": "act.md"}
+      }
+    },
+    {
+      "key": "recorder", "kind": "artifact_grant",
+      "for_each": {"$eval": "((config.recap | default({})).agents | default([])) | rejectattr('agent', 'equalto', config.agent) | rejectattr('agent', 'in', (config.targets | default([])) | map(attribute='agent') | list) | map(attribute='agent') | unique | list"},
+      "for_each_key": {"$eval": "item"}, "artifact": {"$eval": "res.ledger.id"}, "agent_id": {"$eval": "item"}, "permission": "write"
+    },
+    {
+      "key": "actor", "kind": "artifact_grant",
+      "for_each": {"$eval": "(config.targets | default([])) | rejectattr('agent', 'equalto', config.agent) | map(attribute='agent') | unique | list"},
+      "for_each_key": {"$eval": "item"},
+      "artifact": {"$eval": "res.ledger.id"},
+      "agent_id": {"$eval": "item"}, "permission": "write"
+    },
+    {
+      "key": "board", "kind": "rich_document", "template": "board.rich.json",
+      "bindings": {
+        "ledger": {"$eval": "res.ledger.id"}, "timezone": {"$eval": "config.timezone"},
+        "agent": {"$eval": "config.agent"}
+      },
+      "patches": [
+        {"op": "replace", "path": "/pages/4/blocks/3/item/work/agents", "value": {"$eval": "config.workers or [config.agent]"}},
+        {"op": "replace", "path": "/pages/4/blocks/3/columns/37/images", "value": {"$map": "config.sources | selectattr('image', 'defined') | list", "as": {"ref": {"$eval": "item.image"}, "alt": {"$eval": "item.label"}}}},
+        {"op": "replace", "path": "/pages/4/blocks/4/item/work/agents", "value": {"$eval": "config.workers or [config.agent]"}},
+        {"op": "replace", "path": "/pages/4/blocks/4/columns/37/images", "value": {"$map": "config.sources | selectattr('image', 'defined') | list", "as": {"ref": {"$eval": "item.image"}, "alt": {"$eval": "item.label"}}}},
+        {"op": "replace", "path": "/pages/1/blocks/2/item/work/agents", "value": {"$eval": "config.workers or [config.agent]"}},
+        {"op": "replace", "path": "/pages/1/blocks/2/columns/36/images", "value": {"$map": "config.sources | selectattr('image', 'defined') | list", "as": {"ref": {"$eval": "item.image"}, "alt": {"$eval": "item.label"}}}},
+        {"op": "replace", "path": "/pages/0/blocks/4/blocks/0/blocks/1/columns/15/images", "value": {"$map": "config.sources | selectattr('image', 'defined') | list", "as": {"ref": {"$eval": "item.image"}, "alt": {"$eval": "item.label"}}}},
+        {"op": "replace", "path": "/pages/5/blocks/2/columns/15/images", "value": {"$map": "config.sources | selectattr('image', 'defined') | list", "as": {"ref": {"$eval": "item.image"}, "alt": {"$eval": "item.label"}}}},
+        {"op": "replace", "path": "/pages/0/blocks/4/blocks/0/blocks/0/item/work/agents", "value": {"$eval": "config.workers or [config.agent]"}},
+        {"op": "replace", "path": "/pages/0/blocks/4/blocks/0/blocks/2/item/work/agents", "value": {"$eval": "config.workers or [config.agent]"}},
+        {"op": "replace", "path": "/pages/0/blocks/4/blocks/0/blocks/3/item/work/agents", "value": {"$eval": "config.workers or [config.agent]"}},
+        {"op": "replace", "path": "/pages/0/blocks/4/blocks/0/blocks/4/item/work/agents", "value": {"$eval": "config.workers or [config.agent]"}},
+        {"op": "replace", "path": "/pages/0/blocks/4/blocks/0/blocks/6/item/work/agents", "value": {"$eval": "config.workers or [config.agent]"}},
+        {"op": "replace", "path": "/pages/6/blocks/4/item/work/agents", "value": {"$eval": "config.workers or [config.agent]"}},
+        {"op": "replace", "path": "/pages/0/blocks/4/blocks/0/blocks/0/columns/36/images", "value": {"$map": "config.sources | selectattr('image', 'defined') | list", "as": {"ref": {"$eval": "item.image"}, "alt": {"$eval": "item.label"}}}},
+        {"op": "replace", "path": "/pages/0/blocks/4/blocks/0/blocks/2/columns/36/images", "value": {"$map": "config.sources | selectattr('image', 'defined') | list", "as": {"ref": {"$eval": "item.image"}, "alt": {"$eval": "item.label"}}}},
+        {"op": "replace", "path": "/pages/0/blocks/4/blocks/0/blocks/3/columns/36/images", "value": {"$map": "config.sources | selectattr('image', 'defined') | list", "as": {"ref": {"$eval": "item.image"}, "alt": {"$eval": "item.label"}}}},
+        {"op": "replace", "path": "/pages/0/blocks/4/blocks/0/blocks/4/columns/36/images", "value": {"$map": "config.sources | selectattr('image', 'defined') | list", "as": {"ref": {"$eval": "item.image"}, "alt": {"$eval": "item.label"}}}},
+        {"op": "replace", "path": "/pages/0/blocks/4/blocks/0/blocks/5/columns/7/images", "value": {"$map": "config.sources | selectattr('image', 'defined') | list", "as": {"ref": {"$eval": "item.image"}, "alt": {"$eval": "item.label"}}}},
+        {"op": "replace", "path": "/pages/0/blocks/4/blocks/0/blocks/6/columns/37/images", "value": {"$map": "config.sources | selectattr('image', 'defined') | list", "as": {"ref": {"$eval": "item.image"}, "alt": {"$eval": "item.label"}}}},
+        {"op": "replace", "path": "/pages/6/blocks/0/columns/6/images", "value": {"$map": "config.sources | selectattr('image', 'defined') | list", "as": {"ref": {"$eval": "item.image"}, "alt": {"$eval": "item.label"}}}},
+        {"op": "replace", "path": "/pages/6/blocks/4/columns/36/images", "value": {"$map": "config.sources | selectattr('image', 'defined') | list", "as": {"ref": {"$eval": "item.image"}, "alt": {"$eval": "item.label"}}}}
+      ],
+      "execution_agent": {"$eval": "config.agent"}
+    },
+    {
+      "key": "schedule.full", "kind": "schedule", "name": "${t:schedule_full}",
+      "workflow_id": {"$eval": "res.sweep.id"}, "agent_id": {"$eval": "config.agent"},
+      "match": ["workflow_id", "vars.mode", "vars.ledger"],
+      "timezone": {"$eval": "config.timezone"}, "cron_expr": {"$text": "{{ (config.morning_sweep | default('08:30'))[4:5] if (config.morning_sweep | default('08:30'))[3:4] == '0' else (config.morning_sweep | default('08:30'))[3:5] }} {{ (config.morning_sweep | default('08:30'))[1:2] if (config.morning_sweep | default('08:30'))[0:1] == '0' else (config.morning_sweep | default('08:30'))[0:2] }} * * 1-5"},
+      "vars": {"ledger": {"$eval": "res.ledger.id"}, "mode": "full"},
+      "task_title": "${t:schedule_full}",
+      "task_description": {"$text": "Sweep every source of Work board {{ res.ledger.id }}."},
+      "trigger_lineages": [],
+      "precheck": true, "allow_silent_completion": true, "enabled": true
+    },
+    {
+      "key": "schedule.delta", "kind": "schedule", "name": "${t:schedule_delta}",
+      "workflow_id": {"$eval": "res.sweep.id"}, "agent_id": {"$eval": "config.agent"},
+      "match": ["workflow_id", "vars.mode", "vars.ledger"],
+      "timezone": {"$eval": "config.timezone"}, "cron_expr": "*/5 * * * *",
+      "vars": {"ledger": {"$eval": "res.ledger.id"}, "mode": "delta"},
+      "task_title": "${t:schedule_delta}",
+      "task_description": {"$text": "Sweep the due sources of Work board {{ res.ledger.id }}."},
+      "trigger_lineages": [{"$eval": "res.ledger.id"}],
+      "precheck": true, "allow_silent_completion": true, "enabled": true
+    },
+    {
+      "key": "schedule.interpret", "kind": "schedule", "name": "${t:schedule_interpret}",
+      "workflow_id": {"$eval": "res.interpret.id"}, "agent_id": {"$eval": "config.agent"},
+      "match": ["workflow_id", "vars.ledger"],
+      "timezone": {"$eval": "config.timezone"}, "cron_expr": "*/15 * * * *",
+      "vars": {"ledger": {"$eval": "res.ledger.id"}},
+      "task_title": "${t:schedule_interpret}",
+      "task_description": {"$text": "Turn new inputs of Work board {{ res.ledger.id }} into proposals."},
+      "trigger_lineages": [{"$eval": "res.ledger.id"}],
+      "precheck": true, "allow_silent_completion": true, "enabled": true
+    },
+    {
+      "key": "schedule.apply", "kind": "schedule", "name": "${t:schedule_apply}",
+      "workflow_id": {"$eval": "res.apply.id"}, "agent_id": {"$eval": "config.agent"},
+      "match": ["workflow_id", "vars.ledger"],
+      "timezone": {"$eval": "config.timezone"}, "cron_expr": "*/15 * * * *",
+      "vars": {"ledger": {"$eval": "res.ledger.id"}},
+      "task_title": "${t:schedule_apply}",
+      "task_description": {"$text": "Apply the approved actions of Work board {{ res.ledger.id }}."},
+      "trigger_lineages": [{"$eval": "res.ledger.id"}],
+      "precheck": true, "allow_silent_completion": true, "enabled": true
+    },
+    {
+      "key": "schedule.act", "kind": "schedule",
+      "for_each": {"$eval": "config.targets | default([])"},
+      "for_each_key": {"$eval": "item.id"},
+      "name": {"$text": "${t:schedule_act} {{ item.label }}"},
+      "workflow_id": {"$eval": "res.act.id"}, "agent_id": {"$eval": "item.agent"},
+      "match": ["workflow_id", "vars.ledger", "vars.target"],
+      "timezone": {"$eval": "config.timezone"}, "cron_expr": "*/15 * * * *",
+      "vars": {"ledger": {"$eval": "res.ledger.id"}, "target": {"$eval": "item.id"}},
+      "task_title": {"$text": "${t:schedule_act} {{ item.label }}"},
+      "task_description": {"$text": "Run the approved actions of Work board {{ res.ledger.id }} in target {{ item.id }}."},
+      "trigger_lineages": [{"$eval": "res.ledger.id"}],
+      "precheck": true, "allow_silent_completion": true, "enabled": true
+    },
+    {
+      "key": "schedule.act_source", "kind": "schedule",
+      "for_each": {"$eval": "config.sources | selectattr('actions', 'defined') | selectattr('actions') | list"},
+      "for_each_key": {"$eval": "item.id"},
+      "name": {"$text": "${t:schedule_act} {{ item.label }}"},
+      "workflow_id": {"$eval": "res.act.id"}, "agent_id": {"$eval": "config.agent"},
+      "match": ["workflow_id", "vars.ledger", "vars.target"],
+      "timezone": {"$eval": "config.timezone"}, "cron_expr": "*/15 * * * *",
+      "vars": {"ledger": {"$eval": "res.ledger.id"}, "target": {"$text": "source:{{ item.id }}"}},
+      "task_title": {"$text": "${t:schedule_act} {{ item.label }}"},
+      "task_description": {"$text": "Run the approved actions of Work board {{ res.ledger.id }} in source {{ item.id }}."},
+      "trigger_lineages": [{"$eval": "res.ledger.id"}],
+      "precheck": true, "allow_silent_completion": true, "enabled": true
+    }
+  ]
+}

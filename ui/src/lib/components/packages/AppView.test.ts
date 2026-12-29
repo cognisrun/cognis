@@ -4,6 +4,9 @@ import { fixture, packagesSource } from '$lib/packages.fixtures';
 import { storeFixtures } from '$lib/store.fixtures';
 import AppView from './AppView.svelte';
 
+const goto = vi.hoisted(() => vi.fn());
+vi.mock('$app/navigation', () => ({ goto }));
+
 vi.mock('$lib/projects/icon-catalog', () => ({ projectIconCatalog: [] }));
 const { configuration, detail, catalog, listAll, projectDetail, exportSource, release, upload, signedUrl, session } = vi.hoisted(() => ({
   configuration: vi.fn(), detail: vi.fn(), catalog: vi.fn(), listAll: vi.fn(), projectDetail: vi.fn(),
@@ -22,6 +25,7 @@ const { teamDetail, followupDetail } = storeFixtures(packagesSource());
 describe('app detail', () => {
   beforeEach(() => {
     session.role = 'user';
+    goto.mockReset(); window.history.replaceState({}, '', '/');
     configuration.mockReset(); detail.mockReset(); catalog.mockReset(); listAll.mockReset(); projectDetail.mockReset();
     exportSource.mockReset(); release.mockReset(); upload.mockReset(); signedUrl.mockReset();
     detail.mockResolvedValue(fixture((all) => all.package));
@@ -30,6 +34,35 @@ describe('app detail', () => {
     projectDetail.mockResolvedValue({
       project_id: 'proj_marketing', name: 'Marketing',
       agents: [{ agent_id: 'atlas', agent_name: 'atlas', agent_display_name: 'Research helper' }, { agent_id: 'brook', agent_name: 'Inbox helper', agent_display_name: null }],
+    });
+  });
+
+  describe('opened by a link that names a button (its failed action\'s notification)', () => {
+    it('goes on to the app\'s document at that button, so Back does not return here', async () => {
+      configuration.mockResolvedValue({ ...followupDetail, entry: { kind: 'deliverable', id: 'dlv_entry', title: 'Journal' } });
+      window.history.replaceState({}, '', `/apps/${followupDetail.id}?action=log_photo`);
+      render(AppView, { configurationId: followupDetail.id });
+      await waitFor(() => expect(goto).toHaveBeenCalledWith('/d/dlv_entry?action=log_photo', { replaceState: true }));
+      expect(screen.queryByTestId('health-card')).not.toBeInTheDocument();
+    });
+
+    it('does not move a person who left before the app was read', async () => {
+      let answer: (value: unknown) => void = () => {};
+      configuration.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+      window.history.replaceState({}, '', `/apps/${followupDetail.id}?action=log_photo`);
+      const { unmount } = render(AppView, { configurationId: followupDetail.id });
+      unmount();
+      answer({ ...followupDetail, entry: { kind: 'deliverable', id: 'dlv_entry', title: 'Journal' } });
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(goto).not.toHaveBeenCalled();
+    });
+
+    it('shows the app when it has no document', async () => {
+      configuration.mockResolvedValue({ ...followupDetail, entry: null });
+      window.history.replaceState({}, '', `/apps/${followupDetail.id}?action=log_photo`);
+      render(AppView, { configurationId: followupDetail.id });
+      expect(await screen.findByTestId('health-card')).toBeInTheDocument();
+      expect(goto).not.toHaveBeenCalled();
     });
   });
 

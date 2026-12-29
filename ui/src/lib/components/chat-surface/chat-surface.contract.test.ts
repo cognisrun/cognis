@@ -58,6 +58,11 @@ const chatWork = vi.hoisted(() => ({ items: [] as unknown[] }));
 vi.mock('$lib/chat-v2/api', () => ({ chatV2Api: {
   snapshot: net.snapshot, sync: net.sync, timeline: net.timeline, sendMessage: net.sendMessage,
   activityOverview: net.activityOverview,
+},
+// The conversation's side threads: none.
+request: async (path: string) => {
+  if (path.endsWith('/side-threads')) return { threads: [] };
+  throw new Error(`unexpected request ${path}`);
 } }));
 vi.mock('$lib/ws/client', () => {
   const state = { subscribe: (run: (value: unknown) => void) => { run({ status: 'connected', attempts: 0, lastError: null }); return () => undefined; } };
@@ -115,6 +120,7 @@ vi.mock('$lib/chat-v2/attachment-uploads', async (importOriginal) => {
 });
 
 import ChatSurface from './ChatSurface.svelte';
+import ChatPanel from './ChatPanel.svelte';
 import { clearTimelineMemory } from '$lib/chat-v2/timeline-controller.svelte';
 
 const CONVERSATION = 'conv-contract';
@@ -595,9 +601,10 @@ describe('ChatSurface contract: across variants', () => {
       const window = mount('window', { inspectorOpen: true });
       await waitFor(() => expect(window.container.querySelector('[data-variant="window"]')).toHaveAttribute('data-layout', 'wide'));
       cleanup();
-      const panel = mount('panel');
+      // The panel's host header holds the chat's inspector toggle.
+      const panel = render(ChatPanel, { conversationId: CONVERSATION, title: 'Contract chat', onClose: () => {} });
       expect(panel.container.querySelector('[data-variant="panel"]')).toHaveAttribute('data-layout', 'narrow');
-      await fireEvent.click(screen.getByRole('button', { name: /details/i }));
+      await fireEvent.click(within(panel.container.querySelector('header')!).getByRole('button', { name: /details/i }));
       expect(await screen.findByRole('dialog', { name: 'Conversation inspector' })).toBeInTheDocument();
     } finally {
       HTMLElement.prototype.getBoundingClientRect = original;

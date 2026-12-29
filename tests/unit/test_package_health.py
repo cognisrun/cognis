@@ -11,9 +11,16 @@ import pytest
 import sqlalchemy as sa
 
 from cognis.api.package_models import PackageConfigurationDetail
+from cognis.core.packages.health import data_ages
+from cognis.core.packages.manifest import DataHealthSpec, DuckDBArtifactSpec, bundled_packages
 from cognis.core.packages.service import PackageService
 from cognis.core.schedule_management import delete_user_schedule, update_user_schedule
-from cognis.store.models import PackageConfigurationRow, PackageLedgerRow, Schedule, Task
+from cognis.store.models import (
+    PackageConfigurationRow,
+    PackageLedgerRow,
+    Schedule,
+    Task,
+)
 from cognis.store.queries import get_deliverable_lineage_head
 from tests.unit.package_env import ATLAS, BROOK, CEDAR, OWNER, PackageEnv, package_env
 from tests.unit.test_journal_package import NEW_CONFIG, ledger_of, make_service, plan
@@ -320,6 +327,36 @@ async def test_only_a_schedule_the_setup_wants_running_warns_when_disabled(
 
 
 @BACKENDS
+async def test_a_schedule_whose_check_keeps_failing_is_an_error(
+    tmp_path: Path, backend: str
+) -> None:
+    async with package_env(tmp_path, backend) as env:
+        service, configuration = await configured(env)
+        schedule_id = (await ledger_of(env, configuration))["schedule.collect"]
+
+        async def checked(errors: int, reason: str | None = None) -> dict[str, Any]:
+            async with env.factory() as db:
+                schedule = await db.get(Schedule, schedule_id)
+                assert schedule is not None
+                schedule.consecutive_check_errors = errors
+                schedule.enabled = reason is None
+                schedule.disabled_reason = reason
+                await db.commit()
+            return await health_of(service, configuration)
+
+        failing = ("error", "task_failed", "schedule.collect", None)
+        off = ("warning", "schedule_disabled", "schedule.collect", None)
+        assert issues(await checked(1)) == []
+        health = await checked(2)
+        assert (health["status"], issues(health)) == ("error", [failing])
+        assert "keep failing before they start" in health["issues"][0]["message"]
+        assert issues(await checked(5, "auto_precheck_failures:5")) == [failing, off]
+        # Paused by a person while it failed: off, as they chose.
+        assert issues(await checked(2, "disabled_by_user")) == [off]
+        assert issues(await checked(0)) == []
+
+
+@BACKENDS
 async def test_the_latest_task_of_each_managed_schedule_counts(
     tmp_path: Path, backend: str
 ) -> None:
@@ -368,6 +405,177 @@ async def test_the_latest_task_of_each_managed_schedule_counts(
             ("warning", "task_waiting", "schedule.review", task_ids[(review, "paused")]),
         ]
         assert [item["schedule_id"] for item in health["issues"]] == [handler, review]
+
+
+async def add_run(
+    env: PackageEnv,
+    *,
+    status: str,
+    hour: int,
+    source_type: str,
+    source_ref: str | None,
+    workflow_id: str,
+    task_vars: dict[str, Any] | None = None,
+    outputs: dict[str, Any] | None = None,
+    step: str = "plan",
+    work: dict[str, str] | None = None,
+    step_state: dict[str, Any] | None = None,
+) -> str:
+    """A task; ``outputs`` are what its one ``step`` reported (with ``step_state``,
+    e.g. its error), ``work`` the mapping of the workflow definition it pinned."""
+    task_id = f"task_{uuid.uuid4().hex}"
+    at = datetime.now(UTC) - timedelta(hours=10) + timedelta(hours=hour)
+    async with env.factory() as db:
+        db.add(
+            Task(
+                task_id=task_id,
+                title="Run",
+                status=status,
+                created_by=OWNER,
+                agent_id=ATLAS,
+                source_type=source_type,
+                source_ref=source_ref,
+                workflow_id=workflow_id,
+                result_data={"vars": task_vars} if task_vars else None,
+                # Step outputs live in the workflow state, also for a precheck's steps.
+                workflow_state={
+                    "effective_workflow_definition": {
+                        "steps": [],
+                        **({} if work is None else {"work": work}),
+                    },
+                    "step_outputs": (
+                        {}
+                        if outputs is None
+                        else {
+                            step: {"summary": "Planned.", "outputs": outputs, **(step_state or {})}
+                        }
+                    ),
+                },
+                created_at=at,
+                updated_at=at,
+            )
+        )
+        await db.commit()
+    return task_id
+
+
+@BACKENDS
+@pytest.mark.parametrize(
+    ("later", "healthy"),
+    [
+        # A later run of the same workflow and vars repairs the failure, whatever started it.
+        ([("completed", "deliverable_action", "wf_sweep", {"mode": "full"}, 2)], True),
+        ([("completed", "scheduler", "wf_sweep", {"mode": "full"}, 2)], True),
+        # Failing again, another workflow, other vars or an unfinished run do not.
+        ([("failed", "deliverable_action", "wf_sweep", {"mode": "full"}, 2)], False),
+        ([("completed", "deliverable_action", "wf_other", {"mode": "full"}, 2)], False),
+        ([("completed", "deliverable_action", "wf_sweep", {"mode": "delta"}, 2)], False),
+        ([("running", "deliverable_action", "wf_sweep", {"mode": "full"}, 2)], False),
+        # A success that came before the failure does not.
+        ([("completed", "deliverable_action", "wf_sweep", {"mode": "full"}, 0)], False),
+        # Each run's pinned definition maps mode to its plan step's output: a quick run
+        # that took a person's request for a full sweep reports the mode it ran, so it
+        # is the same work. One that ran quick is not, nor is a full run that reports it
+        # ran quick, nor an output of the same name from a step `work` does not name.
+        # A run whose definition named the step otherwise reads that step.
+        ([("completed", "scheduler", "wf_sweep", {"mode": "delta"}, 2, ("plan", "full"))], True),
+        ([("completed", "scheduler", "wf_sweep", {"mode": "delta"}, 2, ("plan", "delta"))], False),
+        ([("completed", "scheduler", "wf_sweep", {"mode": "full"}, 2, ("plan", "delta"))], False),
+        ([("completed", "scheduler", "wf_sweep", {"mode": "delta"}, 2, ("merge", "full"))], False),
+        (
+            [
+                (
+                    "completed",
+                    "scheduler",
+                    "wf_sweep",
+                    {"mode": "delta"},
+                    2,
+                    ("collect", "full"),
+                    "collect.mode",
+                )
+            ],
+            True,
+        ),
+        # A completed run that never reported its mapped mode did unknown work, whatever
+        # its vars say. A run from before `work` existed is judged by its vars.
+        ([("completed", "scheduler", "wf_sweep", {"mode": "full"}, 2, None)], False),
+        ([("completed", "scheduler", "wf_sweep", {"mode": "full"}, 2, None, None)], True),
+        # A plan step that failed reported nothing, even if the run went on to complete.
+        (
+            [
+                (
+                    "completed",
+                    "scheduler",
+                    "wf_sweep",
+                    {"mode": "delta"},
+                    2,
+                    ("plan", "full"),
+                    "plan.mode",
+                    {"error": "Tool 'data_sql' failed."},
+                )
+            ],
+            False,
+        ),
+        # Nor did one its `when` skipped, whatever fallback outputs it published.
+        (
+            [
+                (
+                    "completed",
+                    "scheduler",
+                    "wf_sweep",
+                    {"mode": "delta"},
+                    2,
+                    ("plan", "full"),
+                    "plan.mode",
+                    {"metadata": {"skipped": True}},
+                )
+            ],
+            False,
+        ),
+    ],
+)
+async def test_a_failed_run_is_repaired_by_a_later_success_of_the_same_work(
+    tmp_path: Path, backend: str, later: list[tuple[Any, ...]], healthy: bool
+) -> None:
+    async with package_env(tmp_path, backend) as env:
+        service, configuration = await configured(env)
+        schedule = (await ledger_of(env, configuration))["schedule.collect"]
+        failed = await add_run(
+            env,
+            status="failed",
+            hour=1,
+            source_type="scheduler",
+            source_ref=schedule,
+            workflow_id="wf_sweep",
+            task_vars={"mode": "full"},
+            outputs={"mode": "full", "sweep_id": "sw_1"},
+            work={"mode": "plan.mode"},
+        )
+        for status, source_type, workflow_id, task_vars, hour, *reported in later:
+            # By default the plan step reports the mode the run was started with, and the
+            # run's definition maps mode to plan.mode.
+            step, mode = (reported or [("plan", task_vars["mode"])])[0] or ("plan", None)
+            mapped = reported[1] if len(reported) > 1 else "plan.mode"
+            step_state = reported[2] if len(reported) > 2 else None
+            await add_run(
+                env,
+                status=status,
+                hour=hour,
+                source_type=source_type,
+                source_ref=None,
+                workflow_id=workflow_id,
+                task_vars=task_vars,
+                outputs=None if mode is None else {"mode": mode},
+                step=step,
+                work=None if mapped is None else {"mode": mapped},
+                step_state=step_state,
+            )
+
+        health = await health_of(service, configuration)
+
+        assert issues(health) == (
+            [] if healthy else [("error", "task_failed", "schedule.collect", failed)]
+        )
 
 
 @BACKENDS
@@ -468,3 +676,41 @@ async def test_listing_several_configurations_costs_the_queries_of_one(
 
         assert health == ["ok", "ok", "ok"]
         assert three == one
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"label": "Mail", "since": "09:05"},
+        {"label": None, "since": "09:05", "stale_at": None},
+        {"label": "Mail", "since": "09:05", "stale_at": "soon"},
+        {"label": "Mail", "since": "09:05", "stale_at": "2026-01-01T10:00:00"},
+    ],
+)
+async def test_a_data_health_answer_without_its_parts_is_refused(row: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        data_ages([row])
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT 'Mail' AS label, '09:05' AS since, now()::TIMESTAMP AS stale_at",
+        "DELETE FROM j.meta",
+        "SELECT nothing FROM j.meta",
+    ],
+)
+async def test_a_broken_health_query_says_nothing_and_breaks_no_other_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str
+) -> None:
+    async with package_env(tmp_path) as env:
+        service, configuration = await configured(env)
+        spec = next(
+            item
+            for item in bundled_packages()["cognis.journal"].manifest.resources
+            if isinstance(item, DuckDBArtifactSpec)
+        )
+        monkeypatch.setattr(
+            spec, "health", DataHealthSpec(sql=query.replace("j.", f"{spec.alias}."))
+        )
+        assert await health_of(service, configuration) == {"status": "ok", "issues": []}

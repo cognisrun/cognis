@@ -38,10 +38,12 @@ from cognis.models.deliverable import (
     _normalize_block,
     _validate_canonical_chart,
 )
-from cognis.models.rich_actions import action_datetime
+from cognis.models.rich_actions import action_datetime, intake_value, validate_copy_text
 from cognis.models.rich_custom import CUSTOM_DATA_MAX_BYTES
 from cognis.models.rich_data import LAST_DAYS_PRESET, VIEWER_EMAIL_PARAM, block_definitions
+from cognis.models.rich_items import DETAIL_SECTIONS_PATH, detail_section_blocks
 from cognis.models.rich_live import LIVE_FORMS, check_photo_crops, crop_region, is_live_block
+from cognis.models.rich_proposal import resolve_proposal_rows
 from cognis.models.rich_step_timer import (
     STEP_KEYS,
     SUMMARY_KEYS,
@@ -663,6 +665,8 @@ def export_catalog(job: dict[str, Any]) -> dict[str, Any]:
                 for key in ("blocks", "children", "items"):
                     if isinstance(block.get(key), list):
                         visit(block[key], f"{address}.{key}", page)
+                if sections := detail_section_blocks(block):
+                    visit(sections, f"{address}.{DETAIL_SECTIONS_PATH}", page)
 
         pages: dict[str, list[str]] = {}
         for page in payload.get("pages") or [{"id": ""}]:
@@ -1144,6 +1148,8 @@ def _parameters(
                 or len(set(value)) != len(value)
             ):
                 raise ValueError("staged file references required")
+        elif kind == "intake":
+            value = intake_value(value, definition)
         result[name] = value
     return _Parameters(result, options, invalid, labels, errors)
 
@@ -1162,6 +1168,18 @@ def _mapped(rows: list[dict[str, Any]], kind: str, key: str) -> Any:
         if len(rows) != 1 or not isinstance(rows[0].get("value"), str):
             raise ValueError("hero dek query requires one row with a text value")
         return rows[0]["value"]
+    if kind == "actions":
+        # The copied text: the `value` column of the only row; NULL or no row copies nothing.
+        if len(rows) > 1 or (rows and "value" not in rows[0]):
+            raise ValueError("copy_text query requires at most one row with a value column")
+        return rows[0]["value"] if rows else None
+    if kind == "markdown":
+        # Markdown text: the `value` column of the only row; NULL or no row shows nothing.
+        if len(rows) > 1 or (
+            rows and ("value" not in rows[0] or not isinstance(rows[0]["value"], str | None))
+        ):
+            raise ValueError("markdown content query requires at most one row with a text value")
+        return rows[0]["value"] if rows else None
     if kind == "metric" and key == "sparkline":
         if any(not {"x", "y"} <= row.keys() for row in rows):
             raise ValueError("metric sparkline query requires x and y columns")
@@ -1331,6 +1349,10 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                                 fields[key] = project_rows(fields[key], columns)
                         if "summary" in fields:
                             SUMMARY_PILLS_ADAPTER.validate_python(fields["summary"], strict=True)
+                    if block.get("type") == "proposal" and "rows" in fields:
+                        fields["rows"] = resolve_proposal_rows(fields["rows"])
+                    if block.get("type") == "actions" and fields.get("copy_text") is not None:
+                        validate_copy_text(fields["copy_text"])
                     if fields:
                         if block["type"] == "data_table" and isinstance(fields.get("rows"), list):
                             fields["rows"] = _project_rows(block, fields["rows"])
@@ -1338,10 +1360,12 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                         # queried, and an empty sparkline resolve their field; only content
                         # fields make a block empty. A video block is never empty: without a
                         # video it keeps its title and caption and shows its own quiet note.
+                        # A proposal without rows shows its own authored empty state. An actions
+                        # panel keeps its other buttons when there is no text to copy.
                         empty_keys = {
                             key
                             for key, value in fields.items()
-                            if block["type"] != "video"
+                            if block["type"] not in {"video", "proposal", "actions"}
                             and (value is None or value == [] or value == "")
                             # No scale is the original amounts; only steps make a timer empty.
                             and not (block["type"] == "step_timer" and key != "steps")
@@ -1432,6 +1456,12 @@ def evaluate_job(job: dict[str, Any]) -> dict[str, Any]:
                             [item if isinstance(item, dict) else {} for item in block[key]],
                             f"{address}.{key}",
                         )
+                # The open item's detail sections, evaluated with the list's page.
+                if sections := detail_section_blocks(block):
+                    visit(
+                        [item if isinstance(item, dict) else {} for item in sections],
+                        f"{address}.{DETAIL_SECTIONS_PATH}",
+                    )
 
         for page_blocks, root_path in rich_page_roots(payload, job.get("page")):
             visit(page_blocks, root_path)

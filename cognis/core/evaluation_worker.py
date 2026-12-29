@@ -40,7 +40,9 @@ def main() -> None:
             sys.stdout.flush()
             return
         except SQLUserError as exc:
-            output = json.dumps({"error": str(exc), "message": exc.message})
+            output = json.dumps(
+                {"error": str(exc), "message": exc.message, "details": exc.details or None}
+            )
         except SQLError as exc:
             output = json.dumps({"error": str(exc), "details": exc.details})
         except ValueError as exc:

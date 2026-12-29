@@ -30,6 +30,12 @@ _RATES = (
     "cache_write_cost_per_mtok",
 )
 _SOURCES = frozenset({"provider", "configured"})
+_CONTEXT_TIER_PRICES = {
+    "input_cost_per_token_above_272k_tokens": "input_cost_per_mtok_above_272k_tokens",
+    "cache_read_input_token_cost_above_272k_tokens": "cache_read_cost_per_mtok_above_272k_tokens",
+    "output_cost_per_token_above_272k_tokens": "output_cost_per_mtok_above_272k_tokens",
+}
+_LONG_CONTEXT_THRESHOLD = 272_000
 
 
 @dataclass(frozen=True)
@@ -85,7 +91,26 @@ def pricing_snapshot(info: Any) -> dict[str, Any] | None:
         ):
             rates[field] = value
             provenance[field] = source
-    return {"rates": rates, "sources": provenance} if rates else None
+    pricing_source = sources.get("pricing")
+    pricing = getattr(info, "pricing", None)
+    context_tier: dict[str, float] = {}
+    if isinstance(pricing, Mapping) and (
+        pricing_source in _SOURCES
+        or (isinstance(pricing_source, str) and pricing_source.startswith("catalog:"))
+    ):
+        for source_field, target_field in _CONTEXT_TIER_PRICES.items():
+            value = pricing.get(source_field)
+            if (
+                isinstance(value, int | float)
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+                and value >= 0
+            ):
+                context_tier[target_field] = value * 1_000_000
+    snapshot = {"rates": rates, "sources": provenance}
+    if context_tier:
+        snapshot["context_tiers"] = {"above_272k_tokens": context_tier}
+    return snapshot if rates else None
 
 
 def usage_log_fields(usage: dict[str, Any], tokens: dict[str, int], outcome: str) -> dict[str, Any]:
@@ -146,10 +171,24 @@ def estimated_cost(
         return result
     if cached and "cache_read_cost_per_mtok" not in rates:
         return result
+    input_rate = rates["input_cost_per_mtok"]
+    output_rate = rates["output_cost_per_mtok"]
+    cache_read_rate = rates.get("cache_read_cost_per_mtok", 0)
+    context_tiers = pricing.get("context_tiers")
+    if context_tiers and input_tokens > _LONG_CONTEXT_THRESHOLD:
+        tiers = context_tiers.get("above_272k_tokens", {})
+        input_rate = tiers.get("input_cost_per_mtok_above_272k_tokens")
+        output_rate = tiers.get("output_cost_per_mtok_above_272k_tokens")
+        if input_rate is None or output_rate is None:
+            return result
+        if cached:
+            cache_read_rate = tiers.get("cache_read_cost_per_mtok_above_272k_tokens")
+            if cache_read_rate is None:
+                return result
     cost = (
-        (input_tokens - cached) * rates["input_cost_per_mtok"]
-        + cached * rates.get("cache_read_cost_per_mtok", 0)
-        + output_tokens * rates["output_cost_per_mtok"]
+        (input_tokens - cached) * input_rate
+        + cached * cache_read_rate
+        + output_tokens * output_rate
     ) / 1_000_000
     if math.isfinite(cost):
         result.update(estimated_cost_usd=cost, cost_status="estimated")

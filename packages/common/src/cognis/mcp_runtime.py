@@ -14,6 +14,7 @@ from builtins import BaseExceptionGroup
 from collections.abc import Iterable, Sequence
 from contextlib import AsyncExitStack, suppress
 from datetime import timedelta
+from functools import partial
 from typing import Any, Protocol, TextIO, cast
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
@@ -39,6 +40,7 @@ from cognis.models.tool import (
     tool_with_input_schema,
 )
 from cognis.tools.argument_normalization import strip_empty_optional_values
+from cognis.value_refs import CREDENTIAL_REF_PREFIX, SECRET_REF_PREFIX, is_stored_value_name
 
 logger = get_logger(__name__)
 
@@ -94,7 +96,9 @@ class MCPClient(Protocol):
 
     async def list_tools(self) -> list[dict[str, Any]]: ...
 
-    async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> Any: ...
+    async def call_tool(
+        self, tool_name: str, arguments: dict[str, Any], *, waiting: bool = False
+    ) -> Any: ...
 
     async def close(self, *, suppress_cancelled: bool = False) -> None: ...
 
@@ -153,6 +157,11 @@ class _StderrLogger(io.RawIOBase):
             return _safe_message(" | ".join(self._recent_lines))
 
     def close(self) -> None:
+        # Exactly once: the garbage collector closes every file object again, and by then the
+        # number can belong to another file, such as the pipe of the process started next.
+        if self.closed:
+            return
+        super().close()
         with suppress(OSError):
             os.close(self._write_fd)
 
@@ -168,6 +177,8 @@ class _SessionMCPClient:
         )
         self._ready: asyncio.Future[None] | None = None
         self._tool_schemas: dict[str, dict[str, Any]] = {}
+        # Values this client was given from credentials; see ``_credential_values``.
+        self.credential_values: tuple[str, ...] = ()
         self._last_owner_error: BaseException | None = None
 
     @staticmethod
@@ -258,7 +269,14 @@ class _SessionMCPClient:
                     ),
                 }
             )
-            tools.append(self._redact_bearer(payload))
+            # Discovery is stored and shown to models, so a value of the server must not come back
+            # with it. The name stays as it is, because calls use it.
+            tools.append(
+                {
+                    **_redact_values(self._redact_bearer(payload), self.credential_values),
+                    "name": self._redact_bearer(tool.name),
+                }
+            )
         for t in tools:
             name = t["name"]
             input_schema = t.get("inputSchema", {})
@@ -268,14 +286,20 @@ class _SessionMCPClient:
         logger.debug("MCP: %s tool names: %s", self.config.name, [t["name"] for t in tools])
         return tools
 
-    async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> Any:
-        """Execute a tool and return the normalized result payload."""
+    async def call_tool(
+        self, tool_name: str, arguments: dict[str, Any], *, waiting: bool = False
+    ) -> Any:
+        """Execute a tool and return the normalized result payload.
+
+        Calls run one at a time. ``waiting`` marks a call that only waits for an event: it runs
+        beside the others, so it never holds them up, and its timeout leaves the client open.
+        """
 
         if self._task is None:
             raise RuntimeError("MCP client is not started")
         schema = self._tool_schemas.get(tool_name, {})
         sanitized = _strip_empty_optionals(arguments, schema)
-        result = await self._submit("call_tool", tool_name, sanitized)
+        result = await self._submit("wait_call" if waiting else "call_tool", tool_name, sanitized)
         return _structured_content_within_budget(
             self._redact_bearer(_normalize_call_result(result))
         )
@@ -311,10 +335,12 @@ class _SessionMCPClient:
         return MCPClientError(
             self.config.name,
             phase,
-            self._redact_bearer(str(error)),
+            _redact_values(self._redact_bearer(str(error)), self.credential_values),
             error_class=error.error_class,
             timed_out=error.timed_out,
-            safe_stderr=self._redact_bearer(error.safe_stderr),
+            safe_stderr=_redact_values(
+                self._redact_bearer(error.safe_stderr), self.credential_values
+            ),
             status_code=error.status_code,
             auth_error=self._redact_bearer(error.auth_error),
             www_authenticate=self._redact_bearer(error.www_authenticate),
@@ -364,6 +390,7 @@ class _SessionMCPClient:
     async def _submit(self, operation: str, *args: Any) -> Any:
         if self._requests is None:
             raise RuntimeError("MCP client is not started")
+        phase = "call_tool" if operation == "wait_call" else operation
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Any] = loop.create_future()
         await self._requests.put((operation, args, future))
@@ -373,19 +400,52 @@ class _SessionMCPClient:
                 timeout=self.config.timeout_seconds,
             )
         except TimeoutError as exc:
-            await self.close(suppress_cancelled=True)
+            if operation == "wait_call":
+                future.cancel()
+            else:
+                await self.close(suppress_cancelled=True)
             raise MCPClientError(
                 self.config.name,
-                operation,
-                f"MCP {operation} timed out after {self.config.timeout_seconds}s",
+                phase,
+                f"MCP {phase} timed out after {self.config.timeout_seconds}s",
                 error_class="timeout",
                 timed_out=True,
             ) from exc
         except asyncio.CancelledError:
+            if operation == "wait_call":
+                future.cancel()
             future.add_done_callback(self._consume_future_result)
             raise
         except Exception as exc:
-            raise self._client_error(operation, exc) from None
+            raise self._client_error(phase, exc) from None
+
+    async def _run_wait_call(
+        self, session: ClientSession, args: tuple[Any, ...], future: asyncio.Future[Any]
+    ) -> None:
+        if future.done():
+            return  # Given up while it was queued: never ask the server.
+        call = asyncio.ensure_future(session.call_tool(*args))
+        try:
+            # Ends early when the caller gave up and cancelled its future.
+            await asyncio.wait({call, future}, return_when=asyncio.FIRST_COMPLETED)
+            if future.done():
+                return
+            error = call.exception()
+            if error is None:
+                future.set_result(call.result())
+            else:
+                future.set_exception(self._client_error("call_tool", error))
+        finally:
+            # Reads an unused outcome too; asyncio would log its unredacted error otherwise.
+            call.add_done_callback(self._consume_future_result)
+            if not call.done():
+                call.cancel()
+                await asyncio.wait({call})
+
+    @staticmethod
+    def _fail_if_unanswered(future: asyncio.Future[Any], _task: asyncio.Task[None]) -> None:
+        if not future.done():
+            future.set_exception(RuntimeError("MCP client closed"))
 
     async def _run_session_owner(self) -> None:
         exit_stack = AsyncExitStack()
@@ -393,6 +453,7 @@ class _SessionMCPClient:
         assert self._requests is not None
         requests = self._requests
         current_future: asyncio.Future[Any] | None = None
+        wait_calls: set[asyncio.Task[None]] = set()
         try:
             read_stream, write_stream = await self._enter_transport(exit_stack)
             session = await exit_stack.enter_async_context(
@@ -425,6 +486,14 @@ class _SessionMCPClient:
                     if not future.done():
                         future.set_result(None)
                     break
+                if operation == "wait_call":
+                    wait_call = asyncio.create_task(self._run_wait_call(session, args, future))
+                    wait_calls.add(wait_call)
+                    wait_call.add_done_callback(wait_calls.discard)
+                    # Also covers a task cancelled before its first step.
+                    wait_call.add_done_callback(partial(self._fail_if_unanswered, future))
+                    current_future = None
+                    continue
                 try:
                     result: Any
                     if operation == "list_tools":
@@ -448,6 +517,10 @@ class _SessionMCPClient:
             closed_exc = RuntimeError("MCP client closed")
             if current_future is not None and not current_future.done():
                 current_future.set_exception(closed_exc)
+            for wait_call in list(wait_calls):
+                wait_call.cancel()
+            if wait_calls:
+                await asyncio.wait(set(wait_calls))
             while True:
                 try:
                     _operation, _args, future = requests.get_nowait()
@@ -808,26 +881,87 @@ def disambiguate_mcp_tool_name_collisions(
     return resolved
 
 
-def resolve_secret_refs(env: dict[str, str], secrets: dict[str, str]) -> dict[str, str]:
-    """Resolve ``$secret:NAME`` references in MCP environment variables."""
+def resolve_secret_refs(
+    values: dict[str, str], secrets: dict[str, str], *, server_name: str
+) -> dict[str, str]:
+    """Replace ``$secret:NAME`` values with the ones the controller resolved.
+
+    A missing or empty value is an error: a server started without it would fail later with a
+    misleading message, or run without its protection.
+    """
     resolved: dict[str, str] = {}
-    for key, value in env.items():
-        if value.startswith("$secret:"):
-            resolved[key] = secrets.get(value[len("$secret:") :], "")
+    for key, value in values.items():
+        if value.startswith(SECRET_REF_PREFIX):
+            found = secrets.get(value[len(SECRET_REF_PREFIX) :])
+            if not found:
+                raise MCPClientError(
+                    server_name,
+                    "value_resolution",
+                    f"The value of {key} is not available.",
+                    error_class="value_missing",
+                )
+            resolved[key] = found
+        elif CREDENTIAL_REF_PREFIX in value:
+            # Only the controller can read it, so it must not arrive here, least of all as a literal.
+            raise MCPClientError(
+                server_name,
+                "value_resolution",
+                f"The value of {key} was not resolved.",
+                error_class="value_missing",
+            )
         else:
             resolved[key] = value
     return resolved
 
 
+def _credential_values(values: dict[str, str], secrets: dict[str, str]) -> tuple[str, ...]:
+    """The texts of ``values`` that came from credentials, longest first.
+
+    Older ``$secret:`` values are left out: they also hold addresses and other plain settings. A
+    very short text would match unrelated ones.
+    """
+
+    found = set()
+    for value in values.values():
+        name = value[len(SECRET_REF_PREFIX) :] if value.startswith(SECRET_REF_PREFIX) else ""
+        if is_stored_value_name(name):
+            text = secrets.get(name, "")
+            # Text such as "Bearer" can stand in front of the credential.
+            found |= {text, text.split(" ")[-1]}
+    return tuple(sorted((text for text in found if len(text) >= 8), key=len, reverse=True))
+
+
+def _redact_values(value: Any, texts: tuple[str, ...]) -> Any:
+    """``value`` with every occurrence of ``texts`` in it replaced; keys of mappings stay."""
+
+    if isinstance(value, str):
+        for text in texts:
+            value = value.replace(text, "[REDACTED]")
+        return value
+    if isinstance(value, dict):
+        return {key: _redact_values(item, texts) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_values(item, texts) for item in value]
+    return value
+
+
 def build_mcp_client(config: MCPServerConfig, secrets: dict[str, str]) -> MCPClient:
     """Build a transport-specific MCP client from config."""
 
+    client = _build_transport_client(config, secrets)
+    client.credential_values = _credential_values({**config.env, **config.headers}, secrets)
+    return client
+
+
+def _build_transport_client(config: MCPServerConfig, secrets: dict[str, str]) -> _SessionMCPClient:
     if config.transport == "stdio":
-        return StdioMCPClient(config, env=resolve_secret_refs(config.env, secrets))
-    if config.transport == "sse":
-        return SSEMCPClient(config, headers=resolve_secret_refs(config.headers, secrets))
-    if config.transport == "streamable_http":
-        return StreamableHTTPMCPClient(config, headers=resolve_secret_refs(config.headers, secrets))
+        env = resolve_secret_refs(config.env, secrets, server_name=config.name)
+        return StdioMCPClient(config, env=env)
+    if config.transport in HTTP_MCP_TRANSPORTS:
+        headers = resolve_secret_refs(config.headers, secrets, server_name=config.name)
+        if config.transport == "sse":
+            return SSEMCPClient(config, headers=headers)
+        return StreamableHTTPMCPClient(config, headers=headers)
     raise ValueError(f"Unsupported MCP transport: {config.transport}")
 
 

@@ -270,6 +270,39 @@ def test_rich_payload_normalizes_renderer_neutral_dashboard_contract() -> None:
     assert rich_export_metadata(payload)["presentation"] == "dashboard"
 
 
+def test_render_metadata_carries_content_free_layout_of_the_first_page() -> None:
+    payload = {
+        "type": "report",
+        "title": "Plan",
+        "pages": [
+            {
+                "id": "overview",
+                "title": "Overview",
+                "blocks": [
+                    {"type": "hero", "title": "Edge plan", "dek": "Two short lines."},
+                    {"type": "markdown", "content": "## Findings\n\nFirst part.\n\nSecond."},
+                    {"type": "table", "columns": ["A", "B"], "rows": [["1", "2"]]},
+                    {"type": "grid", "blocks": [{"type": "metric", "label": "X", "value": 1}]},
+                    {"type": "callout", "title": "Next", "content": "Ship it."},
+                    {"type": "code", "language": "sh", "content": "make\nmake test\n"},
+                    {"type": "divider"},
+                ],
+            },
+            {"id": "later", "title": "Later", "blocks": [{"type": "markdown", "content": "x"}]},
+        ],
+    }
+
+    assert rich_render_metadata(payload)["layout"] == [
+        ["hero", 9, 16],
+        ["markdown", 18, 1, 2],
+        ["table", 1, 2],
+        ["grid", 1],
+        ["callout", 8],
+        ["code", 2],
+        ["divider"],
+    ]
+
+
 @pytest.mark.parametrize(
     ("mutator", "expected_path"),
     [
@@ -441,6 +474,17 @@ def _pages(*blocks: list[dict[str, Any]]) -> dict[str, Any]:
             for index, page_blocks in enumerate(blocks)
         ],
     }
+
+
+def test_dashboard_prose_limit_is_per_page() -> None:
+    """Each page is a screen of its own: two texts fit on every one, three on none."""
+    document = _pages([_APP_BLOCK, *_markdown_blocks(2)], _markdown_blocks(2))
+    document["metadata"] = {"presentation": "dashboard"}
+    normalize_rich_payload(document)
+    document["pages"][1]["blocks"] = _markdown_blocks(3)
+    with pytest.raises(RichPayloadValidationError) as exc_info:
+        normalize_rich_payload(document)
+    assert exc_info.value.expected == "concise dashboard content instead of long-form prose"
 
 
 def _limit_error(payload: dict[str, Any]) -> RichPayloadValidationError:

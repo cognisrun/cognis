@@ -40,8 +40,9 @@ export function setupChat(
 }
 
 /**
- * Continue from a handoff card: the agent and project are the source conversation's, only the profile can be
- * chosen, and the handoff text opens as an unsent draft. Null when the card has no Intaris source to link.
+ * Continue from a handoff card: the chat starts in the source conversation's project with its agent and profile
+ * preselected, another agent working there can be chosen, and the handoff text opens as an unsent draft. Null when
+ * the card has no Intaris source to link.
  */
 export function handoffChat(
   item: HandoffTimelineItem,
@@ -55,11 +56,10 @@ export function handoffChat(
     projectId: source.project_id || null,
     lockProject: true,
     agentId: source.agent_id,
-    lockAgent: true,
     profile: { profileId: source.agent_profile_id || activeProfile || '', mode: null },
     text: item.text,
     title: 'Continue from handoff',
-    description: 'Choose a profile. The handoff opens as an unsent draft.',
+    description: 'Choose an agent and profile. The handoff opens as an unsent draft.',
     handoff: { sourceConversationId: source.conversation_id, sourceSessionId: ref.session_id, sourceEventSeq: ref.seq, onLinked },
   };
 }

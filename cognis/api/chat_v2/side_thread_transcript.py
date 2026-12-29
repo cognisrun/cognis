@@ -58,6 +58,13 @@ class SideThreadTranscriptReader:
                 kept = [event for event in page.events if not self._hidden(event)]
                 reached_floor = any(event.seq <= floor for event in page.events)
                 has_more_before = page.has_more_before and not reached_floor
+                if kept and has_more_before:
+                    # Only the hidden prompt may lie between this page and the
+                    # boundary: that is no history to offer (one answer, no
+                    # "Load earlier").
+                    has_more_before = await self._visible_before(
+                        session_id, min(event.seq for event in page.events)
+                    )
                 # A page holding only the hidden prompt would end paging with
                 # more history claimed and no cursor; read further back instead.
                 if kept or not page.events or not has_more_before:
@@ -81,6 +88,24 @@ class SideThreadTranscriptReader:
             if kept or not page.events or not page.has_more_after:
                 return page.model_copy(update={"events": kept})
             cursor = page.events[-1].seq
+
+    async def _visible_before(self, session_id: str, before_seq: int) -> bool:
+        """True when the thread has an event it shows before `before_seq`."""
+        floor = self._boundary.boundary_seq
+        assert floor is not None
+        cursor = before_seq
+        while cursor > floor + 1:
+            page: SessionEventPage = await self._delegate.read_session_events(
+                session_id=session_id, before_seq=cursor, limit=2, direction="backward"
+            )
+            if not page.events:
+                return False
+            if any(not self._hidden(event) for event in page.events):
+                return True
+            if not page.has_more_before or any(event.seq <= floor for event in page.events):
+                return False
+            cursor = min(event.seq for event in page.events)
+        return False
 
     async def read_session_high_watermark(self, *, session_id: str) -> SessionWatermark:
         """Return the delegate's watermark, or an empty one before the fork completes.

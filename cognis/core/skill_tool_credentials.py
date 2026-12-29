@@ -20,8 +20,10 @@ def _unavailable(credential: SkillProgramCredential, reason: str) -> CredentialA
         credential_id=credential.id,
         field=credential.field,
         hint=(
-            f"Store it with request_credential using credential_id '{credential.id}' and "
-            f"field '{credential.field}', and grant it to the agent."
+            f"It must be stored under credential_id '{credential.id}' with field "
+            f"'{credential.field}' by whoever provides this agent's executor, and only "
+            "the agent owner can allow the agent to use it. A user of a shared agent "
+            "should ask the agent owner."
         ),
     )
 
@@ -30,14 +32,17 @@ async def resolve_skill_tool_credentials(
     *,
     session_factory: Any,
     credentials: Any,
-    user_email: str,
+    credential_owner_email: str | None,
     agent_id: str,
     declarations: list[dict[str, Any]],
 ) -> dict[str, str]:
     """Return ``{env: value}`` for the declared credentials, or fail closed.
 
-    Uses the calling agent's durable grants and the canonical credential
-    resolver, as MCP credential bindings do; never caller-supplied permissions.
+    The allowlist is the agent's durable ``allowed_credentials``; each value comes
+    from the turn's credential owner (its executor owner, see
+    ``turn_credential_owner_email``; ``None`` when there is none) through the
+    canonical resolver, as for ``$credential`` refs. The caller is an admitted
+    turn on this agent (``ToolRouter.execute``), so no further access check runs here.
     """
     declared = [SkillProgramCredential.model_validate(item) for item in declarations]
     if not declared:
@@ -45,15 +50,17 @@ async def resolve_skill_tool_credentials(
     first = declared[0]
     if credentials is None or session_factory is None:
         raise _unavailable(first, "credential resolution is not available")
-    if is_shared_owner_email(user_email):
+    if credential_owner_email is None:
+        raise _unavailable(first, "this turn has no credential owner")
+    if is_shared_owner_email(credential_owner_email):
         raise _unavailable(first, "shared owners have no personal credentials")
     async with session_factory() as session:
         row = await get_agent(session, agent_id)
-    if row is None or row.owner_email != user_email or row.status != "active":
-        raise _unavailable(first, "only the agent owner's own active agent can use credentials")
+    if row is None or row.status != "active":
+        raise _unavailable(first, "the agent is not active")
     agent = AgentDefinition(
         agent_id=row.agent_id,
-        owner_email=user_email,
+        owner_email=row.owner_email,
         name=row.name,
         permissions=row.permissions or {},
     )
@@ -66,7 +73,7 @@ async def resolve_skill_tool_credentials(
             resolved = await credentials.resolve_ref(
                 f"$credential:{credential.id}.{credential.field}",
                 agent=agent,
-                user_email=user_email,
+                user_email=credential_owner_email,
             )
         except CredentialAccessError as exc:
             raise _unavailable(credential, exc.code) from exc

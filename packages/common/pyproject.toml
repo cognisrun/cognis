@@ -4,10 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cognis-common"
-version = "0.26.0"
+version = "0.27.0"
 description = "Shared contracts and portable runtimes for Cognis"
 readme = "README.md"
-license = { text = "BUSL-1.1" }
+license = { text = "Apache-2.0" }
 requires-python = ">=3.12"
 authors = [
     { name = "Filip Pytloun", email = "filip@pytloun.cz" },

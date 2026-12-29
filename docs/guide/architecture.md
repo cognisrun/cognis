@@ -52,14 +52,36 @@ That means:
 
 Even when Cognis uses an in-process executor for local development, tool calls still go through the executor boundary conceptually.
 
+## How work runs
+
+Everything an agent does runs as steps. A chat turn is one agent step. A
+[workflow](workflows.md) has several: fixed tool calls, programs, conditions and
+agent steps. A [schedule](schedules.md) starts a workflow at set times. Its first
+fixed steps can find that there is nothing to do, and then the run ends without a
+model.
+
+## Apps on top of the platform
+
+![Four layers, from bottom to top: the Cognis platform, used by every app; the app package, the same for everyone; an optional preset with the words of one field; and one person's setup with their sources, agents, criteria, permissions and hours](../assets/images/cognis-app-layers.svg)
+
+An app adds no new kind of server. It is made of parts the controller already
+runs: skills, workflows, schedules, a data file and a [Rich
+document](rich-at-a-glance.md). A [package](packages.md) puts them together so
+that they can be set up, updated and removed as one.
+
+Work board, Journal and My Day come with Cognis. [How Cognis apps
+work](how-apps-work.md) explains how the parts fit together, and what is the same
+for everyone and what is yours.
+
 ## What Cognis stores itself
 
 Cognis stores:
 
 - users and API keys
 - agent definitions
-- workflow templates
-- task metadata
+- workflow templates, schedules and task metadata
+- packages and their setups
+- documents and data files, in its artifact storage
 - secrets and provider settings
 - conversation and session metadata
 
@@ -76,6 +98,7 @@ This architecture makes Cognis easier to reason about and easier to deploy:
 
 ## Where to learn more next
 
-- Use `/docs/executors` for executor placement and tool routing
-- Use `/docs/channels` for controller-hosted versus executor-hosted channel adapters
-- Use `/docs/workflows` for task and workflow execution behavior
+- [How Cognis apps work](how-apps-work.md): from the platform to your own setup
+- [Executors](executors.md): where tools run and how calls reach them
+- [Channels](channels.md): adapters on the controller or on an executor
+- [Workflows](workflows.md): how tasks and steps run

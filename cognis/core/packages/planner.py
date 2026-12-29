@@ -48,6 +48,7 @@ from cognis.core.packages.live import (
     Access,
     LiveReader,
     LiveReadError,
+    maintain_batch,
     schedule_digest,
     schedule_view,
 )
@@ -110,6 +111,7 @@ _WORKFLOW_FIELDS = (
     "defaults",
     "steps",
     "presentation",
+    "work",
 )
 _DELETE_ORDER = {"schedule": 0, "workflow": 1, "artifact_grant": 2}
 # What an uninstall that deletes the app's data moves to Trash: its documents, data
@@ -425,6 +427,48 @@ def image_revisions(detail: dict[str, Any] | None) -> list[str]:
     return [str(item) for item in revisions] if isinstance(revisions, list) else []
 
 
+def shown_files(payload: dict[str, Any]) -> frozenset[str]:
+    """The files a stored revision shows: its media manifest and its custom blocks' assets.
+
+    An adopted document written from the app's template may go on showing them, and no
+    other file of the owner's but the app's own pictures (``Applier._document``).
+    """
+    from cognis.core.rich_custom import custom_blocks
+
+    manifest = payload.get("media_manifest")
+    media = {
+        entry["artifact_ref"]
+        for entry in (manifest.values() if isinstance(manifest, dict) else ())
+        if isinstance(entry, dict) and isinstance(entry.get("artifact_ref"), str)
+    }
+    assets = {
+        ref
+        for block, _ in custom_blocks(payload)
+        for ref in (block.get("assets") or {}).values()
+        if isinstance(ref, str)
+    }
+    return frozenset(media | assets)
+
+
+def unvouched_file(document: dict[str, Any], allowed: Collection[str]) -> str | None:
+    """The path of the first file a normalized document names that is not ``allowed``.
+
+    The files apply lets a person's own publication show (``publish_human_rich_document``
+    ``own_files``): its media references and its custom blocks' assets.
+    """
+    from cognis.core.deliverable_media import media_refs
+    from cognis.core.rich_custom import custom_blocks
+
+    for ref, path in media_refs(document):
+        if ref not in allowed:
+            return path
+    for block, path in custom_blocks(document):
+        for name, ref in (block.get("assets") or {}).items():
+            if ref not in allowed:
+                return f"{path}.assets.{name}"
+    return None
+
+
 def normalized_workflow(definition: dict[str, Any], masked: list[str]) -> dict[str, Any]:
     """The comparable part of a workflow definition, with ``masked`` pointers removed."""
     normalized = validate_workflow_definition(copy.deepcopy(definition))
@@ -432,6 +476,19 @@ def normalized_workflow(definition: dict[str, Any], masked: list[str]) -> dict[s
     for pointer in masked:
         delete_pointer(result, pointer)
     return result
+
+
+@dataclass
+class _Rehearsal:
+    """An app's own work to try on a copy of its data once the whole plan is known."""
+
+    title: str
+    alias: str
+    lineage: str
+    maintain: list[str]
+    work: list[str]
+    params: dict[str, Any]
+    agent_id: str | None
 
 
 @dataclass
@@ -459,6 +516,10 @@ class PlanContext:
     adopt_in_place: bool = False
     # A remove plan that also moves the app's documents, data and pictures to Trash.
     trash_data: bool = False
+    # Resource keys of document updates an earlier apply left pending (``health.
+    # pending_updates``): their binding check warns but does not block the plan, so
+    # the rest of the setup stays changeable while the document waits for a fix.
+    pending_resources: frozenset[str] = frozenset()
 
     @property
     def grants(self) -> bool:
@@ -504,7 +565,17 @@ class Planner:
         self.language = self.catalogs.default if self.catalogs else None
         self.evaluator = Evaluator(package.read_asset, self._localize)
         self.ops: list[dict[str, Any]] = []
+        # Who runs each workflow on a schedule of this plan, and when: shown on the
+        # workflow, so a review sees the agent its new scheduled work runs as.
+        self.scheduled_runs: dict[str, list[str]] = {}
         self.warnings: list[str] = []
+        # The apps' own work to try on copies of their data once every resource is planned.
+        self.rehearsals: list[_Rehearsal] = []
+        # The data each existing data file holds once this plan's maintain steps ran, by
+        # lineage: its alias and those steps (``_check_bindings`` runs them on a copy).
+        self.data_copies: dict[str, tuple[str, list[str], dict[str, Any]]] = {}
+        # Data files whose maintain steps the data's own checks refuse (already a warning).
+        self.refused_data: set[str] = set()
         self.sentinels: dict[str, str] = {}
         self.res: dict[str, Any] = {}
         self.connections: dict[str, dict[str, str]] = {}
@@ -609,6 +680,18 @@ class Planner:
             )
             raise PackageError(
                 422, "release_mismatch", "This app contains programs it did not declare."
+            )
+
+    def _refuse_chat_revisions(self, document: dict[str, Any]) -> None:
+        """Refuse at review what ``publish_human_rich_document`` would refuse at apply."""
+        from cognis.core.deliverable_writes import chat_revises
+
+        if chat_revises(document):
+            raise PackageError(
+                422,
+                "invalid_manifest_value",
+                f"{self.manifest.name}: only the app changes its document, not the document's "
+                "chat. Leave allow_revisions out.",
             )
 
     def _set_res(self, key: str, ident: str) -> None:
@@ -871,7 +954,131 @@ class Planner:
             )
         for key, row in self.released_schedules:
             self._append(self._released_schedule(f"released.{key}.{row.schedule_id}", row))
+        for rehearsal in self.rehearsals:
+            await self._rehearse(rehearsal)
+        await self._check_bindings()
         return self._finish()
+
+    def _settings_writes(self, lineage: str, alias: str, params: dict[str, Any]) -> list[str]:
+        """The statements of this plan's settings rows written to one data file, as
+        apply orders them after its maintain steps; their values go into ``params``."""
+        statements = []
+        for op in self.ops:
+            payload = op.get("payload") or {}
+            if (
+                op["kind"] != "duckdb_rows"
+                or op["action"] not in {"create", "update"}
+                or payload.get("artifact_id") != lineage
+            ):
+                continue
+            table = f"{alias}.{payload['table']}"
+            key_column, value_column = payload["key_column"], payload["value_column"]
+            for name, want in sorted(payload["rows"].items()):
+                number = len(params)
+                params[f"rehearse_k{number}"] = name
+                statements.append(f"DELETE FROM {table} WHERE {key_column} = $rehearse_k{number}")
+                if want is not None:
+                    params[f"rehearse_v{number}"] = want
+                    statements.append(
+                        f"INSERT INTO {table} ({key_column}, {value_column}) "
+                        f"VALUES ($rehearse_k{number}, $rehearse_v{number})"
+                    )
+            event_sql = payload.get("event_sql") or []
+            statements += [event_sql] if isinstance(event_sql, str) else event_sql
+        return statements
+
+    async def _check_bindings(self) -> None:
+        """Evaluate every data binding of each document this plan writes, as the write
+        evaluates it, against copies of its data as the plan leaves them.
+
+        A binding that fails blocks the plan (``blocked`` on the operation, refused by
+        apply) and is named in a warning; one an earlier apply left pending stays
+        pending without running, so the rest of the setup can still change. A check
+        that could not run warns.
+        """
+        for op in self.ops:
+            payload = op.get("payload") or {}
+            document = payload.get("document")
+            if (
+                op["kind"] != "rich_document"
+                or op["action"] not in {"create", "update"}
+                or not isinstance(document, dict)
+                or not document.get("data_sources")
+                # A file this plan creates holds only what its creation writes.
+                or self._is_new(document["data_sources"])
+                # Its data cannot reach the new version; that warning names the cause.
+                or any(
+                    isinstance(source, dict) and source.get("artifact") in self.refused_data
+                    for source in document["data_sources"].values()
+                )
+            ):
+                continue
+            copies = {}
+            for lineage, (alias, maintain, params) in self.data_copies.items():
+                params = dict(params)
+                statements = [*maintain, *self._settings_writes(lineage, alias, params)]
+                if statements:
+                    copies[lineage] = (alias, statements, params)
+            outcome = await self.reader.check_bindings(
+                document,
+                payload.get("execution_agent"),
+                copies,
+                self.context.configuration.configuration_id if self.context.configuration else None,
+            )
+            if outcome is None:
+                continue
+            failed, path, code = outcome
+            title = op["title"]
+            if not failed:
+                self.warnings.append(
+                    f"{title}: its data could not be tried on a copy ({code}), so this "
+                    "update is not verified. Review it again to retry."
+                )
+            elif op["resource_key"] in self.context.pending_resources:
+                # Apply leaves it waiting without running it (``Applier.run``).
+                op["blocked"] = {"path": path, "error_code": code, "pending": True}
+                self.warnings.append(
+                    f"{title}: a part of it ({path}) still fails on your data ({code}). "
+                    "The rest applies; the document stays as it is until a fixed version."
+                )
+            else:
+                op["blocked"] = {"path": path, "error_code": code}
+                self.warnings.append(
+                    f"{title}: a part of it ({path}) fails on a copy of your data ({code}). "
+                    "This update cannot be applied until the app fixes it."
+                )
+
+    async def _rehearse(self, rehearsal: _Rehearsal) -> None:
+        """Try the app's own work (a merge, say) on a throwaway copy of the person's data
+        as this plan leaves it: its maintain steps, then the settings it writes to that
+        data, as apply orders them. A failure is a warning before apply."""
+        params = dict(rehearsal.params)
+        statements = [
+            *rehearsal.maintain,
+            *self._settings_writes(rehearsal.lineage, rehearsal.alias, params),
+        ]
+        outcome = await self.reader.rehearse_work(
+            {rehearsal.alias: rehearsal.lineage},
+            [*statements, *rehearsal.work],
+            params,
+            rehearsal.agent_id,
+        )
+        if outcome is None:
+            return
+        failed, reason = outcome
+        if failed:
+            self.warnings.append(
+                f"{rehearsal.title} on a copy of your data failed: {reason} "
+                "Applying this update would stop it."
+            )
+            return
+        # Not running to its end (a busy host's time limit) says nothing about the
+        # update, so it is a note on the data's operation, never a warning.
+        for op in self.ops:
+            if op["kind"] == "duckdb_artifact" and op["resource_id"] == rehearsal.lineage:
+                op["summary"] += (
+                    f" {rehearsal.title} could not be tried on a copy of your data ({reason})."
+                )
 
     def _check_final_workflows(self) -> None:
         """Refuse a plan whose actions or schedules run a workflow this plan removes.
@@ -1284,6 +1491,14 @@ class Planner:
         )
 
     def _finish(self) -> list[dict[str, Any]]:
+        for op in self.ops:
+            if op["kind"] == "workflow" and op["action"] in {"create", "update"}:
+                runs = self.scheduled_runs.get(op["payload"]["workflow_id"])
+                op["summary"] += (
+                    f" Runs {'; '.join(runs)}."
+                    if runs
+                    else " No schedule of the app runs it; it runs when something starts it."
+                )
         try:
             ops = to_placeholders(self.ops, self.sentinels)
         except ExpressionError as exc:
@@ -1477,14 +1692,7 @@ class Planner:
                 "expect": {"adoptable": True, "head": head.deliverable_id},
             }
         # Only an update passes the document to apply.
-        if "chat" in desired:
-            # A person's own publication declares no chat (``publish_human_rich_document``).
-            raise PackageError(
-                422,
-                "invalid_manifest_value",
-                f"{self.manifest.name}: the app can't yet change a document that has a chat. "
-                "Keep its template as the document is.",
-            )
+        self._refuse_chat_revisions(desired)
         if holds_placeholder(desired):
             # Apply fills in what the plan creates in what it writes (``substitute``).
             raise PackageError(
@@ -1492,6 +1700,26 @@ class Planner:
                 "invalid_manifest_value",
                 f'{self.manifest.name}: the app can\'t change a document with a "$new" key '
                 "in it. Keep its template as the document is.",
+            )
+        # Apply may show only these files (``Applier._document``): refuse the rest now, not
+        # after the owner reviewed the plan. ``live_document`` hydrated the head.
+        allowed = (
+            shown_files(head.rich_payload or {})
+            | set(self.images.values())
+            | {
+                revision
+                for row in self.context.ledger.values()
+                if row.kind == "package_image"
+                for revision in image_revisions(row.detail)
+            }
+        )
+        if unvouched_file(desired, allowed) is not None:
+            raise PackageError(
+                422,
+                "invalid_manifest_value",
+                f"{self.manifest.name}: the document's template shows a file the document "
+                "does not show now. Add the picture to the app's images/ and name it "
+                "pkg:<name> in the template's media reference or custom view assets.",
             )
         changed_locally = ledger.observed_revision not in {None, head.deliverable_id}
         if changed_locally:
@@ -1547,7 +1775,8 @@ class Planner:
             spec.meta.value_column,
             keys={spec.version.key, *(item.digest_row for item in spec.maintain)},
         )
-        if read.values.get(spec.version.key) != spec.version.value:
+        found = read.values.get(spec.version.key)
+        if found != spec.version.value and (adopting or found not in spec.version.upgrade_from):
             raise PackageError(
                 422,
                 "adopt_invalid" if adopting else "resource_invalid",
@@ -1603,8 +1832,69 @@ class Planner:
         self._set_res(key, lineage)
         self.documents.add(lineage)
         values = await self._check_version(spec, lineage, adopting=False)
-        stale = [step for step in maintain if values.get(step["digest_row"]) != step["digest"]]
+        upgrading = values.get(spec.version.key) != spec.version.value
+        # An upgrade reruns every step in order: the migration changes tables the
+        # other steps' views read. Otherwise every step from the first changed one
+        # reruns: a later step's views read what the earlier steps define, and a view
+        # left bound to an object an earlier step replaced fails when it is read.
+        first = next(
+            (
+                index
+                for index, step in enumerate(maintain)
+                if upgrading or values.get(step["digest_row"]) != step["digest"]
+            ),
+            len(maintain),
+        )
+        stale = maintain[first:]
+        if upgrading and not stale:
+            raise PackageError(
+                422,
+                "resource_invalid",
+                spec.version.message,
+                details={"found": values.get(spec.version.key)},
+            )
         action = "update" if stale else ("noop" if ledger is not None else "adopt")
+        statements, params = maintain_batch(
+            spec.alias,
+            spec.meta.model_dump(),
+            stale,
+            (spec.version.key, spec.version.value) if upgrading else None,
+        )
+        refused = None
+        if stale:
+            # Apply runs these steps under the data's own checks; try them now on a
+            # throwaway copy so the review shows which rows would stop the update.
+            refused = await self.reader.rehearse({spec.alias: lineage}, statements, params)
+            if refused is not None:
+                self.refused_data.add(lineage)
+                self.warnings.append(
+                    f"{spec.title}: {refused} Applying will fail until it is fixed."
+                )
+        if refused is None:
+            self.data_copies[lineage] = (spec.alias, statements if stale else [], params)
+            for work in spec.rehearse:
+                sql = self.evaluate(work.sql, context, f"{key}.rehearse.{work.name}")
+                self.rehearsals.append(
+                    _Rehearsal(
+                        title=f"{spec.title}: {work.title}",
+                        alias=spec.alias,
+                        lineage=lineage,
+                        maintain=statements,
+                        # Statements, or lists of them (one per asset), in order.
+                        work=[
+                            statement
+                            for part in (sql if isinstance(sql, list) else [sql])
+                            for statement in (part if isinstance(part, list) else [part])
+                        ],
+                        params={
+                            **params,
+                            **self.evaluate(work.params, context, f"{key}.rehearse.{work.name}"),
+                        },
+                        agent_id=self.evaluate(
+                            work.agent, context, f"{key}.rehearse.{work.name}.agent"
+                        ),
+                    )
+                )
         return {
             "resource_key": key,
             "kind": "duckdb_artifact",
@@ -1622,14 +1912,29 @@ class Planner:
                 "version_key": spec.version.key,
                 "meta": spec.meta.model_dump(),
                 "maintain": stale,
+                **({"upgrade_to": spec.version.value} if upgrading else {}),
             },
             "diff": [
-                {
-                    "path": f"/maintain/{step['name']}",
-                    "from": values.get(step["digest_row"]),
-                    "to": step["digest"],
-                }
-                for step in stale
+                *(
+                    [
+                        {
+                            "path": "/version",
+                            "from": values.get(spec.version.key),
+                            "to": spec.version.value,
+                        }
+                    ]
+                    if upgrading
+                    else []
+                ),
+                *(
+                    {
+                        "path": f"/maintain/{step['name']}",
+                        "from": values.get(step["digest_row"]),
+                        "to": step["digest"],
+                    }
+                    for step in stale
+                    if upgrading or values.get(step["digest_row"]) != step["digest"]
+                ),
             ],
             "expect": {
                 "version": values.get(spec.version.key),
@@ -1871,6 +2176,16 @@ class Planner:
         if self.context.published:
             self.named_workflows[key] = {str(desired["workflow_id"])}
         row = await self._live_schedule(spec, key, desired)
+        if spec.agent_profile_id is not None:
+            desired["agent_profile_id"] = value("agent_profile_id") or None
+        else:
+            # The package has no opinion: a profile set on the live schedule stays while
+            # its agent does.
+            desired["agent_profile_id"] = (
+                row.agent_profile_id
+                if row is not None and row.agent_id == desired["agent_id"]
+                else None
+            )
         recorded = self.context.ledger.get(key)
         if (
             row is not None
@@ -1892,6 +2207,10 @@ class Planner:
         timing = describe_cron(desired["cron_expr"])
         if timing == desired["cron_expr"]:
             timing = "At the times set in the schedule"
+        if desired["enabled"]:
+            self.scheduled_runs.setdefault(str(desired["workflow_id"]), []).append(
+                f"{timing[:1].lower()}{timing[1:]} ({desired['timezone']}) as {agent_name or agent_id}"
+            )
         summary = (
             f"{timing} ({desired['timezone']}), "
             f"as {agent_name or agent_id}."
@@ -2157,7 +2476,7 @@ class Planner:
                         block.pop("row_actions", None)
                         # Without the actions an item list reads, nothing in it runs.
                         if isinstance(block.get("item"), dict):
-                            for gesture in (*ITEM_SLOTS, "capture"):
+                            for gesture in (*ITEM_SLOTS, "order", "bulk", "capture"):
                                 block["item"].pop(gesture, None)
                     if at is not None:
                         if type(at) is not int or not 0 <= at < len(written):
@@ -2171,6 +2490,44 @@ class Planner:
                         target["blocks"].insert(position, block)
                         position += 1
             source.setdefault("connections", {})[alias] = canonical_hash([lineage, blocks, actions])
+
+    async def _require_readable_sources(self, spec: RichDocumentSpec, agent: str | None) -> None:
+        """Refuse a document whose agent cannot read an app it connects to.
+
+        Connecting grants nothing, so writing the document would fail after the rest
+        of the setup was made. That holds for a document an earlier apply left pending
+        too: its retry would fail the same way.
+        """
+        from cognis.core.packages.manifest import bundled_packages
+
+        errors = []
+        for alias, lineage in self.connections.get(spec.key, {}).items():
+            if not lineage or await self.reader.agent_reads(lineage, agent):
+                continue
+            link = spec.optional_sources[alias]
+            app = bundled_packages()[link.package].manifest.name
+            choose = (
+                f"choose an agent that {app} already uses, "
+                if self.context.configuration is None
+                else ""
+            )
+            errors.append(
+                {
+                    "path": f"/{link.enabled_by}",
+                    "message": (
+                        f"{self.agent_names.get(agent or '') or 'The chosen agent'} cannot read your "
+                        f"{app} data. Add this agent in the {app} setup, {choose}"
+                        "or turn this option off."
+                    ),
+                }
+            )
+        if errors:
+            raise PackageError(
+                422,
+                "invalid_config",
+                " ".join(error["message"] for error in errors),
+                details={"errors": errors},
+            )
 
     def render_document(
         self, spec: RichDocumentSpec, context: dict[str, Any]
@@ -2362,6 +2719,7 @@ class Planner:
         if spec.optional_sources:
             await self._connect_sources(spec, context, document, source, language)
         self._require_flagged(bool(document.get("actions")), key)
+        self._refuse_chat_revisions(document)
         content_digest = canonical_hash(source)
         agent = self.evaluate(spec.execution_agent, context, f"{key}.execution_agent")
         ledger = self.context.ledger.get(key)
@@ -2384,6 +2742,7 @@ class Planner:
             stand_in = self._new(key, "dlv_")
             self.rich_documents.add(stand_in)
             self._set_res(key, stand_in)
+            await self._require_readable_sources(spec, agent)
             return {
                 "resource_key": key,
                 "kind": "rich_document",
@@ -2474,6 +2833,7 @@ class Planner:
                 "summary": "Keep this document because it was edited outside the app.",
                 "payload": base,
             }
+        await self._require_readable_sources(spec, head.owner_agent_id)
         return {
             **common,
             "title": title,

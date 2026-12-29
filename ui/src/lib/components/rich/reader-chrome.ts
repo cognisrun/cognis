@@ -10,13 +10,15 @@
  *
  * Readers can overlap (a fullscreen view over a standalone page, a revision swap that mounts the new reader before
  * the old one is gone), so they share one stack: only the newest reader paints, and the app's own values are
- * captured once, when the first reader adopts, and restored exactly when the last one releases.
+ * captured once, when the first reader adopts, and restored exactly when the last one releases. The status bar's
+ * own colour (`theme-color` and the fixed strip iOS samples) belongs to theme/status-bar.ts: each reader holds a
+ * claim there for as long as it is open, so releasing it gives the theme's colour back.
  */
-type Reader = { surface: HTMLElement; paint: () => void };
+import { claimStatusBar, setStatusBarDefault } from '$lib/theme/status-bar';
+
+type Reader = { surface: HTMLElement; paint: () => void; statusBar: ReturnType<typeof claimStatusBar> };
 type Saved = {
-  chrome: [string, string]; bottom: [string, string]; scheme: [string, string];
-  meta: HTMLMetaElement; created: boolean; content: string | null; appearance: string;
-  strip: HTMLElement;
+  chrome: [string, string]; bottom: [string, string]; scheme: [string, string]; appearance: string;
 };
 
 const readers: Reader[] = [];
@@ -45,40 +47,17 @@ function toHex(color: string): string {
 /** What the app's appearance is: its resolved light/dark mode and its theme family (both change the chrome colours). */
 const appearanceOf = (html: HTMLElement) => `${html.dataset.resolvedTheme ?? ''}|${html.dataset.themeFamily ?? ''}`;
 
-/**
- * iOS 26 and later colour a Home Screen app's status bar from the page, not from `theme-color` changes made after
- * launch: WebKit takes the background-color of a fixed, nearly full-width element more than 10px tall that is
- * topmost at the top edge (LocalFrameView::fixedContainerEdges; WebKit bug 325807). The band and its compact row
- * paint gradients, which that sampling cannot read, so the reader keeps this strip there instead: it carries the top
- * colour as its background-color but clips its background to its (absent) text, so it paints nothing and leaves
- * every pixel and tap to the page.
- */
-function statusBarStrip(): HTMLElement {
-  const strip = document.createElement('div');
-  strip.setAttribute('aria-hidden', 'true');
-  strip.dataset.statusBarColour = '';
-  strip.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:16px;z-index:2147483647;pointer-events:none;'
-    + '-webkit-background-clip:text;background-clip:text;color:transparent';
-  document.body.append(strip);
-  return strip;
-}
-
 function remember(): Saved {
   const html = document.documentElement;
-  const existing = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  const meta = existing ?? Object.assign(document.createElement('meta'), { name: 'theme-color' });
-  if (!existing) document.head.append(meta);
   const pair = (name: string): [string, string] => [html.style.getPropertyValue(name), html.style.getPropertyPriority(name)];
   return {
     chrome: pair('--app-chrome-bg'), bottom: pair('--app-bottom-chrome-bg'), scheme: pair('color-scheme'),
-    meta, created: !existing, content: existing ? existing.getAttribute('content') : null, appearance: appearanceOf(html),
-    strip: statusBarStrip(),
+    appearance: appearanceOf(html),
   };
 }
 
 function restore(state: Saved) {
   const html = document.documentElement;
-  state.strip.remove();
   html.style.removeProperty('--app-top-chrome-bg');
   for (const [name, [value, priority]] of [['--app-chrome-bg', state.chrome], ['--app-bottom-chrome-bg', state.bottom]] as const) {
     if (value) html.style.setProperty(name, value, priority); else html.style.removeProperty(name);
@@ -88,18 +67,14 @@ function restore(state: Saved) {
     // did): what the app projected meanwhile was painted over, so the saved values are stale; derive them again
     // from the app's own tokens.
     if (html.dataset.resolvedTheme) html.style.colorScheme = html.dataset.resolvedTheme;
-    const chrome = getComputedStyle(html).getPropertyValue('--app-chrome-bg').trim();
-    if (chrome) state.meta.setAttribute('content', chrome);
-    return;
-  }
-  if (state.scheme[0]) html.style.setProperty('color-scheme', state.scheme[0], state.scheme[1]);
+  } else if (state.scheme[0]) html.style.setProperty('color-scheme', state.scheme[0], state.scheme[1]);
   else html.style.removeProperty('color-scheme');
-  if (state.created) state.meta.remove();
-  else if (state.content === null) state.meta.removeAttribute('content');
-  else state.meta.setAttribute('content', state.content);
+  // The theme projected meanwhile read the reader's own colours; the app's value is what is left once they are gone.
+  const chrome = getComputedStyle(html).getPropertyValue('--app-chrome-bg').trim();
+  if (chrome) setStatusBarDefault(chrome);
 }
 
-function paintOf(surface: HTMLElement): () => void {
+function paintOf(surface: HTMLElement, statusBar: Reader['statusBar']): () => void {
   return () => {
     const probe = document.createElement('div');
     probe.style.cssText = 'position:absolute;width:0;height:0;visibility:hidden;pointer-events:none';
@@ -123,8 +98,7 @@ function paintOf(surface: HTMLElement): () => void {
     html.style.setProperty('--app-bottom-chrome-bg', toRgb(page));
     const scheme = getComputedStyle(surface).colorScheme;
     if (scheme === 'light' || scheme === 'dark') html.style.colorScheme = scheme;
-    saved?.meta.setAttribute('content', toHex(top));
-    saved?.strip.style.setProperty('background-color', toHex(top));
+    statusBar.set(toHex(top));
     // The desktop app's title bar takes an app band's top colour (native/runtime.ts); other readers keep the app's.
     if (band) html.style.setProperty('--app-top-chrome-bg', toHex(top));
     else html.style.removeProperty('--app-top-chrome-bg');
@@ -133,7 +107,8 @@ function paintOf(surface: HTMLElement): () => void {
 
 export function adoptReaderChrome(surface: HTMLElement): () => void {
   saved ??= remember();
-  const reader: Reader = { surface, paint: paintOf(surface) };
+  const statusBar = claimStatusBar();
+  const reader: Reader = { surface, paint: paintOf(surface, statusBar), statusBar };
   // The reader owns the status bar: its header wash stays on the screen's top edge (rich-accent.css).
   surface.setAttribute('data-reader-chrome', '');
   readers.push(reader);
@@ -168,6 +143,7 @@ export function adoptReaderChrome(surface: HTMLElement): () => void {
     sizes.disconnect();
     root.disconnect();
     surface.removeAttribute('data-reader-chrome');
+    reader.statusBar.release();
     const at = readers.indexOf(reader);
     if (at >= 0) readers.splice(at, 1);
     const next = readers.at(-1);

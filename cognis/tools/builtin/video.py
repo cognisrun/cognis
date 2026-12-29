@@ -69,7 +69,8 @@ _TOOLS: dict[str, tuple[type[VideoContract], str]] = {
         VideoCreateArguments,
         "Generate video using a provider model. Set request.operation=generate. "
         "Use dry_run to validate inputs and cost. Reuse the same idempotency_key for a retry. "
-        "Returns a durable job; use video_job_get to retrieve its output artifact IDs. "
+        "Returns a durable job. The conversation is resumed with its output artifact IDs when "
+        "the job ends, so end the turn instead of polling video_job_get. "
         "Spending limits are optional; provider charges apply. An explicit max_cost_usd "
         "requires a configured model estimate. No FFmpeg or local processing.",
     ),

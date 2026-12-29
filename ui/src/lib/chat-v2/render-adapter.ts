@@ -37,7 +37,15 @@ import type {
   ToolCallTimelineItem as ChatV2ToolCallTimelineItem
 } from './types';
 
-export type RenderMarkdownContent = (content: string, key: string, streaming: boolean) => string;
+/**
+ * Renders a body to HTML. A body that is still streaming may come back as its blocks (finished blocks, then the
+ * unfinished tail), so the view can keep the DOM of finished blocks while the tail grows.
+ */
+export type RenderMarkdownContent = (content: string, key: string, streaming: boolean) => string | readonly string[];
+
+function joinedHtml(rendered: string | readonly string[]): string {
+  return typeof rendered === 'string' ? rendered : rendered.join('');
+}
 
 // Kinds that produce a visible timeline row. Anything else (e.g. todo_state,
 // or an unknown future kind) renders nothing and must be excluded BEFORE
@@ -214,6 +222,7 @@ function toRenderAssistantDeliverable(
     format: item.format,
     title: item.title ?? undefined,
     content: item.content ?? undefined,
+    renderMetadata: item.render_metadata ?? null,
   };
 }
 
@@ -227,13 +236,15 @@ function toRenderMessage(
   // Partial describes incomplete content, not an actively emitting text stream.
   const streaming = item.stable === false && item.status === 'running' && item.text_streaming !== false;
   const previewing = item.stable === false && (item.status === 'running' || item.partial === true);
+  const rendered = renderMarkdownContent(item.content, `message:${item.id}`, previewing);
   return {
     id: item.id,
     kind: 'message',
     sessionId: firstSessionId(item),
     role: item.role,
     content: item.content,
-    html: renderMarkdownContent(item.content, `message:${item.id}`, previewing),
+    html: joinedHtml(rendered),
+    htmlBlocks: typeof rendered === 'string' ? undefined : rendered,
     seq: firstSeq(item),
     timestamp: item.created_at ?? item.updated_at ?? null,
     turnId: item.turn_id ?? null,
@@ -308,7 +319,7 @@ function toRenderThinking(
       block_id: block.id,
       title: block.title ?? 'Thinking',
       content,
-      html: renderMarkdownContent(content, `thinking:${item.id}:${block.id}`, blockStatus === 'running'),
+      html: joinedHtml(renderMarkdownContent(content, `thinking:${item.id}:${block.id}`, blockStatus === 'running')),
       source: 'summary',
       complete: blockStatus !== 'running',
       startedAt: block.started_at ?? null,

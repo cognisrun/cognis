@@ -82,6 +82,38 @@ def test_gpt_63_astra_discovery_metadata_uses_direct_api_policy():
     assert metadata["provider_metadata"]["field_sources"]["supports_audio_input"] == "model_policy"
 
 
+def test_gpt_62_cyber_uses_documented_direct_api_metadata():
+    metadata = resolve_model_metadata("gpt-6.2-cyber", preset="openai")
+
+    assert metadata["context_window"] == 1_050_000
+    assert metadata["max_input_tokens"] == 922_000
+    assert metadata["max_output_tokens"] == 128_000
+    assert metadata["input_cost_per_mtok"] == 40
+    assert metadata["cache_read_cost_per_mtok"] == 2
+    assert metadata["cache_write_cost_per_mtok"] is None
+    assert metadata["output_cost_per_mtok"] == 200
+    assert metadata["supports_prompt_caching"] is True
+    assert metadata["supports_vision"] is False
+    assert metadata["supports_pdf_input"] is False
+    assert metadata["supports_file_input"] is False
+    assert metadata["supports_reasoning"] is True
+    assert metadata["reasoning_efforts"] == []
+    assert metadata["supports_responses_api"] is True
+    assert metadata["supports_tools"] is False
+    assert metadata["supports_tool_search"] is False
+    assert metadata["supports_openai_apply_patch"] is False
+    assert metadata["supports_streaming"] is False
+    assert metadata["supports_structured_output"] is True
+    assert metadata["provider_metadata"]["field_sources"]["pricing"] == "catalog:openai"
+    assert metadata["provider_metadata"]["field_sources"]["input_cost_per_mtok"] == "catalog:openai"
+    assert metadata["pricing"]["input_cost_per_token_above_272k_tokens"] == 0.00008
+    assert metadata["pricing"]["output_cost_per_token_above_272k_tokens"] == 0.0003
+    assert metadata["pricing"]["input_cost_per_token_cache_write_30m"] == 0.00005
+    assert metadata["pricing"]["input_cost_per_token_cache_write_12h"] == 0.0001
+    assert metadata["pricing"]["input_cost_per_token_cache_write_30m_above_272k_tokens"] == 0.0001
+    assert metadata["pricing"]["input_cost_per_token_cache_write_12h_above_272k_tokens"] == 0.0002
+
+
 @pytest.mark.parametrize(
     ("preset", "url", "explicit", "expected"),
     [

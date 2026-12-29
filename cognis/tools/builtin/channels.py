@@ -23,6 +23,7 @@ from cognis.channels.recipients import REVOKED_ACCESS_MESSAGE, RecipientResoluti
 from cognis.channels.route_admission import (
     active_managed_binding_id,
     lock_channel_route,
+    route_exclusive_channel,
 )
 from cognis.channels.target_refs import ChannelTargetRef, ChannelTargetRefCodec
 from cognis.core.artifact_inputs import (
@@ -107,7 +108,12 @@ SEARCH_CHANNEL_TARGETS_TOOL = _tool(
         "Search direct chats and groups already observed or successfully contacted by Cognis. "
         "On a built-in app account, an exact active Cognis user email is also supported. "
         "Broad provider directory discovery is not available. Use read_channel_messages on a "
-        "returned target_ref for the observed external transcript."
+        "returned target_ref for the observed external transcript. "
+        "Each target lists active_managed_conversations. On external channels "
+        "(managed_route_exclusive=true) at most one exists and it is also returned as "
+        "active_managed_conversation, which blocks new one-shot sends and channels. "
+        "Built-in app channels are separate topic chats: several may be active, none blocks "
+        "another channel or a one-shot send, and active_managed_conversation is null."
     ),
     {
         "query": {
@@ -134,7 +140,9 @@ SEND_CHANNEL_MESSAGE_TOOL = _tool(
         "uses the recipient's main chat when the agent is available, otherwise a recipient-visible "
         "contact chat with the sender agent's avatar and no reply route. Neither grants agent access. "
         "Delivery readback reports the actual destination mode after publication. "
-        "An active managed conversation on the same route blocks a new one-shot send. "
+        "On external channels an active managed conversation on the same route blocks a new "
+        "one-shot send; built-in app managed conversations are separate topic chats and never "
+        "block it. "
         "Prefer agent_conversation_create_channel when feedback is useful. "
         "External providers use the shared channel account identity, not the initiating agent identity. "
         "artifact_ids accepts your own art_/att_/doc_/img_ artifacts and dlv_ deliverables and "
@@ -358,7 +366,7 @@ def build_channel_tool_handlers(
                     user_email=user_email,
                     expected_kind="target",
                 )
-                managed = (
+                managed_rows = (
                     await session.execute(
                         select(ManagedChannelBinding, ManagedConversationLink)
                         .join(
@@ -372,10 +380,37 @@ def build_channel_tool_handlers(
                             ManagedChannelBinding.thread_key == (decoded.thread_id or ""),
                             ManagedChannelBinding.active_route_key.is_not(None),
                         )
-                        .order_by(ManagedChannelBinding.updated_at.desc())
-                        .limit(1)
+                        .order_by(
+                            ManagedChannelBinding.updated_at.desc(),
+                            ManagedChannelBinding.binding_id.asc(),
+                        )
                     )
-                ).one_or_none()
+                ).all()
+                active_managed = []
+                for binding_row, link_row in managed_rows:
+                    now = datetime.now(UTC)
+                    active_managed.append(
+                        {
+                            "conversation_id": link_row.target_conversation_id,
+                            "title": link_row.title,
+                            "status": binding_row.state,
+                            "owner_epoch": link_row.owner_epoch,
+                            "expires_at": _as_utc(binding_row.expires_at).isoformat(),
+                            "outcome_uncertain": await managed_delivery_outcome_uncertain(
+                                session, binding_row
+                            ),
+                            "recovery_eligible": (
+                                binding_row.state == "delivery_failed"
+                                and _as_utc(binding_row.expires_at) <= now
+                                and not (
+                                    binding_row.delivery_lease_token
+                                    and binding_row.delivery_lease_expires_at
+                                    and _as_utc(binding_row.delivery_lease_expires_at) > now
+                                )
+                            ),
+                            "recovery_action": "agent_conversation_recover_channel",
+                        }
+                    )
                 latest = (
                     await session.execute(
                         select(ChannelDeliveryOutboxRow)
@@ -411,30 +446,14 @@ def build_channel_tool_handlers(
                 result["latest_owned_conversation_id"] = (
                     ordinary.conversation_id if ordinary is not None else None
                 )
+                route_exclusive = route_exclusive_channel(decoded.channel_type)
+                # The route-occupying conversation of an external transport. App
+                # channels run as separate topics, so none of them occupies the route.
                 result["active_managed_conversation"] = (
-                    {
-                        "conversation_id": managed[1].target_conversation_id,
-                        "status": managed[0].state,
-                        "owner_epoch": managed[1].owner_epoch,
-                        "expires_at": _as_utc(managed[0].expires_at).isoformat(),
-                        "outcome_uncertain": await managed_delivery_outcome_uncertain(
-                            session, managed[0]
-                        ),
-                        "recovery_eligible": (
-                            managed[0].state == "delivery_failed"
-                            and _as_utc(managed[0].expires_at) <= datetime.now(UTC)
-                            and not (
-                                managed[0].delivery_lease_token
-                                and managed[0].delivery_lease_expires_at
-                                and _as_utc(managed[0].delivery_lease_expires_at)
-                                > datetime.now(UTC)
-                            )
-                        ),
-                        "recovery_action": "agent_conversation_recover_channel",
-                    }
-                    if managed is not None
-                    else None
+                    active_managed[0] if route_exclusive and active_managed else None
                 )
+                result["active_managed_conversations"] = active_managed
+                result["managed_route_exclusive"] = route_exclusive
                 result["latest_one_shot_delivery"] = (
                     await _delivery_response(session, latest) if latest is not None else None
                 )
@@ -768,6 +787,12 @@ def build_channel_tool_handlers(
                 expected_kind="target",
             )
         assert target.chat_id is not None
+        topic_binding_id = None
+        if managed_channel_caller and not route_exclusive_channel(target.channel_type):
+            assert caller is not None
+            topic_binding_id = str((caller.context_data or {}).get("managed_binding_id") or "")
+            if not topic_binding_id:
+                raise ValueError("Channel transcript is not available for this conversation")
         since = _parse_datetime(arguments.get("since"))
         until = _parse_datetime(arguments.get("until"))
         if since and until and since > until:
@@ -781,6 +806,7 @@ def build_channel_tool_handlers(
                     "account": target.account_id,
                     "chat": target.chat_id,
                     "thread": target.thread_id or "",
+                    **({"topic": topic_binding_id} if topic_binding_id else {}),
                     "since": since.isoformat() if since else None,
                     "until": until.isoformat() if until else None,
                     "direction": direction,
@@ -814,6 +840,7 @@ def build_channel_tool_handlers(
                 status_filter=status_filter,
                 anchor=anchor,
                 limit=limit,
+                topic_binding_id=topic_binding_id,
             )
         messages.sort(key=lambda item: (item["timestamp"], item["message_ref"]))
         page, anchor_used = _channel_message_window(messages, anchor, limit)
@@ -1318,7 +1345,13 @@ async def _query_channel_message_candidates(
     status_filter: object,
     anchor: object,
     limit: int,
+    topic_binding_id: str | None = None,
 ) -> list[dict[str, Any]]:
+    """Read the observed transcript of a route.
+
+    ``topic_binding_id`` narrows it to one Cognis app topic: its participant
+    replies and its own deliveries, never other topics or one-shot messages.
+    """
     raw_anchor = anchor if isinstance(anchor, dict) else {"kind": "latest"}
     kind = str(raw_anchor.get("kind") or "latest")
     anchor_ref = str(raw_anchor.get("message_ref") or "")
@@ -1345,6 +1378,10 @@ async def _query_channel_message_candidates(
                 ChannelInboundLedgerRow.retain_until > datetime.now(UTC),
             ),
         )
+        if topic_binding_id is not None:
+            inbound_stmt = inbound_stmt.where(
+                ChannelInboundLedgerRow.binding_id == topic_binding_id
+            )
         if since is not None:
             inbound_stmt = inbound_stmt.where(ChannelInboundLedgerRow.occurred_at >= since)
         if until is not None:
@@ -1389,6 +1426,10 @@ async def _query_channel_message_candidates(
                     ),
                 )
             )
+            if topic_binding_id is not None:
+                receipt_stmt = receipt_stmt.where(
+                    ChannelDeliveryOutboxRow.managed_binding_id == topic_binding_id
+                )
             if since is not None:
                 receipt_stmt = receipt_stmt.where(ChannelDeliveryReceiptRow.sent_at >= since)
             if until is not None:
@@ -1427,6 +1468,10 @@ async def _query_channel_message_candidates(
                 ),
             )
             outbox_stmt = outbox_stmt.where(ChannelDeliveryOutboxRow.status == str(status_filter))
+            if topic_binding_id is not None:
+                outbox_stmt = outbox_stmt.where(
+                    ChannelDeliveryOutboxRow.managed_binding_id == topic_binding_id
+                )
             if since is not None:
                 outbox_stmt = outbox_stmt.where(timestamp_column >= since)
             if until is not None:

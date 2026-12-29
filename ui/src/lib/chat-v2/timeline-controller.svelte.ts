@@ -5,7 +5,7 @@ import { documentCoordination } from '$lib/document-coordination';
 import { chatV2Api, type ChatV2ApiClient } from './api';
 import { ChatV2Store } from './store.svelte';
 import { isAcceptedUserInput, isConfirmedUserEcho, type ChatV2ClientState } from './sync-engine';
-import type { ChatRealtimeFrame, ChatSnapshot, MessageTimelineItem, QueueMessage, TimelineBackfillResponse, TimelineScope } from './types';
+import type { ChatRealtimeFrame, ChatSnapshot, MessageTimelineItem, QueueMessage, SideThreadDeltaMessage, SideThreadUpdatedMessage, TimelineBackfillResponse, TimelineScope } from './types';
 import type { CognisWebSocketEvent, WebSocketScopeInvalidatedEvent } from '$lib/types/api';
 import { invalidatesTimeline } from './invalidation';
 import { unconfirmedCompactionIds } from './compaction-scope';
@@ -122,6 +122,7 @@ export class TimelineController {
   private references = 0;
   private hydration: Promise<void> | null = null;
   private persistedRevision = -1;
+  private persistWrite: Promise<boolean> | null = null;
   private revalidateHistoryStart = false;
   private lineageGeneration = 0;
   private admissionChecks = new Map<string, string>();
@@ -134,13 +135,19 @@ export class TimelineController {
   private flight: Flight<ChatSnapshot | null> | null = null;
   private backfills = new Map<string, Flight<TimelineBackfillResponse | null>>();
   private live: LiveState | null = null;
+  /** A side thread's session has no live frames: its answer streams as deltas (highest seq seen, seq of the shown row). */
+  private streamSeq = 0;
 
   constructor(readonly scope: TimelineScope, readonly owner: string | null, private readonly api: TimelineApi) {
     let store!: ChatV2Store;
     // Derived projections must outlive the component that first opens a scope.
     this.disposeProjection = $effect.root(() => { store = new ChatV2Store(); });
     this.store = store;
-    this.stopCoordination = documentCoordination().onInvalidated(() => this.invalidate());
+    // Lost local storage (a resumed iOS app) keeps the shown timeline: its leases end, so no request goes out,
+    // and the same account verified again continues it. Another account, server or login discards it.
+    this.stopCoordination = documentCoordination().onInvalidated((reason) => {
+      if (reason === 'changed') this.invalidate();
+    });
   }
 
   get retained(): boolean { return this.references > 0 || this.flight !== null || this.backfills.size > 0; }
@@ -344,6 +351,11 @@ export class TimelineController {
   private receive(live: LiveState, event: CognisWebSocketEvent | ChatRealtimeFrame): void {
     if (this.live !== live || !this.current) return;
     const scope = this.scope;
+    // A side thread is the child session its id names; the parent conversation's id rides on its events.
+    if (event.type === 'side_thread_delta' || event.type === 'side_thread_updated') {
+      if (scope.kind === 'session' && scope.session_id) this.receiveSideThread(live, event, scope.session_id);
+      return;
+    }
     if ('conversation_id' in event && event.conversation_id && event.conversation_id !== scope.conversation_id) return;
     if (event.type === 'chat_v2_frame') {
       if ((event.scope?.key ?? scope.key) !== scope.key) return;
@@ -403,16 +415,50 @@ export class TimelineController {
     }
   }
 
+  private receiveSideThread(live: LiveState, event: SideThreadDeltaMessage | SideThreadUpdatedMessage, threadId: string): void {
+    if (event.type === 'side_thread_delta') {
+      if (event.thread_id !== threadId || event.seq <= this.streamSeq) return;
+      this.streamSeq = event.seq;
+      const now = new Date().toISOString();
+      this.store.setStreamingRow({
+        id: `side-thread-stream:${event.turn_id}:${event.cycle}`, kind: 'message', role: 'assistant',
+        sort_key: '\uffff', source_refs: [], created_at: now, updated_at: now, stable: false, status: 'running',
+        content: event.text, message_id: `side-thread-stream:${event.turn_id}`, turn_id: event.turn_id,
+        turn_cycle_index: event.cycle, attachments: [], partial: true, text_streaming: true,
+      });
+      return;
+    }
+    if (event.thread?.thread_id !== threadId) return;
+    // Each update follows the saved segment of everything streamed so far. Re-read even when a load is
+    // already running (it may predate the save); the store hides the streamed row once the saved message
+    // of the same turn and cycle is in the transcript, so a failed or stale read never drops the text.
+    void this.liveLoad(true);
+  }
+
   persist(): Promise<boolean> | undefined {
     if (!this.current || !this.owner || !usable(this.store.snapshot, this.scope)) return;
     const revision = this.store.refreshWatermark().mutationRevision;
     if (revision === this.persistedRevision) return;
     this.persistedRevision = revision;
     const value = { state: this.store.serializeState({ settleRuntimeOverlay: true }) };
-    return offlineCache.put('timeline', this.scope.key, value, this.owner).then(saved => {
+    const write: Promise<boolean> = offlineCache.put('timeline', this.scope.key, value, this.owner).then(saved => {
       if (!saved && this.persistedRevision === revision) this.persistedRevision = -1;
+      if (this.persistWrite === write) this.persistWrite = null;
       return saved;
     });
+    this.persistWrite = write;
+    return write;
+  }
+
+  /** Whether everything this controller shows is in the device cache, so it can be dropped and restored from there. */
+  async savedForRelease(): Promise<boolean> {
+    if (!this.current) return true;
+    if (!this.owner || !usable(this.store.snapshot, this.scope)) return false;
+    const write = this.persist() ?? this.persistWrite;
+    if (write) return write;
+    // An earlier write is no proof: the device cache evicts rows of timelines that stay open. A missing row is not
+    // written again (another tab may save a newer one meanwhile); the timeline then stays in memory.
+    return (await offlineCache.get('timeline', this.scope.key, this.owner)) !== null;
   }
 
   /** Resolve HTTP acceptance separately from execution, including after a
@@ -780,6 +826,28 @@ export function clearTimelineMemory(): void {
   registry.clear();
 }
 offlineCache.onOwnerChange(clearTimelineMemory);
+
+/**
+ * Drops the timelines no view holds after saving them to the device cache, which repaints them when they open again.
+ * A page in the background is what iOS discards first when it needs memory, largest first.
+ */
+export async function releaseIdleTimelines(): Promise<void> {
+  await Promise.all([...registry].map(async ([key, controller]) => {
+    if (controller.retained || !(await controller.savedForRelease())) return;
+    // Only a still-hidden page drops it, and only if no view took it while the device cache was written.
+    if (document.visibilityState !== 'hidden' || controller.retained || registry.get(key) !== controller) return;
+    controller.invalidate();
+    registry.delete(key);
+  }));
+}
+if (typeof document !== 'undefined') {
+  // After the windows that park while hidden have released their timelines (their unmount runs in a later task).
+  const releaseLater = () => {
+    setTimeout(() => { if (document.visibilityState === 'hidden') void releaseIdleTimelines(); }, 0);
+  };
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') releaseLater(); });
+  globalThis.addEventListener('pagehide', releaseLater);
+}
 
 export class TimelineProviderConflictError extends Error {
   constructor() {

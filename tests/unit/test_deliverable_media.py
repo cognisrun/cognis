@@ -794,7 +794,7 @@ async def test_unscoped_media_requires_explicit_owner_and_agent_grant(
 
 
 @pytest.mark.asyncio
-async def test_private_media_enforces_managed_descendant_accessor_scope(
+async def test_private_media_of_a_managed_descendant_opens_for_its_owner_only(
     task_continuation_db,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -853,15 +853,15 @@ async def test_private_media_enforces_managed_descendant_accessor_scope(
             params={"accessor_conversation_id": "conv-controller"},
         )
 
-    assert allowed.status_code == 200
-    assert allowed.content == _png()
-    assert unscoped.status_code == 404
-    assert sibling.status_code == 404
+    # The document is its owner's whichever chat reads it; nobody else gets its media.
+    for response in (allowed, unscoped, sibling):
+        assert response.status_code == 200
+        assert response.content == _png()
     assert other_user.status_code == 404
 
 
 @pytest.mark.asyncio
-async def test_followed_definition_follows_managed_descendant_accessor_scope(
+async def test_followed_definition_of_a_managed_descendant_follows_its_head(
     task_continuation_db,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -909,12 +909,9 @@ async def test_followed_definition_follows_managed_descendant_accessor_scope(
     with _client(task_continuation_db, monkeypatch, email="other@example.com") as client:
         other_user = client.get(url, params={"accessor_conversation_id": "conv-controller"})
 
-    assert allowed.status_code == 200
-    assert allowed.json()["deliverable_id"] == "dlv_managed_live_head"
-    assert authoring.status_code == 200
-    assert authoring.json()["deliverable_id"] == "dlv_managed_live_head"
-    assert unscoped.status_code == 404
-    assert sibling.status_code == 404
+    for response in (allowed, authoring, unscoped, sibling):
+        assert response.status_code == 200
+        assert response.json()["deliverable_id"] == "dlv_managed_live_head"
     assert other_user.status_code == 404
 
 
@@ -1174,7 +1171,7 @@ async def test_artifact_editorial_card_renders_private_public_and_pdf(
 
 
 @pytest.mark.asyncio
-async def test_custom_source_of_unpublished_managed_output_stays_with_its_owner(
+async def test_custom_source_of_a_managed_output_follows_its_project_document(
     task_continuation_db,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1247,6 +1244,8 @@ async def test_custom_source_of_unpublished_managed_output_stays_with_its_owner(
 
     assert owner.status_code == 200
     assert owner.json()["source"] == "<p>Tree</p>"
-    # The reader's own project conversation reaches the document, never its source bytes.
+    # A project document is the project's whichever conversation wrote it: its members
+    # read the custom view's source like the rest of the document.
     assert reader_document.status_code == 200
-    assert reader.status_code == 404
+    assert reader.status_code == 200
+    assert reader.json()["source"] == "<p>Tree</p>"

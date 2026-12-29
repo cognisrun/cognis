@@ -5,7 +5,9 @@ const mocks = vi.hoisted(() => ({
   vapid: vi.fn(),
   subscribe: vi.fn(),
   unsubscribe: vi.fn(async () => undefined),
+  openTarget: vi.fn(),
 }));
+vi.mock('$lib/navigation/document-return', () => ({ openNotificationTarget: mocks.openTarget }));
 
 vi.mock('$lib/stores/auth', () => ({
   auth: { getSnapshot: () => ({ user: mocks.user }) },
@@ -24,6 +26,7 @@ import {
   disableWebPushForCurrentDevice,
   enableWebPush,
   hasEnabledWebPush,
+  showNotification,
   reconcileWebPushSubscription,
   wantsWebPush,
 } from './notifications';
@@ -166,5 +169,22 @@ describe('web push lifecycle', () => {
     browserSubscribe.mockClear();
     await expect(reconcileWebPushSubscription()).resolves.toBe(false);
     expect(browserSubscribe).not.toHaveBeenCalled();
+  });
+});
+
+describe('an in-app notification', () => {
+  it('opens its chat through the router, never by loading the document', () => {
+    const instances: Array<{ onclick: (() => void) | null; close: () => void }> = [];
+    vi.stubGlobal('Notification', class {
+      static permission = 'granted';
+      onclick: (() => void) | null = null;
+      constructor() { instances.push(this); }
+      close(): void {}
+    });
+    mocks.openTarget.mockClear();
+    showNotification('Agent', 'Hello', 'conv-1');
+    instances[0].onclick?.();
+    expect(mocks.openTarget).toHaveBeenCalledExactlyOnceWith('/chat/conv-1');
+    vi.unstubAllGlobals();
   });
 });

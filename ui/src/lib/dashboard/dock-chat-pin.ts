@@ -1,15 +1,15 @@
-/** Keep in Dock / Remove from Dock for one chat: the `conversation:<id>` dock pin, with an undo bar. */
+/** Keep in Dock / Remove from Dock for one chat: its dock pin (the agent for a main chat), with an undo bar. */
 import { asApiError } from '$lib/api/client';
 import { setDockPinned } from '$lib/stores/userPreferences';
 import { addToast, addUndoBar } from '$lib/stores/toasts';
-import { dockChatKey } from './dock';
+import { dockPinKeyOfChat, type DockPinnableChat } from './dock';
 
-export const isChatKeptInDock = (pins: readonly string[], conversationId: string): boolean =>
-  pins.includes(dockChatKey(conversationId));
+export const isChatKeptInDock = (pins: readonly string[], chat: DockPinnableChat): boolean =>
+  pins.includes(dockPinKeyOfChat(chat));
 
 /** Keeps the chat in the dock or takes it out; tells the person when the change was not saved. */
-export async function setChatKeptInDock(conversationId: string, keep: boolean, title?: string | null): Promise<boolean> {
-  const key = dockChatKey(conversationId);
+export async function setChatKeptInDock(chat: DockPinnableChat, keep: boolean, title?: string | null): Promise<boolean> {
+  const key = dockPinKeyOfChat(chat);
   const name = title?.trim() || 'the chat';
   try {
     await setDockPinned(key, keep);

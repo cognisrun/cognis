@@ -171,6 +171,7 @@ from cognis.providers.llm.errors import (
     ProviderReauthorizationRequired,
     build_mid_stream_error_chunk,
     classify_llm_exception,
+    classify_response_failure,
     reasoning_summary_rejected,
 )
 from cognis.providers.llm.fast_mode import enrich_fast_mode, prepare_fast_mode
@@ -2355,6 +2356,48 @@ def _looks_like_openai_apply_patch_model(model_name: str) -> bool:
             "openai/gpt-6.3-astra",
         )
     )
+
+
+def _is_openai_cyber_responses_model(model_id: str, provider: LLMProviderRow | None) -> bool:
+    """Return whether OpenAI documents this model as non-streaming Responses only."""
+    return (
+        _provider_preset(provider) == "openai"
+        and model_id.removeprefix("openai/") == "gpt-6.2-cyber"
+    )
+
+
+def _raise_if_failed_responses_result(payload: dict[str, Any]) -> None:
+    """Raise the stream-failure contract for a returned non-streaming failed response."""
+    status = payload.get("response_status") or payload.get("status")
+    if status != "failed":
+        return
+    error = payload.get("error")
+    details: dict[str, Any] = {"event_type": "response.failed", "response_status": status}
+    if isinstance(error, dict):
+        details.update(
+            {key: error[key] for key in ("type", "code", "message", "param") if key in error}
+        )
+    if payload.get("id"):
+        details["response_id"] = payload["id"]
+    failure = classify_response_failure(details)
+    raise LLMStreamProviderError(
+        str(failure.get("message") or "Responses request failed"), payload=failure
+    )
+
+
+def _apply_openai_responses_model_requirements(
+    request_kwargs: dict[str, Any],
+    *,
+    model_id: str,
+    provider: LLMProviderRow | None,
+) -> None:
+    """Apply documented Responses body requirements for supported OpenAI models."""
+    if not _is_openai_cyber_responses_model(model_id, provider):
+        return
+    extra_body = request_kwargs.get("extra_body")
+    body = dict(extra_body) if isinstance(extra_body, Mapping) else {}
+    body["access_programs"] = {"cyber": "daybreak_red"}
+    request_kwargs["extra_body"] = body
 
 
 def _normalize_proxy_model_info(info: dict[str, Any]) -> dict[str, Any]:
@@ -4672,6 +4715,8 @@ class LiteLLMProvider:
             codex_info = codex_catalog_model_info(model_id) or codex_unknown_model_info(model_id)
             existing_efforts = merged.get("reasoning_efforts")
             merged.update(codex_info)
+            # LiteLLM's ChatGPT adapter drops ``text``, which carries the format.
+            merged["supports_structured_output"] = _uses_direct_codex_transport(provider)
             if configured.get("reasoning_efforts") is None and isinstance(existing_efforts, list):
                 merged["reasoning_efforts"] = (
                     codex_info.get("reasoning_efforts") or existing_efforts
@@ -5978,7 +6023,10 @@ class LiteLLMProvider:
             provider,
             is_json_mode_request=wants_json_response,
         )
-        if explicit_llm_api == "responses":
+        responses_only = _is_openai_cyber_responses_model(resolved_model, provider)
+        if responses_only and explicit_llm_api in {"chat_completions", "completion", "completions"}:
+            raise ValueError("GPT-6.2 Cyber is available only through the Responses API")
+        if explicit_llm_api == "responses" or responses_only:
             use_responses_api = True
         elif explicit_llm_api in {"chat_completions", "completion", "completions"}:
             use_responses_api = False
@@ -6113,6 +6161,10 @@ class LiteLLMProvider:
         async def _generate_responses(responses_source_kwargs: dict[str, Any]) -> dict[str, Any]:
             responses_source_kwargs = dict(responses_source_kwargs)
             responses_source_kwargs["cognis_llm_api"] = "responses"
+            # The API requires this marker and still validates project access.
+            _apply_openai_responses_model_requirements(
+                responses_source_kwargs, model_id=resolved_model, provider=provider
+            )
             responses_projection = project_messages_for_provider(
                 prepared_messages,
                 provider=provider,
@@ -6126,13 +6178,19 @@ class LiteLLMProvider:
                 executor_route_kwargs: dict[str, Any] = {}
                 if acting_user_email is not None:
                     executor_route_kwargs["acting_user_email"] = acting_user_email
-                return await self._executor_generate(
+                if responses_only:
+                    # The model rejects streaming, so the executor must call the SDK once.
+                    responses_source_kwargs["cognis_nonstreaming"] = True
+                executor_response = await self._executor_generate(
                     prefixed_model,
                     response_messages,
                     provider,
                     request_kwargs=responses_source_kwargs,
                     **executor_route_kwargs,
                 )
+                if responses_only:
+                    _raise_if_failed_responses_result(executor_response)
+                return executor_response
             if _uses_direct_codex_transport(provider) and cache_breakpoint_index is None:
                 responses_instructions, responses_input_messages = (
                     split_system_messages_for_responses(response_messages)
@@ -6261,6 +6319,8 @@ class LiteLLMProvider:
                 sent_instructions=responses_instructions,
                 response_instructions=raw_response_dict.get("instructions"),
             )
+            if responses_only:
+                _raise_if_failed_responses_result(raw_response_dict)
             if use_streaming_generate:
                 return raw_response_dict
             return responses_to_chat_response(raw_response_dict)
@@ -6311,6 +6371,12 @@ class LiteLLMProvider:
                     else:
                         raise
 
+            if responses_only:
+                raise JSONModeGenerationError(
+                    provider_id=provider.provider_id,
+                    model_id=resolved_model,
+                    reason=last_reason,
+                )
             chat_kwargs = dict(request_kwargs)
             chat_kwargs.pop("cognis_llm_api", None)
             if response_format_cache_broken:
@@ -6379,6 +6445,7 @@ class LiteLLMProvider:
                     _is_empty_json_mode_response(response_dict)
                     and not request_kwargs.get("tools")
                     and not _uses_direct_codex_transport(provider)
+                    and not responses_only
                 ):
                     self._mark_plain_text_responses_broken(
                         provider, resolved_model, reason="empty_responses_detected"
@@ -6475,6 +6542,61 @@ class LiteLLMProvider:
             raise ValueError("System One models require the typed evaluation API")
         if not is_chat_model(model_info.model_dump()):
             raise ValueError("Model does not support chat generation")
+        if _is_openai_cyber_responses_model(resolved_model, provider):
+            fallback_kwargs = dict(kwargs)
+            fallback_kwargs.update(
+                {
+                    "provider_id": provider_id,
+                    "acting_user_email": acting_user_email,
+                    "cognis_llm_request_id": llm_request_id,
+                    "cognis_session_id": cognis_session_id,
+                    "cognis_affinity_session_id": cache_session_id,
+                    "cognis_conversation_id": cognis_conversation_id,
+                    "cognis_agent_id": cognis_agent_id,
+                    PROMPT_CACHE_KEEPALIVE_KWARG: retain_for_keepalive,
+                    "cognis_llm_api": "responses",
+                }
+            )
+            try:
+                response = await self.generate(
+                    messages,
+                    model=resolved_model,
+                    task_type=task_type,
+                    cache_breakpoint_index=cache_breakpoint_index,
+                    **fallback_kwargs,
+                )
+            except LLMStreamProviderError as exc:
+                yield build_mid_stream_error_chunk(exc)
+                return
+            choices = response.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise ValueError("GPT-6.2 Cyber returned an invalid non-streaming response")
+            choice = choices[0]
+            message = choice.get("message")
+            if not isinstance(message, dict):
+                raise ValueError("GPT-6.2 Cyber returned an invalid non-streaming message")
+            response_status = response.get("response_status")
+            delta = {
+                key: message[key]
+                for key in ("content", "tool_calls", "reasoning", "reasoning_content", "refusal")
+                if message.get(key) is not None
+            }
+            chunk: dict[str, Any] = {
+                "choices": [
+                    {
+                        "index": choice.get("index", 0),
+                        "delta": delta,
+                        "finish_reason": choice.get("finish_reason"),
+                    }
+                ],
+                "usage": response.get("usage"),
+            }
+            if response_status is not None:
+                chunk["response_status"] = response_status
+            if response.get("response_incomplete_details") is not None:
+                chunk["response_incomplete_details"] = response["response_incomplete_details"]
+            yield chunk
+            return
         _observe_provider_phase(
             llm_request_id=llm_request_id,
             provider_id=provider_id,
@@ -6598,6 +6720,9 @@ class LiteLLMProvider:
         if use_responses_api:
             request_kwargs = dict(request_kwargs)
             request_kwargs["cognis_llm_api"] = "responses"
+            _apply_openai_responses_model_requirements(
+                request_kwargs, model_id=resolved_model, provider=provider
+            )
             request_kwargs = _apply_chatgpt_affinity_headers(
                 request_kwargs,
                 provider=provider,
@@ -8295,13 +8420,21 @@ class LiteLLMProvider:
             provider=provider,
             model_info=model_info,
         )
+        responses_only = _is_openai_cyber_responses_model(default_model, provider)
+        if responses_only:
+            request_kwargs["cognis_llm_api"] = "responses"
+            _apply_openai_responses_model_requirements(
+                request_kwargs, model_id=default_model, provider=provider
+            )
         try:
             test_messages = [{"role": "user", "content": "Say hello."}]
             async with self._provider_oauth_token_context(provider):
                 if self._should_route_to_executor(provider):
                     if self._inference_router is None:
                         raise RuntimeError("Inference router is not configured")
-                    await self._executor_generate(
+                    if responses_only:
+                        request_kwargs["cognis_nonstreaming"] = True
+                    probe_response = await self._executor_generate(
                         default_model if is_anthropic_native_provider(provider) else prefixed_model,
                         test_messages,
                         provider,
@@ -8309,6 +8442,8 @@ class LiteLLMProvider:
                         model_info=model_info,
                         acting_user_email=provider.owner_email,
                     )
+                    if responses_only:
+                        _raise_if_failed_responses_result(probe_response)
                 elif is_anthropic_native_provider(provider):
                     await self._native_anthropic_generate(
                         provider=provider,
@@ -8317,6 +8452,14 @@ class LiteLLMProvider:
                         messages=test_messages,
                         request_kwargs=request_kwargs,
                     )
+                elif responses_only:
+                    probe_result = await self._litellm_transport.responses(
+                        model=prefixed_model,
+                        input=messages_to_responses_input(test_messages),
+                        stream=False,
+                        **responses_request_kwargs(request_kwargs),
+                    )
+                    _raise_if_failed_responses_result(_model_dump(probe_result))
                 else:
                     await self._litellm_transport.completion(
                         model=prefixed_model,

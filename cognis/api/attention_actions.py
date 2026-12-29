@@ -17,10 +17,13 @@ from cognis.api.models import (
     AttentionActionKind,
     AttentionActionSource,
     AttentionActionSummary,
+    AttentionCredentialLink,
     AttentionQuestion,
 )
+from cognis.core.gate_drafts import gate_draft_view
 from cognis.core.notifications import NotificationType, safe_display_arguments
 from cognis.core.question_sets import normalize_questions
+from cognis.core.work_items import TaskWorkContext
 from cognis.models.workflow import effective_gate_options
 from cognis.store.models import NotificationRow
 
@@ -221,6 +224,25 @@ def _strict_string_list(value: object) -> list[str] | None:
     return normalized
 
 
+def _credential_link(payload: dict[str, object]) -> AttentionCredentialLink | None:
+    """The validated ``link`` of a credential request, or ``None`` when it has none."""
+
+    link = payload.get("link")
+    if not isinstance(link, dict):
+        return None
+    names = _strict_string_list(link.get("field_names", []))
+    texts = [link.get(key) for key in ("connection_id", "item_id", "item_name", "item_type")]
+    if names is None or not all(_nonempty_string(text) for text in texts):
+        return None
+    return AttentionCredentialLink(
+        connection_id=str(texts[0]),
+        item_id=str(texts[1]),
+        item_name=str(texts[2]),
+        item_type=str(texts[3]),
+        field_names=names,
+    )
+
+
 def _has_action_form(kind: AttentionActionKind, payload: dict[str, object]) -> bool:
     if kind == "escalation":
         return _nonempty_string(payload.get("tool_name"))
@@ -237,7 +259,7 @@ def _has_action_form(kind: AttentionActionKind, payload: dict[str, object]) -> b
         return (
             _nonempty_string(payload.get("credential_id"))
             and _nonempty_string(payload.get("kind"))
-            and bool(required_fields)
+            and (bool(required_fields) or _credential_link(payload) is not None)
         )
     if kind == "auth_challenge":
         required_fields = _strict_string_list(payload.get("required_fields", []))
@@ -258,8 +280,12 @@ def project_attention_detail(
     *,
     can_mutate: bool,
     now: datetime | None = None,
+    work: TaskWorkContext | None = None,
 ) -> AttentionActionDetail:
-    """Project an owner-authorized, allowlisted action detail."""
+    """Project an owner-authorized, allowlisted action detail.
+
+    ``work`` names the task the action belongs to; the caller reads it for the owner.
+    """
 
     summary = project_attention_summary(row, can_mutate=can_mutate, now=now)
     payload = _action_payload(row)
@@ -304,9 +330,13 @@ def project_attention_detail(
                     label=label if isinstance(label, str) and label.strip() else action,
                     intent="primary" if index == 0 else "secondary",
                     input="feedback",
+                    edit=option.get("edit") is True,
                 )
             )
+        detail = payload.get("detail")
         display = AttentionActionDisplay(
+            draft=gate_draft_view(payload),
+            detail=detail if isinstance(detail, str) and detail.strip() else None,
             message=next(
                 (
                     value
@@ -314,7 +344,7 @@ def project_attention_detail(
                     if isinstance(value, str) and value.strip()
                 ),
                 None,
-            )
+            ),
         )
     elif kind == "step_question":
         questions = _questions(payload.get("questions"))
@@ -358,8 +388,17 @@ def project_attention_detail(
             credential_scope=(
                 payload.get("scope") if isinstance(payload.get("scope"), str) else "user"
             ),
+            credential_link=_credential_link(payload),
         )
-        if display.credential_id and display.credential_kind and required_fields:
+        if display.credential_id and display.credential_kind and display.credential_link:
+            # Nothing to type and nothing to postpone: the user only approves or denies.
+            actions = [
+                AttentionActionChoice(
+                    action="approve", label="Approve", intent="primary", input="none"
+                ),
+                AttentionActionChoice(action="deny", label="Deny", intent="danger", input="none"),
+            ]
+        elif display.credential_id and display.credential_kind and required_fields:
             actions = [
                 AttentionActionChoice(
                     action="approve",
@@ -453,6 +492,8 @@ def project_attention_detail(
         summary.can_resolve = False
     if not summary.can_resolve:
         actions = []
+    if work is not None:
+        display.work = work
     return AttentionActionDetail(
         **summary.model_dump(),
         display=display,

@@ -13,7 +13,7 @@ command tries to install the real browser via ``sudo apt-get`` (on Debian/
 Ubuntu systems).  That requires an interactive terminal and root access, both
 of which are unavailable inside a daemon process.  We therefore skip
 auto-install for those channels entirely and instead probe whether the binary
-is already present on the ``PATH`` / at the expected location.
+is already present on the ``PATH`` or in the macOS ``/Applications`` folder.
 
 If the system browser is not found we return a clear actionable error rather
 than hanging on a sudo password prompt.
@@ -82,6 +82,19 @@ _SYSTEM_BROWSER_CANDIDATES: dict[str, list[str]] = {
     "msedge-canary": ["microsoft-edge-canary", "microsoft-edge"],
 }
 
+# macOS has no browser on PATH: the app bundles live in /Applications (system
+# or per-user), where Playwright/Patchright look for them too.
+_MACOS_APP_BINARIES: dict[str, str] = {
+    "chrome": "Google Chrome.app/Contents/MacOS/Google Chrome",
+    "chrome-beta": "Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
+    "chrome-dev": "Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev",
+    "chrome-canary": "Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+    "msedge": "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "msedge-beta": "Microsoft Edge Beta.app/Contents/MacOS/Microsoft Edge Beta",
+    "msedge-dev": "Microsoft Edge Dev.app/Contents/MacOS/Microsoft Edge Dev",
+    "msedge-canary": "Microsoft Edge Canary.app/Contents/MacOS/Microsoft Edge Canary",
+}
+
 # Stderr patterns that indicate the install tried and failed to acquire sudo.
 _SUDO_FAIL_FRAGMENTS: tuple[str, ...] = (
     "sudo: a terminal is required",
@@ -146,7 +159,15 @@ def _probe_system_browser(channel: str) -> bool:
     """Return True when a system browser binary is found for *channel*."""
     lowered = channel.strip().lower()
     candidates = _SYSTEM_BROWSER_CANDIDATES.get(lowered, [])
-    return any(shutil.which(candidate) is not None for candidate in candidates)
+    if any(shutil.which(candidate) is not None for candidate in candidates):
+        return True
+    app_binary = _MACOS_APP_BINARIES.get(lowered)
+    if app_binary is None:
+        return False
+    return any(
+        os.access(Path(root).expanduser() / app_binary, os.X_OK)
+        for root in ("/Applications", "~/Applications")
+    )
 
 
 def _system_browser_unavailable_reason(channel: str) -> str:
@@ -200,8 +221,9 @@ async def ensure_browser_runtime(
     * **No channel / installable channel**: ``python -m <runtime> install <target>``
       downloads a pre-built binary into ``PLAYWRIGHT_BROWSERS_PATH``.  No sudo.
     * **System-browser channel** (``chrome``, ``msedge``, …): auto-install is
-      skipped; we probe for the binary on ``PATH`` instead.  A clear error is
-      returned when it is absent.
+      skipped; we probe for the binary on ``PATH`` (and, on macOS, the
+      ``/Applications`` app bundle) instead.  A clear error is returned when it
+      is absent.
     """
     runtime_norm = _normalize_runtime(runtime)
     engine_norm = _normalize_engine(engine)

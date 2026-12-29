@@ -60,9 +60,11 @@ PYTEST_CONFIG_OVERRIDE = $(or $(PYTEST_ADDOPTS),$(findstring addopts,$(PYTEST_AR
 PYTEST_FOCUSED = $(and $(PYTEST_POSITIONALS),$(if $(PYTEST_CONFIG_OVERRIDE),,1),$(if $(call shell_unsafe,$(PYTEST_ARGS)),,1),$(if $(call path_aliases,$(PYTEST_POSITIONALS)),,1),$(if $(call unknown_options,$(PYTEST_ARGS),$(PYTEST_FLAG_OPTIONS) $(PYTEST_VALUE_OPTIONS)),,1),$(if $(filter-out tests/% ./tests/%,$(PYTEST_POSITIONALS)),,1),$(if $(filter $(PYTEST_SUITE_ROOTS),$(PYTEST_POSITIONALS)),,1))
 FOCUSED_PYTEST_WORKERS = $(if $(filter 0 1,$(PYTEST_XDIST_WORKERS)),$(PYTEST_XDIST_WORKERS),2)
 # Tests create many file-backed SQLite databases, and each DDL statement syncs to
-# disk. Keep their temporary files in RAM when the host has /dev/shm.
+# disk. Keep their temporary files in RAM when the host has /dev/shm. Each run
+# gets its own directory below it, removed when pytest exits, so files that tests
+# leave behind cannot fill /dev/shm for the rest of the host.
 PYTEST_TMPDIR ?= $(if $(wildcard /dev/shm),/dev/shm/cognis-pytest-$(shell id -u))
-PYTEST_ENV = $(if $(PYTEST_TMPDIR),env TMPDIR=$(PYTEST_TMPDIR))
+PYTEST_ENV = $(if $(PYTEST_TMPDIR),$(PYTHON) "$(abspath scripts/with_run_tmpdir.py)" --parent $(PYTEST_TMPDIR) --)
 VITEST_ARGS ?=
 # Selections are test files. --maxWorkers/--minWorkers are deliberately not
 # listed: only their --option=value form runs focused.
@@ -205,11 +207,9 @@ e2e-promote:
 
 .PHONY: test test-serial
 test:
-	$(if $(PYTEST_TMPDIR),mkdir -p $(PYTEST_TMPDIR))
 	$(TEST_PRIORITY) $(if $(PYTEST_FOCUSED),,$(VALIDATION_LOCK)) $(PYTEST_ENV) uv run pytest $(PYTEST_ARGS) -n $(if $(PYTEST_FOCUSED),$(FOCUSED_PYTEST_WORKERS),$(PYTEST_XDIST_WORKERS))
 
 test-serial:
-	$(if $(PYTEST_TMPDIR),mkdir -p $(PYTEST_TMPDIR))
 	$(TEST_PRIORITY) $(if $(PYTEST_FOCUSED),,$(VALIDATION_LOCK)) $(PYTEST_ENV) uv run pytest $(PYTEST_ARGS) -n 0
 
 .PHONY: test-ui

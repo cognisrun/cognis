@@ -824,6 +824,230 @@ async def test_agent_adopts_fallback_preparation_without_rewriting_configuration
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backup_model", ["claude-opus-4-6", "claude-sonnet-4-6"])
+async def test_detached_request_moves_to_another_account_of_its_model(
+    service, monkeypatch, backup_model
+):
+    """A summary whose bound account is rate-limited uses the route's other
+    account of the same model; another model is never substituted."""
+    from types import SimpleNamespace
+
+    from sqlalchemy import update
+
+    from cognis.core.detached_inference import detached_summary_request
+    from cognis.providers.llm.anthropic.contracts import (
+        AnthropicNativeEnvelope,
+        CompiledAnthropicToolBundle,
+        ResolvedAnthropicRequestContext,
+    )
+    from cognis.providers.llm.anthropic.integration import (
+        NATIVE_REQUEST_CONTEXT_KWARG,
+        NATIVE_TOOL_BUNDLE_KWARG,
+        build_native_request,
+    )
+    from cognis.providers.llm.execution import build_inference_plan
+    from cognis.providers.llm.reasoning import apply_reasoning_config
+    from cognis.providers.llm.recovery_policy import RecoveryPolicy, RouteTarget
+    from cognis.store.models import LLMProvider
+    from tests.unit.test_agent_loop import (
+        CHAT_POLICY,
+        AgentDefinition,
+        AgentLoop,
+        PauseWaiter,
+        SessionLock,
+        StepContext,
+        StepDefinition,
+        _FakeContextAssembler,
+        _NoopEventBus,
+        _NoopGuardrails,
+        _NoopRememberQueue,
+        _NoopSessionCache,
+        _NoopSessionManager,
+        _SessionStub,
+    )
+
+    owner = "alice@cognis.local"
+    async with service.session_factory() as session:
+        await session.execute(
+            update(LLMProvider).values(
+                config={
+                    "preset": "anthropic",
+                    "auth_config": {"mode": "oauth"},
+                    "models": [{"model_id": "claude-opus-4-6"}, {"model_id": "claude-sonnet-4-6"}],
+                }
+            )
+        )
+        await session.commit()
+    store = InferenceRouteStore(service.session_factory)
+    route = await store.get("cognis/chat", owner)
+    await store.save(
+        NamedRouteConfig(
+            name="chat",
+            targets=[
+                RouteTarget(provider_id="primary", model="claude-opus-4-6"),
+                RouteTarget(provider_id="backup", model=backup_model, priority=1),
+            ],
+            recovery=RecoveryPolicy(max_retries_per_target=0),
+        ),
+        route_id=route.route_id,
+        expected_revision=route.revision,
+        owner=SYSTEM_USER_EMAIL,
+    )
+
+    # History answered by the primary account carries its native envelope.
+    info = await service.get_model_info(
+        "claude-opus-4-6", provider_id="primary", acting_user_email=owner
+    )
+    chain = await service.prepare_anthropic_native_chain(
+        model="claude-opus-4-6",
+        model_info=info,
+        provider_id="primary",
+        acting_user_email=owner,
+        tools=[],
+        alias_map={},
+        stable_id_map={},
+        argument_alias_map={},
+        request_kwargs={},
+    )
+    context = ResolvedAnthropicRequestContext.from_dict(chain[NATIVE_REQUEST_CONTEXT_KWARG])
+    bundle = CompiledAnthropicToolBundle.from_dict(chain[NATIVE_TOOL_BUNDLE_KWARG])
+    envelope = AnthropicNativeEnvelope(
+        native_blocks=({"type": "text", "text": "Earlier response."},),
+        stop_details={},
+        usage={},
+        pending_client_message_id=None,
+        pending_server_message_id=None,
+        stop_reason="end_turn",
+        bundle_fingerprint=bundle.fingerprint,
+        provider_fingerprint=context.chain_id,
+        model_fingerprint=context.model,
+        thinking_fingerprint=context.thinking_fingerprint,
+    ).to_dict()
+    instruction = "Summarize this conversation."
+    assembler = _FakeContextAssembler(max_context_tokens=100_000)
+
+    async def assemble_snapshot(**kwargs):
+        result = await assembler.assemble(user_message=kwargs["instruction"])
+        result.messages.insert(
+            0,
+            {
+                "role": "assistant",
+                "content": "Earlier response.",
+                "_anthropic_native_envelope": envelope,
+            },
+        )
+        return result
+
+    assembler.assemble_snapshot = assemble_snapshot
+    calls = []
+
+    async def generate(self, messages, model=None, **kwargs):
+        calls.append((kwargs["provider_id"], model))
+        assert any(m.get("_anthropic_native_envelope") for m in messages)
+        # The request the backup account receives passes native validation.
+        assert build_native_request(
+            provider=SimpleNamespace(
+                provider_id=kwargs["provider_id"],
+                location="controller",
+                config={"preset": "anthropic", "auth_config": {"mode": "oauth"}},
+            ),
+            model=model,
+            model_info=info,
+            messages=messages,
+            request_kwargs=apply_reasoning_config(
+                kwargs, model_id=model, provider_preset="anthropic", model_info=info
+            ).request_kwargs,
+            credential_ref="$credential:anthropic-oauth",
+        )
+        return {"choices": [{"message": {"role": "assistant", "content": "Summary."}}]}
+
+    monkeypatch.setattr(LiteLLMProvider, "generate", generate)
+    loop = AgentLoop(
+        providers=SimpleNamespace(llm=service, guardrails=_NoopGuardrails()),
+        session_manager=_NoopSessionManager(),
+        session_cache=_NoopSessionCache(),
+        context_assembler=assembler,
+        compaction_strategy=SimpleNamespace(),
+        tool_router=SimpleNamespace(),
+        remember_queue=_NoopRememberQueue(),
+        event_bus=_NoopEventBus(),
+        session_lock=SessionLock(),
+        pause_waiter=PauseWaiter(),
+    )
+    agent = AgentDefinition(
+        agent_id="routing-agent",
+        owner_email=owner,
+        name="Routing",
+        llm_config={"model": "cognis/chat"},
+    )
+    session = _SessionStub(
+        session_id="detached-session",
+        intaris_session_id="detached-session",
+        mnemory_session_id=None,
+        user_email=owner,
+        agent_id=agent.agent_id,
+        conversation_id="detached-conversation",
+    )
+    ctx = StepContext(
+        step_definition=StepDefinition(name="direct", type="run", prompt=""),
+        session=session,
+        conversation=SimpleNamespace(conversation_id="detached-conversation"),
+        agent=agent,
+        todos=[],
+        policy=CHAT_POLICY,
+        user_message="",
+        user_attachments=[],
+        attachment_notice=None,
+        prior_context=None,
+        system_initiated=True,
+        is_retry=False,
+        workflow_state=None,
+        step_run_id=None,
+        executor_environment=None,
+        cancel_event=None,
+        bootstrap_wait_for_intention=False,
+        tool_registry=None,
+        executor_connection=None,
+    )
+
+    async def prepare():
+        return await loop.prepare_handoff_inference(ctx, None, instruction)
+
+    async def summary_request():
+        return await detached_summary_request(
+            providers=SimpleNamespace(llm=service), prepare=prepare, session=session
+        )()
+
+    # The session is bound to the primary account while it serves.
+    bound = await summary_request()
+    assert await bound.summarize() == "Summary."
+    assert calls == [("primary", "claude-opus-4-6")]
+
+    plan = await build_inference_plan(
+        service,
+        model="cognis/chat",
+        provider_id=None,
+        task_type="default",
+        owner=owner,
+        session_identity=None,
+    )
+    primary = next(c for c in plan.candidates if c.target.provider_id == "primary")
+    await service.inference_recovery.availability.limit(primary.fingerprint, block_seconds=3600)
+    calls.clear()
+
+    limited = await summary_request()
+    # Prepared, and its tail sized, for the bound (primary) target.
+    assert (limited.model, limited.provider_id) == ("claude-opus-4-6", "primary")
+    if backup_model == "claude-opus-4-6":
+        assert await limited.summarize() == "Summary."
+        assert calls == [("backup", "claude-opus-4-6")]
+    else:
+        with pytest.raises(LLMStreamProviderError):
+            await limited.summarize()
+        assert calls == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["transcribe", "synthesize"])
 @pytest.mark.parametrize("named", [False, True])
 async def test_media_service_keeps_adapter_signature_and_selected_target(

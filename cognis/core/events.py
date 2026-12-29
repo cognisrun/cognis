@@ -118,6 +118,8 @@ class EventType(StrEnum):
     INBOX_CHANGED = "inbox_changed"
     # The owner's stored preferences changed; their pages re-read them.
     PREFERENCES_CHANGED = "preferences_changed"
+    # The owner's dock open items changed (any scope); their pages re-read them.
+    DOCK_OPEN_ITEMS_CHANGED = "dock_open_items_changed"
 
     # Content-free recording status for its owner; local to the publishing replica,
     # clients poll while processing as the cross-replica fallback.

@@ -23,7 +23,8 @@ export const DEFAULT_SCHEDULE_LANE_LIMIT = 5;
 export const DEFAULT_ACTIVE_CONVERSATION_LIMIT = 5;
 export const DEFAULT_RECENT_CONVERSATION_LIMIT = 8;
 
-const ACTIVE_MANAGED_TURN_STATES = new Set(['running', 'queued', 'waiting']);
+// 'background': the agent's turn ended but background commands it started still run.
+const ACTIVE_MANAGED_TURN_STATES = new Set(['running', 'queued', 'waiting', 'background']);
 const NON_TOPIC_WEB_KINDS = new Set([
   'agent_direct',
   'main',

@@ -39,11 +39,13 @@ export function selectLegacyInput(
 /** Read-only discovery. No historical mode is inferred for legacy input. */
 export function hydrateComposer(drafts: DocumentDrafts, conversationId: string): ComposerHydration {
   const canonical = drafts.readComposite(`cognis-chat-draft:${conversationId}`);
+  // A consumed draft continues with the input stored after the sent one, if any.
+  const stored = canonical?.consumed ? canonical.next : canonical;
   if (canonical) return {
-    input: canonical.consumed ? emptyComposerInput() : snapshotPersistedMetadata({
-      input_revision: canonical.input_revision, text: canonical.text,
-      attachments: canonical.attachments, chat_mode: canonical.chat_mode,
-      ...(canonical.feedback ? { feedback: canonical.feedback } : {}),
+    input: !stored ? emptyComposerInput() : snapshotPersistedMetadata({
+      input_revision: stored.input_revision, text: stored.text,
+      attachments: stored.attachments, chat_mode: stored.chat_mode,
+      ...(stored.feedback ? { feedback: stored.feedback } : {}),
     }), legacy: [],
   };
   const full = drafts.read(`cognis-chat-draft:${conversationId}`) ?? '';

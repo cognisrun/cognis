@@ -21,6 +21,7 @@ CORE_ROUTES = (
     "video_editing",
     "video_analysis",
     "attachment_analysis",
+    "captcha_solving",
     "embedding",
 )
 COMPANION_DEFAULTS = ("companion_lite", "companion_smart", "companion_embedding")
@@ -58,6 +59,8 @@ def route_chain(role: str) -> tuple[str, ...]:
         return ("recording_transcription", "speech_to_text")
     if role == "video_analysis":
         return ("video_analysis", "attachment_analysis")
+    if role == "captcha_solving":
+        return ("captcha_solving", "attachment_analysis")
     return (role,)
 
 

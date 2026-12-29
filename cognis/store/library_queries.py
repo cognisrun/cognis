@@ -16,7 +16,6 @@ from cognis.store.content_liveness import (
     deliverable_readable_clause,
 )
 from cognis.store.document_people import user_grant_clause
-from cognis.store.document_visibility import unmanaged_deliverable_clause
 from cognis.store.models import (
     DELIVERABLE_LIVE_STATUSES,
     RECORDING_CHILD_PURPOSES,
@@ -89,7 +88,6 @@ def human_content_clause(model: Any, user_email: str) -> Any:
                 .where(Task.visibility == "project", Task.project_id.in_(projects))
             ),
         )
-        shared = sa.and_(shared, unmanaged_deliverable_clause(model))
     from cognis.core.packages.privacy import within_personal_scope
 
     return sa.and_(

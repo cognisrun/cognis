@@ -21,6 +21,7 @@ from cognis.rendering.rich_quiz import quiz_answer, quiz_lines
 from cognis.rendering.rich_step_timer import describe_step_timer
 from cognis.rendering.rich_video import parse_video_source, video_empty_note, video_link_label
 from cognis.rendering.rich_visuals import (
+    ITEM_PRIORITY_BARS,
     chart_trend_text,
     icon_symbol,
     media_reference,
@@ -506,6 +507,33 @@ def _render_block(
             )
         if timer.total:
             parts.append(f"{timer.total_label} {timer.total}")
+    elif block_type == "proposal":
+        if heading:
+            parts.append(heading)
+        rows = block.get("rows")
+        if isinstance(rows, list):
+            # The proposed actions and why one failed; choosing and applying stay in the live view.
+            parts.append(
+                _list(
+                    [
+                        " · ".join(
+                            _escape_markdown_inline(row[key])
+                            for key in ("title", "meta", "reason")
+                            if isinstance(row.get(key), str) and row[key]
+                        )
+                        for row in rows
+                        if isinstance(row, dict) and isinstance(row.get("title"), str)
+                    ],
+                    context=context,
+                )
+            )
+    elif block_type == "item_filter":
+        parts.append("_Filters and search work only in the live document._")
+    elif block_type == "work_list":
+        # Live work is the owner's private state and never in a copy: a block that
+        # hides when empty prints nothing, as in the static HTML.
+        if heading and block.get("hide_when_empty") is not True:
+            parts.append(heading)
     elif block_type == "day_agenda":
         if heading:
             parts.append(heading)
@@ -552,14 +580,34 @@ def _render_block(
         parts.extend(_render_products(block, context=context, depth=depth + 1))
     elif (
         block_type == "data_table"
+        and ("rows" in block or "data" in block)
+        and not _table_rows(block)
+    ):
+        # A bound table that found nothing keeps rows null, and an unevaluated one holds
+        # its binding: its definition (columns, icon, row key) is not content. It shows
+        # its empty state, or nothing at all.
+        # An unevaluated binding (a channel projects the stored definition) is not a
+        # result: it keeps its heading and never claims to be empty.
+        unevaluated = isinstance(block.get("rows"), dict) or isinstance(block.get("data"), dict)
+        if not block.get("hide_when_empty") or unevaluated:
+            if heading:
+                parts.append(heading)
+            empty = block.get("empty")
+            if isinstance(empty, dict) and not unevaluated:
+                parts.extend(
+                    _escape_markdown_inline(text)
+                    for text in (_text(empty.get("title")), _text(empty.get("body")))
+                    if text
+                )
+    elif (
+        block_type == "data_table"
         and block.get("layout") == "items"
         and isinstance(block.get("item"), dict)
-        and isinstance(block.get("rows"), list)
     ):
         if heading:
             parts.append(heading)
-        parts.append(_render_item_list(block["item"], block["rows"]))
-    elif block_type in _TABLE_TYPES:
+        parts.append(_render_item_list(block["item"], _table_rows(block)))
+    elif block_type in _TABLE_TYPES or (block_type == "data_table" and _table_rows(block)):
         if heading:
             parts.append(heading)
         caption = _text(block.get("caption") or block.get("description"))
@@ -953,25 +1001,60 @@ def _render_products(block: dict[str, Any], *, context: ProjectionContext, depth
 
 
 def _render_item_list(item: dict[str, Any], rows: list[Any]) -> str:
-    """`layout: "items"`: one bullet per item, its kind and due after the title."""
+    """`layout: "items"`: what each row says, as the live list shows it.
+
+    A bullet has the priority glyph, the title, then its badge, kind and due; the note
+    (why and the next step) follows on its own line. A grouped list keeps its groups:
+    a collapsed group is one line with its count, an open one lists its items under it.
+    """
     kinds = item.get("kinds")
     if not isinstance(kinds, dict):
         kinds = {}
-    lines = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        title = _text(row.get(item.get("title_column") or ""))
+
+    def cell(row: dict[str, Any], key: Any) -> str:
+        return _text(row.get(key)) if isinstance(key, str) else ""
+
+    def entry(row: dict[str, Any]) -> str:
         facts = []
-        kind = _text(row.get(item.get("kind_column") or ""))
+        badge = cell(row, item.get("badge_column"))
+        if badge:
+            facts.append(badge)
+        kind = cell(row, item.get("kind_column"))
         if kind:
             declared = kinds.get(kind)
             facts.append(_text(declared.get("label")) if isinstance(declared, dict) else kind)
-        due = _text(row.get(item.get("due_column") or ""))
+        due = cell(row, item.get("due_column"))
         if due:
             facts.append(due)
+        glyph = ITEM_PRIORITY_BARS.get(cell(row, item.get("priority_column")))
         suffix = f" — {', '.join(map(_escape_markdown_inline, facts))}" if facts else ""
-        lines.append(f"- {_escape_markdown_inline(title)}{suffix}")
+        line = (
+            f"- {f'{glyph} ' if glyph else ''}"
+            f"{_escape_markdown_inline(cell(row, item.get('title_column')))}{suffix}"
+        )
+        note = cell(row, item.get("note_column"))
+        # Two trailing spaces: a hard break, so the note starts its own line.
+        return f"{line}  \n  {_escape_markdown_inline(note)}" if note else line
+
+    listed = [row for row in rows if isinstance(row, dict)]
+    group = item.get("group")
+    if not isinstance(group, dict) or not isinstance(group.get("column"), str):
+        return "\n".join(entry(row) for row in listed)
+    # Groups in the order their first row arrives, as the live list groups them.
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in listed:
+        groups.setdefault(cell(row, group["column"]), []).append(row)
+    lines = []
+    for value, members in groups.items():
+        extra = [cell(members[0], column) for column in group.get("header_columns") or []]
+        header = " · ".join(_escape_markdown_inline(text) for text in [value, *extra] if text)
+        lines.append(f"- {header} ({len(members)})")
+        summary_column = group.get("summary_column")
+        summary = isinstance(summary_column, str) and members[0].get(summary_column) is True
+        if not group.get("collapsed") and not summary:
+            lines.extend(
+                "\n".join(f"  {line}" for line in entry(row).split("\n")) for row in members
+            )
     return "\n".join(lines)
 
 
@@ -1520,8 +1603,26 @@ def _sanitize_markdown(value: str) -> str:
             return _escape_markdown_inline(label or "Link")
         return f"{prefix}[{_escape_markdown_inline(label)}]({safe_url})"
 
-    sanitized = _MARKDOWN_LINK_TOKEN.sub(replace_link, value)
+    # The inline tags Rich renders only style their text: a channel keeps the text. They go
+    # first, outside code, so the link check below sees the final text.
+    parts, at = [], 0
+    for code in _MARKDOWN_CODE.finditer(value):
+        prose = value[at : code.start()]
+        parts += [_RICH_INLINE_TAG.sub("", _RICH_BREAK_TAG.sub("  \n", prose)), code.group(0)]
+        at = code.end()
+    tail = value[at:]
+    parts.append(_RICH_INLINE_TAG.sub("", _RICH_BREAK_TAG.sub("  \n", tail)))
+    sanitized = _MARKDOWN_LINK_TOKEN.sub(replace_link, "".join(parts))
     return re.sub(r"<(?=[A-Za-z/!])", "&lt;", sanitized)
+
+
+# A tag written as text (`\<small>`) stays text.
+_RICH_INLINE_TAG = re.compile(
+    r"(?<!\\)</?(?:small|sub|sup|kbd|mark|abbr|ins|del|s|u)(?:\s[^<>]*)?>", re.I
+)
+_RICH_BREAK_TAG = re.compile(r"(?<!\\)<br\s*/?>", re.I)
+# Fenced blocks (backticks or tildes) and code spans of any backtick run, kept as written.
+_MARKDOWN_CODE = re.compile(r"(`{3,}|~{3,}).*?\1|(`+)[^`].*?(?<!`)\2(?!`)", re.S)
 
 
 def _safe_url(value: str) -> str | None:
@@ -1654,6 +1755,12 @@ def _deduplicate_sources(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
         seen.add(identity)
         result.append(source)
     return result
+
+
+def _table_rows(block: dict[str, Any]) -> list[Any]:
+    """A table's rows, from `rows` or else `data`, as the renderers read them."""
+    rows = block.get("rows") or block.get("data")
+    return rows if isinstance(rows, list) else []
 
 
 def _objects(value: Any) -> list[dict[str, Any]]:

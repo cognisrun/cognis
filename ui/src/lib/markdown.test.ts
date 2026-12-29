@@ -66,7 +66,7 @@ describe('renderMarkdown', () => {
     expect(element.querySelector('small strong')?.textContent).toBe('Sources:');
     expect(element.querySelector('small a')?.getAttribute('href')).toBe('https://example.com/ctk');
     expect(element.querySelector('small')?.textContent).toContain('<span>text</span>');
-    expect(element.querySelector('span')).toBeNull();
+    expect(element.querySelector('span:not(.external-link-mark)')).toBeNull();
     expect(element.textContent).not.toContain('<br>');
     expect(element.querySelector('h1')?.textContent).toBe('Heading');
   });
@@ -318,7 +318,7 @@ describe('renderMarkdown', () => {
 
     expect(html.match(/<a\b/g)?.length ?? 0).toBe(1);
     expect(html).toContain('href="https://docs.example"');
-    expect(html).toContain('>https://example.com</a>');
+    expect(html).toContain('>https://example.com<span class="external-link-mark"');
   });
 
   it('does not linkify URLs inside inline or fenced code', () => {
@@ -335,9 +335,9 @@ describe('renderMarkdown', () => {
     const html = renderMarkdown('Visit https://example.com/docs. Also (https://example.com/a_(b)).');
 
     expect(html).toContain('href="https://example.com/docs"');
-    expect(html).toContain('https://example.com/docs</a>.');
+    expect(html).toContain('https://example.com/docs<span class="external-link-mark"');
     expect(html).toContain('href="https://example.com/a_(b)"');
-    expect(html).toContain('https://example.com/a_(b)</a>).');
+    expect(html).toContain('https://example.com/a_(b)<span class="external-link-mark"');
   });
 
   it('does not linkify unsafe or protocol-relative bare URLs', () => {
@@ -422,6 +422,10 @@ describe('renderMarkdown', () => {
 
     expect(preCount(html)).toBe(1);
     expect(html).toContain('```json');
+  });
+
+  it('joins the wrapped lines of a guide paragraph', () => {
+    expect(renderDocsMarkdown('One wrapped\nsentence.')).toContain('<p>One wrapped\nsentence.</p>');
   });
 
   it('wraps docs tables and code blocks in local overflow containers', () => {
@@ -524,7 +528,7 @@ describe('renderInlineMarkdown', () => {
     const html = renderInlineMarkdown('Visit https://example.com now.');
 
     expect(html).toContain('href="https://example.com"');
-    expect(html).toContain('>https://example.com</a>');
+    expect(html).toContain('>https://example.com<span class="external-link-mark"');
   });
 });
 

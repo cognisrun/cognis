@@ -472,8 +472,9 @@ def test_approval_mode_validation_and_default() -> None:
     for value in (None, "deny", "", 1):
         with pytest.raises(ValidationError):
             AgentCapabilities(approval_mode=value)
-    with pytest.raises(ValidationError):
-        AgentCapabilities(approval_mode="unattended", guardrails_backend="none")
+    # Without guardrails nothing asks for approval, so the mode is allowed there too.
+    unguarded = AgentCapabilities(approval_mode="unattended", guardrails_backend="none")
+    assert unguarded.approval_mode == "unattended"
     assert "interaction_mode" not in _intaris_session_policy("/tmp/work", agent=None)
 
 

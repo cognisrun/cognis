@@ -440,6 +440,20 @@ def test_action_run_ui_type_reads_only_response_fields() -> None:
     assert ActionRunResponse.model_validate({**run, "joined": "unchanged"}).joined == "unchanged"
 
 
+def test_start_work_ui_types_match_the_api_models() -> None:
+    from cognis.api.models import StartWorkRequest, StartWorkResponse
+
+    source = Path("ui/src/lib/types/api.ts").read_text()
+    for model in (StartWorkRequest, StartWorkResponse):
+        body = re.search(rf"export interface {model.__name__} \{{(.*?)\}}", source, re.S)
+        assert body is not None
+        assert set(re.findall(r"(\w+)\??:", body.group(1))) == set(model.model_fields)
+    request = StartWorkRequest.model_validate(
+        {"block_id": "b", "key": "k", "verb": "fix", "idempotency_key": "i", "title": "x"}
+    )
+    assert "title" not in request.model_dump()
+
+
 def test_context_window_preview_contract_matches_producer_and_ui() -> None:
     from cognis.core.context_window_preview import context_window_options
     from cognis.models.agent import MIN_CONTEXT_WINDOW_LIMIT, AgentLLMConfig, AgentRuntimeProfile
@@ -1419,6 +1433,15 @@ def test_background_work_item_controls_contract() -> None:
         "action": "stop",
         "status": "killed",
     }
+
+
+def test_work_item_send_request_contract() -> None:
+    from cognis.api.models import WorkItemSendRequest
+
+    assert WorkItemSendRequest(text="x" * 8000).text == "x" * 8000
+    for text in ("", "x" * 8001):
+        with pytest.raises(ValidationError):
+            WorkItemSendRequest(text=text)
 
 
 def test_message_provenance_contract_accepts_remote_and_private_authorship() -> None:
@@ -3350,6 +3373,7 @@ def test_package_routes_return_the_contract_models() -> None:
         ("/api/v1/package-plans/{plan_id}", "get"): "PackagePlan",
         ("/api/v1/package-plans/{plan_id}/apply", "post"): "PackagePlanResult",
         ("/api/v1/package-plans/{plan_id}/discard", "post"): "PackagePlan",
+        ("/api/v1/package-share-targets", "get"): "ShareTarget[]",
         ("/api/v1/package-apps/preview", "get"): "PackageMakeAppPreview",
         ("/api/v1/package-apps", "post"): "PackageMakeAppResult",
         ("/api/v1/package-releases", "post"): "PackageReleaseResult",
@@ -3580,3 +3604,148 @@ def test_package_plan_represents_every_operation_the_planner_produces() -> None:
         assert (
             PackageOperationResult.model_validate({"index": 0, "status": status}).status == status
         )
+
+
+def test_credential_response_reports_the_source_and_matches_the_ui_type() -> None:
+    from cognis.api.models import AttentionActionDisplay, CredentialResponse
+    from cognis.api.serializers import credential_to_response
+    from cognis.models.credential import CredentialRecord
+
+    source = Path("ui/src/lib/types/api.ts").read_text()
+
+    def ui_fields(name: str) -> set[str]:
+        body = re.search(rf"export interface {name} \{{(.*?)\n\}}", source, re.S)
+        assert body is not None, name
+        return set(re.findall(r"^\s+(\w+)\??:", body.group(1), re.M))
+
+    assert ui_fields("CredentialMetadata") == set(CredentialResponse.model_fields)
+    assert ui_fields("AttentionActionDisplay") == set(AttentionActionDisplay.model_fields)
+    assert CredentialResponse.model_fields["source"].is_required() is False
+
+    builtin = CredentialRecord(
+        credential_id="mail", user_email="alice@example.org", kind="token", label="Mail"
+    )
+    linked = builtin.model_copy(update={"source": "vaultwarden", "field_names": ["password"]})
+    assert credential_to_response(builtin).model_dump(mode="json")["source"] == "builtin"
+    assert credential_to_response(linked).model_dump(mode="json")["source"] == "vaultwarden"
+
+
+def test_credential_store_models_match_the_ui_types() -> None:
+    from datetime import UTC, datetime
+
+    from cognis.api.models import (
+        CredentialStoreCreateRequest,
+        CredentialStoreEnabledRequest,
+        CredentialStoreOperatorPayload,
+        CredentialStoreOperatorRequest,
+        CredentialStoreResponse,
+        CredentialStoreServerResponse,
+        CredentialStoreTestDraftRequest,
+        CredentialStoreTestResponse,
+        CredentialStoreUpdateRequest,
+    )
+    from cognis.api.serializers import (
+        credential_store_server_to_response,
+        credential_store_test_to_response,
+        credential_store_to_response,
+    )
+    from cognis.core.credential_stores import CredentialStoreConnection, CredentialStoreOperator
+    from cognis.models.credential import SUPPORTED_CREDENTIAL_KINDS
+    from cognis.providers.credentials.vaultwarden_connection import (
+        ERROR_CODES,
+        ConnectionTestResult,
+    )
+    from cognis.providers.credentials.vaultwarden_servers import SERVER_CATALOG
+
+    source = Path("ui/src/lib/types/api.ts").read_text()
+
+    def ui_fields(name: str) -> set[str]:
+        body = re.search(rf"export interface {name} \{{(.*?)\n\}}", source, re.S)
+        assert body is not None, name
+        return set(re.findall(r"^\s+(\w+)\??:", body.group(1), re.M))
+
+    assert ui_fields("CredentialStoreConnection") == set(CredentialStoreResponse.model_fields)
+    assert ui_fields("CredentialStoreCreatePayload") == set(
+        CredentialStoreCreateRequest.model_fields
+    )
+    assert ui_fields("CredentialStoreUpdatePayload") == set(
+        CredentialStoreUpdateRequest.model_fields
+    )
+    assert ui_fields("CredentialStoreEnabledPayload") == set(
+        CredentialStoreEnabledRequest.model_fields
+    )
+    assert ui_fields("CredentialStoreOperator") == set(CredentialStoreOperatorPayload.model_fields)
+    assert ui_fields("CredentialStoreOperatorRequest") == set(
+        CredentialStoreOperatorRequest.model_fields
+    )
+    modes = re.search(r"export type CredentialStoreOperatorMode =(.*?);", source, re.S)
+    assert modes is not None
+    assert set(re.findall(r"'(\w+)'", modes.group(1))) == {"read", "read_write"}
+    assert ui_fields("CredentialStoreServerInfo") == set(CredentialStoreServerResponse.model_fields)
+    assert ui_fields("CredentialStoreTestDraftPayload") == set(
+        CredentialStoreTestDraftRequest.model_fields
+    )
+    assert ui_fields("CredentialStoreTestResult") == set(CredentialStoreTestResponse.model_fields)
+    states = re.search(r"export type CredentialStoreReplicaState =(.*?);", source, re.S)
+    assert states is not None
+    assert set(re.findall(r"'(\w+)'", states.group(1))) == {
+        "idle",
+        "unlocking",
+        "ready",
+        "stale",
+        "error",
+    }
+    dumped_server = credential_store_server_to_response(SERVER_CATALOG[0]).model_dump(mode="json")
+    assert set(dumped_server) == ui_fields("CredentialStoreServerInfo")
+    failed = credential_store_test_to_response(
+        ConnectionTestResult(False, None, None, ERROR_CODES[0])
+    )
+    assert set(failed.model_dump(mode="json")) == ui_fields("CredentialStoreTestResult")
+    assert not {"name", "message", "items", "item_names"} & set(
+        CredentialStoreTestResponse.model_fields
+    )
+    # No field of a response can carry a credential value.
+    assert not {"payload", "client_secret", "master_password", "email"} & set(
+        CredentialStoreResponse.model_fields
+    )
+
+    kinds = re.search(r"export type CredentialKind =(.*?);", source, re.S)
+    assert kinds is not None
+    assert set(re.findall(r"'(\w+)'", kinds.group(1))) == set(SUPPORTED_CREDENTIAL_KINDS)
+    assert "bitwarden_account" in SUPPORTED_CREDENTIAL_KINDS
+    servers = re.search(r"export type CredentialStoreServer =(.*?);", source, re.S)
+    assert servers is not None
+    assert set(re.findall(r"'(\w+)'", servers.group(1))) == {
+        "bitwarden_us",
+        "bitwarden_eu",
+        "custom",
+    }
+
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    connection = CredentialStoreConnection(
+        connection_id="csc_1",
+        name="Home",
+        provider="bitwarden",
+        server="custom",
+        base_url="https://vault.example.org",
+        credential_id="vault",
+        credential_label="Vault",
+        enabled=True,
+        revision=3,
+        link_count=2,
+        last_ok_at=None,
+        last_error_code=None,
+        last_error_at=None,
+        created_at=now,
+        updated_at=now,
+        replica_state="ready",
+        operators=(CredentialStoreOperator(agent_id="agent-1", mode="read"),),
+    )
+    dumped = credential_store_to_response(connection).model_dump(mode="json")
+    assert set(dumped) == ui_fields("CredentialStoreConnection")
+    assert dumped["operators"] == [{"agent_id": "agent-1", "mode": "read"}]
+    assert (dumped["revision"], dumped["link_count"], dumped["base_url"]) == (
+        3,
+        2,
+        "https://vault.example.org",
+    )

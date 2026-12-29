@@ -152,8 +152,8 @@ def test_static_exports_link_to_the_video_and_never_embed_a_player(target: str) 
     page = render_standalone_html(_row(payload), render_target=target)
     assert "<iframe" not in page
     assert (
-        'href="https://www.youtube.com/watch?v=dQw4w9WgXcQ&amp;t=75s">Přehrát na YouTube</a>'
-        in page
+        'href="https://www.youtube.com/watch?v=dQw4w9WgXcQ&amp;t=75s">Přehrát na YouTube'
+        '<span class="external-link-mark" role="img" aria-label="(otevře externí web)">' in page
     )
     assert "<strong>Guji</strong>" in page
     assert "Žádné video." in page

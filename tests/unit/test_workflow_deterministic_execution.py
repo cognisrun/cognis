@@ -965,7 +965,12 @@ async def _engine_runtime(
         step_evaluator=SimpleNamespace(),
         workflow_registry=SimpleNamespace(),
         session_manager=SimpleNamespace(
-            mark_completed=AsyncMock(), refresh_intaris_session_policy=AsyncMock()
+            mark_completed=AsyncMock(),
+            refresh_intaris_session_policy=AsyncMock(),
+            # A failure with no result conversation goes to the agent's main chat.
+            get_or_create_agent_direct_conversation=AsyncMock(
+                return_value=SimpleNamespace(conversation_id="conversation-main")
+            ),
         ),
         event_bus=event_bus,
         pause_waiter=SimpleNamespace(),
@@ -989,6 +994,51 @@ async def _engine_runtime(
 
     workflow_engine.execute_workflow = execute_pinned
     return db_engine, session_factory, workflow_engine, task, event_bus
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("task_agent_guardrails", ["none", "intaris"])
+async def test_a_step_follows_the_guardrails_setting_of_the_agent_that_owns_its_run(
+    tmp_path, task_agent_guardrails
+):
+    from sqlalchemy import update
+
+    from cognis.store.models import Agent
+
+    db_engine, factory, engine, task, _ = await _engine_runtime(tmp_path)
+    other = "intaris" if task_agent_guardrails == "none" else "none"
+    async with factory() as session:
+        await create_agent(
+            session,
+            agent_id="agent-2",
+            owner_email=task.created_by,
+            name="Second primary",
+            status="active",
+        )
+        for agent_id, backend in (("agent-1", task_agent_guardrails), ("agent-2", other)):
+            await session.execute(
+                update(Agent)
+                .where(Agent.agent_id == agent_id)
+                .values(capabilities={"guardrails_backend": backend})
+            )
+        await session.commit()
+
+    async def step_setting(agent_override: str | None) -> str:
+        _, agent = await engine._resolve_step_agents(
+            task,
+            StepDefinition(name="work", type="run", prompt="Work", agent_override=agent_override),
+        )
+        assert agent.agent_id == (agent_override or "agent-1")
+        return agent.capabilities.guardrails_backend
+
+    try:
+        assert await step_setting(None) == task_agent_guardrails
+        # A specialist works for the task's agent, like a delegate; another
+        # primary agent is its own configuration boundary.
+        assert await step_setting("system:explore") == task_agent_guardrails
+        assert await step_setting("agent-2") == other
+    finally:
+        await db_engine.dispose()
 
 
 @pytest.mark.asyncio

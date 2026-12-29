@@ -1,0 +1,302 @@
+{
+  "workflow_id": "work-board-sweep",
+  "name": "Work board sweep",
+  "description": "Collects the due sources of one Work board into its ledger and merges them into items and links (docs/specs/work-board-v2.md §1), linking by url, thread and closes; the merge closes watches whose link reached their state and marks events due for preparation and processing. When conversations of items changed, the setup agent proposes links and promises in a sweep proposal; what the setup allows without asking is applied by the board's apply workflow. Deterministic and silent when nothing is due or only program and feed sources are due; the setup agent runs only for due skill sources. vars: ledger (lineage ID), mode (full or delta). Sources, working hours and time zone are read from the ledger's meta; a request row (sweep now, refresh one item, seed) is taken by the next delta.",
+  "tags": ["work-board", "deterministic"],
+  "interaction": {"mode": "none"},
+  "work": {"mode": "plan.mode"},
+  "steps": [
+    {
+      "name": "plan",
+      "type": "tool_call",
+      "tool_call": {
+        "tool": "data_sql",
+        "allow_side_effects": true,
+        "args": {
+          "sources": {"w": "{{ vars.ledger }}"},
+          "params": {"mode": "{{ vars.mode }}"},
+          "sql": ""
+        },
+        "outputs": {
+          "due": "{{ result.value.rows[0].due }}",
+          "mode": "{{ result.value.rows[0].mode }}",
+          "request": "{{ result.value.rows[0].request }}",
+          "key": "{{ result.value.rows[0].key }}",
+          "sweep_id": "{{ result.value.rows[0].sweep_id }}",
+          "sources": "{{ result.value.rows[0].sources }}",
+          "programs": "{{ result.value.rows[0].programs }}",
+          "feeds": "{{ result.value.rows[0].feeds }}",
+          "skills": "{{ result.value.rows[0].skills }}",
+          "skill_count": "{{ result.value.rows[0].skill_count }}",
+          "vocabulary": "{{ result.value.rows[0].vocabulary }}",
+          "reads": "{{ result.value.rows[0].reads }}",
+          "refresh": "{{ result.value.rows[0].refresh }}"
+        },
+        "fail_on_error": true
+      }
+    },
+    {
+      "name": "refresh_gate",
+      "type": "condition",
+      "condition": {"if": "{{ steps.plan.outputs.refresh }}", "then": "refresh", "else": "has_due"}
+    },
+    {
+      "name": "refresh",
+      "type": "tool_call",
+      "on_error": "continue",
+      "tool_call": {
+        "tool": "data_sql",
+        "allow_side_effects": true,
+        "args": {"sources": {"w": "{{ vars.ledger }}"}, "sql": [], "commit": "work board: refresh focus", "rebase": true},
+        "fail_on_error": true
+      }
+    },
+    {
+      "name": "has_due",
+      "type": "condition",
+      "condition": {"if": "{{ steps.plan.outputs.due > 0 }}", "then": "open", "else": "idle"}
+    },
+    {
+      "name": "idle",
+      "type": "complete",
+      "complete": {
+        "status": "completed",
+        "summary": "No source is due.",
+        "outputs": {},
+        "notification": {"mode": "silent", "reason": "nothing due"}
+      }
+    },
+    {
+      "name": "open",
+      "type": "tool_call",
+      "tool_call": {
+        "tool": "data_sql",
+        "allow_side_effects": true,
+        "args": {
+          "sources": {"w": "{{ vars.ledger }}"},
+          "params": {
+            "sweep": "{{ steps.plan.outputs.sweep_id }}",
+            "mode": "{{ steps.plan.outputs.mode }}",
+            "sources": "{{ steps.plan.outputs.sources }}",
+            "key": "{{ steps.plan.outputs.key }}",
+            "request": "{{ steps.plan.outputs.request }}",
+            "run": "{{ vars.mode }}",
+            "reads": "{{ steps.plan.outputs.reads }}"
+          },
+          "sql": [
+            "UPDATE w.sweeps SET finished_at = now(), gaps = sources, abandoned = true WHERE finished_at IS NULL AND (started_at <= now() - INTERVAL 6 HOUR OR coalesce(run, $run) = $run)",
+            "DELETE FROM w.stage_items WHERE rowid IN (SELECT rid FROM w.staged WHERE sweep_id <> $sweep AND sweep_id IN (SELECT sweep_id FROM w.sweeps WHERE finished_at IS NOT NULL AND mode <> 'seed'))",
+            "DELETE FROM w.stage_status WHERE sweep_id <> $sweep AND sweep_id IN (SELECT sweep_id FROM w.sweeps WHERE finished_at IS NOT NULL)",
+            "DELETE FROM w.stage_calendar WHERE sweep_id <> $sweep AND sweep_id IN (SELECT sweep_id FROM w.sweeps WHERE finished_at IS NOT NULL)",
+            "DELETE FROM w.stage_cursors WHERE sweep_id <> $sweep AND sweep_id IN (SELECT sweep_id FROM w.sweeps WHERE finished_at IS NOT NULL)",
+            "DELETE FROM w.curation_stage WHERE coalesce(sweep_id, '') NOT IN (SELECT sweep_id FROM w.sweeps WHERE run IS DISTINCT FROM $run AND started_at > now() - INTERVAL 6 HOUR)",
+            "DELETE FROM w.curation_seen WHERE sweep_id NOT IN (SELECT sweep_id FROM w.sweeps WHERE run IS DISTINCT FROM $run AND started_at > now() - INTERVAL 6 HOUR)",
+            "INSERT INTO w.sweeps (sweep_id, mode, sources, item_key, started_at, run, reads) VALUES ($sweep, $mode, CAST($sources AS JSON), $key, now(), $run, CAST($reads AS JSON)) ON CONFLICT (sweep_id) DO UPDATE SET mode = excluded.mode, item_key = excluded.item_key, sources = excluded.sources, started_at = excluded.started_at, finished_at = NULL, coverage = NULL, gaps = NULL, partial = NULL, abandoned = NULL, run = excluded.run, reads = excluded.reads WHERE w.sweeps.new IS NULL",
+            "DELETE FROM w.stage_status WHERE sweep_id = $sweep AND $mode = 'seed'",
+            "INSERT INTO w.stage_status SELECT DISTINCT $sweep, source, true, NULL FROM w.staged WHERE sweep_id = $sweep AND $mode = 'seed'",
+            "INSERT INTO w.log SELECT now(), NULL, current_actor(), 'request_ignored', problem FROM w.sweep_request WHERE problem IS NOT NULL",
+            "DELETE FROM w.meta WHERE key = 'request' AND EXISTS (SELECT 1 FROM w.sweep_request WHERE problem IS NOT NULL)",
+            "UPDATE w.meta SET value = CAST(json_merge_patch(CAST(value AS JSON), json_object('sweep', $sweep, 'tries', coalesce(TRY_CAST(CAST(value AS JSON)->>'tries' AS INTEGER), 0) + 1)) AS VARCHAR) WHERE key = 'request' AND value = $request"
+          ],
+          "commit": "work board: open sweep",
+          "rebase": true
+        },
+        "fail_on_error": true
+      }
+    },
+    {
+      "name": "collect",
+      "type": "program",
+      "on_error": "continue",
+      "program": {
+        "language": "python",
+        "description": "Call the due program collectors and copy the due feeds into the stage, one commit per source.",
+        "code": "",
+        "inputs": {
+          "ledger": "{{ vars.ledger }}",
+          "sweep_id": "{{ steps.plan.outputs.sweep_id }}",
+          "mode": "{{ steps.plan.outputs.mode }}",
+          "key": "{{ steps.plan.outputs.key }}",
+          "programs": "{{ steps.plan.outputs.programs }}",
+          "feeds": "{{ steps.plan.outputs.feeds }}"
+        },
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "ledger": {"type": "string", "pattern": "^art_[0-9a-f]{32}$"},
+            "sweep_id": {"type": "string"},
+            "mode": {"type": "string"},
+            "key": {"type": ["string", "null"]},
+            "programs": {"type": "string"},
+            "feeds": {"type": "string"}
+          },
+          "required": ["ledger", "sweep_id", "mode", "programs", "feeds"]
+        },
+        "output_schema": {"type": "object", "properties": {"sources": {"type": "array"}}, "required": ["sources"]},
+        "tools": ["builtin:data_sql"],
+        "allow_side_effects": true,
+        "limits": {"wall_seconds": 240, "max_calls": 120, "concurrency": 1}
+      }
+    },
+    {
+      "name": "has_skills",
+      "type": "condition",
+      "condition": {"if": "{{ steps.plan.outputs.skill_count > 0 }}", "then": "skills", "else": "merge"}
+    },
+    {
+      "name": "skills",
+      "type": "run",
+      "objective": "Collect the due Work board sources into the sweep's stage.",
+      "prompt": "You collect items for a Work board. The ledger is alias `w` = `{{ vars.ledger }}`. This sweep is `{{ steps.plan.outputs.sweep_id }}` in mode `{{ steps.plan.outputs.mode }}`{% if steps.plan.outputs.key %}, refreshing only the item `{{ steps.plan.outputs.key }}`{% endif %}.\n\nDue sources (JSON): {{ steps.plan.outputs.skills }}\n\nA source's `scope`, when set, says what a complete read of it is (for example only direct chats): read exactly that, and report the source as read completely when you covered its scope. For each source: load its `skill` and use it to find the items of the listed `kinds` that changed since `since` (all open items when `since` is null or the source's `read` is full). Read at most `pages` pages of results per source. When the source has a `cursor`, continue that earlier read from it instead of starting over. When you stop at `pages` with results left, keep where to continue as the source's cursor (the token the skill or API gives for the next page, else the last key and time you read): the board merges what you read and the next sweep continues from there. Read only; never archive, move, label, reply or change anything in the source, unless the source has `cleanup: true`, in which case run the skill's own cleanup exactly as it describes after collecting.\n\nThen write everything with ONE `data_sql` call with `commit` and `rebase: true` (another sweep may commit to the ledger meanwhile): for each item one row `INSERT INTO w.stage_items (sweep_id, source, key, system, kind, url, title, summary_md, status, owner, waiting_on, due_at, priority, last_verified_at, evidence_line, thread, closes, labels, attrs, updated_at, last_activity_at, last_actor, last_comment, asks_me) VALUES (...)` and for each source one row `INSERT INTO w.stage_status VALUES ('<sweep>', '<source id>', <true when you read it completely or up to its pages, else false>, <short reason or NULL>)`, and for each source you stopped at its `pages` with results left also `INSERT INTO w.stage_cursors VALUES ('<sweep>', '<source id>', '<where to continue>')`. Rules: `key` is the item's stable ID in its source and starts with the source's `key_prefix`; when the source has a `key_rule`, build every key exactly as it says, so the same item always gets the same key; `url` is https or NULL; `title` at most 300 characters; `summary_md` at most 500 characters of your own words; `owner` the source's ID of the person or team that owns the item (for something the person authored, the author); `waiting_on` the source's ID of whoever must act next (for a request of the person, the person), NULL when nobody is named; `updated_at` when the object last changed in the source and `last_activity_at` when someone last acted on it (a comment, review, commit or message), both as the source states them, and `last_actor` who that was; every item needs at least one of the two times; `last_comment` one line of at most 200 characters, in your own words, on what the last comment or message says, and `asks_me` true when it asks something of the person (a question, a request, a review), false when it does not, both NULL when the item has no comment; `evidence_line` one short line on where you saw it; `thread` the source's ID of the conversation the item belongs to (a mail or chat thread) or NULL; `closes` the key of another item this one closes (a change that resolves a reported problem) or NULL; `labels` a JSON list of the source's labels or tags or NULL; `attrs` a JSON object of facts the board may group by (for example a name, scope or severity as the source states them), with `names`: the display name the source gives for each ID in owner, waiting_on and last_actor (an object of ID to name), or NULL. For a source of kind `calendar`, write each event from now to 7 days ahead as `INSERT INTO w.stage_calendar (sweep_id, source, id, starts_at, ends_at, title, attendees, url) VALUES (...)` with `attendees` a JSON list of names, and no item rows. Write plain text values, not JSON. Never copy message bodies.\n\n`kind` and `status` only from this vocabulary (kind/status -> lane: what it means; evidence it needs):\n{{ steps.plan.outputs.vocabulary }}\n\nA kind's own line (before its pairs) says what to read first and who is its owner and waiting_on; follow it, since the guard refuses an item whose owner and waiting_on are swapped. Give an item a status only when you saw the evidence that status needs. When the evidence is missing or you cannot read it (for example a check or review state the skill does not show), use the status `unknown` of its kind; never guess. If the guard refuses the batch, fix the rows it names and commit again. Do not write any other table.",
+      "completion": {"evaluate": false, "max_attempts": 1, "on_exhausted": "continue"},
+      "require_deliverable": false
+    },
+    {
+      "name": "merge",
+      "type": "tool_call",
+      "tool_call": {
+        "tool": "data_sql",
+        "allow_side_effects": true,
+        "args": {
+          "sources": {"w": "{{ vars.ledger }}"},
+          "params": {"sweep": "{{ steps.plan.outputs.sweep_id }}"},
+          "sql": [],
+          "commit": "work board: merge",
+          "rebase": true
+        },
+        "outputs": {
+          "new": "{{ result.value.rows[0].new }}",
+          "changed": "{{ result.value.rows[0].changed }}",
+          "retired": "{{ result.value.rows[0].retired }}",
+          "gaps": "{{ result.value.rows[0].gaps }}",
+          "threads": "{{ result.value.rows[0].threads }}",
+          "thread_count": "{{ result.value.rows[0].thread_count }}"
+        },
+        "fail_on_error": true
+      }
+    },
+    {
+      "name": "refresh_merged",
+      "type": "tool_call",
+      "on_error": "continue",
+      "tool_call": {
+        "tool": "data_sql",
+        "allow_side_effects": true,
+        "args": {"sources": {"w": "{{ vars.ledger }}"}, "sql": [], "commit": "work board: refresh focus", "rebase": true},
+        "fail_on_error": true
+      }
+    },
+    {
+      "name": "has_threads",
+      "type": "condition",
+      "condition": {"if": "{{ steps.merge.outputs.thread_count > 0 }}", "then": "enrich", "else": "curate_gate"}
+    },
+    {
+      "name": "enrich",
+      "type": "run",
+      "objective": "Propose links and promises for the Work board items whose conversations changed.",
+      "prompt": "",
+      "completion": {"evaluate": false, "max_attempts": 1, "on_exhausted": "continue"},
+      "require_deliverable": false
+    },
+    {
+      "name": "settle",
+      "type": "tool_call",
+      "tool_call": {
+        "tool": "data_sql",
+        "allow_side_effects": true,
+        "args": {
+          "sources": {"w": "{{ vars.ledger }}"},
+          "params": {"id": "sweep:{{ steps.plan.outputs.sweep_id }}", "authorize": "", "targets": ""},
+          "sql": [],
+          "commit": "work board: settle proposal",
+          "rebase": true
+        },
+        "fail_on_error": true
+      }
+    },
+    {
+      "name": "curate_gate",
+      "type": "condition",
+      "condition": {"if": "{{ steps.plan.outputs.mode == 'full' }}", "then": "curate_open", "else": "done"}
+    },
+    {
+      "name": "curate_open",
+      "type": "tool_call",
+      "tool_call": {
+        "tool": "data_sql",
+        "allow_side_effects": true,
+        "args": {
+          "sources": {"w": "{{ vars.ledger }}"},
+          "params": {"sweep": "{{ steps.plan.outputs.sweep_id }}"},
+          "sql": [
+            "DELETE FROM w.curation_seen WHERE sweep_id = $sweep",
+            "INSERT INTO w.curation_seen (sweep_id, item_id, fingerprint, evidence) SELECT $sweep, c.id, i.fingerprint, f.evidence FROM w.curate_input c JOIN w.items i ON i.id = c.id JOIN w.focus_live f ON f.id = c.id",
+            "SELECT (SELECT count(*) FROM w.curate_input) AS items, coalesce((SELECT nullif(trim(TRY_CAST(value AS JSON)->>'criteria'), '') FROM w.meta WHERE key = 'curation'), (SELECT string_agg(preset->>'curation', chr(10) || chr(10) ORDER BY i) FROM w.vocab_presets WHERE (preset->>'curation') IS NOT NULL), 'Put on Next up only what is the person''s move now, with a stated reason; everything else goes to watch, waiting or cleanup.') AS criteria, least(greatest(coalesce(TRY_CAST((SELECT TRY_CAST(value AS JSON)->>'top_n' FROM w.meta WHERE key = 'curation') AS INTEGER), 3), 1), 5) AS top_n, least(greatest(coalesce(TRY_CAST((SELECT TRY_CAST(value AS JSON)->>'next_up_max' FROM w.meta WHERE key = 'curation') AS INTEGER), 7), 1), 12) AS next_up_max, (SELECT string_agg(reason || ': ' || definition, chr(10) ORDER BY weight DESC) FROM w.reasons) AS reasons, coalesce((SELECT nullif(trim(TRY_CAST(value AS JSON)->>'evidence'), '') FROM w.meta WHERE key = 'curation'), 'None named; use only journal entries linked to an item (journal_item_id).') AS evidence"
+          ],
+          "commit": "work board: curation input",
+          "rebase": true
+        },
+        "outputs": {
+          "items": "{{ result.value.rows[0].items }}",
+          "criteria": "{{ result.value.rows[0].criteria }}",
+          "top_n": "{{ result.value.rows[0].top_n }}",
+          "next_up_max": "{{ result.value.rows[0].next_up_max }}",
+          "reasons": "{{ result.value.rows[0].reasons }}",
+          "evidence": "{{ result.value.rows[0].evidence }}"
+        },
+        "fail_on_error": true
+      }
+    },
+    {
+      "name": "has_items",
+      "type": "condition",
+      "condition": {"if": "{{ steps.curate_open.outputs.items > 0 }}", "then": "curate", "else": "done"}
+    },
+    {
+      "name": "curate",
+      "type": "run",
+      "objective": "Judge the open Work board items: what is the person's move, why, the next step, Today's top and Next up.",
+      "prompt": "",
+      "completion": {"evaluate": false, "max_attempts": 1, "on_exhausted": "continue"},
+      "require_deliverable": false
+    },
+    {
+      "name": "curated",
+      "type": "tool_call",
+      "tool_call": {
+        "tool": "data_sql",
+        "allow_side_effects": true,
+        "args": {
+          "sources": {"w": "{{ vars.ledger }}"},
+          "params": {"sweep": "{{ steps.plan.outputs.sweep_id }}", "top_n": "{{ steps.curate_open.outputs.top_n }}"},
+          "sql": [],
+          "commit": "work board: curation",
+          "rebase": true
+        },
+        "fail_on_error": true
+      }
+    },
+    {
+      "name": "refresh_curated",
+      "type": "tool_call",
+      "on_error": "continue",
+      "tool_call": {
+        "tool": "data_sql",
+        "allow_side_effects": true,
+        "args": {"sources": {"w": "{{ vars.ledger }}"}, "sql": [], "commit": "work board: refresh focus", "rebase": true},
+        "fail_on_error": true
+      }
+    },
+    {
+      "name": "done",
+      "type": "complete",
+      "complete": {
+        "status": "completed",
+        "summary": "Sweep merged: {{ steps.merge.outputs.new }} new, {{ steps.merge.outputs.changed }} changed, {{ steps.merge.outputs.retired }} retired.",
+        "outputs": {},
+        "notification": {"mode": "silent", "reason": "the board shows it"}
+      }
+    }
+  ]
+}

@@ -257,6 +257,7 @@ describe('executor helpers', () => {
             memory: null,
             accelerators: null,
             ollama_model_store: null,
+            shared_memory: null,
             ollama: null,
             runtime: null
           }
@@ -276,6 +277,7 @@ describe('executor helpers', () => {
           memory: null,
           accelerators: null,
           ollama_model_store: null,
+          shared_memory: null,
           ollama: null,
           runtime: null
         }
@@ -284,6 +286,60 @@ describe('executor helpers', () => {
 
     expect(critical.state).toBe('critical');
     expect(critical.detail).toContain('CPU');
+
+    const sharedMemoryFull = executorHealth(
+      executor({
+        resource_snapshot: {
+          schema_version: 1,
+          observed_at: '2026-07-13T10:00:00Z',
+          freshness: { age_seconds: 10, stale_after_seconds: 120, stale: false },
+          os: 'linux',
+          arch: 'x86_64',
+          cpu: null,
+          memory: null,
+          accelerators: null,
+          ollama_model_store: null,
+          shared_memory: { total_bytes: 8 * 1024 ** 3, free_bytes: 4096 },
+          ollama: null,
+          runtime: null
+        }
+      })
+    );
+
+    expect(sharedMemoryFull.state).toBe('critical');
+    expect(sharedMemoryFull.detail).toBe('Shared memory is at 100%.');
+  });
+
+  it('reports an executor that cannot record tool calls as refusing them', () => {
+    const withJournal = (state: 'ok' | 'unavailable') =>
+      executorHealth(
+        executor({
+          resource_snapshot: {
+            schema_version: 1,
+            observed_at: '2026-07-13T10:00:00Z',
+            freshness: { age_seconds: 10, stale_after_seconds: 120, stale: false },
+            os: 'linux',
+            arch: 'x86_64',
+            cpu: null,
+            memory: null,
+            accelerators: null,
+            ollama_model_store: null,
+            shared_memory: null,
+            ollama: null,
+            runtime: {
+              uptime_seconds: 60,
+              active_calls: 0,
+              configured: true,
+              state: 'active',
+              receipt_journal: { state, set_aside_at: '2026-07-13T09:59:00Z', set_aside_reason: 'sqlite_corrupt' }
+            }
+          }
+        })
+      );
+
+    expect(withJournal('unavailable')).toMatchObject({ state: 'critical', label: 'Refusing tool calls' });
+    // A journal replaced after damage works again and needs no attention.
+    expect(withJournal('ok').state).toBe('healthy');
   });
 
   it('summarizes degraded MCP server names', () => {

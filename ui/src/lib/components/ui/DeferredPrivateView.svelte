@@ -4,14 +4,20 @@
   import { apiUrl } from '$lib/config';
   import { getFeedbackContext } from '$lib/feedback/context';
   import type { DeferredDefinition } from './deferred-definition';
-  let { definition, viewProps, label, onClose, guard, modal = false }: {
+  import { asyncBlockWaiter } from '$lib/chat-v2/row-heights';
+  let { definition, viewProps, label, onClose, guard, modal = false, quiet = false }: {
     definition: DeferredDefinition<P>; viewProps: P; label: string;
     onClose?: () => void; guard?: () => void; modal?: boolean;
+    /** Takes no space while loading (a control that appears in place); errors still show. */
+    quiet?: boolean;
   } = $props();
   let Loaded = $state<Component<P> | null>(untrack(() => definition.peek()));
   let error = $state('');
   let attempt = $state(0);
   let revoked = $state(false);
+  // In a chat row, the row keeps its settled height until the view is there.
+  const waiter = asyncBlockWaiter();
+  $effect(() => waiter.waiting(!Loaded && !error));
   const origin = getFeedbackContext();
   const originAtMount = untrack(() => JSON.stringify(origin.context));
   let pendingElement = $state<HTMLDivElement>();
@@ -76,6 +82,8 @@
 </script>
 {#if Loaded}
   <Loaded {...viewProps} />
+{:else if quiet && !error && !onClose}
+  <span class="sr-only" role="status">Loading {label}…</span>
 {:else}
   <div bind:this={pendingElement} tabindex="-1" role={modal ? 'dialog' : undefined} aria-modal={modal ? true : undefined}
     class={`p-3 text-sm ${modal ? 'fixed inset-0 z-50 flex flex-col items-center justify-center bg-canvas' : ''}`} aria-label={label}>

@@ -71,6 +71,18 @@ async def lock_channel_route(session: AsyncSession, account_id: str) -> ChannelA
     return account
 
 
+def route_exclusive_channel(channel_type: str) -> bool:
+    """Whether one managed binding occupies the whole participant route.
+
+    External transports have a single chat thread per route, so a managed
+    conversation must own it. A Cognis app channel gives every managed
+    conversation its own recipient-side topic chat and routes replies by
+    binding, so several may run toward one participant beside one-shot
+    deliveries to the main or contact chat.
+    """
+    return channel_type != "web"
+
+
 async def active_managed_binding_id(
     session: AsyncSession,
     *,
@@ -79,6 +91,10 @@ async def active_managed_binding_id(
     chat_id: str,
     thread_id: str | None,
 ) -> str | None:
+    """Return the managed binding that occupies an exclusive external route.
+
+    Cognis app bindings never occupy the route (see ``route_exclusive_channel``).
+    """
     return (
         await session.execute(
             select(ManagedChannelBinding.binding_id).where(
@@ -86,6 +102,7 @@ async def active_managed_binding_id(
                 ManagedChannelBinding.account_id == account_id,
                 ManagedChannelBinding.chat_id == chat_id,
                 ManagedChannelBinding.thread_key == (thread_id or ""),
+                ManagedChannelBinding.channel_type != "web",
                 ManagedChannelBinding.active_route_key.is_not(None),
             )
         )

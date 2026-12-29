@@ -1,10 +1,13 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Conversation } from '$lib/types/api';
 import {
   DashboardConversationProjectionGate,
   DashboardConversationReadTracker,
   ObservedConversationReadTracker,
+  forgetConversationReads,
+  withConversationRead,
+  withKnownRead,
 } from './conversation-read';
 
 function conversation(overrides: Partial<Conversation> = {}): Conversation {
@@ -100,6 +103,22 @@ describe('DashboardConversationReadTracker', () => {
     await hard.value.initialLoaded(conversation());
     expect(hard.markRead).toHaveBeenCalledOnce();
     expect(hard.reconcile).toHaveBeenCalledOnce();
+  });
+
+  it('marks the same unread version again after a failed read', async () => {
+    const markRead = vi.fn()
+      .mockRejectedValueOnce(new Error('hard'))
+      .mockResolvedValueOnce({ ok: true });
+    const subject = tracker(markRead);
+    const item = conversation();
+    subject.value.open(item.conversation_id);
+    await subject.value.initialLoaded(item);
+    expect(subject.reconcile).toHaveBeenCalledOnce();
+
+    await subject.value.observe([item]);
+
+    expect(markRead).toHaveBeenCalledTimes(2);
+    expect(subject.value.observe([item])).toBeNull();
   });
 
   it('re-marks a newer unread version that arrives while the modal stays open', async () => {
@@ -209,6 +228,49 @@ describe('DashboardConversationReadTracker', () => {
     expect(observed).not.toBeNull();
     await observed;
     expect(subject.markRead).toHaveBeenCalledWith('workspace-conversation');
+  });
+});
+
+describe('withKnownRead', () => {
+  beforeEach(() => forgetConversationReads());
+
+  it('shows a response from before the read as read, and a newer reply as unread', async () => {
+    const subject = tracker();
+    const stale = conversation();
+    subject.value.open(stale.conversation_id);
+    await subject.value.initialLoaded(stale);
+
+    expect(withKnownRead(stale).has_unread).toBe(false);
+    expect(withKnownRead(conversation({ last_message_at: '2026-08-24T12:00:01Z' })).has_unread).toBe(true);
+    expect(withKnownRead(conversation({ conversation_id: 'conversation-2' })).has_unread).toBe(true);
+  });
+
+  it('shows the chat unread again when the server did not store the read', async () => {
+    const dashboard = tracker(vi.fn().mockRejectedValue(new Error('hard')));
+    const item = conversation();
+    dashboard.value.open(item.conversation_id);
+    await dashboard.value.initialLoaded(item);
+    expect(withKnownRead(item).has_unread).toBe(true);
+
+    const chatPage = new ObservedConversationReadTracker({
+      markRead: vi.fn().mockRejectedValue(new Error('hard')),
+      optimisticRead: vi.fn(), isObserved: () => true, reconcile: vi.fn(),
+    });
+    await chatPage.observe({
+      conversationId: item.conversation_id, version: 'cursor-1', readThrough: item.last_message_at!,
+    });
+    expect(withKnownRead(item).has_unread).toBe(true);
+  });
+});
+
+describe('withConversationRead', () => {
+  it('clears unread and advances the read time only when one is known', () => {
+    const unread = conversation({ last_read_at: '2026-08-24T11:00:00Z' });
+
+    expect(withConversationRead(unread, '2026-08-24T12:00:00Z'))
+      .toMatchObject({ has_unread: false, last_read_at: '2026-08-24T12:00:00Z' });
+    expect(withConversationRead(unread, null))
+      .toMatchObject({ has_unread: false, last_read_at: '2026-08-24T11:00:00Z' });
   });
 });
 
@@ -351,5 +413,35 @@ describe('ObservedConversationReadTracker', () => {
 
     expect(markRead).toHaveBeenCalledTimes(2);
     expect(reconcile).toHaveBeenCalledOnce();
+  });
+
+  it('owes the read of a reply nobody saw until the chat is in front again', async () => {
+    let observed = false;
+    const markRead = vi.fn().mockResolvedValue({ ok: true });
+    const subject = new ObservedConversationReadTracker({
+      markRead, optimisticRead: vi.fn(), isObserved: () => observed, reconcile: vi.fn(),
+    });
+    const reply = { conversationId: 'conversation-1', version: 'reply', readThrough: '2026-08-24T12:01:00Z' };
+
+    expect(subject.observe(reply)).toBeNull();
+    expect(subject.owesRead('conversation-1')).toBe(true);
+    observed = true;
+    await subject.observe(reply);
+
+    expect(markRead).toHaveBeenCalledOnce();
+    expect(subject.owesRead('conversation-1')).toBe(false);
+  });
+
+  it('reads a chat again when it is opened again', async () => {
+    const markRead = vi.fn().mockResolvedValue({ ok: true });
+    const subject = new ObservedConversationReadTracker({
+      markRead, optimisticRead: vi.fn(), isObserved: () => true, reconcile: vi.fn(),
+    });
+    const same = { conversationId: 'conversation-1', version: 'reply', readThrough: null };
+    await subject.opened(same);
+    await subject.observe(same);
+    expect(markRead).toHaveBeenCalledOnce();
+    await subject.opened(same);
+    expect(markRead).toHaveBeenCalledTimes(2);
   });
 });

@@ -2,12 +2,12 @@
   import { ListeningCues } from '$lib/utils/listening-cues';
   import { provideFeedbackContext } from '$lib/feedback/context';
   import { CommentWorkspace, provideCommentWorkspace } from '$lib/feedback/comment-workspace';
-  import ChatHeaderMenu from '$lib/components/chat/ChatHeaderMenu.svelte';
+  import ChatHeaderActions from '$lib/components/chat/ChatHeaderActions.svelte';
   import { provideChatNavigation } from '$lib/chat-v2/navigation';
+  import { conversationOrigin } from '$lib/chat-v2/conversation-origin';
   import { performManagedAction } from '$lib/chat-v2/managed-actions';
   import ManagedChannelBadge from '$lib/components/ManagedChannelBadge.svelte';
   import GitFork from 'lucide-svelte/icons/git-fork';
-  import KeepInDockButton from '$lib/components/chat/KeepInDockButton.svelte';
   import { isWorkspaceReplica, openNativeConversationWindow } from '$lib/native/host';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
@@ -33,7 +33,6 @@ import Menu from 'lucide-svelte/icons/menu';
 import Plus from 'lucide-svelte/icons/plus';
 import RefreshCw from 'lucide-svelte/icons/refresh-cw';
 import Search from 'lucide-svelte/icons/search';
-  import MessagesSquare from 'lucide-svelte/icons/messages-square';
 import Filter from 'lucide-svelte/icons/filter';
 import Star from 'lucide-svelte/icons/star';
 import X from 'lucide-svelte/icons/x';
@@ -71,7 +70,7 @@ import X from 'lucide-svelte/icons/x';
   import TimelineViewport from '$lib/components/timeline/TimelineViewport.svelte';
   import Badge from '$lib/components/ui/Badge.svelte';
   import Button from '$lib/components/ui/Button.svelte';
-  import { documentReturn, documentReturnLabel, leaveChat } from '$lib/navigation/document-return';
+  import { documentReturn, documentReturnLabel, leaveChat, leaveChildConversation } from '$lib/navigation/document-return';
   import Card from '$lib/components/ui/Card.svelte';
   import Input from '$lib/components/ui/Input.svelte';
   import ConversationIconButton from '$lib/components/chat/ConversationIconButton.svelte';
@@ -82,12 +81,12 @@ import X from 'lucide-svelte/icons/x';
   import { dashboardConversationWaitingReason } from '$lib/dashboard/dashboard';
   import { partitionSidebarConversationLanes } from '$lib/conversation-sidebar';
   import { mergeWaitingConversations, reconcileWaitingSnapshot } from '$lib/complete-waiting';
-  import { ObservedConversationReadTracker } from '$lib/dashboard/conversation-read';
-  import { hostAllowsObservation } from '$lib/native/host';
+  import { ObservedConversationReadTracker, withKnownRead } from '$lib/dashboard/conversation-read';
+  import { hostAllowsObservation, nativeVisibility } from '$lib/native/host';
   import { getSessionInfo, mergeRuntimeSelection, newestRuntimeSelection, setSessionInfo, mergeSessionInfo, mergeSessionContextUsage, sessionInfoFromDetail, type SessionInfoData } from '$lib/sessionInfoCache';
   import { acceptsSessionDiagnostics, diagnosticsForSession, mergeContextUsage, runtimeModelPresentation } from '$lib/sessionDiagnostics';
   import { diagnosticsFreshness, FocusedSessionDiagnosticsController, type FocusedSessionDiagnosticsState } from '$lib/focusedSessionDiagnostics';
-  import { buildConversationUrl, conversationPendingSnapshotFlags, managedInteractionVisibleInScope, conversationMatchesSidebarProjectionFilter, shouldInsertDirectlyLoadedConversation, conversationAttentionDotClass, conversationAttentionLabel, conversationAttentionTone, conversationActivityValue, conversationReadAcknowledgementAt, conversationShowsAttentionDot, conversationStatusFilterForConversation, conversationTurnModeTone, conversationUpdatedRowPatch, orderedConversationUpdatedRowPatch, chatV2RuntimeConversationPatch, getConversationRetryScope, groupConversationsByActivity, lastOpenedConversationEntry, managedConversationTurnState, mergeAuthoritativeSidebarConversation, mergeConversationPreservingActivity, reconcileConversationWithChatRuntime, mobileConversationStatusLabel, initialConversationFiltersOpen, mergeConversationRowPatch, mergeSidebarConversationRows, removeSidebarConversationRow, getNextHistoryAfterSeq, isCurrentConversationLoad, startCachedTimelineRefresh, isForeignSessionTimelineEvent, isLastOpenedConversationStorageKey, SidebarRevisionAdmission, SerialInvalidationCoalescer, isAgentDirectConversationSummary, lastOpenedConversationStorageKey, normalizeChatModeTone, optimisticConversationTurnPatch, parseConversationStatusFilter, parseLastOpenedConversationEntry, conversationStatePatchForAuthority, conversationStateTurnActivity, rememberSidebarProjectionSnapshot, serializeLastOpenedConversationEntry, isPreSessionChatConversation, pendingNotificationTypesFromNotifications, setConversationStatusSearchParam, shouldAttemptStaleRuntimeRefresh, shouldApplyPendingNotificationRefresh, shouldApplySidebarProjectionRefresh, shouldDebounceConversationViewRefresh, shouldDebounceSidebarResync, shouldRecoverMissingConversationRow, isConversationSwitchStale, shouldApplyChatMutationResponse, shouldApplyChatV2Recovery, shouldClearRecoverableRetry, settleWithTimeout, ChatV2CanonicalRecoveryCoalescer, beginCanonicalTimelineAuthority, acceptCanonicalTimelineBase, canonicalTimelineBaseIsAccepted, transitionCanonicalTimelineAuthority, canonicalTimelineAuthorityIsReady, type CanonicalTimelineAuthority, nextControllerRecoveryDelayMs, shouldContinueControllerRecovery, shouldRefreshForStaleRuntime, deriveChatV2ViewProjection, isRuntimeSnapshotOlderThanView, shouldAdoptConversationSessionId, nextConversationLoadId, nextPollDelayMs, type ChatModeTone, type ConversationStatusFilter, CHAT_STORAGE_KEYS, CHAT_PINNED_INSPECTOR_GAP, CHAT_PINNED_INSPECTOR_MIN_CHAT_WIDTH, conversationInspectorFits, canShowConversationLifecycleActions, reconcileRenderedOverviewSources, CONVERSATION_SWITCH_TIMEOUT_MS, SESSION_LOG_POLL_INTERVAL_MS } from '$lib/chat-page';
+  import { buildConversationUrl, conversationPendingSnapshotFlags, managedInteractionVisibleInScope, conversationMatchesSidebarProjectionFilter, shouldInsertDirectlyLoadedConversation, fallbackAgentForConversation, conversationAttentionDotClass, conversationAttentionLabel, conversationAttentionTone, conversationActivityValue, conversationReadAcknowledgementAt, conversationShowsAttentionDot, conversationStatusFilterForConversation, conversationTurnModeTone, conversationUpdatedRowPatch, orderedConversationUpdatedRowPatch, chatV2RuntimeConversationPatch, getConversationRetryScope, groupConversationsByActivity, lastOpenedConversationEntry, managedConversationTurnState, mergeAuthoritativeSidebarConversation, mergeConversationPreservingActivity, reconcileConversationWithChatRuntime, mobileConversationStatusLabel, initialConversationFiltersOpen, mergeConversationRowPatch, mergeSidebarConversationRows, removeSidebarConversationRow, getNextHistoryAfterSeq, isCurrentConversationLoad, startCachedTimelineRefresh, isForeignSessionTimelineEvent, isLastOpenedConversationStorageKey, SidebarRevisionAdmission, SerialInvalidationCoalescer, isAgentDirectConversationSummary, lastOpenedConversationStorageKey, normalizeChatModeTone, optimisticConversationTurnPatch, parseConversationStatusFilter, parseLastOpenedConversationEntry, conversationStatePatchForAuthority, conversationStateTurnActivity, rememberSidebarProjectionSnapshot, serializeLastOpenedConversationEntry, isPreSessionChatConversation, pendingNotificationTypesFromNotifications, setConversationStatusSearchParam, shouldAttemptStaleRuntimeRefresh, shouldApplyPendingNotificationRefresh, shouldApplySidebarProjectionRefresh, shouldDebounceConversationViewRefresh, shouldDebounceSidebarResync, shouldRecoverMissingConversationRow, isConversationSwitchStale, shouldApplyChatMutationResponse, shouldApplyChatV2Recovery, shouldClearRecoverableRetry, settleWithTimeout, ChatV2CanonicalRecoveryCoalescer, beginCanonicalTimelineAuthority, acceptCanonicalTimelineBase, canonicalTimelineBaseIsAccepted, transitionCanonicalTimelineAuthority, canonicalTimelineAuthorityIsReady, type CanonicalTimelineAuthority, nextControllerRecoveryDelayMs, shouldContinueControllerRecovery, shouldRefreshForStaleRuntime, deriveChatV2ViewProjection, isRuntimeSnapshotOlderThanView, shouldAdoptConversationSessionId, nextConversationLoadId, nextPollDelayMs, type ChatModeTone, type ConversationStatusFilter, CHAT_STORAGE_KEYS, CHAT_PINNED_INSPECTOR_GAP, CHAT_PINNED_INSPECTOR_MIN_CHAT_WIDTH, conversationInspectorFits, canShowConversationLifecycleActions, reconcileRenderedOverviewSources, CONVERSATION_SWITCH_TIMEOUT_MS, SESSION_LOG_POLL_INTERVAL_MS } from '$lib/chat-page';
   import { edgeSwipe } from '$lib/actions/edgeSwipe';
   import { keyboardAvoidance } from '$lib/actions/keyboard-avoidance';
   import { scrollPersist } from '$lib/actions/scrollPersist';
@@ -211,32 +210,20 @@ import X from 'lucide-svelte/icons/x';
   let conversationTodoSnapshots = $state<Record<string, ChatTodo[]>>({});
   let conversationSubloadsLoading = $state(false);
   let cachedConversationRefreshing = $state(false);
-  // The refresh banner is noise when the cached view is recent (preloaded or
-  // just seen) or the refresh is quick; show it only for stale views whose
-  // refresh is actually slow.
-  // A view with content is already readable, so its quiet refresh only
-  // earns a banner when genuinely slow; an empty cached view shows it soon.
-  const CACHED_REFRESH_BANNER_DELAY_MS = 2_500;
-  const EMPTY_CACHED_VIEW_BANNER_DELAY_MS = 300;
-  const CACHED_VIEW_FRESH_MS = 30_000;
-  let cachedViewFetchedAt = 0;
-  let cachedViewHasContent = $state(false);
+  // A cached view refreshes silently. The banner appears only when the refresh
+  // request itself runs longer than this; the clock starts when the refresh
+  // starts, not while the cached view is still mounting. Offline is announced by
+  // the global connection banner.
+  const CACHED_REFRESH_BANNER_DELAY_MS = 1_500;
+  let cachedRefreshStarted = $state(false);
   let cachedRefreshBannerVisible = $state(false);
-  let cachedRefreshBannerTimer: ReturnType<typeof setTimeout> | null = null;
   $effect(() => {
-    const refreshing = cachedConversationRefreshing;
-    const hasContent = cachedViewHasContent;
-    if (cachedRefreshBannerTimer !== null) clearTimeout(cachedRefreshBannerTimer);
-    cachedRefreshBannerTimer = null;
-    if (!refreshing) {
+    if (!cachedConversationRefreshing || !cachedRefreshStarted) {
       cachedRefreshBannerVisible = false;
       return;
     }
-    if (hasContent && Date.now() - cachedViewFetchedAt < CACHED_VIEW_FRESH_MS) return;
-    cachedRefreshBannerTimer = setTimeout(() => {
-      cachedRefreshBannerTimer = null;
-      if (cachedConversationRefreshing) cachedRefreshBannerVisible = true;
-    }, hasContent ? CACHED_REFRESH_BANNER_DELAY_MS : EMPTY_CACHED_VIEW_BANNER_DELAY_MS);
+    const timer = setTimeout(() => { cachedRefreshBannerVisible = true; }, CACHED_REFRESH_BANNER_DELAY_MS);
+    return () => clearTimeout(timer);
   });
   let canonicalTimelineAuthority = $state<CanonicalTimelineAuthority>({
     conversationId: null,
@@ -663,7 +650,6 @@ import X from 'lucide-svelte/icons/x';
   let lastStaleRuntimeRefreshAttemptAt = 0;
   let staleRuntimeRefreshAttempts = 0;
   let viewRefreshInFlight: Promise<void> | null = null;
-  let staleRuntimeGuardTimer: number | null = null;
   const STALE_RUNTIME_REFRESH_MS = 30000;
   const CONVERSATION_SUBLOAD_TIMEOUT_MS = 35_000;
   const CONVERSATION_VIEW_CACHE_LIMIT = 20;
@@ -677,6 +663,15 @@ import X from 'lucide-svelte/icons/x';
   // The conversation's requests waiting for the user, the one model every window and panel shows. An opened managed
   // conversation narrows them to its own.
   const pendingModel = $derived(conversationController(currentConversation?.conversation_id)?.pending ?? null);
+  // Opened from the dashboard's context, a child conversation (an agent's managed conversation) goes back to its parent:
+  // it is part of the parent's open item.
+  const returnParentId = $derived.by(() => {
+    const origin = $documentReturn && !isTaskControlMode ? conversationOrigin(currentConversation) : null;
+    return origin?.kind === 'managed' ? origin.parentConversationId : null;
+  });
+  function leaveForParent(): void {
+    if (currentConversation && returnParentId) leaveChildConversation(currentConversation.conversation_id, returnParentId);
+  }
   function pendingBelongs(item: Notification): boolean {
     const origin = item.payload.managed_origin_conversation_id;
     return managedInteractionVisibleInScope(typeof origin === 'string' ? origin : null, selectedManagedChildConversationId);
@@ -783,6 +778,26 @@ import X from 'lucide-svelte/icons/x';
       && conversationIdFromRoute() === conversationId
     ),
     reconcile: () => scheduleSidebarReconciliation('observed-read-failed'),
+  });
+  // The chat whose messages are on screen; its replies are read as they arrive.
+  let readConversationId = $state<string | null>(null);
+  const shownUnreadVersion = $derived(
+    currentConversation && currentConversation.conversation_id === readConversationId && currentConversation.has_unread
+      ? conversationVersion(currentConversation).version
+      : null,
+  );
+  // A reply, coming back to the page and a new connection each read what is still unread or owed.
+  $effect(() => {
+    const conversationId = readConversationId;
+    const unread = shownUnreadVersion;
+    void [browserVisible, $nativeVisibility, $socketState];
+    if (!conversationId) return;
+    untrack(() => {
+      if (currentConversation?.conversation_id !== conversationId) return;
+      if (unread || observedConversationReads.owesRead(conversationId)) {
+        void observedConversationReads.observe(conversationVersion(currentConversation));
+      }
+    });
   });
   let timelineInitialPositionSettled = $state(false);
   let footerChromeEl = $state<HTMLDivElement | null>(null);
@@ -1127,7 +1142,6 @@ import X from 'lucide-svelte/icons/x';
     lastRecoverableTurnId = null;
     suppressedRecoverableTurnId = null;
     error = '';
-    sideThreads.noteNormalMessageSent();
     haptic.success();
     // Behind a running turn the message queues; a settled one already has its turn.
     if (turnInProgress || submitted.settled) return;
@@ -2449,6 +2463,10 @@ import X from 'lucide-svelte/icons/x';
       : 'default';
   }
 
+  function knownDirectChat(item: AgentDirectChat): AgentDirectChat {
+    return { ...item, conversation: withKnownRead(item.conversation) };
+  }
+
   function patchAgentDirectChat(conversation: Conversation): void {
     if (!isAgentDirectConversation(conversation) && !appContactBindingId(conversation)) return;
     const agent = agents.find((candidate) => candidate.agent_id === conversation.agent_id);
@@ -2526,6 +2544,12 @@ import X from 'lucide-svelte/icons/x';
     } = {}
   ): void {
     updateWaitingCaches(conversationId, item => mergeConversationRowPatch(item, patch));
+    const listed = conversations.some((item) => item.conversation_id === conversationId)
+      || agentDirectChats.some((item) => item.conversation.conversation_id === conversationId);
+    if (!listed && currentConversation?.conversation_id === conversationId) {
+      // An open chat outside the list (agent work, a filtered chat) still learns of its own replies.
+      currentConversation = mergeConversationRowPatch(currentConversation, patch);
+    }
     if (Object.prototype.hasOwnProperty.call(patch, 'pending_notification_types') && options.pendingNotificationSource === 'server') {
       observePendingNotificationServerPush(conversationId);
     }
@@ -2655,13 +2679,6 @@ import X from 'lucide-svelte/icons/x';
       rememberSidebarProjection();
     } else {
       removeConversationFromSidebar(conversationId);
-    }
-    if (conversation.has_unread) {
-      void observedConversationReads.observe({
-        conversationId,
-        version: conversation.last_message_at ?? conversation.updated_at ?? revision ?? 'initial',
-        readThrough: conversation.last_message_at ?? null,
-      });
     }
     reconcileOpenConversationRuntime();
   }
@@ -3056,6 +3073,20 @@ import X from 'lucide-svelte/icons/x';
     });
   }
 
+  function conversationVersion(conversation: Conversation) {
+    return {
+      conversationId: conversation.conversation_id,
+      version: conversation.last_message_at ?? conversation.updated_at ?? 'initial',
+      readThrough: conversation.last_message_at ?? null,
+    };
+  }
+
+  function acknowledgeOpenedConversation(conversationId: string): void {
+    readConversationId = conversationId;
+    const known = sidebarConversationById(conversationId);
+    if (known) void observedConversationReads.opened(conversationVersion(known));
+  }
+
   async function loadConversationPage(reset = false): Promise<void> {
     if (reset) {
       await loadSidebarProjection();
@@ -3262,7 +3293,7 @@ import X from 'lucide-svelte/icons/x';
     sidebarNetworkProjectionApplied = true;
     if (reset || projection.agents.length > 0) agents = projection.agents;
     if (reset) {
-      agentDirectChats = sortAgentDirectChats([...incomingDirectChats, ...protectedDirectChats]);
+      agentDirectChats = sortAgentDirectChats([...incomingDirectChats, ...protectedDirectChats]).map(knownDirectChat);
     } else if (projection.agent_direct_chats.length > 0) {
       mergeAgentDirectChats(incomingDirectChats);
     }
@@ -3353,11 +3384,11 @@ import X from 'lucide-svelte/icons/x';
       for (const row of persisted.waiting_conversations ?? []) normalizeCachedAvatarFields(row);
       const reset = true;
       agents = persisted.agents ?? [];
-      agentDirectChats = persisted.agent_direct_chats ?? [];
+      agentDirectChats = (persisted.agent_direct_chats ?? []).map(knownDirectChat);
       applyAvailableChannelTypes(persisted.context_types ?? []);
       mergeConversationList(persisted.conversations?.items ?? [], { reset });
       if (!waitingSnapshotCache.has(key)) {
-        waitingConversations = persisted.waiting_conversations ?? [];
+        waitingConversations = (persisted.waiting_conversations ?? []).map(withKnownRead);
       }
       conversationCursor = persisted.conversations?.cursor ?? null;
       conversationsHasMore = persisted.conversations?.has_more ?? false;
@@ -3412,7 +3443,7 @@ import X from 'lucide-svelte/icons/x';
       waitingConversations = (waitingSnapshotCache.get(key)
         ?? sidebarProjectionCache.get(key)?.waiting_conversations ?? []).filter(
         item => conversationMatchesSidebarProjectionFilter(item, currentSidebarProjectionFilter()),
-      );
+      ).map(withKnownRead);
       waitingLoadError = null;
     }
     const sequence = sidebarRevisionAdmission.pushSequence;
@@ -3431,7 +3462,7 @@ import X from 'lucide-svelte/icons/x';
       waitingConversations = reconcileWaitingSnapshot(
         mergeWaitingConversations(conversations, waitingConversations),
         overlaySidebarRows(items, waitingConversations, sidebarRevisionAdmission.pushedSince(sequence)),
-      );
+      ).map(withKnownRead);
       waitingLoadError = null;
       waitingSnapshotCache.delete(key);
       waitingSnapshotCache.set(key, waitingConversations);
@@ -3752,45 +3783,6 @@ import X from 'lucide-svelte/icons/x';
     return agents.find((agent) => agent.agent_id === conversation.agent_id);
   }
 
-  function fallbackAgentForConversation(conversation: Conversation): Agent {
-    const agentId = conversation.agent_id || 'agent';
-    return {
-      agent_id: agentId,
-      owner_email: conversation.user_email,
-      name: agentId,
-      display_name: agentId,
-      description: null,
-      system_prompt: null,
-      personality: null,
-      skills: null,
-      tools: null,
-      permissions: null,
-      llm_config: null,
-      execution: null,
-      personality_synced: false,
-      personality_sync_error: null,
-      personality_sync_checked_at: null,
-      avatar_url: null,
-      avatar_image_id: null,
-      agent_type: 'primary',
-      is_system: false,
-      hidden: false,
-      editable_fields: [],
-      has_overrides: false,
-      disabled: false,
-      disableable: false,
-      sync_metadata: null,
-      is_shared_with_me: false,
-      shared_by_email: null,
-      granted_permission: null,
-      executor_scope: null,
-      is_readonly_for_caller: false,
-      status: 'active',
-      created_at: null,
-      updated_at: null,
-    };
-  }
-
   function conversationAgentForDisplay(conversation: Conversation): Agent {
     return conversationAgent(conversation) ?? fallbackAgentForConversation(conversation);
   }
@@ -4096,8 +4088,7 @@ import X from 'lucide-svelte/icons/x';
   // conversation and agent list have not been resolved yet.
   const currentAgentDisplayName = $derived.by(() => {
     if (!currentConversation) return 'Cognis';
-    const agent = conversationAgent(currentConversation);
-    return agent?.display_name ?? agent?.name ?? currentConversation.agent_id ?? 'Cognis';
+    return agentLabel(conversationAgentForDisplay(currentConversation));
   });
 
   const persistentChatMode = $derived.by(() => {
@@ -4879,6 +4870,45 @@ import X from 'lucide-svelte/icons/x';
     return () => window.clearInterval(timer);
   });
 
+  // The stale-runtime guard runs only while a turn or timeline item is active in a visible tab;
+  // an idle chat runs no timer. Settled work re-arms the refresh attempt budget.
+  const staleRuntimeWork = $derived(Boolean(currentConversation) && (turnInProgress || hasAnyActiveTurnTimelineItem()));
+  $effect(() => {
+    if (!staleRuntimeWork) { staleRuntimeRefreshAttempts = 0; return; }
+    if (!browserVisible) return;
+    const timer = window.setInterval(checkStaleRuntime, 5000);
+    return () => window.clearInterval(timer);
+  });
+
+  function checkStaleRuntime(): void {
+    if (!currentConversation || document.hidden) return;
+    const lastRuntimeAt = Math.max(lastRuntimeSnapshotAt, lastConversationViewRefreshAt);
+    if (!shouldRefreshForStaleRuntime({
+      turnInProgress,
+      hasActiveTimelineItem: true,
+      lastRuntimeAt,
+      now: Date.now(),
+      staleMs: STALE_RUNTIME_REFRESH_MS,
+    })) return;
+    // Normal cadence for the first attempts, then a slow backoff: a
+    // persistently "active" item after several refreshes is usually a
+    // leaked non-terminal timeline item that refreshing cannot fix, and a
+    // tight refresh loop keeps disrupting the user's scroll position. The
+    // backoff never stops entirely — with a silently broken WebSocket the
+    // periodic canonical sync is the only way a really-completed turn ever
+    // settles in the UI. Keep this recovery scoped to Chat v2; a full
+    // conversation refresh also rebuilds an unchanged Activity Overview.
+    if (!shouldAttemptStaleRuntimeRefresh({
+      attempts: staleRuntimeRefreshAttempts,
+      lastAttemptAt: lastStaleRuntimeRefreshAttemptAt,
+      now: Date.now(),
+      intervalMs: STALE_RUNTIME_REFRESH_MS,
+    })) return;
+    staleRuntimeRefreshAttempts += 1;
+    lastStaleRuntimeRefreshAttemptAt = Date.now();
+    void recoverChatV2Canonical(currentConversation.conversation_id);
+  }
+
   async function refreshConversationView(reason: string, options: { reloadHistory?: boolean } = {}): Promise<void> {
     if (switchingConversation) {
       expireStaleConversationSwitch();
@@ -5021,6 +5051,7 @@ import X from 'lucide-svelte/icons/x';
       const requestId = conversationLoadRequestId;
       setCanonicalTimelineAuthority(conversationId, requestId, 'loading');
       historyError = '';
+      cachedRefreshStarted = true;
       cachedConversationRefreshing = true;
       try {
         await recoverChatV2Canonical(conversationId, requestId);
@@ -5122,8 +5153,7 @@ import X from 'lucide-svelte/icons/x';
       }
       // Keep an empty cached view in its loading state until canonical history
       // has confirmed whether this is genuinely a new conversation.
-      cachedViewFetchedAt = cachedView.fetchedAt ?? 0;
-      cachedViewHasContent = chatV2Store.visibleItems.length > 0;
+      cachedRefreshStarted = false;
       cachedConversationRefreshing = true;
       if (isAgentDirectConversation(cachedView.conversation)) {
         await clearSelectedAgentFilterForDirectChat();
@@ -5149,7 +5179,7 @@ import X from 'lucide-svelte/icons/x';
       // Shown now, sent once canonical history is current again.
       void conversationController(conversationId)?.send.show();
       markConversationReadLocally(conversationId);
-       api.conversations.markRead(conversationId).catch(() => {});
+       acknowledgeOpenedConversation(conversationId);
        conversationSubloadsLoading = true;
        setCanonicalTimelineAuthority(conversationId, requestId, 'loading');
        // A restored, non-empty canonical timeline with a sync cursor only
@@ -5161,6 +5191,7 @@ import X from 'lucide-svelte/icons/x';
        );
        const switchStartedAt = performance.now();
        let refreshPath = 'error';
+       cachedRefreshStarted = true;
        const canonicalTimelineRefresh = startCachedTimelineRefresh(
          async () => {
             const appliedBefore = canonicalTimelineApplyRevision;
@@ -5215,7 +5246,7 @@ import X from 'lucide-svelte/icons/x';
         if (isStaleConversationLoad(requestId)) {
           return;
         }
-        currentConversation = { ...conversation, has_unread: false };
+        currentConversation = withKnownRead(conversation);
         if (shouldInsertDirectlyLoadedConversation(currentConversation, currentSidebarProjectionFilter())) {
           mergeConversationList([currentConversation]);
         } else {
@@ -5310,7 +5341,7 @@ import X from 'lucide-svelte/icons/x';
          persistLastOpenedConversation(conversation);
          mergeConversationList([conversation]);
          markConversationReadLocally(conversationId);
-         void api.conversations.markRead(conversationId).catch(() => {});
+         acknowledgeOpenedConversation(conversationId);
          return;
        }
        bindTimeline(conversationId);
@@ -5352,7 +5383,7 @@ import X from 'lucide-svelte/icons/x';
       }
 
       markConversationReadLocally(conversationId);
-      api.conversations.markRead(conversationId).catch(() => {});
+      acknowledgeOpenedConversation(conversationId);
       currentConversation = {
         ...(currentConversation ?? conversation),
         has_unread: hostAllowsObservation() ? false : currentConversation?.has_unread,
@@ -5957,30 +5988,9 @@ import X from 'lucide-svelte/icons/x';
       if (event.type === 'message_complete') {
         patchConversationInList(
           currentConversation.conversation_id,
-          {
-            last_message_at: event.completed_at ?? undefined,
-            ...(hostAllowsObservation() ? {
-              has_unread: false,
-              last_read_at: event.completed_at ?? new Date().toISOString(),
-            } : {}),
-          },
+          { last_message_at: event.completed_at ?? undefined },
           { touchLastMessageAt: true }
         );
-      } else if (
-         event.type === 'delegation_started'
-        || event.type === 'delegation_completed'
-        || event.type === 'delegation_failed'
-        || event.type === 'workflow_composed'
-        || event.type === 'workflow_step_started'
-        || event.type === 'workflow_step_completed'
-        || event.type === 'workflow_completed'
-        || event.type === 'workflow_failed'
-        || event.type === 'workflow_cancelled'
-        || event.type === 'session_compacted'
-      ) {
-        if (hostAllowsObservation()) {
-          patchConversationInList(currentConversation.conversation_id, { has_unread: false });
-        }
       }
     }
 
@@ -6622,44 +6632,6 @@ import X from 'lucide-svelte/icons/x';
         ...allDraftAttachmentLists(conversationComposer().drafts),
       ]))
       .catch(() => undefined);
-    staleRuntimeGuardTimer = window.setInterval(() => {
-      if (!currentConversation || document.hidden) return;
-      const hasActiveWork = turnInProgress || hasAnyActiveTurnTimelineItem();
-      if (!hasActiveWork) {
-        // The staleness inputs cleared (turn settled, items terminal): the
-        // refresh loop did its job. Re-arm the attempt budget.
-        staleRuntimeRefreshAttempts = 0;
-        return;
-      }
-      const lastRuntimeAt = Math.max(lastRuntimeSnapshotAt, lastConversationViewRefreshAt);
-      if (shouldRefreshForStaleRuntime({
-        turnInProgress,
-        hasActiveTimelineItem: hasActiveWork,
-        lastRuntimeAt,
-        now: Date.now(),
-        staleMs: STALE_RUNTIME_REFRESH_MS,
-      })) {
-        // Normal cadence for the first attempts, then a slow backoff: a
-        // persistently "active" item after several refreshes is usually a
-        // leaked non-terminal timeline item that refreshing cannot fix, and a
-        // tight refresh loop keeps disrupting the user's scroll position. The
-        // backoff never stops entirely — with a silently broken WebSocket the
-        // periodic canonical sync is the only way a really-completed turn ever
-        // settles in the UI. Keep this recovery scoped to Chat v2; a full
-        // conversation refresh also rebuilds an unchanged Activity Overview.
-        if (!shouldAttemptStaleRuntimeRefresh({
-          attempts: staleRuntimeRefreshAttempts,
-          lastAttemptAt: lastStaleRuntimeRefreshAttemptAt,
-          now: Date.now(),
-          intervalMs: STALE_RUNTIME_REFRESH_MS,
-        })) {
-          return;
-        }
-        staleRuntimeRefreshAttempts += 1;
-        lastStaleRuntimeRefreshAttemptAt = Date.now();
-        void recoverChatV2Canonical(currentConversation.conversation_id);
-      }
-    }, 5000);
     scheduleHistorySectionDayRefresh();
     void reconcileChatNotifications();
     void refreshSearchHealth();
@@ -6714,10 +6686,6 @@ import X from 'lucide-svelte/icons/x';
       }
       clearControllerRecovery();
       clearConversationSwitchTimeout();
-      if (staleRuntimeGuardTimer !== null) {
-        window.clearInterval(staleRuntimeGuardTimer);
-        staleRuntimeGuardTimer = null;
-      }
       for (const timer of chatV2CanonicalRecoveryTimers.values()) {
         window.clearTimeout(timer);
       }
@@ -6827,7 +6795,7 @@ import X from 'lucide-svelte/icons/x';
     bind:this={chatShellElement}
     class={`relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden lg:flex-row ${isWindowMode ? '' : `gap-3 ${chatSidebarCollapsed ? '' : 'lg:gap-4'}`}`}
     data-testid="chat-shell"
-    use:edgeSwipe={{ edge: 'left', onTrigger: handleChatLeftEdgeSwipe }}
+    use:edgeSwipe={{ edge: 'left', onTrigger: handleChatLeftEdgeSwipe, disabled: $documentReturn !== null }}
     use:edgeSwipe={{
       edge: 'right',
       onTrigger: handleChatRightEdgeSwipe,
@@ -7496,7 +7464,12 @@ import X from 'lucide-svelte/icons/x';
                     aria-label="Navigation" title="Navigation" onclick={requestOpenMobileNav}>
                     <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
                   </button>
-                  {#if $documentReturn}
+                  {#if returnParentId}
+                  <Button variant="ghost" size="icon" class="h-11 w-10 shrink-0 text-muted" data-testid="chat-return"
+                    aria-label="Back to the parent conversation" title="Back to the parent conversation" onclick={leaveForParent}>
+                    <ArrowLeft class="h-4 w-4" />
+                  </Button>
+                  {:else if $documentReturn}
                   <!-- Opened from another page (the dashboard on a phone): back returns there. -->
                   <Button variant="ghost" size="icon" class="h-11 w-10 shrink-0 text-muted" data-testid="chat-return"
                     aria-label={`Back to ${documentReturnLabel($documentReturn.href)}`} title={`Back to ${documentReturnLabel($documentReturn.href)}`} onclick={leaveChat}>
@@ -7597,7 +7570,6 @@ import X from 'lucide-svelte/icons/x';
               primary: true, enabled: !!currentConversation, identity: () => currentConversation?.conversation_id,
               open: async () => await timelineSurface?.openFind() ?? null,
             }}>
-            {#if !isTaskControlMode}<div class="hidden sm:block"><KeepInDockButton conversation={currentConversation} /></div>{/if}
             {#if isTaskControlMode && !isStandalonePwa}
               <button
                 class="touch-target-compact inline-flex items-center justify-center rounded-lg border border-control-border text-muted transition hover:bg-surface-hover hover:text-foreground"
@@ -7621,35 +7593,13 @@ import X from 'lucide-svelte/icons/x';
                 <ExternalLink class="h-4 w-4" />
               </button>
             {/if}
-            <button
-              class="touch-target-compact hidden items-center justify-center rounded-lg border border-control-border transition hover:bg-surface-hover sm:inline-flex"
-              class:text-accent={chatSearchOpen} class:text-muted={!chatSearchOpen} class:hover:text-foreground={!chatSearchOpen}
-              onclick={() => { if (chatSearchOpen) timelineSurface?.closeSearch(); else timelineSurface?.openSearch(); }}
-              type="button"
-              title="Search conversation"
-              aria-label="Search conversation"
-              aria-pressed={chatSearchOpen}
-              disabled={!currentConversation}
-            >
-              <Search class="h-4 w-4" />
-            </button>
-            <button
-              class="touch-target-compact hidden items-center justify-center rounded-lg border border-control-border transition hover:bg-surface-hover sm:inline-flex"
-              class:text-accent={$commentState.list} class:text-muted={!$commentState.list} class:hover:text-foreground={!$commentState.list}
-              onclick={() => $commentState.list ? commentWorkspace.closeComments() : commentWorkspace.showComments()}
-              type="button"
-              title="Show comments"
-              aria-label="Show comments"
-              aria-pressed={$commentState.list}
-              disabled={!currentConversation}
-            >
-              <MessagesSquare class="h-4 w-4" />
-            </button>
-            <ChatHeaderMenu conversation={isTaskControlMode ? undefined : currentConversation} items={[
-              { label: 'Show comments', icon: 'comments', run: () => commentWorkspace.showComments(), disabled: !currentConversation },
-              { label: 'Search conversation', icon: 'search', run: () => timelineSurface?.openSearch(), disabled: !currentConversation },
-            ]} />
-            <SessionDetailsButton compact open={headerInfoOpen} loading={sessionInfoLoading} ariaControls="conversation-info-drawer" testId="chat-header-info" onclick={toggleHeaderInfo} />
+            <ChatHeaderActions conversation={currentConversation} keepInDock={!isTaskControlMode}
+              origin={isTaskControlMode ? null : conversationOrigin(currentConversation)}
+              searchOpen={chatSearchOpen}
+              onToggleSearch={() => { if (chatSearchOpen) timelineSurface?.closeSearch(); else timelineSurface?.openSearch(); }}
+              onOpenSearch={() => timelineSurface?.openSearch()}
+              comments={commentWorkspace}
+              infoOpen={headerInfoOpen} infoLoading={sessionInfoLoading} infoControls="conversation-info-drawer" onToggleInfo={toggleHeaderInfo} />
           </div>
         </div>
       </div>
@@ -7927,7 +7877,7 @@ import X from 'lucide-svelte/icons/x';
         </div>
 
         <!-- The transcript; requests waiting for the user float over its bottom edge, as in every window and panel. -->
-        <div class="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <div class="relative isolate flex min-h-0 min-w-0 flex-1 flex-col">
         <SurfaceTimeline
           bind:this={timelineSurface}
           bind:viewportElement={timelineEl}
@@ -8003,11 +7953,6 @@ import X from 'lucide-svelte/icons/x';
           </div>
         {/if}
         </div>
-        {#if sideThreads.store?.openPanelId}
-          <DeferredView load={() => import('$lib/components/side-threads/SideThreadPanelHost.svelte')} label="">
-            {#snippet children(loaded)}<loaded.default />{/snippet}
-          </DeferredView>
-        {/if}
 
         <div bind:this={footerChromeEl} class="shrink-0 space-y-3">
           {#if !navigation.selected}
@@ -8022,7 +7967,8 @@ import X from 'lucide-svelte/icons/x';
             </div>
           {/if}
           {#if shouldShowOngoingWorkDrawer}
-            <div class="border-t border-separator px-4 py-3">
+            <!-- Ongoing work sits on the composer's own chrome, just above it. -->
+            <div class="border-t border-separator bg-chrome/95 px-3 pt-2" data-testid="page-ongoing-work">
               <TimelineOngoingWorkDrawer
                 todos={chatTodos}
                 work={currentConversationWork}
@@ -8066,6 +8012,11 @@ import X from 'lucide-svelte/icons/x';
                     void sendManagedInstruction();
                   }}
                   onTakeControl={() => void takeControlOfManagedConversation()}
+                  onNavigateParent={(parentId: string) => {
+                    if (!returnParentId) return false;
+                    leaveChildConversation(managedConversation.conversation_id, parentId);
+                    return true;
+                  }}
                 />
               {/snippet}
             </DeferredView>
@@ -8112,7 +8063,7 @@ import X from 'lucide-svelte/icons/x';
             </div>
           {:else if currentConversation && !navigation.selected}
           <!-- The composer windows and panels use; the conversation controller sends what it submits. -->
-          <div class="shrink-0 space-y-2 border-t border-separator bg-chrome/95 px-3 pt-3" style="padding-bottom: var(--app-bottom-control-inset);">
+          <div class={`shrink-0 space-y-2 bg-chrome/95 px-3 ${shouldShowOngoingWorkDrawer && !queuedMessages.length ? '!mt-0 pt-2' : 'border-t border-separator pt-3'}`} style="padding-bottom: var(--app-bottom-control-inset);">
             {#if persistentChatMode === 'plan'}
               <div class="flex items-center justify-between gap-3 rounded-2xl border border-blue-border bg-blue-subtle px-3 py-2 text-xs text-blue-tone" aria-live="polite">
                 <span><strong class="font-semibold">Plan mode active.</strong> This chat is read-only until you send <span class="font-mono">/build</span> or <span class="font-mono">/default</span>.</span>
@@ -8180,7 +8131,7 @@ import X from 'lucide-svelte/icons/x';
             onRuntimeActiveChange={(active) => { openedRuntime = { sessionId: opened.sessionId, active }; }}
           >
             {#snippet actions()}
-              <SessionDetailsButton compact open={headerInfoOpen} ariaControls="conversation-info-drawer" testId="child-header-info" onclick={toggleHeaderInfo} />
+              <SessionDetailsButton open={headerInfoOpen} ariaControls="conversation-info-drawer" testId="child-header-info" onclick={toggleHeaderInfo} />
             {/snippet}
           </OpenedSession>
           {/snippet}

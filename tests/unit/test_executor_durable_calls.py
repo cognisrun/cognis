@@ -293,9 +293,9 @@ def _recovery_router(*, persist_raises: bool = False):
     router = ToolRouter.__new__(ToolRouter)
     calls: list[str] = []
 
-    async def _persist(result, session, agent):
-        del session, agent
-        calls.append("persist")
+    async def _persist(result, session, agent, tool_call, *, recovered=False):
+        del session, agent, tool_call
+        calls.append("persist" if recovered else "persist:live")
         if persist_raises:
             raise CredentialAccessError("credential_unavailable", "credential unavailable")
         metadata = dict(result.metadata or {})

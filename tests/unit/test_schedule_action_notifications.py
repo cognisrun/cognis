@@ -352,6 +352,7 @@ def test_schedule_failure_uses_original_external_event_and_purpose_invalidation(
                     agent_id="agent-owner",
                     task_template={},
                     created_by="owner@example.com",
+                    completion_mode_family="direct",
                 )
                 schedule.last_run_status = "failed"
                 schedule.consecutive_errors = 1
@@ -367,6 +368,24 @@ def test_schedule_failure_uses_original_external_event_and_purpose_invalidation(
                         "schedule_name": "Delivery schedule",
                         "consecutive_errors": 1,
                         "error": "delivery failed",
+                        "completion_mode": "auto",
+                    },
+                )
+            )
+            async with client.app.state.session_factory() as session:
+                # The schedule's agent handles a failure that is not delivered directly.
+                assert await session.get(NotificationRow, "notif_schedule_sched-delivery") is None
+            await client.app.state.event_bus.publish(
+                Event(
+                    type=EventType.SCHEDULE_ERROR,
+                    data={
+                        "schedule_id": "sched-delivery",
+                        "created_by": "owner@example.com",
+                        "agent_id": "agent-owner",
+                        "schedule_name": "Delivery schedule",
+                        "consecutive_errors": 1,
+                        "error": "delivery failed",
+                        "completion_mode": "direct",
                     },
                 )
             )
@@ -377,7 +396,7 @@ def test_schedule_failure_uses_original_external_event_and_purpose_invalidation(
                 assert row.payload["action_url"] == "/schedules/sched-delivery"
 
         client.portal.call(_exercise)
-        assert [event.type for event in external_events] == [EventType.SCHEDULE_ERROR]
+        assert [event.type for event in external_events] == [EventType.SCHEDULE_ERROR] * 2
         assert len(invalidations) == 1
         assert invalidations[0].data["status"] == "pending"
 

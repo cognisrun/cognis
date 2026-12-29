@@ -1,0 +1,78 @@
+# Changelog
+
+## [0.2.2] - 2026-12-24
+
+### Fixed
+- Updating a 0.1 board no longer fails the data checks: rows a sweep staged before the update wait for the presets, keys that start with `manual:` are accepted for every source, and a hand-written sweep row whose sources are a JSON string is converted to a list.
+- Removing a source's last action, or a target, fails the actions still waiting for it instead of leaving them pending forever.
+- Every ledger write checks the data about twice as fast again.
+
+### Changed
+- When the data checks refuse a change, the setup shows the rule and how many rows break it.
+- A plan tries a ledger update on a copy first and warns about rows that would stop it.
+- A plan shows when and as which agent each new workflow runs.
+
+## [0.2.1] - 2026-12-24
+
+### Added
+- Presets: the board knows no domain by itself. `engineering` brings code changes, review requests, reported problems, asks, monitoring signals, releases and meetings; `general` brings requests, approvals, commitments, threads, meetings, documents and notifications. A setup can add its own kinds or use no preset.
+- Every kind belongs to one family (task, request, commitment, thread, meeting, signal or document). Items carry their family, area, labels, attributes, severity and group, computed at each sweep.
+- Areas: the setup or the presets decide where items show; anything unmatched is in Other.
+- Source actions: a source can offer verbs such as acknowledge or silence, which proposals run through `source.action`.
+- A failed source transform leaves a `gap` entry in the log with the error class and line, and the setup guide shows how to test a transform on a sample first.
+
+### Changed
+- Ticket actions are now record actions (`record.create`, `record.update` with `record_key`) and the target type `tickets` is `records`. Link roles are origin, record, thread, message, signal, event, document and related.
+- An item counts as changed only when its kind, status, owner, waiting on or URL changes; a reworded title or summary updates it silently.
+- Updating a board waits up to two minutes for a running sweep instead of refusing.
+- The ledger moves to version 4. Updating from 0.1 or 0.2.0 converts it in place and keeps the vocabulary a 0.1 board had through the engineering preset.
+
+## [0.2.0] - 2026-12-24
+
+### Added
+- Items made of links: one piece of work can hold its pull request, ticket, threads and alerts. The sweep links new objects to existing items by URL, thread and what a pull request closes.
+- Quick input: write what needs doing in a sentence or paste links, and the board proposes actions (create, link, plan, promises, watches, tickets, notes, messages, Journal) for you to apply or dismiss.
+- Meetings from a calendar source: preparation before and a processing proposal after, grouped into decisions, your work, work for agents, others' promises and tickets and messages.
+- Targets and authorization rules in the setup: which actions run without asking in which target. A message in your name waits for your approval on a draft you can edit unless a rule says otherwise.
+- Promises and watches: what you promised and what others promised you, and a note when a watched link reaches its state.
+
+### Changed
+- The ledger moves to version 3. Updating converts it in place: every item keeps its key, lane, your state, snooze and history and gets one link.
+- Pipelines can be set up already; starting them is available after the next board update.
+
+## [0.1.3] - 2026-12-24
+
+### Fixed
+- A program source whose tool refuses unknown arguments works: the sweep passes only the `mode`, `since` and `key` the tool's schema declares.
+- An item you own that waits on someone else, such as your pull request waiting for a review, stays in Waiting on others instead of Needs you.
+- Agents collecting a skill source get the vocabulary with what each status means and the evidence it needs, including statuses the setup adds, and mark an item `unknown` instead of guessing.
+- Rows show when they were last checked; rows of a source the last sweep could not read are dimmed and say since when it is unavailable.
+
+### Added
+- `collect.args`: fixed arguments for a program source's tool, such as a server-side filter.
+- `owner_statuses`: statuses in which your own item is your move although it waits on someone.
+- A lane override can carry a `definition`; every kind has the status `unknown` in Watch.
+
+## [0.1.2] - 2026-12-24
+
+### Added
+- Work on it, Investigate and Ask on the Overview lanes, and a Record work result action that Cognis runs when such work finishes: it records the run in the ledger and adds the result to Activity. Updating keeps the ledger.
+
+## [0.1.1] - 2026-12-24
+
+### Fixed
+- Sweeps run again: the planning step and the quick-sweep check were refused before they read any source.
+- Sweep now and refreshing one item were refused when saved.
+- Staged values that arrive as JSON text match their items instead of being merged as nothing.
+- Items seeded or written under another fingerprint are not reported as changed by the first sweep after the update.
+
+### Added
+- `sweep_now` takes an optional seed ID, so the board agent can stage rows and have the next sweep merge them; the setup guide documents the stage and the fingerprint.
+- Program sources can turn any read-only tool's result into board rows with a SQL `transform`.
+- Each source has a key prefix and an optional key rule; rows with another prefix are refused.
+- The setup can add or override the kind/status lanes (`lanes`) and name the person's IDs in the sources (`owners`): their items waiting on others need them.
+- A note can be about the whole board, without an item.
+
+## [0.1.0] - 2026-12-23
+
+First release: a project board with a ledger that sweeps sources and merges them by key, the Overview, Sources and Activity pages, and done, drop, snooze, decide, note, sweep now, refresh item and Journal link actions.

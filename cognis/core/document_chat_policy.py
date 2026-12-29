@@ -22,13 +22,21 @@ DOCUMENT_CHAT_KIND = "document_chat"
 CHAT_STEP_PROFILE_KEY = "chat_step_profile"
 DOCUMENT_READ = "document_read"
 DOCUMENT_ACTION_RUN = "document_action_run"
+DOCUMENT_WORK = "document_work"
 DOCUMENT_REVISE = "document_revise"
-DOCUMENT_CHAT_TOOL_NAMES = frozenset({DOCUMENT_READ, DOCUMENT_ACTION_RUN, DOCUMENT_REVISE})
+DOCUMENT_CHAT_TOOL_NAMES = frozenset(
+    {DOCUMENT_READ, DOCUMENT_ACTION_RUN, DOCUMENT_WORK, DOCUMENT_REVISE}
+)
 DOCUMENT_SOURCE_TOOLS = frozenset({"data_sql", "artifact_write"})
 # Revising a document covers its payload and its declared data sources.
 DOCUMENT_REVISION_TOOLS = frozenset({DOCUMENT_REVISE, *DOCUMENT_SOURCE_TOOLS})
 # Inventory tools a document chat may ever see; its step profile chooses among them.
 DOCUMENT_CHAT_FLOOR_TOOLS = frozenset({"get_current_datetime"})
+
+
+def only_reads_work(tool_name: str, arguments: dict[str, Any] | None) -> bool:
+    """Whether a call only lists agents' work: a read, not an event for the reader."""
+    return tool_name == DOCUMENT_WORK and (arguments or {}).get("operation") == "list"
 
 
 class DocumentChatTools(Protocol):
@@ -100,6 +108,8 @@ def document_chat_tool_allowed(
         if tool_name in DOCUMENT_REVISION_TOOLS and binding.get("allow_revisions") is not True:
             return False
         if tool_name == DOCUMENT_ACTION_RUN and not binding.get("actions"):
+            return False
+        if tool_name == DOCUMENT_WORK and binding.get("work") is not True:
             return False
         names = {tool_name, f"builtin:{tool_name}"}
         if any(identifier in names for identifier in overrides.exclude):

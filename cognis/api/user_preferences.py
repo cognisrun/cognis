@@ -14,14 +14,17 @@ USER_PREFERENCES_STATE_KEY = "ui.preferences"
 
 
 def stored_preferences(preferences: UserPreferencesResponse) -> dict[str, Any]:
-    """The JSON kept for ``preferences``: without ``dismissed_notices`` while there are none.
+    """The JSON kept for ``preferences``: without ``dismissed_notices`` while there are none, and
+    without ``keymap`` while it is the standard one.
 
-    A replica of the previous release rejects a preferences row with a key it does not know, so a
-    person who dismissed nothing keeps a row every replica can read during a rolling upgrade.
+    A replica of an earlier release rejects a preferences row with a key it does not know, so a
+    person who changed neither keeps a row every replica can read during a rolling upgrade.
     """
     value = preferences.model_dump(mode="json")
     if not value["display"]["dismissed_notices"]:
         del value["display"]["dismissed_notices"]
+    if value["display"]["keymap"] == "standard":
+        del value["display"]["keymap"]
     return value
 
 

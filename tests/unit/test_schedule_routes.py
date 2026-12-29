@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from cognis.api.app import create_app
@@ -153,6 +154,19 @@ def test_schedule_response_includes_expiration_fields() -> None:
 
     assert response.is_expired is True
     assert response.expiration_grace_until == last_fired_at + timedelta(hours=24)
+
+
+@pytest.mark.parametrize("outcome", ["idle", "dispatched", "failed", "bypassed", "skipped"])
+def test_schedule_response_accepts_every_stored_check_outcome(outcome: str) -> None:
+    # Nothing writes "skipped" yet; replicas of this release must read it during
+    # the rollout of the release that does.
+    response = _row_to_response(
+        _schedule_row(
+            precheck=True, last_check_outcome=outcome, last_check_summary="host-1 is offline."
+        )
+    )
+
+    assert response.model_dump()["last_check_outcome"] == outcome
 
 
 def test_schedule_response_keeps_active_latest_run_visible_after_grace() -> None:

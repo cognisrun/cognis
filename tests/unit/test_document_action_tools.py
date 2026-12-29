@@ -159,12 +159,12 @@ async def test_intaris_decides_before_an_action_runs(chat, decision):  # noqa: F
 
 
 @pytest.mark.asyncio
-async def test_an_agent_without_guardrails_cannot_run_actions(chat):  # noqa: F811
+async def test_an_agent_without_guardrails_runs_actions(chat):  # noqa: F811
     h, service, _client = chat
     row = await publish(h)
     router, evaluate = _router(h, service.actions)
 
-    refused = await _call(
+    ran = await _call(
         router,
         h.agent_id,
         h.conversation_id,
@@ -173,9 +173,10 @@ async def test_an_agent_without_guardrails_cannot_run_actions(chat):  # noqa: F8
         guardrails="none",
     )
 
-    assert refused.is_error and refused.metadata["error"] == "guardrails_required"
+    assert not ran.is_error, ran.output
+    assert ran.metadata["action"] == "reorder"
     evaluate.assert_not_awaited()
-    assert await _runs(h) == 0
+    assert await _runs(h) == 1
 
 
 @pytest.mark.asyncio
@@ -303,3 +304,46 @@ async def test_an_agent_without_write_access_cannot_run_or_read_runs(chat):  # n
         assert result.is_error
         assert result.metadata["error"] in {"access_denied", "not_found"}
     assert await _runs(h) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_agent_never_writes_the_persons_private_notes(chat):  # noqa: F811
+    """The run would carry the person's name, so the note actions are refused before admission."""
+    h, service, _client = chat
+    body = payload()
+    body["actions"]["note"] = {
+        "label": "Note",
+        "inputs": {
+            "key": {"type": "text", "label": "Item", "max_length": 80, "required": True},
+            "text": {"type": "text", "label": "Text", "max_length": 80, "required": True},
+        },
+        "workflow": {"steps": [{"name": "note", "type": "run", "prompt": "Note."}]},
+    }
+    notes = {
+        "list_column": "notes",
+        "add": {"run": "note", "inputs": {"key": "key"}, "text_input": "text"},
+    }
+    body["blocks"].append(
+        {
+            "type": "data_table",
+            "id": "items",
+            "layout": "items",
+            "row_key": "key",
+            "columns": [{"key": key, "label": key} for key in ("title", "notes")],
+            "rows": [{"key": "1", "title": "Bag", "notes": "[]"}],
+            "item": {"title_column": "title", "detail": {"notes": notes}},
+        }
+    )
+    row = await publish(h, body)
+    router, evaluate = _router(h, service.actions)
+
+    async def run(action: str, inputs: dict):
+        arguments = {"deliverable_id": row.deliverable_id, "action": action, "inputs": inputs}
+        return await _call(
+            router, h.agent_id, h.conversation_id, "deliverable_action_run", arguments
+        )
+
+    refused = await run("note", {"key": "1", "text": "Call them"})
+    assert refused.is_error and refused.metadata["error"] == "notes_by_person"
+    assert await _runs(h) == 0
+    assert not (await run("add_bag", {"grams": 500})).is_error

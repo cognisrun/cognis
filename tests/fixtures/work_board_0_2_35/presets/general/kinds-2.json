@@ -1,0 +1,23 @@
+{
+  "kinds": [
+    {"kind": "meeting", "family": "meeting", "icon": "calendar", "label": {"en": "Meeting", "cs": "Schůzka"}, "verbs": ["plan", "explain"], "statuses": [
+      {"status": "prep_needed", "lane": "needs_you", "reason": "due", "tint": "sky", "label": {"en": "Prep needed", "cs": "Potřebuje přípravu"}, "definition": "an upcoming meeting the person must prepare for; evidence: the invite and an open preparation ask"},
+      {"status": "scheduled", "lane": "watch", "label": {"en": "Scheduled", "cs": "Naplánováno"}, "definition": "an upcoming meeting with nothing to prepare; evidence: the invite"},
+      {"status": "done", "lane": "done", "label": {"en": "Done", "cs": "Hotovo"}, "definition": "the meeting is over; evidence: its end time has passed"}
+    ]},
+    {"kind": "document", "family": "document", "icon": "note", "label": {"en": "Document", "cs": "Dokument"}, "verbs": ["review", "explain"], "statuses": [
+      {"status": "to_read", "column": "inbox", "lane": "needs_you", "reason": "requested_of_me", "tint": "blue", "label": {"en": "To read", "cs": "K přečtení"}, "definition": "shared with the person to read or comment; evidence: the share or the request"},
+      {"status": "to_sign", "column": "inbox", "lane": "needs_you", "reason": "requested_of_me", "tint": "amber", "label": {"en": "To sign", "cs": "K podpisu"}, "definition": "waits for the person's signature; evidence: the signing request"},
+      {"status": "waiting", "column": "in_review", "lane": "waiting", "label": {"en": "With others", "cs": "U ostatních"}, "definition": "the person sent it and waits for others; evidence: the open request"},
+      {"status": "done", "column": "done", "lane": "done", "label": {"en": "Done", "cs": "Hotovo"}, "definition": "read, signed or no longer needed; evidence: the signature or the closed request"}
+    ]},
+    {"kind": "notification", "family": "signal", "icon": "bell", "label": {"en": "Notification", "cs": "Oznámení"}, "verbs": ["explain"], "statuses": [
+      {"status": "urgent", "lane": "needs_you", "reason": "high_severity_signal", "severity": "high", "tint": "red", "label": {"en": "Urgent", "cs": "Naléhavé"}, "definition": "the sender marks it urgent or it needs action today; evidence: the marking or the deadline"},
+      {"status": "new", "lane": "watch", "severity": "low", "label": {"en": "New", "cs": "Nové"}, "definition": "new and informational; evidence: it is unread"},
+      {"status": "cleared", "lane": "done", "label": {"en": "Cleared", "cs": "Vyřízeno"}, "definition": "read or no longer relevant; evidence: it was read or withdrawn"}
+    ]},
+    {"kind": "post", "family": "update", "icon": "message", "verbs": [], "label": {"en": "Team post", "cs": "Příspěvek týmu"}, "many": {"en": "team posts", "cs": "příspěvků"}, "evidence": "a top-level post in a team channel the person is in; owner is who did it", "statuses": [{"status": "published", "lane": "watch", "label": {"en": "New", "cs": "Nové"}, "definition": "it happened and the person may want to know; evidence: the event and when it happened"}]},
+    {"kind": "mention", "family": "update", "icon": "message", "verbs": [], "label": {"en": "Mention", "cs": "Zmínka"}, "many": {"en": "mentions", "cs": "zmínek"}, "evidence": "a mention of the person that asks nothing (a question is a request); owner is who did it", "statuses": [{"status": "published", "lane": "watch", "label": {"en": "New", "cs": "Nové"}, "definition": "it happened and the person may want to know; evidence: the event and when it happened"}]},
+    {"kind": "announcement", "family": "update", "icon": "bell", "verbs": [], "label": {"en": "Announcement", "cs": "Oznámení"}, "many": {"en": "announcements", "cs": "oznámení"}, "evidence": "a company or team announcement: mail to a distribution list or an announcement post; owner is who did it", "statuses": [{"status": "published", "lane": "watch", "label": {"en": "New", "cs": "Nové"}, "definition": "it happened and the person may want to know; evidence: the event and when it happened"}]}
+  ]
+}

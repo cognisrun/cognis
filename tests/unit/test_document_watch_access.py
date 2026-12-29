@@ -46,7 +46,7 @@ from tests.unit.test_project_apps import OUTSIDER, configure_in_project, seed_pr
 pytestmark = pytest.mark.asyncio
 
 BACKENDS = pytest.mark.parametrize("backend", ["sqlite", "postgres"])
-READABLE, REFUSED = 200, 404
+READABLE, REFUSED, PAYLOAD_UNAVAILABLE = 200, 404, 409
 
 
 @dataclass
@@ -235,8 +235,9 @@ async def test_a_revision_whose_payload_is_gone_stays_unavailable_while_its_head
         await delete_deliverable_payload(live.env.store, first)
 
         assert await live.outcome(OWNER, head.deliverable_id) == (head.deliverable_id, READABLE)
-        # The data route does not find the older revision, so neither does its live view.
-        assert await live.outcome(OWNER, first.deliverable_id) == (None, REFUSED)
+        # The owner's own older revision is found but has no content to show, like any other
+        # document of theirs whose payload is gone; its live view opens nothing either.
+        assert await live.outcome(OWNER, first.deliverable_id) == (None, PAYLOAD_UNAVAILABLE)
         assert await live.watch(OWNER, first.deliverable_id, mode="pinned") is None
 
 
@@ -284,16 +285,15 @@ async def managed_output(env: PackageEnv) -> tuple[str, str]:
 
 
 @BACKENDS
-async def test_a_scoped_watch_keeps_the_chat_scope_of_its_view(
+async def test_a_managed_output_watches_like_any_document_of_its_owner(
     tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with viewer(tmp_path, backend, monkeypatch) as live:
         document, child = await managed_output(live.env)
         controller, unrelated = live.env.conversations[ATLAS], live.env.conversations[CEDAR]
 
-        assert await live.outcome(OWNER, document, controller) == (document, READABLE)
-        assert await live.outcome(OWNER, document, child) == (document, READABLE)
-        # The managed fence holds without a scope and in a chat outside the child's tree.
-        assert await live.outcome(OWNER, document) == (None, REFUSED)
-        assert await live.outcome(OWNER, document, unrelated) == (None, REFUSED)
+        # The owner's document opens in every view, whichever chat wrote it; the watch and
+        # /data agree for every scope, and another person still gets nothing.
+        for scope in (controller, child, None, unrelated):
+            assert await live.outcome(OWNER, document, scope) == (document, READABLE)
         assert await live.outcome(OTHER, document, controller) == (None, REFUSED)

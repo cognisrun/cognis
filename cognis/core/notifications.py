@@ -18,10 +18,11 @@ import contextlib
 import json
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from time import monotonic
-from typing import Any
+from typing import Any, cast
 
 from prometheus_client import Counter, Histogram
 from pydantic import BaseModel
@@ -33,6 +34,13 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from cognis.core.agent_loop import PauseResolution, PauseWaiter, PendingPause
 from cognis.core.events import Event, EventBus, EventType
+from cognis.core.followups import (
+    PENDING_REQUEST_TYPES,
+    FollowUpMetadata,
+    PendingRequestType,
+    build_pending_request_follow_up,
+    pending_request_id_of,
+)
 from cognis.core.question_sets import normalize_questions, validate_reply_for_questions
 from cognis.core.questions import (
     AGENT_QUESTION,
@@ -47,6 +55,7 @@ from cognis.core.task_execution import (
 )
 from cognis.logging import get_logger
 from cognis.models.session import SessionEvent
+from cognis.models.task import board_controlled
 from cognis.models.workflow import effective_gate_options
 from cognis.providers.guardrails.resolution_errors import ResolutionRejected
 from cognis.runtime_context import scoped_runtime_context
@@ -55,6 +64,7 @@ from cognis.store.queries import (
     get_agent_direct_conversation,
     get_conversation,
     get_latest_active_conversation_for_agent,
+    get_managed_conversation_link,
     get_managed_conversation_link_for_target,
     get_preferred_channel_account_for_agent,
     get_session_row,
@@ -399,7 +409,12 @@ class NotificationService:
                     respondent = parent.conversation_id
             if respondent is None:
                 link = await get_managed_conversation_link_for_target(db, origin.conversation_id)
-                if link is not None and link.conversation_state == "open":
+                # Board work's person answers it on the item, not its controller chat.
+                if (
+                    link is not None
+                    and link.conversation_state == "open"
+                    and not board_controlled(link)
+                ):
                     respondent = link.controller_conversation_id
             if origin.task_id:
                 task = await get_task(db, origin.task_id)
@@ -1003,7 +1018,8 @@ class NotificationService:
         for _ in range(self._MANAGED_LINK_HOP_CAP):
             async with self._session_factory() as db:
                 link = await get_managed_conversation_link_for_target(db, candidate)
-            if link is None:
+            # Board work stays where its person opens it, never in its controller chat.
+            if link is None or board_controlled(link):
                 break
             next_id = link.controller_conversation_id
             if next_id in visited:
@@ -1052,6 +1068,121 @@ class NotificationService:
             "managed_conversation_title": link.title or "",
             "managed_target_agent_id": link.target_agent_id or "",
         }
+
+    async def _report_pending_request_to_controller(self, notification: Notification) -> None:
+        """Tell the controller agent that its managed work waits for the person.
+
+        Covers credential requests, sign-in challenges and tool approvals
+        (``PENDING_REQUEST_TYPES``). The person answers the request where it is shown (``notification.conversation_id``,
+        the top of the managed chain); the agent only learns what the work waits for, so a
+        joined wait yields and the agent can tell the person. A managed channel talks to
+        outside people, so a channel conversation never gets the notice: it goes to the
+        owner's side above it.
+        """
+        request_type = notification.notification_type
+        payload = notification.payload
+        link_id = payload.get("managed_link_id")
+        origin_conversation_id = payload.get("managed_origin_conversation_id")
+        if (
+            request_type not in PENDING_REQUEST_TYPES
+            or not isinstance(link_id, str)
+            or not isinstance(origin_conversation_id, str)
+        ):
+            return
+        user_email = notification.user_email
+        async with self._session_factory() as db:
+            link = await get_managed_conversation_link(db, link_id, user_email=user_email)
+            if (
+                link is None
+                or link.target_conversation_id != origin_conversation_id
+                or link.conversation_state != "open"
+                or link.closed_at is not None
+                or board_controlled(link)
+            ):
+                return
+            respondent = link.controller_conversation_id
+            origin_session_id = link.controller_session_id
+            visited = {origin_conversation_id, respondent}
+            for _ in range(self._MANAGED_LINK_HOP_CAP):
+                above = await get_managed_conversation_link_for_target(
+                    db, respondent, user_email=user_email
+                )
+                if above is None or above.kind != "channel":
+                    break
+                if above.controller_conversation_id in visited:
+                    return
+                visited.add(above.controller_conversation_id)
+                respondent = above.controller_conversation_id
+                origin_session_id = above.controller_session_id
+            else:
+                return
+            conversation = await get_conversation(db, respondent)
+        if conversation is None or conversation.user_email != user_email:
+            return
+        # A tool approval names its tool; credentials and challenges name their kind.
+        kind_key = "tool_name" if request_type == NotificationType.ESCALATION else "kind"
+        follow_up = build_pending_request_follow_up(
+            conversation_id=respondent,
+            request_id=notification.notification_id,
+            request_type=cast(PendingRequestType, request_type),
+            link_id=link.link_id,
+            agent_id=link.target_agent_id,
+            work_conversation_id=link.target_conversation_id,
+            work_title=link.title,
+            label=payload.get("label") if isinstance(payload.get("label"), str) else None,
+            credential_id=(
+                payload.get("credential_id")
+                if isinstance(payload.get("credential_id"), str)
+                else None
+            ),
+            request_kind=(
+                payload.get(kind_key) if isinstance(payload.get(kind_key), str) else None
+            ),
+            shown_in_conversation_id=notification.conversation_id,
+        )
+        await self._event_bus.publish(
+            Event(
+                type=EventType.FOLLOW_UP_TURN_REQUESTED,
+                data={
+                    "conversation_id": respondent,
+                    # A controller chat reset with /new no longer owns the work.
+                    **({"origin_session_id": origin_session_id} if origin_session_id else {}),
+                    "follow_up": follow_up.model_dump(mode="json"),
+                },
+            )
+        )
+        logger.info(
+            "notification: managed request reported to its controller",
+            extra={
+                "extra_data": {
+                    "notification_id": notification.notification_id,
+                    "type": notification.notification_type,
+                    "link_id": link.link_id,
+                    "controller_conversation_id": respondent,
+                }
+            },
+        )
+
+    async def pending_request_follow_up_is_current(
+        self, _conversation_id: str, follow_up: FollowUpMetadata
+    ) -> bool:
+        """Admit a pending-request notice until its request is answered or expired.
+
+        A ``resolving`` request is still current: an approval whose write fails
+        releases its claim back to ``pending``, and a notice dropped meanwhile
+        would never be sent again. Other follow-ups are not owned here.
+        """
+        request_id = pending_request_id_of(follow_up)
+        if request_id is None:
+            return True
+        async with self._session_factory() as db:
+            row = await db.get(NotificationRow, request_id)
+        return (
+            row is not None
+            and row.notification_type in PENDING_REQUEST_TYPES
+            and row.status in {"pending", "resolving"}
+            and not _is_expired_notification(row, now=datetime.now(UTC))
+        )
 
     # ------------------------------------------------------------------
     # Create
@@ -1705,6 +1836,16 @@ class NotificationService:
                 notification_id=nid,
                 timeout=3.0,
             )
+        if notification_type in PENDING_REQUEST_TYPES and isinstance(
+            enriched_payload.get("managed_link_id"), str
+        ):
+            # Managed work now waits for the person. Like a question, the agent that
+            # started it hears of it: a joined wait yields and it can tell the person.
+            self._run_best_effort(
+                self._report_pending_request_to_controller(notification),
+                operation="pending_request_notice",
+                notification_id=nid,
+            )
 
         NOTIFICATIONS_CREATED.labels(type=notification_type).inc()
         logger.info(
@@ -1738,11 +1879,19 @@ class NotificationService:
         admission_guard: Callable[[Any], Awaitable[bool]] | None = None,
         expected_revision: int | None = None,
         data_factory: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+        prepare_resolution: Callable[[], Awaitable[PreparedResolution]] | None = None,
         selection_guard: ColumnElement[bool] | None = None,
         pre_submit_guard: Callable[[], bool] | None = None,
         human_answer: bool = False,
     ) -> bool:
         """Resolve a notification, update DB, resolve PauseWaiter.
+
+        ``prepare_resolution`` fences a write to the claim winner. It runs under
+        the claim and outside any transaction (validation, encryption, I/O) and
+        returns the safe resolution data plus a ``commit`` callback. The callback
+        runs in the same transaction as the resolving -> resolved compare-and-set
+        and only when that compare-and-set (by claim token) matched, so a
+        resolver that lost its claim writes nothing.
 
         Returns True if the notification was resolved. Duplicate resolves for
         an already-resolved notification are treated as successful when they
@@ -1845,12 +1994,28 @@ class NotificationService:
                 )
             ):
                 return False
+            credential_write = _writes_credentials_on_approval(row)
+            approving = decision.lower() not in {"deny", "cancel"}
+            if data_factory is not None and prepare_resolution is not None:
+                raise ValueError("data_factory and prepare_resolution are mutually exclusive")
+            if (
+                credential_write
+                and approving
+                and data_factory is None
+                and prepare_resolution is None
+            ):
+                # An approval that stores a credential must carry its write;
+                # resolving without it would report approval while nothing was
+                # written.
+                return False
             if row.status == "resolved":
                 if row.notification_type == NotificationType.STEP_QUESTION and not (
                     _question_resolution_matches(row.resolution, decision, resolution_data)
                 ):
                     return False
-                if _is_same_resolution(row, decision, resolution_data):
+                if _is_same_resolution(row, decision, resolution_data) or (
+                    credential_write and _recorded_decision_matches(row.resolution, decision)
+                ):
                     waiter_ok = self._pause_waiter.resolve(
                         notification_id,
                         PauseResolution(
@@ -1897,8 +2062,6 @@ class NotificationService:
                     _question_resolution_matches(existing, decision, resolution_data)
                 ):
                     return False
-                if str(existing.get("decision") or "").lower() != decision.lower():
-                    return False
                 claimed_at = row.resolved_at
                 if claimed_at is not None:
                     claimed_at = (
@@ -1906,6 +2069,18 @@ class NotificationService:
                         if claimed_at.tzinfo is not None
                         else claimed_at.replace(tzinfo=UTC)
                     )
+                if credential_write:
+                    # A live claim belongs to a resolver that may be writing the
+                    # credential: any other request (deny or repeated approval)
+                    # loses instead of waiting. Only a stale claim is taken over,
+                    # whatever its decision, and the new request runs its own write.
+                    if (
+                        claimed_at is None
+                        or (now - claimed_at).total_seconds() < _RESOLUTION_CLAIM_SECONDS
+                    ):
+                        return False
+                elif str(existing.get("decision") or "").lower() != decision.lower():
+                    return False
                 if (
                     claimed_at is None
                     or (now - claimed_at).total_seconds() < _RESOLUTION_CLAIM_SECONDS
@@ -2001,6 +2176,7 @@ class NotificationService:
                         admission_guard=admission_guard,
                         expected_revision=expected_revision,
                         data_factory=data_factory,
+                        prepare_resolution=prepare_resolution,
                         selection_guard=selection_guard,
                         pre_submit_guard=pre_submit_guard,
                         human_answer=human_answer,
@@ -2039,7 +2215,8 @@ class NotificationService:
             # after acquiring the claim and before admitting any response work.
             await self.mark_orphaned(notification_id, reason="expired", include_resolving=True)
             return False
-        if data_factory is not None and owns_claim:
+        prepared: PreparedResolution | None = None
+        if (data_factory is not None or prepare_resolution is not None) and owns_claim:
             heartbeat_stop = asyncio.Event()
 
             async def _refresh_claim() -> None:
@@ -2066,7 +2243,12 @@ class NotificationService:
 
             heartbeat_task = asyncio.create_task(_refresh_claim())
             try:
-                generated_data = await data_factory()
+                if prepare_resolution is not None:
+                    prepared = await prepare_resolution()
+                    generated_data = prepared.safe_data
+                else:
+                    assert data_factory is not None
+                    generated_data = await data_factory()
             except Exception:
                 async with self._session_factory() as db:
                     await db.execute(
@@ -2090,26 +2272,27 @@ class NotificationService:
                 with contextlib.suppress(asyncio.CancelledError):
                     await heartbeat_task
             resolution_data = {**resolution_data, **generated_data}
-            async with self._session_factory() as db:
-                result = await db.execute(
-                    update(NotificationRow)
-                    .where(
-                        NotificationRow.notification_id == notification_id,
-                        NotificationRow.status == "resolving",
-                        NotificationRow.revision == claim_revision,
+            if prepared is None:
+                async with self._session_factory() as db:
+                    result = await db.execute(
+                        update(NotificationRow)
+                        .where(
+                            NotificationRow.notification_id == notification_id,
+                            NotificationRow.status == "resolving",
+                            NotificationRow.revision == claim_revision,
+                        )
+                        .values(
+                            resolution={
+                                "decision": decision,
+                                "state": "submitting",
+                                "claim_token": claim_token,
+                                **resolution_data,
+                            }
+                        )
                     )
-                    .values(
-                        resolution={
-                            "decision": decision,
-                            "state": "submitting",
-                            "claim_token": claim_token,
-                            **resolution_data,
-                        }
-                    )
-                )
-                await db.commit()
-                if not int(getattr(result, "rowcount", 0) or 0):
-                    return False
+                    await db.commit()
+                    if not int(getattr(result, "rowcount", 0) or 0):
+                        return False
         if (
             owns_claim
             and resolution_data.get("human_answer") is True
@@ -2220,6 +2403,10 @@ class NotificationService:
                 return False
             current = await db.get(NotificationRow, notification_id)
             if current is not None and current.status == "resolved":
+                if prepared is not None:
+                    # Somebody else resolved it after taking over our claim; the
+                    # recorded outcome stands and nothing of ours is written.
+                    return _recorded_decision_matches(current.resolution, decision)
                 if not _is_same_resolution(current, decision, resolution_data):
                     return False
                 self._pause_waiter.resolve(
@@ -2230,13 +2417,18 @@ class NotificationService:
                     ),
                 )
                 return True
+            terminal_conditions = [
+                NotificationRow.notification_id == notification_id,
+                NotificationRow.status == "resolving",
+                NotificationRow.revision == claim_revision,
+            ]
+            if prepared is not None:
+                terminal_conditions.append(
+                    NotificationRow.resolution["claim_token"].as_string() == claim_token
+                )
             result = await db.execute(
                 update(NotificationRow)
-                .where(
-                    NotificationRow.notification_id == notification_id,
-                    NotificationRow.status == "resolving",
-                    NotificationRow.revision == claim_revision,
-                )
+                .where(*terminal_conditions)
                 .values(
                     status="resolved",
                     resolution={"decision": decision, "state": "resolved", **resolution_data},
@@ -2244,7 +2436,43 @@ class NotificationService:
                     revision=claim_revision + 1,
                 )
             )
-            await db.commit()
+            if prepared is not None:
+                if not int(getattr(result, "rowcount", 0) or 0):
+                    await db.rollback()
+                    # Our claim was taken over or the row changed: write nothing.
+                    current = await db.get(NotificationRow, notification_id)
+                    return (
+                        current is not None
+                        and current.status == "resolved"
+                        and _recorded_decision_matches(current.resolution, decision)
+                    )
+                try:
+                    stored_data = await prepared.commit(db)
+                    if stored_data:
+                        resolution_data = {**resolution_data, **stored_data}
+                        await db.execute(
+                            update(NotificationRow)
+                            .where(
+                                NotificationRow.notification_id == notification_id,
+                                NotificationRow.status == "resolved",
+                                NotificationRow.revision == claim_revision + 1,
+                            )
+                            .values(
+                                resolution={
+                                    "decision": decision,
+                                    "state": "resolved",
+                                    **resolution_data,
+                                }
+                            )
+                        )
+                    await db.commit()
+                except BaseException:
+                    # The resolved transition and the write succeed or fail together.
+                    await db.rollback()
+                    await self._release_claim(notification_id, claim_revision)
+                    raise
+            else:
+                await db.commit()
             if not int(getattr(result, "rowcount", 0) or 0):
                 current = await db.get(NotificationRow, notification_id)
                 if current is None or not _is_same_resolution(current, decision, resolution_data):
@@ -2334,6 +2562,47 @@ class NotificationService:
             rejection.resolved_locally = True
             raise rejection
         return True
+
+    async def _release_claim(self, notification_id: str, claim_revision: int) -> None:
+        """Return our own claim to pending; a taken-over claim has a newer revision."""
+        async with self._session_factory() as db:
+            await db.execute(
+                update(NotificationRow)
+                .where(
+                    NotificationRow.notification_id == notification_id,
+                    NotificationRow.status == "resolving",
+                    NotificationRow.revision == claim_revision,
+                )
+                .values(
+                    status="pending",
+                    resolution=None,
+                    resolved_at=None,
+                    revision=claim_revision + 1,
+                )
+            )
+            await db.commit()
+
+    async def credential_resolution_state(
+        self, notification_id: str, decision: str, *, user_email: str
+    ) -> bool | None:
+        """Classify a credential-writing notification before any input is examined.
+
+        Returns ``True`` when it is already resolved with this decision (a replay
+        that must not write), ``False`` when it cannot take this request (resolved
+        otherwise, claimed by a live resolver, or not visible to the user) and
+        ``None`` when the request may proceed to the claim.
+        """
+        async with self._session_factory() as db:
+            row = await db.get(NotificationRow, notification_id)
+            if row is None or row.user_email != user_email:
+                return False
+            if row.status == "resolved":
+                return _recorded_decision_matches(row.resolution, decision)
+            if row.status == "resolving" and _has_live_resolution_claim(row):
+                return False
+            if row.status in {"pending", "resolving"}:
+                return None
+            return False
 
     async def _wait_for_existing_resolution_claim(
         self,
@@ -3722,6 +3991,13 @@ def _user_interaction_display(
             or notification_payload.get("kind")
             or "credential"
         )
+        if status == "complete" and "secret_name" in resolution_data:
+            return {
+                "title": "You provided a secret",
+                "summary": f"Stored the secret `{resolution_data['secret_name']}`.",
+                "answers": [],
+                "status": status,
+            }
         if status == "complete":
             return {
                 "title": "You provided a credential",
@@ -3896,6 +4172,43 @@ def _is_same_resolution(
         key: value for key, value in row.resolution.items() if key not in {"decision", "state"}
     }
     return _normalize_resolution_data(persisted_data) == _normalize_resolution_data(resolution_data)
+
+
+@dataclass(frozen=True)
+class PreparedResolution:
+    """Safe resolution data plus the write that must commit with the resolved CAS.
+
+    ``commit`` may return safe data read back from what it actually stored; it replaces the
+    prepared values in the recorded resolution, in the same transaction.
+    """
+
+    safe_data: dict[str, Any]
+    commit: Callable[[AsyncSession], Awaitable[dict[str, Any] | None]]
+
+
+def writes_credentials_on_approval(notification_type: str, payload: Any) -> bool:
+    """Return true when approving this notification stores a credential value.
+
+    OAuth authorization challenges are completed by the provider flow and carry
+    no user-supplied value.
+    """
+    if notification_type == NotificationType.CREDENTIAL_REQUEST:
+        return True
+    if notification_type != NotificationType.AUTH_CHALLENGE:
+        return False
+    return not (isinstance(payload, dict) and payload.get("kind") == "oauth_authorization")
+
+
+def _writes_credentials_on_approval(row: Any) -> bool:
+    return writes_credentials_on_approval(row.notification_type, row.payload)
+
+
+def _recorded_decision_matches(resolution: Any, decision: str) -> bool:
+    return (
+        isinstance(resolution, dict)
+        and resolution.get("state") == "resolved"
+        and str(resolution.get("decision") or "").lower() == decision.lower()
+    )
 
 
 def _question_resolution_matches(resolution: Any, decision: str, data: dict[str, Any]) -> bool:

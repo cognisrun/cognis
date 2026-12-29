@@ -21,10 +21,18 @@ export function installNativeRuntime(navigate: (path: string) => Promise<unknown
   // The app colour the last appearance painted, and the colour the title bar has now.
   let appColour = '';
   let lastTop = '';
-  const appearance = () => {
-    const style = getComputedStyle(document.documentElement);
+  // The root attributes the chrome colours were last read under. Reading them computes the whole page's style
+  // (WebKit also lays it out), and the observer runs it on every root attribute write, so unchanged inputs skip
+  // the read there. A snapshot reads again.
+  let readInputs = '';
+  const appearance = (fresh = false) => {
+    const root = document.documentElement;
+    const inputs = [root.className, root.dataset.themeFamily, root.dataset.resolvedTheme, root.getAttribute('style')].join('\n');
+    if (!fresh && inputs === readInputs) return;
+    const style = getComputedStyle(root);
     const background = style.getPropertyValue('--app-chrome-bg').trim();
     if (/^#[0-9a-f]{6}$/i.test(background)) {
+      readInputs = inputs;
       const theme = style.colorScheme.includes('dark') ? 'dark' : 'light';
       const key = document.documentElement.dataset.themeFamily + theme + background;
       if (lastAppearance !== key) {
@@ -54,7 +62,7 @@ export function installNativeRuntime(navigate: (path: string) => Promise<unknown
       })) : [],
       agentsReady: Boolean(email) && get(nativeAgentsReady),
     });
-    appearance();
+    appearance(true);
   };
   const schedule = () => {
     if (timer === null) timer = setTimeout(publish, 0);
@@ -101,7 +109,7 @@ export function installNativeRuntime(navigate: (path: string) => Promise<unknown
     }
   };
   window.addEventListener('keydown', escape);
-  const themeObserver = new MutationObserver(appearance);
+  const themeObserver = new MutationObserver(() => appearance());
   themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-resolved-theme', 'data-theme-family'] });
   publish();
   return () => {

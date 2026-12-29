@@ -37,15 +37,13 @@ export class SideThreadHub {
     return this.pending;
   }
 
-  async createExplain(request: Omit<CreateExplainRequest, 'kind'>): Promise<SideThread> {
-    return (await this.ensureStore()).createExplain(request);
+  async createExplain(request: Omit<CreateExplainRequest, 'kind'>, focus?: () => HTMLElement | null): Promise<SideThread> {
+    return (await this.ensureStore()).createExplain(request, focus);
   }
 
   async startBtw(thread: SideThread): Promise<void> {
     (await this.ensureStore()).startBtw(thread);
   }
-
-  noteNormalMessageSent(): void { this.store?.noteNormalMessageSent(); }
 
   dispose(): void {
     this.generation += 1;

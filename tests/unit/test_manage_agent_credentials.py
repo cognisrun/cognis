@@ -5,7 +5,7 @@ import base64
 import json
 import os
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -21,13 +21,14 @@ from cognis.core.agent_management import (
     AgentManagementError,
     handle_agent_management_action,
 )
+from cognis.core.skill_tool_credentials import resolve_skill_tool_credentials
 from cognis.core.tool_arguments import validate_tool_arguments
 from cognis.models.agent import AgentDefinition, AgentPermissions
 from cognis.models.credential import CredentialAccessError
 from cognis.providers.credentials.encrypted_db import EncryptedDBCredentialsProvider
 from cognis.runtime_context import RuntimeAccessContext
 from cognis.store.database import create_session_factory
-from cognis.store.models import AuditLog, Base
+from cognis.store.models import AuditLog, Base, SystemAgentOverride
 from cognis.store.queries import create_agent, create_user, get_agent, update_agent
 from cognis.tools.builtin.agent_management import (
     MANAGE_AGENTS_TOOL,
@@ -365,3 +366,456 @@ def test_strict_operation_contracts() -> None:
         if operation != "credentials_get":
             del arguments["expected_updated_at"]
             assert not valid(arguments)
+
+
+ALICE = "alice@example.com"
+BOB = "bob@example.com"
+
+
+async def _shared_agent(deps: Any) -> AgentDefinition:
+    """An active agent of alice whose allowlist names only `team-token`; both store values."""
+    async with deps.session_factory() as session:
+        for email in (ALICE, BOB):
+            await create_user(session, email=email, name=email, password_hash="hash", role="user")
+        await create_agent(
+            session,
+            agent_id="shared",
+            owner_email=ALICE,
+            name="shared",
+            status="active",
+            permissions={"allowed_credentials": ["team-token"]},
+        )
+        await session.commit()
+    for user in (ALICE, BOB):
+        for credential_id in ("team-token", "extra"):
+            await deps.credentials.upsert_credential(
+                credential_id=credential_id,
+                user_email=user,
+                kind="token",
+                label=credential_id,
+                payload={"token": f"{credential_id}-of-{user}"},
+            )
+    return AgentDefinition(
+        agent_id="shared",
+        owner_email=ALICE,
+        name="shared",
+        permissions=AgentPermissions(allowed_credentials=["team-token"]),
+    )
+
+
+async def _bobs_credential_owner(deps: Any, *, grant: str, executor_scope: str) -> str | None:
+    """Give bob a real direct or project grant and resolve his turn's credential owner."""
+    from cognis.api.runtime_support import _resolve_executor_scope
+    from cognis.store.project_queries import upsert_project_agent
+    from cognis.store.queries import (
+        create_agent_grant,
+        create_conversation,
+        create_project,
+        create_project_grant,
+    )
+
+    project_id = None
+    async with deps.session_factory() as session:
+        if grant == "direct":
+            await create_agent_grant(
+                session,
+                agent_id="shared",
+                grantee_user_email=BOB,
+                executor_scope=executor_scope,
+                granted_by=ALICE,
+            )
+        else:
+            project_id = "proj_shared"
+            await create_project(session, owner_email=ALICE, name="Shared", project_id=project_id)
+            await create_project_grant(
+                session,
+                project_id=project_id,
+                granted_by=ALICE,
+                grantee_user_email=BOB,
+                permission="member",
+            )
+            await upsert_project_agent(
+                session,
+                project_id=project_id,
+                agent_id="shared",
+                added_by=ALICE,
+                executor_scope=executor_scope,
+                shared_with_members=True,
+            )
+        await create_conversation(
+            session, BOB, "shared", "web", conversation_id="conv_bob", project_id=project_id
+        )
+        await session.commit()
+        row = await get_agent(session, "shared")
+    assert row is not None
+    agent = AgentDefinition(
+        agent_id=row.agent_id,
+        owner_email=row.owner_email,
+        name=row.name,
+        permissions=row.permissions,
+        execution=row.execution,
+    )
+    async with deps.session_factory() as session:
+        _, executor_owner, _ = await _resolve_executor_scope(
+            session, agent, BOB, conversation_id="conv_bob", task_id=None
+        )
+    return grants.turn_credential_owner_email(
+        {"executor_owner_email": executor_owner},
+        acting_user_email=BOB,
+        agent_owner_email=ALICE,
+    )
+
+
+async def _skill_environment(deps: Any, owner: str | None, credential_id: str) -> Any:
+    return await resolve_skill_tool_credentials(
+        session_factory=deps.session_factory,
+        credentials=deps.credentials,
+        credential_owner_email=owner,
+        agent_id="shared",
+        declarations=[{"env": "TOKEN", "id": credential_id, "field": "token"}],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grant", ["direct", "project"])
+@pytest.mark.parametrize(
+    ("executor_scope", "expected"),
+    [("owner_executor", f"team-token-of-{ALICE}"), ("grantee_executor", f"team-token-of-{BOB}")],
+)
+async def test_bobs_credentials_come_from_whoever_provides_the_executor(
+    deps: Any, grant: str, executor_scope: str, expected: str
+) -> None:
+    agent = await _shared_agent(deps)
+    owner = await _bobs_credential_owner(deps, grant=grant, executor_scope=executor_scope)
+    assert owner is not None
+
+    environment = await _skill_environment(deps, owner, "team-token")
+    reference = await deps.credentials.resolve_ref(
+        "$credential:team-token.token", agent=agent, user_email=owner
+    )
+
+    assert environment == {"TOKEN": expected}
+    assert reference.value == expected
+    with pytest.raises(CredentialAccessError) as refused:
+        await _skill_environment(deps, owner, "extra")
+    assert refused.value.code == "credential_unavailable"
+    assert "extra-of-" not in str(refused.value)
+
+
+@pytest.mark.asyncio
+async def test_shared_agent_without_resolved_executor_owner_has_no_credentials(
+    deps: Any,
+) -> None:
+    await _shared_agent(deps)
+
+    owner = grants.turn_credential_owner_email({}, acting_user_email=BOB, agent_owner_email=ALICE)
+
+    assert owner is None
+    assert (
+        grants.turn_credential_owner_email({}, acting_user_email=ALICE, agent_owner_email=ALICE)
+        == ALICE
+    )
+    with pytest.raises(CredentialAccessError) as refused:
+        await _skill_environment(deps, owner, "team-token")
+    assert refused.value.code == "credential_unavailable"
+    assert "team-token-of-" not in str(refused.value)
+
+
+@pytest.mark.asyncio
+async def test_ephemeral_flag_never_opens_the_owners_store_to_unlisted_ids(deps: Any) -> None:
+    agent = await _shared_agent(deps)
+
+    async def refusal() -> tuple[str, str]:
+        with pytest.raises(CredentialAccessError) as refused:
+            await deps.credentials.resolve_ref(
+                "$credential:challenge_planted.value", agent=agent, user_email=ALICE
+            )
+        return refused.value.code, refused.value.message
+
+    without_row = await refusal()
+    # Alice's own answer to one of her challenges: ephemeral, never allowlisted.
+    await _store_challenge_answer(deps, notification_id="planted", user=ALICE)
+    with_row = await refusal()
+
+    assert with_row == without_row
+    assert with_row[0] == "credential_not_allowed"
+    with pytest.raises(CredentialAccessError) as refused:
+        await _skill_environment(deps, ALICE, "challenge_planted")
+    assert "answer-of-" not in str(refused.value)
+
+
+async def _store_challenge_answer(deps: Any, *, notification_id: str, user: str) -> None:
+    await deps.credentials.store_prepared_credential(
+        deps.credentials.prepare_auth_challenge_response_write(
+            notification_id=notification_id,
+            user_email=user,
+            value=f"answer-of-{notification_id}",
+            idempotency_key=notification_id,
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("credential_id", "metadata"),
+    [
+        ("challenge_auth_1", {}),
+        ("lookalike", {"ephemeral": True}),
+        ("lookalike", {"notification_id": "auth_1"}),
+    ],
+)
+async def test_ordinary_writes_cannot_touch_the_auth_challenge_namespace(
+    deps: Any, credential_id: str, metadata: dict[str, Any]
+) -> None:
+    await _shared_agent(deps)
+    await _store_challenge_answer(deps, notification_id="auth_1", user=BOB)
+
+    with pytest.raises(ValueError, match="reserved"):
+        await deps.credentials.upsert_credential(
+            credential_id=credential_id,
+            user_email=BOB,
+            kind="text",
+            label="replacement",
+            payload={"value": "replacement-value"},
+            metadata=metadata,
+        )
+
+    answer = await deps.credentials.resolve_auth_challenge_response("auth_1", user_email=BOB)
+    assert answer.value == "answer-of-auth_1"
+    assert await deps.credentials.get_credential("lookalike", BOB) is None
+
+
+@pytest.mark.asyncio
+async def test_auth_challenge_answer_resolves_only_from_the_responders_challenge_row(
+    deps: Any,
+) -> None:
+    await _shared_agent(deps)
+    await _store_challenge_answer(deps, notification_id="auth_1", user=BOB)
+
+    answer = await deps.credentials.resolve_auth_challenge_response("auth_1", user_email=BOB)
+
+    assert answer.value == "answer-of-auth_1"
+    for notification_id, user in (("auth_1", ALICE), ("auth_2", BOB)):
+        with pytest.raises(CredentialAccessError) as refused:
+            await deps.credentials.resolve_auth_challenge_response(notification_id, user_email=user)
+        assert refused.value.code == "auth_challenge_missing_response"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("acting_user", [ALICE, BOB])
+async def test_request_credential_reports_an_other_agent_scope_as_unusable(
+    deps: Any, acting_user: str
+) -> None:
+    agent = await _shared_agent(deps)
+    await deps.credentials.upsert_credential(
+        credential_id="team-token",
+        user_email=acting_user,
+        kind="token",
+        label="team-token",
+        payload={"token": "scoped-elsewhere"},
+        scope="agent",
+        agent_id="other-agent",
+    )
+
+    fields = await grants.settle_requested_credential_access(
+        deps.session_factory,
+        deps.credentials,
+        agent=agent,
+        credential_id="team-token",
+        acting_user_email=acting_user,
+        kind="token",
+        persisted_by_resolution=False,
+    )
+
+    assert fields["credential_usable_by_agent"] is False
+    assert fields["credential_unusable_reason"] == "credential_not_allowed"
+    assert fields["agent_permissions_updated"] is False
+    with pytest.raises(CredentialAccessError) as refused:
+        await deps.credentials.resolve_ref(
+            "$credential:team-token.token", agent=agent, user_email=acting_user
+        )
+    assert refused.value.code == "credential_not_allowed"
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_credential_drops_it_from_the_owners_agents_only(deps: Any) -> None:
+    await _shared_agent(deps)  # alice's "shared" allows team-token; alice and bob hold it
+    async with deps.session_factory() as session:
+        await create_agent(
+            session,
+            agent_id="bobs",
+            owner_email=BOB,
+            name="bobs",
+            status="active",
+            permissions={"allowed_credentials": ["team-token", "extra"]},
+        )
+        await update_agent(
+            session,
+            "shared",
+            updates={"permissions": {"allowed_credentials": ["team-token", "extra"]}},
+        )
+        # Alice's overlay of a shipped system agent carries its own allowlist.
+        session.add(
+            SystemAgentOverride(
+                override_id="ovr-alice",
+                owner_email=ALICE,
+                agent_id="system-helper",
+                permissions_override={"allowed_credentials": ["team-token", "extra"]},
+            )
+        )
+        await session.commit()
+
+    assert await deps.credentials.delete_credential("team-token", ALICE) is True
+
+    async def allowed(agent_id: str) -> list[str]:
+        async with deps.session_factory() as session:
+            row = await get_agent(session, agent_id)
+            assert row is not None
+            return list((row.permissions or {}).get("allowed_credentials") or [])
+
+    assert await allowed("shared") == ["extra"]
+    async with deps.session_factory() as session:
+        override = await session.get(SystemAgentOverride, "ovr-alice")
+        assert override is not None
+        assert override.permissions_override == {"allowed_credentials": ["extra"]}
+    # Bob's agent names Bob's own team-token, which still exists.
+    assert await allowed("bobs") == ["team-token", "extra"]
+    # A new credential under the old ID is not silently usable by alice's agent.
+    await deps.credentials.upsert_credential(
+        credential_id="team-token",
+        user_email=ALICE,
+        kind="token",
+        label="new",
+        payload={"token": "n"},
+    )
+    assert "team-token" not in await allowed("shared")
+
+
+@pytest.mark.asyncio
+async def test_a_grant_that_arrives_after_the_delete_is_not_written(deps: Any) -> None:
+    # The REST route and request_credential store first and grant in a second transaction;
+    # a deletion that commits in between must not be undone by the late grant.
+    await _shared_agent(deps)
+    async with deps.session_factory() as session:
+        await update_agent(session, "shared", updates={"permissions": {"allowed_credentials": []}})
+        await session.commit()
+    assert await deps.credentials.delete_credential("team-token", ALICE) is True
+
+    async with deps.session_factory() as session:
+        granted = await grants.grant_credential_to_agent(
+            session, agent_id="shared", credential_id="team-token", owner_email=ALICE
+        )
+        await session.commit()
+        row = await get_agent(session, "shared")
+
+    assert granted is False
+    assert row is not None and row.permissions["allowed_credentials"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_delete_that_removes_nothing_keeps_the_grants(deps: Any) -> None:
+    await _shared_agent(deps)
+    # Allowed before its credential is stored: deleting a credential alice does not have
+    # must not take the grant away.
+    async with deps.session_factory() as session:
+        await update_agent(
+            session,
+            "shared",
+            updates={"permissions": {"allowed_credentials": ["team-token", "not-stored-yet"]}},
+        )
+        await session.commit()
+
+    assert await deps.credentials.delete_credential("not-stored-yet", ALICE) is False
+    async with deps.session_factory() as session:
+        row = await get_agent(session, "shared")
+        assert row is not None
+        assert row.permissions["allowed_credentials"] == ["team-token", "not-stored-yet"]
+
+
+@pytest.mark.asyncio
+async def test_a_vault_account_under_an_allowed_id_is_reported_unusable(deps: Any) -> None:
+    agent = await _shared_agent(deps)  # its owner allowed "team-token"
+    # Bob replaces his token under that ID with a vault account.
+    await deps.credentials.delete_credential("team-token", BOB)
+    await deps.credentials.upsert_credential(
+        credential_id="team-token",
+        user_email=BOB,
+        kind="bitwarden_account",
+        label="Vault account",
+        payload={
+            "email": "bob@example.com",
+            "client_id": "user.synthetic",
+            "client_secret": "synthetic-secret",
+            "master_password": "synthetic-password",
+        },
+        user_managed=True,
+    )
+
+    fields = await grants.settle_requested_credential_access(
+        deps.session_factory,
+        deps.credentials,
+        agent=agent,
+        credential_id="team-token",
+        acting_user_email=BOB,
+        kind="token",  # what the request asked for; the stored row is the vault account
+        persisted_by_resolution=False,
+    )
+
+    assert fields["credential_usable_by_agent"] is False
+    assert fields["credential_unusable_reason"] == "credential_not_allowed"
+
+
+@pytest.mark.asyncio
+async def test_grantee_request_credential_never_widens_the_owners_allowlist(deps: Any) -> None:
+    agent = await _shared_agent(deps)
+
+    fields = await grants.settle_requested_credential_access(
+        deps.session_factory,
+        deps.credentials,
+        agent=agent,
+        credential_id="extra",
+        acting_user_email=BOB,
+        kind="token",
+        persisted_by_resolution=False,
+    )
+
+    assert fields == {
+        "credential_usable_by_agent": False,
+        "credential_agent_access": "not_allowed",
+        "credential_unusable_reason": "not_allowed_by_agent_owner",
+        "agent_permissions_updated": False,
+    }
+    assert agent.permissions is not None
+    assert agent.permissions.allowed_credentials == ["team-token"]
+    async with deps.session_factory() as session:
+        row = await get_agent(session, "shared")
+    assert row.permissions["allowed_credentials"] == ["team-token"]
+
+
+@pytest.mark.asyncio
+async def test_owner_request_credential_still_persists_the_grant(deps: Any) -> None:
+    agent = await _shared_agent(deps)
+
+    fields = await grants.settle_requested_credential_access(
+        deps.session_factory,
+        deps.credentials,
+        agent=agent,
+        credential_id="extra",
+        acting_user_email=ALICE,
+        kind="token",
+        persisted_by_resolution=False,
+    )
+
+    assert fields == {
+        "credential_usable_by_agent": True,
+        "credential_agent_access": "granted",
+        "agent_permissions_updated": True,
+    }
+    async with deps.session_factory() as session:
+        row = await get_agent(session, "shared")
+    assert row.permissions["allowed_credentials"] == ["team-token", "extra"]
+    resolved = await deps.credentials.resolve_ref(
+        "$credential:extra.token", agent=agent, user_email=ALICE
+    )
+    assert resolved.value == f"extra-of-{ALICE}"

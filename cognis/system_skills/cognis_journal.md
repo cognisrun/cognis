@@ -29,7 +29,7 @@ Memory adds context; it does not replace the journal.
 - someone commits to do something ("I'll send it Friday") → `kind='commitment'`;
 - you wait on someone else (quote, reply, delivery) → `kind='waiting_for'`,
   `next_at` = when to chase; for email set `source='mail'` and `source_ref` to
-  the mail thread ID (the conversation goes in `data.deliver_to`);
+  the mail thread ID;
 - the person asks for a reminder → `kind='reminder'`, `next_at` = the concrete
   moment, `urgency='immediate'`;
 - the person asks you to act when something happens → a watch (below);
@@ -45,8 +45,9 @@ pending step, the next step of a research) is picked up later by a handler
 or a task that does not have the conversation in context. Before you write
 it, save the state of the work in durable artifacts (a research diary, notes,
 a branch, a ledger) and list them in `data.context`. The conversation
-transcript alone is not the state. Set `data.deliver_to` to that conversation;
-the person expects the result back there unless they said otherwise.
+transcript alone is not the state. Leave `data.deliver_to` unset, so the
+result reaches the person on their preferred channel; set it only when the
+person asked for the result in a specific place.
 
 ## Fields
 
@@ -65,7 +66,8 @@ the person expects the result back there unless they said otherwise.
   came from; the guard rejects it otherwise.
 - `data.context`: a list of references (`art_...`, `dlv_...`, a file path or
   branch) that hold the state of unfinished work. `data.deliver_to`: the
-  conversation ID the result goes back to.
+  conversation ID the result goes back to, only when the person asked for
+  it there; unset means their preferred channel.
 - `data.options` (decisions owned by the person): the answers they can pick,
   short labels in their language, your recommendation first, at most 6. The
   Journal and My Day show them as buttons and record the label as the choice;
@@ -170,8 +172,9 @@ item back.
   owner's explicit instruction for exactly that option, within the scope the
   card described: no further approval for it. Do a small action directly; put
   real work into a task with `create_task` (the chosen option, the item, its
-  `notes`, `source_ref` and `data.context`), delivered to `data.deliver_to`,
-  else the item's source conversation. Then close the decision `done` with a
+  `notes`, `source_ref` and `data.context`), delivered to `data.deliver_to`
+  when set, otherwise the preferred channel (never just the conversation the
+  item was recorded in). Then close the decision `done` with a
   one-line note, or keep it `open` with `data.task_id` and a `next_at` until
   that task finishes. A choice by anyone else is not an instruction: do not act
   on it; reopen the decision for the owner in one UPDATE (`data =
@@ -182,9 +185,9 @@ item back.
   only when it involves an external person, a place to travel to, a payment
   or cash, or a document to bring. The preparation is one short notice card,
   published now: what to bring, pay or confirm, and by when, with a reply
-  draft when someone waits for an answer (for a move: the cash to have ready,
-  the time, the address of the collection yard, the reply to the mover). Log
-  it in `j.notify_log` and set the item `prepared` with its `dlv_id` and
+  draft when someone waits for an answer (for an appointment elsewhere: the
+  time, the address, the papers to bring, what to pay, the reply to confirm
+  it). Log it in `j.notify_log` and set the item `prepared` with its `dlv_id` and
   `next_at` NULL. A routine event of the person's own (focus time, a
   recurring internal meeting, their own reminder) gets no preparation and no
   notice: set its `next_at` NULL. A changed event comes back by itself.

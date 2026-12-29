@@ -16,7 +16,6 @@ from urllib.parse import quote, urlencode
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import select
 
 from cognis.api.chat_v2.schemas import ChatSnapshot, ChatSyncResponse, TimelineBackfillResponse
 from cognis.api.chat_v2.sync import (
@@ -37,9 +36,12 @@ from cognis.api.models import (
     DeliverableResponse,
     DeliverableRevisionsResponse,
     DeliverableRevisionSummary,
+    StartWorkRequest,
+    StartWorkResponse,
 )
 from cognis.api.serializers import deliverable_to_response
 from cognis.api.user_preferences import theme_family_for_user
+from cognis.core.action_fixes import ActionFixes
 from cognis.core.content_access import AccessActor, note_content_access, note_contents_access
 from cognis.core.content_refs import (
     get_deliverable_ref_unscoped,
@@ -62,17 +64,22 @@ from cognis.core.deliverable_reads import DeliverablePayloadUnavailable, load_re
 from cognis.core.evaluation_runtime import LIVE_EXPORT_BOUND_PARAMETERS, EvaluationError
 from cognis.core.feedback.primitives import Actor
 from cognis.core.image_variants import downscaled_image, pdf_first_page
+from cognis.core.project_access import resolve_project_role_by_id
 from cognis.core.rich_data import (
     DOCUMENT_EVALUATION_TIMEOUT_SECONDS,
     data_service,
     evaluated_payload,
+    has_item_notes,
+    item_notes_for,
 )
 from cognis.models.document_chat import DocumentChatMessageRequest, DocumentChatState
 from cognis.models.rich_actions import (
     ActionFileRef,
+    ActionFix,
     ActionRunRequest,
     ActionRunResponse,
     ActionRunsResponse,
+    AgentFixRequest,
 )
 from cognis.models.rich_custom import CustomSourceResponse
 from cognis.models.rich_data import (
@@ -96,7 +103,6 @@ from cognis.rendering.rich_visuals import MediaReference, ResolvedMedia
 from cognis.store.content_liveness import deliverable_row_is_readable
 from cognis.store.deliverable_storage import hydrate_deliverable_payload
 from cognis.store.document_people import person_may_read_document
-from cognis.store.document_visibility import unmanaged_deliverable_clause
 from cognis.store.models import DELIVERABLE_LIVE_STATUSES, DeliverableRow
 from cognis.store.queries import (
     deliverable_lineage_key,
@@ -173,6 +179,34 @@ async def run_action(
     return await actions.run(actor, subject_id, deliverable_id, name, payload)
 
 
+@router.post("/{deliverable_id}/work", response_model=StartWorkResponse, status_code=201)
+async def start_work(
+    deliverable_id: str, payload: StartWorkRequest, request: Request, response: Response
+) -> StartWorkResponse:
+    """Start work on a row of an item list; the active work for that row and verb is reused."""
+    actor = Actor.user(require_current_user(request).email)
+    forbid_mutation_for_viewer(request)
+    from cognis.core.rich_work import RichWork
+
+    work: RichWork = request.app.state.rich_work
+    item, created = await work.start(
+        actor,
+        deliverable_id,
+        block_id=payload.block_id,
+        key=payload.key,
+        verb_id=payload.verb,
+        text=payload.text,
+        agent_id=payload.agent_id,
+        idempotency_key=payload.idempotency_key,
+        params=payload.params,
+        pipeline_id=payload.pipeline,
+        authorize=payload.authorize,
+    )
+    if not created:
+        response.status_code = 200
+    return StartWorkResponse(work_item=item, created=created)
+
+
 @router.get("/{deliverable_id}/action-runs", response_model=ActionRunsResponse)
 async def action_runs(
     deliverable_id: str,
@@ -204,6 +238,29 @@ async def action_run(deliverable_id: str, run_id: str, request: Request) -> Acti
 
     actions: RichActions = request.app.state.rich_actions
     return await actions.get(actor, await actions.subject(actor, deliverable_id), run_id)
+
+
+@router.get("/{deliverable_id}/action-runs/{run_id}/fix", response_model=ActionFix)
+async def action_run_fix(deliverable_id: str, run_id: str, request: Request) -> ActionFix:
+    """Where the request to the agent about this failed run stands."""
+    actor = Actor.user(require_current_user(request).email)
+    actions = request.app.state.rich_actions
+    fixes = ActionFixes(actions)
+    return await fixes.state(actor, await actions.subject(actor, deliverable_id), run_id)
+
+
+@router.post("/{deliverable_id}/action-runs/{run_id}/fix", response_model=ActionFix)
+async def request_action_run_fix(
+    deliverable_id: str, run_id: str, payload: AgentFixRequest, request: Request
+) -> ActionFix:
+    """Comment on a failed run; the document owner's comment goes to its agent."""
+    actor = Actor.user(require_current_user(request).email)
+    forbid_mutation_for_viewer(request)
+    actions = request.app.state.rich_actions
+    fixes = ActionFixes(actions)
+    return await fixes.request(
+        actor, await actions.subject(actor, deliverable_id), run_id, payload.body
+    )
 
 
 @router.get("/{deliverable_id}/chat", response_model=DocumentChatState)
@@ -438,6 +495,7 @@ async def _data_response(
     can_edit: bool = False,
     can_export_live: bool = False,
     viewer_email: str | None = None,
+    notes_reader: str | None = None,
 ) -> Response:
     timing: dict[str, float] = {}
     started = time.perf_counter()
@@ -452,6 +510,7 @@ async def _data_response(
     except EvaluationError as exc:
         status = 422 if str(exc) in {"invalid_parameters", "invalid_page"} else 503
         raise api_exception(status, str(exc), "Dashboard evaluation failed") from exc
+    result = item_notes_for(row.rich_payload, result, notes_reader)
     timing["total"] = time.perf_counter() - started
     note_contents_access(
         "artifact",
@@ -540,12 +599,17 @@ async def deliverable_data(
     user = require_current_user(request)
     async with request.app.state.session_factory() as session:
         writer = await person_may_edit(session, row, user.email, allow_edit=user.role != "viewer")
+        # Someone the document alone was shared with is not one of its project's people.
+        _, membership = await resolve_project_role_by_id(session, row.project_id, user.email)
     return await _data_response(
         request,
         row,
         can_edit=row.owner_email == user.email,
-        can_export_live=writer,
+        can_export_live=writer and not has_item_notes(row.rich_payload),
         viewer_email=user.email,
+        notes_reader=user.email
+        if row.owner_email == user.email or membership.role is not None
+        else None,
     )
 
 
@@ -972,9 +1036,7 @@ async def deliverable_revisions(
 async def _person_may_read_revision(session: Any, row: DeliverableRow, user_email: str) -> bool:
     if (await _deliverable_owner(session, row))[0] == user_email:
         return True
-    return not await _is_managed_deliverable(session, row) and await person_may_read_document(
-        session, row, user_email
-    )
+    return await person_may_read_document(session, row, user_email)
 
 
 async def _deliverable_owner(session: Any, row: DeliverableRow) -> tuple[str | None, str | None]:
@@ -1163,6 +1225,7 @@ async def deliverable_live_download(
                 "A binding of this document reads filter values, which a live app cannot run"
             ),
             "live_export_sources_changed": "A data source changed during the export; try again",
+            "live_export_item_notes": "This document keeps private notes, so it can't be saved as a live app",
         }
         if str(exc) in conflicts:
             raise api_exception(409, str(exc), conflicts[str(exc)]) from exc
@@ -1194,7 +1257,9 @@ async def deliverable_markdown_download(
     row = await _authorized_deliverable(
         request, deliverable_id, accessor_conversation_id=accessor_conversation_id
     )
-    return _markdown_response(row, cache_control="private, no-store", worksheet=worksheet)
+    return await _markdown_response(
+        request, row, cache_control="private, no-store", worksheet=worksheet
+    )
 
 
 class DeliverableShareOptions(BaseModel):
@@ -1246,6 +1311,9 @@ async def deliverable_share_link(
 
     row = await _authorized_deliverable(request, deliverable_id, allow_project_reader=False)
     async with request.app.state.session_factory() as session:
+        # Reading a revision one wrote in another owner's document does not make it one's to publish.
+        if (await _deliverable_owner(session, row))[0] != require_current_user(request).email:
+            raise api_exception(404, "not_found", "Deliverable not found")
         if await personal_setup(session, row):
             raise api_exception(403, "share_denied", "Personal app documents cannot be shared.")
     ttl_seconds = (
@@ -1403,7 +1471,7 @@ async def public_deliverable_markdown_download(
     """Download the Markdown fallback using a valid share token."""
 
     row = await _shared_deliverable(request, token)
-    return _markdown_response(row, cache_control="no-store", worksheet=worksheet)
+    return await _markdown_response(request, row, cache_control="no-store", worksheet=worksheet)
 
 
 @router.get("/share/{token}/download")
@@ -1412,7 +1480,7 @@ async def public_deliverable_download(request: Request, token: str) -> Response:
 
     row = await _shared_deliverable(request, token)
     if row.format == "markdown":
-        return _markdown_response(row, cache_control="no-store")
+        return await _markdown_response(request, row, cache_control="no-store")
     return await _single_html_response(request, row, cache_control="no-store")
 
 
@@ -1487,12 +1555,25 @@ async def _publication_theme_family(
     return await theme_family_for_user(request.app.state.session_factory, email)
 
 
-def _markdown_response(
-    row: DeliverableRow, *, cache_control: str, worksheet: bool = False
+async def _markdown_response(
+    request: Request, row: DeliverableRow, *, cache_control: str, worksheet: bool = False
 ) -> Response:
     if row.format not in {"rich", "markdown"}:
         raise api_exception(404, "not_found", "Markdown export not available")
-    document = str(row.content or "").encode("utf-8")
+    from cognis.core.deliverable_preview import current_text
+
+    try:
+        # A live document's text is evaluated now, as its page and PDF are.
+        text = await current_text(
+            row,
+            session_factory=request.app.state.session_factory,
+            viewer_email=getattr(request.state, "deliverable_user_scope", None),
+        )
+    except EvaluationError as exc:
+        raise api_exception(
+            503, str(exc), "The document's data cannot be evaluated right now; try again"
+        ) from exc
+    document = str(text or "").encode("utf-8")
     if worksheet and row.format == "rich" and row.rich_payload:
         from cognis.channels.rich_markdown import render_quiz_worksheet
 
@@ -1552,7 +1633,7 @@ async def _public_deliverable(request: Request, deliverable_id: str) -> Delivera
     """Resolve a public link to the newest live revision of the shared document.
 
     Links name the revision they were created from, but outside viewers always see the latest
-    version; the head must belong to the same owner and also be publishable.
+    version; the head must belong to the same owner.
     """
     from cognis.core.packages.privacy import personal_setup
 
@@ -1562,7 +1643,6 @@ async def _public_deliverable(request: Request, deliverable_id: str) -> Delivera
             row is None
             or not deliverable_row_is_readable(row)
             or await personal_setup(session, row)
-            or await _is_managed_deliverable(session, row)
         ):
             raise api_exception(404, "not_found", "Deliverable not found")
         head = await get_deliverable_lineage_head(session, deliverable_lineage_key(row))
@@ -1570,7 +1650,6 @@ async def _public_deliverable(request: Request, deliverable_id: str) -> Delivera
             head is not None
             and head.deliverable_id != row.deliverable_id
             and head.owner_email == row.owner_email
-            and not await _is_managed_deliverable(session, head)
         ):
             row = head
     await _hydrate_available_payload(row, request.app.state.artifact_store)
@@ -1899,10 +1978,6 @@ async def _embedded_media_resolver(
         raise api_exception(
             409, "deliverable_media_unavailable", "Deliverable media is unavailable"
         ) from exc
-
-
-async def _is_managed_deliverable(session: Any, row: DeliverableRow) -> bool:
-    return bool(await session.scalar(select(~unmanaged_deliverable_clause(row))))
 
 
 async def _cached_html(request: Request, row: DeliverableRow, *, media_query: str = "") -> bytes:

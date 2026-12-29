@@ -1,5 +1,6 @@
 import DOMPurify from 'dompurify';
 import { findCognisIds, isCognisId, mayContainCognisId } from '$lib/cognis-ids';
+import { externalLinkLabel, externalLinkMarkHtml, isExternalUrl } from '$lib/external-link';
 import { COGNIS_REF_TAG, defineCognisRefElement } from '$lib/cognis-ref';
 import { HIGHLIGHT_ATTR } from '$lib/syntax/lazy-highlight';
 import { marked, Renderer, type Token } from 'marked';
@@ -24,7 +25,7 @@ marked.use({
   },
 });
 
-const markdownRenderPolicyVersion = 'markdown-policy-v5';
+const markdownRenderPolicyVersion = 'markdown-policy-v6';
 const contentImageIdPattern = /^(?:art|att|img)_[0-9a-f]{32}$/;
 /** Marks a Markdown image whose source is a stored file ID; `contentImages` turns it into an image. */
 export const CONTENT_IMAGE_ATTR = 'data-cognis-content-image';
@@ -666,9 +667,14 @@ function postProcessMarkdownHtml(html: string): string {
   const template = document.createElement('template');
   template.innerHTML = htmlMayContainBareUrl(html) ? linkifyBareUrlsInHtml(html) : html;
   template.content.querySelectorAll('a[href]').forEach((link) => {
-    if (isOutgoingHref(link.getAttribute('href'))) {
+    const href = link.getAttribute('href');
+    if (isOutgoingHref(href)) {
       link.setAttribute('target', '_blank');
       link.setAttribute('rel', 'noopener noreferrer');
+    }
+    // An image-only link has no text to put the arrow after, and it must not sit over the image.
+    if (isExternalUrl(href) && link.textContent?.trim() && !link.querySelector('.external-link-mark')) {
+      link.insertAdjacentHTML('beforeend', externalLinkMarkHtml());
     }
   });
   if (references && markCognisReferences(template.content)) defineCognisRefElement();
@@ -751,6 +757,9 @@ function cacheSet(key: string, value: string): void {
 }
 
 export function sanitizeHtml(html: string): string {
+  // Plain text without markup or entities is already safe and DOMPurify would return it unchanged;
+  // skipping its parse keeps a document with many short fields from blocking its first frame.
+  if (!/[<&\u00a0]/.test(html)) return html;
   return DOMPurify.sanitize(html, {
     FORBID_ATTR: forbiddenAttributes,
     FORBID_TAGS: forbiddenTags,
@@ -760,7 +769,8 @@ export function sanitizeHtml(html: string): string {
 
 function renderCacheKey(normalized: string, context: MarkdownRenderContext | undefined, mode: string): string | null {
   if ((context?.resolveLink || context?.resolveImage) && !context.cacheKey) return null;
-  return `${markdownRenderPolicyVersion}\0${mode}\0${typeof document === 'undefined' ? 'ssr' : 'dom'}\0${context?.cacheKey ?? ''}\0${normalized}`;
+  // The page language names the external-link indicator inside the cached HTML.
+  return `${markdownRenderPolicyVersion}\0${mode}\0${typeof document === 'undefined' ? 'ssr' : 'dom'}\0${externalLinkLabel()}\0${context?.cacheKey ?? ''}\0${normalized}`;
 }
 
 export function renderMarkdown(markdown: string, context?: MarkdownRenderContext): string {
@@ -924,6 +934,8 @@ export function renderDocsMarkdown(markdown: string, context?: MarkdownRenderCon
   const state: MarkdownRenderState = { context, youtubeVideoIds: [] };
   const parsed = marked.parse(normalizeMarkdownForRender(markdown), {
     async: false,
+    // Guides are hard-wrapped files: a line end is not a line break.
+    breaks: false,
     renderer: createDocsRenderer(state)
   });
   const sanitized = sanitizeHtml(typeof parsed === 'string' ? parsed : '');
@@ -945,6 +957,11 @@ export function renderDocsMarkdown(markdown: string, context?: MarkdownRenderCon
  */
 export interface MarkdownStreamer {
   render(content: string): string;
+  /**
+   * The same HTML as `render`, one string per block: finished blocks first, the unfinished tail last.
+   * A finished block keeps the same string from one call to the next, so its DOM can stay in place.
+   */
+  renderBlocks(content: string): string[];
   finalize(content: string): string;
   reset(): void;
 }
@@ -1057,25 +1074,29 @@ export function createMarkdownStreamer(context?: MarkdownRenderContext): Markdow
     return renderMarkdown(chunk, context);
   }
 
-  function render(content: string): string {
+  function renderBlocks(content: string): string[] {
     if (!content) {
-      return '';
+      return [];
     }
 
     const { stable, tail } = splitBlocks(content);
 
     // Cache hit: re-use memoized HTML for each stable block.
-    let pieces = '';
+    const pieces: string[] = [];
     for (const block of stable) {
       let html = cacheEnabled ? cache.get(block) : undefined;
       if (html === undefined) {
         html = parseSanitize(block);
         if (cacheEnabled) cache.set(block, html);
       }
-      pieces += html;
+      pieces.push(html);
     }
-    const tailHtml = tail.trim() ? parseSanitize(streamingTail(tail)) : '';
-    return pieces + tailHtml;
+    if (tail.trim()) pieces.push(parseSanitize(streamingTail(tail)));
+    return pieces;
+  }
+
+  function render(content: string): string {
+    return renderBlocks(content).join('');
   }
 
   function finalize(content: string): string {
@@ -1088,5 +1109,5 @@ export function createMarkdownStreamer(context?: MarkdownRenderContext): Markdow
     cache.clear();
   }
 
-  return { render, finalize, reset };
+  return { render, renderBlocks, finalize, reset };
 }

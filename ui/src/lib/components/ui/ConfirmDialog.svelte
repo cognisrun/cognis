@@ -24,7 +24,7 @@
     {#snippet footer()}
       <div class="flex flex-wrap justify-end gap-3">
         <Button variant="secondary" onclick={() => resolveConfirm(false)}>{$confirmStore.cancelLabel}</Button>
-        <Button variant={$confirmStore.variant === 'primary' ? 'primary' : 'danger'} onclick={() => resolveConfirm(true)}>{$confirmStore.confirmLabel}</Button>
+        <Button variant={$confirmStore.variant === 'primary' ? 'primary' : 'danger-solid'} onclick={() => resolveConfirm(true)}>{$confirmStore.confirmLabel}</Button>
       </div>
     {/snippet}
   </BlockingDialog>

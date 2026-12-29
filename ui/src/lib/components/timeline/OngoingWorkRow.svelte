@@ -126,10 +126,10 @@
 
 <article
   bind:this={row}
-  class="w-full max-w-full min-w-0 overflow-hidden rounded-lg border border-separator bg-inset/35 px-3 py-1.5"
+  class="w-full max-w-full min-w-0 overflow-hidden px-2.5 py-1"
   aria-label={item.title}
 >
-  <div class="flex min-h-10 min-w-0 items-center gap-2">
+  <div class="flex min-h-9 min-w-0 items-center gap-2">
     <div class="min-w-0 flex-1">
       {#if isExpandable}
         <Button
@@ -144,11 +144,11 @@
           {:else}
             <ChevronRight class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           {/if}
-          <span class="scrollbar-hidden-x block min-w-0" title={item.title}>{item.title}</span>
+          <span class="block min-w-0 truncate" title={item.title}>{item.title}</span>
         </Button>
       {:else if item.kind === 'task' && item.task_id}
         <a class="block min-w-0 text-sm font-medium text-accent hover:text-accent-hover" href={`/tasks/${item.task_id}`}>
-          <span class="scrollbar-hidden-x block min-w-0" title={item.title}>{item.title}</span>
+          <span class="block min-w-0 truncate" title={item.title}>{item.title}</span>
         </a>
       {:else if item.kind === 'managed_conversation' && item.target_conversation_id}
         <a
@@ -156,19 +156,19 @@
           href={`/chat/${item.target_conversation_id}`}
           onclick={(event) => followConversationLink(event, item.target_conversation_id!, navigation)}
         >
-          <span class="scrollbar-hidden-x block min-w-0" title={item.title}>{item.title}</span>
+          <span class="block min-w-0 truncate" title={item.title}>{item.title}</span>
         </a>
       {:else if item.session_id && onViewSession}
         <Button variant="link" size="inline" class="w-full min-w-0 font-medium" onclick={viewSession}>
-          <span class="scrollbar-hidden-x block min-w-0" title={item.title}>{item.title}</span>
+          <span class="block min-w-0 truncate" title={item.title}>{item.title}</span>
         </Button>
       {:else}
         <p class="min-w-0 text-sm font-medium text-foreground">
-          <span class="scrollbar-hidden-x block min-w-0" title={item.title}>{item.title}</span>
+          <span class="block min-w-0 truncate" title={item.title}>{item.title}</span>
         </p>
       {/if}
       <div class="flex min-w-0 items-center gap-2">
-        {#if item.kind === 'managed_conversation' || item.kind === 'delegated_session'}
+        {#if (item.kind === 'managed_conversation' || item.kind === 'delegated_session') && item.todos.length > 0}
           <TodoProgressPopover todos={item.todos} size="sm" class="shrink-0 text-success" label={`${item.title} todo progress`} />
         {/if}
         <p class="scrollbar-hidden-x min-w-0 flex-1 text-xs text-quiet" title={detailLine}>
@@ -176,7 +176,7 @@
         </p>
       </div>
     </div>
-    <span class="shrink-0"><StatusBadge status={item.status} presentation={status} /></span>
+    <span class="shrink-0"><StatusBadge status={item.status} presentation={status} class="px-2 py-0.5" /></span>
     {#if canRunNow}
       <Button
         variant="ghost"

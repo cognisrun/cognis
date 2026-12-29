@@ -39,6 +39,74 @@ def recorded_tool_output(data: dict[str, Any]) -> str | None:
     return output if isinstance(output, str) else None
 
 
+# Everything the controller records for a call it settled without running it. A
+# result of an execution, a recovery or an unknown outcome carries more fields.
+_UNEXECUTED_RESULT_FIELDS = frozenset(
+    {
+        "call_id",
+        "name",
+        "tool_id",
+        "is_error",
+        "duration_ms",
+        "result",
+        "output_size",
+        "has_full_output",
+        "recovery_call_id",
+        "protect_from_pruning",
+        "agent_visible",
+        "view_kind",
+        "agent_visible_truncated",
+        "turn_id",
+        "turn_cycle_index",
+        "assistant_phase_index",
+    }
+)
+_REJECTED_BEFORE_DISPATCH = frozenset(
+    {
+        ("skipped", "duplicate_tool_call_same_cycle"),
+        ("skipped", "duplicate_tool_call_same_turn_lineage"),
+        ("blocked_uncertain_outcome", "previous_identical_call_outcome_unknown"),
+    }
+)
+_CANCELLED_WITH_BATCH = frozenset({("cancelled", "project_instructions_loaded")})
+
+
+def _unexecuted_outcome(data: dict[str, Any]) -> tuple[str, str] | None:
+    """The controller's own (status, reason) for a call it never ran, else None."""
+    output = data.get("result")
+    if (
+        not _UNEXECUTED_RESULT_FIELDS.issuperset(data)
+        or data.get("is_error") is not True
+        or data.get("duration_ms") is not None
+        or data.get("has_full_output") is not False
+        or data.get("recovery_call_id") is not None
+        or not isinstance(output, str)
+    ):
+        return None
+    try:
+        payload = json.loads(output)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return str(payload.get("status")), str(payload.get("reason"))
+
+
+def cancels_an_already_rejected_call(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    """Whether ``second`` only repeats that a call rejected by ``first`` never ran.
+
+    Before every call had a single result, a batch cancelled by project
+    instructions also cancelled the calls it had already rejected. Replay keeps
+    the first of those two results. Any other pair stays a conflict: a result
+    that may come from an execution is never dropped. Removable once no session
+    recorded by those releases is replayed.
+    """
+    return (
+        _unexecuted_outcome(first) in _REJECTED_BEFORE_DISPATCH
+        and _unexecuted_outcome(second) in _CANCELLED_WITH_BATCH
+    )
+
+
 class ResponseBatches:
     """Which provider response recorded each tool call, where the recording says.
 

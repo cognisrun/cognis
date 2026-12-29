@@ -21,7 +21,6 @@
     onResolved,
     onConversationInitialLoaded,
     inspectorOpen = false,
-    inspectorControlInHeader = false,
     inspectorDocked,
     onInspectorStateChange,
     onInspectorWidthChange,
@@ -32,7 +31,6 @@
     onResolved?: (conversationId: string) => void;
     onConversationInitialLoaded?: (conversationId: string) => void | Promise<void>;
     inspectorOpen?: boolean;
-    inspectorControlInHeader?: boolean;
     /** Set by a workspace window: whether the inspector sits beside the chat or over it. */
     inspectorDocked?: boolean;
     onInspectorStateChange?: (open: boolean) => void;
@@ -44,8 +42,6 @@
   let conversationId = $state<string | null>(null);
   let boundAgentId = '';
   let modalInspectorOpen = $state(false);
-  // Like a topic chat's modal: one header row holds the title, the inspector toggle, open-as-page and close.
-  const headerInspector = $derived(inspectorControlInHeader || !embedded);
 
   $effect(() => {
     modalInspectorOpen = inspectorOpen;
@@ -114,9 +110,6 @@
   {embedded}
   onEscape={handleEscape}
   onExternal={conversationId ? openCanonical : undefined}
-  inspectorOpen={modalInspectorOpen}
-  inspectorControlsId={conversationId ? `dashboard-conversation-inspector-${conversationId}` : undefined}
-  onToggleInspector={conversationId ? () => { void toggleInspector(); } : undefined}
 >
     <div class="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="agent-quick-chat-modal-body">
       {#if loading}
@@ -137,7 +130,6 @@
           agents={[agent]}
           onInitialLoaded={onConversationInitialLoaded}
           inspectorOpen={modalInspectorOpen}
-          inspectorControlInHeader={headerInspector}
           {inspectorDocked}
           onInspectorStateChange={handleInspectorStateChange}
           {onInspectorWidthChange}

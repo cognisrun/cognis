@@ -1088,6 +1088,11 @@ def rich_pages_input_schema(block_schema: dict[str, Any]) -> dict[str, Any]:
                     "enum": ["board"],
                     "description": "First block is a family_tree or map. Remaining blocks float over it.",
                 },
+                "header": {
+                    "type": "string",
+                    "enum": ["compact"],
+                    "description": "One low row of title and tabs, for a page that needs its height.",
+                },
                 "when": {
                     "type": "object",
                     "description": "After the first page: query returning one boolean value, or param and equals.",
@@ -1169,7 +1174,10 @@ PULSE_WRITE_DELIVERABLE_SCHEMA: dict[str, Any] = {
 
 SUPPORTED_RICH_BLOCK_TYPES = {
     "data_table",
+    "item_filter",
     "action_history",
+    "proposal",
+    "work_list",
     "select",
     "date_range",
     "toggle",
@@ -1235,6 +1243,8 @@ SUPPORTED_RICH_BLOCK_TYPES = {
 # Languages of the labels the viewer itself writes into blocks (genealogy blocks).
 RICH_LANGUAGES = ("cs", "en")
 _CHILD_BLOCK_KEYS = ("blocks", "children")
+# Blocks an item list's detail can show for the open item.
+_ITEM_DETAIL_SECTION_TYPES = {"markdown", "key_value", "metric", "chart", "timeline", "data_table"}
 _ITEM_BACKED_BLOCK_TYPES = {"accordion", "gallery", "modal", "tabs"}
 _ARRAY_OBJECT_KEYS = {"assets", "sources", "datasets", "exports"}
 _GENERIC_RICH_STRING_FIELDS = {"variant", "dek", "summary", "href", "tone"}
@@ -2412,9 +2422,22 @@ def _validate_dashboard(payload: dict[str, Any]) -> None:
         if block.get("type") == "data_table" and isinstance(block.get("layout"), str)
     }
     card_count = sum(block.get("type") == "card" for block, _path, _inside_agenda in walked)
-    markdown_count = sum(block.get("type") == "markdown" for block, _path, _inside_agenda in walked)
+    # Each page is a screen of its own, so the prose limit is per page.
+    markdown_count = max(
+        sum(
+            block.get("type") == "markdown"
+            for block, _path, _inside_agenda in walked
+            if _path.startswith(path)
+        )
+        for _blocks, path in rich_block_roots(payload)
+    )
     issues: list[dict[str, str]] = []
-    if signal_count < 2 and not is_app and not day_view:
+    # A work list leads with its ranked items and a one-line summary, not KPI tiles.
+    work_list = any(
+        block.get("type") == "data_table" and block.get("layout") == "items"
+        for block, _path, _inside_agenda in walked
+    )
+    if signal_count < 2 and not is_app and not day_view and not work_list:
         issues.append(
             {
                 "reason": "invalid_dashboard_composition",
@@ -2956,7 +2979,17 @@ def _validate_table_layout(block: dict[str, Any], block_type: str, path: str) ->
 RICH_DATA_TABLE_LAYOUTS = ("table", "cards", "list", "news", "day_agenda", "decision", "items")
 RICH_TABLE_MAX_CHIPS = 3
 RICH_EMPTY_STATE_BLOCKS = frozenset(
-    {"data_table", "grid", "columns", "card_grid", "dashboard", "gallery", "action_history"}
+    {
+        "data_table",
+        "grid",
+        "columns",
+        "card_grid",
+        "dashboard",
+        "gallery",
+        "action_history",
+        "proposal",
+        "work_list",
+    }
 )
 _DATA_TABLE_COLUMN_FIELDS = (
     "title_column",
@@ -2964,6 +2997,7 @@ _DATA_TABLE_COLUMN_FIELDS = (
     "status_column",
     "tone_column",
     "trailing_column",
+    "size_column",
 )
 # Row fields (not columns) that give a list row its kind icon, hue and the icon's name.
 _DATA_TABLE_LIST_ROW_FIELDS = ("icon_column", "color_column", "icon_label_column")
@@ -2983,6 +3017,8 @@ def _validate_data_table_extras(block: dict[str, Any], path: str) -> None:
     for field in ("expandable", *_DATA_TABLE_LIST_ROW_FIELDS):
         if field in block and block.get("layout") != "list":
             raise fail(field, 'only with layout "list"')
+    if "size_column" in block and block.get("layout") != "news":
+        raise fail("size_column", 'only with layout "news"')
     if "expandable" in block and not isinstance(block["expandable"], bool):
         raise fail("expandable", "boolean")
     for field in _DATA_TABLE_LIST_ROW_FIELDS:
@@ -3101,7 +3137,27 @@ def _validate_item_declaration(block: dict[str, Any], path: str, declared: set[A
                 expected="columns the item reads must be declared columns",
                 received=column,
             )
+    sections = []
+    for index, section in enumerate(item.detail.sections if item.detail else []):
+        section_path = _json_path(_json_path(path, "item.detail.sections"), index)
+        # A section is one plain data block: no actions, children or live rows of its own.
+        if (
+            section.get("type") not in _ITEM_DETAIL_SECTION_TYPES
+            or "row_actions" in section
+            or "item" in section
+            or "when" in section
+        ):
+            raise RichPayloadValidationError(
+                reason="invalid_rich_table_layout",
+                path=section_path,
+                expected=f"a {sorted(_ITEM_DETAIL_SECTION_TYPES)} block without row_actions, "
+                "item or when",
+                received=section.get("type"),
+            )
+        sections.append(_normalize_block(section, section_path, None, depth=2))
     block["item"] = item.model_dump(mode="json", by_alias=True, exclude_none=True)
+    if sections:
+        block["item"]["detail"]["sections"] = sections
 
 
 def _validate_empty_state(block: dict[str, Any], block_type: str, path: str) -> None:
@@ -3755,16 +3811,29 @@ def _normalize_block(
     # inert and grants nothing (`is_live_block` requires data items).
     query_gallery = block_type == "gallery" and isinstance(normalized.get("items"), dict)
     if (
-        block_type in {"map", "calendar", "video", "step_timer", "quiz", "model", "action_history"}
+        block_type
+        in {
+            "map",
+            "calendar",
+            "video",
+            "step_timer",
+            "quiz",
+            "model",
+            "action_history",
+            "proposal",
+            "work_list",
+            "item_filter",
+        }
         or query_gallery
     ):
         from pydantic import ValidationError
 
         from cognis.models.rich_calendar import CalendarBlock
         from cognis.models.rich_gallery import GalleryQueryBlock
-        from cognis.models.rich_items import ActionHistoryBlock
+        from cognis.models.rich_items import ActionHistoryBlock, ItemFilterBlock
         from cognis.models.rich_map import MapBlock
         from cognis.models.rich_native import NativeBlock
+        from cognis.models.rich_proposal import ProposalBlock, WorkListBlock
         from cognis.models.rich_quiz import QuizBlock
         from cognis.models.rich_step_timer import StepTimerBlock
         from cognis.models.rich_video import VideoBlock
@@ -3778,6 +3847,9 @@ def _normalize_block(
             "model": NativeBlock,
             "gallery": GalleryQueryBlock,
             "action_history": ActionHistoryBlock,
+            "proposal": ProposalBlock,
+            "work_list": WorkListBlock,
+            "item_filter": ItemFilterBlock,
         }
         model = block_models[block_type]
         try:
@@ -4683,6 +4755,7 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
                 "when",
                 "repeat",
                 "layout",
+                "header",
             }:
                 raise RichPayloadValidationError(
                     reason="invalid_rich_page",
@@ -4729,6 +4802,13 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
                 _normalize_block(block, f"{path}.blocks[{i}]", budget)
                 for i, block in enumerate(blocks)
             ]
+            if page.get("header", "compact") != "compact":
+                raise RichPayloadValidationError(
+                    reason="invalid_rich_page_header",
+                    path=f"{path}.header",
+                    expected='"compact" or omitted',
+                    received=page["header"],
+                )
             if "layout" in page and (
                 page["layout"] != "board"
                 or not page["blocks"]
@@ -4764,6 +4844,9 @@ def normalize_rich_payload(value: Any) -> tuple[dict[str, Any] | None, list[str]
     from cognis.models.document_chat import validate_chat_contract
 
     validate_chat_contract(normalized)
+    from cognis.models.rich_keymap import validate_shortcuts_contract
+
+    validate_shortcuts_contract(normalized)
 
     for key in _ARRAY_OBJECT_KEYS:
         normalized[key] = _validate_array_of_objects(normalized.get(key), f"$.{key}")
@@ -4930,6 +5013,63 @@ def _render_viewer_identity(metadata: Any, media_manifest: Any) -> dict[str, Any
     return resolved
 
 
+RICH_LAYOUT_HINT_MAX_BLOCKS = 40
+
+
+def _text_length(value: Any) -> int:
+    return len(value.strip()) if isinstance(value, str) else 0
+
+
+def rich_layout_hint(payload: dict[str, Any]) -> list[list[Any]]:
+    """Content-free sizes of the first page's blocks, so a chat card can reserve its height.
+
+    One ``[type, *units]`` entry per top-level block: text lengths and row, column or
+    child counts only (``hero``: title and lede length; ``markdown``: text length, heading
+    and paragraph count; ``table``: rows and columns; containers: child count; ``callout``:
+    text length; ``code``: line count). Other types carry no units.
+    """
+    first = next(rich_block_roots(payload), ([], ""))[0]
+    hint: list[list[Any]] = []
+    for block in first[:RICH_LAYOUT_HINT_MAX_BLOCKS] if isinstance(first, list) else []:
+        if not isinstance(block, dict) or not isinstance(block.get("type"), str):
+            continue
+        kind = block["type"]
+        if kind == "hero":
+            lede = block.get("dek") or block.get("lede") or block.get("summary")
+            hint.append([kind, _text_length(block.get("title")), _text_length(lede)])
+        elif kind == "markdown":
+            chunks = [
+                chunk.strip()
+                for chunk in str(block.get("content") or "").split("\n\n")
+                if chunk.strip()
+            ]
+            headings = sum(1 for chunk in chunks if chunk.startswith("#"))
+            text = sum(len(chunk) for chunk in chunks if not chunk.startswith("#"))
+            hint.append([kind, text, headings, len(chunks) - headings])
+        elif kind in ("table", "data_table"):
+            rows, columns = block.get("rows"), block.get("columns")
+            hint.append(
+                [
+                    kind,
+                    len(rows) if isinstance(rows, list) else 0,
+                    len(columns) if isinstance(columns, list) else 0,
+                ]
+            )
+        elif isinstance(block.get("blocks"), list):
+            hint.append([kind, len(block["blocks"])])
+        elif kind == "callout":
+            hint.append([kind, _text_length(block.get("content"))])
+        elif kind == "code":
+            source = next(
+                (block[key] for key in ("code", "content") if isinstance(block.get(key), str)), ""
+            )
+            # A final newline adds no visible line to the preformatted block.
+            hint.append([kind, source.rstrip("\n").count("\n") + 1])
+        else:
+            hint.append([kind])
+    return hint
+
+
 def rich_render_metadata(
     payload: dict[str, Any] | None, warnings: list[str] | None = None
 ) -> dict[str, Any]:
@@ -4967,6 +5107,7 @@ def rich_render_metadata(
         "projection_max_bytes": RICH_DELIVERABLE_PROJECTION_MAX_BYTES,
         "warnings": warnings or [],
         "viewer_identity": _render_viewer_identity(metadata, media_manifest),
+        "layout": rich_layout_hint(payload) if isinstance(payload, dict) else [],
     }
     if presentation == "pulse" and pulse_version in (2, 3) and isinstance(payload, dict):
         quality = pulse_quality_metadata(payload)

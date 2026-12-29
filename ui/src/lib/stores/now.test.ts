@@ -25,12 +25,14 @@ describe('now store', () => {
     expect(formatRelativeTime('2026-11-04T11:10:00Z', new Date(get(now)))).toBe('1 minute ago');
   });
 
-  it('updates on tick', async () => {
+  it('updates once a minute', async () => {
     const { now } = await import('./now');
     subscriptions.push(now.subscribe(() => {}));
     const initial = get(now);
-    vi.advanceTimersByTime(30_000);
-    expect(get(now)).toBe(initial + 30_000);
+    vi.advanceTimersByTime(59_000);
+    expect(get(now)).toBe(initial);
+    vi.advanceTimersByTime(1_000);
+    expect(get(now)).toBe(initial + 60_000);
   });
 
   it('refreshes immediately after the last subscriber has been absent', async () => {

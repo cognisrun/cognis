@@ -92,7 +92,7 @@ def test_workspace_wheels_name_the_existing_license(
             ]
             assert len(license_files) == 1, wheel.name
             assert archive.read(license_files[0]) == license_text
-        assert "License: BUSL-1.1\n" in metadata
+        assert "License: Apache-2.0\n" in metadata
 
 
 @pytest.mark.parametrize("package", ["cognis-common", "cognis-executor"])

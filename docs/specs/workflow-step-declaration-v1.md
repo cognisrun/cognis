@@ -4,6 +4,10 @@ Deterministic `tool_call` steps declare their stored definition scope before
 evaluation. This is controller evidence, not a user message or a human approval
 of the rendered call. Intaris remains the authorization owner.
 
+A step whose agent has guardrails turned off is neither declared nor evaluated.
+Cognis still builds the declaration locally, so a call that is not the stored
+step's own fails before dispatch.
+
 ## Wire contract
 
 `POST /api/v1/intention`, body containing only `session_id` and `workflow_step`.

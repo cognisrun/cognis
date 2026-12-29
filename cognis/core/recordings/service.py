@@ -266,6 +266,22 @@ async def retire_recording(db: AsyncSession, recording: RecordingRow) -> None:
     await db.flush()
 
 
+async def readable_recording(
+    db: AsyncSession, recording_id: str, email: str
+) -> tuple[RecordingRow, ArtifactRecordRow] | None:
+    """The recording and its Library artifact when that person may currently read it."""
+    row = await db.get(RecordingRow, recording_id)
+    artifact = await db.get(ArtifactRecordRow, recording_id)
+    if (
+        row is None
+        or artifact is None
+        or not artifact_row_is_live(artifact)
+        or not await person_may_read_document(db, artifact, email)
+    ):
+        return None
+    return row, artifact
+
+
 async def lock_recording(db: AsyncSession, recording_id: str) -> RecordingRow | None:
     """Serialize every recording writer on the recording row."""
     if db.get_bind().dialect.name == "sqlite":
@@ -330,16 +346,10 @@ class RecordingService:
         """A current parent read check; every derived object is resolved through it."""
         if principal.uploader_key_id is not None:
             raise _not_found()
-        row = await db.get(RecordingRow, recording_id)
-        artifact = await db.get(ArtifactRecordRow, recording_id)
-        if (
-            row is None
-            or artifact is None
-            or not artifact_row_is_live(artifact)
-            or not await person_may_read_document(db, artifact, principal.email)
-        ):
+        readable = await readable_recording(db, recording_id, principal.email)
+        if readable is None:
             raise _not_found()
-        return row, artifact
+        return readable
 
     # ------------------------------------------------------------------
     # Create

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-import cognis.providers.credentials.encrypted_db as encrypted_db_module
+import cognis.providers.credentials.totp as totp_module
 from cognis.bootstrap import bootstrap_runtime
 from cognis.config import load_config
 from cognis.models.agent import AgentDefinition, AgentPermissions
@@ -152,7 +152,7 @@ async def test_credentials_provider_generates_totp_from_seed(
     monkeypatch: object, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("COGNIS_DATA_DIR", str(tmp_path))  # type: ignore[attr-defined]
-    monkeypatch.setattr(encrypted_db_module.time, "time", lambda: 59)  # type: ignore[attr-defined]
+    monkeypatch.setattr(totp_module.time, "time", lambda: 59)  # type: ignore[attr-defined]
     config = load_config()
     password_hasher = create_password_hasher()
     _, engine, session_factory, _ = await bootstrap_runtime(config, password_hasher)

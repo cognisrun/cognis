@@ -62,8 +62,12 @@ export function lazyChatFeedback(root: HTMLElement, initial: Options) {
   return {
     update(next: Options) {
       if (next.key !== options.key || !next.enabled) {
-        const selection = root.ownerDocument.getSelection();
-        discardedSelection = selection?.rangeCount === 1 ? selection.getRangeAt(0).cloneRange() : undefined;
+        // A streaming message updates on every frame while disabled. Reading the selection lays out the page,
+        // so it is read only when feedback that was on goes away.
+        if (action || loading || options.enabled) {
+          const selection = root.ownerDocument.getSelection();
+          discardedSelection = selection?.rangeCount === 1 ? selection.getRangeAt(0).cloneRange() : undefined;
+        }
         action?.destroy(); action = undefined; lease = undefined;
       }
       options = next; action?.update({ ...next, text: next.text ?? '' });

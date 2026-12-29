@@ -1,0 +1,12 @@
+[
+  "UPDATE w.curation_stage SET item_id = trim(item_id), verdict = lower(trim(verdict)), reason = nullif(lower(trim(reason)), ''), why = nullif(trim(why), ''), next_step = nullif(trim(next_step), ''), priority = nullif(lower(trim(priority)), ''), merge_into = nullif(trim(merge_into), '')",
+  "INSERT INTO w.curations (sweep_id, items, rejected, curated_at) VALUES ($sweep, 0, (SELECT count(*) FROM w.curation_stage WHERE coalesce(sweep_id, $sweep) = $sweep), now()) ON CONFLICT (sweep_id) DO UPDATE SET items = 0, rejected = excluded.rejected, curated_at = excluded.curated_at",
+  "DELETE FROM w.curation_stage WHERE coalesce(sweep_id, $sweep) <> $sweep OR item_id IS NULL OR item_id NOT IN (SELECT id FROM w.items WHERE lane <> 'done') OR verdict IS NULL OR verdict NOT IN ('actionable', 'watch', 'waiting', 'cleanup', 'noise') OR (verdict = 'actionable' AND (reason IS NULL OR reason NOT IN (SELECT reason FROM w.reasons) OR why IS NULL OR next_step IS NULL)) OR coalesce(length(why), 0) > 200 OR coalesce(length(next_step), 0) > 200",
+  "UPDATE w.curation SET top = NULL WHERE top IS NOT NULL AND EXISTS (SELECT 1 FROM w.curation_stage WHERE verdict = 'actionable' AND top IS NOT NULL)",
+  "DELETE FROM w.curation WHERE item_id IN (SELECT item_id FROM w.curation_stage)",
+  "INSERT INTO w.curation (item_id, verdict, reason, why, next_step, rank, top, priority, merge_into, fingerprint, sweep_id, curated_at) SELECT s.item_id, s.verdict, CASE WHEN s.verdict = 'actionable' THEN s.reason END, s.why, s.next_step, s.rank, CASE WHEN s.verdict = 'actionable' AND s.top BETWEEN 1 AND least(CAST($top_n AS INTEGER), 5) THEN s.top END, CASE WHEN s.priority IN ('urgent', 'high', 'normal', 'low') THEN s.priority END, CASE WHEN s.merge_into <> s.item_id AND s.merge_into IN (SELECT id FROM w.items) THEN s.merge_into END, i.fingerprint, $sweep, now() FROM w.curation_stage s JOIN w.items i ON i.id = s.item_id QUALIFY row_number() OVER (PARTITION BY s.item_id ORDER BY s.rank NULLS LAST) = 1",
+  "UPDATE w.curations SET items = (SELECT count(*) FROM w.curation WHERE sweep_id = $sweep AND curated_at = now()), rejected = rejected - (SELECT count(*) FROM w.curation WHERE sweep_id = $sweep AND curated_at = now()) WHERE sweep_id = $sweep",
+  "INSERT INTO w.log SELECT now(), NULL, current_actor(), 'curated', items || ' judged' || CASE WHEN rejected > 0 THEN ', ' || rejected || ' rejected' ELSE '' END FROM w.curations WHERE sweep_id = $sweep",
+  "DELETE FROM w.curation_stage",
+  "SELECT items, rejected FROM w.curations WHERE sweep_id = $sweep"
+]

@@ -162,7 +162,7 @@
           {#if Button && shown}
             <Button variant="ghost" size="inline" class="document-toolbar-title" title={pageTitle ? `${title} · ${pageTitle}` : title} data-testid="document-toolbar-title"
               aria-haspopup={hasContents ? 'true' : undefined} aria-expanded={hasContents ? titleMenuOpen : undefined}
-              onclick={titleClick}><span>{title}</span>{#if pageTitle}<span class="page-name"> · {pageTitle}</span>{/if}{#if hasContents}<i class="chevron" aria-hidden="true"></i>{/if}</Button>
+              onclick={titleClick}><span>{title}</span>{#if pageTitle}<span class="page-name">{` · ${pageTitle}`}</span>{/if}{#if hasContents}<i class="chevron" aria-hidden="true"></i>{/if}</Button>
           {/if}
         {/snippet}
         {@render children?.()}
@@ -246,7 +246,7 @@
   .document-toolbar :global(.document-toolbar-title:is(:hover, :active, :focus, :focus-visible, [aria-expanded='true'])) {
     background: color-mix(in srgb, var(--rich-text, rgb(var(--color-foreground))) 8%, transparent); color: var(--rich-text, rgb(var(--color-foreground)));
   }
-  .document-toolbar :global(.page-name) { color: var(--rich-text-secondary, rgb(var(--color-secondary))); }
+  .document-toolbar :global(.page-name) { white-space: pre; color: var(--rich-text-secondary, rgb(var(--color-secondary))); }
   .chevron { display: inline-block; width: .4rem; height: .4rem; margin-left: .4rem; border: solid; border-width: 0 1.5px 1.5px 0; transform: translateY(-.15rem) rotate(45deg); }
   /* In a workspace window's title bar the controls take the window's row: the same 32px icons as its own
      buttons, and an open find bar takes the row's width. */

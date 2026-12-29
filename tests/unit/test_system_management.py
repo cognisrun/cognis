@@ -81,10 +81,11 @@ async def deps(tmp_path: Path):
             )
         await upsert_setting(
             session,
-            key="web.search_backend",
-            value="direct",
+            key="web.search_backends",
+            value=["browser", "searxng", "brave", "tavily", "direct"],
             category="web",
         )
+        await upsert_setting(session, key="web.browser_search_enabled", value=True, category="web")
         await upsert_setting(
             session, key="session.step_timeout_seconds", value=7200, category="session"
         )
@@ -139,10 +140,10 @@ async def call(deps, name, action, **kwargs):
 def test_native_contracts_and_corresponding_system_skills():
     definitions = system_management_tools()
     assert not audit_tool_descriptors(definitions)
-    assert len(definitions) == 4
+    assert len(definitions) == 5
     for definition in definitions:
         assert definition.non_bypassable
-    for domain in ("provider", "route", "settings", "executor"):
+    for domain in ("provider", "route", "settings", "executor", "credential"):
         assert get_system_skill_default(f"cognis-{domain}-manager") is not None
 
 
@@ -322,9 +323,11 @@ async def test_binding_patch_preserves_omitted_bindings_and_conflicts(deps):
 
 async def test_setting_preview_apply_and_stale_write(deps):
     current = json.loads(
-        (await call(deps, "manage_settings", "get", key="web.search_backend")).output
+        (await call(deps, "manage_settings", "get", key="web.search_backends")).output
     )
-    args = dict(key=current["key"], expected_updated_at=current["updated_at"], value="direct")
+    args = dict(
+        key=current["key"], expected_updated_at=current["updated_at"], value=["direct", "browser"]
+    )
     preview = await call(deps, "manage_settings", "update", preview=True, **args)
     assert not preview.is_error
     deps.settings.apply.assert_not_awaited()
@@ -393,6 +396,54 @@ async def test_executor_create_preview_update_and_delete(deps):
     )
     assert not deleted.is_error
     deps.executors.fence.assert_awaited_once_with("remote-test")
+
+
+async def test_an_agent_reads_why_a_value_of_an_mcp_server_is_unusable(deps):
+    from cognis.core.mcp_values import MCPValueIssue, value_failure_status, value_failure_warning
+    from cognis.core.value_references import credential_reference_error
+    from cognis.models.credential import CredentialAccessError
+    from cognis.store.queries import create_executor, update_executor_runtime_state
+    from cognis.value_refs import ValueReference
+
+    server = SimpleNamespace(server_id="mcp-weather", name="Weather")
+    issue = MCPValueIssue.from_error(
+        "env.API_KEY",
+        credential_reference_error(
+            CredentialAccessError("credential_source_item_missing", "", credential_id="weather"),
+            what=ValueReference("credential", "weather", "password").description,
+        ),
+    )
+    async with deps.session_factory() as session:
+        await create_executor(
+            session,
+            executor_id="remote",
+            name="Remote",
+            executor_type="websocket",
+            owner_email=EMAIL,
+        )
+        await update_executor_runtime_state(
+            session,
+            "remote",
+            runtime_state="degraded",
+            runtime_metadata={
+                "mcp_servers": [value_failure_status(server, [issue])],
+                "warnings": [value_failure_warning(server, [issue])],
+            },
+        )
+        await session.commit()
+    deps = replace(
+        deps,
+        executors=replace(deps.executors, websocket=SimpleNamespace(get_connection=Mock())),
+    )
+
+    output = (await call(deps, "manage_executors", "get", executor_id="remote")).output
+
+    reason = (
+        "The vault item of credential weather (password) no longer exists or is not shared with "
+        "this account."
+    )
+    assert output.count(reason) == 3
+    assert "REDACTED" not in json.dumps(json.loads(output)["runtime_metadata"])
 
 
 async def test_executor_runtime_observations_do_not_conflict_with_config_updates(deps):
@@ -502,32 +553,36 @@ def test_admin_cannot_manage_another_users_private_resources():
     assert caught.value.status_code == 404
 
 
-async def test_web_update_validates_readiness_and_propagates_after_commit(deps):
+async def test_web_update_validates_backend_order_and_propagates_after_commit(deps):
     finalize = AsyncMock()
     object.__setattr__(deps.settings, "finalize_web", finalize)
     current = json.loads(
-        (await call(deps, "manage_settings", "get", key="web.search_backend")).output
+        (await call(deps, "manage_settings", "get", key="web.search_backends")).output
     )
     denied = await call(
         deps,
         "manage_settings",
         "web_update",
-        key="web.search_backend",
-        value="tavily",
+        key="web.search_backends",
+        value=["direct", "direct"],
         expected_updated_at=current["updated_at"],
     )
-    assert denied.is_error and denied.metadata["status_code"] == 400
+    assert denied.is_error
     finalize.assert_not_awaited()
     updated = await call(
         deps,
         "manage_settings",
         "web_update",
-        key="web.search_backend",
-        value="direct",
+        key="web.search_backends",
+        value=["searxng", "browser", "direct"],
         expected_updated_at=current["updated_at"],
     )
     assert not updated.is_error
     finalize.assert_awaited_once()
+    stored = json.loads(
+        (await call(deps, "manage_settings", "get", key="web.search_backends")).output
+    )
+    assert stored["value"] == ["searxng", "browser", "direct"]
 
 
 async def test_web_update_finishes_propagation_before_cancellation(deps):
@@ -542,15 +597,15 @@ async def test_web_update_finishes_propagation_before_cancellation(deps):
 
     object.__setattr__(deps.settings, "finalize_web", finalize)
     current = json.loads(
-        (await call(deps, "manage_settings", "get", key="web.search_backend")).output
+        (await call(deps, "manage_settings", "get", key="web.browser_search_enabled")).output
     )
     task = asyncio.create_task(
         call(
             deps,
             "manage_settings",
             "web_update",
-            key="web.search_backend",
-            value="direct",
+            key="web.browser_search_enabled",
+            value=False,
             expected_updated_at=current["updated_at"],
         )
     )

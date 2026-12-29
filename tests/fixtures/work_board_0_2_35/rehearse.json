@@ -1,0 +1,10 @@
+[
+  "DELETE FROM w.stage_items WHERE sweep_id = $sweep",
+  "DELETE FROM w.stage_status WHERE sweep_id = $sweep",
+  "DELETE FROM w.sweeps WHERE sweep_id = $sweep",
+  "INSERT INTO w.stage_items SELECT * REPLACE ($sweep AS sweep_id) FROM w.stage_items WHERE sweep_id = (SELECT sweep_id FROM w.sweeps WHERE finished_at IS NULL AND sweep_id IN (SELECT sweep_id FROM w.stage_items) ORDER BY started_at DESC LIMIT 1)",
+  "INSERT INTO w.stage_status SELECT * REPLACE ($sweep AS sweep_id) FROM w.stage_status WHERE sweep_id = (SELECT sweep_id FROM w.sweeps WHERE finished_at IS NULL AND sweep_id IN (SELECT sweep_id FROM w.stage_items) ORDER BY started_at DESC LIMIT 1)",
+  "INSERT INTO w.stage_items (sweep_id, source, key, system, kind, url, title, summary_md, status, owner, waiting_on, due_at, priority, last_verified_at, thread, closes, labels) SELECT $sweep, source, key, system, kind, url, title, summary_md, state, owner, waiting_on, due_at, priority, now(), thread, closes, labels FROM w.links WHERE NOT EXISTS (SELECT 1 FROM w.stage_items WHERE sweep_id = $sweep) ORDER BY last_seen_at DESC, key LIMIT 1",
+  "INSERT INTO w.stage_status SELECT DISTINCT $sweep, source, true, NULL FROM w.stage_items WHERE sweep_id = $sweep AND NOT EXISTS (SELECT 1 FROM w.stage_status WHERE sweep_id = $sweep)",
+  "INSERT INTO w.sweeps (sweep_id, mode, sources, item_key, started_at) SELECT $sweep, 'full', to_json(coalesce(list(DISTINCT source ORDER BY source), [])), NULL, now() FROM w.stage_status WHERE sweep_id = $sweep"
+]

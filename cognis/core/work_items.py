@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -19,9 +20,27 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, false, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cognis.core.follow_up_progress import follow_up_state_for_task
+from cognis.core.gate_drafts import GateDraftView, gate_draft_view
 from cognis.core.project_access import can_read_task, resolve_project_role_by_id, role_satisfies
-from cognis.models.task import WorkExternal, WorkOriginType, work_external_of, work_origin_of
+from cognis.core.questions import AGENT_QUESTION
+from cognis.core.tool_step_text import without_tool_line
+from cognis.core.work_cost import conversation_costs, task_costs
+from cognis.core.work_stages import WorkItemStage, load_stage_runs, project_stages
+from cognis.models.task import (
+    BOARD_ORIGIN_TYPES,
+    WorkAuthorization,
+    WorkExternal,
+    WorkOrigin,
+    WorkOriginType,
+    board_controlled,
+    conversation_run_usable,
+    work_authorization_of,
+    work_external_of,
+    work_origin_of,
+)
 from cognis.store.models import (
+    MANAGED_BACKGROUND_TURN_STATE,
     Conversation,
     DeliverableActionRun,
     DeliverableRow,
@@ -32,13 +51,18 @@ from cognis.store.models import (
     Session,
     Task,
 )
-from cognis.store.queries import get_deliverable_lineage_head, task_work_link_conditions
+from cognis.store.queries import (
+    conversation_run_usable_clause,
+    get_deliverable_lineage_head,
+    list_conversation_todos_by_conversation,
+    task_work_link_conditions,
+)
 
 WorkItemState = Literal[
     "queued", "running", "waiting_for_you", "paused", "done", "failed", "cancelled"
 ]
-WorkItemAction = Literal["answer", "approve", "deny", "retry", "cancel", "open", "send"]
-WaitingKind = Literal["question", "gate", "approval", "credential"]
+WorkItemAction = Literal["answer", "approve", "deny", "retry", "cancel", "open", "send", "continue"]
+WaitingKind = Literal["question", "gate", "approval", "credential", "watch"]
 
 WORK_ITEM_STATES: tuple[str, ...] = (
     "queued",
@@ -49,7 +73,8 @@ WORK_ITEM_STATES: tuple[str, ...] = (
     "failed",
     "cancelled",
 )
-# Pending prompts a person resolves, by the waiting kind they show as.
+# Pending prompts, by the waiting kind they show as. An agent question is its controller
+# agent's to answer: the owner may, but the work does not wait for a person.
 _WAITING_KIND: dict[str, WaitingKind] = {
     "gate": "gate",
     "step_question": "question",
@@ -97,6 +122,12 @@ class WorkItemWaiting(BaseModel):
     prompt: str | None = None
     options: list[str] = Field(default_factory=list)
     since: datetime | None = None
+    draft: GateDraftView | None = None
+    #: A watch's identity, for ``POST /api/v1/work-items/{id}/resume`` (owner only).
+    key: str | None = None
+    generation: int | None = None
+    #: When a watch times out (owner only).
+    deadline: datetime | None = None
 
 
 class WorkItemStep(BaseModel):
@@ -107,11 +138,23 @@ class WorkItemStep(BaseModel):
     count: int
 
 
+class WorkItemAttachment(BaseModel):
+    """A file or image the work produced, by reference."""
+
+    artifact_id: str
+    filename: str | None = None
+    mime_type: str | None = None
+    size_bytes: int | None = None
+    kind: str | None = None
+
+
 class WorkItemResult(BaseModel):
-    """Latest result of the work."""
+    """Latest result of the work: the agent's final message, a deliverable, files."""
 
     summary: str | None = None
     deliverable_id: str | None = None
+    deliverable_title: str | None = None
+    attachments: list[WorkItemAttachment] = Field(default_factory=list)
     at: datetime | None = None
 
 
@@ -120,6 +163,21 @@ class WorkItemFailure(BaseModel):
 
     reason: str | None = None
     at: datetime | None = None
+
+
+class WorkItemTodo(BaseModel):
+    """One todo of a managed conversation's agent."""
+
+    content: str
+    status: str
+
+
+class WorkItemActionRun(BaseModel):
+    """The document action run a failed task executed."""
+
+    document_id: str
+    action: str
+    run_id: str
 
 
 class WorkItem(BaseModel):
@@ -137,10 +195,22 @@ class WorkItem(BaseModel):
     step: WorkItemStep | None = None
     last_result: WorkItemResult | None = None
     failure: WorkItemFailure | None = None
+    #: A failure the work's agent is handling in a turn right now; it needs nobody yet.
+    agent_on_it: bool = False
     open_url: str
+    #: A failed document action's run, for the owner to try again or hand to the agent.
+    action_run: WorkItemActionRun | None = None
     started_at: datetime | None = None
     updated_at: datetime
     actions: list[WorkItemAction] = Field(default_factory=list)
+    #: A managed conversation's todos, for its owner only.
+    todos: list[WorkItemTodo] = Field(default_factory=list)
+    #: A task's pipeline stages from its workflow's stage metadata (core/work_stages.py).
+    stages: list[WorkItemStage] = Field(default_factory=list)
+    #: What the person allowed when board work started (work-board-v2 §4, §9).
+    authorization: WorkAuthorization | None = None
+    #: Estimated USD cost for the owner (core/work_cost.py); null when any usage is unpriced.
+    cost_usd: float | None = None
 
 
 class WorkItemPage(BaseModel):
@@ -158,14 +228,59 @@ class WorkItemFilters:
     origin_type: str | None = None
     origin_id: str | None = None
     origin_anchor: str | None = None
-    external_key: str | None = None
+    #: Only items about one of these external keys; empty means any.
+    external_keys: tuple[str, ...] = ()
     #: Only items in one of these states; empty means every state.
     states: tuple[str, ...] = ()
     agent_id: str | None = None
+    #: Also list failures outside the recent-failure window (a row's run history).
+    include_history: bool = False
 
 
 class WorkItemCursorError(ValueError):
     """The cursor is not one this list produced."""
+
+
+_MANAGED_DELIVERABLE_LEAD = re.compile(
+    r"\ADeliverable: (?P<id>\S+?)(?: \((?P<title>[^\n]*)\))?(?:\n\n(?P<message>.*))?\Z", re.DOTALL
+)
+
+
+def split_managed_result(text: str | None) -> tuple[str | None, str | None, str | None]:
+    """Split a managed turn's result into ``(message, deliverable_id, deliverable_title)``.
+
+    A turn that wrote a deliverable stores ``Deliverable: <id> (<title>)`` followed by the
+    agent's own message (``managed_turn_result_text``); a turn without one stores its text.
+    """
+
+    match = _MANAGED_DELIVERABLE_LEAD.match(text or "")
+    if match is None:
+        return text, None, None
+    title = (match.group("title") or "").strip() or None
+    message = (match.group("message") or "").strip() or None
+    return message, match.group("id"), title
+
+
+def _attachments(value: Any) -> list[WorkItemAttachment]:
+    """Artifact references of a task result; anything that is not a reference is skipped."""
+
+    if not isinstance(value, list):
+        return []
+    shown: list[WorkItemAttachment] = []
+    for entry in value:
+        if not isinstance(entry, dict) or not isinstance(entry.get("artifact_id"), str):
+            continue
+        size = entry.get("size_bytes")
+        shown.append(
+            WorkItemAttachment(
+                artifact_id=entry["artifact_id"],
+                filename=_text(entry.get("filename")),
+                mime_type=_text(entry.get("mime_type")),
+                size_bytes=size if type(size) is int else None,
+                kind=_text(entry.get("kind")),
+            )
+        )
+    return shown
 
 
 def _utc(value: datetime | None) -> datetime | None:
@@ -195,12 +310,23 @@ def _text(value: Any) -> str | None:
     return value.strip() or None if isinstance(value, str) else None
 
 
+def _iso(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return _utc(datetime.fromisoformat(value))
+    except ValueError:
+        return None
+
+
 def _waiting_from_notification(row: NotificationRow) -> WorkItemWaiting:
     kind = _WAITING_KIND[row.notification_type]
     payload = row.payload or {}
     prompt: str | None
     options: list[str] = []
+    draft: GateDraftView | None = None
     if kind == "gate":
+        draft = gate_draft_view(payload)
         prompt = _text(payload.get("message"))
         options = [
             str(option["action"])
@@ -221,11 +347,55 @@ def _waiting_from_notification(row: NotificationRow) -> WorkItemWaiting:
         options = ["approve", "deny"]
     else:
         prompt = _text(payload.get("label")) or _text(payload.get("message"))
-    return WorkItemWaiting(kind=kind, prompt=prompt, options=options, since=_utc(row.created_at))
+    return WorkItemWaiting(
+        kind=kind, prompt=prompt, options=options, since=_utc(row.created_at), draft=draft
+    )
 
 
 def _first_waiting(pending: Sequence[NotificationRow]) -> NotificationRow | None:
-    return min(pending, key=lambda row: _utc(row.created_at) or datetime.min.replace(tzinfo=UTC))
+    """The oldest prompt for a person, else the oldest one for an agent."""
+    return min(
+        pending,
+        key=lambda row: (
+            row.notification_type == AGENT_QUESTION,
+            _utc(row.created_at) or datetime.min.replace(tzinfo=UTC),
+        ),
+    )
+
+
+def _current_step(workflow_state: dict[str, Any]) -> dict[str, Any] | None:
+    definition = workflow_state.get("effective_workflow_definition") or {}
+    steps = definition.get("steps") if isinstance(definition, dict) else None
+    index = workflow_state.get("current_step_index")
+    if isinstance(steps, list) and isinstance(index, int) and 0 <= index < len(steps):
+        current = steps[index]
+        return current if isinstance(current, dict) else None
+    return None
+
+
+def task_steer_target(row: Task) -> Literal["step", "question"] | None:
+    """Where the owner's message to a task goes, if anywhere.
+
+    ``step``: the running ``run`` step that allows questions takes it at its next
+    turn boundary. ``question``: the step waits on its own question and the
+    message answers it. Anything else (gate, watch, deterministic step, a task
+    that does not run) takes no message.
+    """
+
+    workflow_state = row.workflow_state or {}
+    pause_type = workflow_state.get("pending_pause_type")
+    if row.status == "paused" and pause_type == "step_input":
+        return "question"
+    step = _current_step(workflow_state)
+    if (
+        row.status == "running"
+        and pause_type is None
+        and step is not None
+        and step.get("type") == "run"
+        and step.get("allow_questions") is True
+    ):
+        return "step"
+    return None
 
 
 def task_work_item(
@@ -234,6 +404,7 @@ def task_work_item(
     *,
     controllable: bool,
     origin_label: str | None = None,
+    stages: Sequence[WorkItemStage] = (),
 ) -> WorkItem:
     """Project one task row (state mapping in docs/specs/work-items.md)."""
 
@@ -242,10 +413,23 @@ def task_work_item(
     pause_type = workflow_state.get("pending_pause_type") if row.status == "paused" else None
     escalations = [n for n in pending if n.notification_type == "escalation"]
     waiting: WorkItemWaiting | None = None
-    if row.status in {"running", "paused"} and (pause_type in _PAUSE_WAITING_KIND or escalations):
-        state = "waiting_for_you"
+    if pause_type == "watch":
+        # Waits on something outside the workflow, not on a person: the task stays paused.
+        payload = workflow_state.get("pending_pause_payload") or {}
+        generation = payload.get("generation")
+        waiting = WorkItemWaiting(
+            kind="watch",
+            prompt=_text(payload.get("until_text")),
+            since=_iso(payload.get("since")),
+            key=_text(payload.get("key")),
+            generation=generation if isinstance(generation, int) else None,
+            deadline=_iso(payload.get("deadline")),
+        )
+    elif row.status in {"running", "paused"} and (pause_type in _PAUSE_WAITING_KIND or escalations):
         prompts = [n for n in pending if n.notification_type in _WAITING_KIND]
         first = _first_waiting(prompts) if prompts else None
+        if pause_type != AGENT_QUESTION or escalations:
+            state = "waiting_for_you"
         if first is not None:
             waiting = _waiting_from_notification(first)
         elif isinstance(pause_type, str):
@@ -261,6 +445,7 @@ def task_work_item(
                 if pause_type == "gate"
                 else [],
                 since=_utc(row.updated_at),
+                draft=gate_draft_view(payload) if pause_type == "gate" else None,
             )
 
     step: WorkItemStep | None = None
@@ -277,15 +462,20 @@ def task_work_item(
     failure: WorkItemFailure | None = None
     if row.status == "failed":
         failure = WorkItemFailure(
-            reason=_text(data.get("failure_reason"))
-            or _text(data.get("error"))
-            or _text(row.result_summary),
+            reason=without_tool_line(_text(data.get("failure_reason")))
+            or without_tool_line(_text(data.get("error")))
+            or without_tool_line(_text(row.result_summary)),
             at=_utc(row.completed_at or row.updated_at),
         )
-    elif row.result_summary or data.get("final_deliverable_id"):
+    elif (
+        (summary := without_tool_line(row.result_summary))
+        or data.get("final_deliverable_id")
+        or data.get("attachments")
+    ):
         last_result = WorkItemResult(
-            summary=row.result_summary,
+            summary=summary,
             deliverable_id=_text(data.get("final_deliverable_id")),
+            attachments=_attachments(data.get("attachments")),
             at=_utc(row.completed_at or row.updated_at),
         )
 
@@ -299,7 +489,7 @@ def task_work_item(
         answerable = pause_type == "step_input" or any(
             n.notification_type in {"step_question", "agent_question"} for n in pending
         )
-        if state == "waiting_for_you" and kind == "question" and answerable:
+        if kind == "question" and answerable:
             actions.append("answer")
         if state == "waiting_for_you" and kind in {"gate", "approval"}:
             actions += ["approve", "deny"]
@@ -307,7 +497,12 @@ def task_work_item(
             actions.append("retry")
         if row.status in _TASK_ACTIVE:
             actions.append("cancel")
-        actions.append("send")
+        if state in {"done", "failed"}:
+            # A finished task takes no message; its owner continues it in a task chat.
+            actions.append("continue")
+        # A waiting question already offers `answer`; `send` also answers it.
+        if task_steer_target(row) == "step":
+            actions.append("send")
 
     origin = work_origin_of(row)
     return WorkItem(
@@ -327,6 +522,8 @@ def task_work_item(
         started_at=_utc(row.started_at),
         updated_at=_utc(row.updated_at) or datetime.now(UTC),
         actions=actions,
+        stages=list(stages),
+        authorization=work_authorization_of(row),
     )
 
 
@@ -337,14 +534,17 @@ def conversation_work_item(
     project_id: str | None = None,
     controllable: bool,
     origin_label: str | None = None,
+    todos: Sequence[dict[str, Any]] = (),
 ) -> WorkItem:
     """Project one managed conversation link (state mapping in docs/specs/work-items.md)."""
 
     metadata = link.control_metadata or {}
-    conversation_open = link.conversation_state == "open"
+    conversation_open = conversation_run_usable(link)
     turn = link.turn_state
     waiting: WorkItemWaiting | None = None
     prompts = [n for n in pending if n.notification_type in _WAITING_KIND]
+    if conversation_open and prompts:
+        waiting = _waiting_from_notification(_first_waiting(prompts))  # type: ignore[arg-type]
     state: WorkItemState
     if link.conversation_state == "closed" and (
         turn == "interrupted" or metadata.get("cancelled_by_user")
@@ -352,12 +552,12 @@ def conversation_work_item(
         state = "cancelled"
     elif not conversation_open:
         state = "done"
-    elif prompts:
+    elif any(n.notification_type != AGENT_QUESTION for n in prompts):
         state = "waiting_for_you"
-        waiting = _waiting_from_notification(_first_waiting(prompts))  # type: ignore[arg-type]
     elif turn == "queued":
         state = "queued"
-    elif turn == "running":
+    elif turn in {"running", MANAGED_BACKGROUND_TURN_STATE}:
+        # A worker waiting on its own background commands is still at work.
         state = "running"
     elif turn == "waiting_controller":
         state = "paused"
@@ -374,11 +574,15 @@ def conversation_work_item(
         if state == "failed"
         else None
     )
-    last_result = (
-        WorkItemResult(summary=link.last_result_summary, at=_utc(link.completed_at))
-        if link.last_result_summary
-        else None
-    )
+    last_result: WorkItemResult | None = None
+    if link.last_result_summary:
+        message, deliverable_id, deliverable_title = split_managed_result(link.last_result_summary)
+        last_result = WorkItemResult(
+            summary=message,
+            deliverable_id=deliverable_id,
+            deliverable_title=deliverable_title,
+            at=_utc(link.completed_at),
+        )
     actions: list[WorkItemAction] = ["open"]
     if controllable:
         channel = link.kind == "channel"
@@ -390,14 +594,27 @@ def conversation_work_item(
         if not channel and conversation_open and turn in {"failed", "interrupted"}:
             actions.append("retry")
         if conversation_open:
-            actions += ["cancel", "send"]
+            actions.append("cancel")
+            # Only the person of board work writes to it here, while its agent is
+            # idle; a chat controls the rest.
+            if (
+                board_controlled(link)
+                and not link.active_turn_id
+                and turn not in {"queued", "running"}
+            ):
+                actions.append("send")
+    origin = (
+        WorkItemOrigin(**board_origin.model_dump(), label=origin_label)
+        if board_controlled(link) and (board_origin := work_origin_of(link)) is not None
+        else WorkItemOrigin(type="chat", id=link.controller_conversation_id, label=origin_label)
+    )
     return WorkItem(
         id=f"conv:{link.link_id}",
         kind="conversation",
         title=link.title or "Agent work",
         agent_id=link.target_agent_id,
         project_id=project_id,
-        origin=WorkItemOrigin(type="chat", id=link.controller_conversation_id, label=origin_label),
+        origin=origin,
         external=work_external_of(link),
         state=state,
         waiting=waiting,
@@ -407,6 +624,12 @@ def conversation_work_item(
         started_at=_utc(link.created_at),
         updated_at=_utc(link.updated_at) or datetime.now(UTC),
         actions=actions,
+        # Project readers see the work's state, never its todos.
+        todos=[
+            WorkItemTodo(content=str(todo["content"]), status=str(todo["status"])) for todo in todos
+        ]
+        if controllable
+        else [],
     )
 
 
@@ -528,6 +751,78 @@ async def origin_labels(
     return labels
 
 
+class TaskWorkContext(BaseModel):
+    """The work a request belongs to, named for a person deciding it."""
+
+    task_id: str
+    title: str
+    origin: WorkItemOrigin | None = None
+
+
+#: How far a task started by another task is followed to where the work began.
+_ORIGIN_HOPS = 3
+
+
+async def task_work_contexts(
+    db: AsyncSession, user_email: str, task_ids: Iterable[str]
+) -> dict[str, TaskWorkContext]:
+    """Title and origin of the caller's tasks, keyed by task ID.
+
+    A task started by a task step (a Journal handler run, an app action) names
+    where that run came from (the app), not the run, whenever it is known.
+    """
+
+    wanted = {task_id for task_id in task_ids if task_id}
+    if not wanted:
+        return {}
+    rows = {
+        row.task_id: row
+        for row in (
+            await db.execute(
+                select(Task).where(Task.task_id.in_(wanted), Task.created_by == user_email)
+            )
+        ).scalars()
+    }
+    origins: dict[str, WorkOrigin | None] = {}
+    for task_id, row in rows.items():
+        origin = work_origin_of(row)
+        for _ in range(_ORIGIN_HOPS):
+            if origin is None or origin.type != "task" or not origin.id:
+                break
+            parent = rows.get(origin.id) or await db.get(Task, origin.id)
+            if parent is None or parent.created_by != user_email:
+                # Another person's task is not named, linked or even identified.
+                origin = WorkOrigin(type="task")
+                break
+            parent_origin = work_origin_of(parent)
+            if parent_origin is None:
+                break
+            origin = parent_origin
+        origins[task_id] = origin
+    labels = await origin_labels(
+        db,
+        user_email,
+        ((origin.type, origin.id) for origin in origins.values() if origin and origin.id),
+    )
+    return {
+        task_id: TaskWorkContext(
+            task_id=task_id,
+            title=str(row.title or "Untitled task"),
+            origin=(
+                WorkItemOrigin(
+                    type=origin.type,
+                    id=origin.id,
+                    anchor=origin.anchor,
+                    label=labels.get((origin.type, origin.id)) if origin.id else None,
+                )
+                if (origin := origins.get(task_id)) is not None
+                else None
+            ),
+        )
+        for task_id, row in rows.items()
+    }
+
+
 def _order(candidate: tuple[datetime, str, Any]) -> tuple[float, str]:
     """Sort key: newest change first, then item ID."""
     return (-candidate[0].timestamp(), candidate[1])
@@ -620,11 +915,47 @@ async def _shows_as_failed(db: AsyncSession, row: Any, now: datetime) -> bool:
     return failed_at is not None and now - failed_at <= FAILED_WORK_WINDOW
 
 
-def _task_state_conditions(states: tuple[str, ...], now: datetime) -> list[Any]:
+async def _agent_handling(
+    db: AsyncSession, row: Any, now: datetime
+) -> Literal["on_it", "handled"] | None:
+    """How the task's agent is doing with a failure it handles in a turn.
+
+    Unless the failure went to the person directly, it is theirs only when the
+    agent could not handle it: while the agent's turn is pending or running it
+    is on it, and after that turn the agent has said what it needs, if
+    anything. A failure with no such turn, or whose turn failed, stays with the
+    person.
+    """
+
+    if not isinstance(row, Task) or row.applied_completion_mode == "direct":
+        return None
+    state = await follow_up_state_for_task(db, row, since=now - FAILED_WORK_WINDOW)
+    if state in {"pending", "running"}:
+        return "on_it"
+    if state == "done":
+        return "handled"
+    return None
+
+
+def _is_plain_action(row: Any, item: WorkItem) -> bool:
+    """A document action that finished and left nothing to read: a button did its job.
+
+    What it changed shows in the document. Decided here, so every client agrees.
+    """
+    return (
+        isinstance(row, Task)
+        and row.source_type == "deliverable_action"
+        and item.state == "done"
+        and item.last_result is None
+    )
+
+
+def _task_state_conditions(states: tuple[str, ...], now: datetime | None) -> list[Any]:
     """SQL that keeps every task row ``task_work_item`` could list in one of ``states``.
 
     The rows it leaves out would only be projected to be filtered out below, so a list
-    of active work reads that work instead of the owner's whole task history.
+    of active work reads that work instead of the owner's whole task history. Without
+    ``now`` (history lists) every failure stays.
     """
     if not states:
         return []
@@ -637,7 +968,7 @@ def _task_state_conditions(states: tuple[str, ...], now: datetime) -> list[Any]:
     # A status outside the mapping lists as queued, so only mapped ones are left out.
     if excluded := set(_TASK_STATE) - possible:
         conditions.append(Task.status.not_in(sorted(excluded)))
-    if "failed" in possible:
+    if "failed" in possible and now is not None:
         # Only a recent failure lists as failed (``_shows_as_failed``).
         conditions.append(
             or_(Task.status != "failed", Task.completed_at >= now - FAILED_WORK_WINDOW)
@@ -658,7 +989,9 @@ async def list_work_items(
     Without ``project_id`` the list holds the caller's own tasks and agent
     conversations. With it, the caller needs view access to the project and
     also sees the project-visible tasks other members started there. A failed
-    item is listed only while it counts as recent failure (``_shows_as_failed``).
+    item is listed only while it counts as recent failure (``_shows_as_failed``). A
+    document's own button or upkeep that finished with nothing to show is no work
+    either (``_is_plain_action``); history lists keep both.
     """
 
     for state in filters.states:
@@ -674,8 +1007,9 @@ async def list_work_items(
         origin_type=filters.origin_type,
         origin_id=filters.origin_id,
         origin_anchor=filters.origin_anchor,
-        external_key=filters.external_key,
     )
+    if filters.external_keys:
+        task_conditions.append(Task.external_key.in_(filters.external_keys))
     task_conditions.append(Task.status != "draft")
     if filters.project_id:
         task_conditions.append(Task.project_id == filters.project_id)
@@ -689,22 +1023,40 @@ async def list_work_items(
     if filters.agent_id:
         task_conditions.append(Task.agent_id == filters.agent_id)
     now = datetime.now(UTC)
-    task_conditions += _task_state_conditions(filters.states, now)
-    # Links have no anchor or non-chat origin; such filters select tasks only.
-    include_links = not filters.origin_anchor and filters.origin_type in {None, "chat"}
+    task_conditions += _task_state_conditions(
+        filters.states, None if filters.include_history else now
+    )
+    # A link's origin is its document or app when a person started it there
+    # (origin columns set), else its controller chat; no link has another origin.
+    include_links = filters.origin_type in {None, "chat", *BOARD_ORIGIN_TYPES}
     link_conditions: list[Any] = [
         ManagedConversationLink.user_email == user_email,
         Conversation.status != "deleted",
     ]
     if filters.states and not {"done", "cancelled"} & set(filters.states):
-        # A closed conversation lists as done or cancelled.
-        link_conditions.append(ManagedConversationLink.conversation_state == "open")
+        # A conversation that is no longer usable lists as done or cancelled.
+        link_conditions.append(conversation_run_usable_clause())
+    if filters.origin_type == "chat":
+        link_conditions.append(ManagedConversationLink.origin_type.is_(None))
+    elif filters.origin_type:
+        link_conditions.append(ManagedConversationLink.origin_type == filters.origin_type)
     if filters.origin_id:
         link_conditions.append(
-            ManagedConversationLink.controller_conversation_id == filters.origin_id
+            or_(
+                and_(
+                    ManagedConversationLink.origin_type.is_(None),
+                    ManagedConversationLink.controller_conversation_id == filters.origin_id,
+                ),
+                and_(
+                    ManagedConversationLink.origin_type.is_not(None),
+                    ManagedConversationLink.origin_id == filters.origin_id,
+                ),
+            )
         )
-    if filters.external_key:
-        link_conditions.append(ManagedConversationLink.external_key == filters.external_key)
+    if filters.origin_anchor:
+        link_conditions.append(ManagedConversationLink.origin_anchor == filters.origin_anchor)
+    if filters.external_keys:
+        link_conditions.append(ManagedConversationLink.external_key.in_(filters.external_keys))
     if filters.agent_id:
         link_conditions.append(ManagedConversationLink.target_agent_id == filters.agent_id)
     if filters.project_id:
@@ -795,8 +1147,15 @@ async def list_work_items(
             last_key = (stamp, item_id)
             if filters.states and item.state not in filters.states:
                 continue
-            if item.state == "failed" and not await _shows_as_failed(db, row, now):
+            if not filters.include_history and _is_plain_action(row, item):
                 continue
+            if item.state == "failed":
+                if not filters.include_history and not await _shows_as_failed(db, row, now):
+                    continue
+                handling = await _agent_handling(db, row, now)
+                if handling == "handled" and not filters.include_history:
+                    continue
+                item.agent_on_it = handling == "on_it"
             collected.append(item)
             if len(collected) > limit:
                 break
@@ -813,11 +1172,27 @@ async def list_work_items(
     return WorkItemPage(items=items, next_cursor=next_cursor)
 
 
+def _link_origin_key(link: ManagedConversationLink) -> tuple[str, str]:
+    """The origin a link's item shows: its document or app, else its controller chat."""
+    if board_controlled(link) and link.origin_type and link.origin_id:
+        return (link.origin_type, link.origin_id)
+    return ("chat", link.controller_conversation_id)
+
+
 async def _project_rows(db: AsyncSession, user_email: str, rows: Sequence[Any]) -> list[WorkItem]:
     tasks = [row for row in rows if isinstance(row, Task)]
     links = [row[0] for row in rows if isinstance(row, tuple)]
     task_pending = await _pending_for_tasks(db, user_email, (row.task_id for row in tasks))
     link_pending = await _pending_for_links(db, user_email, links)
+    link_todos = await list_conversation_todos_by_conversation(
+        db, [link.target_conversation_id for link in links if link.user_email == user_email]
+    )
+    stage_runs = await load_stage_runs(db, tasks)
+    # Cost is the owner's to see, like a conversation's todos.
+    costs = await task_costs(db, (row.task_id for row in tasks if row.created_by == user_email))
+    link_costs = await conversation_costs(
+        db, (link.target_conversation_id for link in links if link.user_email == user_email)
+    )
     labels = await origin_labels(
         db,
         user_email,
@@ -827,32 +1202,72 @@ async def _project_rows(db: AsyncSession, user_email: str, rows: Sequence[Any]) 
                 for row in tasks
                 if row.origin_type and row.origin_id
             ),
-            *(("chat", link.controller_conversation_id) for link in links),
+            *(_link_origin_key(link) for link in links),
         ],
     )
+    failed_actions = [
+        row.task_id
+        for row in tasks
+        if row.status == "failed"
+        and row.source_type == "deliverable_action"
+        and row.created_by == user_email
+    ]
+    action_runs = {
+        run.task_id: WorkItemActionRun(
+            document_id=run.lineage_id, action=run.action, run_id=run.run_id
+        )
+        for run in (
+            await db.scalars(
+                select(DeliverableActionRun).where(DeliverableActionRun.task_id.in_(failed_actions))
+            )
+            if failed_actions
+            else ()
+        )
+    }
     items: list[WorkItem] = []
     for row in rows:
         if isinstance(row, Task):
             items.append(
-                task_work_item(
-                    row,
-                    task_pending.get(row.task_id, ()),
-                    controllable=row.created_by == user_email,
-                    origin_label=labels.get((str(row.origin_type), str(row.origin_id))),
+                _with_cost(
+                    costs,
+                    row.task_id,
+                    task_work_item(
+                        row,
+                        task_pending.get(row.task_id, ()),
+                        controllable=row.created_by == user_email,
+                        origin_label=labels.get((str(row.origin_type), str(row.origin_id))),
+                        stages=project_stages(
+                            row,
+                            stage_runs.get(row.task_id, ()),
+                            include_evidence=row.created_by == user_email,
+                        )
+                        if row.task_id in stage_runs
+                        else (),
+                    ).model_copy(update={"action_run": action_runs.get(row.task_id)}),
                 )
             )
         else:
             link, project_id = row
             items.append(
-                conversation_work_item(
-                    link,
-                    link_pending.get(link.link_id, ()),
-                    project_id=project_id,
-                    controllable=link.user_email == user_email,
-                    origin_label=labels.get(("chat", link.controller_conversation_id)),
+                _with_cost(
+                    link_costs,
+                    link.target_conversation_id,
+                    conversation_work_item(
+                        link,
+                        link_pending.get(link.link_id, ()),
+                        project_id=project_id,
+                        controllable=link.user_email == user_email,
+                        origin_label=labels.get(_link_origin_key(link)),
+                        todos=link_todos.get(link.target_conversation_id, ()),
+                    ),
                 )
             )
     return items
+
+
+def _with_cost(costs: dict[str, float | None], key: str, item: WorkItem) -> WorkItem:
+    item.cost_usd = costs.get(key)
+    return item
 
 
 @dataclass(frozen=True, slots=True)

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import uuid
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import Any, cast
@@ -34,6 +35,7 @@ from cognis.api.models import (
     MCPServerTestItemResponse,
     MCPServerTestResponse,
     MCPServerUpdateRequest,
+    MCPValueIssueResponse,
     ToolClassificationActionResponse,
     ToolClassificationOverrideRequest,
     ToolClassificationRequeueRequest,
@@ -57,6 +59,15 @@ from cognis.api.tool_inventory import (
 from cognis.core.executor_availability import available_executor_types
 from cognis.core.executor_policy import is_executor_row_usable, load_executor_policy
 from cognis.core.executor_resolution import is_tool_enabled, select_executor_for_agent
+from cognis.core.mcp_reference_access import MCPReferenceError, check_server_references
+from cognis.core.mcp_values import (
+    ExecutorMCPRuntime,
+    preserve_masked_auth,
+    preserve_masked_values,
+    runtime_value_issues,
+    visible_auth_config,
+    visible_config_values,
+)
 from cognis.core.program_config import (
     PROGRAM_RUNTIME_TOOL_NAMES,
     program_runtime_executor_enabled,
@@ -500,27 +511,20 @@ async def _get_classification_override_for_tool(
 async def _discover_temp_mcp_tools(
     providers: Any,
     servers: list[MCPServerConfig],
-    user_email: str,
+    runtime: ExecutorMCPRuntime,
 ) -> list[ToolDefinition]:
+    """List the tools of ``servers`` with the values ``runtime`` resolved for them."""
+
     if not servers:
         return []
-    secret_names = {
-        value[len("$secret:") :]
-        for server in servers
-        for value in [*server.env.values(), *server.headers.values()]
-        if isinstance(value, str) and value.startswith("$secret:")
-    }
-    secrets: dict[str, str] = {}
-    for name in secret_names:
-        with contextlib.suppress(Exception):
-            secrets[name] = await providers.secrets.get_secret(name, user_email)
     clients: list[MCPClient] = []
     discovered: list[ToolDefinition] = []
     try:
         for server in servers:
-            client = build_mcp_client(server, secrets)
+            client = build_mcp_client(server, runtime.secrets)
             await client.connect()
             clients.append(client)
+            runtime.record_uses(providers, [str(server.server_id)])
             tools = await client.list_tools()
             discovered.extend(
                 mcp_tools_to_definitions(
@@ -672,7 +676,7 @@ async def _resolve_effective_tools_response(
     if isinstance(config_ids, list) and config_ids:
         if selected.executor_type == "in_process":
             mcp_diagnostics: dict[str, Any] = {}
-            mcp_servers = await _resolve_executor_mcp_servers(
+            mcp_runtime = await _resolve_executor_mcp_servers(
                 {
                     "config": selected.config or {},
                     "executor_owner_email": executor_owner_email,
@@ -688,6 +692,7 @@ async def _resolve_effective_tools_response(
                 delivery_mode="default" if getattr(access_context, "task_id", None) else "silent",
                 diagnostics=mcp_diagnostics,
             )
+            mcp_servers = mcp_runtime.servers
             warnings.extend(mcp_diagnostics.get("warnings") or [])
             if disabled_mcp_servers:
                 mcp_servers = [
@@ -697,9 +702,7 @@ async def _resolve_effective_tools_response(
                 ]
             configured_tools.extend(
                 await _discover_temp_mcp_tools(
-                    request.app.state.providers,
-                    mcp_servers,
-                    executor_owner_email,
+                    request.app.state.providers, mcp_servers, mcp_runtime
                 )
             )
         elif (
@@ -1142,31 +1145,39 @@ async def test_agent_mcp_servers(request: Request, agent_id: str) -> MCPServerTe
 
 # --- Global MCP Server CRUD ---
 
-_SECRET_PATTERNS = {"KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "AUTHORIZATION"}
+
+async def _mcp_value_issues(
+    session: Any, user: Any, server_ids: Collection[str]
+) -> dict[str, list[MCPValueIssueResponse]]:
+    """What the user's executors report about the stored values of MCP servers."""
+
+    issues: dict[str, list[MCPValueIssueResponse]] = {}
+    for row in await list_executors(
+        session,
+        owner_email=user.email,
+        include_shared=user.role == "admin",
+        defer_observed_tools=True,
+    ):
+        for server_id in (row.config or {}).get(MCP_SERVER_IDS_KEY) or []:
+            if server_id not in server_ids:
+                continue
+            issues.setdefault(server_id, []).extend(
+                MCPValueIssueResponse(executor_id=row.executor_id, executor_name=row.name, **issue)
+                for issue in runtime_value_issues(row.runtime_metadata, server_id)
+            )
+    return issues
 
 
-def _redact_secret_mapping(values: dict[str, str] | None) -> dict[str, str]:
-    """Redact mapping values that look like secrets.
-
-    ``$secret:NAME`` references are preserved as-is because they contain
-    only the credential store reference name, not the actual secret value.
-    The UI needs the prefix to distinguish "Credential store" entries from
-    literal values on reload.
-    """
-    if not values:
-        return {}
-    redacted: dict[str, str] = {}
-    for key, value in values.items():
-        if value.startswith("$secret:"):
-            redacted[key] = value
-        elif any(pat in key.upper() for pat in _SECRET_PATTERNS):
-            redacted[key] = "***"
-        else:
-            redacted[key] = value
-    return redacted
+def _check_mcp_references(server: MCPServerConfig, *, shared: bool) -> None:
+    try:
+        check_server_references(server, shared=shared)
+    except MCPReferenceError as exc:
+        raise api_exception(422, exc.code, exc.message) from None
 
 
-def _mcp_row_to_response(row: Any) -> dict[str, Any]:
+def _mcp_row_to_response(
+    row: Any, value_issues: Sequence[MCPValueIssueResponse] = ()
+) -> dict[str, Any]:
     """Convert an MCPServerRow to a response dict with secret redaction."""
     from cognis.api.models import MCPServerConfigResponse as MCPResp
 
@@ -1178,20 +1189,6 @@ def _mcp_row_to_response(row: Any) -> dict[str, Any]:
         headers=row.headers,
         auth_config=row.auth_config,
     )
-    auth_config = effective_mcp_auth_config(row.auth_config, row.headers).model_dump()
-    if auth_config.get("client_secret_ref") and not str(
-        auth_config["client_secret_ref"]
-    ).startswith("$secret:"):
-        auth_config["client_secret_ref"] = "***"
-    if isinstance(auth_config.get("authorization_params"), dict):
-        auth_config["authorization_params"] = _redact_secret_mapping(
-            {
-                str(key): str(value)
-                for key, value in auth_config["authorization_params"].items()
-                if value is not None
-            }
-        )
-
     return MCPResp(
         server_id=row.server_id,
         name=row.name,
@@ -1199,15 +1196,16 @@ def _mcp_row_to_response(row: Any) -> dict[str, Any]:
         command=row.command,
         url=row.url,
         args=row.args or [],
-        env=_redact_secret_mapping(row.env),
-        headers=_redact_secret_mapping(row.headers),
-        auth_config=auth_config,
+        env=visible_config_values(row.env),
+        headers=visible_config_values(row.headers),
+        auth_config=visible_auth_config(effective_mcp_auth_config(row.auth_config, row.headers)),
         timeout_seconds=row.timeout_seconds,
         description=row.description,
         shared=_mcp_is_shared(row),
         owner_email=row.owner_email,
         status=row.status,
         invalid_reason=invalid_reason,
+        value_issues=list(value_issues),
         created_at=row.created_at.isoformat() if row.created_at else None,
         updated_at=row.updated_at.isoformat() if row.updated_at else None,
     ).model_dump()
@@ -1218,7 +1216,8 @@ async def list_mcp_servers_route(request: Request) -> list[dict[str, Any]]:
     user = require_current_user(request)
     async with request.app.state.session_factory() as session:
         rows = await list_global_mcp_servers(session, owner_email=user.email, include_shared=True)
-    return [_mcp_row_to_response(r) for r in rows]
+        issues = await _mcp_value_issues(session, user, {row.server_id for row in rows})
+    return [_mcp_row_to_response(row, issues.get(row.server_id, ())) for row in rows]
 
 
 @router.get("/api/v1/mcp-servers/{server_id}")
@@ -1226,9 +1225,10 @@ async def get_mcp_server_route(request: Request, server_id: str) -> dict[str, An
     user = require_current_user(request)
     async with request.app.state.session_factory() as session:
         row = await get_mcp_server(session, server_id, owner_email=user.email, include_shared=True)
+        issues = await _mcp_value_issues(session, user, {server_id})
     if row is None:
         raise api_exception(404, "not_found", "MCP server not found")
-    return _mcp_row_to_response(row)
+    return _mcp_row_to_response(row, issues.get(server_id, ()))
 
 
 @router.post("/api/v1/mcp-servers")
@@ -1243,6 +1243,10 @@ async def create_mcp_server_route(request: Request, body: MCPServerCreateRequest
         headers = canonicalize_mcp_headers(body.headers)
     except ValueError as exc:
         raise api_exception(422, "validation_error", str(exc)) from exc
+    _check_mcp_references(
+        MCPServerConfig.model_validate(body.model_dump(exclude={"description", "shared"})),
+        shared=body.shared,
+    )
     async with request.app.state.session_factory() as session:
         row = await create_mcp_server(
             session,
@@ -1287,20 +1291,14 @@ async def update_mcp_server_route(
                 updates["headers"] = canonicalize_mcp_headers(updates["headers"])
             except ValueError as exc:
                 raise api_exception(422, "validation_error", str(exc)) from exc
-        if isinstance(updates.get("env"), dict) and isinstance(existing.env, dict):
-            preserved_env: dict[str, str] = {}
-            for key, value in updates["env"].items():
-                preserved_env[key] = (
-                    str(existing.env.get(key, "")) if value == "***" else str(value)
-                )
-            updates["env"] = preserved_env
-        if isinstance(updates.get("headers"), dict) and isinstance(existing.headers, dict):
-            preserved_headers: dict[str, str] = {}
-            for key, value in updates["headers"].items():
-                preserved_headers[key] = (
-                    str(existing.headers.get(key, "")) if value == "***" else str(value)
-                )
-            updates["headers"] = preserved_headers
+        for field in ("env", "headers"):
+            if isinstance(updates.get(field), dict):
+                updates[field] = preserve_masked_values(updates[field], getattr(existing, field))
+        if isinstance(updates.get("auth_config"), dict):
+            updates["auth_config"] = preserve_masked_auth(
+                updates["auth_config"],
+                effective_mcp_auth_config(existing.auth_config, existing.headers),
+            )
         merged = {
             "name": updates.get("name", existing.name),
             "transport": updates.get("transport", existing.transport),
@@ -1313,9 +1311,13 @@ async def update_mcp_server_route(
             "timeout_seconds": updates.get("timeout_seconds", existing.timeout_seconds),
         }
         try:
-            MCPServerConfig.model_validate(merged)
+            config = MCPServerConfig.model_validate(merged)
         except ValidationError as exc:
             raise api_exception(422, "validation_error", str(exc)) from exc
+        shared = updates.get("shared")
+        _check_mcp_references(
+            config, shared=_mcp_is_shared(existing) if shared is None else bool(shared)
+        )
         row = await update_mcp_server(
             session,
             server_id,

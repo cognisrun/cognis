@@ -1,6 +1,4 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
-
   import CredentialRequestForm from '$lib/components/CredentialRequestForm.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import EscalationPrompt from '$lib/components/EscalationPrompt.svelte';
@@ -11,6 +9,8 @@
   import { PendingInteractions } from '$lib/chat-v2/pending-interactions.svelte';
   import type {
     Escalation,
+    GateDraft,
+    GateDraftResponse,
     Notification,
     QuestionSetAnswer,
     QuestionSetQuestion,
@@ -131,6 +131,19 @@
         : typeof item.payload.message === 'string' ? item.payload.message : null,
       questions,
       options: Array.isArray(item.payload.options) ? item.payload.options : null,
+      draft: gateDraftOf(item.payload.draft),
+      detail: typeof item.payload.detail === 'string' ? item.payload.detail : null,
+    };
+  }
+
+  function gateDraftOf(value: unknown): GateDraft | null {
+    if (!value || typeof value !== 'object') return null;
+    const draft = value as Record<string, unknown>;
+    if (typeof draft.text !== 'string') return null;
+    if (typeof draft.sha256 !== 'string') return null;
+    return {
+      text: draft.text, format: draft.format === 'plain' ? 'plain' : 'markdown',
+      editable: draft.editable === true, sha256: draft.sha256,
     };
   }
 
@@ -154,8 +167,14 @@
     });
   }
 
-  const clock = setInterval(() => { secondsNow = Date.now(); }, 1000);
-  onDestroy(() => clearInterval(clock));
+  // Only an approval prompt shows a countdown; without one nothing ticks.
+  const counting = $derived(pending.some((item) => item.notification_type === 'escalation'));
+  $effect(() => {
+    if (!counting) return;
+    secondsNow = Date.now();
+    const clock = setInterval(() => { secondsNow = Date.now(); }, 1000);
+    return () => clearInterval(clock);
+  });
 </script>
 
 {#if loading}
@@ -221,9 +240,12 @@
         <PendingRequestPanel id={`pending-input-${item.notification_id}`} title={item.notification_type === 'auth_challenge' ? 'Authentication required' : inputPause.pause_type === 'gate' ? 'Decision required' : 'Assistant requested more input'}>
           <AttentionPanel
             pause={inputPause}
+            work={item.work ?? null}
             compact
             busy={model.isBusy(item.notification_id)}
-            onGate={(action: string, instruction: string) => resolve(item, { decision: action, feedback: instruction })}
+            onGate={(action: string, instruction: string, draft?: GateDraftResponse) => resolve(item, {
+              decision: action, feedback: instruction, ...draft,
+            })}
             onQuestion={(answers: QuestionSetAnswer[]) => answerQuestions(item, answers)}
           />
           {#if inputPause.pause_type !== 'gate'}

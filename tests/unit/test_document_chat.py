@@ -17,7 +17,7 @@ from sqlalchemy import delete, func, select, update
 
 from cognis.api.routes import deliverables
 from cognis.api.serializers import conversation_to_response
-from cognis.core.artifact_revisions import ContentActor
+from cognis.core.artifact_revisions import ContentActor, write_artifact_document
 from cognis.core.deliverable_authoring import resolve_deliverable_authoring
 from cognis.core.deliverable_writes import write_deliverable_document
 from cognis.core.document_chat import DocumentChat, conversation_id_for
@@ -127,6 +127,7 @@ async def chat(harness: Harness):  # noqa: F811
     ) as client:
         yield h, service, client
     await actions.close()
+    await data.close()
     await runtime.close()
 
 
@@ -321,6 +322,60 @@ async def test_reader_message_is_untrusted_input_in_the_owner_context(chat):
     assert response.json()["conversation_id"] is None
     other = await reader_conversation(h, row, f"user:{OTHER}")
     assert other.conversation_id != conversation_id_for(row.lineage_id, f"user:{OWNER}", h.agent_id)
+
+
+@pytest.mark.asyncio
+async def test_the_chat_reads_an_items_notes_only_for_the_projects_people(chat):
+    h, _, client = chat
+    notes = json.dumps([{"id": "n", "text": "Secret plan", "author": OWNER}])
+    source, _ = await write_artifact_document(
+        session_factory=h.factory,
+        artifact_store=h.store,
+        actor=ContentActor(OWNER, h.agent_id, h.conversation_id, None),
+        content=json.dumps({"title": "Task", "notes": notes}).encode(),
+        filename="state.json",
+        mime_type="application/json",
+        kind="file",
+        purpose="artifact_write",
+    )
+    body = payload()
+    body["data_sources"] = {"state": {"artifact": source.artifact_id}}
+    body["actions"]["note"] = {
+        "label": "Note",
+        "inputs": {"text": {"type": "text", "max_length": 200}},
+        "workflow": {"steps": [{"name": "note", "type": "run", "prompt": "Note it."}]},
+    }
+    body["blocks"] = [
+        {
+            "type": "data_table",
+            "layout": "items",
+            "row_key": "title",
+            "columns": [{"key": name, "label": name} for name in ("title", "notes")],
+            "rows": {"query": "SELECT title, CAST(notes AS VARCHAR) AS notes FROM state"},
+            "item": {
+                "title_column": "title",
+                "detail": {
+                    "notes": {"list_column": "notes", "add": {"run": "note", "text_input": "text"}}
+                },
+            },
+        }
+    ]
+    row = await publish(h, body)
+    async with h.factory() as db:
+        await set_person(
+            db,
+            OWNER,
+            "deliverable",
+            row.deliverable_id,
+            PersonGrantRequest(principal_email=OTHER, expected_version=0, allow_actions=True),
+        )
+        await db.commit()
+    for headers, reads in (({"x-test-user": OWNER}, True), ({"x-test-user": OTHER}, False)):
+        response = await client.post(url(row, "/messages"), headers=headers, json=message())
+        assert response.status_code == 200, response.text
+        document = h.scheduler.calls[-1]["contextual_messages"][1]["content"]
+        assert "Task" in document
+        assert ("Secret plan" in document) is reads
 
 
 @pytest.mark.asyncio
@@ -674,9 +729,12 @@ async def reader_conversation(h: Harness, row, reader: str) -> Conversation:
     return conversation
 
 
-async def _bound_conversation(h: Harness, client, row, headers) -> tuple[str, str]:
+async def _bound_conversation(
+    h: Harness, client, row, headers, text="What is low?", params=None
+) -> tuple[str, str]:
     """Send one reader message; return its conversation and the admitted turn."""
-    response = await client.post(url(row, "/messages"), headers=headers, json=message())
+    body = {**message(text), "params": params or {}}
+    response = await client.post(url(row, "/messages"), headers=headers, json=body)
     assert response.status_code == 200, response.text
     reader = f"user:{headers['x-test-user']}"
     conversation_id = (await reader_conversation(h, row, reader)).conversation_id
@@ -692,7 +750,13 @@ async def _bound_conversation(h: Harness, client, row, headers) -> tuple[str, st
 @pytest.mark.asyncio
 async def test_agent_actions_use_normal_admission_as_the_reader(chat):
     h, service, client = chat
-    row = await publish(h)
+    body = payload(actions=["add_bag", "note"])
+    body["actions"]["note"] = {
+        "label": "Note",
+        "inputs": {"request": {"type": "intake"}},
+        "workflow": {"steps": [{"name": "note", "type": "run", "prompt": "Note it."}]},
+    }
+    row = await publish(h, body)
     async with h.factory() as db:
         await set_person(
             db,
@@ -728,6 +792,14 @@ async def test_agent_actions_use_normal_admission_as_the_reader(chat):
     assert undeclared.is_error and json.loads(undeclared.output)["code"] == "action_not_declared"
     invalid = await service.handle(call("add_bag", grams=5000), conversation_id, turn)
     assert invalid.is_error and json.loads(invalid.output)["code"] == "invalid_inputs"
+    # The reader's Library recordings and uploads stay theirs: the chat cannot hand them on.
+    recording = call("note", request={"text": "Summarize", "recordings": ["art_" + "a" * 32]})
+    refused = await service.handle(recording, conversation_id, turn)
+    assert refused.is_error and json.loads(refused.output)["code"] == "file_inputs_unsupported"
+    noted = await service.handle(
+        call("note", request={"text": "Low on beans"}), conversation_id, turn
+    )
+    assert not noted.is_error, noted.output
     async with h.factory() as db:
         await set_person(
             db,

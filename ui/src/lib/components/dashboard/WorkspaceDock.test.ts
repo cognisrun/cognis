@@ -1,11 +1,11 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { get } from 'svelte/store';
-import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const goto = vi.hoisted(() => vi.fn());
 vi.mock('$app/navigation', () => ({ goto: (...args: unknown[]) => goto(...args) }));
 
-import { WorkspaceManager } from '$lib/dashboard/workspace';
+import { WorkspaceManager, serializeWorkspaceWindows } from '$lib/dashboard/workspace';
 import type { DockLauncher } from '$lib/dashboard/dock';
 import type { ActivityAvatarState } from '$lib/conversation-activity';
 import type { Agent, Conversation, PackageConfigurationSummary, Project } from '$lib/types/api';
@@ -432,11 +432,11 @@ describe('WorkspaceDock', () => {
     expect(get(manager).map((window) => window.key)).toEqual(['conversation:conversation-1']);
   });
 
-  it('moves focus into the dock with Ctrl+` and between items with the arrows', async () => {
+  it('takes the keyboard focus and moves it between items with the arrows', async () => {
     const manager = managerWithTwoWindows();
-    render(WorkspaceDock, { windows: get(manager), manager });
+    const { component } = render(WorkspaceDock, { windows: get(manager), manager });
 
-    await fireEvent.keyDown(window, { key: '`', code: 'Backquote', ctrlKey: true });
+    component.focusDock();
     expect(document.activeElement).toBe(screen.getByTestId('workspace-dock-restore-conversation:conversation-1'));
     await fireEvent.keyDown(document.activeElement!, { key: 'ArrowRight' });
     expect(document.activeElement).toBe(screen.getByTestId('workspace-dock-restore-task:task-1'));
@@ -461,8 +461,8 @@ describe('WorkspaceDock', () => {
     function launcher(overrides: Partial<DockLauncher> = {}): DockLauncher {
       return {
         agents: [
-          { key: 'agent:ada', agent: agent('ada', 'Ada'), state: quiet, lastActivity: 300, runningWorkConversationId: null },
-          { key: 'agent:bob', agent: agent('bob', 'Bob'), state: { ...quiet, background: true, label: '1 worker running' }, lastActivity: 200, runningWorkConversationId: 'conv-work' },
+          { key: 'agent:ada', agent: agent('ada', 'Ada'), state: quiet, lastActivity: 300, mainConversationId: 'main-ada', runningWorkConversationId: null },
+          { key: 'agent:bob', agent: agent('bob', 'Bob'), state: { ...quiet, background: true, label: '1 worker running' }, lastActivity: 200, mainConversationId: null, runningWorkConversationId: 'conv-work' },
         ],
         apps: [{ key: 'app:notes', app: app('notes', 'Notes'), lastActivity: 100 }],
         projects: [],
@@ -590,6 +590,163 @@ describe('WorkspaceDock', () => {
         await fireEvent.drop(screen.getByTestId('workspace-dock-chat-tax'));
         // Before tax, the first chat pin: index 0 of the pin list.
         expect(dock.movePin).toHaveBeenCalledWith('conversation:trip', 0);
+      });
+    });
+
+    describe('fitted to the row', () => {
+      let rowWidth = 0;
+      const clientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+      const observer = globalThis.ResizeObserver;
+      beforeAll(() => {
+        // jsdom has no layout: the row is whatever the test says, and the observer reports it after the first render, as a browser's does.
+        Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+          configurable: true,
+          get(this: HTMLElement) { return this.classList.contains('workspace-dock-wrap') ? rowWidth : 0; },
+        });
+        globalThis.ResizeObserver = class {
+          constructor(private readonly callback: ResizeObserverCallback) {}
+          observe() { queueMicrotask(() => this.callback([], this as unknown as ResizeObserver)); }
+          unobserve() {}
+          disconnect() {}
+        } as unknown as typeof ResizeObserver;
+      });
+      afterAll(() => {
+        if (clientWidth) Object.defineProperty(HTMLElement.prototype, 'clientWidth', clientWidth);
+        globalThis.ResizeObserver = observer;
+      });
+
+      const agents = Array.from({ length: 8 }, (_, index) => ({
+        key: `agent:a${index}`, agent: agent(`a${index}`, `Agent ${index}`), state: quiet, lastActivity: 100 - index,
+        mainConversationId: `main-a${index}`, runningWorkConversationId: null,
+      }));
+      const apps = Array.from({ length: 9 }, (_, index) => ({ key: `app:p${index}`, app: app(`p${index}`, `App ${index}`), lastActivity: 100 - index }));
+      /**
+       * Three open apps (the least active ones), an open agent main chat, and five topic chats. Their tiles stand for
+       * the apps' and the agent's windows, so the window group holds the five chats. The manager caps open windows, so
+       * the states are built here.
+       */
+      function openSet() {
+        const manager = new WorkspaceManager('desktop', safe);
+        manager.open({ kind: 'conversation', entityId: 'template', title: 'Template', canonicalHref: '/chat/template' });
+        const template = get(manager)[0];
+        const window = (index: number, fields: Record<string, unknown>) => ({ ...template, zOrder: index + 1, switcherOrder: index, minimized: true, ...fields }) as typeof template;
+        const states = [
+          window(0, { key: 'conversation:main-a7', entityId: 'main-a7', title: 'Agent 7', agentId: 'a7', canonicalHref: '/chat/main-a7' }),
+          ...['p6', 'p7', 'p8'].map((id, index) => window(1 + index, {
+            key: `deliverable:dlv_${id}`, kind: 'deliverable', entityId: `dlv_${id}`, title: id, appConfigurationId: id, canonicalHref: `/library/deliverable/dlv_${id}`,
+          })),
+          ...Array.from({ length: 5 }, (_, index) => window(4 + index, {
+            key: `conversation:t${index}`, entityId: `t${index}`, title: `Topic ${index}`, canonicalHref: `/chat/t${index}`,
+          })),
+        ];
+        return { manager, states };
+      }
+
+      it.each([1024, 1366])('at %i px keeps every open item and window as a tile and stacks only the rest', async (width) => {
+        rowWidth = width;
+        const { manager, states } = openSet();
+        render(WorkspaceDock, { windows: states, manager, launcher: launcher({ agents, apps, newChat: vi.fn() }) });
+        const tiles = () => screen.getByTestId('workspace-dock-left').querySelectorAll('[data-dock-left-key], [data-dock-kind="more"]').length;
+        // The row is measured after the first render. 5 windows, the system group, the padding and 3 separators leave
+        // room for 9 launcher tiles at 1024 px (58 px each); at 1366 px the caps are what limits them.
+        if (width === 1024) await waitFor(() => expect(tiles()).toBeLessThanOrEqual(9));
+
+        // All five chat windows show, with no scrolling and no +N stack.
+        expect(screen.getByTestId('workspace-dock-strip').querySelectorAll('[data-workspace-switcher-key]')).toHaveLength(5);
+        for (let index = 0; index < 5; index += 1) expect(screen.getByTestId(`workspace-dock-restore-conversation:t${index}`)).toBeInTheDocument();
+        expect(screen.queryByTestId('workspace-dock-stack')).toBeNull();
+        // The open agent and the three open apps stay tiles, whatever their rank.
+        expect(screen.getByTestId('workspace-dock-agent-a7')).toBeInTheDocument();
+        for (const id of ['p6', 'p7', 'p8']) expect(screen.getByTestId(`workspace-dock-app-${id}`)).toBeInTheDocument();
+        // What is not open collapses.
+        expect(screen.getByTestId('workspace-dock-more-agent')).toBeInTheDocument();
+        expect(screen.getByTestId('workspace-dock-more-app')).toBeInTheDocument();
+        expect(tiles()).toBeGreaterThanOrEqual(4 + 2);
+      });
+
+      it('gives the open items and windows the room first: with none left over, every unopened item is stacked', async () => {
+        rowWidth = 830;
+        const { manager, states } = openSet();
+        render(WorkspaceDock, { windows: states, manager, launcher: launcher({ agents, apps, newChat: vi.fn() }) });
+
+        await waitFor(() => expect([...screen.getByTestId('workspace-dock-left').querySelectorAll('[data-dock-left-key], [data-dock-kind="more"]')].map((tile) => tile.getAttribute('data-dock-key')))
+          .toEqual(['agent:a7', 'more:agent', 'app:p6', 'app:p7', 'app:p8', 'more:app']));
+        expect(screen.getByTestId('workspace-dock-more-agent')).toHaveAccessibleName('7 more agents');
+        expect(screen.getByTestId('workspace-dock-more-app')).toHaveAccessibleName('6 more apps');
+      });
+
+      it('divides the groups with a separator but never two windows, and labels no stack with text', () => {
+        rowWidth = 1366;
+        const manager = new WorkspaceManager('desktop', safe);
+        manager.open({ kind: 'conversation', entityId: 'one', title: 'One', canonicalHref: '/chat/one' });
+        manager.open({ kind: 'conversation', entityId: 'two', title: 'Two', canonicalHref: '/chat/two' });
+        const kept = { key: 'conversation:trip', conversation: { conversation_id: 'trip', title: 'Trip', agent_id: 'ada', project_id: null, icon: null } as unknown as Conversation, agent: null, state: quiet };
+        render(WorkspaceDock, { windows: get(manager), manager, launcher: launcher({ agents, apps, chats: [kept], pins: ['conversation:trip'] }) });
+
+        const nav = screen.getByTestId('workspace-dock');
+        // agents | apps | pinned chat | open windows | system.
+        expect(nav.querySelectorAll('.dock-sep')).toHaveLength(4);
+        expect(screen.getByTestId('workspace-dock-strip').previousElementSibling).toHaveClass('dock-sep');
+        expect(screen.getByTestId('workspace-dock-strip').querySelectorAll('[data-workspace-switcher-key]')).toHaveLength(2);
+        expect(screen.getByTestId('workspace-dock-strip').querySelector('.dock-sep')).toBeNull();
+        // One scroller holds every group, and nothing inside it scrolls on its own.
+        const scroller = screen.getByTestId('workspace-dock-left');
+        expect(scroller.querySelectorAll('[data-hscroll]')).toHaveLength(0);
+        expect(scroller.contains(screen.getByTestId('workspace-dock-chats'))).toBe(true);
+        expect(scroller.contains(screen.getByTestId('workspace-dock-strip'))).toBe(true);
+        expect(scroller.contains(screen.getByTestId('workspace-dock-dashboard'))).toBe(false);
+        expect(screen.getByTestId('workspace-dock-more-agent')).toHaveAccessibleName('4 more agents');
+        expect(screen.getByTestId('workspace-dock-more-agent').querySelector('.dock-pile-count')).toHaveTextContent('4');
+        expect(nav.querySelector('.dock-cap')).toBeNull();
+        expect(nav).not.toHaveTextContent(/more/i);
+      });
+    });
+
+    describe('the phone bar', () => {
+      const chatOf = (id: string, title: string) => ({
+        key: `conversation:${id}`,
+        conversation: { conversation_id: id, title, agent_id: 'ada', project_id: null, icon: null } as unknown as Conversation,
+        agent: agent('ada', 'Ada'),
+        state: quiet,
+      });
+      const chats = [chatOf('a', 'Pinned A'), chatOf('b', 'Pinned B')];
+      const pins = ['conversation:a', 'conversation:b'];
+      const labels = () => [...screen.getByTestId('phone-dock-slots').querySelectorAll('.dock-cap, .dock-sep')]
+        .map((element) => (element.classList.contains('dock-sep') ? '|' : element.textContent));
+
+      function phoneManager(): WorkspaceManager {
+        const manager = new WorkspaceManager('desktop', safe);
+        manager.open({ kind: 'conversation', entityId: 'topic', title: 'Open topic', canonicalHref: '/chat/topic' });
+        manager.open({ kind: 'agent', entityId: 'ada', title: 'Ada', canonicalHref: '/chat/main-ada' });
+        manager.open({ kind: 'agent', entityId: 'bob', title: 'Bob', canonicalHref: '/chat/main-bob' });
+        return manager;
+      }
+      const props = (manager: WorkspaceManager) => ({
+        variant: 'bar' as const, windows: get(manager), manager, launcher: launcher({ chats, pins }), loading: false,
+        agents: [agent('ada', 'Ada'), agent('bob', 'Bob')],
+      });
+
+      it('lists the open main chats as agents, a separator, then the pinned chats and the other open windows', async () => {
+        const manager = phoneManager();
+        const { rerender } = render(WorkspaceDock, props(manager));
+
+        await waitFor(() => expect(labels()).toEqual(['Bob', 'Ada', '|', 'Pinned A', 'Pinned B', 'Open topic']));
+        const pinned = screen.getAllByTestId('dock-pinned-glyph');
+        expect(pinned).toHaveLength(2);
+        expect(screen.getByTestId('workspace-dock-chat-a')).toContainElement(pinned[0]);
+        expect(screen.getByTestId('workspace-dock-chat-b')).toContainElement(pinned[1]);
+
+        manager.open({ kind: 'conversation', entityId: 'later', title: 'Later topic', canonicalHref: '/chat/later' });
+        await rerender(props(manager));
+        await waitFor(() => expect(labels()).toEqual(['Bob', 'Ada', '|', 'Pinned A', 'Pinned B', 'Later topic', 'Open topic']));
+      });
+
+      it('has no separator when only one group has items', async () => {
+        const manager = new WorkspaceManager('desktop', safe);
+        manager.open({ kind: 'agent', entityId: 'ada', title: 'Ada', canonicalHref: '/chat/main-ada' });
+        render(WorkspaceDock, { ...props(manager), launcher: launcher() });
+
+        await waitFor(() => expect(labels()).toEqual(['Ada']));
       });
     });
 
@@ -722,6 +879,41 @@ describe('WorkspaceDock', () => {
       await waitFor(() => expect(get(manager)).toHaveLength(0));
     });
 
+    it("shows a main chat opened by its conversation on the agent's tile only, and a topic chat as a window", async () => {
+      const manager = new WorkspaceManager('desktop', safe);
+      manager.open({ kind: 'conversation', entityId: 'main-ada', title: 'Ada', agentId: 'ada', canonicalHref: '/chat/main-ada' });
+      manager.open({ kind: 'conversation', entityId: 'topic-ada', title: 'Release notes', agentId: 'ada', canonicalHref: '/chat/topic-ada' });
+      const mainKey = get(manager).find((window) => window.entityId === 'main-ada')!.key;
+      render(WorkspaceDock, { windows: get(manager), manager, launcher: launcher() });
+
+      expect(screen.queryByTestId(`workspace-dock-restore-${mainKey}`)).toBeNull();
+      expect(screen.getByTestId('workspace-dock-restore-conversation:topic-ada')).toBeInTheDocument();
+      const tile = screen.getByTestId('workspace-dock-agent-ada');
+      expect(tile.querySelector('.dock-ind')).not.toBeNull();
+      expect(manager.focusedTopVisibleKey()).not.toBe(mainKey);
+      await fireEvent.click(tile);
+      expect(manager.focusedTopVisibleKey()).toBe(mainKey);
+    });
+
+    it('closes a kind stack on a second press of its trigger, which stays closed, and on Escape', async () => {
+      const manager = new WorkspaceManager('desktop', safe);
+      render(WorkspaceDock, { windows: [], manager, launcher: launcher({ caps: { agents: 1, apps: 5, projects: 3 } }) });
+      const stack = screen.getByTestId('workspace-dock-more-agent');
+
+      await fireEvent.click(stack);
+      await screen.findByTestId('workspace-dock-more-panel');
+      // A real press is pointerdown then click on the trigger.
+      await fireEvent.pointerDown(stack);
+      await fireEvent.click(stack);
+      await waitFor(() => expect(screen.queryByTestId('workspace-dock-more-panel')).toBeNull());
+      expect(stack).toHaveAttribute('aria-expanded', 'false');
+
+      await fireEvent.click(stack);
+      await screen.findByTestId('workspace-dock-more-panel');
+      await fireEvent.keyDown(window, { key: 'Escape' });
+      await waitFor(() => expect(screen.queryByTestId('workspace-dock-more-panel')).toBeNull());
+    });
+
     it("treats an app's window as the app's own, however it was opened and whichever revision it shows", async () => {
       const manager = new WorkspaceManager('desktop', safe);
       const notes = { ...app('notes', 'Notes'), entry: { kind: 'deliverable', id: 'dlv_lineage', title: null } } as PackageConfigurationSummary;
@@ -733,10 +925,11 @@ describe('WorkspaceDock', () => {
       const { rerender } = render(WorkspaceDock, { windows: get(manager), manager, launcher: dock() });
       expect(screen.getByTestId('workspace-dock-app-notes').querySelector('[data-testid^="dock-"]')).toBeNull();
 
-      // Its document reports the app it belongs to once loaded.
+      // Its document reports the app it belongs to once loaded; from then on the app tile alone shows the window.
       manager.updateMetadata(key, { appConfigurationId: 'notes' });
       await rerender({ windows: get(manager), manager, launcher: dock() });
       expect(screen.getByTestId('workspace-dock-app-notes').querySelector('[data-testid="dock-focus-indicator"]')).not.toBeNull();
+      expect(screen.queryByTestId(`workspace-dock-restore-${key}`)).toBeNull();
 
       await fireEvent.click(screen.getByTestId('workspace-dock-app-notes'));
       expect(get(manager).find((window) => window.key === key)?.minimized).toBe(true);
@@ -746,6 +939,133 @@ describe('WorkspaceDock', () => {
       await fireEvent.click(screen.getByTestId('workspace-dock-app-notes'));
       expect(get(manager).find((window) => window.key === key)?.minimized).toBe(false);
       expect(opened.openApp).not.toHaveBeenCalled();
+    });
+
+    const notesApp = { ...app('notes', 'Notes'), entry: { kind: 'deliverable', id: 'dlv_notes', title: null } } as PackageConfigurationSummary;
+    const openDocument = (manager: WorkspaceManager, id: string, title: string) => {
+      manager.open({ kind: 'deliverable', entityId: id, title, canonicalHref: `/library/deliverable/${id}` });
+      return `deliverable:${id}`;
+    };
+
+    it('gives a plain document and a second window of an open app their own tiles', () => {
+      const manager = new WorkspaceManager('desktop', safe);
+      const first = openDocument(manager, 'dlv_older', 'Notes, last week');
+      manager.updateMetadata(first, { appConfigurationId: 'notes' });
+      const second = openDocument(manager, 'dlv_notes', 'Notes');
+      const plain = openDocument(manager, 'dlv_report', 'Report');
+      render(WorkspaceDock, { windows: get(manager), manager, launcher: launcher({ apps: [{ key: 'app:notes', app: notesApp, lastActivity: 1 }] }) });
+
+      expect(dockKeys()).toEqual(['agent:ada', 'agent:bob', 'app:notes', `win:${first}`, `win:${plain}`, 'dashboard']);
+      expect(screen.queryByTestId(`workspace-dock-restore-${second}`)).toBeNull();
+    });
+
+    it("gives the window switcher an app's window as the app and a plain document as a document", () => {
+      const manager = new WorkspaceManager('desktop', safe);
+      openDocument(manager, 'dlv_notes', 'Notes, 27 December');
+      openDocument(manager, 'dlv_report', 'Report');
+      const { component } = render(WorkspaceDock, { windows: get(manager), manager, launcher: launcher({ apps: [{ key: 'app:notes', app: notesApp, lastActivity: 1 }] }) });
+      const [notes, report] = ['dlv_notes', 'dlv_report'].map((id) => component.switcherTile(get(manager).find((window) => window.entityId === id)!));
+
+      expect(notes).toMatchObject({ title: 'Notes', meta: 'App', face: { shape: 'app', app: { id: 'notes' } } });
+      expect(report).toMatchObject({ title: 'Report', meta: 'Document', face: { shape: 'page', app: null } });
+    });
+
+    it("shows an app's window as an app before the app list has loaded, and hands it to the app tile after", async () => {
+      const saved = new WorkspaceManager('desktop', safe);
+      const opened = openDocument(saved, 'dlv_notes', 'Notes');
+      const plain = openDocument(saved, 'dlv_report', 'Report');
+      saved.updateMetadata(opened, { appConfigurationId: 'notes' });
+      // After a reload only the saved windows are known: the list of apps is still on its way.
+      const manager = new WorkspaceManager('desktop', safe);
+      manager.hydrate(serializeWorkspaceWindows(saved.snapshot()));
+      const { component, rerender } = render(WorkspaceDock, { windows: get(manager), manager, launcher: launcher({ apps: [] }) });
+      const shape = (key: string) => screen.getByTestId(`workspace-dock-restore-${key}`).querySelector('[data-dock-shape]')?.getAttribute('data-dock-shape');
+      const switcher = (key: string) => component.switcherTile(get(manager).find((window) => window.key === key)!);
+
+      expect(shape(opened)).toBe('app');
+      expect(switcher(opened)).toMatchObject({ title: 'Notes', meta: 'App', face: { shape: 'app' } });
+      expect(shape(plain)).toBe('page');
+      expect(switcher(plain)).toMatchObject({ meta: 'Document', face: { shape: 'page' } });
+
+      // The window's document reports its icon before the list is there: the tile shows it.
+      manager.updateMetadata(opened, { icon: { kind: 'image', url: '/api/v1/deliverables/dlv_notes/icon' } });
+      await rerender({ windows: get(manager), manager, launcher: launcher({ apps: [] }) });
+      expect(shape(opened)).toBe('app');
+      expect(screen.getByTestId(`workspace-dock-restore-${opened}`).querySelector('img')).toHaveAttribute('src', expect.stringContaining('/deliverables/dlv_notes/icon'));
+
+      await rerender({ windows: get(manager), manager, launcher: launcher({ apps: [{ key: 'app:notes', app: notesApp, lastActivity: 1 }] }) });
+      expect(await screen.findByTestId('workspace-dock-app-notes')).toBeInTheDocument();
+      expect(screen.queryByTestId(`workspace-dock-restore-${opened}`)).toBeNull();
+    });
+
+    it('keeps calling the own tile of a second app window a document in the dock', async () => {
+      const manager = new WorkspaceManager('desktop', safe);
+      const first = openDocument(manager, 'dlv_older', 'Notes, last week');
+      manager.updateMetadata(first, { appConfigurationId: 'notes' });
+      openDocument(manager, 'dlv_notes', 'Notes');
+      render(WorkspaceDock, { windows: get(manager), manager, launcher: launcher({ apps: [{ key: 'app:notes', app: notesApp, lastActivity: 1 }] }) });
+
+      await fireEvent.pointerEnter(screen.getByTestId(`workspace-dock-restore-${first}`));
+      expect(await screen.findByTestId('workspace-dock-preview', {}, { timeout: 3000 })).toHaveTextContent('Document');
+    });
+
+    it('takes an app out of the stack while it is open, also while the dock is in use', async () => {
+      const manager = new WorkspaceManager('desktop', safe);
+      const dock = launcher({
+        apps: [{ key: 'app:files', app: app('files', 'Files'), lastActivity: 200 }, { key: 'app:notes', app: notesApp, lastActivity: 100 }],
+        caps: { agents: 4, apps: 1, projects: 3 },
+      });
+      const { rerender } = render(WorkspaceDock, { windows: [], manager, launcher: dock });
+      expect(screen.queryByTestId('workspace-dock-app-notes')).toBeNull();
+
+      await fireEvent.pointerEnter(screen.getByTestId('workspace-dock'));
+      const key = openDocument(manager, 'dlv_notes', 'Notes');
+      manager.minimize(key);
+      await rerender({ windows: get(manager), manager, launcher: dock });
+
+      const tile = await screen.findByTestId('workspace-dock-app-notes');
+      expect(screen.queryByTestId(`workspace-dock-restore-${key}`)).toBeNull();
+      await fireEvent.click(tile);
+      expect(get(manager)[0].minimized).toBe(false);
+    });
+
+    it('keeps a window left minimized with its app after a reload', async () => {
+      const saved = new WorkspaceManager('desktop', safe);
+      const key = openDocument(saved, 'dlv_newer', 'Notes');
+      saved.updateMetadata(key, { appConfigurationId: 'notes' });
+      saved.minimize(key);
+      // A minimized window's document is not mounted after a reload, so nothing reports the app again.
+      const manager = new WorkspaceManager('desktop', safe);
+      manager.hydrate(serializeWorkspaceWindows(saved.snapshot()));
+      render(WorkspaceDock, { windows: get(manager), manager, launcher: launcher({ apps: [{ key: 'app:notes', app: notesApp, lastActivity: 1 }] }) });
+
+      expect(screen.queryByTestId(`workspace-dock-restore-${key}`)).toBeNull();
+      await fireEvent.click(screen.getByTestId('workspace-dock-app-notes'));
+      expect(get(manager)[0].minimized).toBe(false);
+    });
+
+    it("offers the window's actions on the app tile, down to closing it", async () => {
+      const manager = new WorkspaceManager('desktop', safe);
+      const key = openDocument(manager, 'dlv_notes', 'Notes');
+      manager.minimize(key);
+      render(WorkspaceDock, { windows: get(manager), manager, launcher: launcher({ apps: [{ key: 'app:notes', app: notesApp, lastActivity: 1 }] }) });
+      const menuItem = async (id: string) => {
+        await fireEvent.contextMenu(screen.getByTestId('workspace-dock-app-notes'));
+        return (await screen.findByTestId('workspace-dock-menu')).querySelector<HTMLElement>(`[data-dock-menu="${id}"]`)!;
+      };
+
+      await fireEvent.contextMenu(screen.getByTestId('workspace-dock-app-notes'));
+      const menu = await screen.findByTestId('workspace-dock-menu');
+      expect([...menu.querySelectorAll('[data-dock-menu]')].map((item) => item.textContent?.trim()))
+        .toEqual(['Open', 'Open full page', 'Keep in Dock', 'Close']);
+
+      goto.mockClear();
+      await fireEvent.click(menu.querySelector('[data-dock-menu="full"]')!);
+      expect(goto).toHaveBeenCalledWith('/library/deliverable/dlv_notes');
+      await fireEvent.click(await menuItem('open'));
+      expect(get(manager)[0].minimized).toBe(false);
+      await fireEvent.click(await menuItem('close'));
+      await waitFor(() => expect(get(manager)).toHaveLength(0));
     });
 
     it('lists the hidden agents in the stack and keeps one from there', async () => {

@@ -28,12 +28,14 @@ from sqlalchemy.exc import IntegrityError
 from cognis.core.cluster_signals import ClusterSignalKind
 from cognis.core.content_access import system_reads
 from cognis.core.events import Event, EventBus, EventType
+from cognis.core.follow_up_progress import schedule_incident_handled
 from cognis.core.packages.ownership import app_owner
 from cognis.core.schedule_precheck import (
     PrecheckError,
     PrecheckIdle,
     PrecheckRunner,
 )
+from cognis.core.task_outcomes import may_repeat_effects
 from cognis.core.workflow_management import (
     delete_materialized_workflow,
     get_attached_skill_workflow_source,
@@ -1057,6 +1059,9 @@ class Scheduler:
             async with self._db_session() as db:
                 if await get_task(db, claim.task_id) is not None:
                     return
+                if await schedule_incident_handled(db, sched.schedule_id, failed_task_id=None):
+                    # One agent turn per incident: the agent already has it.
+                    return
             # Only what selects the conversation: a template field that broke
             # the dispatch must not also stop its report.
             recipient = TaskModel(
@@ -1396,7 +1401,7 @@ class Scheduler:
             sched = await get_schedule(db, schedule_id)
             if sched is None:
                 return
-            repeats_effects = str(task.status).lower() == "failed" and _may_repeat_effects(
+            repeats_effects = str(task.status).lower() == "failed" and may_repeat_effects(
                 await list_step_runs_for_task(db, task_id), task.attempt_number
             )
         if sched.precheck and sched.recheck_requested_at is not None:
@@ -1586,6 +1591,10 @@ class Scheduler:
         if service is None:
             return
         data = event.data
+        if event.type == EventType.SCHEDULE_ERROR and data.get("completion_mode") != "direct":
+            # The schedule's agent handles the failure; the person hears from the
+            # system only when the schedule switches itself off.
+            return
         required = ("schedule_id", "created_by", "agent_id", "schedule_name")
         if any(not isinstance(data.get(key), str) or not data.get(key) for key in required):
             return
@@ -1900,29 +1909,6 @@ def _failed_by_gate_decision(task: Any) -> bool:
     if not isinstance(state, dict):
         return False
     return state.get("gate_failed_attempt") == getattr(task, "attempt_number", None)
-
-
-def _may_repeat_effects(step_runs: list[Any], attempt_number: int | None) -> bool:
-    """Return true when rerunning the failed attempt could repeat external writes.
-
-    A fresh task replays nothing, but it runs a write-capable deterministic step
-    again. Once such a step may have dispatched, only a completed step
-    (``approved``) without a tool error has an outcome known to be safe to
-    repeat. An error, a timeout, a crash while recording, an interrupted run or
-    a write program that stopped part way (whatever ``on_error`` or
-    ``fail_on_error`` did) may have applied some effects, so it needs
-    reconciliation instead of an early automatic retry. The schedule still
-    fires at its next regular time.
-    """
-
-    return any(
-        run.attempt_number == attempt_number
-        and isinstance(run.runtime_info, dict)
-        and run.runtime_info.get("allow_side_effects") is True
-        and run.runtime_info.get("dispatch_started") is not False
-        and (run.status != "approved" or run.runtime_info.get("tool_error") is True)
-        for run in step_runs
-    )
 
 
 def _task_terminal_event_is_stale(

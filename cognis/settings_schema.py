@@ -31,6 +31,13 @@ class SettingSpec:
     deprecated: bool = False
 
 
+WEB_SEARCH_BACKEND_NAMES: Final = ("browser", "searxng", "brave", "tavily", "direct")
+WEB_FETCH_BACKEND_NAMES: Final = ("direct", "browser", "tavily")
+DEFAULT_WEB_SEARCH_BACKENDS: Final = ("browser", "searxng", "brave", "tavily", "direct")
+DEFAULT_WEB_FETCH_BACKENDS: Final = ("direct", "browser")
+WEB_BROWSER_SEARCH_ENGINES: Final = ("google", "duckduckgo", "brave", "startpage")
+WEB_HUMAN_TIMING_INTENSITIES: Final = ("off", "low", "normal", "high")
+
 _DEFAULT_VALUES: Final[dict[str, tuple[str, object]]] = {
     "usage.enabled": ("usage", True),
     "usage.retention_enabled": ("usage", False),
@@ -89,7 +96,20 @@ _DEFAULT_VALUES: Final[dict[str, tuple[str, object]]] = {
     "web.backend": ("web", "direct"),
     "web.search_backend": ("web", "direct"),
     "web.fetch_backend": ("web", "direct"),
+    "web.search_backends": ("web", list(DEFAULT_WEB_SEARCH_BACKENDS)),
+    "web.fetch_backends": ("web", list(DEFAULT_WEB_FETCH_BACKENDS)),
+    "web.browser_search_enabled": ("web", True),
+    "web.browser_search.engines": ("web", list(WEB_BROWSER_SEARCH_ENGINES)),
+    "web.browser_search.parallel": ("web", 2),
+    "web.browser_search.max_sessions_per_user": ("web", 4),
+    "web.browser_search.session_idle_seconds": ("web", 900),
+    "web.browser_search.min_interval_seconds": ("web", 3),
+    "web.browser_search.captcha_cooldown_seconds": ("web", 1800),
+    "web.browser.human_timing": ("web", "normal"),
+    "web.search_browser_budget_seconds": ("web", 75),
+    "web.fetch_primary_budget_ratio": ("web", 0.4),
     "web.fetch_fallback_browser": ("web", True),
+    "web.captcha_solving_enabled": ("web", True),
     "web.tavily_enabled": ("web", True),
     "web.brave_enabled": ("web", True),
     "web.searxng_enabled": ("web", True),
@@ -141,6 +161,12 @@ _HIDDEN_KEYS: Final[set[str]] = {
     "session.max_session_age_seconds",
     "security.max_connections",
     "web.backend",
+    # Read-only legacy single-backend defaults. The controller still derives a
+    # priority order from an explicitly chosen value while web.search_backends /
+    # web.fetch_backends were never written (see cognis.core.web_management).
+    # Remove once every executor reads the ordered lists from runtime metadata.
+    "web.search_backend",
+    "web.fetch_backend",
 }
 
 _HOT_KEYS: Final[set[str]] = {
@@ -226,7 +252,11 @@ _ENUM_KEYS: Final[dict[str, tuple[str, ...]]] = {
     "web.backend": ("direct", "tavily", "brave", "searxng"),
     "web.search_backend": ("direct", "tavily", "brave", "searxng"),
     "web.fetch_backend": ("direct", "tavily", "browser"),
+    "web.search_backends": WEB_SEARCH_BACKEND_NAMES,
+    "web.fetch_backends": WEB_FETCH_BACKEND_NAMES,
     "web.browser_fetch.wait_until": ("commit", "domcontentloaded", "load", "networkidle"),
+    "web.browser_search.engines": WEB_BROWSER_SEARCH_ENGINES,
+    "web.browser.human_timing": WEB_HUMAN_TIMING_INTENSITIES,
 }
 
 _RANGES: Final[dict[str, tuple[int | float | None, int | float | None]]] = {
@@ -243,6 +273,13 @@ _RANGES: Final[dict[str, tuple[int | float | None, int | float | None]]] = {
     "content.lifecycle_max_trash_per_sweep": (1, 10000),
     "session.optional_recall_timeout_seconds": (0.1, None),
     "search.display_min_score": (0.0, 1.0),
+    "web.browser_search.parallel": (1, 4),
+    "web.browser_search.max_sessions_per_user": (1, 8),
+    "web.browser_search.session_idle_seconds": (60, 3600),
+    "web.browser_search.min_interval_seconds": (1, 60),
+    "web.browser_search.captcha_cooldown_seconds": (60, 86400),
+    "web.search_browser_budget_seconds": (10, 300),
+    "web.fetch_primary_budget_ratio": (0.1, 0.9),
 }
 
 _DESCRIPTIONS: Final[dict[str, str]] = {
@@ -351,8 +388,59 @@ _DESCRIPTIONS: Final[dict[str, str]] = {
         "Address of Cognis Store: an https origin without a path. Everything fetched from it "
         "must verify against the store keys built into Cognis."
     ),
-    "web.search_backend": "Default backend selected for subsequent web search runtimes.",
-    "web.fetch_backend": "Default backend selected for subsequent web fetch runtimes.",
+    "web.search_backend": (
+        "Legacy single web search backend. Read-only; use web.search_backends instead."
+    ),
+    "web.fetch_backend": (
+        "Legacy single web fetch backend. Read-only; use web.fetch_backends instead."
+    ),
+    "web.search_backends": (
+        "Priority order of web search backends. web_search tries the first active backend "
+        "and falls back to the next one on an error, no results or when the executor "
+        "cannot run it; agents may pick any active backend per call. Backends that are "
+        "disabled or not configured are skipped."
+    ),
+    "web.fetch_backends": (
+        "Priority order of web fetch backends. web_fetch starts with the first active "
+        "backend; agents may pick any active backend per call."
+    ),
+    "web.browser_search_enabled": (
+        "Let web_search query search engines through the executor's real browser. "
+        "Executors without a browser skip it."
+    ),
+    "web.captcha_solving_enabled": (
+        "Let web and browser tools solve image captchas (reCAPTCHA, hCaptcha, text captchas) "
+        "with the captcha_solving model route. Applies to tool calls that start after the "
+        "change."
+    ),
+    "web.browser_search.engines": (
+        "Search engines the browser search backend queries, in order of preference."
+    ),
+    "web.browser_search.parallel": "Search engines one browser search queries at the same time.",
+    "web.browser_search.max_sessions_per_user": (
+        "Browser search sessions one person may keep open on an executor."
+    ),
+    "web.browser_search.session_idle_seconds": (
+        "Idle time after which a browser search session closes."
+    ),
+    "web.browser_search.min_interval_seconds": (
+        "Shortest gap between two queries to the same search engine from one session."
+    ),
+    "web.browser_search.captcha_cooldown_seconds": (
+        "How long the browser search backend avoids an engine that showed a captcha."
+    ),
+    "web.browser.human_timing": (
+        "How human the browser's pauses and pacing are for browser search and web_fetch "
+        "challenge handling. Off uses fixed values; high is slowest and least robot-like."
+    ),
+    "web.search_browser_budget_seconds": (
+        "Most of a web_search timeout the browser backend may use, so a fallback "
+        "backend always has time left."
+    ),
+    "web.fetch_primary_budget_ratio": (
+        "Share of a web_fetch timeout the first attempt may use when a browser fallback "
+        "can follow it."
+    ),
 }
 
 _LABELS: Final[dict[str, str]] = {
@@ -509,6 +597,17 @@ def setting_category(key: str) -> str:
 
 def validate_setting_value(key: str, value: Any) -> None:
     spec = get_setting_spec(key, require_exposed=True)
+
+    if spec.value_type == "string_list" and spec.options:
+        if not isinstance(value, list) or not value:
+            raise ValueError(f"Setting {key} must be a non-empty list")
+        unknown = [item for item in value if item not in spec.options]
+        if unknown:
+            allowed = ", ".join(str(option) for option in spec.options)
+            raise ValueError(f"Setting {key} items must be one of: {allowed}")
+        if len(set(value)) != len(value):
+            raise ValueError(f"Setting {key} must not contain duplicates")
+        return
 
     if spec.options:
         if value not in spec.options:

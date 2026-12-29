@@ -247,5 +247,5 @@ async def handle_mcp_management_tool(
             deps=deps, actor_email=actor, arguments=arguments
         )
     except MCPManagementError as exc:
-        return ToolResult(output=str(exc), is_error=True, metadata={"code": "mcp_management_error"})
+        return ToolResult(output=str(exc), is_error=True, metadata={"code": exc.code})
     return ToolResult(output=json.dumps(result, sort_keys=True, default=str))

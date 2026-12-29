@@ -1130,6 +1130,36 @@ function dedupeVisibleToolCalls(items: TimelineItem[]): TimelineItem[] {
   return result;
 }
 
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const left = a as Record<string, unknown>, right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  if (keys.length !== Object.keys(right).length) return false;
+  return keys.every((key) => sameValue(left[key], right[key]));
+}
+
+/**
+ * Rows from `next`, keeping each previous row object whose content is unchanged. Grouping builds new row
+ * objects on every frame; a row that keeps its object is not rendered again. Rows are matched by `keyOf`.
+ */
+export function keepUnchangedRows(
+  previous: ReadonlyMap<string, TimelineRow>,
+  next: TimelineRow[],
+  keyOf: (row: TimelineRow) => string,
+): { rows: TimelineRow[]; byKey: Map<string, TimelineRow> } {
+  const byKey = new Map<string, TimelineRow>();
+  const rows = next.map((row) => {
+    const key = keyOf(row);
+    const before = previous.get(key);
+    const kept = before && sameValue(before, row) ? before : row;
+    byKey.set(key, kept);
+    return kept;
+  });
+  return { rows, byKey };
+}
+
 export function prepareTimelineRows(
   items: TimelineItem[],
   preferences: UserPreferences,
@@ -1165,7 +1195,7 @@ export function prepareTimelineRows(
       id: toolGroupId(pendingTools),
       items: pendingTools,
       summary,
-      defaultExpanded: summary.kind === 'code' && summary.status !== 'complete'
+      defaultExpanded: false
     });
     pendingTools = [];
   }
@@ -1289,7 +1319,6 @@ function foldActivitySegments(rows: TimelineRow[], cycleStates: CycleStateLookup
       // backend activity. It collapses on its own once the assistant message
       // completes (the next cycle begins or the turn settles) — the tidy-up
       // follows the agent's progress rather than yanking text mid-stream.
-      // Failed tool groups still force-expand so errors stay visible.
       defaultExpanded: toolGroups.some((group) => group.defaultExpanded)
         || activityRunHasActiveAssistant(run.entries)
     });

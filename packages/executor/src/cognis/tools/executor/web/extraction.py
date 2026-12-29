@@ -8,6 +8,7 @@ same metadata, media, and body extraction logic.
 
 from __future__ import annotations
 
+import copy
 import logging
 import re
 from dataclasses import dataclass, field, replace
@@ -114,6 +115,9 @@ class ExtractedDocument:
     semantic_quality: dict[str, object] = field(default_factory=dict)
     commerce_items: list[dict[str, Any]] = field(default_factory=list)
     page_type: str | None = None
+    next_page_url: str | None = None
+    current_page: int | None = None
+    page_count: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -137,6 +141,9 @@ class ExtractedDocument:
             "semantic_quality": self.semantic_quality,
             "commerce_items": self.commerce_items,
             "page_type": self.page_type,
+            "next_page_url": self.next_page_url,
+            "current_page": self.current_page,
+            "page_count": self.page_count,
         }
 
 
@@ -159,6 +166,8 @@ def extract_document(
     options = options or {}
     output_format = output_format if output_format in {"markdown", "text", "html"} else "markdown"
     soup = BeautifulSoup(html, "html.parser")
+    # Before any pruning: pagination usually lives in the navigation chrome.
+    pagination = _detect_pagination(soup, url=url)
     structured = _extract_structured_data(html, url=url)
     meta = _merge_metadata(soup, structured, url=url)
     commerce_items = _extract_commerce_items(soup, structured, url=url)
@@ -278,6 +287,9 @@ def extract_document(
         page_type=(
             "listing" if len(commerce_items) > 1 else ("detail" if commerce_items else None)
         ),
+        next_page_url=pagination.next_url,
+        current_page=pagination.current_page,
+        page_count=pagination.page_count,
     )
 
 
@@ -337,6 +349,178 @@ def _decompose_bottom_up(tags: list[Any]) -> None:
     for tag in reversed(tags):
         if getattr(tag, "parent", None) is not None:
             tag.decompose()
+
+
+@dataclass(frozen=True, slots=True)
+class _Pagination:
+    next_url: str | None = None
+    current_page: int | None = None
+    page_count: int | None = None
+
+
+_PAGINATION_SELECTOR = (
+    "nav[aria-label*=pagin i], .pagination, .pager, [class*=paging], [class*=pagination]"
+)
+_NEXT_LINK_TEXTS = frozenset(
+    {
+        "next",
+        "next page",
+        "další",
+        "další stránka",
+        "následující",
+        "nächste",
+        "nächste seite",
+        "weiter",
+        "suivant",
+        "siguiente",
+        "›",
+        "»",
+        "→",
+        ">",
+    }
+)
+_NEXT_LABEL_RE = re.compile(r"\b(?:next|další|nächste)\b", re.IGNORECASE)
+_PAGE_NUMBER_RE = re.compile(r"(?:[?&]page=|/page/)(\d{1,5})(?:\D|$)", re.IGNORECASE)
+_ELLIPSIS_RE = re.compile(r"…|\.\.\.")
+_CURRENT_PAGE_CLASS_RE = re.compile(r"(?:^|[-_ ])(?:active|current|selected)(?:$|[-_ ])", re.I)
+
+
+def _detect_pagination(soup: BeautifulSoup, *, url: str) -> _Pagination:
+    """Find the next page and the page count of a paginated document."""
+    next_url: str | None = None
+    for tag in soup.select("link[rel~=next][href], a[rel~=next][href]"):
+        next_url = _absolute_page_url(str(tag["href"]), base=url)
+        if next_url:
+            break
+    numbers: set[int] = set()
+    current_page = _page_number(url)
+    pager_text = ""
+    for container in soup.select(_PAGINATION_SELECTOR):
+        for link in container.find_all("a", href=True):
+            href = str(link["href"])
+            text = (_clean_text(link.get_text(" ")) or "").strip().lower()
+            label = f"{link.get('aria-label') or ''} {link.get('title') or ''}"
+            if next_url is None and (text in _NEXT_LINK_TEXTS or _NEXT_LABEL_RE.search(label)):
+                next_url = _absolute_page_url(href, base=url)
+            number = _page_number(href)
+            if number is not None and text == str(number):
+                numbers.add(number)
+        for marker in container.find_all(True):
+            text = (_clean_text(marker.get_text(" ")) or "").strip()
+            if (
+                not (text.isascii() and text.isdigit())
+                or len(text) > 5
+                or marker.find(True) is not None
+            ):
+                continue
+            identity = " ".join(marker.get("class") or [])
+            if marker.get("aria-current") == "page" or _CURRENT_PAGE_CLASS_RE.search(identity):
+                current_page = int(text)
+                numbers.add(current_page)
+        if numbers:
+            pager_text = container.get_text(" ")
+            break
+    next_number = _page_number(next_url) if next_url else None
+    if current_page is None and next_number is not None:
+        current_page = next_number - 1
+    if current_page is None and numbers:
+        # Page 1 is usually the unparameterized URL itself.
+        current_page = 1
+    if next_url is None and current_page is not None and current_page + 1 in numbers:
+        next_url = _absolute_page_url(_page_link(soup, current_page + 1) or "", base=url)
+    page_count = _page_total(numbers, current_page, next_url, pager_text)
+    if current_page is not None and not numbers and next_url is None:
+        # A page parameter alone does not make a document paginated.
+        current_page = None
+    return _Pagination(next_url=next_url, current_page=current_page, page_count=page_count)
+
+
+def _page_total(
+    numbers: set[int], current_page: int | None, next_url: str | None, pager_text: str
+) -> int | None:
+    """Return the page total only when the pager shows its last page.
+
+    The highest number shown is the last page when the pager lists every page
+    from 1 or elides only a gap before it. A sliding window, a trailing
+    ellipsis, or a next link beyond it (or from it) means more pages follow.
+    """
+    if not numbers:
+        return None
+    shown = numbers | ({current_page} if current_page is not None else set())
+    last = max(shown)
+    next_number = _page_number(next_url) if next_url else None
+    if next_number is not None and next_number > last:
+        return None
+    if next_url is not None and current_page == last:
+        return None
+    tail = pager_text[pager_text.rfind(str(last)) + len(str(last)) :]
+    if _ELLIPSIS_RE.search(tail):
+        return None
+    if (min(shown) == 1 and len(shown) == last) or _ELLIPSIS_RE.search(pager_text):
+        return last
+    return None
+
+
+def _page_number(href: str) -> int | None:
+    match = _PAGE_NUMBER_RE.search(href)
+    return int(match.group(1)) if match else None
+
+
+def _page_link(soup: BeautifulSoup, number: int) -> str | None:
+    for container in soup.select(_PAGINATION_SELECTOR):
+        for link in container.find_all("a", href=True):
+            if _page_number(str(link["href"])) == number:
+                return str(link["href"])
+    return None
+
+
+def _absolute_page_url(href: str, *, base: str) -> str | None:
+    href = href.strip()
+    if not href or href.startswith(("#", "javascript:")):
+        return None
+    try:
+        absolute = urljoin(base, href)
+        scheme = urlparse(absolute).scheme
+    except ValueError:
+        # Malformed authority such as an unclosed IPv6 bracket.
+        return None
+    return absolute if scheme in {"http", "https"} else None
+
+
+_LANGUAGE_SWITCHER_RE = re.compile(
+    r"(?:lang(?:uage)?s?|locales?)[-_ ]?(?:switch(?:er)?|select(?:or)?|picker|menu|chooser|list)",
+    re.IGNORECASE,
+)
+
+
+def _site_chrome(soup: BeautifulSoup) -> list[Any]:
+    """Return navigation, dialogs, switchers and site headers/footers around the content."""
+    chrome: list[Any] = list(
+        soup.select(
+            "nav, [role=navigation], [role=menu], [role=menubar], [role=dialog], [aria-modal=true]"
+        )
+    )
+    for tag in soup.find_all(["header", "footer"]):
+        if tag.find_parent(["article", "main"]) is None and tag.find(["article", "main"]) is None:
+            chrome.append(tag)
+    containers = ["div", "ul", "section", "aside"]
+    chrome.extend(
+        tag for tag in soup.find_all(containers) if _LANGUAGE_SWITCHER_RE.search(_tag_identity(tag))
+    )
+    # Unlabelled switchers: a short block of alternate-language links.
+    for link in soup.find_all("a", hreflang=True):
+        for tag in link.find_parents(containers, limit=3):
+            if (
+                len(tag.find_all("a", hreflang=True, limit=3)) >= 3
+                and len(_clean_text(tag.get_text(" ")) or "") < 400
+            ):
+                chrome.append(tag)
+                break
+    unique = {id(tag): tag for tag in chrome}
+    # Only the outermost matches; their descendants go with them.
+    return [
+        tag for tag in unique.values() if not any(id(parent) in unique for parent in tag.parents)
+    ]
 
 
 def _prune_media_elements(soup: BeautifulSoup) -> None:
@@ -869,6 +1053,10 @@ def _structural_dom_candidates(
     metadata: dict[str, str],
 ) -> list[_Candidate]:
     """Return bounded, high-density visible DOM roots as generic candidates."""
+    # Other candidates and media extraction still read the shared DOM.
+    soup = copy.copy(soup)
+    for tag in _site_chrome(soup):
+        tag.decompose()
     ranked: list[tuple[float, Any]] = []
     seen_nodes: set[int] = set()
     page_text_length = max(len(_clean_text(soup.get_text(" ")) or ""), 1)

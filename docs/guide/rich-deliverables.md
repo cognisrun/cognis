@@ -1,5 +1,8 @@
 # Rich Deliverables
 
+New here? Start with [Rich documents at a glance](rich-at-a-glance.md). This page
+is the full reference.
+
 Ask for **Pulse**. Your agent keeps one briefing up to date, with news cards
 that link back to their sources. A follow-up button suggests a comment you can send to the
 agent. To run a workflow when you check an item, bind the checklist to an action.
@@ -582,6 +585,21 @@ The `pick` → `review` example above slides forward and Back reverses the slide
 Page tabs use a shorter fade and slide. Motion is automatic, never plays on
 initial load and respects the device's reduced-motion preference.
 
+The reader's filter values are remembered on the device, one set per document.
+A param with `"scope": "page"` is remembered per page instead: a search or a
+"show done" switch the reader sets on one page does not change another page,
+and each page comes back with its own value. Other params stay shared by every
+page. A shared link (`?params=`) carries the values of the page it shows.
+Navigation links that set a page-scoped param set it on the target page.
+
+Apps answer to the reader's keyboard profile (Settings → Appearance →
+Keyboard shortcuts in apps: Standard or Vim, the same on every device) and
+`?` lists the keys. An app adds its own with top-level `shortcuts`: a key, a
+label and one target (`run` an action, `slot` an item slot, `page`, or
+`param` with `value`). Publishing rejects unknown targets, duplicate or
+reserved keys, and standard keys without `"override": true`. The Rich skill's
+living apps reference has the full key table.
+
 Use `"layout":"board"` on a page for a full-width canvas below a single
 scrollable navigation row beside the toolbar. Put a `family_tree` or `map`
 first in `blocks`. Further blocks share a horizontally scrollable dock below
@@ -630,16 +648,19 @@ JSON nested deeper than 256 levels is rejected before validation.
 Composition hints flag a page with more than 64 blocks and a dashboard with
 more than 40 blocks and no pages.
 
-A viewer page evaluates within the 5-second worker deadline and returns at most
+A viewer page evaluates within the 10-second worker deadline and returns at most
 2 MB of evaluated data. Resolving the parameters, including the enum choices and
-bound defaults of every declared action, gets another 5 seconds and 2 MB; the
+bound defaults of every declared action, gets another 10 seconds and 2 MB; the
 first page a reader opens is evaluated in the same job, with both deadlines. Each
 distinct choice list counts once, however many actions bind it; a run evaluates
 only its own action. Resolved parameters are reused for 60 seconds, and the
 result of an options query for 5 minutes, for the same document revision, source
 revisions and the parameter values the query reads; a new source revision is
 evaluated at once. Exports, previews, document chat, saved defaults and authoring
-checks get 20 seconds and 2 MB per page. PDF rendering runs in a separate process with a 1.5 GiB
+checks get 20 seconds and 2 MB per page. A `data_sql` call that writes (`commit`
+or `save_as`) and runs on the controller gets 20 seconds too, because no page
+waits for it; one that only reads gets 10. Writes take turns and always leave a
+worker free for pages. PDF rendering runs in a separate process with a 1.5 GiB
 address-space ceiling, at most two at a time per controller and a 90-second
 deadline that covers diagram rendering and waiting for a slot. No diagram starts
 after the deadline, but a diagram already being drawn finishes first (each is
@@ -803,7 +824,11 @@ Filters that sit together form one compact bar that wraps only when it does not
 fit. A multiple enum is a dropdown with checkboxes (searchable above seven
 options) whose button reads the selection, such as "Původ: Etiopie +2", with a
 clear button. A single enum shows segmented buttons only for at most four short
-options (either block type); otherwise it is the same dropdown. Multiple enum
+options (either block type); otherwise it is the same dropdown. A `select` with
+`"variant": "title"` reads as the page's title and opens its choices, such as the day
+a summary is about; the filters beside it then stay open on a phone, and an `actions`
+block with only `copy_text` joins them. `"variant": "menu"` keeps a `select` a dropdown
+however few its choices are. Multiple enum
 action inputs use the dropdown too.
 Disappearing options remain selected and invalid; dependent blocks show no data.
 Filtering writes no revision. Owners can save current values as a new revision's
@@ -896,6 +921,13 @@ rows, things you compare get tables.
 - `"layout": "list"` shows to-do-like rows (needs attention, journal items, logs):
   a tone icon tile, a title and a detail line, and a trailing date or value.
 - `"layout": "table"` keeps the table, also where cards would be the default.
+- `"layout": "news"` shows story cards from the row fields `title`, `consequence`,
+  `url`, `outlet`, `topic`, `published_at` and the image column. Add `size_column`
+  (a declared column) to size each row by its value: `hero` (full width, large image,
+  big headline), `large` (standard card with image) or `compact` (a headline line
+  with a small thumbnail, or the outlet's initial when there is no image). Any other
+  value shows a standard card. Static HTML and PDF exports print the stories stacked
+  in row order.
 
 A table with an image column and no `layout` shows cards below 640 px of screen
 width (phones), so existing dashboards improve without a change; desktops keep
@@ -1152,6 +1184,10 @@ append to `/-` does not. Repeated runs by the same person on the same document
 usually reuse one step session and wait briefly for an earlier run, but a run can
 still overlap another, so keep writes CAS-checked with `supersedes`.
 
+An `action` block that holds only `run` shows just its button, and consecutive
+ones read as one set of options (give them a `group` to make them a choice). Add a
+`title`, text or other content to the block to get a card around the button.
+
 An `action` block shows its form inline. To keep an overview compact, use an
 `actions` panel instead: one button per action that opens the form in a dialog
 (bottom sheet on phones). The status badge stays next to the button and opens
@@ -1167,6 +1203,16 @@ the run. PDF and static exports list the actions without controls.
 `items` holds 1–12 declared actions; `label` (default: the action's label) and
 `icon` (`pencil`, `trash`, `play`, `check`, `plus`, `copy`, `archive`, `clock`) are optional.
 
+Add `copy_text` for a **Copy** button that puts plain text on the clipboard, for example a
+summary to paste into a chat. On a phone the button is **Share** and opens the system share
+sheet; without one it copies. The text is a string, a `bind`, or a `query` that returns one row
+with a `value` column, at most 20,000 characters; without text the button is disabled. `items`
+is optional next to it. Copying needs no permission to act and is not recorded.
+
+```json
+{"type": "actions", "copy_text": {"query": "SELECT string_agg(line, chr(10) ORDER BY n) AS value FROM lines"}}
+```
+
 A button that runs a whole action (an `action` card, an `actions` panel, a focus
 callout or an empty state) shows the outcome of its runs from the retained run
 records, so it survives a reload and shows the same in chat, the Library and on
@@ -1179,6 +1225,17 @@ When actions are alternatives of one decision, give them the same `group`
 **Chosen: <label>** and the other buttons of the group are dimmed and disabled.
 A failed run chooses nothing. Each reader sees their own choice; the owner sees
 the newest run of anyone. Without `group`, only each button's own state shows.
+
+Action buttons are Apple HIG system buttons, the same as in the rest of Cognis; the
+document controls only the label, the icon and the `group`. A bare `action` block is
+the document's primary button, a flat fill in the theme's accent (the brand jade in
+the default theme). Options of a `group`, buttons of an `actions` panel and row
+actions are gray: a translucent neutral fill with no border or shadow, and the chosen
+option is tinted with a check. An icon-only row action is plain. Name the button
+after its result and give it an `icon` only when the glyph adds something the label
+does not; there is no default icon. A run of an older revision of the document is
+history: a failure shows nothing, a success shows one quiet "Last done" line. Static
+exports and PDF show the same buttons flat. See the button rules in `ui/DESIGN.md`.
 
 ```json
 "actions": {
@@ -1199,6 +1256,20 @@ to its task, Inspector or chat; other callers see only their runs. Workflow runs
 use the separate `actions` lane and do not appear in ordinary task lists or the
 board. Retrying the same submission returns the original run. Rate-limited
 submissions report when to try again.
+
+When a run fails (not when the document's own check refuses it), its detail in
+the signed-in app offers **Ask ‹agent› to fix it** and **Discuss with ‹agent›**.
+Asking takes one tap: it leaves the comment "This doesn't work, please fix it."
+at the action's block and sends it, with the run reference, to the
+conversation that made or discussed the document (else the agent's main
+chat). Repeated taps reuse the same comment and conversation. The button then
+shows how far it got: "‹agent› is on it", "‹agent› replied" or "Waiting for
+you" when the agent asks back (you also get an inbox notification). The next
+successful run clears it. **Discuss** opens that conversation as a mini chat
+next to the button. Only the owner sends to the agent; anyone else who may
+comment leaves the comment, which shows "Awaiting owner review". Follow-up
+buttons and **Open conversation** on a sent comment also open their
+conversation as a mini chat instead of leaving the document.
 
 ### One-click actions in custom views
 
@@ -1407,6 +1478,34 @@ references beside the caller identity in the run audit. No separate file-sharing
 permission is added: public callers still require **Allow actions**. File-action
 controls are hidden from public readers when actions are not allowed.
 
+### Intake inputs
+
+`"request": {"type": "intake", "max_files": 10, "placeholder": "What needs doing?"}`
+takes what a person would put in a chat message: text (up to 8,000 characters),
+up to 20 http(s) links, up to `max_files` uploaded files (0 to 10, each up to
+`max_bytes`, default and maximum 200 MB; `accept` as for file inputs), up to three
+recordings from their Library, and a voice note. The form is the chat composer:
+a pasted link becomes a chip, the microphone transcribes the clip and adds its
+words to the text before submit, and a button picks Library recordings. An
+intake is required unless it declares `"required": false`; it can also be part
+of `require_any`. Agents cannot fill an intake through `document_action_run`.
+
+The workflow receives `{text?, links?, files?, recordings?, voice_text?}`.
+`files` holds the same references as a file input. The server checks that the
+caller may read every recording, then gives each one as
+`{recording_id, transcript_pending: false, transcript: {artifact_id, ...}}`,
+where `transcript` is a plain-text copy of its finished transcript made for this
+run. A recording whose transcript is not finished arrives as
+`{recording_id, transcript_pending: true}`. A recording or file the caller may
+not read refuses the whole run with 403.
+
+An installed Cognis web app on Android or desktop Chromium appears in the
+system share sheet. Shared text, links and files wait on the device, `/share`
+lists the person's apps whose entry document has an intake action (most
+recently opened first), and choosing one opens that action prefilled. Nothing
+is sent until the person submits it. iOS and iPadOS do not support web share
+targets, so Cognis does not appear in the share sheet there.
+
 Workflow inputs contain a list of `{artifact_id, filename, mime_type, size_bytes}`
 references, even for a single file. For example, use
 `{{ inputs.photo[0].artifact_id }}` with `artifact_read`. Content and metadata
@@ -1456,7 +1555,9 @@ required; `kind_column` with `kinds` (`{value: {label, icon?, hue?}}`),
 `due_column` (ISO date or datetime; overdue reads red, today amber), `source`
 (`{label_column, url_column?, kind_column?}`), `work_column` (attached work item
 IDs, shown as a count for now), `detail` (`{columns?, notes_column?,
-history_column?}`, the detail sheet) and `capture` (`{run, text_input,
+history_column?, notes?}`, the detail sheet; `notes` adds a list of private notes
+with a field that adds one, and only the document's owner and
+its project's members receive them) and `capture` (`{run, text_input,
 when_input?, kind_input?, placeholder?}`, quick capture that reads "zítra v 9" or
 "tomorrow at 9pm" in the document time zone) are optional. Every named column
 must be declared. An empty list with `capture` shows just the capture box unless
@@ -1480,6 +1581,16 @@ delegate, Enter for the detail, `n` new and `z` undo; the key hint shows once
 per page, under the focused list or else the first one. A slot whose inputs the
 row fills runs at once; otherwise, and always for `edit` and `ask`, the action's
 form opens prefilled. Static exports show a plain list.
+
+A list also declares where rows move, each as a declared action: `group.move`
+(to another group, such as a lane or state; the group's value goes to its
+`value_input`), `plan.days` (specific days besides today and this week),
+`delegate.targets` with `target_input` (people and agents to hand over to) and
+`receive` (rows moved in from another item list of the document). The reader
+moves a row by dragging it (on touch: long press, then move), with
+**Move to…** in the row's ⋯ menu or the detail, or with `m`; all three run the
+same action. The Cognis shortcuts ⌘K, ⌘⇧K, ⌘F, Ctrl+Tab and Ctrl+` cannot be declared
+as app `shortcuts`.
 
 An action's `optimistic` (`{"hide": true}` or `{"set": {column: value}}`)
 changes the row at once. `undo: {"run", "inputs_from": "result", "item_input"?}`
@@ -1825,6 +1936,19 @@ that agent, because a conversation belongs to one agent. The agent always sees t
 reader's current params. The default `system:document-chat` profile is hard: it
 offers only reading the document, running the chat's actions and, with
 `allow_revisions`, revising the document and changing its declared data sources.
+With each message the agent gets the start of the document and of its data, of the first page
+when it has `pages`, and what each action takes. It reads the rest with `document_read`:
+`page` evaluates one page only, `find` returns only the rows that contain the words.
+An app's document can declare a chat, but not `allow_revisions`: only the app changes it.
+When the document has an item list with work (`item.work`), its owner's chat can also have
+agents work on the rows: `document_work` starts a verb, lists the work with its state and result,
+writes to it, answers its question, retries and stops it, with the checks of the row's buttons.
+What it writes to the working agent is copied from the owner's message in that turn; anything else
+is refused, because the agent takes it as the owner's permission.
+When work this chat started ends, the chat gets one turn to tell the result; in that turn it can
+only read, so a result cannot start anything. Work started with a button, and work that runs as a
+task, does not report to the chat (`reports_back: false`), and the chat tells the owner so.
+Approvals stay with the owner, and no other reader's chat has this tool.
 There is no separate switch for data sources: a chat that may revise the document
 may also change the data it shows. Memory, other tools and tool search
 are not available. An action the agent runs goes through normal admission as

@@ -15,7 +15,10 @@ JOURNAL = Path("cognis/system_skills/journal")
 
 def test_static_brief() -> None:
     rows = {
-        "decision": {"facts": '{"EUR/CZK":{"value":24.5}}', "decision": "Odjet"},
+        "decision": {
+            "facts": '{"EUR/CZK":{"value":24.5},"VND/USD":{"value":0.000038432}}',
+            "decision": "Odjet",
+        },
         "day_agenda": {"start": "2026-12-15T12:15:00Z", "zone": "Europe/Prague", "title": "Oběd"},
         "news": {"title": "Svět", "outlet": "News & Co", "image_ref": None, "rank": 6},
     }
@@ -31,6 +34,7 @@ def test_static_brief() -> None:
         page = render_standalone_html(
             SimpleNamespace(format="rich", rich_payload=payload), render_target=target
         )
+        assert "VND/USD 0,00003843" in page
         assert "24,50" in page and "13:15" in page and "Rozhodnutí" in page
         assert "News &amp; Co" in page and "image_ref" not in page and "T12:15" not in page
 

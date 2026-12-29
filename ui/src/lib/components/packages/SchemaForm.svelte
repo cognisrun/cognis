@@ -1,6 +1,6 @@
 <script lang="ts">
   import { api } from '$lib/api/client';
-  import type { SchemaChoices } from '$lib/packages';
+  import { withField, type SchemaChoices } from '$lib/packages';
   import type { Agent, PackageConfigSchema } from '$lib/types/api';
   import SchemaField from './SchemaField.svelte';
 
@@ -56,7 +56,7 @@
 <div class="min-w-0 space-y-4" data-testid="schema-form">
   {#each Object.entries(schema.properties ?? {}) as [key, child] (key)}
     <SchemaField schema={child} name={key} path={key} value={value[key]} required={schema.required?.includes(key) ?? false}
-      {errors} choices={shown} {locked} onchange={(next) => onchange({ ...value, [key]: next })} />
+      {errors} choices={shown} {locked} agentId={value[child['x-cognis-profile-of'] ?? ''] as string | undefined} onchange={(next) => onchange(withField(schema, value, key, next))} />
   {/each}
   {#if noAgents}<p class="text-xs text-warning" role="status">None of your agents is assigned to this project yet. Add one in the project’s Agents tab, then come back.</p>{/if}
   {#if loadError}<p class="text-xs text-warning" role="alert">{loadError}</p>{/if}

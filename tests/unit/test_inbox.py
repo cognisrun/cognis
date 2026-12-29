@@ -262,6 +262,50 @@ async def test_transaction_rollback_pagination_and_push(tmp_path):
         payload = await push._event_payload(event)
         assert payload["kind"] == "inbox" and payload["url"] == "/notifications"
         assert "actions" not in payload
+        # Finished board work opens at its result; every other entry opens the inbox.
+        async with factory() as session:
+            work = stage_notification(
+                session,
+                user_email="recipient@example.com",
+                kind="work.done",
+                title="Explain finished",
+                body="Fix the build",
+                href="/d/dlv_board#agents",
+            )
+            await session.commit()
+        opened = await push._event_payload(
+            Event(
+                type=EventType.INBOX_CREATED,
+                data={"user_email": work.user_email, "notification_id": work.notification_id},
+            )
+        )
+        assert opened["url"] == "/d/dlv_board#agents"
+        # A failed document button opens at the button; a failed task still opens the inbox.
+        for href, url in (
+            ("/apps/pcfg_1?action=log", "/apps/pcfg_1?action=log"),
+            ("/d/dlv_doc?action=log", "/d/dlv_doc?action=log"),
+            ("/tasks/task_1", "/notifications"),
+        ):
+            async with factory() as session:
+                failed = stage_notification(
+                    session,
+                    user_email="recipient@example.com",
+                    kind="task.failed",
+                    title="Log a photo didn't go through",
+                    body="Garden",
+                    href=href,
+                )
+                await session.commit()
+            pushed = await push._event_payload(
+                Event(
+                    type=EventType.INBOX_CREATED,
+                    data={
+                        "user_email": failed.user_email,
+                        "notification_id": failed.notification_id,
+                    },
+                )
+            )
+            assert pushed["url"] == url
         await service.mark_read("recipient@example.com", [rows[0].notification_id])
         assert await push._event_payload(event) is None
     finally:

@@ -1,4 +1,4 @@
-cognis-autoconsent: 1.0.0
+cognis-autoconsent: 1.1.0
 fingerprint_audio:  1.0.0
 fingerprint_battery: 1.0.0
 fingerprint_viewport_jitter: 1.0.0

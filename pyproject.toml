@@ -4,10 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cognis-controller"
-version = "0.26.0"
+version = "0.27.0"
 description = "Decoupled control plane for AI agents"
 readme = "README.md"
-license = { text = "BUSL-1.1" }
+license = { text = "Apache-2.0" }
 requires-python = ">=3.12"
 authors = [
     { name = "Filip Pytloun", email = "filip@pytloun.cz" },
@@ -71,7 +71,7 @@ dependencies = [
     "psutil>=6.1.0",
     "youtube-transcript-api>=1.2.0",
     "pyotp>=2.9.0",
-    "cognis-common==0.26.0",
+    "cognis-common==0.27.0",
     "zstandard>=0.23",
     # Lifecycle rule regex conditions match with a per-call timeout.
     "regex>=2026.2.28",
@@ -173,6 +173,8 @@ ignore = [
 # Skill programs run in the Cognis program runtime: top-level await, and
 # `inputs` and `cognis` are provided by the runtime.
 "cognis/system_skills/**/*.py" = ["F704", "F821"]
+# Released Work board packages, kept as they shipped for the upgrade tests.
+"tests/fixtures/work_board_*/*.py" = ["F704", "F821"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["cognis"]
@@ -252,4 +254,4 @@ name = "Upgrade notes"
 showcontent = true
 
 [tool.cognis.changelog]
-next_version = "0.26.0"
+next_version = "0.27.0"

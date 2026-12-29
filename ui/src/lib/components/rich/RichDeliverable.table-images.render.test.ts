@@ -36,7 +36,7 @@ afterAll(() => {
   }
 });
 
-it('uses native disclosures with visible state and keeps signed deltas beside their value', async () => {
+it('uses native disclosures and keeps signed deltas beside their value', async () => {
   const { container } = render(RichDeliverable, { props: {
     surface: 'standalone',
     payload: { blocks: [
@@ -48,18 +48,7 @@ it('uses native disclosures with visible state and keeps signed deltas beside th
   const details = container.querySelector('details.rich-panel')!;
   expect(details).not.toHaveAttribute('open');
   expect(details.querySelector('summary')).toHaveTextContent('Sources');
-  expect(details.querySelector('.when-closed')).toHaveTextContent('Collapsed');
   expect(container.querySelector('.metric-reading')).toHaveTextContent(/2043.13\s*▲\s*\+28.89/);
-});
-
-it('names the disclosure state in the document language', async () => {
-  const { container } = render(RichDeliverable, { props: {
-    surface: 'standalone',
-    payload: { language: 'cs', blocks: [{ type: 'accordion', items: [{ title: 'Zdroje', content: 'Podrobnosti' }] }] },
-  } });
-  await screen.findByText('Zdroje');
-  expect(container.querySelector('.when-closed')).toHaveTextContent('Sbaleno');
-  expect(container.querySelector('.when-open')).toHaveTextContent('Rozbaleno');
 });
 
 const key = `media_${'a'.repeat(24)}`;

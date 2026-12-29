@@ -76,6 +76,30 @@ _PRESERVED_ACCOUNT_BOUND = AnthropicModelPolicy(
 )
 _POLICIES: tuple[tuple[str, AnthropicModelPolicy], ...] = (
     (
+        "opus-5-6",
+        AnthropicModelPolicy(
+            supports_disabled_thinking=False,
+            supports_manual_thinking=False,
+            supports_forced_tools=False,
+            binds_thinking_to_prefix=True,
+            binds_thinking_to_account=True,
+            supports_per_message_effort=True,
+            default_effort="medium",
+        ),
+    ),
+    (
+        "sonnet-5-6",
+        AnthropicModelPolicy(
+            supports_disabled_thinking=False,
+            supports_manual_thinking=False,
+            supports_forced_tools=False,
+            binds_thinking_to_prefix=True,
+            binds_thinking_to_account=True,
+            supports_per_message_effort=True,
+            default_effort="medium",
+        ),
+    ),
+    (
         "opus-5-5",
         AnthropicModelPolicy(
             supports_disabled_thinking=False,

@@ -280,6 +280,7 @@ class ValidationLockTests(unittest.TestCase):
             (checkout / "ui").mkdir()
             shutil.copy2(ROOT / "Makefile", checkout / "Makefile")
             shutil.copy2(SCRIPT, checkout / "scripts" / SCRIPT.name)
+            shutil.copy2(ROOT / "scripts/with_run_tmpdir.py", checkout / "scripts")
         fake_bin = self.path / "bin"
         fake_bin.mkdir()
         for tool in ("uv", "npm"):

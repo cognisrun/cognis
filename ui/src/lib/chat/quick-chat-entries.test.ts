@@ -155,9 +155,22 @@ describe('handoff → new conversation', () => {
     expect(handoffChat({ ...item, source_refs: [] }, source, null)).toBeNull();
   });
 
-  it('cannot change the agent', async () => {
+  it('can hand off to another agent, which starts from its own default profile', async () => {
     openQuickChat(handoffChat(item, source, null)!);
     await mountOpened();
-    expect(screen.getByTestId('quick-chat-agent')).toBeDisabled();
+    // happy-dom still dispatches clicks to a disabled button, so check what a browser would block.
+    expect(screen.getByTestId('quick-chat-agent')).toBeEnabled();
+    await fireEvent.click(screen.getByTestId('quick-chat-agent'));
+    const brook = screen.getByTestId('quick-chat-agent-picker').querySelector('[data-agent-id="brook"]');
+    await fireEvent.click(brook!);
+    await start();
+
+    expect(mocks.create).toHaveBeenCalledExactlyOnceWith(createdFor('brook', null, 'proj_home'));
+    expect(mocks.writeComposite).toHaveBeenCalledExactlyOnceWith('cognis-chat-draft:conv_new', {
+      input_revision: expect.any(String), text: 'Handoff summary', attachments: [], chat_mode: null,
+    });
+    expect(mocks.linkHandoff).toHaveBeenCalledExactlyOnceWith('conv_old', {
+      source_session_id: 'sess-new', source_event_seq: 7, recipient_conversation_id: 'conv_new',
+    });
   });
 });

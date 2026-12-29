@@ -36,7 +36,12 @@ from cognis.providers.llm.usage_capture import UsageCapture
 from cognis.providers.llm.usage_scope import current_usage_execution
 from cognis.store.coordination import DatabaseLeaseStore
 from cognis.store.models import Conversation, CoordinationLeaseRow, Session
-from cognis.store.queries import list_active_delegation_sessions, list_conversation_sessions
+from cognis.store.queries import (
+    create_artifact_record,
+    get_artifact_record,
+    list_active_delegation_sessions,
+    list_conversation_sessions,
+)
 from tests.unit.test_agent_hooks import factory  # noqa: F401
 from tests.unit.test_forked_child_requests import _ScriptedLLM, _source_turn_then_fork
 
@@ -145,9 +150,12 @@ def _service(setup: Any, factory: Any, event_bus: EventBus) -> SideThreadService
     return SideThreadService(
         session_factory=factory,
         session_manager=SessionManager(factory, SimpleNamespace(guardrails=streams), setup.cache),
-        providers=SimpleNamespace(guardrails=streams),
+        providers=SimpleNamespace(guardrails=streams, llm=setup.llm),
         session_cache=setup.cache,
         agent_loop=setup.loop,
+        artifact_store=SimpleNamespace(
+            async_get_public_url=AsyncMock(return_value="https://files.example.org/upload")
+        ),
         agent_registry=SimpleNamespace(get=AsyncMock(return_value=setup.agent)),
         lease_store=DatabaseLeaseStore(factory),
         event_bus=event_bus,
@@ -319,6 +327,30 @@ async def test_explain_runs_a_private_read_only_fork_and_continues(harness: _Har
     assert thread["thread_id"] not in {session.session_id for session in children}
 
 
+@pytest.mark.asyncio
+async def test_a_side_thread_waits_while_the_chat_renews_its_session(harness: _Harness) -> None:
+    from cognis.store.direct_turns import conversation_lease_key
+
+    leases = DatabaseLeaseStore(harness.factory)
+    renewal = await leases.acquire(
+        conversation_lease_key(CONVERSATION), "chat-renewal:controller-a:boot-a", ttl_seconds=60
+    )
+    assert renewal is not None
+
+    refused = await harness.request(
+        "POST", f"/api/v1/conversations/{CONVERSATION}/side-threads", json=_explain("Why?")
+    )
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "chat_renewing"
+
+    await leases.release(renewal)
+    created = await harness.request(
+        "POST", f"/api/v1/conversations/{CONVERSATION}/side-threads", json=_explain("Why?")
+    )
+    assert created.status_code == 202, created.text
+    await harness.settled(created.json()["thread_id"])
+
+
 def _serve_session_scopes(harness: _Harness) -> None:
     """Wire the Chat v2 session-scope routes to the harness's event streams."""
     reader = IntarisSessionEventStore(harness.streams)
@@ -479,6 +511,82 @@ async def test_follow_up_is_refused_while_running_and_after_rotation(harness: _H
     )
     assert stale.status_code == 409
     assert stale.json()["detail"]["code"] == "side_thread_stale"
+
+
+async def _upload(
+    harness: _Harness, artifact_id: str, *, owner: str = OWNER, **fields: Any
+) -> None:
+    """A composer upload that is not attached to any message yet."""
+    async with harness.factory() as db:
+        await create_artifact_record(
+            db,
+            artifact_id=artifact_id,
+            namespace="attachments",
+            object_id=artifact_id,
+            filename=f"{artifact_id}.txt",
+            owner_email=owner,
+            purpose="chat_input",
+            kind="file",
+            mime_type="text/plain",
+            size_bytes=12,
+            **{"status": "temporary", **fields},
+        )
+        await db.commit()
+
+
+def _attachment(artifact_id: str) -> dict[str, Any]:
+    return {
+        "artifact_id": artifact_id,
+        "kind": "file",
+        "mime_type": "text/plain",
+        "filename": f"{artifact_id}.txt",
+        "size_bytes": 12,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_carries_the_requesters_own_uploads(harness: _Harness) -> None:
+    created = await harness.request(
+        "POST", f"/api/v1/conversations/{CONVERSATION}/side-threads", json=_explain()
+    )
+    thread_id = created.json()["thread_id"]
+    await harness.settled(thread_id)
+    await _upload(harness, "att_mine")
+    await _upload(harness, "att_theirs", owner=OTHER)
+    # The reaper has already removed the expired upload.
+    await _upload(harness, "att_expired", status="deleted")
+
+    for refused in ("att_theirs", "att_expired", "att_missing"):
+        response = await harness.request(
+            "POST",
+            f"/api/v1/side-threads/{thread_id}/messages",
+            # A refused send leaves the requester's own upload untouched as well.
+            json={
+                "content": "And this?",
+                "attachments": [_attachment("att_mine"), _attachment(refused)],
+            },
+        )
+        assert response.status_code in (403, 404, 409), (refused, response.text)
+        async with harness.factory() as db:
+            untouched = await get_artifact_record(db, "att_mine")
+        assert untouched is not None and untouched.conversation_id is None
+    requests_before = len(harness.setup.llm.requests)
+
+    sent = await harness.request(
+        "POST",
+        f"/api/v1/side-threads/{thread_id}/messages",
+        json={"content": "And this file?", "attachments": [_attachment("att_mine")]},
+    )
+    assert sent.status_code == 202, sent.text
+    assert (await harness.settled(thread_id))["status"] == "completed"
+    assert len(harness.setup.llm.requests) == requests_before + 1
+    prompt = json.dumps(harness.setup.llm.requests[-1]["messages"])
+    assert "att_mine.txt" in prompt
+    assert "att_theirs" not in prompt
+    async with harness.factory() as db:
+        upload = await get_artifact_record(db, "att_mine")
+    assert upload is not None
+    assert upload.conversation_id == CONVERSATION
 
 
 @pytest.mark.asyncio
@@ -1189,13 +1297,37 @@ async def test_paging_back_over_the_hidden_prompt_ends_at_the_boundary() -> None
         session_id="s", before_seq=6, limit=1, direction="backward"
     )
     assert [event.seq for event in newest.events] == [5]
-    assert newest.has_more_before is True
+    # Only the hidden prompt lies before the one answer: no earlier history to offer.
+    assert newest.has_more_before is False
     # The next page holds only the hidden prompt: paging ends, it never claims
     # more history without events to continue from.
     older = await reader.read_session_events(
         session_id="s", before_seq=5, limit=1, direction="backward"
     )
     assert (older.events, older.has_more_before) == ([], False)
+
+
+@pytest.mark.asyncio
+async def test_paging_back_offers_earlier_answers_of_the_thread() -> None:
+    from cognis.api.chat_v2.side_thread_transcript import SideThreadTranscriptReader
+    from cognis.core.side_threads import TranscriptBoundary
+
+    stream = [
+        *_forked_stream(),
+        {"seq": 6, "type": "user_message", "data": {"role": "user", "content": "Follow-up"}},
+        {"seq": 7, "type": "assistant_message", "data": {"content": "Second answer"}},
+    ]
+    reader = SideThreadTranscriptReader(_stream_store(stream), TranscriptBoundary(3, "turn-1"))
+
+    newest = await reader.read_session_events(
+        session_id="s", before_seq=8, limit=2, direction="backward"
+    )
+    assert [event.seq for event in newest.events] == [6, 7]
+    assert newest.has_more_before is True
+    older = await reader.read_session_events(
+        session_id="s", before_seq=6, limit=2, direction="backward"
+    )
+    assert ([event.seq for event in older.events], older.has_more_before) == ([5], False)
 
 
 @pytest.mark.asyncio

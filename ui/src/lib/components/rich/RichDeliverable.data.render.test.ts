@@ -215,7 +215,7 @@ describe('RichDeliverable data/dashboard rendering', () => {
     const provenance = screen.getByTestId('rich-chart-provenance');
     expect(provenance.parentElement).toBe(disclosure);
     expect(disclosure.lastElementChild).toBe(provenance);
-    expect(screen.getByRole('link', { name: 'Účetnictví' })).toHaveAttribute('href', 'https://example.test/ledger');
+    expect(screen.getByRole('link', { name: /^Účetnictví/ })).toHaveAttribute('href', 'https://example.test/ledger');
     expect(provenance.textContent).toContain('Aktualizováno: 2026-11-26');
     const legend = screen.getByRole('group', { name: 'Chart series' });
     expect(legend.querySelector('[data-chart-category="Stavba"]')?.textContent).toContain('750.000\u00a0Kč · 75\u00a0%');

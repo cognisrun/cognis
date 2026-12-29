@@ -20,6 +20,7 @@ import asyncio
 import hashlib
 import ipaddress
 import logging
+import time
 import uuid
 import weakref
 from contextlib import asynccontextmanager, suppress
@@ -28,7 +29,22 @@ from typing import Any
 from urllib.parse import parse_qsl, urlparse
 
 from cognis.models.tool import ToolResult
+from cognis.tools.executor.browser.captcha import (
+    CAPTCHA_SOLVER_OPTION,
+    CaptchaInfo,
+    CaptchaSolverCallable,
+    captcha_is_main_content,
+    detect_captcha,
+    solve_captcha,
+)
+from cognis.tools.executor.browser.challenge import (
+    RESOLVE_CHALLENGE_SECONDS,
+    ChallengeOutcome,
+    resolve_challenge,
+)
+from cognis.tools.executor.browser.human_timing import HumanTiming
 from cognis.tools.executor.browser.manager import BrowserManager, BrowserSessionOwner
+from cognis.tools.executor.web.extraction_process import ExtractionProcessUnavailable
 from cognis.tools.executor.web.headers import (
     clamp_timeout,
     sanitise_url,
@@ -40,6 +56,13 @@ logger = logging.getLogger(__name__)
 _MAX_RENDERED_HTML_CHARS = 64 * 1024 * 1024
 # Statuses anti-bot providers use for challenge or block pages.
 _CHALLENGE_STATUSES = frozenset({401, 403, 429})
+# A challenge status without a challenge page may be a silent check that
+# replaces the document, or the site's final answer; wait for it briefly only.
+_STATUS_ONLY_CHALLENGE_SECONDS = 10.0
+# Fetch time kept for rendering and extraction after a challenge wait.
+_EXTRACTION_RESERVE_SECONDS = 5.0
+# After a solved captcha, how long the gate may take to submit and load the page.
+_CAPTCHA_PASSAGE_SECONDS = 5.0
 
 
 @dataclass
@@ -111,8 +134,11 @@ class BrowserFetchBackend:
         wait_until: str = "domcontentloaded",
         network_idle_after_dom_seconds: float = 3.0,
         headed: bool = False,
+        timing: HumanTiming | None = None,
     ) -> None:
         self._manager = manager
+        # None keeps the challenge pause tied to the input humanizer.
+        self._timing = timing
         self._wait_timeout_seconds = wait_timeout_seconds
         self._session_idle_seconds = session_idle_seconds
         self._navigation_timeout_seconds = navigation_timeout_seconds
@@ -129,6 +155,10 @@ class BrowserFetchBackend:
         return self._headed
 
     @property
+    def timing(self) -> HumanTiming | None:
+        return self._timing
+
+    @property
     def mode(self) -> str:
         return "headed" if self._headed else "headless"
 
@@ -141,6 +171,9 @@ class BrowserFetchBackend:
         options: dict[str, Any] | None = None,
     ) -> ToolResult:
         options = options or {}
+        solver = options.get(CAPTCHA_SOLVER_OPTION)
+        # The extraction process receives the options; the solve callable stays here.
+        options = {key: value for key, value in options.items() if key != CAPTCHA_SOLVER_OPTION}
         timeout = clamp_timeout(timeout)
         try:
             url = sanitise_url(url)
@@ -149,7 +182,7 @@ class BrowserFetchBackend:
 
         profile_id, owner = self._persistent_profile(url, options)
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(timeout) as scope:
                 async with _acquire_profile_lock(self._manager, profile_id):
                     return await self._fetch_in_profile(
                         url,
@@ -158,6 +191,8 @@ class BrowserFetchBackend:
                         options=options,
                         profile_id=profile_id,
                         owner=owner,
+                        deadline=scope.when(),
+                        solver=solver if callable(solver) else None,
                     )
         except TimeoutError:
             return ToolResult(
@@ -198,6 +233,8 @@ class BrowserFetchBackend:
         options: dict[str, Any],
         profile_id: str,
         owner: BrowserSessionOwner,
+        deadline: float | None,
+        solver: CaptchaSolverCallable | None = None,
     ) -> ToolResult:
         session_id = f"web-fetch-{uuid.uuid4().hex[:12]}"
         try:
@@ -289,29 +326,79 @@ class BrowserFetchBackend:
                     recovered_inline_consent = await self._recover_inline_consent(session.page)
                 if recovered_consent_redirect:
                     await self._wait_for_browser_unblock(session.page, requested_url=url)
-                challenge_attempted, challenge_resolved = await self._resolve_browser_challenge(
-                    session,
-                    requested_url=url,
-                )
-                navigation_error = (
+                # A captcha never clears on its own, so waiting for it is pointless.
+                captcha = await detect_captcha(session)
+                challenge = (
                     None
-                    if challenge_resolved
-                    else self._navigation_http_error(
+                    if captcha is not None
+                    else await self._resolve_browser_challenge(
                         session,
                         requested_url=url,
-                        challenge_attempted=challenge_attempted,
+                        budget_seconds=self._challenge_budget(deadline),
                     )
                 )
+                challenge_attempted = challenge is not None
+                challenge_resolved = challenge is not None and challenge.passed
+                challenge_metadata: dict[str, Any] = {
+                    "browser_profile_persistent": True,
+                    "browser_profile_id": profile_id,
+                    "browser_challenge_attempted": challenge_attempted,
+                    "browser_challenge_resolved": challenge_resolved,
+                }
+                if challenge is not None:
+                    challenge_metadata["browser_challenge_state"] = challenge.state
+                    challenge_metadata["browser_challenge_clicked"] = challenge.clicked
+                if challenge is not None and not challenge.passed:
+                    captcha = await detect_captcha(session)
+                    if captcha is None and await self._shows_challenge_page(
+                        session, requested_url=url
+                    ):
+                        # Challenge pages come with 403; report the check that
+                        # did not clear, not the status of the page it left.
+                        return self._challenge_error(challenge, url, challenge_metadata)
+                navigation_error = self._navigation_http_error(
+                    session,
+                    requested_url=url,
+                    challenge_attempted=challenge_attempted,
+                )
                 if navigation_error is not None:
-                    navigation_error.metadata = {
-                        **(navigation_error.metadata or {}),
-                        "browser_profile_persistent": True,
-                        "browser_profile_id": profile_id,
-                        "browser_challenge_attempted": challenge_attempted,
-                        "browser_challenge_resolved": challenge_resolved,
-                    }
-                    return navigation_error
+                    if captcha is None:
+                        navigation_error.metadata = {
+                            **(navigation_error.metadata or {}),
+                            **challenge_metadata,
+                        }
+                        return navigation_error
+                    # Only a block status makes the captcha the gate; one on
+                    # another error page (a feedback form on a 404) is not solved.
+                    if getattr(session, "navigation_status", None) not in _CHALLENGE_STATUSES:
+                        return self._captcha_error(captcha, url, challenge_metadata)
+                    blocked = await self._solve_blocking_captcha(
+                        session,
+                        captcha,
+                        url=url,
+                        solver=solver,
+                        deadline=deadline,
+                        metadata=challenge_metadata,
+                    )
+                    if blocked is not None:
+                        return blocked
+                    captcha = None
+                elif challenge is not None and not challenge.passed and captcha is None:
+                    return self._challenge_error(challenge, url, challenge_metadata)
                 await self._wait_for_rendered_body(session.page)
+                if captcha is None and "browser_captcha" not in challenge_metadata:
+                    captcha = await detect_captcha(session)
+                if captcha is not None and await captcha_is_main_content(session.page):
+                    blocked = await self._solve_blocking_captcha(
+                        session,
+                        captcha,
+                        url=url,
+                        solver=solver,
+                        deadline=deadline,
+                        metadata=challenge_metadata,
+                    )
+                    if blocked is not None:
+                        return blocked
                 final_url = str(getattr(session.page, "url", "") or url)
                 content, metadata = await self._extract(
                     session,
@@ -329,10 +416,7 @@ class BrowserFetchBackend:
                     extracted = metadata.get("extracted_document")
                     if isinstance(extracted, dict):
                         extracted["browser_inline_consent_recovered"] = True
-                metadata["browser_profile_persistent"] = True
-                metadata["browser_profile_id"] = profile_id
-                metadata["browser_challenge_attempted"] = challenge_attempted
-                metadata["browser_challenge_resolved"] = challenge_resolved
+                metadata.update(challenge_metadata)
                 extracted = metadata.get("extracted_document")
                 block_signal = (
                     extracted.get("browser_block_signal") if isinstance(extracted, dict) else None
@@ -351,6 +435,15 @@ class BrowserFetchBackend:
                             **metadata,
                         },
                     )
+            except ExtractionProcessUnavailable as exc:
+                logger.warning(
+                    "web: browser fetch extraction process unavailable (%s, mode=%s)",
+                    exc.reason,
+                    self.mode,
+                )
+                result = exc.tool_result()
+                result.metadata = {**(result.metadata or {}), "browser_fetch_mode": self.mode}
+                return result
             except Exception as exc:
                 logger.warning(
                     "web: browser fetch extraction failed (%s, mode=%s)",
@@ -509,43 +602,203 @@ class BrowserFetchBackend:
         session: Any,
         *,
         requested_url: str,
-    ) -> tuple[bool, bool]:
-        signal = await self._page_block_signal(session.page, requested_url=requested_url)
-        navigation_status = getattr(session, "navigation_status", None)
-        challenge_status = navigation_status in _CHALLENGE_STATUSES
-        if signal != "interstitial" and not challenge_status:
-            return False, False
-        if await self._wait_for_browser_unblock(
-            session.page,
-            requested_url=requested_url,
-            session=session,
-            require_success_status=challenge_status,
-        ):
-            return True, True
-        try:
-            response = await session.page.goto(
-                requested_url,
-                timeout=int(self._navigation_timeout_seconds * 1000),
-                wait_until=self._wait_until,
+        budget_seconds: float = RESOLVE_CHALLENGE_SECONDS,
+    ) -> ChallengeOutcome | None:
+        """Wait out a challenge shown instead of the page; ``None`` when there is none."""
+        challenge_status = getattr(session, "navigation_status", None) in _CHALLENGE_STATUSES
+        page_challenge = await self._shows_challenge_page(session, requested_url=requested_url)
+        if not page_challenge and not challenge_status:
+            return None
+
+        async def still_challenged() -> bool:
+            current = await self._page_block_signal(session.page, requested_url=requested_url)
+            return (
+                current == "interstitial"
+                or getattr(session, "navigation_status", None) in _CHALLENGE_STATUSES
             )
-            if response is not None:
-                self._manager.record_navigation_response(
-                    session,
-                    response,
-                    requested_url=requested_url,
-                )
-            elif challenge_status:
-                session.navigation_status = navigation_status
-        except Exception:
-            return True, False
-        return (
-            True,
-            await self._wait_for_browser_unblock(
-                session.page,
-                requested_url=requested_url,
-                session=session,
-                require_success_status=challenge_status,
+
+        budget = (
+            budget_seconds
+            if page_challenge
+            else min(budget_seconds, _STATUS_ONLY_CHALLENGE_SECONDS)
+        )
+        return await resolve_challenge(
+            session,
+            intensity=self._input_intensity(session),
+            timeout_seconds=budget,
+            interstitial=still_challenged,
+            timing=self._timing,
+        )
+
+    async def _shows_challenge_page(self, session: Any, *, requested_url: str) -> bool:
+        """Whether the page shown is an anti-bot challenge rather than the site's page."""
+        if getattr(session, "document_challenge", False):
+            return True
+        signal = await self._page_block_signal(session.page, requested_url=requested_url)
+        return signal == "interstitial"
+
+    def _input_intensity(self, session: Any) -> str:
+        settings = getattr(session, "browser_settings", None)
+        humanize = (
+            settings.humanize_input
+            if settings is not None
+            else getattr(self._manager, "humanize_input", False)
+        )
+        return str(getattr(self._manager, "humanize_intensity", "off")) if humanize else "off"
+
+    @staticmethod
+    def _challenge_budget(deadline: float | None) -> float:
+        if deadline is None:
+            return RESOLVE_CHALLENGE_SECONDS
+        remaining = deadline - asyncio.get_running_loop().time() - _EXTRACTION_RESERVE_SECONDS
+        return max(0.0, min(RESOLVE_CHALLENGE_SECONDS, remaining))
+
+    def _challenge_error(
+        self, challenge: ChallengeOutcome, url: str, metadata: dict[str, Any]
+    ) -> ToolResult:
+        clicked = " after its checkbox was clicked" if challenge.clicked else ""
+        return ToolResult(
+            output=(
+                f"The site's security check did not clear{clicked} within "
+                f"{challenge.waited_seconds:g} seconds for {url} ({self.mode}). "
+                "Try again later, or open the page with browser_open."
             ),
+            is_error=True,
+            metadata={
+                **metadata,
+                "browser_fetch": True,
+                "browser_fetch_mode": self.mode,
+                "browser_block_signal": "challenge",
+                "browser_failure_category": "challenge_unresolved",
+            },
+        )
+
+    async def _solve_blocking_captcha(
+        self,
+        session: Any,
+        captcha: CaptchaInfo,
+        *,
+        url: str,
+        solver: CaptchaSolverCallable | None,
+        deadline: float | None,
+        metadata: dict[str, Any],
+    ) -> ToolResult | None:
+        """Solve a captcha that blocks the page.
+
+        Returns ``None`` once the page it protected is shown, otherwise the
+        error to return. A solve counts only when the gate then lets the page
+        through: the captcha is no longer the page's content and the page is
+        not an HTTP error. When the gate answers the solve with a block status,
+        the page is loaded once more before that is judged; another error (the
+        protected page is gone) stands as it is. The solve ends early enough to
+        leave the fetch time to load and extract the page. ``metadata``
+        receives the outcome as ``browser_captcha``.
+        """
+        remaining = (
+            RESOLVE_CHALLENGE_SECONDS
+            if deadline is None
+            else deadline - asyncio.get_running_loop().time()
+        )
+        budget = max(0.0, remaining - _EXTRACTION_RESERVE_SECONDS - _CAPTCHA_PASSAGE_SECONDS)
+        page_url = str(getattr(session.page, "url", "") or "")
+        outcome = await solve_captcha(
+            session,
+            solver=solver,
+            deadline=time.monotonic() + budget,
+            intensity=self._input_intensity(session),
+            info=captcha,
+        )
+        metadata["browser_captcha"] = outcome.as_dict()
+        if not outcome.solved:
+            return self._captcha_error(captcha, url, metadata)
+        await self._await_captcha_passage(session, page_url)
+        if getattr(session, "navigation_status", None) in _CHALLENGE_STATUSES:
+            # Some gates (Reddit) answer the solved form with a block page while
+            # granting clearance: the next load of the page is served. Load it
+            # once, within the time the fetch has before extraction.
+            loop = asyncio.get_running_loop()
+            reload_end = loop.time() + self._navigation_timeout_seconds
+            if deadline is not None:
+                reload_end = min(reload_end, deadline - _EXTRACTION_RESERVE_SECONDS)
+            if reload_end > loop.time():
+                try:
+                    await session.page.goto(
+                        url,
+                        # Playwright reads a zero timeout as no limit.
+                        timeout=max(1, int((reload_end - loop.time()) * 1000)),
+                        wait_until=self._wait_until,
+                    )
+                except Exception as exc:
+                    # The block page stays shown; the status check below reports it.
+                    logger.info(
+                        "web: browser fetch reload after a solved captcha failed (%s, mode=%s)",
+                        type(exc).__name__,
+                        self.mode,
+                    )
+                else:
+                    idle_seconds = min(
+                        self._network_idle_after_dom_seconds, reload_end - loop.time()
+                    )
+                    if idle_seconds > 0 and self._wait_until != "networkidle":
+                        with suppress(Exception):
+                            # The page may come through a self-submitting check.
+                            await session.page.wait_for_load_state(
+                                "networkidle", timeout=max(1, int(idle_seconds * 1000))
+                            )
+        still = await detect_captcha(session)
+        if still is not None and await captcha_is_main_content(session.page):
+            metadata["browser_captcha"] = {
+                **outcome.as_dict(),
+                "state": "unsolved",
+                "failure": "still_challenged",
+            }
+            return self._captcha_error(still, url, metadata)
+        navigation_error = self._navigation_http_error(
+            session, requested_url=url, challenge_attempted=True
+        )
+        if navigation_error is not None:
+            navigation_error.metadata = {**(navigation_error.metadata or {}), **metadata}
+            return navigation_error
+        return None
+
+    async def _await_captcha_passage(self, session: Any, page_url: str) -> None:
+        """Give a solved captcha gate time to submit and load the page it protects.
+
+        The whole wait, including the load of the next page, fits in
+        ``_CAPTCHA_PASSAGE_SECONDS``.
+        """
+        loop = asyncio.get_running_loop()
+        end = loop.time() + _CAPTCHA_PASSAGE_SECONDS
+        while loop.time() < end:
+            if str(getattr(session.page, "url", "") or "") != page_url:
+                break
+            if await detect_captcha(session) is None:
+                break
+            await asyncio.sleep(0.25)
+        remaining = end - loop.time()
+        if remaining > 0:
+            with suppress(Exception):
+                # A gate that navigates may still be loading the protected page.
+                await session.page.wait_for_load_state("domcontentloaded", timeout=remaining * 1000)
+
+    def _captcha_error(
+        self, captcha: CaptchaInfo, url: str, metadata: dict[str, Any]
+    ) -> ToolResult:
+        return ToolResult(
+            output=(
+                f"The site requires a human-verification captcha ({captcha.provider}) "
+                f"before it shows {url}; the browser fetch could not solve it ({self.mode}). "
+                "Use another source, or try again later."
+            ),
+            is_error=True,
+            metadata={
+                **metadata,
+                "browser_fetch": True,
+                "browser_fetch_mode": self.mode,
+                "browser_block_signal": f"captcha:{captcha.provider}",
+                "browser_failure_category": "captcha_required",
+                "browser_captcha_frame_index": captcha.frame_index,
+            },
         )
 
     async def _wait_for_browser_unblock(
@@ -553,30 +806,14 @@ class BrowserFetchBackend:
         page: Any,
         *,
         requested_url: str,
-        session: Any | None = None,
-        require_success_status: bool = False,
         timeout_seconds: float = 10.0,
     ) -> bool:
         deadline = asyncio.get_running_loop().time() + timeout_seconds
         while asyncio.get_running_loop().time() < deadline:
-            signal = await self._page_block_signal(page, requested_url=requested_url)
-            status = getattr(session, "navigation_status", None) if session is not None else None
-            status_ready = (
-                isinstance(status, int) and status < 400
-                if require_success_status
-                else status not in {401, 403, 429}
-            )
-            if not signal and status_ready:
+            if not await self._page_block_signal(page, requested_url=requested_url):
                 return True
             await asyncio.sleep(0.5)
-        signal = await self._page_block_signal(page, requested_url=requested_url)
-        status = getattr(session, "navigation_status", None) if session is not None else None
-        status_ready = (
-            isinstance(status, int) and status < 400
-            if require_success_status
-            else status not in {401, 403, 429}
-        )
-        return not signal and status_ready
+        return not await self._page_block_signal(page, requested_url=requested_url)
 
     async def _page_block_signal(self, page: Any, *, requested_url: str) -> str | None:
         try:

@@ -11,25 +11,62 @@ markers after a week. This is not a second tool audit store.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import hashlib
 import json
 import logging
 import os
 import sqlite3
+import tempfile
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from cognis.models.executor_resources import ReceiptJournalSnapshot
 
 logger = logging.getLogger(__name__)
 _RESULT_TTL_SECONDS = 24 * 3600
 _MARKER_TTL_SECONDS = 7 * 24 * 3600
 _SWEEP_INTERVAL_SECONDS = 3600.0
 MAX_STORED_RESULT_BYTES = 16 * 1024 * 1024
-# The previous journal, which stored every result until acknowledged.
+# The 0.19 to 0.22.2 journal, which stored every result until acknowledged.
 _LEGACY_JOURNAL_NAME = "calls.sqlite3"
+# SQLite finds a database's rollback journal and WAL files by these names. The
+# database comes first: SQLite discards a journal or WAL file it finds next to an
+# empty database, but a database moved without its journal can be inconsistent.
+_SQLITE_FILE_SUFFIXES = ("", "-journal", "-wal", "-shm")
+# Errors that mean the file itself is damaged, not busy, full or unreadable.
+_DAMAGED_FILE_ERRORS = frozenset({sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB})
+# A journal damaged again soon after being replaced points at the disk, so each
+# further replacement waits twice as long.
+_SET_ASIDE_BACKOFF_SECONDS = 3600.0
+_SET_ASIDE_MAX_BACKOFF_SECONDS = 24 * 3600.0
+# Admissions remembered across a journal replacement, as many as the runner's
+# ledger of accepted calls.
+_MAX_REMEMBERED_ADMISSIONS = 8192
+
+
+def receipt_journal_path(data_dir: Path, controller_url: str | None, executor_id: str) -> Path:
+    """Return the journal of one executor identity on one controller."""
+    namespace = hashlib.sha256(f"{controller_url}\0{executor_id}".encode()).hexdigest()
+    return data_dir / "receipts" / namespace / "dead_letters.sqlite3"
+
+
+def journal_damage(path: Path) -> str | None:
+    """Check an existing journal without writing to it; return why it is damaged."""
+    try:
+        with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+            verdict = db.execute("PRAGMA integrity_check(1)").fetchone()[0]
+    except sqlite3.Error as exc:
+        if (exc.sqlite_errorcode or 0) & 0xFF in _DAMAGED_FILE_ERRORS:
+            return str(exc.sqlite_errorname).lower()
+        raise
+    return None if verdict == "ok" else "integrity_check_failed"
 
 
 class CallJournal:
@@ -48,11 +85,142 @@ class CallJournal:
         self._sweep_due = 0.0
         # The process accepting calls; its unacknowledged markers never expire.
         self._instance_id = ""
+        # Whether the last admission could use the journal, and when and why
+        # this process last replaced it.
+        self._available: bool | None = None
+        self._set_aside: tuple[float, str] | None = None
+        # Journal thread only: why the journal in place is known to be damaged.
+        self._damaged: str | None = None
+        self._set_aside_not_before = 0.0
+        self._set_aside_backoff = _SET_ASIDE_BACKOFF_SECONDS
+        self._evidence_lost = False
+        # Journal thread only: how many journals this process replaced, and
+        # which of them recent admissions went into.
+        self._generation = 0
+        self._admitted: OrderedDict[str, int] = OrderedDict()
 
     @classmethod
     def from_environment(cls, path: Path) -> CallJournal:
         """Build the journal at its default size cap."""
         return cls(path)
+
+    async def start(self) -> None:
+        """Set aside the previous and any damaged journal before calls arrive.
+
+        A journal holds acceptance markers and undelivered results only. The
+        controller trusts "never ran" only from the process that accepted a
+        call, so a replaced journal drops results on purpose and never turns a
+        call into one that did not run.
+        """
+        await asyncio.get_running_loop().run_in_executor(self._executor, self._start)
+
+    def _start(self) -> None:
+        legacy = self.path.with_name(_LEGACY_JOURNAL_NAME)
+        if legacy != self.path:
+            self._move_aside(legacy, "legacy_journal")
+        if self.path.is_file() and not self.path.is_symlink():
+            try:
+                damage = journal_damage(self.path)
+            except sqlite3.Error:
+                # Not damage, such as a permission error: opening it reports that.
+                damage = None
+            if damage is not None:
+                self._replace_damaged_journal(damage)
+        try:
+            # Opening the journal also runs its first sweep.
+            self._call(lambda _db: None)
+        except (OSError, sqlite3.Error) as exc:
+            # Each admission is refused, and retries, until the journal opens.
+            self._available = False
+            logger.warning(
+                "Executor receipt journal unavailable error_type=%s storage_error_code=%s",
+                type(exc).__name__,
+                getattr(exc, "sqlite_errorcode", None) or getattr(exc, "errno", None),
+            )
+            return
+        self._available = True
+
+    @property
+    def evidence_lost(self) -> bool:
+        """Whether this process replaced its journal after admitting calls.
+
+        The new journal lacks those calls, so not finding a call no longer
+        shows that it never reached this process.
+        """
+        return self._evidence_lost
+
+    def status(self) -> ReceiptJournalSnapshot | None:
+        """Report journal health without content, or nothing before its first use."""
+        if self._available is None:
+            return None
+        set_aside_at, set_aside_reason = self._set_aside or (None, None)
+        return ReceiptJournalSnapshot(
+            state="ok" if self._available else "unavailable",
+            set_aside_at=(
+                datetime.fromtimestamp(set_aside_at, UTC) if set_aside_at is not None else None
+            ),
+            set_aside_reason=set_aside_reason,
+        )
+
+    def _replace_damaged_journal(self, reason: str) -> None:
+        # Until it is set aside, the damaged journal is never opened again.
+        self._damaged = reason
+        self._available = False
+        now = time.monotonic()
+        if now < self._set_aside_not_before:
+            return
+        self._set_aside_not_before = now + self._set_aside_backoff
+        self._set_aside_backoff = min(self._set_aside_backoff * 2, _SET_ASIDE_MAX_BACKOFF_SECONDS)
+        if not self._move_aside(self.path, reason):
+            return
+        self._damaged = None
+        self._set_aside = (time.time(), reason)
+        self._generation += 1
+        if self._instance_id:
+            self._evidence_lost = True
+
+    @staticmethod
+    def _move_aside(path: Path, reason: str) -> bool:
+        """Move a journal and its SQLite files unread into a new private directory.
+
+        Return whether nothing is left at the path.
+        """
+        files = [path.with_name(path.name + suffix) for suffix in _SQLITE_FILE_SUFFIXES]
+        present = [file for file in files if os.path.lexists(file)]
+        if not present:
+            return True
+        stamp = datetime.fromtimestamp(time.time(), UTC).strftime("%Y%m%dT%H%M%SZ")
+        retired: Path | None = None
+        try:
+            size = sum(file.lstat().st_size for file in present)
+            # Nothing is overwritten, and the files keep the names SQLite pairs them by.
+            retired = Path(
+                tempfile.mkdtemp(prefix=f"{path.stem}-retired-{stamp}-", dir=path.parent)
+            )
+            for file in present:
+                os.rename(file, retired / file.name)
+        except OSError as exc:
+            if retired is not None:
+                # Only an empty directory goes; a partly moved set stays together.
+                with contextlib.suppress(OSError):
+                    retired.rmdir()
+            logger.warning(
+                "Executor could not set aside a receipt journal path=%s reason=%s "
+                "error_type=%s errno=%s",
+                path,
+                reason,
+                type(exc).__name__,
+                exc.errno,
+            )
+            return False
+        logger.warning(
+            "Executor set aside a receipt journal path=%s bytes=%d reason=%s; "
+            "its acceptance markers and undelivered results were dropped",
+            retired,
+            size,
+            reason,
+        )
+        return True
 
     async def _run[T](self, operation: Callable[..., T], *args: Any) -> T:
         if time.monotonic() >= self._sweep_due:
@@ -64,14 +232,26 @@ class CallJournal:
         )
 
     def _call[T](self, operation: Callable[..., T], *args: Any) -> T:
+        if self._damaged is not None:
+            self._replace_damaged_journal(self._damaged)
+            if self._damaged is not None:
+                raise sqlite3.DatabaseError(
+                    "Executor receipt journal is damaged and still in place"
+                )
         try:
             return operation(self._connection(), *args)
-        except sqlite3.Error:
-            # A broken connection is reopened by the next operation.
-            if self._db is not None:
-                self._db.close()
-                self._db = None
+        except sqlite3.Error as exc:
+            # A broken connection is reopened by the next operation, on a new
+            # journal if this one is damaged. This operation still fails.
+            self._close()
+            if (exc.sqlite_errorcode or 0) & 0xFF in _DAMAGED_FILE_ERRORS:
+                self._replace_damaged_journal(exc.sqlite_errorname.lower())
             raise
+
+    def _close(self) -> None:
+        if self._db is not None:
+            self._db.close()
+            self._db = None
 
     def _connection(self) -> sqlite3.Connection:
         if self._db is not None:
@@ -91,124 +271,25 @@ class CallJournal:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=NORMAL")
             with db:
+                # Journals from 0.22.3 to 0.26 also have an unused legacy_imported
+                # column (default 0) and legacy_receipts_imported table.
                 db.execute(
                     "CREATE TABLE IF NOT EXISTS calls (call_id TEXT PRIMARY KEY, "
                     "digest TEXT NOT NULL, instance_id TEXT NOT NULL, scope TEXT NOT NULL, "
                     "created_at REAL NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0, "
-                    "result TEXT, stored_at REAL, legacy_imported INTEGER NOT NULL DEFAULT 0)"
-                )
-                db.execute("BEGIN IMMEDIATE")
-                if "legacy_imported" not in {
-                    row["name"] for row in db.execute("PRAGMA table_info(calls)")
-                }:
-                    db.execute(
-                        "ALTER TABLE calls ADD COLUMN legacy_imported INTEGER NOT NULL DEFAULT 0"
-                    )
-                db.execute(
-                    "CREATE TABLE IF NOT EXISTS legacy_receipts_imported ("
-                    "id TEXT PRIMARY KEY, digest TEXT NOT NULL)"
+                    "result TEXT, stored_at REAL)"
                 )
                 db.execute("CREATE INDEX IF NOT EXISTS calls_created ON calls(created_at)")
                 db.execute(
                     "CREATE INDEX IF NOT EXISTS calls_stored ON calls(stored_at) "
                     "WHERE stored_at IS NOT NULL"
                 )
-            self._import_legacy_receipts(db)
             self._sweep(db, self._instance_id)
         except BaseException:
             db.close()
             raise
         self._db = db
         return db
-
-    def _import_legacy_receipts(self, db: sqlite3.Connection) -> None:
-        """Migrate the 0.22.2 journal without losing evidence needed for settlement."""
-        legacy = self.path.with_name(_LEGACY_JOURNAL_NAME)
-        if legacy == self.path:
-            return
-        if legacy.is_symlink():
-            raise OSError("Legacy executor receipt journal must not be a symlink")
-        if not legacy.exists():
-            return
-        # A committed marker makes a retry after interrupted file cleanup safe.
-        db.execute("PRAGMA synchronous=FULL")
-        try:
-            db.execute("ATTACH DATABASE ? AS legacy", (str(legacy),))
-            try:
-                with db:
-                    db.execute("BEGIN IMMEDIATE")
-                    if db.execute("PRAGMA legacy.integrity_check(1)").fetchone()[0] != "ok":
-                        raise sqlite3.DatabaseError(
-                            "Legacy executor journal failed integrity check"
-                        )
-                    # Check the full 0.22.2 receipt schema before retiring the source.
-                    db.execute("SELECT settled_at FROM legacy.receipts LIMIT 0")
-                    identities = db.execute("SELECT id FROM legacy.identity LIMIT 2").fetchall()
-                    source_id = identities[0]["id"] if len(identities) == 1 else None
-                    if not isinstance(source_id, str) or not source_id:
-                        raise sqlite3.DatabaseError(
-                            "Legacy executor journal has no unique identity"
-                        )
-                    source_digest = self._legacy_receipt_digest(db)
-                    imported = db.execute(
-                        "SELECT digest FROM legacy_receipts_imported WHERE id=?", (source_id,)
-                    ).fetchone()
-                    if imported is not None and imported["digest"] != source_digest:
-                        raise sqlite3.DatabaseError("Legacy executor journal changed after import")
-                    if imported is None:
-                        # A missing table/column or a conflicting call aborts the
-                        # entire copy. Never silently omit evidence.
-                        now = time.time()
-                        db.execute(
-                            "INSERT INTO calls("
-                            "call_id,digest,instance_id,scope,created_at,acknowledged,result,"
-                            "stored_at,legacy_imported) "
-                            "SELECT call_id,digest,instance_id,scope,?,acknowledged,"
-                            "CASE WHEN acknowledged=0 THEN result END,"
-                            "CASE WHEN acknowledged=0 AND result IS NOT NULL THEN ? END,1 "
-                            "FROM legacy.receipts",
-                            (now, now),
-                        )
-                        db.execute(
-                            "INSERT INTO legacy_receipts_imported(id,digest) VALUES (?,?)",
-                            (source_id, source_digest),
-                        )
-            finally:
-                db.execute("DETACH DATABASE legacy")
-            if db.execute("PRAGMA wal_checkpoint(FULL)").fetchone()[0]:
-                raise sqlite3.OperationalError("Executor receipt journal checkpoint incomplete")
-        finally:
-            db.execute("PRAGMA synchronous=NORMAL")
-        for suffix in ("", "-journal", "-wal", "-shm"):
-            legacy.with_name(legacy.name + suffix).unlink(missing_ok=True)
-
-    @staticmethod
-    def _legacy_receipt_digest(db: sqlite3.Connection) -> str:
-        # Bind retry cleanup to the migrated evidence, not just the file name.
-        # Stream the rows without loading already-settled payloads.
-        digest = hashlib.sha256()
-        for row in db.execute(
-            "SELECT call_id,digest,instance_id,scope,acknowledged,"
-            "CASE WHEN acknowledged=0 THEN result END AS pending_result "
-            "FROM legacy.receipts ORDER BY call_id"
-        ):
-            try:
-                scope = json.loads(row["scope"])
-                payload = row["pending_result"]
-                if (
-                    any(
-                        not isinstance(row[key], str) or not row[key]
-                        for key in ("call_id", "digest", "instance_id", "scope")
-                    )
-                    or row["acknowledged"] not in (0, 1)
-                    or not isinstance(scope, dict)
-                    or (payload is not None and not isinstance(json.loads(payload), dict))
-                ):
-                    raise ValueError("Invalid legacy receipt")
-                digest.update(json.dumps(tuple(row), separators=(",", ":")).encode())
-            except (TypeError, ValueError, RecursionError) as exc:
-                raise sqlite3.DatabaseError("Invalid legacy executor receipt data") from exc
-        return digest.hexdigest()
 
     def _sweep(self, db: sqlite3.Connection, instance_id: str) -> None:
         now = time.time()
@@ -257,17 +338,32 @@ class CallJournal:
     async def accept(self, params: dict[str, Any], instance_id: str) -> bool:
         """Return true only for the first admission of this call identity."""
         self._instance_id = instance_id
-        return await self._run(self._accept, params, instance_id)
+        try:
+            admitted = await self._run(self._accept, params, instance_id)
+        except (OSError, sqlite3.Error):
+            self._available = False
+            raise
+        self._available = True
+        return admitted
 
     def _accept(self, db: sqlite3.Connection, params: dict[str, Any], instance_id: str) -> bool:
+        call_id = params["call_id"]
+        admitted_into = self._admitted.get(call_id)
+        if admitted_into is not None and admitted_into != self._generation:
+            # Its receipt went with a journal this process replaced: never run
+            # it again, and keep it out of this one whatever identity it claims.
+            return False
         digest, scope = self._identity(params)
         with db:
             inserted = db.execute(
                 "INSERT OR IGNORE INTO calls(call_id,digest,instance_id,scope,created_at) "
                 "VALUES (?,?,?,?,?)",
-                (params["call_id"], digest, instance_id, scope, time.time()),
+                (call_id, digest, instance_id, scope, time.time()),
             ).rowcount
         if inserted:
+            self._admitted[call_id] = self._generation
+            if len(self._admitted) > _MAX_REMEMBERED_ADMISSIONS:
+                self._admitted.popitem(last=False)
             return True
         prior = db.execute(
             "SELECT digest FROM calls WHERE call_id=?", (params["call_id"],)
@@ -340,7 +436,7 @@ class CallJournal:
                 return True
             evicted = db.execute(
                 "UPDATE calls SET result=NULL,stored_at=NULL WHERE call_id IN ("
-                "SELECT call_id FROM calls WHERE stored_at IS NOT NULL AND legacy_imported=0 "
+                "SELECT call_id FROM calls WHERE stored_at IS NOT NULL "
                 "ORDER BY stored_at LIMIT 1)"
             ).rowcount
             if not evicted:
@@ -417,7 +513,15 @@ class CallJournal:
         require_scope: bool = False,
     ) -> bool:
         """Record canonical settlement and delete the call's stored result."""
-        return await self._run(self._acknowledge, call_id, scope, require_scope)
+        try:
+            return await self._run(self._acknowledge, call_id, scope, require_scope)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logger.error(
+                "Executor receipt failed call_id=%s operation=ack error_type=%s",
+                call_id,
+                type(exc).__name__,
+            )
+            raise
 
     def _acknowledge(
         self,
@@ -426,14 +530,8 @@ class CallJournal:
         scope: dict[str, Any] | None,
         require_scope: bool,
     ) -> bool:
-        row = db.execute(
-            "SELECT scope, legacy_imported, acknowledged, result IS NOT NULL AS has_result "
-            "FROM calls WHERE call_id=?",
-            (call_id,),
-        ).fetchone()
+        row = db.execute("SELECT scope FROM calls WHERE call_id=?", (call_id,)).fetchone()
         if row is None or (require_scope and not self._matches_scope(row["scope"], scope)):
-            return False
-        if row["legacy_imported"] and not row["acknowledged"] and not row["has_result"]:
             return False
         with db:
             db.execute(

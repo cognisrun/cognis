@@ -11,6 +11,7 @@
   import type { DashboardIssue } from '$lib/types/api';
   import X from 'lucide-svelte/icons/x';
   import SwipeRow from './SwipeRow.svelte';
+  import TaskFixActions from '$lib/components/agent-fix/TaskFixActions.svelte';
   import { noticeKey } from '$lib/dashboard/notices';
   import { dismissNotice, restoreNotice } from '$lib/stores/userPreferences';
   import { addUndoBar } from '$lib/stores/toasts';
@@ -125,12 +126,7 @@
       <p class="break-words text-sm font-medium text-strong [overflow-wrap:anywhere]">{issue.title}</p>
       <p class="break-words text-xs text-muted [overflow-wrap:anywhere]">{issue.detail}</p>
     </div>
-    <!-- 44 px target that takes no more room than the row already has. -->
-    {#if dismissible}
-      <Button size="icon" variant="ghost" class="-my-3 -mr-2 h-[44px] w-[44px] shrink-0" disabled={dismissing} aria-label={`Dismiss ${issue.title}`}
-        data-testid={`dashboard-issue-dismiss-${issue.id}`} onclick={() => void dismiss()}><X class="h-4 w-4" aria-hidden="true" /></Button>
-    {/if}
-    <div class="flex min-w-0 flex-wrap items-center justify-end gap-2">
+    <div class="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
       {#if issue.task_id}
         <Button size="sm" variant="secondary" onclick={() => void openHrefInWorkspace(`/tasks/${encodeURIComponent(issue.task_id!)}`)}>Task details</Button>
         {#if canMutate && issue.task_retry_available}
@@ -148,7 +144,20 @@
         {issue.action_label ?? 'View'}
       </Button>
     </div>
+    <!-- Dismiss is always the last control, pinned to the right edge (ui/DESIGN.md). 44 px target that takes no more room than the row already has. -->
+    {#if dismissible}
+      <Button size="icon" variant="ghost" class="-my-3 -mr-2 ml-auto h-[44px] w-[44px] shrink-0 md:h-[44px] md:w-[44px]" disabled={dismissing} aria-label={`Dismiss ${issue.title}`}
+        data-testid={`dashboard-issue-dismiss-${issue.id}`} onclick={() => void dismiss()}><X class="h-4 w-4" aria-hidden="true" /></Button>
+    {/if}
   </div>
+  {#if canMutate && issue.task_id && issue.task_retry_available && issue.agent_id && issue.agent_name}
+    <div class="mt-2">
+      <TaskFixActions taskId={issue.task_id} title={issue.title} initial={{
+        agent_id: issue.agent_id, agent_name: issue.agent_name,
+        conversation_id: issue.agent_conversation_id ?? null, state: issue.agent_fix ?? 'none',
+      }} />
+    </div>
+  {/if}
   {#if expanded && issue.resource.type === 'executor'}
     <div id={`issue-details-${issue.id}`} class="mt-2"><ExecutorRuntimeDiagnostics executorId={issue.resource.id} onChanged={onRetry} /></div>
   {/if}

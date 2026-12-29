@@ -113,6 +113,10 @@ class ExecutorPool:
 
     primary: list[ResolvedExecutorTarget] = field(default_factory=list)
     additional: list[ResolvedExecutorTarget] = field(default_factory=list)
+    # Whose executors these are, as the scope resolution behind an eligibility
+    # refresh decided it; the turn's credential owner follows it. ``None`` when
+    # the pool was not produced by a refresh or its observation failed.
+    executor_owner_email: str | None = None
 
     @property
     def all(self) -> list[ResolvedExecutorTarget]:
@@ -188,6 +192,7 @@ async def refresh_executor_eligibility(
     return ExecutorPool(
         primary=[refreshed(target) for target in pool.primary],
         additional=[refreshed(target) for target in pool.additional],
+        executor_owner_email=executor_owner_email,
     )
 
 

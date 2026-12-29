@@ -505,6 +505,10 @@ def test_effective_tools_preview_discovers_http_mcp_for_in_process_executor(
                 )
                 await session.commit()
 
+            await app.state.providers.secrets.set_secret(
+                "DEMO_TOKEN", "demo-token", "alice@example.com"
+            )
+
         client.portal.call(_seed)
 
         class _FakeClient:

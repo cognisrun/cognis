@@ -1,15 +1,22 @@
 import {
   CoordinationUnavailableError, documentCoordination, StaleDocumentError, type DocumentLease,
 } from '$lib/document-coordination';
-import { DocumentDrafts, type CompositeInput } from '$lib/offline/document-drafts';
+import { DocumentDrafts, windowDraftWriter, type CompositeInput } from '$lib/offline/document-drafts';
 import { emptyComposerInput, hydrateComposer, type ComposerHydration } from './composer-hydration';
 import { isEmptySubmissionInput, sameSubmissionInput } from './submission-input';
 import { snapshotPersistedMetadata } from './persisted-metadata';
 
+/** Views get the input and whether another window changed its draft meanwhile. */
+export type ComposerListener = (input: CompositeInput, conflict: boolean) => void;
+
 interface Channel {
   hydration: ComposerHydration;
   dirty: boolean;
-  listeners: Set<(input: CompositeInput) => void>;
+  /** A save or send of this input lost to another window's newer draft; the user picks one. */
+  conflict: boolean;
+  /** The stored revision the user was shown in the conflict, which keeping this input replaces. */
+  replacing: string | null;
+  listeners: Set<ComposerListener>;
 }
 
 /** One live input per conversation in this document. Persistence still uses
@@ -18,9 +25,12 @@ interface Channel {
  * Its identity is the account, server and login epoch of its lease, not the lease
  * object. Lost storage ends every lease without proving a change: the input stays in
  * memory, unsaved, and the composer rebinds once the same identity is verified again.
- * A changed account or server retires it; views' later writes are then dropped quietly. */
+ * A changed account or server retires it; views' later writes are then dropped quietly.
+ *
+ * It saves as this window, so only another window's newer draft is a conflict: the user keeps
+ * this input or takes the other in one step, and an edit keeps this input. */
 export class ConversationComposer {
-  readonly drafts = new DocumentDrafts();
+  readonly drafts = new DocumentDrafts(documentCoordination, () => localStorage, windowDraftWriter);
   private channels = new Map<string, Channel>();
   private latestSave?: Promise<void>;
   private droppedUnsaved = false;
@@ -90,7 +100,9 @@ export class ConversationComposer {
     const existing = this.channels.get(id);
     if (existing) return existing;
     if (!this.authority()) throw new StaleDocumentError();
-    const channel: Channel = { hydration: hydrateComposer(this.drafts, id), dirty: false, listeners: new Set() };
+    const channel: Channel = {
+      hydration: hydrateComposer(this.drafts, id), dirty: false, conflict: false, replacing: null, listeners: new Set(),
+    };
     this.channels.set(id, channel);
     return channel;
   }
@@ -100,7 +112,7 @@ export class ConversationComposer {
     if (!this.authority()) throw new StaleDocumentError();
     return snapshotPersistedMetadata(this.channel(id).hydration);
   }
-  subscribe(id: string, listener: (input: CompositeInput) => void): () => void {
+  subscribe(id: string, listener: ComposerListener): () => void {
     // Retirement already cleared these channels. A late view effect must not
     // reattach an observer or throw while the existing recovery UI is mounting.
     if (this.retired) return () => {};
@@ -109,11 +121,13 @@ export class ConversationComposer {
     const channel = this.channels.get(id);
     if (!channel) return () => {};
     channel.listeners.add(listener);
-    listener(snapshotPersistedMetadata(channel.hydration.input));
+    listener(snapshotPersistedMetadata(channel.hydration.input), channel.conflict);
     return () => { channel.listeners.delete(listener); };
   }
   private notify(channel: Channel): void {
-    for (const listener of channel.listeners) listener(snapshotPersistedMetadata(channel.hydration.input));
+    for (const listener of channel.listeners) {
+      listener(snapshotPersistedMetadata(channel.hydration.input), channel.conflict);
+    }
   }
   /** Views write from their effects: a retired or unverified composer drops a write it cannot hold. */
   private writable(id: string): boolean {
@@ -129,17 +143,60 @@ export class ConversationComposer {
     channel.hydration = { input: snapshotPersistedMetadata(input), legacy: [] };
     channel.dirty = true;
     this.notify(channel);
-    void this.save(id, channel);
+    // Editing after a conflict keeps this window's input over the draft it was shown.
+    void this.save(id, channel, channel.conflict ? channel.replacing : undefined);
   }
-  private save(id: string, channel: Channel): Promise<void> {
+  /** The user keeps this window's input over the other window's draft it was shown. */
+  keepLocal(id: string): void {
+    const channel = this.channels.get(id);
+    if (!channel?.conflict || !this.authority()) return;
+    channel.conflict = false;
+    this.notify(channel);
+    void this.save(id, channel, channel.replacing);
+  }
+  /** The user takes the other window's draft. Saves of this input still queued write nothing. */
+  useOther(id: string): void {
+    const channel = this.channels.get(id);
+    if (!channel?.conflict || !this.authority()) return;
+    channel.hydration = hydrateComposer(this.drafts, id);
+    channel.dirty = false;
+    channel.conflict = false;
+    this.notify(channel);
+  }
+  /** A send of the input on screen was refused by the stored draft. */
+  conflicted(id: string): void {
+    const channel = this.channels.get(id);
+    if (channel && this.authority()) this.refused(id, channel, channel.hydration.input);
+  }
+  /** The stored draft refused `input`: it is that input already sent (a view that went away kept
+   * it on screen), or another window's draft the user decides about. */
+  private refused(id: string, channel: Channel, input: CompositeInput): void {
+    if (channel.hydration.input !== input) return;
+    const stored = this.drafts.storedComposite(`cognis-chat-draft:${id}`);
+    if (stored?.consumed && stored.input_revision === input.input_revision) {
+      this.consumed(id, input.input_revision, stored.next ?? null);
+      return;
+    }
+    channel.replacing = stored?.revision ?? null;
+    if (channel.conflict) return;
+    channel.conflict = true;
+    this.notify(channel);
+  }
+  private save(id: string, channel: Channel, replacing?: string | null): Promise<void> {
     const input = channel.hydration.input;
     return this.latestSave = (async () => {
       // Unverified input stays dirty in memory until its account is verified again.
       const lease = this.authority();
       if (!lease) return;
-      const saved = await this.drafts.writeComposite(`cognis-chat-draft:${id}`, input);
+      const saved = await this.drafts.writeComposite(`cognis-chat-draft:${id}`, input,
+        { replacing, isCurrent: () => channel.hydration.input === input });
       lease.assertCurrent();
-      if (saved && channel.hydration.input === input) channel.dirty = false;
+      if (!saved) { this.refused(id, channel, input); return; }
+      if (channel.hydration.input !== input) return;
+      channel.dirty = false;
+      if (!channel.conflict) return;
+      channel.conflict = false;
+      this.notify(channel);
     })().catch(() => { /* Keep dirty input in memory so recovery can retry. */ });
   }
   private saveDirty(): void {
@@ -162,12 +219,20 @@ export class ConversationComposer {
     if (this.retired) return !this.droppedUnsaved;
     return [...this.channels.values()].every(channel => !channel.dirty);
   }
-  consumed(id: string, revision: string): void {
+  /** Whether `input` is still this conversation's input, whichever view shows it now. */
+  holds(id: string, input: CompositeInput): boolean {
+    const current = this.channels.get(id)?.hydration.input;
+    return current?.input_revision === input.input_revision && sameSubmissionInput(current, input);
+  }
+  /** The input `revision` was sent and its draft consumed. `next` is the input the consumed draft
+   * stored after it (attachments the send left out), whether or not a view still shows this chat. */
+  consumed(id: string, revision: string, next: CompositeInput | null = null): void {
     if (!this.writable(id)) return;
     const channel = this.channel(id);
     if (channel.hydration.input.input_revision !== revision) return;
-    channel.hydration = { input: emptyComposerInput(), legacy: [] };
+    channel.hydration = { input: next ? snapshotPersistedMetadata(next) : emptyComposerInput(), legacy: [] };
     channel.dirty = false;
+    channel.conflict = false;
     this.notify(channel);
   }
 }

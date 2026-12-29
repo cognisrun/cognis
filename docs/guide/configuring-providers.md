@@ -493,6 +493,12 @@ route is configured and a supported vector backend is enabled. Use an
 embedding-capable provider/model for this route; Cognis does not hard-code an
 embedding provider.
 
+The `captcha_solving` route picks the vision model that solves image captchas
+met by browser tools (see [Executors](executors.md#captchas)). It only accepts
+chat models with image input. When it is unset, Cognis uses the
+`attachment_analysis` route and then the default model. Its requests appear in
+Usage as **Captcha solving**.
+
 ## Credentials and secrets
 
 There are two different credential layers in Cognis:
@@ -511,23 +517,58 @@ For example:
 
 The `Settings -> Web` page configures the search and fetch backends agents
 use through the `web_search`, `web_fetch`, `web_crawl`, `web_map`, and
-`web_research` tools. Search and fetch are independent: each agent's
-`web_search` uses the configured **search backend** and `web_fetch` uses the
-**fetch backend**.
+`web_research` tools. Search and fetch each have a **priority order** of
+backends (`web.search_backends`, `web.fetch_backends`).
 
 | Backend | Search | Fetch | Notes |
 | --- | --- | --- | --- |
-| `direct` | DDGS metasearch | httpx + trafilatura | Free; no API key. The default. |
-| `tavily` | tavily.com | tavily.com | Paid. Also unlocks Tavily-native `web_crawl` / `web_map` / `web_research`. |
+| `browser` | Real browser on the executor querying Google, DuckDuckGo, Brave and Startpage | Playwright/Patchright headed when allowed, otherwise headless | Best search relevance and `site:` support, a few seconds slower. Needs an executor with a browser. Search use can be turned off with `web.browser_search_enabled`. |
+| `searxng` | self-hosted SearXNG | — | Free and fast; user runs the SearXNG instance. |
 | `brave` | api.search.brave.com | — | Paid. Search-only. |
-| `searxng` | self-hosted SearXNG | — | Free; user runs the SearXNG instance. |
-| `browser` | — | Playwright/Patchright headed when allowed, otherwise headless | Auto-fallback target for Cloudflare/JS-required pages. |
+| `tavily` | tavily.com | tavily.com | Paid. Also unlocks Tavily-native `web_crawl` / `web_map` / `web_research`. |
+| `direct` | DDGS metasearch | httpx + trafilatura | Free; no API key. Last resort for search. |
+
+The default search order is `browser`, `searxng`, `brave`, `tavily`, `direct`;
+the default fetch order is `direct`, `browser`. A backend that is disabled or
+not configured (no API key or SearXNG URL) is skipped, so only the *active*
+backends reach the executor. `web_search` and `web_fetch` never use a backend
+left out of the order, not even as a last resort; when no backend in the order
+is active, they report an error. `web_crawl`, `web_map` and `web_research` still
+pick their engine from the first fetch backend. Executors from before priority orders existed cannot express
+this and fall back to `direct`. Change the order on `Settings -> Web` or through
+`PUT /api/v1/web-config/defaults` with `search_backends`, `fetch_backends` and
+`browser_search_enabled`.
+
+**Fallback.** `web_search` tries the active backends in order and moves to the
+next one when a backend fails, returns no results, or cannot run on this
+executor (for example `browser` on an executor without a browser, such as the
+in-process executor in the controller). The optional `timeout` (default 120 s,
+maximum 300 s) covers all attempts together. When another backend follows
+`browser` in the order, browser search gets at most
+`web.search_browser_budget_seconds` (default 75 s) of it, so a fallback always
+has time; with a short `timeout` it also leaves half the time, up to 15 s, for
+the backends after it. When every backend fails, the result lists each failure. `web_fetch`
+starts with the first active fetch backend and keeps the browser fallback
+described below; its `timeout` also defaults to 120 s with a 300 s maximum.
+
+**Agent choice.** With two or more active backends, `web_search` and
+`web_fetch` expose an optional `backend` argument. The chosen backend runs
+first and the rest of the order still serves as fallback; `backend="browser"`
+on `web_fetch` skips the direct attempt. Every result reports `backend` (the
+one that answered), `requested_backend`, `backends_attempted` and
+`fallback_reasons` (`unavailable`, `error`, `empty`, `timeout`, `not_fixable`).
+
+Installations that chose a single backend with the earlier
+`web.search_backend` / `web.fetch_backend` settings keep it at the front of the
+default order until a priority order is saved.
 
 ### Browser fallback
 
-When the direct fetch backend hits a Cloudflare/5xx/connection error and
-`web.fetch_fallback_browser` is enabled (default `true`), the request is
-automatically retried through the executor's browser. If
+When the direct fetch backend hits a Cloudflare/5xx/connection error, `browser`
+follows it in the fetch order, and `web.fetch_fallback_browser` is enabled (default `true`), the request is
+automatically retried through the executor's browser. When such a fallback is
+possible, the direct attempt gets at most `web.fetch_primary_budget_ratio`
+(default 0.4) of the `timeout`, and the browser gets the rest. If
 `web.browser_fetch.headed_fallback_enabled` is enabled (default `true`) and the
 executor also sets `browser.headed_allowed=true`, Cognis uses headed browser fetch.
 Executors without headed-session support use headless browser fetch instead. Browser
@@ -538,6 +579,81 @@ Turnstile) can still fail; HTTP error documents and short provider-generated
 error pages are reported as failures rather than successful extractions.
 Upgraded installations retain an explicitly stored headed-fallback choice;
 new installations default it to enabled.
+
+### Browser search
+
+Browser search runs `web_search` in the executor's own browser, the same
+Chrome that browser fetch uses, instead of calling search pages over plain
+HTTP. Search engines often block plain HTTP scrapers. It works only on
+executors with the browser enabled, and it runs headed when the executor allows
+headed sessions.
+
+- **Engines.** Google, DuckDuckGo (its JavaScript-free HTML page) and Startpage
+  serve web searches. Google and Brave serve news searches. Image and video
+  searches are not supported, so another backend handles them. By default two
+  engines run at the same time. When an engine fails, the next one in the list
+  starts. The result lists are merged by reciprocal-rank fusion. Duplicate URLs,
+  including copies that differ only in tracking parameters, appear once.
+- **Query options.** Included domains become `site:` operators joined with
+  `OR`. DuckDuckGo searches only the first included domain. Excluded domains
+  become `-site:` operators. Results outside the requested domains are removed.
+  A time range uses each engine's own date filter.
+- **Profiles.** Each user has one persistent browser profile per engine. A
+  consent page, for example Google's on a new EU profile, is answered once with
+  the executor's browser consent setting, and the profile keeps the answer. If
+  that setting is off or excludes the engine's domain, or the page has no
+  button for the configured answer, the engine is skipped. A search session
+  stays open for about 15 minutes after its last search, so later searches
+  only navigate. A user holds at most one search session per engine, and at
+  most four search sessions in total. An engine that would need one more
+  session fails with `session_limit`. When the executor's browser session
+  pool is full, a search that needs a new session waits for a free slot for
+  at most half of its remaining time budget, so the next engines still get
+  time. It never closes other sessions. If the pool was full and the new
+  session was not ready in time, that engine fails with `pool_busy`. The
+  first search starts the browser and can take 20 seconds or more. Later
+  searches take a few seconds.
+- **Pacing and blocks.** Each result page load first passes the executor's
+  browser site policy, if one covers the engine. Each engine then loads at
+  most one result page every 3 seconds. A search engine can show a captcha, a
+  Cloudflare challenge or a rate limit. Cognis then pauses that engine for
+  about 30 minutes and uses the other engines. Result metadata lists the
+  engines attempted and the ones that returned results. It gives one failure
+  reason per engine: `captcha`, `rate_limited`, `consent_failed`, `timeout`,
+  `pool_busy`, `session_limit`, `site_paced` (the site policy refused or
+  deferred the page load), `http_error`, `redirect_failed`, `browser_error`,
+  `parse_empty` (an empty result page) or `cooldown`. When at least one engine
+  returned an empty result page and no engine returned results, the result is
+  empty. When no engine returned a page, the search fails and lists the
+  reasons.
+- **Human timing.** Traffic from one browser profile should not look
+  robot-driven, so its timing varies like a person's. The gap between two
+  result pages from one engine is the minimum interval plus a varying extra,
+  sometimes a longer pause, and never shorter than the minimum. The captcha
+  pause and the session idle time vary by up to 30 percent. Each result page
+  gets a short look and a light scroll before it is read, which adds about
+  1 second to a search. `web.browser.human_timing` sets the intensity: `off`
+  keeps exact intervals and adds no pauses, and `low`, `normal` (default) and
+  `high` add less or more. The same intensity paces how browser fetch waits
+  out a Cloudflare or Turnstile challenge, including the pause before the
+  automatic checkbox click.
+- **Settings.** These settings tune browser search and the time budgets. Change
+  them on `Settings -> Web` (group "Browser search") or with
+  `PUT /api/v1/settings/{key}`; values outside the range are rejected. They
+  reach executors with the next runtime configuration. An executor that
+  receives no value (an older controller) uses the same defaults.
+
+  | Setting | Default | Range |
+  |---|---|---|
+  | `web.browser_search.engines` | `google`, `duckduckgo`, `brave`, `startpage` | known engines, in order, no duplicates |
+  | `web.browser_search.parallel` | 2 | 1–4 |
+  | `web.browser_search.max_sessions_per_user` | 4 | 1–8; at most one session per engine, so more than 4 has no effect |
+  | `web.browser_search.session_idle_seconds` | 900 | 60–3600 |
+  | `web.browser_search.min_interval_seconds` | 3 | 1–60 |
+  | `web.browser_search.captcha_cooldown_seconds` | 1800 | 60–86400 |
+  | `web.browser.human_timing` | `normal` | `off`, `low`, `normal`, `high` |
+  | `web.search_browser_budget_seconds` | 75 | 10–300 |
+  | `web.fetch_primary_budget_ratio` | 0.4 | 0.1–0.9 |
 
 ### Direct search limitations
 

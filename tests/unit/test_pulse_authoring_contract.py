@@ -43,6 +43,29 @@ def _fixture(name: str) -> dict[str, object]:
     return json.loads((_FIXTURES / name).read_text())
 
 
+_PULSE_CONTRACT_REF = "#/extensions/presentation_contracts/rich:pulse"
+
+
+def _open_part(ref: str) -> Any:
+    """Read one part of the Pulse contract completely, as an agent opens references."""
+
+    shown = describe_available_tool(
+        [WRITE_DELIVERABLE_TOOL], "write_deliverable", "rich:pulse", [ref]
+    )["parts"][ref]
+    return _with_references_opened(shown)
+
+
+def _with_references_opened(shown: Any) -> Any:
+    if isinstance(shown, dict):
+        ref = shown.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/extensions/"):
+            return _open_part(ref)
+        return {key: _with_references_opened(value) for key, value in shown.items()}
+    if isinstance(shown, list):
+        return [_with_references_opened(item) for item in shown]
+    return shown
+
+
 def _item_chain(container_type: str, count: int) -> dict[str, object]:
     root: dict[str, object] = {"type": container_type, "items": []}
     current = root
@@ -240,9 +263,7 @@ async def test_agent_authored_pulse_v2_accepts_synthetic_collector_replay() -> N
     replay = _fixture("synthetic_collector_replay.json")
     collectors = replay["collectors"]
     assert len(next(item for item in collectors if item["collector"] == "gmail")["items"]) == 15
-    descriptor = describe_available_tool([WRITE_DELIVERABLE_TOOL], "write_deliverable")[
-        "descriptor"
-    ]["extensions"]["presentation_contracts"]["rich:pulse"]
+    descriptor = _open_part(_PULSE_CONTRACT_REF)
     system_skill = get_system_skill_default("cognis-pulse-deliverable")
     assert system_skill is not None
 
@@ -328,14 +349,10 @@ def test_agent_authored_acceptance_validates_explicit_generic_fallback() -> None
 
 
 def test_descriptor_example_and_live_validator_use_the_same_pulse_contract() -> None:
-    described = describe_available_tool([WRITE_DELIVERABLE_TOOL], "write_deliverable")
-    operation = describe_available_tool(
-        [WRITE_DELIVERABLE_TOOL], "write_deliverable", "rich:pulse"
-    )["descriptor"]["operation"]
-    example = operation["examples"][0]
+    example = _open_part("#/extensions/examples/0")
 
     assert (
-        described["descriptor"]["extensions"]["presentation_contracts"]["rich:pulse"]
+        WRITE_DELIVERABLE_TOOL.descriptor.extensions["presentation_contracts"]["rich:pulse"]
         == PULSE_PRESENTATION_DESCRIPTOR
     )
     expected_payload = deepcopy(PULSE_DAILY_SKELETON)
@@ -1086,10 +1103,10 @@ def test_schema_invalid_pulse_rejects_with_live_repair_contract() -> None:
         "write_deliverable",
         arguments,
     )
-    contract = describe_available_tool(
-        [WRITE_DELIVERABLE_TOOL],
-        "write_deliverable",
-    )["descriptor"]["extensions"]["presentation_contracts"]["rich:pulse"]
+    contract = {
+        name: _open_part(f"{_PULSE_CONTRACT_REF}/{name}")
+        for name in ("retry_guidance", "valid_skeleton")
+    }
 
     assert validated["valid"] is False
     assert validated["operation"] == "rich:pulse"

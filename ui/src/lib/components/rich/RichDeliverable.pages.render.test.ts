@@ -67,7 +67,7 @@ it.each(['standalone', 'embedded'] as const)('deep-links %s pages and scopes syn
   await fireEvent.click(screen.getByRole('tab', { name: 'Shared' }));
   expect(await within(await screen.findByRole('group', { name: 'Rated only' })).findByRole('button', { name: 'On' })).toHaveAttribute('aria-pressed', 'true');
   expect(screen.getByLabelText('1 active filters')).toBeInTheDocument();
-  await fireEvent.click(screen.getByRole('button', { name: 'Save filters as defaults' }));
+  await fireEvent.click(await screen.findByRole('button', { name: 'Save filters as defaults' }));
   await waitFor(() => expect(saved).toEqual({ rated: true }));
   await fireEvent.click(screen.getByRole('tab', { name: 'Overview' }));
   expect(location.hash).toBe('#overview');
@@ -189,7 +189,7 @@ it('a title line keeps the link reference definitions of its Markdown block', as
     ],
   } } });
   const header = await screen.findByTestId('rich-document-header');
-  expect(within(header).getByRole('link', { name: 'Setup guide' })).toHaveAttribute('href', 'https://example.com/setup');
+  expect(within(header).getByRole('link', { name: /^Setup guide/ })).toHaveAttribute('href', 'https://example.com/setup');
 });
 
 it.each([false, true])('resolves a conditional deep link with readiness %s', async ready => {

@@ -1,3 +1,5 @@
+import { withKnownRead } from './conversation-read';
+
 export type DashboardRealtimeLoad = 'conversations' | 'tasks' | 'schedules' | 'issues';
 export type DashboardModalDetailInvalidation =
   | { kind: 'conversation'; id: string }
@@ -41,6 +43,8 @@ export type DashboardRealtimeEvent = {
   context_type?: unknown;
   context_data?: unknown;
   has_unread?: unknown;
+  last_message_at?: unknown;
+  last_read_at?: unknown;
   has_active_turn?: unknown;
   pending_notification_types?: unknown;
   reason?: unknown;
@@ -57,6 +61,8 @@ export type DashboardConversationPatch = {
   agent_profile_id?: string;
   active_session_id?: string;
   has_unread?: boolean;
+  last_message_at?: string;
+  last_read_at?: string;
   has_active_turn?: boolean;
   pending_notification_types?: string[];
 };
@@ -181,7 +187,7 @@ export function dashboardConversationPatch(
     : {};
   const source = { ...nested, ...event } as Record<string, unknown>;
   for (const field of [
-    'title', 'status', 'agent_id', 'agent_profile_id', 'active_session_id',
+    'title', 'status', 'agent_id', 'agent_profile_id', 'active_session_id', 'last_message_at', 'last_read_at',
   ] as const) {
     if (typeof source[field] === 'string') patch[field] = source[field] as string;
   }
@@ -195,7 +201,7 @@ export function dashboardConversationPatch(
   ) {
     patch.pending_notification_types = [...source.pending_notification_types] as string[];
   }
-  return Object.keys(patch).length > 1 ? patch : null;
+  return Object.keys(patch).length > 1 ? withKnownRead(patch) : null;
 }
 
 export function subscribeDashboardRealtime(

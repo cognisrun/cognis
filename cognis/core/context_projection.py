@@ -1106,14 +1106,14 @@ def _has_recovery_handle(message: dict[str, Any]) -> bool:
     return isinstance(recovery_call_id, str) and bool(recovery_call_id.strip())
 
 
-def _group_has_recoverable_tool_result(messages: list[dict[str, Any]], group: _ToolGroup) -> bool:
-    """Return true when at least one unprojected result of the group has a recovery source."""
+def _has_recoverable_tool_result(messages: list[dict[str, Any]], indices: tuple[int, ...]) -> bool:
+    """Return true when at least one unprojected result has a recovery source."""
 
     return any(
         messages[index].get("role") == "tool"
         and not messages[index].get(PROJECTED_COMPACTED)
         and _result_rendering_version(messages[index]) is not None
-        for index in group.message_indices
+        for index in indices
     )
 
 
@@ -1287,6 +1287,7 @@ def _protected_result_indices(
     cap: int,
     token_budget: int | None,
     token_counter: Callable[[str], int] | None,
+    oversized_indices: set[int],
 ) -> set[int]:
     protected: set[int] = set()
     used = 0
@@ -1294,6 +1295,8 @@ def _protected_result_indices(
     for index in reversed(result_indices):
         if len(protected) >= cap:
             break
+        if index in oversized_indices:
+            continue
         tokens = _get_message_token_estimate(dict(messages[index]), token_counter)
         if len(protected) >= floor and token_budget is not None and used + tokens > token_budget:
             break
@@ -1313,6 +1316,7 @@ def project_tool_history(
     token_counter: Callable[[str], int] | None = None,
     protected_recent_results: int = PROTECTED_RECENT_TOOL_RESULTS,
     protected_recent_tokens: int | None = None,
+    max_protected_result_chars: int | None = None,
     arg_clear_threshold: int = _ARG_CLEAR_THRESHOLD,
 ) -> ToolHistoryProjection:
     """Clear the oldest tool evidence until ``required_savings_tokens`` are saved.
@@ -1329,7 +1333,10 @@ def project_tool_history(
     groups and images not yet seen by the model stay verbatim. Recent results
     are protected newest first: always ``PROTECTED_RECENT_TOOL_RESULTS_MIN``,
     then more while they fit in ``protected_recent_tokens``, up to
-    ``protected_recent_results`` in total. Savings are
+    ``protected_recent_results`` in total. A result above
+    ``max_protected_result_chars`` (the ingestion limit, which some controller
+    results do not pass) is cleared even when recent or in a group with
+    protected results; such a group keeps everything else. Savings are
     estimated in ``token_counter`` units; the caller recounts the result.
     """
 
@@ -1349,30 +1356,43 @@ def project_tool_history(
     if required <= 0:
         return empty
     result_indices = _result_indices(result)
+    oversized_indices = {
+        index
+        for index in result_indices
+        if max_protected_result_chars is not None
+        and result[index].get("role") == "tool"
+        and not result[index].get(PROTECTED_TOOL_OUTPUT)
+        and isinstance(result[index].get("content"), str)
+        and len(result[index]["content"]) > max_protected_result_chars
+    }
     protected_indices = _protected_result_indices(
         result,
         result_indices,
         cap=protected_recent_results,
         token_budget=protected_recent_tokens,
         token_counter=token_counter,
+        oversized_indices=oversized_indices,
     )
     unconsumed_images = _unconsumed_tool_image_indices(result)
     boundaries = [index for index, message in enumerate(result) if _is_real_turn_boundary(message)]
 
     candidates: list[_ProjectionCandidate] = []
     for group in _collect_tool_groups(result):
-        if not group.completed or group.protected:
+        if not group.completed:
             continue
-        if protected_indices.intersection(group.message_indices):
-            continue
+        indices = group.message_indices
+        if group.protected or protected_indices.intersection(indices):
+            indices = tuple(index for index in indices if index in oversized_indices)
+            if not indices:
+                continue
         # A placeholder must name a recovery path; unrecoverable evidence is
         # left to compaction, which summarizes it instead.
-        if not _group_has_recoverable_tool_result(result, group):
+        if not _has_recoverable_tool_result(result, indices):
             continue
         candidates.append(
             _ProjectionCandidate(
                 first_index=group.assistant_index,
-                message_indices=group.message_indices,
+                message_indices=indices,
                 group=group,
             )
         )
@@ -1462,8 +1482,16 @@ def project_tool_history(
         if turns_ago == 0:
             current_turn_saved += savings
         if candidate.group is not None:
-            cleared_call_ids.update(candidate.group.call_ids)
+            whole_group = candidate.message_indices == candidate.group.message_indices
+            call_ids = (
+                candidate.group.call_ids
+                if whole_group
+                else {str(result[index]["tool_call_id"]) for index in candidate.message_indices}
+            )
+            cleared_call_ids.update(call_ids)
             for call in messages[candidate.group.assistant_index].get("tool_calls") or []:
+                if not whole_group and call.get("id") not in call_ids:
+                    continue
                 function = call.get("function") if isinstance(call, dict) else None
                 if isinstance(function, dict) and isinstance(function.get("name"), str):
                     signatures.add(

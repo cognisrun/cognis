@@ -29,6 +29,7 @@ from typing import Any, cast
 from fastapi import WebSocket, WebSocketDisconnect
 from prometheus_client import Counter, Gauge
 from sqlalchemy import select
+from starlette.websockets import WebSocketState
 
 from cognis import json_codec as json
 from cognis.api.authentication import (
@@ -59,6 +60,7 @@ from cognis.api.chat_v2.schemas import (
     TimelineScope,
 )
 from cognis.api.chat_v2.sync import current_projection_version
+from cognis.api.datetimes import utc_datetime
 from cognis.api.models import (
     WebSocketAuthenticated,
     WebSocketChunkGap,
@@ -107,6 +109,7 @@ from cognis.models.agent import AgentDefinition
 from cognis.models.program import ProgramEventMetadata
 from cognis.providers.circuit_breaker import CircuitBreakerError
 from cognis.runtime_context import current_user_email
+from cognis.store.conversation_reads import list_conversation_read_markers
 from cognis.store.models import (
     Conversation,
     ExecutorRow,
@@ -2857,6 +2860,30 @@ class WebSocketConnectionManager:
             {"type": "side_thread_updated", "thread": side_thread_payload(view)},
         )
 
+    async def _send_conversation_read(self, user_email: str, conversation_id: str) -> None:
+        """Send one reader's stored read state to their connections on this replica."""
+        async with self.app.state.session_factory() as session:
+            row = await get_conversation(session, conversation_id)
+            if row is None or row.status == "deleted":
+                return
+            read_at = row.last_read_at
+            if row.user_email != user_email:
+                markers = await list_conversation_read_markers(
+                    session, user_email, [conversation_id]
+                )
+                read_at = markers.get(conversation_id)
+        await self.send_to_user(
+            user_email,
+            {
+                "type": "conversation_updated",
+                "conversation_id": conversation_id,
+                "last_read_at": utc_datetime(read_at).isoformat() if read_at else None,
+                "last_message_at": (
+                    utc_datetime(row.last_message_at).isoformat() if row.last_message_at else None
+                ),
+            },
+        )
+
     async def send_sidebar_update_to_owner(
         self,
         conversation_id: str,
@@ -3184,7 +3211,11 @@ class WebSocketConnectionManager:
         if event.type == EventType.CLUSTER_SCOPE_INVALIDATED:
             await self._handle_cluster_scope_invalidated(event)
             return
-        if event.type in (EventType.INBOX_CHANGED, EventType.PREFERENCES_CHANGED):
+        if event.type in (
+            EventType.INBOX_CHANGED,
+            EventType.PREFERENCES_CHANGED,
+            EventType.DOCK_OPEN_ITEMS_CHANGED,
+        ):
             user_email = event.data.get("user_email")
             if isinstance(user_email, str):
                 await self.send_to_user(user_email, {"type": str(event.type)})
@@ -3568,7 +3599,7 @@ class WebSocketConnectionManager:
                     self.app, list(self._connections.values()), executor_id
                 )
             return
-        if kind in ("inbox_changed", "preferences_changed"):
+        if kind in ("inbox_changed", "preferences_changed", "dock_open_items_changed"):
             token = raw_scope.get("owner_token")
             signals = getattr(self.app.state, "cluster_signals", None)
             if isinstance(token, str) and signals is not None:
@@ -3584,6 +3615,15 @@ class WebSocketConnectionManager:
                 for email in list(self._by_user):
                     if signals.owner_token_matches(email, token):
                         await self._send_side_thread(email, thread_id)
+            return
+        if kind == "conversation_read_changed":
+            token = raw_scope.get("owner_token")
+            conversation_id = raw_scope.get("conversation_id")
+            signals = getattr(self.app.state, "cluster_signals", None)
+            if isinstance(token, str) and isinstance(conversation_id, str) and signals is not None:
+                for email in list(self._by_user):
+                    if signals.owner_token_matches(email, token):
+                        await self._send_conversation_read(email, conversation_id)
             return
         event_session_token = raw_scope.get("event_session_token")
         if kind == "event_store_session_invalidated" and isinstance(event_session_token, str):
@@ -4590,6 +4630,9 @@ async def _authenticate_websocket(websocket: WebSocket) -> dict[str, Any] | None
     browser_claims = await _authenticate_browser_session(websocket)
     if browser_claims is not None:
         return browser_claims
+    if websocket.application_state is WebSocketState.DISCONNECTED:
+        # The browser session was refused; there is no auth message to wait for.
+        return None
 
     timeout_seconds = getattr(websocket.app.state, "ws_auth_timeout_seconds", 10)
     try:
@@ -6350,6 +6393,7 @@ def _event_to_payload(event: Event, conversation_id: str) -> dict[str, Any] | No
                 "kind": payload.get("kind"),
                 "metadata": payload.get("metadata"),
                 "required_fields": payload.get("required_fields"),
+                "link": payload.get("link"),
             }
     if event.type == EventType.NOTIFICATION_RESOLVED:
         ntype = event.data.get("notification_type")
@@ -6359,6 +6403,7 @@ def _event_to_payload(event: Event, conversation_id: str) -> dict[str, Any] | No
                 "conversation_id": conversation_id,
                 "call_id": event.data.get("notification_id"),
                 "decision": event.data.get("decision"),
+                "task_id": event.data.get("task_id"),
             }
         if ntype == "gate":
             return {
@@ -6366,6 +6411,7 @@ def _event_to_payload(event: Event, conversation_id: str) -> dict[str, Any] | No
                 "conversation_id": conversation_id,
                 "notification_id": event.data.get("notification_id"),
                 "decision": event.data.get("decision"),
+                "task_id": event.data.get("task_id"),
             }
         if ntype == "step_question":
             return {
@@ -6373,6 +6419,7 @@ def _event_to_payload(event: Event, conversation_id: str) -> dict[str, Any] | No
                 "conversation_id": conversation_id,
                 "notification_id": event.data.get("notification_id"),
                 "decision": event.data.get("decision"),
+                "task_id": event.data.get("task_id"),
             }
         if ntype == "auth_challenge":
             return {
@@ -6380,6 +6427,7 @@ def _event_to_payload(event: Event, conversation_id: str) -> dict[str, Any] | No
                 "conversation_id": conversation_id,
                 "notification_id": event.data.get("notification_id"),
                 "decision": event.data.get("decision"),
+                "task_id": event.data.get("task_id"),
             }
         if ntype == "credential_request":
             return {
@@ -6387,6 +6435,7 @@ def _event_to_payload(event: Event, conversation_id: str) -> dict[str, Any] | No
                 "conversation_id": conversation_id,
                 "notification_id": event.data.get("notification_id"),
                 "decision": event.data.get("decision"),
+                "task_id": event.data.get("task_id"),
             }
     if event.type == EventType.USER_MESSAGE:
         return {
@@ -6745,6 +6794,7 @@ async def _load_pending_task_prompts(app: Any, conversation_id: str) -> list[dic
                             "kind": payload.get("kind"),
                             "metadata": payload.get("metadata"),
                             "required_fields": payload.get("required_fields"),
+                            "link": payload.get("link"),
                         }
                     )
                 elif notif.notification_type == "auth_challenge":

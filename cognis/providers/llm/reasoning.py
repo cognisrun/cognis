@@ -32,9 +32,11 @@ _ANTHROPIC_ADAPTIVE_MODEL_KEYS = frozenset(
         "opus-4-8",
         "opus-5",
         "opus-5-5",
+        "opus-5-6",
         "sonnet-4-6",
         "sonnet-5",
         "sonnet-5-5",
+        "sonnet-5-6",
         "haiku-5-5",
     }
 )
@@ -63,8 +65,10 @@ _ANTHROPIC_XHIGH_MODEL_KEYS = frozenset(
         "opus-4-8",
         "opus-5",
         "opus-5-5",
+        "opus-5-6",
         "sonnet-5",
         "sonnet-5-5",
+        "sonnet-5-6",
         "haiku-5-5",
     }
 )
@@ -287,6 +291,14 @@ def build_reasoning_profile(
     if family == "anthropic" and _looks_like_adaptive_anthropic_model(model_id, model_info):
         family = "anthropic_adaptive"
 
+    if family == "openai" and any(
+        _normalize_model_name(candidate) == "gpt-6.2-cyber"
+        for candidate in _candidate_model_names(model_id, model_info)
+    ):
+        # OpenAI documents no configurable reasoning effort for this model.
+        return ReasoningProfile(
+            family=family, supports_reasoning=True, available_efforts=("default",)
+        )
     if family == "openai":
         positive = _positive_model_info_reasoning_efforts(model_info)
         if not positive:

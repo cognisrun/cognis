@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 from alembic import command
@@ -21,7 +22,9 @@ def alembic_config(database_url: str) -> Config:
     return config
 
 
+@cache
 def expected_schema_heads() -> frozenset[str]:
+    """Return the migration heads of this installation; reading every script is slow."""
     return frozenset(ScriptDirectory.from_config(alembic_config("sqlite:///unused")).get_heads())
 
 

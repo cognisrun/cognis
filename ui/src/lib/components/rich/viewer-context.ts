@@ -1,14 +1,20 @@
 import { getContext, setContext } from 'svelte';
 import type { ActionDefinition } from './actions';
 import type { RichMediaUrlFor } from '$lib/rich-deliverable';
+import type { DeclaredShortcut, KeyResolver } from '$lib/rich/keymap';
+import type { PageFilterScope } from '$lib/items/page-filter';
 
 const key = Symbol('rich-viewer');
 export interface RichViewerContext {
   exportMode: boolean;
   tabs: Map<string, string>;
+  /** Each page's item filter and the lists it covers. */
+  filterScopes: Map<string, PageFilterScope>;
   currentPage: () => string;
   /** Show another page of a `pages` document, as its tab would; set by the viewer once mounted. */
   openPage?: (id: string, values?: Record<string, unknown>) => void;
+  /** Whether the document has a page with this id, so a link to it can be offered. */
+  hasPage?: (id: string) => boolean;
   /** The revision whose definition the viewer renders; a followed head replaces it. */
   revision: () => string;
   /** Rendered revisions that received another revision's results; their custom views are retired. */
@@ -35,6 +41,14 @@ export interface RichViewerContext {
   mediaUrl: (mediaKey: string) => string;
   /** Basemap tile URL template of a live export; otherwise the map uses its document's tile route. */
   mapTileUrl?: string;
+  /** The document the reader keeps view state for on this device (its filters, open groups). */
+  documentId?: () => string;
+  /** Resolves the document's key events: the reader's profile plus `shortcuts`. */
+  keys?: KeyResolver;
+  /** The shortcuts the document declares. */
+  shortcuts?: () => readonly DeclaredShortcut[];
+  /** Show the shortcut sheet (`?`). */
+  showShortcuts?: () => void;
 }
 export function createRichViewerContext(
   exportMode: boolean, currentPage: () => string, revision: () => string = () => '', timezone: () => string = () => 'UTC',
@@ -46,7 +60,7 @@ export function createRichViewerContext(
   mediaUrl: RichViewerContext['mediaUrl'] = () => '',
 ): RichViewerContext {
   const context: RichViewerContext = {
-    exportMode, tabs: new Map<string, string>(), currentPage, revision, superseded: new Set<string>(), timezone, actions, numberFormat,
+    exportMode, tabs: new Map<string, string>(), filterScopes: new Map(), currentPage, revision, superseded: new Set<string>(), timezone, actions, numberFormat,
     chartColors, language, mediaRoute, mediaUrl,
   };
   setContext(key, context);

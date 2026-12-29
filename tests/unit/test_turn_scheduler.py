@@ -26,6 +26,7 @@ from cognis.core.chat_modes import ResolvedChatMode
 from cognis.core.direct_turn_runtime import (
     DirectTurnExecutionFence,
     PermanentDirectTurnControllerError,
+    StaleDirectTurnOwner,
     ToolRecoveryPersistenceError,
 )
 from cognis.core.errors import ImmutablePrefixUnavailable
@@ -44,6 +45,7 @@ from cognis.core.followups import (
     FollowUpStatus,
     LoopFollowUp,
     TaskResultFollowUp,
+    parse_follow_up_metadata,
     render_follow_up_turn_notice,
 )
 from cognis.core.harness_guards import SameTurnToolCallLedger, tool_call_argument_fingerprint
@@ -80,7 +82,7 @@ from cognis.core.turn_scheduler import (
     _TurnControl,
     classify_turn_error,
 )
-from cognis.models.agent import AgentDefinition
+from cognis.models.agent import AgentCapabilities, AgentDefinition, AgentRuntimeProfile
 from cognis.models.artifact import ArtifactKind, AttachmentRef
 from cognis.models.channel import ChannelDeliveryDescriptor
 from cognis.models.program import ProgramEventMetadata
@@ -108,7 +110,15 @@ from cognis.store.direct_turns import (
     DirectTurnStatus,
     DirectTurnStore,
 )
-from cognis.store.models import Base, DirectTurnRequestRow, FollowUpDedupeRow, FollowUpIntentRow
+from cognis.store.models import (
+    Base,
+    Conversation,
+    DirectTurnRequestRow,
+    FollowUpDedupeRow,
+    FollowUpIntentRow,
+    ManagedConversationLink,
+    Session,
+)
 from cognis.store.queries import (
     create_agent,
     create_channel_account,
@@ -1138,10 +1148,18 @@ class _CommitSession:
 
 
 class _IdleAgentLoop:
-    def __init__(self, *, new_session: SessionModel | None = None, locked: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        new_session: SessionModel | None = None,
+        locked: bool = False,
+        error: Exception | None = None,
+    ) -> None:
         self.new_session = new_session
         self.locked = locked
+        self.error = error
         self.calls: list[dict[str, object]] = []
+        self.fences: list[object] = []
 
     def session_is_locked(self, session_id: str) -> bool:
         self.calls.append({"method": "locked", "session_id": session_id})
@@ -1158,6 +1176,7 @@ class _IdleAgentLoop:
         session: SessionModel,
         agent: AgentDefinition,
         min_events: int,
+        fence: object = None,
     ) -> SessionModel | None:
         self.calls.append(
             {
@@ -1168,6 +1187,9 @@ class _IdleAgentLoop:
                 "min_events": min_events,
             }
         )
+        self.fences.append(fence)
+        if self.error is not None:
+            raise self.error
         return self.new_session
 
 
@@ -1411,7 +1433,7 @@ def _idle_scheduler(agent_loop: _IdleAgentLoop) -> TurnScheduler:
     scheduler._resolve_attachments_for_turn = AsyncMock(return_value=([], None))  # type: ignore[method-assign]
     scheduler._build_attachment_support_messages = AsyncMock(return_value=(None, None))  # type: ignore[method-assign]
     scheduler._load_turn_limits = AsyncMock(return_value=(10, 10))  # type: ignore[method-assign]
-    scheduler._load_idle_checkpoint_settings = AsyncMock(return_value=(21600, 20))  # type: ignore[method-assign]
+    scheduler.long_lived_chat_renewal_settings = AsyncMock(return_value=(21600, 20))  # type: ignore[method-assign]
     scheduler._clear_redo_on_accepted_user_turn = AsyncMock()  # type: ignore[method-assign]
     scheduler._touch_conversation = AsyncMock()  # type: ignore[method-assign]
     scheduler._launch_turn = MagicMock()  # type: ignore[method-assign]
@@ -1424,6 +1446,7 @@ def _idle_runtime(
     last_message_at: datetime,
     session_status: SessionStatus = SessionStatus.ACTIVE,
     session_idle_since: datetime | None = None,
+    session_started_at: datetime | None = None,
 ) -> tuple[ConversationModel, SessionModel, AgentDefinition, bool]:
     conversation = ConversationModel(
         conversation_id="conv-1",
@@ -1441,6 +1464,7 @@ def _idle_runtime(
         intaris_session_id="session-1",
         status=session_status,
         idle_since=session_idle_since,
+        started_at=session_started_at or datetime.now(UTC) - timedelta(days=2),
     )
     agent = AgentDefinition(
         agent_id="agent-1",
@@ -1621,8 +1645,9 @@ async def test_idle_checkpoint_finishes_consistency_work_before_cancellation() -
             session: SessionModel,
             agent: AgentDefinition,
             min_events: int,
+            fence: object = None,
         ) -> SessionModel | None:
-            del conversation, session, agent, min_events
+            del conversation, session, agent, min_events, fence
             started.set()
             await release.wait()
             return self.new_session
@@ -1684,8 +1709,9 @@ async def test_slow_idle_checkpoint_runs_after_admission_and_queues_next_message
             session: SessionModel,
             agent: AgentDefinition,
             min_events: int,
+            fence: object = None,
         ) -> SessionModel | None:
-            del conversation, session, agent, min_events
+            del conversation, session, agent, min_events, fence
             started.set()
             await release.wait()
             return self.new_session
@@ -1861,6 +1887,87 @@ async def test_idle_checkpoint_skips_before_threshold() -> None:
     )
     assert not any(call["method"] == "compact" for call in agent_loop.calls)
     assert launch_kwargs["session"].session_id == "session-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("context", "session_age"),
+    [
+        # Renewed this morning: one renewal a day, even after a long afternoon pause.
+        (ConversationContext(type="signal", ref="signal:chat-1"), timedelta(hours=10)),
+        # A managed agent conversation carries one delegated task.
+        (
+            ConversationContext(
+                type="agent_work", ref="conv-0", platform_data={"kind": "agent_work"}
+            ),
+            timedelta(days=2),
+        ),
+    ],
+)
+async def test_idle_checkpoint_skips_young_sessions_and_managed_conversations(
+    context: ConversationContext, session_age: timedelta
+) -> None:
+    agent_loop = _IdleAgentLoop()
+    scheduler = _idle_scheduler(agent_loop)
+    conversation, session, agent, _ = _idle_runtime(
+        context=context,
+        last_message_at=datetime.now(UTC) - timedelta(hours=7),
+        session_started_at=datetime.now(UTC) - session_age,
+    )
+
+    _, result = await scheduler._prepare_idle_checkpoint_turn(
+        conversation=conversation,
+        session=session,
+        agent=agent,
+        checkpoint_conversation=conversation.model_copy(deep=True),
+        checkpoint_session=session.model_copy(deep=True),
+    )
+
+    assert not any(call["method"] == "compact" for call in agent_loop.calls)
+    assert result.session_id == "session-1"
+
+
+class _TurnFence:
+    def __init__(self, *, current: bool) -> None:
+        self.lease = SimpleNamespace(resource_key="direct-turn:conversation:conv-1")
+        self.current = current
+
+    async def assert_current(self, session: object = None) -> None:
+        if not self.current:
+            raise StaleDirectTurnOwner("lost")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turn_still_owned", [True, False])
+async def test_idle_checkpoint_is_fenced_by_the_turn_that_runs_it(turn_still_owned: bool) -> None:
+    from cognis.core.compaction.publication import CompactionOwnershipLost
+
+    agent_loop = _IdleAgentLoop(error=CompactionOwnershipLost("lease lost during rotation"))
+    scheduler = _idle_scheduler(agent_loop)
+    conversation, session, agent, _ = _idle_runtime(
+        context=ConversationContext(type="signal", ref="signal:chat-1"),
+        last_message_at=datetime.now(UTC) - timedelta(hours=7),
+    )
+    fence = _TurnFence(current=turn_still_owned)
+
+    async def checkpoint() -> tuple[ConversationModel, SessionModel, bool]:
+        return await scheduler._prepare_idle_checkpoint_turn_cancellation_safe(
+            conversation=conversation,
+            session=session,
+            agent=agent,
+            checkpoint_conversation=conversation.model_copy(deep=True),
+            checkpoint_session=session.model_copy(deep=True),
+            execution_fence=cast(Any, fence),
+        )
+
+    if turn_still_owned:
+        _, result, _ = await checkpoint()
+        # The turn continues on the session that was not rotated.
+        assert result.session_id == "session-1"
+    else:
+        with pytest.raises(StaleDirectTurnOwner):
+            await checkpoint()
+    assert agent_loop.fences == [fence]
 
 
 @pytest.mark.asyncio
@@ -4506,6 +4613,154 @@ async def test_pending_escalation_durable_admission_reloads_session_after_lifecy
     assert evidence_admission.event_binding["cognis_session_id"] == "sess-2"
     scheduler._direct_turn_runtime.wake.assert_awaited_once()
     assert scheduler._queued_messages.get("conv-1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "memory_mode",
+        "profile_mode",
+        "profile_switchable",
+        "startup_pending",
+        "channel_profile",
+        "expected_admitted",
+    ),
+    [
+        pytest.param("full_auto", None, False, False, None, True, id="full-auto"),
+        pytest.param("proactive", None, False, False, None, False, id="proactive"),
+        pytest.param("on_demand", None, False, False, None, False, id="on-demand"),
+        pytest.param(
+            "full_auto", "proactive", True, True, None, False, id="startup-may-pick-proactive"
+        ),
+        pytest.param("full_auto", "full_auto", True, True, None, True, id="startup-only-full-auto"),
+        pytest.param(
+            "full_auto", "proactive", True, False, None, True, id="startup-already-resolved"
+        ),
+        pytest.param(
+            "full_auto", "proactive", False, False, "quiet", False, id="channel-default-proactive"
+        ),
+        pytest.param(
+            "proactive", "full_auto", False, False, "quiet", True, id="channel-default-full-auto"
+        ),
+    ],
+)
+async def test_trusted_evidence_admission_follows_agent_memory_mode(
+    memory_mode: str,
+    profile_mode: str | None,
+    profile_switchable: bool,
+    startup_pending: bool,
+    channel_profile: str | None,
+    expected_admitted: bool,
+) -> None:
+    pause_waiter = PauseWaiter()
+    pause_waiter.register(
+        PendingPause(
+            pause_id="esc-1",
+            pause_type="escalation",
+            conversation_id="conv-1",
+            session_id="sess-1",
+        )
+    )
+    scheduler = TurnScheduler(
+        session_factory=SimpleNamespace(),
+        workflow_engine=SimpleNamespace(),
+        decision_engine=SimpleNamespace(),
+        task_queue=SimpleNamespace(),
+        session_manager=SimpleNamespace(),
+        session_cache=SimpleNamespace(),
+        compaction_strategy=SimpleNamespace(),
+        agent_loop=SimpleNamespace(
+            trusted_evidence_enabled=True,
+            trusted_evidence_owner_allowlist=("owner@example.com",),
+            trusted_evidence_admission_key=b"k" * 32,
+            trusted_evidence_policy_fingerprint="0123456789abcdef",
+        ),
+        pause_waiter=pause_waiter,
+        notification_service=SimpleNamespace(),
+        providers=SimpleNamespace(),
+        artifact_store=SimpleNamespace(),
+        workflow_registry=SimpleNamespace(),
+        event_bus=EventBus(),
+    )
+    agent = AgentDefinition(
+        agent_id="agent-1",
+        owner_email="owner@example.com",
+        name="Agent",
+        capabilities=AgentCapabilities(
+            memory_backend="mnemory",
+            memory_backend_options={"mode": memory_mode},
+        ),
+        agent_profiles=(
+            {
+                "quiet": AgentRuntimeProfile(
+                    description="Quiet profile for routine work.",
+                    memory_backend_options={"mode": profile_mode},
+                    agent_switchable=profile_switchable,
+                )
+            }
+            if profile_mode is not None
+            else {}
+        ),
+    )
+    platform_data = (
+        {"initial_agent_profile_selection": {"mode": "auto", "status": "pending"}}
+        if startup_pending
+        else {}
+    )
+
+    async def load_runtime(*_args: object, **_kwargs: object) -> tuple[object, ...]:
+        # Every load returns fresh rows, like the database does.
+        return (
+            SimpleNamespace(
+                conversation_id="conv-1",
+                user_email="user@example.com",
+                status="active",
+                context=SimpleNamespace(platform_data=dict(platform_data)),
+            ),
+            SimpleNamespace(session_id="sess-1", status=SessionStatus.ACTIVE),
+            agent,
+            False,
+        )
+
+    scheduler._load_conversation_runtime = load_runtime  # type: ignore[method-assign]
+    scheduler._resolve_attachments_for_turn = AsyncMock(  # type: ignore[method-assign]
+        return_value=([], None)
+    )
+    scheduler._build_attachment_notice = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    scheduler._load_turn_limits = AsyncMock(return_value=(4, 8))  # type: ignore[method-assign]
+    scheduler._touch_conversation = AsyncMock()  # type: ignore[method-assign]
+    scheduler._clear_redo_on_accepted_user_turn = AsyncMock()  # type: ignore[method-assign]
+    scheduler._notify_observers_system_message = AsyncMock()  # type: ignore[method-assign]
+    scheduler._notify_queue_updated = AsyncMock()  # type: ignore[method-assign]
+    durable_row = SimpleNamespace(
+        request_id="dtr-1",
+        turn_id="turn-1",
+        status="queued",
+        conversation_id="conv-1",
+        session_id="sess-1",
+        updated_at=datetime.now(UTC),
+    )
+    scheduler._direct_turn_store = SimpleNamespace(  # noqa: SLF001
+        list_conversation_pending=AsyncMock(return_value=[]),
+        admit=AsyncMock(return_value=SimpleNamespace(request=durable_row, created=True)),
+    )
+    scheduler._direct_turn_runtime = SimpleNamespace(wake=AsyncMock())  # noqa: SLF001
+
+    result = await scheduler.submit_turn(
+        "conv-1",
+        "remember that I prefer tea",
+        user_email="user@example.com",
+        admission_origin=authenticated_direct_user_origin(),
+        channel_default_agent_profile_id=channel_profile,
+    )
+
+    assert result is None
+    admitted_payload = scheduler._direct_turn_store.admit.await_args.kwargs["payload"]
+    evidence_admission = deserialize_evidence_admission(
+        admitted_payload["metadata"][TRUSTED_EVIDENCE_ADMISSION_KEY]
+    )
+    assert evidence_admission is not None
+    assert evidence_admission.admitted is expected_admitted
 
 
 @pytest.mark.asyncio
@@ -7900,6 +8155,101 @@ async def test_startup_recovery_reconciles_existing_follow_up_direct_turn(
         ).scalar_one()
         assert (intent.status, dedupe.status) == (expected_intent_status, "handled")
     assert await scheduler.recover_follow_up_intents(reclaim_processing=True) == 0
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_follow_up_admitted_to_an_ended_direct_turn_is_settled_not_renewed(
+    tmp_path: Path,
+) -> None:
+    """Regression: recovery re-admitted a follow-up whose durable turn had already
+    completed; admission reused that turn, nothing finalized the follow-up, and
+    its owner renewed the admitted lease forever."""
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'follow-up-ended.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    scheduler = _follow_up_test_scheduler(session_factory)
+    follow_up = TaskResultFollowUp(
+        follow_up_id="fup_ended",
+        mode=FollowUpMode.NOTIFY,
+        origin_kind=FollowUpOriginKind.TASK_RESULT,
+        relevance_hint="unknown",
+        required_action=FollowUpRequiredAction.PRESENT_UPDATE,
+        topic_ref="task-1",
+        status=FollowUpStatus.COMPLETED,
+        task_id="task-1",
+        task_title="Background task",
+        source_type="api",
+        delivery_mode="latest_active_for_agent",
+        result_summary="Done",
+        description="",
+    )
+    async with session_factory() as session:
+        await create_user(session, email="user@example.com", name="User", password_hash="hash")
+        await create_agent(
+            session,
+            agent_id="agent-1",
+            owner_email="user@example.com",
+            name="Agent",
+            status="active",
+        )
+        conversation = await create_conversation(
+            session, user_email="user@example.com", agent_id="agent-1", context_type="web"
+        )
+        await scheduler._persist_follow_up_intent(
+            session,
+            conversation_id=conversation.conversation_id,
+            follow_up=follow_up.model_dump(mode="json"),
+        )
+        await session.commit()
+    conversation_id = conversation.conversation_id
+    admission = await DirectTurnStore(session_factory).admit(
+        conversation_id=conversation_id,
+        session_id=None,
+        agent_id="agent-1",
+        user_id="user@example.com",
+        idempotency_scope=f"direct:{conversation_id}:user@example.com:system",
+        idempotency_key="follow-up:fup_ended",
+        payload={
+            "schema_version": 1,
+            "content": "",
+            "attachments": [],
+            "metadata": {"system_initiated": True, "follow_up": follow_up.model_dump(mode="json")},
+            "channel_delivery": None,
+            "retry_reason": None,
+        },
+    )
+    async with session_factory() as session:
+        await session.execute(
+            update(DirectTurnRequestRow)
+            .where(DirectTurnRequestRow.request_id == admission.request.request_id)
+            .values(
+                status=DirectTurnStatus.COMPLETED.value,
+                terminal_at=datetime.now(UTC) - timedelta(minutes=5),
+            )
+        )
+        await session.commit()
+    # Re-admission attaches to the ended turn, which runs nothing.
+    assert await scheduler._claim_follow_up_intent(conversation_id, "fup_ended") is True
+    assert await scheduler._register_follow_up(conversation_id, "fup_ended") is True
+    assert await scheduler._mark_follow_up_admitted(conversation_id, "fup_ended") is True
+
+    await scheduler.recover_follow_up_intents()
+
+    async with session_factory() as session:
+        intent = (
+            await session.execute(
+                select(FollowUpIntentRow).where(FollowUpIntentRow.follow_up_id == "fup_ended")
+            )
+        ).scalar_one()
+        dedupe = (
+            await session.execute(
+                select(FollowUpDedupeRow).where(FollowUpDedupeRow.follow_up_id == "fup_ended")
+            )
+        ).scalar_one()
+    assert (intent.status, intent.lease_owner, dedupe.status) == ("submitted", None, "handled")
     await engine.dispose()
 
 
@@ -12836,6 +13186,768 @@ async def test_managed_settlement_is_turn_scoped_and_follow_ups_are_correlated(
     ]
     assert follow_ups[0]["follow_up_id"] != follow_ups[1]["follow_up_id"]
 
+    await engine.dispose()
+
+
+class _ShellExecutors:
+    """One connected executor that reports the given background shells (None: unreadable)."""
+
+    def __init__(self, shells: list[dict[str, object]] | None) -> None:
+        self.shells = shells
+
+    async def list_active(self) -> list[SimpleNamespace]:
+        return [SimpleNamespace(executor_id="executor-1")]
+
+    async def get_executor(self, _handle: object) -> SimpleNamespace:
+        async def background_shell_status(*, include_completed: bool = False) -> dict:
+            if self.shells is None:
+                raise ConnectionError("executor unavailable")
+            return {
+                "shells": [
+                    shell
+                    for shell in self.shells
+                    if include_completed or shell["status"] == "running"
+                ]
+            }
+
+        return SimpleNamespace(background_shell_status=background_shell_status)
+
+
+def _worker_shell(conversation_id: str, status: str) -> dict[str, object]:
+    return {
+        "shell_id": "shell-1",
+        "user_email": "user@example.com",
+        "conversation_id": conversation_id,
+        "status": status,
+    }
+
+
+@pytest.mark.asyncio
+async def test_managed_worker_with_background_commands_reports_once_when_it_finishes(
+    tmp_path: Path,
+) -> None:
+    """Regression: a worker turn that left `make test` running in the background
+    notified the controller with its interim reply, vanished from the work in
+    flight, and the turn its test result started later never reached the
+    controller."""
+
+    from cognis.core.hook_readiness import has_attached_work
+    from cognis.core.work_items import WorkItemFilters, list_work_items
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'managed-background.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    controller, target, link = await _create_managed_link_fixture(session_factory)
+    async with session_factory() as db_session:
+        await update_managed_conversation_link(
+            db_session,
+            link.link_id,
+            conversation_state="open",
+            turn_state="running",
+            active_turn_id="turn-send",
+            notify_on_completion=True,
+        )
+        # The controller chat still runs the session that sent the work.
+        await db_session.execute(
+            update(Conversation)
+            .where(Conversation.conversation_id == controller.conversation_id)
+            .values(active_session_id="controller-session")
+        )
+        await db_session.execute(
+            update(Session)
+            .where(Session.session_id == "controller-session")
+            .values(activity_scope_id="controller-session")
+        )
+        await db_session.commit()
+    follow_ups: list[dict[str, object]] = []
+    event_bus = EventBus()
+
+    async def _record_follow_up(event: Event) -> None:
+        follow_ups.append(event.data["follow_up"])
+
+    event_bus.subscribe(EventType.FOLLOW_UP_TURN_REQUESTED, _record_follow_up)
+    scheduler = _managed_test_scheduler(session_factory, event_bus)
+    executors = _ShellExecutors([_worker_shell(target.conversation_id, "running")])
+    scheduler._providers = SimpleNamespace(executor=executors)
+
+    async def work_in_flight() -> list[str]:
+        async with session_factory() as db_session:
+            page = await list_work_items(
+                db_session,
+                user_email="user@example.com",
+                filters=WorkItemFilters(states=("queued", "running")),
+            )
+        return [item.id for item in page.items]
+
+    await scheduler._publish_turn_completed(
+        TurnResult(
+            conversation_id=target.conversation_id,
+            session_id="target-session",
+            message_id="msg-send",
+            turn_id="turn-send",
+            final_content="Tests are running in the background.",
+        )
+    )
+    assert follow_ups == []
+    assert await work_in_flight() == [f"conv:{link.link_id}"]
+    assert await has_attached_work(session_factory, scheduler, controller) is True
+
+    # The command ends; its result starts a worker turn on its own.
+    executors.shells = [_worker_shell(target.conversation_id, "completed")]
+    await scheduler._mark_managed_conversation_turn_running(
+        target_conversation_id=target.conversation_id,
+        target_session_id="target-session",
+        turn_id="turn-result",
+    )
+    await scheduler._publish_turn_completed(
+        TurnResult(
+            conversation_id=target.conversation_id,
+            session_id="target-session",
+            message_id="msg-result",
+            turn_id="turn-result",
+            final_content="Tests passed; pushed the fix.",
+            system_initiated=True,
+        )
+    )
+    assert [item["metadata"]["target_turn_id"] for item in follow_ups] == ["turn-result"]
+    assert follow_ups[0]["status"] == "completed"
+    assert "pushed the fix" in str(follow_ups[0]["summary"])
+    assert await work_in_flight() == []
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("resumed_by_system", "reported"), [(True, True), (False, False)])
+async def test_settled_worker_resumed_by_the_system_reports_its_result(
+    tmp_path: Path, resumed_by_system: bool, reported: bool
+) -> None:
+    """A result reaching a settled worker on its own (a delegation or command result)
+    is reported to the controller; a person writing in the worker chat is not."""
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'managed-resume.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    _controller, target, link = await _create_managed_link_fixture(session_factory)
+    async with session_factory() as db_session:
+        await update_managed_conversation_link(
+            db_session,
+            link.link_id,
+            conversation_state="completed",
+            turn_state="completed",
+            active_turn_id=None,
+            last_result_turn_id="turn-send",
+            notify_on_completion=False,
+        )
+        await db_session.commit()
+    follow_ups: list[dict[str, object]] = []
+    event_bus = EventBus()
+
+    async def _record_follow_up(event: Event) -> None:
+        follow_ups.append(event.data["follow_up"])
+
+    event_bus.subscribe(EventType.FOLLOW_UP_TURN_REQUESTED, _record_follow_up)
+    scheduler = _managed_test_scheduler(session_factory, event_bus)
+    scheduler._providers = SimpleNamespace(executor=_ShellExecutors([]))
+
+    await scheduler._mark_managed_conversation_turn_running(
+        target_conversation_id=target.conversation_id,
+        target_session_id="target-session",
+        turn_id="turn-resume",
+    )
+    await scheduler._publish_turn_completed(
+        TurnResult(
+            conversation_id=target.conversation_id,
+            session_id="target-session",
+            message_id="msg-resume",
+            turn_id="turn-resume",
+            final_content="Delegated review found no issues.",
+            system_initiated=resumed_by_system,
+        )
+    )
+
+    assert [item["metadata"]["target_turn_id"] for item in follow_ups] == (
+        ["turn-resume"] if reported else []
+    )
+    await engine.dispose()
+
+
+def _pending_task_result(follow_up_id: str) -> dict[str, object]:
+    return TaskResultFollowUp(
+        follow_up_id=follow_up_id,
+        mode=FollowUpMode.NOTIFY,
+        origin_kind=FollowUpOriginKind.TASK_RESULT,
+        relevance_hint="unknown",
+        required_action=FollowUpRequiredAction.PRESENT_UPDATE,
+        topic_ref="task-1",
+        status=FollowUpStatus.COMPLETED,
+        task_id="task-1",
+        task_title="Background task",
+        source_type="api",
+        delivery_mode="latest_active_for_agent",
+        result_summary="Done",
+        description="",
+    ).model_dump(mode="json")
+
+
+async def _admit_unstarted_follow_up(
+    scheduler: TurnScheduler, session_factory, conversation_id: str, follow_up_id: str
+) -> None:
+    """A result admitted to the worker whose durable turn is not created yet."""
+    async with session_factory() as session:
+        await scheduler._persist_follow_up_intent(
+            session,
+            conversation_id=conversation_id,
+            follow_up=_pending_task_result(follow_up_id),
+        )
+        await session.execute(
+            update(FollowUpIntentRow)
+            .where(FollowUpIntentRow.follow_up_id == follow_up_id)
+            .values(status="admitted")
+        )
+        await session.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "waited_minutes", "reported"),
+    [
+        ("commands_ended", 10, True),
+        ("command_running", 10, False),
+        ("executors_unreadable", 10, False),
+        ("executor_disconnected", 10, False),
+        ("executor_disconnected", 120, True),
+        ("executor_disconnected_command_running", 120, False),
+        ("result_on_its_way", 10, False),
+    ],
+)
+async def test_lost_managed_background_wait_tells_the_controller(
+    tmp_path: Path, scenario: str, waited_minutes: int, reported: bool
+) -> None:
+    from cognis.core.managed_background_wait import ManagedBackgroundWaitReconciler
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'managed-lost.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    controller, target, link = await _create_managed_link_fixture(session_factory)
+    recorded_executor = (
+        "executor-2" if scenario.startswith("executor_disconnected") else "executor-1"
+    )
+    async with session_factory() as db_session:
+        await db_session.execute(
+            update(ManagedConversationLink)
+            .where(ManagedConversationLink.link_id == link.link_id)
+            .values(
+                conversation_state="open",
+                turn_state="background",
+                active_turn_id=None,
+                last_result_turn_id="turn-send",
+                last_result_summary="Tests are running in the background.",
+                notify_on_completion=True,
+                control_metadata={
+                    "background_shells": [{"executor_id": recorded_executor, "shell_id": "shell-1"}]
+                },
+                updated_at=datetime.now(UTC) - timedelta(minutes=waited_minutes),
+            )
+        )
+        await db_session.commit()
+    follow_ups: list[dict[str, object]] = []
+    event_bus = EventBus()
+
+    async def _record_follow_up(event: Event) -> None:
+        follow_ups.append(event.data["follow_up"])
+
+    event_bus.subscribe(EventType.FOLLOW_UP_TURN_REQUESTED, _record_follow_up)
+    scheduler = _managed_test_scheduler(session_factory, event_bus)
+    scheduler._direct_turn_store = DirectTurnStore(session_factory)
+    if scenario == "result_on_its_way":
+        await _admit_unstarted_follow_up(
+            scheduler, session_factory, target.conversation_id, "fup_result"
+        )
+    executors = _ShellExecutors(
+        None
+        if scenario == "executors_unreadable"
+        else [_worker_shell(target.conversation_id, "running")]
+        if scenario in {"command_running", "executor_disconnected_command_running"}
+        else []
+    )
+    reconciler = ManagedBackgroundWaitReconciler(
+        session_factory=session_factory,
+        turn_scheduler=scheduler,
+        providers=SimpleNamespace(executor=executors),
+    )
+
+    assert await reconciler.run_once() == int(reported)
+
+    async with session_factory() as db_session:
+        refreshed = await get_managed_conversation_link(db_session, link.link_id)
+        controller_intents = (
+            (
+                await db_session.execute(
+                    select(FollowUpIntentRow).where(
+                        FollowUpIntentRow.conversation_id == controller.conversation_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert refreshed is not None
+    if reported:
+        assert refreshed.turn_state == "failed"
+        assert [item["status"] for item in follow_ups] == ["failed"]
+        assert follow_ups[0]["metadata"]["target_turn_id"] == "turn-send"
+        # The controller's notification is durable together with the failure.
+        assert len(controller_intents) == 1
+    else:
+        assert refreshed.turn_state == "background"
+        assert follow_ups == []
+        assert controller_intents == []
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["resumed_result", "user_stop", "lost_background_wait"])
+@pytest.mark.parametrize("started_by", ["chat", "board button", "board chat"])
+async def test_work_on_a_document_reports_only_to_the_chat_that_started_it(
+    tmp_path: Path, ending: str, started_by: str
+) -> None:
+    """Board work settles like other managed work, but its controller chat (the
+    owner's document chat) gets a follow-up turn only for work it started itself."""
+
+    board = started_by != "chat"
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'managed-board.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    controller, target, link = await _create_managed_link_fixture(session_factory)
+    lost_wait = ending == "lost_background_wait"
+    async with session_factory() as db_session:
+        await db_session.execute(
+            update(ManagedConversationLink)
+            .where(ManagedConversationLink.link_id == link.link_id)
+            .values(
+                conversation_state="open",
+                turn_state="background" if lost_wait else "running",
+                active_turn_id=None if lost_wait else "turn-send",
+                last_result_turn_id="turn-send" if lost_wait else None,
+                notify_on_completion=True,
+                origin_type="app" if board else None,
+                origin_id="pcfg_board" if board else None,
+                origin_anchor="work:work_on:github:example/repo#1" if board else None,
+                # As long as the title of work on a row may be.
+                title="Work on it: " + "x" * 288 if board else "Agent work",
+                control_metadata={"started_by": "chat"} if started_by == "board chat" else None,
+            )
+        )
+        await db_session.commit()
+        link = await get_managed_conversation_link(db_session, link.link_id)
+    follow_ups: list[dict[str, object]] = []
+    event_bus = EventBus()
+
+    async def _record_follow_up(event: Event) -> None:
+        follow_ups.append(event.data["follow_up"])
+
+    event_bus.subscribe(EventType.FOLLOW_UP_TURN_REQUESTED, _record_follow_up)
+    scheduler = _managed_test_scheduler(session_factory, event_bus)
+    scheduler._providers = SimpleNamespace(executor=_ShellExecutors([]))
+
+    if ending == "resumed_result":
+        await scheduler._publish_turn_completed(
+            TurnResult(
+                conversation_id=target.conversation_id,
+                session_id="target-session",
+                message_id="msg-send",
+                turn_id="turn-send",
+                final_content="Reviewed the change.",
+                system_initiated=True,
+            )
+        )
+        expected_state = "completed"
+    elif ending == "user_stop":
+        await scheduler._notify_managed_turn_error(
+            conversation_id=target.conversation_id,
+            session_id="target-session",
+            error=TurnError(code="turn_cancelled", message="Stopped.", recoverable=True),
+            turn_id="turn-send",
+        )
+        expected_state = "interrupted"
+    else:
+        assert link is not None
+        assert await scheduler.end_lost_managed_background_wait(link, reason="Lost.")
+        expected_state = "failed"
+
+    async with session_factory() as db_session:
+        refreshed = await get_managed_conversation_link(db_session, link.link_id)
+        controller_intents = (
+            (
+                await db_session.execute(
+                    select(FollowUpIntentRow).where(
+                        FollowUpIntentRow.conversation_id == controller.conversation_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert refreshed is not None
+    assert (refreshed.turn_state, refreshed.active_turn_id) == (expected_state, None)
+    told = 0 if started_by == "board button" else 1
+    assert len(follow_ups) == len(controller_intents) == told
+    for follow_up in follow_ups:
+        parsed = parse_follow_up_metadata(follow_up)
+        # A document chat's notice never joins a running turn, which may act for the owner.
+        queued = SimpleNamespace(follow_up=parsed, turn_observers=())
+        assert scheduler._queued_message_is_absorbable(queued) is (started_by == "chat")
+        assert (
+            parsed.status.value
+            == (
+                {"completed": "completed", "interrupted": "cancelled", "failed": "failed"}[
+                    expected_state
+                ]
+            )
+        )
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("executor_readable", [True, False])
+async def test_result_admitted_while_the_worker_turn_settles_keeps_it_at_work(
+    tmp_path: Path, executor_readable: bool
+) -> None:
+    """Regression: a command finishing while its worker turn settled had its result
+    admitted to a new turn, yet the worker was reported finished with its interim
+    reply."""
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'managed-race.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    _controller, target, link = await _create_managed_link_fixture(session_factory)
+    async with session_factory() as db_session:
+        await update_managed_conversation_link(
+            db_session,
+            link.link_id,
+            conversation_state="open",
+            turn_state="running",
+            active_turn_id="turn-send",
+            notify_on_completion=True,
+        )
+        await db_session.commit()
+    follow_ups: list[dict[str, object]] = []
+    event_bus = EventBus()
+
+    async def _record_follow_up(event: Event) -> None:
+        follow_ups.append(event.data["follow_up"])
+
+    event_bus.subscribe(EventType.FOLLOW_UP_TURN_REQUESTED, _record_follow_up)
+    scheduler = _managed_test_scheduler(session_factory, event_bus)
+    scheduler._direct_turn_store = DirectTurnStore(session_factory)
+
+    class _CommandFinishesDuringRead(_ShellExecutors):
+        async def get_executor(self, _handle: object) -> SimpleNamespace:
+            async def background_shell_status(*, include_completed: bool = False) -> dict:
+                await _admit_unstarted_follow_up(
+                    scheduler, session_factory, target.conversation_id, "fup_command"
+                )
+                if not executor_readable:
+                    raise ConnectionError("executor went away")
+                return {"shells": []}
+
+            return SimpleNamespace(background_shell_status=background_shell_status)
+
+    scheduler._providers = SimpleNamespace(executor=_CommandFinishesDuringRead([]))
+
+    await scheduler._publish_turn_completed(
+        TurnResult(
+            conversation_id=target.conversation_id,
+            session_id="target-session",
+            message_id="msg-send",
+            turn_id="turn-send",
+            final_content="Tests are running in the background.",
+        )
+    )
+
+    async with session_factory() as db_session:
+        refreshed = await get_managed_conversation_link(db_session, link.link_id)
+    assert refreshed is not None
+    assert (refreshed.turn_state, refreshed.notify_on_completion) == ("background", True)
+    assert follow_ups == []
+    await engine.dispose()
+
+
+async def _join_pending_link(session_factory, link_id: str) -> None:
+    async with session_factory() as db_session:
+        await db_session.execute(
+            update(ManagedConversationLink)
+            .where(ManagedConversationLink.link_id == link_id)
+            .values(
+                notify_on_completion=False,
+                handoff_state="pending",
+                handoff_target_turn_id="turn-send",
+                handoff_controller_session_id="controller-session",
+                handoff_controller_turn_id="controller-turn",
+                handoff_tool_call_id="call-join",
+            )
+        )
+        await db_session.commit()
+
+
+async def _acknowledge_join(session_factory, link_id: str) -> None:
+    async with session_factory() as db_session:
+        assert (
+            await queries.acknowledge_managed_conversation_join_handoff(
+                db_session,
+                link_id,
+                target_turn_id="turn-send",
+                controller_session_id="controller-session",
+                controller_turn_id="controller-turn",
+                tool_call_id="call-join",
+            )
+            == "acknowledged"
+        )
+        await db_session.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("acknowledged_before_result", "system_initiated", "reported"),
+    [(True, True, True), (False, True, True), (False, False, False)],
+)
+async def test_joined_worker_keeps_working_and_reports_its_later_result(
+    tmp_path: Path, acknowledged_before_result: bool, system_initiated: bool, reported: bool
+) -> None:
+    """The join returns the worker's turn; the worker stays at work while its
+    command runs; the command's result is reported once, whenever the join is
+    acknowledged. A person writing in the worker chat is not reported."""
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'managed-join.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    _controller, target, link = await _create_managed_link_fixture(session_factory)
+    async with session_factory() as db_session:
+        await update_managed_conversation_link(
+            db_session,
+            link.link_id,
+            conversation_state="open",
+            turn_state="running",
+            active_turn_id="turn-send",
+        )
+        await db_session.commit()
+    await _join_pending_link(session_factory, link.link_id)
+    follow_ups: list[dict[str, object]] = []
+    event_bus = EventBus()
+
+    async def _record_follow_up(event: Event) -> None:
+        follow_ups.append(event.data["follow_up"])
+
+    event_bus.subscribe(EventType.FOLLOW_UP_TURN_REQUESTED, _record_follow_up)
+    scheduler = _managed_test_scheduler(session_factory, event_bus)
+    executors = _ShellExecutors([_worker_shell(target.conversation_id, "running")])
+    scheduler._providers = SimpleNamespace(executor=executors)
+
+    await scheduler._publish_turn_completed(
+        TurnResult(
+            conversation_id=target.conversation_id,
+            session_id="target-session",
+            message_id="msg-send",
+            turn_id="turn-send",
+            final_content="Tests are running in the background.",
+        )
+    )
+    async with session_factory() as db_session:
+        joined = await get_managed_conversation_link(db_session, link.link_id)
+    assert joined is not None
+    # The join sees its turn settled while the worker stays at work.
+    assert (joined.last_result_turn_id, joined.turn_state) == ("turn-send", "background")
+    if acknowledged_before_result:
+        await _acknowledge_join(session_factory, link.link_id)
+    executors.shells = []
+    await scheduler._mark_managed_conversation_turn_running(
+        target_conversation_id=target.conversation_id,
+        target_session_id="target-session",
+        turn_id="turn-result",
+    )
+    await scheduler._publish_turn_completed(
+        TurnResult(
+            conversation_id=target.conversation_id,
+            session_id="target-session",
+            message_id="msg-result",
+            turn_id="turn-result",
+            final_content="Tests passed.",
+            system_initiated=system_initiated,
+        )
+    )
+    if not acknowledged_before_result:
+        async with session_factory() as db_session:
+            await queries.acknowledge_managed_conversation_join_handoff(
+                db_session,
+                link.link_id,
+                target_turn_id="turn-send",
+                controller_session_id="controller-session",
+                controller_turn_id="controller-turn",
+                tool_call_id="call-join",
+            )
+            await db_session.commit()
+
+    assert [item["metadata"]["target_turn_id"] for item in follow_ups] == (
+        ["turn-result"] if reported else []
+    )
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_unacknowledged_join_of_a_background_turn_falls_back_to_a_notification(
+    tmp_path: Path,
+) -> None:
+    """A join that began while the worker turn settled into the background and
+    never got its result to the controller still notifies the controller."""
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'managed-join-fb.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    _controller, target, link = await _create_managed_link_fixture(session_factory)
+    async with session_factory() as db_session:
+        await update_managed_conversation_link(
+            db_session,
+            link.link_id,
+            conversation_state="open",
+            turn_state="running",
+            active_turn_id="turn-send",
+            notify_on_completion=True,
+        )
+        await db_session.commit()
+    follow_ups: list[dict[str, object]] = []
+    event_bus = EventBus()
+
+    async def _record_follow_up(event: Event) -> None:
+        follow_ups.append(event.data["follow_up"])
+
+    event_bus.subscribe(EventType.FOLLOW_UP_TURN_REQUESTED, _record_follow_up)
+    scheduler = _managed_test_scheduler(session_factory, event_bus)
+
+    class _JoinBeginsDuringRead(_ShellExecutors):
+        async def get_executor(self, _handle: object) -> SimpleNamespace:
+            async def background_shell_status(*, include_completed: bool = False) -> dict:
+                await _join_pending_link(session_factory, link.link_id)
+                return {"shells": [_worker_shell(target.conversation_id, "running")]}
+
+            return SimpleNamespace(background_shell_status=background_shell_status)
+
+    scheduler._providers = SimpleNamespace(executor=_JoinBeginsDuringRead([]))
+
+    async def _tool_result_not_durable(_link: object) -> bool:
+        return False
+
+    scheduler._managed_join_tool_result_is_durable = _tool_result_not_durable  # type: ignore[method-assign]
+
+    await scheduler._publish_turn_completed(
+        TurnResult(
+            conversation_id=target.conversation_id,
+            session_id="target-session",
+            message_id="msg-send",
+            turn_id="turn-send",
+            final_content="Tests are running in the background.",
+        )
+    )
+    assert follow_ups == []
+    assert await scheduler.recover_managed_join_handoffs_for_parent() == 1
+
+    assert [item["metadata"]["target_turn_id"] for item in follow_ups] == ["turn-send"]
+    async with session_factory() as db_session:
+        refreshed = await get_managed_conversation_link(db_session, link.link_id)
+    assert refreshed is not None
+    assert refreshed.turn_state == "background"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_result_resuming_the_worker_during_a_join_reports_after_the_join(
+    tmp_path: Path,
+) -> None:
+    """A command result that resumes the worker before the controller's joined
+    result is durable is still reported when that later turn settles."""
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'managed-join.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    _controller, target, link = await _create_managed_link_fixture(session_factory)
+    async with session_factory() as db_session:
+        await db_session.execute(
+            update(ManagedConversationLink)
+            .where(ManagedConversationLink.link_id == link.link_id)
+            .values(
+                conversation_state="open",
+                turn_state="running",
+                active_turn_id="turn-send",
+                notify_on_completion=False,
+                handoff_state="pending",
+                handoff_target_turn_id="turn-send",
+                handoff_controller_session_id="controller-session",
+                handoff_controller_turn_id="controller-turn",
+                handoff_tool_call_id="call-join",
+            )
+        )
+        await db_session.commit()
+    follow_ups: list[dict[str, object]] = []
+    event_bus = EventBus()
+
+    async def _record_follow_up(event: Event) -> None:
+        follow_ups.append(event.data["follow_up"])
+
+    event_bus.subscribe(EventType.FOLLOW_UP_TURN_REQUESTED, _record_follow_up)
+    scheduler = _managed_test_scheduler(session_factory, event_bus)
+    executors = _ShellExecutors([_worker_shell(target.conversation_id, "running")])
+    scheduler._providers = SimpleNamespace(executor=executors)
+
+    # The joined turn settles; the join owns its result.
+    await scheduler._publish_turn_completed(
+        TurnResult(
+            conversation_id=target.conversation_id,
+            session_id="target-session",
+            message_id="msg-send",
+            turn_id="turn-send",
+            final_content="Tests are running in the background.",
+        )
+    )
+    # The command's result resumes the worker before the join is acknowledged.
+    executors.shells = []
+    await scheduler._mark_managed_conversation_turn_running(
+        target_conversation_id=target.conversation_id,
+        target_session_id="target-session",
+        turn_id="turn-result",
+    )
+    async with session_factory() as db_session:
+        assert (
+            await queries.acknowledge_managed_conversation_join_handoff(
+                db_session,
+                link.link_id,
+                target_turn_id="turn-send",
+                controller_session_id="controller-session",
+                controller_turn_id="controller-turn",
+                tool_call_id="call-join",
+            )
+            == "acknowledged"
+        )
+        await db_session.commit()
+    await scheduler._publish_turn_completed(
+        TurnResult(
+            conversation_id=target.conversation_id,
+            session_id="target-session",
+            message_id="msg-result",
+            turn_id="turn-result",
+            final_content="Tests passed.",
+            system_initiated=True,
+        )
+    )
+
+    assert [item["metadata"]["target_turn_id"] for item in follow_ups] == ["turn-result"]
     await engine.dispose()
 
 

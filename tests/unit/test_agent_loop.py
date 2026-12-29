@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
+import os
 import re
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -94,6 +97,7 @@ from cognis.core.direct_turn_runtime import (
     StaleDirectTurnOwner,
 )
 from cognis.core.events import EventType
+from cognis.core.executor_pool import ExecutorPool
 from cognis.core.followups import LLM_CYCLE_CEILING_CONTINUATION_REASON, ContinuationFollowUp
 from cognis.core.harness_guards import SameTurnToolCallLedger
 from cognis.core.orchestration_targets import (
@@ -124,6 +128,7 @@ from cognis.core.tool_router import ToolRouter
 from cognis.core.turn_scheduler import TurnError, TurnResult
 from cognis.core.untrusted_content import unwrap_untrusted
 from cognis.models.agent import AgentDefinition, AgentPermissions, AgentRuntimeProfile
+from cognis.models.credential import CredentialAccessError
 from cognis.models.deliverable import Deliverable
 from cognis.models.session import (
     ConversationContext,
@@ -158,6 +163,7 @@ from cognis.models.workflow import (
     StepToolOverrides,
     WorkflowState,
 )
+from cognis.providers.credentials.encrypted_db import EncryptedDBCredentialsProvider
 from cognis.providers.llm.anthropic.contracts import AnthropicContinuationStatus
 from cognis.providers.llm.errors import (
     LLMStreamProviderError,
@@ -178,6 +184,7 @@ from cognis.store.queries import (
     create_managed_conversation_link,
     create_session,
     create_user,
+    get_agent,
     get_managed_conversation_link,
     get_managed_conversation_link_for_target,
     settle_managed_conversation_link,
@@ -5594,8 +5601,9 @@ class _StepCompleteRetryLLM:
 
 
 class _DelegatedForbiddenToolThenTextLLM:
-    def __init__(self, tool_name: str) -> None:
+    def __init__(self, tool_name: str, arguments: dict[str, object] | None = None) -> None:
         self.tool_name = tool_name
+        self.arguments = arguments or {}
         self.calls: list[list[dict[str, object]]] = []
 
     def count_tokens(self, text: str, model: str | None = None) -> int:
@@ -5619,7 +5627,7 @@ class _DelegatedForbiddenToolThenTextLLM:
                                     "id": f"call_forbidden_{self.tool_name}",
                                     "function": {
                                         "name": self.tool_name,
-                                        "arguments": "{}",
+                                        "arguments": json.dumps(self.arguments),
                                     },
                                 }
                             ]
@@ -7484,6 +7492,160 @@ async def test_agent_conversation_wait_yields_when_admission_releases_before_set
     assert payload["fallback_owned"] is True
     assert result.metadata is not None
     assert result.metadata["delegation_spawned"] is True
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier_fallback_delivered", [False, True])
+async def test_agent_conversation_wait_on_a_background_worker_joins_its_next_turn(
+    tmp_path: Path, earlier_fallback_delivered: bool
+) -> None:
+    """A worker waiting on its own background commands has no turn to join; the
+    wait follows it until the turn their result starts settles, also after the
+    previous turn's result was delivered as a fallback notification."""
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'managed-wait-bg.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    controller = await _create_background_work_base(session_factory)
+    async with session_factory() as db_session:
+        link = await _create_managed_link_for_background_work(
+            db_session,
+            controller.conversation_id,
+            title="Target",
+            target_conversation_id="conv-target",
+        )
+        await update_managed_conversation_link(
+            db_session,
+            link.link_id,
+            conversation_state="open",
+            turn_state="background",
+            clear_active_turn_id=True,
+            last_result_turn_id="turn-send",
+            last_result_summary="Tests are running in the background.",
+            notify_on_completion=not earlier_fallback_delivered,
+        )
+        if earlier_fallback_delivered:
+            row = await queries.get_managed_conversation_link(db_session, link.link_id)
+            assert row is not None
+            row.handoff_state = "fallback_claimed"
+            row.handoff_target_turn_id = "turn-send"
+            row.handoff_controller_session_id = "controller-session"
+            row.handoff_controller_turn_id = "controller-turn-old"
+            row.handoff_tool_call_id = "call-old"
+        await db_session.commit()
+
+    class _WorkerScheduler:
+        def __init__(self) -> None:
+            self.generation = 0
+
+        async def wait_for_turn(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+        def turn_scope_change_generation(self, _conversation_id: str) -> int:
+            return self.generation
+
+        async def wait_for_turn_scope_change(self, *_args: object, **_kwargs: object) -> None:
+            # First the command's result starts a worker turn, then it settles.
+            self.generation += 1
+            async with session_factory() as db_session:
+                if self.generation == 1:
+                    await update_managed_conversation_link(
+                        db_session,
+                        link.link_id,
+                        turn_state="running",
+                        active_turn_id="turn-result",
+                    )
+                else:
+                    await update_managed_conversation_link(
+                        db_session,
+                        link.link_id,
+                        conversation_state="completed",
+                        turn_state="completed",
+                        clear_active_turn_id=True,
+                        last_result_turn_id="turn-result",
+                        last_result_summary="Tests passed.",
+                        completed=True,
+                    )
+                await db_session.commit()
+
+    agent_loop = _background_work_agent_loop(session_factory, _WorkerScheduler())
+    result = await agent_loop._handle_managed_conversation_tool(
+        ToolCall(
+            call_id="call-wait-background",
+            name="agent_conversation_wait",
+            arguments={"conversation_id": "conv-target", "timeout_seconds": 30},
+        ),
+        ctx=_background_work_ctx(controller.conversation_id),
+    )
+
+    payload = json.loads(result.output)
+    assert payload["status"] == "completed"
+    assert payload["waited"] is True
+    assert payload["observed_physical_turn_id"] == "turn-result"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_agent_conversation_wait_on_a_background_worker_yields_to_queued_input(
+    tmp_path: Path,
+) -> None:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'managed-wait-bg-yield.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    controller = await _create_background_work_base(session_factory)
+    async with session_factory() as db_session:
+        link = await _create_managed_link_for_background_work(
+            db_session,
+            controller.conversation_id,
+            title="Target",
+            target_conversation_id="conv-target",
+        )
+        await update_managed_conversation_link(
+            db_session,
+            link.link_id,
+            conversation_state="open",
+            turn_state="background",
+            clear_active_turn_id=True,
+            last_result_turn_id="turn-send",
+            notify_on_completion=True,
+        )
+        await db_session.commit()
+
+    class _IdleWorkerScheduler:
+        async def wait_for_turn(self, *_args: object, **_kwargs: object) -> None:
+            raise AssertionError("a yielded wait must not wait for a worker turn")
+
+        def turn_scope_change_generation(self, _conversation_id: str) -> int:
+            return 0
+
+        async def wait_for_turn_scope_change(self, *_args: object, **_kwargs: object) -> None:
+            await asyncio.sleep(0.05)
+
+    async def _queued_input(_baseline: object) -> str:
+        return "queued_user_input"
+
+    ctx = _background_work_ctx(controller.conversation_id)
+    ctx.wait_for_boundary_input = _queued_input
+    agent_loop = _background_work_agent_loop(session_factory, _IdleWorkerScheduler())
+    result = await asyncio.wait_for(
+        agent_loop._handle_managed_conversation_tool(
+            ToolCall(
+                call_id="call-wait-background-input",
+                name="agent_conversation_wait",
+                arguments={"conversation_id": "conv-target", "timeout_seconds": 600},
+            ),
+            ctx=ctx,
+        ),
+        timeout=10,
+    )
+
+    payload = json.loads(result.output)
+    assert payload["waited"] is False
+    assert payload["wait_yield_reason"] == "queued_user_input"
+    assert payload["status"] == "background"
     await engine.dispose()
 
 
@@ -12207,6 +12369,59 @@ async def test_task_step_profile_removes_task_management(profile: ResolvedStepPr
     assert result.metadata["code"] == "tool_not_in_profile"
 
 
+@pytest.mark.parametrize(
+    ("profile", "expected"),
+    [
+        (None, {"list_credentials"}),
+        (
+            ResolvedStepProfile(
+                profile_id="custom:contained",
+                mode=StepProfileMode.HARD,
+                config=StepProfileConfig(tool_overrides=StepToolOverrides(include=["delegate"])),
+            ),
+            set(),
+        ),
+        (
+            ResolvedStepProfile(
+                profile_id="custom:credentials-only",
+                mode=StepProfileMode.HARD,
+                config=StepProfileConfig(
+                    tool_overrides=StepToolOverrides(include=["list_credentials"])
+                ),
+            ),
+            {"list_credentials"},
+        ),
+    ],
+    ids=["no-profile", "hard-without-credentials", "hard-with-credential-listing"],
+)
+@pytest.mark.asyncio
+async def test_credential_listing_follows_the_credential_tool_scope(
+    profile: ResolvedStepProfile | None, expected: set[str]
+) -> None:
+    loop = object.__new__(AgentLoop)
+    ctx = StepContext(
+        step_definition=StepDefinition(name="task", type="run", prompt=""),
+        session=_SessionStub(session_id="sess-1", intaris_session_id="sess-1"),
+        conversation=ConversationModel(
+            conversation_id="conv-1",
+            user_email="user@example.com",
+            agent_id="agent-1",
+            context=ConversationContext(type="task", ref="task-1"),
+        ),
+        agent=AgentDefinition(agent_id="agent-1", owner_email="user@example.com", name="Agent"),
+        policy=WORKFLOW_POLICY,
+        task_id="task-1",
+        orchestration_mode=OrchestrationMode.TASK_PRIMARY,
+        tool_registry=ToolRegistry(),
+    )
+    ctx.tool_profile = profile
+
+    exposure = loop._build_controller_tool_exposure(ctx)
+    visible = {tool.name for tool in [*exposure.definitions, *exposure.deferred_definitions]}
+
+    assert visible & {"list_credentials"} == expected
+
+
 def test_async_orchestration_does_not_end_task_primary_step() -> None:
     ctx = StepContext(
         step_definition=StepDefinition(name="task", type="run", prompt=""),
@@ -12935,7 +13150,8 @@ async def test_auto_compaction_requires_the_measured_prompt_above_the_exhaustion
     if projected_tokens >= 200000:
         assert auto_compact_saw_model_call
         assert not any(auto_compact_saw_model_call)
-        assert not fake_llm.calls
+        # Nothing could be compacted: only a prompt within the 272,000 budget is sent.
+        assert len(fake_llm.calls) == (1 if projected_tokens == 200000 else 0)
     else:
         assert output.summary == "Done."
         assert ctx.compaction_recursion_depth == 0
@@ -15049,6 +15265,7 @@ def test_static_surface_reduces_schemas_without_losing_managed_controls() -> Non
     admin_names = {
         "manage_agents",
         "manage_mcp",
+        "manage_credentials",
         "skill_write",
         "skill_patch",
         "skill_asset_write",
@@ -15072,7 +15289,7 @@ def test_static_surface_reduces_schemas_without_losing_managed_controls() -> Non
     previous_names = {tool.name for tool in previous_default_surface}
     reduced_names = {tool.name for tool in reduced_surface}
 
-    assert len(deferred_builtin_names) == 57
+    assert len(deferred_builtin_names) == 59
     assert previous_names & deferred_builtin_names == deferred_builtin_names
     assert not reduced_names & deferred_builtin_names
     assert sum(
@@ -18790,6 +19007,299 @@ async def test_delegated_child_runtime_rejects_parent_owned_tools_without_side_e
         }
         for event in flushed_events
     )
+
+
+_ALICE = "alice@example.com"
+_BOB = "bob@example.com"
+
+
+async def _run_shared_agent_credential_turn(
+    tmp_path: Path,
+    *,
+    executor_owner: str | None,
+    tool_name: str,
+    arguments: dict[str, object],
+    notifications: Callable[[Any], object],
+    executor_owner_after_inference: str | None = None,
+) -> tuple[dict[str, Any], StepContext, Any, Any]:
+    """Run one turn of bob on alice's agent whose allowlist names only `team-token`.
+
+    With ``executor_owner_after_inference`` the grant changes while the model
+    runs: eligibility refreshes before inference see ``executor_owner``, later
+    ones the new owner.
+    """
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'shared.db'}")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    key_path = tmp_path / "credential-key"
+    key_path.write_bytes(base64.urlsafe_b64encode(os.urandom(32)))
+    credentials = EncryptedDBCredentialsProvider(factory, str(key_path))
+    async with factory() as db:
+        for email in (_ALICE, _BOB):
+            await create_user(db, email, email, "test-hash")
+        await create_agent(
+            db,
+            agent_id="shared-agent",
+            owner_email=_ALICE,
+            name="Shared",
+            permissions={"allowed_credentials": ["team-token"]},
+        )
+        conversation = await create_conversation(
+            db, _BOB, "shared-agent", "web", conversation_id="conv-shared"
+        )
+        session = await create_session(
+            db, conversation.conversation_id, _BOB, "shared-agent", session_id="session-shared"
+        )
+        await db.commit()
+    for user, value in ((_ALICE, "alice-value"), (_BOB, "bob-value")):
+        await credentials.upsert_credential(
+            credential_id="team-token",
+            user_email=user,
+            kind="token",
+            label=f"Team token of {user}",
+            payload={"token": value},
+        )
+    llm = _DelegatedForbiddenToolThenTextLLM(tool_name, arguments)
+    agent_loop = AgentLoop(
+        providers=SimpleNamespace(llm=llm, guardrails=_NoopGuardrails(), credentials=credentials),
+        session_manager=_NoopSessionManager(session_factory=factory),
+        session_cache=_NoopSessionCache(),
+        context_assembler=_FakeContextAssembler(),
+        compaction_strategy=SimpleNamespace(),
+        tool_router=SimpleNamespace(),
+        remember_queue=_NoopRememberQueue(),
+        event_bus=_NoopEventBus(),
+        session_lock=SessionLock(),
+        pause_waiter=PauseWaiter(),
+    )
+    agent_loop.notification_service = notifications(credentials)
+    ctx = StepContext(
+        step_definition=StepDefinition(
+            name="chat", type="run", prompt="Use the token.", require_deliverable=False
+        ),
+        session=session,
+        conversation=conversation,
+        agent=AgentDefinition(
+            agent_id="shared-agent",
+            owner_email=_ALICE,
+            name="Shared",
+            permissions=AgentPermissions(allowed_credentials=["team-token"]),
+        ),
+        policy=CHAT_POLICY,
+        user_message="Use the token.",
+        interaction_mode="step_requests",
+        controller_tool_surface=CONTROLLER_TOOL_SURFACE_DIRECT_CHAT,
+        runtime_info={"executor_owner_email": executor_owner} if executor_owner else {},
+    )
+    if executor_owner_after_inference is not None:
+
+        async def refresh(pool: ExecutorPool) -> ExecutorPool:
+            owner = executor_owner_after_inference if llm.calls else executor_owner
+            return replace(pool, executor_owner_email=owner)
+
+        ctx.executor_pool = ExecutorPool()
+        ctx.refresh_executor_pool = refresh
+    try:
+        output = await agent_loop.run_step(ctx)
+    finally:
+        await engine.dispose()
+    assert output is not None and output.error is None
+    tool_message = next(message for message in llm.calls[1] if message.get("role") == "tool")
+    content = str(tool_message["content"])
+    payload = content[content.index("{") : content.rindex("}") + 1]
+    return json.loads(payload), ctx, factory, credentials
+
+
+@pytest.mark.asyncio
+async def test_grantee_on_owner_executor_lists_the_owners_allowed_credentials(
+    tmp_path: Path,
+) -> None:
+    result, _ctx, _factory, _credentials = await _run_shared_agent_credential_turn(
+        tmp_path,
+        executor_owner=_ALICE,
+        tool_name="list_credentials",
+        arguments={},
+        notifications=lambda _credentials: SimpleNamespace(),
+    )
+
+    assert [(item["credential_id"], item["label"]) for item in result["credentials"]] == [
+        ("team-token", f"Team token of {_ALICE}")
+    ]
+    assert "alice-value" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_list_credentials_follows_a_grant_switched_to_grantee_during_inference(
+    tmp_path: Path,
+) -> None:
+    result, _ctx, _factory, _credentials = await _run_shared_agent_credential_turn(
+        tmp_path,
+        executor_owner=_ALICE,
+        executor_owner_after_inference=_BOB,
+        tool_name="list_credentials",
+        arguments={},
+        notifications=lambda _credentials: SimpleNamespace(),
+    )
+
+    assert [item["label"] for item in result["credentials"]] == [f"Team token of {_BOB}"]
+
+
+@pytest.mark.asyncio
+async def test_request_credential_follows_a_grant_switched_to_owner_during_inference(
+    tmp_path: Path,
+) -> None:
+    notifications = SimpleNamespace(
+        create=AsyncMock(side_effect=AssertionError("grantee was prompted")),
+        wait_for_resolution=AsyncMock(side_effect=AssertionError("grantee was prompted")),
+    )
+
+    result, _ctx, _factory, credentials = await _run_shared_agent_credential_turn(
+        tmp_path,
+        executor_owner=_BOB,
+        executor_owner_after_inference=_ALICE,
+        tool_name="request_credential",
+        arguments={"credential_id": "extra", "kind": "token", "label": "Extra"},
+        notifications=lambda _credentials: notifications,
+    )
+
+    assert result["code"] == "owner_must_provide"
+    notifications.create.assert_not_awaited()
+    assert await credentials.get_credential("extra", _BOB) is None
+
+
+@pytest.mark.asyncio
+async def test_request_credential_refuses_the_reserved_challenge_namespace(
+    tmp_path: Path,
+) -> None:
+    notifications = SimpleNamespace(
+        create=AsyncMock(side_effect=AssertionError("user was prompted")),
+        wait_for_resolution=AsyncMock(side_effect=AssertionError("user was prompted")),
+    )
+
+    result, _ctx, _factory, _credentials = await _run_shared_agent_credential_turn(
+        tmp_path,
+        executor_owner=_BOB,
+        tool_name="request_credential",
+        arguments={"credential_id": "challenge_auth_1", "kind": "text", "label": "Code"},
+        notifications=lambda _credentials: notifications,
+    )
+
+    assert result["error"] == "invalid_tool_arguments"
+    assert result["reason"] == "reserved_credential_namespace"
+    notifications.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["list_credentials", "request_credential"])
+async def test_shared_agent_without_executor_owner_uses_nobodys_credentials(
+    tmp_path: Path, tool_name: str
+) -> None:
+    notifications = SimpleNamespace(
+        create=AsyncMock(side_effect=AssertionError("grantee was prompted")),
+        wait_for_resolution=AsyncMock(side_effect=AssertionError("grantee was prompted")),
+    )
+
+    result, _ctx, _factory, credentials = await _run_shared_agent_credential_turn(
+        tmp_path,
+        executor_owner=None,
+        tool_name=tool_name,
+        arguments=(
+            {"credential_id": "extra", "kind": "token", "label": "Extra"}
+            if tool_name == "request_credential"
+            else {}
+        ),
+        notifications=lambda _credentials: notifications,
+    )
+
+    assert result["code"] == "credential_owner_unavailable"
+    assert "credentials" not in result
+    assert "value" not in json.dumps(result)
+    notifications.create.assert_not_awaited()
+    assert await credentials.get_credential("extra", _BOB) is None
+
+
+@pytest.mark.asyncio
+async def test_grantee_on_owner_executor_is_told_the_owner_must_provide_credentials(
+    tmp_path: Path,
+) -> None:
+    notifications = SimpleNamespace(
+        create=AsyncMock(side_effect=AssertionError("grantee was prompted")),
+        wait_for_resolution=AsyncMock(side_effect=AssertionError("grantee was prompted")),
+    )
+
+    result, ctx, factory, credentials = await _run_shared_agent_credential_turn(
+        tmp_path,
+        executor_owner=_ALICE,
+        tool_name="request_credential",
+        arguments={"credential_id": "extra", "kind": "token", "label": "Extra"},
+        notifications=lambda _credentials: notifications,
+    )
+
+    assert result["code"] == "owner_must_provide"
+    assert result["credential_id"] == "extra"
+    assert result["credential_usable_by_agent"] is False
+    notifications.create.assert_not_awaited()
+    assert await credentials.get_credential("extra", _BOB) is None
+    assert await credentials.get_credential("extra", _ALICE) is None
+    assert ctx.agent.permissions is not None
+    assert ctx.agent.permissions.allowed_credentials == ["team-token"]
+
+
+@pytest.mark.asyncio
+async def test_grantee_on_own_executor_stores_but_cannot_allow_a_new_credential(
+    tmp_path: Path,
+) -> None:
+    class _Notifications:
+        def __init__(self, credentials: Any) -> None:
+            self.credentials = credentials
+            self.create = AsyncMock()
+            self.wait_for_resolution = AsyncMock(side_effect=self.bob_answers)
+
+        async def bob_answers(self, _pause_id: str, **_: object) -> PauseResolution:
+            # The resolution owner stores the value in the responder's own store.
+            await self.credentials.upsert_credential(
+                credential_id="extra",
+                user_email=_BOB,
+                kind="token",
+                label="Extra",
+                payload={"token": "bob-extra"},
+            )
+            return PauseResolution(
+                decision="approve",
+                data={
+                    "credential_id": "extra",
+                    "credential_label": "Extra",
+                    "credential_kind": "token",
+                },
+            )
+
+        async def get(self, _pause_id: str) -> object:
+            return SimpleNamespace(payload={"origin_agent_id": "shared-agent"})
+
+    result, ctx, factory, credentials = await _run_shared_agent_credential_turn(
+        tmp_path,
+        executor_owner=_BOB,
+        tool_name="request_credential",
+        arguments={"credential_id": "extra", "kind": "token", "label": "Extra"},
+        notifications=_Notifications,
+    )
+
+    assert result["credential_id"] == "extra"
+    assert result["credential_usable_by_agent"] is False
+    assert result["credential_unusable_reason"] == "not_allowed_by_agent_owner"
+    assert result["agent_permissions_updated"] is False
+    assert "bob-extra" not in json.dumps(result)
+    assert ctx.agent.permissions is not None
+    assert ctx.agent.permissions.allowed_credentials == ["team-token"]
+    async with factory() as db:
+        row = await get_agent(db, "shared-agent")
+    assert row is not None
+    assert row.permissions["allowed_credentials"] == ["team-token"]
+    with pytest.raises(CredentialAccessError) as refused:
+        await credentials.resolve_ref("$credential:extra.token", agent=ctx.agent, user_email=_BOB)
+    assert refused.value.code == "credential_not_allowed"
 
 
 @pytest.mark.asyncio

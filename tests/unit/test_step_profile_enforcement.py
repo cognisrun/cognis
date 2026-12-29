@@ -292,6 +292,39 @@ async def test_in_profile_call_is_still_evaluated_by_intaris(decision: str) -> N
         assert result.output.endswith("handled") or "handled" in result.output
 
 
+@pytest.mark.asyncio
+async def test_router_keeps_a_hard_profile_listing_on_the_builtin_credential_store() -> None:
+    from cognis.tools.builtin.workflow import LIST_CREDENTIALS_TOOL
+
+    guardrails = _Guardrails()
+    executor = _Executor()
+    router = ToolRouter(guardrails=guardrails, non_bypassable_patterns=[])
+    registry = _registry(LIST_CREDENTIALS_TOOL)
+    scope = _hard_scope([LIST_CREDENTIALS_TOOL.name])
+
+    async def run(call_id: str, arguments: dict[str, Any]) -> ToolResult:
+        return await router.execute(
+            ToolCall(call_id=call_id, name=LIST_CREDENTIALS_TOOL.name, arguments=arguments),
+            _session(),
+            _agent({"*": Permission.EVALUATE}),
+            registry,
+            executor,
+            tool_scope=scope,
+        )
+
+    for call_id, store in (("vault-alias", "vault"), ("vault-id", "home")):
+        refused = await run(call_id, {"store": store})
+        assert refused.is_error, store
+        assert json.loads(refused.output)["reason"] == TOOL_NOT_IN_PROFILE
+        assert refused.metadata["execution_state"] == "not_dispatched"
+    assert guardrails.evaluate_calls == 0
+
+    for call_id, arguments in (("builtin", {}), ("builtin-explicit", {"store": "cognis"})):
+        admitted = await run(call_id, arguments)
+        assert not admitted.is_error and "handled" in admitted.output, call_id
+    assert guardrails.evaluate_calls >= 1  # admitted calls keep the Intaris evaluation
+
+
 # Real turns ---------------------------------------------------------------
 
 

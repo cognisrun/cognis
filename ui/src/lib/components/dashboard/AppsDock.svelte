@@ -5,6 +5,7 @@
   import AppTile from '$lib/components/packages/AppTile.svelte';
   import HealthDot from '$lib/components/packages/HealthDot.svelte';
   import Badge from '$lib/components/ui/Badge.svelte';
+  import HScrollFrame from '$lib/components/ui/HScrollFrame.svelte';
   import '$lib/components/store/store.css';
   import { flip } from 'svelte/animate';
   import { hscroll } from '$lib/dashboard/hscroll';
@@ -24,7 +25,8 @@
 </script>
 
 {#if tiles.length}
-  <nav class={`flex min-w-0 gap-3 py-1 ${className}`} aria-label="Apps" data-testid="dashboard-app-strip" use:hscroll use:list.attach>
+  <HScrollFrame class={className}>
+  <nav class="flex min-w-0 gap-3 py-1" aria-label="Apps" data-testid="dashboard-app-strip" use:hscroll use:list.attach>
     {#each tiles as item (item.id)}
       <div class="flex shrink-0" animate:flip={flipOptions()}>
       <AppTile id={item.id} title={item.title} entry={item.entry} class="w-[4.5rem] shrink-0" moreClass="left-0 top-0"
@@ -47,4 +49,5 @@
       <span class="text-xs text-secondary">More</span>
     </a>
   </nav>
+  </HScrollFrame>
 {/if}

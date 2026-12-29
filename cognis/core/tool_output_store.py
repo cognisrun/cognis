@@ -134,7 +134,7 @@ class AnchorReadResult:
 
 
 _MAX_SEARCH_MATCHES = 100
-_MAX_LINE_LENGTH = 2000
+MAX_LINE_LENGTH = 2000
 _ANCHOR_LINE_RE = re.compile(r"^\[\[(?P<anchor>[^\]]+)\]\]$")
 
 
@@ -739,8 +739,8 @@ class ToolOutputStore:
         # Number each line and truncate long lines
         numbered: list[str] = []
         for i, line in enumerate(selected, start=start_idx + 1):
-            if len(line) > _MAX_LINE_LENGTH:
-                line = line[:_MAX_LINE_LENGTH] + "... (line truncated)"
+            if len(line) > MAX_LINE_LENGTH:
+                line = line[:MAX_LINE_LENGTH] + "... (line truncated)"
             numbered.append(f"{i}: {line}")
 
         return ReadResult(
@@ -786,13 +786,13 @@ class ToolOutputStore:
                 total_matches += 1
                 if len(matches) < _MAX_SEARCH_MATCHES:
                     display_line = line
-                    if len(display_line) > _MAX_LINE_LENGTH:
-                        display_line = display_line[:_MAX_LINE_LENGTH] + "..."
+                    if len(display_line) > MAX_LINE_LENGTH:
+                        display_line = display_line[:MAX_LINE_LENGTH] + "..."
                     ctx_before = [
-                        all_lines[j][:_MAX_LINE_LENGTH] for j in range(max(0, i - context_lines), i)
+                        all_lines[j][:MAX_LINE_LENGTH] for j in range(max(0, i - context_lines), i)
                     ]
                     ctx_after = [
-                        all_lines[j][:_MAX_LINE_LENGTH]
+                        all_lines[j][:MAX_LINE_LENGTH]
                         for j in range(i + 1, min(len(all_lines), i + 1 + context_lines))
                     ]
                     matches.append(
@@ -870,8 +870,8 @@ class ToolOutputStore:
         end_idx = min(len(all_lines), selected.end_line + after_lines)
         numbered: list[str] = []
         for i, line in enumerate(all_lines[start_idx:end_idx], start=start_idx + 1):
-            if len(line) > _MAX_LINE_LENGTH:
-                line = line[:_MAX_LINE_LENGTH] + "... (line truncated)"
+            if len(line) > MAX_LINE_LENGTH:
+                line = line[:MAX_LINE_LENGTH] + "... (line truncated)"
             numbered.append(f"{i}: {line}")
         return AnchorReadResult(anchor=selected, content="\n".join(numbered))
 

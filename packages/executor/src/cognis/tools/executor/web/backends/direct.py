@@ -131,7 +131,10 @@ class DirectBackend:
                 options=options,
                 timeout=min(float(timeout), 30.0),
             )
-        from cognis.tools.executor.web.extraction_process import format_response_in_process
+        from cognis.tools.executor.web.extraction_process import (
+            ExtractionProcessUnavailable,
+            format_response_in_process,
+        )
 
         try:
             return await format_response_in_process(
@@ -148,6 +151,9 @@ class DirectBackend:
                 is_error=True,
                 metadata={"failure_category": "extraction_timeout"},
             )
+        except ExtractionProcessUnavailable as exc:
+            logger.warning("web: extraction process unavailable (%s)", exc.reason)
+            return exc.tool_result()
         except RuntimeError:
             return ToolResult(
                 output="Web page extraction failed.",
@@ -475,24 +481,28 @@ async def _format_pdf_response_in_process(
     timeout: float,
 ) -> ToolResult:
     """Parse untrusted PDFs in a process that can be forcibly terminated."""
-    context = multiprocessing.get_context("spawn")
-    result_queue = context.Queue(maxsize=1)
-    process = context.Process(
-        target=_pdf_format_worker,
-        args=(
-            result_queue,
-            response.status_code,
-            dict(response.headers),
-            response.content,
-            str(response.url),
-            output_format,
-            requested_url,
-            source_url,
-            options,
-        ),
-        daemon=True,
+    from cognis.tools.executor.web.extraction_process import (
+        ExtractionProcessUnavailable,
+        start_worker,
     )
-    process.start()
+
+    try:
+        result_queue, process = start_worker(
+            _pdf_format_worker,
+            (
+                response.status_code,
+                dict(response.headers),
+                response.content,
+                str(response.url),
+                output_format,
+                requested_url,
+                source_url,
+                options,
+            ),
+        )
+    except ExtractionProcessUnavailable as exc:
+        logger.warning("web: PDF extraction process unavailable (%s)", exc.reason)
+        return exc.tool_result()
     terminated = False
     try:
         try:

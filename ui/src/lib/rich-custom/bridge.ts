@@ -49,6 +49,8 @@ export interface CustomFrameHost {
    * off needs no gesture. Resolves whether the screen is kept awake for this view now.
    */
   keepAwake(on: boolean, activated: boolean): Promise<boolean>;
+  /** The person pressed the window switcher's keys inside the view, or with `held` false released Ctrl. */
+  switchWindow(back: boolean, held: boolean): void;
   error(message: string): void;
   /** The block tried to navigate; the shell refused it and removed the block. */
   navigated(): void;
@@ -126,6 +128,11 @@ export function connectCustomFrame(frame: HTMLIFrameElement, host: CustomFrameHo
         host.asset(message.names).then(result => reply(message.request, true, result), error => reply(message.request, false, reason(error)));
         return;
       case 'resize': host.resize(message.height); return;
+      case 'switch_window':
+        // Only for a key press inside the view, as for open_link: a view must not move the focus on its own. The
+        // release follows once the switcher has already taken the focus, and can only end what the press began.
+        if (!message.held || (message.activated && document.activeElement === frame)) host.switchWindow(message.back, message.held);
+        return;
       case 'error': host.error(message.message); return;
       case 'navigated': host.navigated(); return;
       case 'set_params':

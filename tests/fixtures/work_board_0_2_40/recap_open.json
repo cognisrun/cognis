@@ -1,0 +1,16 @@
+[
+  "DELETE FROM w.recap_confirmed WHERE sweep_id <> $sweep AND (sweep_id IN (SELECT sweep_id FROM w.sweeps WHERE started_at < now() - INTERVAL 6 HOUR) OR sweep_id NOT IN (SELECT sweep_id FROM w.sweeps))",
+  "DELETE FROM w.recap_stage WHERE sweep_id = $sweep",
+  "DELETE FROM w.recap_seen WHERE sweep_id = $sweep",
+  "INSERT INTO w.recap_seen (sweep_id, period, starts_on, ends_on, digest) SELECT $sweep, 'none', today, today, '' FROM w.recap_settings",
+  "INSERT INTO w.recap_seen (sweep_id, period, starts_on, ends_on, digest) SELECT $sweep, period, starts_on, ends_on, digest FROM w.recap_due WHERE facts > 0",
+  "DELETE FROM w.recap_seen_items WHERE sweep_id = $sweep",
+  "INSERT INTO w.recap_seen_items (sweep_id, item_id, version) SELECT $sweep, item_id, version FROM w.recap_items",
+  "DELETE FROM w.recaps WHERE digest = 'quiet' AND (period, starts_on) NOT IN (SELECT (period, starts_on) FROM w.recap_periods) AND NOT EXISTS (SELECT 1 FROM w.recap_lines l WHERE l.period = recaps.period AND l.starts_on = recaps.starts_on AND l.person_at IS NOT NULL)",
+  "DELETE FROM w.recap_lines WHERE (period, starts_on) NOT IN (SELECT (period, starts_on) FROM w.recaps)",
+  "CREATE TEMP TABLE quiet AS SELECT p.period, p.starts_on, p.ends_on, e.section, e.text, e.days FROM w.recap_periods p JOIN w.recap_empty_days e ON e.period = p.period AND e.starts_on = p.starts_on WHERE p.facts = 0 AND NOT EXISTS (SELECT 1 FROM w.recaps r WHERE r.period = p.period AND r.starts_on = p.starts_on AND ((r.digest = 'quiet' AND r.ends_on = p.ends_on) OR EXISTS (SELECT 1 FROM w.recap_lines l WHERE l.period = r.period AND l.starts_on = r.starts_on AND l.person_at IS NOT NULL)))",
+  "DELETE FROM w.recap_lines WHERE (period, starts_on) IN (SELECT (period, starts_on) FROM quiet)",
+  "INSERT INTO w.recap_lines (period, starts_on, n, section, text, agents, evidence, quiet) SELECT period, starts_on, CASE section WHEN 'done' THEN 0 ELSE -1 END, section, text, '[]', '[]', days FROM quiet",
+  "INSERT INTO w.recaps (period, starts_on, ends_on, language, digest, dropped, written_at) SELECT DISTINCT q.period, q.starts_on, q.ends_on, s.language, 'quiet', 0, now() FROM quiet q, w.recap_settings s ON CONFLICT (period, starts_on) DO UPDATE SET ends_on = excluded.ends_on, language = excluded.language, digest = excluded.digest, dropped = 0, written_at = excluded.written_at",
+  "SELECT (SELECT count(*) FROM w.recap_seen WHERE sweep_id = $sweep AND period <> 'none') AS due, (SELECT language FROM w.recap_settings) AS language, CAST(to_json(coalesce((SELECT list({'period': d.period, 'starts_on': d.starts_on, 'ends_on': d.ends_on, 'title': t.title, 'days_off': d.skipped, 'latest': d.n = 1, 'facts': d.facts} ORDER BY d.due_rank) FROM w.recap_due d JOIN w.recap_titles t ON t.period = d.period AND t.starts_on = d.starts_on AND t.language = 'en' WHERE d.facts > 0), [])) AS VARCHAR) AS periods, CAST(to_json(coalesce((SELECT list({'period': c.period, 'starts_on': c.starts_on, 'source': c.source, 'complete_days': c.complete_days, 'days': c.days, 'not_complete_from': c.first_missing} ORDER BY c.starts_on DESC, c.source) FROM w.recap_coverage c JOIN w.recap_due d ON d.period = c.period AND d.starts_on = c.starts_on WHERE c.complete_days < c.days), [])) AS VARCHAR) AS gaps"
+]

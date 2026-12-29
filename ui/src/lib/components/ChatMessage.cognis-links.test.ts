@@ -143,7 +143,7 @@ describe('chat message links to Cognis apps and documents', () => {
     expect(unavailable).toHaveTextContent('archiv');
     expect(unavailable?.closest('a')).toBeNull();
 
-    expect(screen.getByRole('link', { name: 'ČT24' })).toHaveAttribute('href', 'https://ct24.ceskatelevize.cz/');
+    expect(screen.getByRole('link', { name: /^ČT24/ })).toHaveAttribute('href', 'https://ct24.ceskatelevize.cz/');
     expect(view.container.querySelector('code')).toHaveTextContent(`/d/${NOTES}`);
     expect(request).toHaveBeenCalledTimes(1);
     expect(JSON.parse(request.mock.calls[0][1].body).links).toEqual([`/d/${EDITION}?from=apps`, `/d/${NOTES}`, `/d/${GONE}`]);

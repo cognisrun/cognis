@@ -8,13 +8,19 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import httpx
 import pytest
 from PIL import Image, ImageDraw
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
 from cognis.models.task import TaskStatus
 from cognis.models.tool import ToolResult
 from cognis.models.workflow import StepDefinition, Workflow
+from cognis.providers.llm.codex import CodexAuth
+from cognis.providers.llm.codex_transport import DirectCodexTransport
+from cognis.providers.llm.service import LLMService
+from cognis.store.models import Base, LLMProvider
 from cognis.store.queries import create_artifact_record, create_conversation, create_session
 from cognis.tools.builtin.artifact_tools import ARTIFACT_READ_TOOL, handle_artifact_tool
 from cognis.tools.registry import RegisteredTool, ToolRegistry
@@ -272,3 +278,237 @@ async def test_deterministic_analysis_maps_to_next_step(analysis_runtime, monkey
         "roaster": "Synthetic Coffee",
     }
     assert result.result_summary == "Roaster: Synthetic Coffee"
+
+
+OPTIONAL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        **SCHEMA["properties"],
+        "roast_level": {"type": "string", "enum": ["light", "dark"], "description": "Printed."},
+        "notes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"note": {"type": "string"}, "page": {"type": "integer"}},
+                "required": ["note"],
+            },
+        },
+    },
+    "required": SCHEMA["required"],
+}
+
+
+@pytest.fixture
+async def codex(analysis_runtime, tmp_path, monkeypatch, usage_capture):
+    """The real provider stack over a scripted Codex backend; no request leaves the process."""
+    db = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/codex.db")
+    async with db.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(db, expire_on_commit=False)
+    async with factory() as session:
+        session.add(
+            LLMProvider(
+                provider_id="codex",
+                display_name="ChatGPT Subscription",
+                location="controller",
+                backend="litellm",
+                # A saved catalogue entry names the capabilities it was discovered with.
+                config={
+                    "preset": "chatgpt",
+                    "codex_transport": "direct",
+                    "models": [{"model_id": "gpt-6-luna", "supports_responses_api": True}],
+                },
+                status="active",
+            )
+        )
+        await session.commit()
+    backend = SimpleNamespace(formats=[], answer=None)
+
+    def handle(request):
+        text_format = json.loads(request.content)["text"]["format"]
+        backend.formats.append(text_format)
+        answer = backend.answer(text_format)
+        if isinstance(answer, httpx.Response):
+            return answer
+        events = [
+            {"type": "response.output_item.added", "item": {"type": "message", "id": "m"}},
+            {"type": "response.output_text.delta", "item_id": "m", "delta": json.dumps(answer)},
+            {"type": "response.completed", "response": {"status": "completed"}},
+        ]
+        return httpx.Response(200, text="".join(f"data: {json.dumps(e)}\n\n" for e in events))
+
+    async def auth(self, row):
+        return CodexAuth(access_token="synthetic", account_id="synthetic")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(LLMService, "_chatgpt_codex_auth", auth)
+    monkeypatch.setattr(DirectCodexTransport, "_http_client", lambda self: client)
+    service = LLMService(factory, usage_capture=usage_capture)
+    monkeypatch.setattr(
+        "cognis.tools.builtin.artifact_tools._get_attachment_analysis_route",
+        AsyncMock(return_value=("gpt-6-luna", "codex")),
+    )
+    analysis_runtime.llm.generate = service.generate
+    analysis_runtime.llm.get_model_info = service.get_model_info
+
+    async def read(schema):
+        return await analysis_runtime.read(
+            {"output_schema": schema, "prompt": "Extract the coffee label."}, current_model=None
+        )
+
+    backend.read = read
+    try:
+        yield backend
+    finally:
+        await service.aclose()
+        await db.dispose()
+
+
+def constrained_only_by_a_strict_schema(answer):
+    """A model that wraps its answer unless the format forces the fields to the root."""
+    return lambda sent: answer if sent.get("strict") else {"properties": answer}
+
+
+@pytest.mark.asyncio
+async def test_codex_is_held_to_the_requested_fields(codex):
+    # The model says null for what it did not find; the caller sees such an optional field as absent.
+    codex.answer = constrained_only_by_a_strict_schema(
+        {**DATA, "roast_level": None, "notes": [{"note": "Berries", "page": None}]}
+    )
+    result = await codex.read(OPTIONAL_SCHEMA)
+
+    assert not result.is_error, result.output
+    assert json.loads(result.output)["data"] == {**DATA, "notes": [{"note": "Berries"}]}
+    assert codex.formats == [
+        {
+            "type": "json_schema",
+            "name": "artifact_analysis",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "roaster": {"type": "string"},
+                    "weight": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "origin": {"type": ["string", "null"]},
+                    "roast_date": {"type": ["string", "null"]},
+                    "process": {"type": "string", "enum": ["washed", "natural"]},
+                    "roast_level": {
+                        "type": ["string", "null"],
+                        "enum": ["light", "dark", None],
+                        "description": "Printed.",
+                    },
+                    "notes": {
+                        "type": ["array", "null"],
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "note": {"type": "string"},
+                                "page": {"type": ["integer", "null"]},
+                            },
+                            "required": ["note", "page"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": [*SCHEMA["required"], "roast_level", "notes"],
+                "additionalProperties": False,
+            },
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_format_the_backend_refuses_ends_where_it_did_before(codex):
+    refusal = {
+        "error": {
+            "message": "Invalid schema for response_format 'artifact_analysis': "
+            "In context=('properties', 'roaster'), 'length' is not permitted.",
+            "type": "invalid_request_error",
+            "param": "text.format.schema",
+            "code": "invalid_json_schema",
+        }
+    }
+    codex.answer = lambda sent: (
+        httpx.Response(400, json=refusal) if sent["type"] == "json_schema" else DATA
+    )
+    result = await codex.read(SCHEMA)
+    assert not result.is_error, result.output
+    assert json.loads(result.output)["data"] == DATA
+    assert codex.formats[-1] == {"type": "json_object"}
+
+
+@pytest.mark.asyncio
+async def test_another_refused_request_is_not_repeated(codex):
+    codex.answer = lambda sent: httpx.Response(
+        400, json={"error": {"message": "Image is too small", "code": "invalid_image"}}
+    )
+    result = await codex.read(SCHEMA)
+    assert result.is_error
+    assert len(codex.formats) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "open_part",
+    [
+        {"type": "object"},
+        {"type": "array"},
+        {"type": "object", "properties": {"id": {"type": "string"}}, "enum": [{"id": "A"}, {}]},
+    ],
+    ids=["any-object", "any-list", "listed-objects"],
+)
+async def test_a_schema_that_cannot_be_strict_is_sent_as_before(codex, open_part):
+    schema = {**SCHEMA, "properties": {**SCHEMA["properties"], "extra": open_part}}
+    codex.answer = lambda sent: DATA
+    result = await codex.read(schema)
+    assert not result.is_error, result.output
+    assert not codex.formats[0].get("strict")
+
+
+@pytest.mark.asyncio
+async def test_the_log_tells_the_shape_of_an_invalid_answer_without_its_content(codex, caplog):
+    codex.answer = lambda sent: {"synthetic-key": DATA}
+    with caplog.at_level("WARNING", logger="cognis.tools.builtin.artifact_tools"):
+        result = await codex.read(SCHEMA)
+    assert result.is_error
+    shapes = [
+        record.extra_data
+        for record in caplog.records
+        if record.message == "Structured analysis answer failed validation"
+    ]
+    assert [shape["attempt"] for shape in shapes] == [1, 2]
+    for shape in shapes:
+        assert shape["root_type"] == "object"
+        assert shape["root_keys"] == 1
+        assert shape["required_missing"] == 5
+        assert shape["required_one_level_deeper"] is True
+        assert "synthetic-key" not in repr(shape)
+        assert "Kenya" not in repr(shape)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("transport", "supported"), [("direct", True), ("litellm", False)])
+async def test_only_the_direct_codex_transport_carries_a_schema(
+    tmp_path, usage_capture, transport, supported
+):
+    db = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/transport.db")
+    async with db.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(db, expire_on_commit=False)
+    async with factory() as session:
+        session.add(
+            LLMProvider(
+                provider_id="codex",
+                display_name="ChatGPT Subscription",
+                location="controller",
+                backend="litellm",
+                config={"preset": "chatgpt", "codex_transport": transport},
+                status="active",
+            )
+        )
+        await session.commit()
+    service = LLMService(factory, usage_capture=usage_capture)
+    info = await service.get_model_info("gpt-6-luna", provider_id="codex")
+    await service.aclose()
+    await db.dispose()
+    assert info.supports_structured_output is supported

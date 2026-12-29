@@ -922,7 +922,63 @@ async def _scheduled_setup(env: PackageEnv, tmp_path: Path) -> tuple[str, str]:
 
 
 @BACKENDS
-async def test_upgrade_and_remove_refuse_while_tasks_run(tmp_path: Path, backend: str) -> None:
+async def test_an_upgrade_waits_for_running_work_and_holds_new_fires(
+    tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cognis.core.packages import service as service_module
+    from cognis.store.package_fences import admit_package_fire
+
+    monkeypatch.setattr(service_module, "TASK_DRAIN_POLL_SECONDS", 0.05)
+    async with package_env(tmp_path, backend) as env:
+        configuration_id, schedule_id = await _scheduled_setup(env, tmp_path)
+        async with env.factory() as db:
+            task = await create_task(
+                db,
+                created_by=OWNER,
+                agent_id=ATLAS,
+                title="Notes",
+                source_type="scheduler",
+                source_ref=schedule_id,
+                status="running",
+            )
+            await db.commit()
+        await publish(env, tmp_path, "1.1.0")
+        await lifecycle(env).update(OWNER, PACKAGE_ID, "1.1.0")
+        upgrade = await configure(env, configuration_id=configuration_id)
+        applying = asyncio.create_task(apply(env, upgrade))
+
+        async def held() -> bool:
+            async with env.factory() as db:
+                admitted = await admit_package_fire(db, schedule_id)
+                await db.rollback()
+            return not admitted
+
+        for _ in range(200):
+            if await held():
+                break
+            await asyncio.sleep(0.02)
+        # While it waits, the setup's schedules start nothing new.
+        assert await held() and not applying.done()
+        async with env.factory() as db:
+            await db.execute(
+                sa.update(Task).where(Task.task_id == task.task_id).values(status="completed")
+            )
+            await db.commit()
+        result = await asyncio.wait_for(applying, timeout=10)
+        assert result.status == "applied"
+        assert not await held()
+
+
+@BACKENDS
+async def test_upgrade_and_remove_refuse_while_tasks_run(
+    tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+
+    from cognis.core.packages import service as service_module
+
+    monkeypatch.setattr(service_module, "TASK_DRAIN_WAIT", timedelta(0))
+    monkeypatch.setattr(service_module, "TASK_DRAIN_POLL_SECONDS", 0.01)
     async with package_env(tmp_path, backend) as env:
         configuration_id, schedule_id = await _scheduled_setup(env, tmp_path)
         async with env.factory() as db:
@@ -954,6 +1010,58 @@ async def test_upgrade_and_remove_refuse_while_tasks_run(tmp_path: Path, backend
             )
             await db.commit()
         assert (await apply(env, removal)).status == "applied"
+
+
+@BACKENDS
+async def test_a_claimed_fire_holds_an_upgrade_only_while_its_controller_holds_the_schedule(
+    tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+
+    from cognis.core.packages import service as service_module
+    from cognis.store.models import CoordinationLeaseRow
+
+    monkeypatch.setattr(service_module, "TASK_DRAIN_WAIT", timedelta(0))
+    monkeypatch.setattr(service_module, "TASK_DRAIN_POLL_SECONDS", 0.01)
+    async with package_env(tmp_path, backend) as env:
+        configuration_id, schedule_id = await _scheduled_setup(env, tmp_path)
+        now = datetime.now(UTC)
+        async with env.factory() as db:
+            db.add(
+                ScheduleFireRow(
+                    fire_id="fire_live",
+                    schedule_id=schedule_id,
+                    fire_kind="recurring",
+                    scheduled_fire_at=now - timedelta(minutes=1),
+                    status="claimed",
+                    attempt_count=0,
+                )
+            )
+            db.add(
+                CoordinationLeaseRow(
+                    resource_key=f"schedule:{schedule_id}",
+                    owner_id="controller:a",
+                    fencing_token=1,
+                    lease_expires_at=now + timedelta(minutes=5),
+                )
+            )
+            await db.commit()
+        await publish(env, tmp_path, "1.1.0")
+        await lifecycle(env).update(OWNER, PACKAGE_ID, "1.1.0")
+        upgrade = await configure(env, configuration_id=configuration_id)
+
+        assert await error(apply(env, upgrade)) == (409, "tasks_running")
+
+        # The controller stopped: its lease ran out and the fire stays claimed.
+        async with env.factory() as db:
+            await db.execute(
+                sa.update(CoordinationLeaseRow)
+                .where(CoordinationLeaseRow.resource_key == f"schedule:{schedule_id}")
+                .values(lease_expires_at=now - timedelta(minutes=1))
+            )
+            await db.commit()
+        retry = await configure(env, configuration_id=configuration_id)
+        assert (await apply(env, retry)).status == "applied"
 
 
 @BACKENDS

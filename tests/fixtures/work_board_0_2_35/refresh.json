@@ -1,0 +1,8 @@
+[
+  "DELETE FROM w.focus_rows",
+  "INSERT INTO w.focus_rows BY NAME SELECT * FROM w.focus_live",
+  "DELETE FROM w.kanban_rows",
+  "INSERT INTO w.kanban_rows BY NAME SELECT * FROM w.kanban_live",
+  "DELETE FROM w.focus_state",
+  "INSERT INTO w.focus_state BY NAME SELECT * FROM w.focus_state_live"
+]

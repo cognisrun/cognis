@@ -34,6 +34,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -68,9 +69,11 @@ from cognis.core.packages.live import (
     PackageFailure,
     access_of,
     grant_in_use,
+    maintain_batch,
     matching_schedule,
     owner_actor,
     people_shared_with,
+    rejected_text,
     schedule_digest,
     share_written_at,
     workflow_in_use,
@@ -78,6 +81,7 @@ from cognis.core.packages.live import (
 from cognis.core.packages.manifest import PackageImageSpec, read_package_image
 from cognis.core.packages.ownership import ApplyClaim, AppRelease
 from cognis.core.packages.planner import (
+    PackageError,
     canonical_hash,
     created_schedule_ids,
     deliverable_identity,
@@ -85,6 +89,7 @@ from cognis.core.packages.planner import (
     image_revisions,
     schedule_identity,
     set_pointer,
+    shown_files,
 )
 from cognis.core.packages.references import (
     document_paths,
@@ -115,6 +120,14 @@ _SQL_ATTEMPTS = 4
 
 class ApplyFenced(RuntimeError):
     """This worker no longer holds the plan's claim."""
+
+
+class IncompleteApply(RuntimeError):
+    """Every operation ran, but these (already settled) failed and stay to be retried."""
+
+    def __init__(self, failed: list[int]) -> None:
+        super().__init__(failed)
+        self.failed = failed
 
 
 class OperationStale(PackageFailure):
@@ -593,11 +606,60 @@ class Applier:
     # -- run ----------------------------------------------------------------------------
 
     async def run(self) -> None:
-        """Apply every operation in order; the first failure stops the plan (raises)."""
+        """Apply every operation in order; a failure stops the plan (raises).
+
+        One failure does not stop it: an existing document's update whose new revision
+        the document checks refuse (``RichPayloadValidationError``, raised before
+        anything is written). Nothing later in a plan reads what such an update writes,
+        so the failure is recorded at once and the other operations still apply, except
+        deletions: the earlier document stays live and may still use what they delete,
+        so they wait with it. An update the plan's binding check already found failing
+        on an incomplete setup (``blocked``) waits without running. The plan then ends
+        with ``IncompleteApply``; the ledger keeps the earlier document and what was not
+        deleted, so the next plan of the setup holds those again and nothing that applied.
+        """
+        from cognis.models.deliverable import RichPayloadValidationError
+
+        deferred: list[int] = []
         for op in self.operations:
             index = op["index"]
             await self._record(index, {"index": index, "status": "running", "started_at": _iso()})
-            outcome = await self._apply(op)
+            if op.get("blocked"):
+                where = op["blocked"].get("path")
+                await self._defer(
+                    op,
+                    str(op["blocked"]["error_code"]),
+                    "The app's document still fails on your data"
+                    f"{f' at {where}' if where else ''}; it waits for a fixed version.",
+                )
+                deferred.append(index)
+                continue
+            if deferred and op["action"] == "delete":
+                await self._defer(
+                    op, "waits_for_document", "Waits until the app's document updates."
+                )
+                deferred.append(index)
+                continue
+            try:
+                outcome = await self._apply(op)
+            except RichPayloadValidationError as exc:
+                if not (op["kind"] == "rich_document" and op["action"] == "update"):
+                    raise
+                code, message = failure_text(exc)
+                logger.warning(
+                    "package apply operation failed",
+                    extra={
+                        "extra_data": {
+                            "plan_id": self.plan_id,
+                            "operation": index,
+                            "error_code": code,
+                            "error_type": type(exc).__name__,
+                        }
+                    },
+                )
+                await self._defer(op, code, message)
+                deferred.append(index)
+                continue
             result = {
                 "index": index,
                 "status": "done",
@@ -606,6 +668,26 @@ class Applier:
                 **outcome.result,
             }
             await self._record(index, result, outcome.ledger)
+        if deferred:
+            raise IncompleteApply(deferred)
+
+    async def _defer(self, op: dict[str, Any], code: str, message: str) -> None:
+        """Record an operation that wrote nothing and waits for a later plan: nothing
+        to settle, and ``pending`` says the next plan holds it again."""
+        index = op["index"]
+        await self._record(
+            index,
+            {
+                "index": index,
+                "status": "failed",
+                "started_at": self.results[index]["started_at"],
+                "finished_at": _iso(),
+                "error_code": code,
+                "error": message,
+                "pending": True,
+                "resource_key": op["resource_key"],
+            },
+        )
 
     async def settle(self, failure: tuple[int, str, str] | None) -> None:
         """Record what this plan's unfinished operation committed, before the plan ends.
@@ -1241,13 +1323,13 @@ class Applier:
                         "call_id": call_id,
                         "upstream_code": upstream,
                         "error_class": value.get("error_class"),
+                        "rule": value.get("rule"),
+                        "rows": value.get("rows"),
                     }
                 },
             )
             if upstream in _SQL_REJECTED:
-                raise PackageFailure(
-                    "The change did not pass the app’s data checks.", "data_rejected"
-                )
+                raise PackageFailure(rejected_text(value), "data_rejected")
             raise PackageFailure("The app could not save the data.", "sql_commit_failed")
         return value
 
@@ -1259,8 +1341,13 @@ class Applier:
         meta: dict[str, str],
         steps: list[dict[str, Any]],
         expected: dict[str, Any] | None,
+        upgrade: tuple[str, str] | None = None,
     ) -> None:
-        """Run stale maintain SQL and store its digests, in one commit on the current head."""
+        """Run stale maintain SQL and store its digests, in one commit on the current head.
+
+        ``upgrade`` names the version row and the version the steps must leave in it;
+        a migration that does not set it commits nothing.
+        """
         for attempt in range(_SQL_ATTEMPTS):
             read = await self.reader.table(
                 lineage, alias, **meta, keys={*(expected or {}), *(s["digest_row"] for s in steps)}
@@ -1269,18 +1356,7 @@ class Applier:
                 read.values.get(name) != value for name, value in expected.items()
             ):
                 raise OperationStale("The way the app updates its data changed since your review.")
-            statements: list[str] = []
-            params: dict[str, Any] = {}
-            for number, step in enumerate(steps):
-                statements += step["sql"]
-                params[f"k{number}"], params[f"v{number}"] = step["digest_row"], step["digest"]
-                statements += [
-                    f"UPDATE {alias}.{meta['table']} SET {meta['value_column']} = $v{number} "
-                    f"WHERE {meta['key_column']} = $k{number}",
-                    f"INSERT INTO {alias}.{meta['table']} SELECT $k{number}, $v{number} "
-                    f"WHERE NOT EXISTS (SELECT 1 FROM {alias}.{meta['table']} "
-                    f"WHERE {meta['key_column']} = $k{number})",
-                ]
+            statements, params = maintain_batch(alias, meta, steps, upgrade)
             committed = await self._sql(
                 {
                     "sources": {alias: lineage},
@@ -1346,6 +1422,11 @@ class Applier:
                 payload["meta"],
                 payload["maintain"],
                 op["expect"]["digests"] | {payload["version_key"]: op["expect"]["version"]},
+                upgrade=(
+                    (payload["version_key"], payload["upgrade_to"])
+                    if "upgrade_to" in payload
+                    else None
+                ),
             )
         ledger = None
         if op["action"] == "adopt":
@@ -1650,7 +1731,13 @@ class Applier:
                         workflow_id=workflow_id,
                         owner_email=self.owner,
                         payload={
-                            key: value for key, value in definition.items() if key != "workflow_id"
+                            # A release without a work mapping removes the old one.
+                            "work": None,
+                            **{
+                                key: value
+                                for key, value in definition.items()
+                                if key != "workflow_id"
+                            },
                         },
                         expected_digest=op["expect"]["digest"],
                         # An agent's edit re-derives the schedules that use it.
@@ -1776,6 +1863,8 @@ class Applier:
                     "cron_expr": payload["cron_expr"],
                     "timezone": payload["timezone"],
                     "agent_id": payload["agent_id"],
+                    # Absent in a plan reviewed before packages could set it.
+                    "agent_profile_id": payload.get("agent_profile_id"),
                     "workflow_id": payload["workflow_id"],
                     "task_template": {
                         "title": payload["task_title"],
@@ -1821,6 +1910,7 @@ class Applier:
                 "name": payload["name"],
                 "workflow_id": payload["workflow_id"],
                 "agent_id": payload["agent_id"],
+                "agent_profile_id": payload.get("agent_profile_id", row.agent_profile_id),
                 "schedule_type": "cron",
                 "cron_expr": payload["cron_expr"],
                 "timezone": payload["timezone"],
@@ -1841,6 +1931,9 @@ class Applier:
                 )
                 != value
             }
+            if "agent_id" in fields:
+                # Changing the agent alone clears the profile (write_schedule_update).
+                fields["agent_profile_id"] = wanted["agent_profile_id"]
             # The caller's provenance, as manage_schedules records an edit.
             fields["creation_origin"] = self.creation_origin
             fields["configured_by_agent_id"] = self.agent_id
@@ -1956,10 +2049,7 @@ class Applier:
             )
 
     async def _shown_files(self, revision: str) -> frozenset[str]:
-        """The files a revision of the owner's document shows (its media manifest and its
-        custom blocks' assets): an adopted document written from the app's template may go
-        on showing them, and no other file of the owner's but the app's own pictures."""
-        from cognis.core.rich_custom import custom_blocks
+        """The files a revision of the owner's document shows (``shown_files``)."""
         from cognis.store.deliverable_storage import hydrate_deliverable_payload
         from cognis.store.queries import get_deliverable
 
@@ -1968,20 +2058,7 @@ class Applier:
         if row is None or row.owner_email != self.owner:
             return frozenset()
         await hydrate_deliverable_payload(row, self.runtime.artifact_store)
-        payload = row.rich_payload or {}
-        manifest = payload.get("media_manifest")
-        media = {
-            entry["artifact_ref"]
-            for entry in (manifest.values() if isinstance(manifest, dict) else ())
-            if isinstance(entry, dict) and isinstance(entry.get("artifact_ref"), str)
-        }
-        assets = {
-            ref
-            for block, _ in custom_blocks(payload)
-            for ref in (block.get("assets") or {}).values()
-            if isinstance(ref, str)
-        }
-        return frozenset(media | assets)
+        return shown_files(row.rich_payload or {})
 
     async def _document(self, op: dict[str, Any], payload: dict[str, Any]) -> Outcome:
         from cognis.core.deliverable_writes import publish_human_rich_document
@@ -2046,7 +2123,10 @@ class Applier:
             supersedes=supersedes,
             project_id=self.project_id if op["action"] == "create" else None,
             fence=fence,
+            # The app's own pictures, and the files the person picked for it in the
+            # reviewed config (such as a source's icon).
             own_files=await self._saved_images()
+            | self.picked
             | (await self._shown_files(supersedes) if adopted and supersedes else frozenset()),
             apply_claim=self.claim,
         )
@@ -2123,8 +2203,8 @@ class Applier:
                     f"WHERE NOT EXISTS (SELECT 1 FROM {alias}.{table} "
                     f"WHERE {key_column} = $k{number})",
                 ]
-            if payload.get("event_sql"):
-                statements.append(payload["event_sql"])
+            event_sql = payload.get("event_sql") or []
+            statements += [event_sql] if isinstance(event_sql, str) else event_sql
             committed = await self._sql(
                 {
                     "sources": {alias: artifact},
@@ -2167,6 +2247,42 @@ def _instant(value: datetime | None) -> str | None:
 
 def _has_new(value: Any) -> bool:
     return isinstance(value, dict) and "$new" in value
+
+
+def failure_text(exc: Exception) -> tuple[str, str]:
+    """The code and message of a failed apply that people read.
+
+    Rich diagnostics and user-defined path segments can quote private data.
+    """
+    from cognis.models.deliverable import RichPayloadValidationError
+
+    if isinstance(exc, PackageFailure | PackageError):
+        return exc.code, exc.message[:500]
+    if isinstance(exc, RichPayloadValidationError):
+        messages = {
+            "rich_binding_failed": "could not evaluate a data binding",
+            "rich_options_failed": "could not load the choices for a parameter",
+            "rich_source_unavailable": "cannot access a data source",
+            "rich_media_not_accessible": "cannot access a media file",
+            "custom_asset_unavailable": "cannot access a file of a custom view",
+            "invalid_rich_action_target": "refers to an unavailable action workflow",
+        }
+        code = exc.reason if exc.reason in messages else "invalid_rich_document"
+        message = messages.get(code, "failed validation")
+        where = structural_path(exc.path)
+        return code, f"The app's document {message}{f' at {where}' if where else ''}."
+    return "unexpected_error", "Something went wrong while saving the changes."
+
+
+def structural_path(path: str) -> str | None:
+    """The structural prefix of a Rich diagnostic path, never arbitrary keys or text."""
+    match = re.match(
+        r"\$(?:\.(?:pages|blocks|items|children|columns|params|data_sources|actions|"
+        r"metadata|viewer_identity|icon|media|ref|layout|title|type|query|rows)\b"
+        r"|\[[0-9]{1,5}\])*",
+        path[:160],
+    )
+    return match[0] if match and match[0] != "$" else None
 
 
 def _adopting(op: dict[str, Any]) -> bool:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -376,6 +377,46 @@ async def test_unbound_executor_reservation_is_reused(tmp_path: object) -> None:
         descriptor = (await fence.recovery_batches())["sess-task:turn-task"]["tool_calls"][0]
         assert descriptor["executor_retry_attempt"] == 1
         assert "reserved_executor_attempt" not in descriptor
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_each_dispatch_attempt_records_its_own_credential_owner(tmp_path: object) -> None:
+    engine, factory = await _database(tmp_path)
+    try:
+        store = TaskExecutionStore(
+            factory, owner_id="controller-a:boot-a", max_active_global=1, max_active_per_agent=1
+        )
+        claim = await store.claim_ready()
+        assert claim is not None
+        fence = TaskExecutionFence(store, claim, asyncio.Event())
+        await fence.record_tool_dispatch(
+            session_id="sess-task",
+            turn_id="turn-task",
+            descriptors=[{"call_id": "call-1", "tool_name": "bash", "dispatch_state": "pending"}],
+        )
+
+        async def bind(state: str, owner: str | None, attempt: int = 0) -> dict[str, Any]:
+            await fence.bind_tool_dispatch(
+                "call-1",
+                "executor-task",
+                "instance-task",
+                session_id="sess-task",
+                turn_id="turn-task",
+                dispatch_state=state,
+                executor_retry_attempt=attempt,
+                **({"credential_owner_email": owner} if owner else {}),
+            )
+            return (await fence.recovery_batches())["sess-task:turn-task"]["tool_calls"][0]
+
+        assert (await bind("dispatching", "alice@example.com"))[
+            "credential_owner_email"
+        ] == "alice@example.com"
+        # The send acknowledgement keeps the attempt's owner.
+        assert (await bind("sent", None))["credential_owner_email"] == "alice@example.com"
+        # A later attempt without a resolved owner never inherits the earlier one.
+        assert "credential_owner_email" not in await bind("dispatching", None, attempt=1)
     finally:
         await engine.dispose()
 

@@ -9,6 +9,7 @@ import contextlib
 import hashlib
 import math
 import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -16,7 +17,6 @@ from enum import StrEnum
 from fnmatch import fnmatchcase
 from time import monotonic, perf_counter
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import urlparse
 
 from prometheus_client import Counter
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -49,9 +49,17 @@ from cognis.core.content_refs import (
     record_deliverable_access,
 )
 from cognis.core.credential_grants import (
-    grant_credential_to_agent,
-    grant_credential_to_agent_definition,
+    CREDENTIAL_OWNER_CHANGED,
+    CREDENTIAL_OWNER_MUST_PROVIDE,
+    CREDENTIAL_OWNER_UNAVAILABLE,
+    CREDENTIAL_OWNER_UNRECORDED,
+    CREDENTIAL_UNAVAILABLE,
+    DISPATCH_CREDENTIAL_OWNER_KEY,
+    safe_credential_error,
+    settle_requested_credential_access,
+    turn_credential_owner_email,
 )
+from cognis.core.credential_search import similar_credentials
 from cognis.core.feedback.agents import FeedbackAgents
 from cognis.core.feedback.authoring import prepare_result_write
 from cognis.core.feedback.comment_links import COMMENT_LINK_FIELDS, publication_comment_link
@@ -59,6 +67,7 @@ from cognis.core.feedback.primitives import FeedbackError
 from cognis.core.feedback.public import PublicFeedback
 from cognis.core.lsp_telemetry import record_lsp_tool_result
 from cognis.core.mcp_oauth import MCPOAuthError
+from cognis.core.mcp_values import applied_revision, mcp_value_references, revision_has_token
 from cognis.core.memory_aliases import MemoryAliasState
 from cognis.core.program_config import PROGRAM_RUNTIME_TOOL_NAMES
 from cognis.core.session import executor_home_from_workspace_root
@@ -89,6 +98,7 @@ from cognis.core.workflow_step_scope import (
     evaluation_binding,
 )
 from cognis.logging import get_logger
+from cognis.login_binding import has_login_binding, login_binding_for, same_origin
 from cognis.mcp_runtime import (
     HTTP_MCP_TRANSPORTS,
     MCPClientError,
@@ -97,7 +107,11 @@ from cognis.mcp_runtime import (
 )
 from cognis.models.agent import AgentDefinition
 from cognis.models.artifact import ArtifactKind, AttachmentRef, published_artifact_purpose
-from cognis.models.credential import CredentialAccessError, CredentialResolution
+from cognis.models.credential import (
+    CredentialAccessError,
+    CredentialResolution,
+    is_canonical_credential_id,
+)
 from cognis.models.deliverable import DeliverableRevisionError
 from cognis.models.program import (
     PROGRAM_APPROVAL_RESULT_GRACE_SECONDS,
@@ -136,6 +150,12 @@ from cognis.store.queries import (
     get_mcp_server,
     get_setting_value,
 )
+from cognis.tool_result_masking import (
+    MIN_SECRET_CHARS,
+    ResolvedSecrets,
+    mask_tool_result,
+    withhold_result_content,
+)
 from cognis.tools.argument_normalization import strip_empty_optional_values
 from cognis.tools.builtin.agent_management import (
     handle_agent_management_tool,
@@ -148,6 +168,10 @@ from cognis.tools.builtin.artifact_tools import (
     attachment_supports_model,
     handle_artifact_tool,
     is_artifact_tool,
+)
+from cognis.tools.builtin.credential_management import (
+    CHANGE_CREDENTIAL,
+    handle_change_credential,
 )
 from cognis.tools.builtin.image import handle_image_tool, is_image_tool
 from cognis.tools.builtin.mcp_management import (
@@ -364,6 +388,8 @@ _MAX_BROWSER_UPLOAD_FILES = 10
 _MAX_ARTIFACT_VALUE_REF_BYTES = 50 * 1024 * 1024
 _ARTIFACT_VALUE_REF_PREFIX = "$artifact:"
 _SENSITIVE_VALUE_REF_PREFIXES = ("$credential:", "$auth_challenge:")
+# Calls whose resolved values the router keeps in memory for recovery.
+_LIVE_CALL_SECRETS_MAX = 64
 _ARTIFACT_VALUE_REF_FIELDS = frozenset(
     {
         "content_b64",
@@ -427,6 +453,7 @@ class ToolRoute(StrEnum):
     AGENT_MANAGEMENT = "agent_management"
     MCP_MANAGEMENT = "mcp_management"
     SYSTEM_MANAGEMENT = "system_management"
+    CREDENTIAL = "credential"
     SKILL_MANAGEMENT = "skill_management"
     SCHEDULE = "schedule"
     INTARIS_MCP = "intaris_mcp"
@@ -460,6 +487,104 @@ def controller_tool_route(tool_name: str) -> ToolRoute | None:
     if is_schedule_tool(tool_name):
         return ToolRoute.SCHEDULE
     return None
+
+
+def classify_tool_route(tool_name: str, registry: ToolRegistry) -> ToolRoute:
+    """Classify a tool call by route category."""
+
+    # Name routes and the registry-checked management names are disjoint.
+    route = controller_tool_route(tool_name)
+    if route is not None:
+        return route
+    if is_agent_management_tool(tool_name):
+        registered_tool = registry.get(tool_name)
+        if registered_tool is not None and registered_tool.definition.source.type == "builtin":
+            return ToolRoute.AGENT_MANAGEMENT
+        return ToolRoute.UNKNOWN
+    if is_mcp_management_tool(tool_name):
+        registered_tool = registry.get(tool_name)
+        if registered_tool is not None and registered_tool.definition.source.type == "builtin":
+            return ToolRoute.MCP_MANAGEMENT
+        return ToolRoute.UNKNOWN
+    if tool_name in SYSTEM_MANAGEMENT_TOOLS:
+        registered_tool = registry.get(tool_name)
+        if registered_tool is not None and registered_tool.definition.source.type == "builtin":
+            return ToolRoute.SYSTEM_MANAGEMENT
+        return ToolRoute.UNKNOWN
+    if tool_name == CHANGE_CREDENTIAL:
+        registered_tool = registry.get(tool_name)
+        if registered_tool is not None and registered_tool.definition.source.type == "builtin":
+            return ToolRoute.CREDENTIAL
+        return ToolRoute.UNKNOWN
+    registered_tool = registry.get(tool_name)
+    if registered_tool is None:
+        return ToolRoute.UNKNOWN
+    if registered_tool.definition.source.type == "intaris_mcp":
+        return ToolRoute.INTARIS_MCP
+    return ToolRoute.LOCAL
+
+
+# The executor tool whose result the router stores as a credential
+# (``_persist_browser_auth_state_if_needed``).
+CREDENTIAL_SAVING_TOOL = "browser_save_auth_state"
+# ``web_fetch`` logs in with ``credential_ref``/``totp_ref``; the router alone
+# sets the ``auth_state`` and ``login`` arguments it resolves them into.
+WEB_FETCH_TOOL = "web_fetch"
+_WEB_FETCH_CREDENTIAL_HINT = (
+    "Pass credential_ref as $credential:<id> of a username_password or "
+    "browser_storage_state credential bound to the fetched site, and totp_ref as "
+    "$credential:<id>.otp; find them with list_credentials(domain=...)."
+)
+
+
+def _is_credential_ref(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().startswith("$credential:")
+
+
+def _has_nested_credential_value_ref(value: Any) -> bool:
+    if isinstance(value, dict):
+        if _is_credential_ref(value.get("value_ref")):
+            return True
+        return any(_has_nested_credential_value_ref(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_nested_credential_value_ref(item) for item in value)
+    return False
+
+
+def call_resolves_credentials(
+    tool_name: str, arguments: Mapping[str, Any], registry: ToolRegistry
+) -> bool:
+    """Whether executing this call reads or writes the turn's credential store.
+
+    This is the router's own resolution, stated as a predicate: only executor
+    routed (``LOCAL``) calls resolve ``$credential:`` refs, and only in the
+    fields ``_resolve_sensitive_refs`` reads (``value_ref``, nested ``value_ref``
+    in ``browser_eval`` args, ``auth_state_ref``, ``web_fetch`` ``credential_ref``
+    and ``totp_ref``, ``env`` values); browser auth
+    state saves write one. A ``$credential:`` string anywhere else is plain text.
+    Change both together.
+    """
+
+    if classify_tool_route(tool_name, registry) is not ToolRoute.LOCAL:
+        return False
+    if tool_name == CREDENTIAL_SAVING_TOOL:
+        return True
+    if _is_credential_ref(arguments.get("value_ref")):
+        return True
+    if tool_name == "browser_eval" and _has_nested_credential_value_ref(arguments.get("args")):
+        return True
+    auth_state_ref = arguments.get("auth_state_ref")
+    if isinstance(auth_state_ref, str) and auth_state_ref.strip():
+        return True
+    if tool_name == WEB_FETCH_TOOL and any(
+        isinstance(arguments.get(key), str) and arguments[key].strip()
+        for key in ("credential_ref", "totp_ref")
+    ):
+        return True
+    env = arguments.get("env")
+    return isinstance(env, dict) and any(
+        isinstance(value, str) and value.startswith("$credential:") for value in env.values()
+    )
 
 
 TOOL_NOT_IN_PROFILE = "tool_not_in_profile"
@@ -513,6 +638,18 @@ class ToolScope:
                 return True
             return self.admits(definition)
         return controller_tool_route(tool_name) is None
+
+    def admits_arguments(self, tool_name: str, arguments: Mapping[str, Any]) -> bool:
+        """Return whether an admitted call's arguments stay inside the profile.
+
+        ``list_credentials`` was admitted by hard profiles before it could list an external
+        credential store; under a hard scope it keeps listing the built-in store only.
+        """
+
+        if tool_name == "list_credentials":
+            store = arguments.get("store")
+            return store is None or store == "cognis"
+        return True
 
     def rejection_payload(self, tool_name: str) -> str:
         """Return the model-facing rejection for an out-of-scope tool."""
@@ -790,6 +927,10 @@ class ToolRouter:
         self._decision_cache_ttl_seconds = 15.0
         self._decision_cache: dict[tuple[str, str, str], tuple[float, PermissionDecision]] = {}
         self._program_execution_deadlines: dict[str, _ProgramExecutionDeadline] = {}
+        # Values resolved for recent calls, in memory only and bounded, so a
+        # result recovered while this process is alive is masked with exactly
+        # the values the call used. Never persisted; empty after a restart.
+        self._live_call_secrets: OrderedDict[str, ResolvedSecrets] = OrderedDict()
 
     def update_program_approval_status(
         self,
@@ -884,31 +1025,7 @@ class ToolRouter:
     def classify(self, tool_name: str, registry: ToolRegistry) -> ToolRoute:
         """Classify a tool call by route category."""
 
-        # Name routes and the registry-checked management names are disjoint.
-        route = controller_tool_route(tool_name)
-        if route is not None:
-            return route
-        if is_agent_management_tool(tool_name):
-            registered_tool = registry.get(tool_name)
-            if registered_tool is not None and registered_tool.definition.source.type == "builtin":
-                return ToolRoute.AGENT_MANAGEMENT
-            return ToolRoute.UNKNOWN
-        if is_mcp_management_tool(tool_name):
-            registered_tool = registry.get(tool_name)
-            if registered_tool is not None and registered_tool.definition.source.type == "builtin":
-                return ToolRoute.MCP_MANAGEMENT
-            return ToolRoute.UNKNOWN
-        if tool_name in SYSTEM_MANAGEMENT_TOOLS:
-            registered_tool = registry.get(tool_name)
-            if registered_tool is not None and registered_tool.definition.source.type == "builtin":
-                return ToolRoute.SYSTEM_MANAGEMENT
-            return ToolRoute.UNKNOWN
-        registered_tool = registry.get(tool_name)
-        if registered_tool is None:
-            return ToolRoute.UNKNOWN
-        if registered_tool.definition.source.type == "intaris_mcp":
-            return ToolRoute.INTARIS_MCP
-        return ToolRoute.LOCAL
+        return classify_tool_route(tool_name, registry)
 
     async def evaluate_tool_call(
         self,
@@ -1087,16 +1204,6 @@ class ToolRouter:
                 ),
                 source="chat_mode",
             )
-        if plan_command and not agent.capabilities.guardrails_enabled:
-            return PermissionDecision(
-                decision="deny",
-                reasoning=(
-                    "This call requires contextual assessment of its effects, "
-                    "but guardrails are disabled for this agent."
-                ),
-                source="chat_mode",
-            )
-
         self_mutation = False
         if stable_tool_id(
             registered_tool.definition
@@ -1152,18 +1259,10 @@ class ToolRouter:
                 call_id=evaluation.call_id,
             )
 
-        # When guardrails are disabled for this agent, auto-approve all tools
-        # (including non-bypassable ones — guardrails=none means no guardrails).
-        capabilities = getattr(agent, "capabilities", None)
-        if not workflow_step and capabilities is not None and not capabilities.guardrails_enabled:
-            return PermissionDecision(
-                decision="approve",
-                reasoning="Guardrails disabled for this agent (capability-disabled).",
-                source="capability-disabled",
-            )
-
+        # The owner's explicit deny is a permission, not a guardrail decision.
+        guardrails_enabled = agent.capabilities.guardrails_enabled
         if (
-            (workflow_step or plan_command)
+            (workflow_step or plan_command or not guardrails_enabled)
             and agent.permissions is not None
             and agent.permissions.resolve_permission(
                 tool_call.name, tool_id=stable_tool_id(registered_tool.definition)
@@ -1172,6 +1271,14 @@ class ToolRouter:
         ):
             return PermissionDecision(
                 decision="deny", reasoning="Tool denied by agent policy", source="agent"
+            )
+        # Guardrails "none" approves every other call of this agent, in chats and
+        # in workflow steps, including non-bypassable tools.
+        if not guardrails_enabled:
+            return PermissionDecision(
+                decision="approve",
+                reasoning="Guardrails disabled for this agent (capability-disabled).",
+                source="capability-disabled",
             )
         # Explicit read-only commands require assessment rather than borrowing
         # allow rules or cached approvals.
@@ -1635,7 +1742,10 @@ class ToolRouter:
         )
         route = self.classify(tool_call.name, registry)
         registered_tool = registry.get(tool_call.name)
-        if tool_scope is not None and not tool_scope.admits_call(tool_call.name, registry):
+        if tool_scope is not None and not (
+            tool_scope.admits_call(tool_call.name, registry)
+            and tool_scope.admits_arguments(tool_call.name, tool_call.arguments or {})
+        ):
             TOOL_ROUTE_OUTCOMES.labels(route=str(route), outcome="denied").inc()
             logger.info(
                 "tool call rejected by hard step profile",
@@ -1808,6 +1918,8 @@ class ToolRouter:
                 else tool_call
             )
             try:
+                # Also checks that the call is the stored step's own, so it is
+                # built even when no declaration is sent.
                 declaration = workflow_step_scope.declaration(
                     session_id=_guardrails_session_id(session),
                     call_id=tool_call.call_id,
@@ -1819,33 +1931,34 @@ class ToolRouter:
                     or "controller",
                     admission_attempt=admission_attempt,
                 )
-                try:
-                    await self.guardrails.declare_workflow_step(
-                        declaration, user_email=session.user_email, agent_id=agent.agent_id
-                    )
-                except IntarisDependencyError as exc:
-                    exc.admission_failure = True
-                    raise
-                except WorkflowStepDeclarationError as exc:
-                    if exc.code == "workflow_step_conflict":
+                if agent.capabilities.guardrails_enabled:
+                    try:
+                        await self.guardrails.declare_workflow_step(
+                            declaration, user_email=session.user_email, agent_id=agent.agent_id
+                        )
+                    except IntarisDependencyError as exc:
+                        exc.admission_failure = True
                         raise
-                    # Compatibility with Intaris releases that cannot accept
-                    # declarations (removable once every deployment supports
-                    # them): evaluating undeclared only forfeits the
-                    # configured-scope grant and can never widen authority.
-                    logger.warning(
-                        "workflow step declaration unavailable; evaluating undeclared",
-                        extra={"extra_data": {"code": exc.code, "tool": tool_call.name}},
-                    )
-                else:
-                    prepared_workflow_call = DeclaredWorkflowCall(
-                        **prepared_workflow_call.model_dump(),
-                        workflow_binding=WorkflowEvaluationBinding(
-                            declaration=declaration,
-                            user_email=session.user_email,
-                            agent_id=agent.agent_id,
-                        ),
-                    )
+                    except WorkflowStepDeclarationError as exc:
+                        if exc.code == "workflow_step_conflict":
+                            raise
+                        # Compatibility with Intaris releases that cannot accept
+                        # declarations (removable once every deployment supports
+                        # them): evaluating undeclared only forfeits the
+                        # configured-scope grant and can never widen authority.
+                        logger.warning(
+                            "workflow step declaration unavailable; evaluating undeclared",
+                            extra={"extra_data": {"code": exc.code, "tool": tool_call.name}},
+                        )
+                    else:
+                        prepared_workflow_call = DeclaredWorkflowCall(
+                            **prepared_workflow_call.model_dump(),
+                            workflow_binding=WorkflowEvaluationBinding(
+                                declaration=declaration,
+                                user_email=session.user_email,
+                                agent_id=agent.agent_id,
+                            ),
+                        )
                 try:
                     workflow_decision = await self._evaluate_tool_call(
                         prepared_workflow_call, agent, session, registry, workflow_step=True
@@ -2062,7 +2175,6 @@ class ToolRouter:
                 call_id=cid,
                 runtime_metadata=tool_call.runtime_metadata,
             )
-        intaris_decided = False
         if route is ToolRoute.ARTIFACT and artifact_call_evaluated(
             tool_call.name, tool_call.arguments
         ):
@@ -2108,10 +2220,6 @@ class ToolRouter:
                     call_id=cid,
                     runtime_metadata=tool_call.runtime_metadata,
                 )
-            # An agent without guardrails is approved without Intaris
-            # (capability-disabled); instance-wide rule writes refuse that
-            # (lifecycle_rule_tool). The flag is set here, never from the call.
-            intaris_decided = decision.source == "guardrails"
         if route is ToolRoute.ARTIFACT:
             artifact_runtime_metadata = dict(tool_call.runtime_metadata)
             artifact_runtime_metadata["conversation_id"] = session.conversation_id
@@ -2119,7 +2227,6 @@ class ToolRouter:
             artifact_runtime_metadata["session_id"] = session.session_id
             # Lifecycle rule writes need a preview of the same draft in this turn.
             artifact_runtime_metadata["turn_id"] = turn_id
-            artifact_runtime_metadata["intaris_decided"] = intaris_decided
             if self.tool_output_store is not None:
                 artifact_runtime_metadata["tool_output_store"] = self.tool_output_store
             result = await handle_artifact_tool(
@@ -2385,15 +2492,24 @@ class ToolRouter:
                 call_id=cid,
                 runtime_metadata=tool_call.runtime_metadata,
             )
-        if route in {ToolRoute.MCP_MANAGEMENT, ToolRoute.SYSTEM_MANAGEMENT}:
+        if route in {
+            ToolRoute.MCP_MANAGEMENT,
+            ToolRoute.SYSTEM_MANAGEMENT,
+            ToolRoute.CREDENTIAL,
+        }:
             agent_tools = agent.tools if isinstance(agent.tools, dict) else {}
             opted_in = agent_tools.get("opt_in_builtin_tools")
             explicit_allow = agent_tools.get("allow_tools")
-            enabled = (isinstance(opted_in, list) and tool_call.name in opted_in) or (
-                isinstance(explicit_allow, list)
-                and (
-                    tool_call.name in explicit_allow
-                    or f"builtin:{tool_call.name}" in explicit_allow
+            # Changing the agent's own credentials needs the grant only, not an opt-in.
+            enabled = (
+                route is ToolRoute.CREDENTIAL
+                or (isinstance(opted_in, list) and tool_call.name in opted_in)
+                or (
+                    isinstance(explicit_allow, list)
+                    and (
+                        tool_call.name in explicit_allow
+                        or f"builtin:{tool_call.name}" in explicit_allow
+                    )
                 )
             )
             if not enabled:
@@ -2418,13 +2534,21 @@ class ToolRouter:
                         metadata={"code": "invalid_tool_arguments"},
                     )
                 else:
-                    decision = await self.evaluate_tool_call(
-                        tool_call, agent, session, registry, admission_attempt=undeclared_attempt
+                    decision = (
+                        workflow_decision
+                        or program_decision
+                        or await self.evaluate_tool_call(
+                            tool_call,
+                            agent,
+                            session,
+                            registry,
+                            admission_attempt=undeclared_attempt,
+                        )
                     )
                     if decision.decision in {"deny", "escalate"}:
                         result = ToolResult(
                             output=decision.reasoning
-                            or "MCP management requires explicit approval.",
+                            or "This management operation requires explicit approval.",
                             is_error=True,
                             metadata={
                                 "evaluation": {
@@ -2438,6 +2562,23 @@ class ToolRouter:
                     elif self._session_factory is None:
                         result = ToolResult(
                             output="MCP management is not available.", is_error=True
+                        )
+                    elif route is ToolRoute.CREDENTIAL:
+                        stored_values = getattr(self.system_management, "stored_values", None)
+                        result = (
+                            ToolResult(
+                                output="Credential management is not available.", is_error=True
+                            )
+                            if stored_values is None
+                            else await handle_change_credential(
+                                arguments=dict(tool_call.arguments),
+                                service=stored_values,
+                                agent=agent,
+                                user_email=session.user_email,
+                                credential_owner_email=self._credential_owner_email(
+                                    session, agent, tool_call
+                                ),
+                            )
                         )
                     elif route is ToolRoute.SYSTEM_MANAGEMENT:
                         from cognis.core.system_management import handle_system_management_tool
@@ -2733,6 +2874,40 @@ class ToolRouter:
                 runtime_metadata=tool_call.runtime_metadata,
             )
 
+        # Values resolved from sensitive refs for this call. They live only in
+        # this frame, in bounded process memory for recovery, and in the
+        # dispatch to the executor that runs the call.
+        resolved_secrets = ResolvedSecrets()
+        masking_executor = self._supports_credential_masking(executor)
+        if (
+            route is ToolRoute.LOCAL
+            and not masking_executor
+            and tool_call.arguments.get("run_in_background") is True
+            and _has_sensitive_refs(tool_call.arguments)
+        ):
+            # Checked before resolution: a background job's output outlives the
+            # call and only a masking executor keeps it masked. Nothing ran and
+            # no auth challenge was raised.
+            TOOL_ROUTE_OUTCOMES.labels(route=str(route), outcome="failure").inc()
+            return self._sanitize_result(
+                tool_call.name,
+                ToolResult(
+                    output=(
+                        "This executor cannot mask credential values in background output. "
+                        "Run the command in the foreground, or use an executor that supports "
+                        "credential masking."
+                    ),
+                    is_error=True,
+                    metadata={
+                        "code": "credential_masking_unavailable",
+                        "outcome_certainty": "known",
+                        "execution_state": "not_dispatched",
+                    },
+                ),
+                _tool_max_size(registry, tool_call.name),
+                call_id=cid,
+                runtime_metadata=tool_call.runtime_metadata,
+            )
         try:
             if route is ToolRoute.LOCAL:
                 tool_call = await self._prepare_local_tool_call(
@@ -2740,6 +2915,7 @@ class ToolRouter:
                     session,
                     agent,
                     binary_transfers=self._supports_binary_transfer(executor),
+                    secrets=resolved_secrets,
                 )
         except CredentialAccessError as exc:
             TOOL_ROUTE_OUTCOMES.labels(route=str(route), outcome="failure").inc()
@@ -2758,6 +2934,7 @@ class ToolRouter:
                 _tool_max_size(registry, tool_call.name),
                 call_id=cid,
                 runtime_metadata=tool_call.runtime_metadata,
+                secrets=resolved_secrets,
             )
         if route is ToolRoute.LOCAL and registered_tool is not None:
             validation_error = validate_tool_arguments(
@@ -2777,6 +2954,7 @@ class ToolRouter:
                     _tool_max_size(registry, tool_call.name),
                     call_id=cid,
                     runtime_metadata=tool_call.runtime_metadata,
+                    secrets=resolved_secrets,
                 )
 
         registered_tool = registry.get(tool_call.name)
@@ -2800,6 +2978,10 @@ class ToolRouter:
                         for key, value in tool_call.runtime_metadata.items()
                         if key != "_process_binding"
                     },
+                    # Always present, empty when nothing was resolved: it tells an
+                    # executor that this controller masks, so "no secrets" is
+                    # distinguishable from an older controller that sent nothing.
+                    **resolved_secrets.dispatch_metadata(),
                     "expected_process": (
                         process_binding.declaration
                         if process_binding is not None
@@ -2828,6 +3010,14 @@ class ToolRouter:
                 },
             }
         )
+        if resolved_secrets:
+            self._remember_call_secrets(cid, resolved_secrets)
+            if not masking_executor:
+                # A live chunk is raw until the executor masks it. Without that
+                # capability no progress is forwarded; the final result is
+                # masked here. (A secret may be split across chunks, so the
+                # controller cannot safely redact a stream itself.)
+                output_chunk_callback = None
         program_tool = is_skill_program_tool(registered_tool.definition)
         program_secrets: list[str] = []
         if program_tool:
@@ -2852,7 +3042,7 @@ class ToolRouter:
                 secret_env = await resolve_skill_tool_credentials(
                     session_factory=self._session_factory,
                     credentials=self.credentials_provider,
-                    user_email=session.user_email,
+                    credential_owner_email=self._credential_owner_email(session, agent, tool_call),
                     agent_id=agent.agent_id,
                     declarations=dispatch["credentials"],
                 )
@@ -2932,7 +3122,9 @@ class ToolRouter:
                     local_handler=True,
                     output_chunk_callback=output_chunk_callback,
                 )
-                result = await self._persist_browser_auth_state_if_needed(result, session, agent)
+                result = await self._persist_browser_auth_state_if_needed(
+                    result, session, agent, tool_call
+                )
             except CredentialAccessError as exc:
                 result = self._credential_error_result(exc)
             result = await self._materialize_inline_attachments(
@@ -2960,6 +3152,7 @@ class ToolRouter:
                 call_id=cid,
                 runtime_metadata=tool_call.runtime_metadata,
                 content_trust=_effective_content_trust(registered_tool, result),
+                secrets=resolved_secrets,
             )
         try:
             controller_result = await self._prepare_http_mcp_dispatch(
@@ -3016,7 +3209,9 @@ class ToolRouter:
                     outer_timeout=outer_timeout,
                     output_chunk_callback=output_chunk_callback,
                 )
-                result = await self._persist_browser_auth_state_if_needed(result, session, agent)
+                result = await self._persist_browser_auth_state_if_needed(
+                    result, session, agent, tool_call
+                )
             result = await self._materialize_inline_attachments(
                 result,
                 session,
@@ -3104,6 +3299,7 @@ class ToolRouter:
                 call_id=cid,
                 runtime_metadata=tool_call.runtime_metadata,
                 content_trust=_effective_content_trust(registered_tool, result),
+                secrets=resolved_secrets,
             )
         # Attach evaluation metadata to the result
         if result.metadata is None:
@@ -3122,6 +3318,7 @@ class ToolRouter:
             call_id=cid,
             runtime_metadata=tool_call.runtime_metadata,
             content_trust=_effective_content_trust(registered_tool, result),
+            secrets=resolved_secrets,
         )
 
     async def finalize_recovered_executor_result(
@@ -3134,6 +3331,7 @@ class ToolRouter:
         agent: AgentDefinition,
         turn_id: str | None = None,
         transaction_fence: DocumentWriteFence | None = None,
+        masked_at_source: bool = False,
     ) -> ToolResult:
         """Run the normal post-execution pipeline over a recovered tool result.
 
@@ -3142,8 +3340,40 @@ class ToolRouter:
         credential state encrypted rather than left in metadata, attachments
         materialized, producer post-processing applied, and output sanitized and
         bounded according to the tool's trust level.
+
+        ``masked_at_source`` is the executor's receipt marker. A call that used
+        sensitive refs keeps its content only when the receipt carries it;
+        otherwise the content is replaced and the typed execution state stays.
         """
 
+        # Values are never re-derived: a rotated credential or a fresh TOTP code
+        # would differ from what the call used. A result masked at the source
+        # is used, plus whatever this process still holds from the live call.
+        has_sensitive_refs = _has_sensitive_refs(tool_call.arguments)
+        live_secrets = (
+            self._live_call_secrets.pop(tool_call.call_id, None) if has_sensitive_refs else None
+        )
+        if has_sensitive_refs and not masked_at_source:
+            logger.warning(
+                "tool_router: withheld recovered result content, not masked at the source",
+                extra={
+                    "extra_data": {
+                        "tool_name": tool_call.name,
+                        "call_id": tool_call.call_id,
+                    }
+                },
+            )
+            return self._sanitize_result(
+                tool_call.name,
+                withhold_result_content(
+                    result,
+                    "The content of this call's result is withheld: it used a credential "
+                    "value and the executor did not mask it at the source.",
+                ),
+                registered_tool.definition.max_result_size,
+                call_id=tool_call.call_id,
+                runtime_metadata=tool_call.runtime_metadata,
+            )
         # Controller-owned audit metadata survives any failure below, matching
         # ordinary execution where evaluation is attached after error handling.
         controller_metadata = {
@@ -3162,7 +3392,9 @@ class ToolRouter:
                 feedback_write = await self._prepare_feedback_document_write(
                     tool_call, session, registered_tool.definition, turn_id, transaction_fence
                 )
-                result = await self._persist_browser_auth_state_if_needed(result, session, agent)
+                result = await self._persist_browser_auth_state_if_needed(
+                    result, session, agent, tool_call, recovered=True
+                )
                 result = await self._materialize_inline_attachments(
                     result,
                     session,
@@ -3190,6 +3422,7 @@ class ToolRouter:
             call_id=tool_call.call_id,
             runtime_metadata=tool_call.runtime_metadata,
             content_trust=_effective_content_trust(registered_tool, result),
+            secrets=live_secrets,
         )
 
     async def _recover_remote_mcp_oauth_once(
@@ -3367,10 +3600,10 @@ class ToolRouter:
                 row = await get_executor_row(store_session, executor_id, defer_observed_tools=True)
             if row is None:
                 return False
-            runtime_metadata = getattr(row, "runtime_metadata", None) or {}
-            revisions = runtime_metadata.get("mcp_credential_revisions")
-            applied = revisions.get(server_id) if isinstance(revisions, dict) else None
-            if applied == credential_revision and getattr(row, "runtime_state", None) in {
+            applied = applied_revision(getattr(row, "runtime_metadata", None), server_id)
+            if revision_has_token(applied, credential_revision) and getattr(
+                row, "runtime_state", None
+            ) in {
                 "active",
                 "degraded",
             }:
@@ -3442,6 +3675,29 @@ class ToolRouter:
             return None
         if mcp_headers_have_authorization(base_headers):
             return None
+        header_values = (
+            await self._mcp_oauth_service.resolve_header_values(
+                mcp_row, user_email=session.user_email
+            )
+            if mcp_value_references(mcp_row)
+            else None
+        )
+        header_secrets: dict[str, str] = {}
+        if header_values is not None:
+            if header_values.issues:
+                issue = header_values.issues[0]
+                return ToolResult(
+                    output=f"MCP server {mcp_row.name} cannot be used: {issue.message}",
+                    is_error=True,
+                    metadata={
+                        "code": issue.code,
+                        "server_id": source.server_id,
+                        "server_name": mcp_row.name,
+                        "retryable": issue.transient,
+                    },
+                )
+            base_headers = header_values.headers
+            header_secrets = header_values.secrets
         async with self._session_factory() as store_session:
             tool_timeout_raw = await get_setting_value(
                 store_session, "mcp.tool_timeout_seconds", 300
@@ -3514,9 +3770,11 @@ class ToolRouter:
             connect_timeout_seconds=connect_timeout_seconds,
             server_id=mcp_row.server_id,
         )
-        client = build_mcp_client(config, secrets={})
+        client = build_mcp_client(config, secrets=header_secrets)
         try:
             await client.connect()
+            if header_values is not None:
+                self._mcp_oauth_service.record_header_values_use(header_values)
             raw = await client.call_tool(
                 source.raw_tool_name or tool_call.name, tool_call.arguments
             )
@@ -3619,7 +3877,7 @@ class ToolRouter:
                     )
                     if not retry_token.authorization_required:
                         retry_config = config.model_copy(update={"headers": retry_token.headers})
-                        retry_client = build_mcp_client(retry_config, secrets={})
+                        retry_client = build_mcp_client(retry_config, secrets=header_secrets)
                         try:
                             await retry_client.connect()
                             retried_raw = await retry_client.call_tool(
@@ -3882,6 +4140,19 @@ class ToolRouter:
         return analysis.model_copy(
             update={"metadata": next_metadata, "attachments": analysis.attachments}
         )
+
+    def _remember_call_secrets(self, call_id: str, secrets: ResolvedSecrets) -> None:
+        self._live_call_secrets[call_id] = secrets.copy()
+        self._live_call_secrets.move_to_end(call_id)
+        while len(self._live_call_secrets) > _LIVE_CALL_SECRETS_MAX:
+            self._live_call_secrets.popitem(last=False)
+
+    @staticmethod
+    def _supports_credential_masking(executor: Any) -> bool:
+        capabilities = getattr(executor, "capabilities", None)
+        if capabilities is None:
+            capabilities = getattr(getattr(executor, "handle", None), "capabilities", None)
+        return getattr(capabilities, "credential_masking", False) is True
 
     @staticmethod
     def _supports_binary_transfer(executor: Any) -> bool:
@@ -4213,7 +4484,9 @@ class ToolRouter:
         agent: AgentDefinition,
         *,
         binary_transfers: bool = False,
+        secrets: ResolvedSecrets | None = None,
     ) -> ToolCall:
+        """Resolve a local call's refs; values resolved from sensitive refs go into ``secrets``."""
         arguments = dict(tool_call.arguments)
         if tool_call.name == "artifact_publish":
             # Reject before the executor reads or uploads the file.
@@ -4380,7 +4653,9 @@ class ToolRouter:
                 resolved_assets.append(item)
             arguments["assets"] = resolved_assets
         arguments = await self._resolve_artifact_value_refs(arguments, session, tool_call)
-        arguments = await self._resolve_sensitive_refs(arguments, session, agent, tool_call)
+        arguments = await self._resolve_sensitive_refs(
+            arguments, session, agent, tool_call, secrets=secrets
+        )
         return tool_call.model_copy(update={"arguments": arguments})
 
     def _content_ref_scope_task_id(self, tool_call: ToolCall) -> str | None:
@@ -4559,8 +4834,16 @@ class ToolRouter:
         session: SessionModel,
         agent: AgentDefinition,
         tool_call: ToolCall,
+        *,
+        secrets: ResolvedSecrets | None = None,
     ) -> dict[str, Any]:
+        """Resolve sensitive refs, adding every resolved value's strings to ``secrets``."""
+        collected = secrets if secrets is not None else ResolvedSecrets()
         resolved = dict(arguments)
+        if tool_call.name == WEB_FETCH_TOOL:
+            await self._resolve_web_fetch_credentials(
+                resolved, session=session, agent=agent, tool_call=tool_call, secrets=collected
+            )
         value_ref = resolved.get("value_ref")
         if isinstance(value_ref, str) and self._is_sensitive_value_ref(value_ref):
             value = await self._resolve_value_ref(
@@ -4572,6 +4855,7 @@ class ToolRouter:
                 if isinstance(resolved.get("auth_challenge"), dict)
                 else None,
             )
+            collected.add(value)
             resolved["value"] = str(value)
         elif isinstance(value_ref, str) and not value_ref.strip():
             resolved.pop("value_ref", None)
@@ -4579,7 +4863,11 @@ class ToolRouter:
         if tool_call.name == "browser_eval" and isinstance(args, list):
             resolved["args"] = [
                 await self._resolve_nested_sensitive_refs(
-                    item, session=session, agent=agent, tool_call=tool_call
+                    item,
+                    session=session,
+                    agent=agent,
+                    tool_call=tool_call,
+                    secrets=collected,
                 )
                 for item in args
             ]
@@ -4592,11 +4880,20 @@ class ToolRouter:
                     hint=_AUTH_STATE_KIND_HINT,
                 )
             auth_state_ref = auth_state_ref_raw.strip()
-            cred = await self._resolve_credential_value(auth_state_ref, session, agent)
-            credential_id = auth_state_ref[len("$credential:") :].split(".", 1)[0]
-            record = await self.credentials_provider.get_credential(
-                credential_id, session.user_email
+            cred = await self._resolve_credential_value(
+                auth_state_ref, session=session, agent=agent, tool_call=tool_call
             )
+            credential_id = auth_state_ref[len("$credential:") :].split(".", 1)[0]
+            # Resolution succeeded, so the credential owner is known.
+            credential_owner = self._credential_owner_email(session, agent, tool_call)
+            try:
+                record = await self.credentials_provider.get_credential(
+                    credential_id, credential_owner
+                )
+            except Exception as exc:
+                raise safe_credential_error(
+                    exc, operation="read_auth_state", credential_id=credential_id
+                ) from exc
             if record is None or record.kind != "browser_storage_state":
                 raise CredentialAccessError(
                     "credential_wrong_kind",
@@ -4612,25 +4909,17 @@ class ToolRouter:
                     "auth_state_ref is missing a bound origin",
                     credential_id=credential_id,
                 )
-            origin_parts = urlparse(origin)
-            target_parts = urlparse(target_url)
-            if (
-                not target_url
-                or origin_parts.scheme != target_parts.scheme
-                or (origin_parts.hostname or "") != (target_parts.hostname or "")
-                or (origin_parts.port or _default_port(origin_parts.scheme))
-                != (target_parts.port or _default_port(target_parts.scheme))
-            ):
+            if not target_url or not same_origin(origin, target_url):
                 raise CredentialAccessError(
                     "credential_origin_mismatch",
                     "auth_state_ref origin does not match target URL",
                     credential_id=credential_id,
                 )
-            if isinstance(cred.value, dict):
-                if isinstance(cred.value.get("storage_state"), dict):
-                    resolved["auth_state"] = cred.value["storage_state"]
-                else:
-                    resolved["auth_state"] = cred.value
+            auth_state = _storage_state_from_value(cred.value)
+            if auth_state is not None:
+                resolved["auth_state"] = auth_state
+                for secret_value in _storage_state_secret_values(auth_state):
+                    collected.add(secret_value)
         elif isinstance(auth_state_ref_raw, str):
             resolved.pop("auth_state_ref", None)
         env = resolved.get("env")
@@ -4638,22 +4927,200 @@ class ToolRouter:
             new_env: dict[str, Any] = {}
             for key, value in env.items():
                 if isinstance(value, str) and value.startswith("$credential:"):
-                    cred = await self._resolve_credential_value(value, session, agent)
+                    cred = await self._resolve_credential_value(
+                        value, session=session, agent=agent, tool_call=tool_call
+                    )
+                    collected.add(cred.value)
                     new_env[str(key)] = str(cred.value)
                 elif isinstance(value, str) and value.startswith("$auth_challenge:"):
-                    new_env[str(key)] = str(
-                        await self._resolve_auth_challenge_value_ref(
-                            value,
-                            session=session,
-                            agent=agent,
-                            tool_call=tool_call,
-                            challenge_payload=None,
-                        )
+                    challenge_value = await self._resolve_value_ref(
+                        value,
+                        session=session,
+                        agent=agent,
+                        tool_call=tool_call,
                     )
+                    collected.add(challenge_value)
+                    new_env[str(key)] = str(challenge_value)
                 else:
                     new_env[str(key)] = value
             resolved["env"] = new_env
         return resolved
+
+    async def _resolve_web_fetch_credentials(
+        self,
+        resolved: dict[str, Any],
+        *,
+        session: SessionModel,
+        agent: AgentDefinition,
+        tool_call: ToolCall,
+        secrets: ResolvedSecrets,
+    ) -> None:
+        """Turn ``web_fetch`` ``credential_ref``/``totp_ref`` into ``auth_state`` or ``login``.
+
+        Only this resolution sets those two arguments; a caller-supplied value is
+        dropped. A ``browser_storage_state`` credential needs its bound origin to
+        equal the fetched URL's, as for ``auth_state_ref``. A ``username_password``
+        credential needs a ``domain`` or ``origin`` binding that admits the URL,
+        checked before any value is read; ``login["binding"]`` carries it so the
+        executor types into no page outside it. Every failure is a fixed text.
+        """
+
+        resolved.pop("login", None)
+        resolved.pop("auth_state", None)
+        credential_ref = _web_fetch_ref(resolved, "credential_ref")
+        totp_ref = _web_fetch_ref(resolved, "totp_ref")
+        if credential_ref is None:
+            if totp_ref is not None:
+                raise _web_fetch_ref_error("totp_ref needs a username_password credential_ref.")
+            return
+        if isinstance(resolved.get("auth_state_ref"), str) and resolved["auth_state_ref"].strip():
+            raise _web_fetch_ref_error("Pass either credential_ref or auth_state_ref, not both.")
+        credential_id = credential_ref[len("$credential:") :]
+        if not credential_ref.startswith("$credential:") or not is_canonical_credential_id(
+            credential_id
+        ):
+            raise _web_fetch_ref_error("credential_ref must be $credential:<id> without a field.")
+        totp_id: str | None = None
+        if totp_ref is not None:
+            totp_id, _, totp_field = totp_ref[len("$credential:") :].partition(".")
+            if (
+                not totp_ref.startswith("$credential:")
+                or totp_field != "otp"
+                or not is_canonical_credential_id(totp_id)
+            ):
+                raise _web_fetch_ref_error("totp_ref must be $credential:<id>.otp.")
+        target_url = str(resolved.get("url") or "")
+        record = await self._web_fetch_credential_record(
+            credential_id, session=session, agent=agent, tool_call=tool_call
+        )
+        if record.kind == "browser_storage_state":
+            if totp_id is not None:
+                raise _web_fetch_ref_error("totp_ref needs a username_password credential_ref.")
+            origin = str((record.metadata or {}).get("origin") or "").strip()
+            if not origin:
+                raise CredentialAccessError(
+                    "credential_origin_missing",
+                    f"Credential '{credential_id}' is missing a bound origin.",
+                    credential_id=credential_id,
+                )
+            if not target_url or not same_origin(origin, target_url):
+                raise CredentialAccessError(
+                    "credential_origin_mismatch",
+                    f"Credential '{credential_id}' is bound to another origin than the URL.",
+                    credential_id=credential_id,
+                )
+            resolution = await self._resolve_credential_value(
+                credential_ref, session=session, agent=agent, tool_call=tool_call
+            )
+            _require_checked_revision(record, resolution)
+            auth_state = _storage_state_from_value(resolution.value)
+            if auth_state is None:
+                raise _invalid_credential(credential_id, operation="web_fetch_auth_state")
+            secrets.add_structure(auth_state)
+            for secret_value in _storage_state_secret_values(auth_state):
+                secrets.add(secret_value)
+            resolved["auth_state"] = auth_state
+            return
+        if record.kind != "username_password":
+            raise CredentialAccessError(
+                "credential_wrong_kind",
+                f"Credential '{credential_id}' must be a username_password or "
+                "browser_storage_state credential.",
+                credential_id=credential_id,
+                hint=_WEB_FETCH_CREDENTIAL_HINT,
+            )
+        metadata = record.metadata or {}
+        if not has_login_binding(metadata):
+            raise CredentialAccessError(
+                "credential_domain_required",
+                f"Credential '{credential_id}' is not bound to a site: it needs a domain "
+                "or origin before web_fetch may send it.",
+                credential_id=credential_id,
+            )
+        binding = login_binding_for(metadata, target_url)
+        if binding is None:
+            raise CredentialAccessError(
+                "credential_origin_mismatch",
+                f"Credential '{credential_id}' is bound to another site than the URL.",
+                credential_id=credential_id,
+            )
+        login: dict[str, Any] = {"binding": binding}
+        for field_name in ("username", "password"):
+            resolution = await self._resolve_credential_value(
+                f"{credential_ref}.{field_name}",
+                session=session,
+                agent=agent,
+                tool_call=tool_call,
+            )
+            # Each field is a separate read; all must be the revision whose binding passed.
+            _require_checked_revision(record, resolution)
+            value = resolution.value
+            if not isinstance(value, str) or not value:
+                raise _invalid_credential(credential_id, operation="web_fetch_login")
+            secrets.add(value)
+            login[field_name] = value
+        if totp_id is not None and totp_ref is not None:
+            totp_record = await self._web_fetch_credential_record(
+                totp_id, session=session, agent=agent, tool_call=tool_call
+            )
+            if totp_record.kind not in {"totp_seed", "username_password"}:
+                raise CredentialAccessError(
+                    "credential_wrong_kind",
+                    f"Credential '{totp_id}' must be a totp_seed or username_password credential.",
+                    credential_id=totp_id,
+                    hint=_WEB_FETCH_CREDENTIAL_HINT,
+                )
+            # A seed without a site may serve any login; one bound elsewhere may not.
+            totp_metadata = totp_record.metadata or {}
+            if has_login_binding(totp_metadata):
+                totp_binding = login_binding_for(totp_metadata, target_url)
+                if totp_binding is None:
+                    raise CredentialAccessError(
+                        "credential_origin_mismatch",
+                        f"Credential '{totp_id}' is bound to another site than the URL.",
+                        credential_id=totp_id,
+                    )
+                # The executor types the code only where this binding admits the page too.
+                login["totp_binding"] = totp_binding
+            totp_resolution = await self._resolve_credential_value(
+                totp_ref, session=session, agent=agent, tool_call=tool_call
+            )
+            _require_checked_revision(totp_record, totp_resolution)
+            code = totp_resolution.value
+            if not isinstance(code, str) or not code:
+                raise _invalid_credential(totp_id, operation="web_fetch_totp")
+            secrets.add(code)
+            login["totp"] = code
+        resolved["login"] = login
+
+    async def _web_fetch_credential_record(
+        self,
+        credential_id: str,
+        *,
+        session: SessionModel,
+        agent: AgentDefinition,
+        tool_call: ToolCall,
+    ) -> Any:
+        """The call owner's record of an allowlisted credential, read before any value."""
+
+        allowed = agent.permissions.allowed_credentials if agent.permissions else []
+        try:
+            if self.credentials_provider is None:
+                raise CredentialAccessError(CREDENTIAL_UNAVAILABLE, "")
+            owner_email = self._credential_owner_email(session, agent, tool_call)
+            if owner_email is None:
+                raise CredentialAccessError(CREDENTIAL_OWNER_UNAVAILABLE, "")
+            # Decided before the store is read, like resolution itself.
+            if credential_id not in allowed:
+                raise CredentialAccessError("credential_not_allowed", "")
+            record = await self.credentials_provider.get_credential(credential_id, owner_email)
+            if record is None:
+                raise CredentialAccessError("credential_not_found", "")
+        except Exception as exc:
+            raise safe_credential_error(
+                exc, operation="read_web_fetch_credential", credential_id=credential_id
+            ) from exc
+        return record
 
     async def _resolve_nested_sensitive_refs(
         self,
@@ -4662,11 +5129,12 @@ class ToolRouter:
         session: SessionModel,
         agent: AgentDefinition,
         tool_call: ToolCall,
+        secrets: ResolvedSecrets,
     ) -> Any:
         if isinstance(value, dict):
             value_ref = value.get("value_ref")
             if isinstance(value_ref, str) and self._is_sensitive_value_ref(value_ref):
-                return await self._resolve_value_ref(
+                resolved = await self._resolve_value_ref(
                     value_ref.strip(),
                     session=session,
                     agent=agent,
@@ -4675,16 +5143,26 @@ class ToolRouter:
                     if isinstance(value.get("auth_challenge"), dict)
                     else None,
                 )
+                secrets.add(resolved)
+                return resolved
             return {
                 str(key): await self._resolve_nested_sensitive_refs(
-                    item, session=session, agent=agent, tool_call=tool_call
+                    item,
+                    session=session,
+                    agent=agent,
+                    tool_call=tool_call,
+                    secrets=secrets,
                 )
                 for key, item in value.items()
             }
         if isinstance(value, list):
             return [
                 await self._resolve_nested_sensitive_refs(
-                    item, session=session, agent=agent, tool_call=tool_call
+                    item,
+                    session=session,
+                    agent=agent,
+                    tool_call=tool_call,
+                    secrets=secrets,
                 )
                 for item in value
             ]
@@ -4711,7 +5189,9 @@ class ToolRouter:
                 tool_call=tool_call,
                 challenge_payload=challenge_payload,
             )
-        cred = await self._resolve_credential_value(ref, session, agent)
+        cred = await self._resolve_credential_value(
+            ref, session=session, agent=agent, tool_call=tool_call
+        )
         return cred.value
 
     async def _resolve_auth_challenge_value_ref(
@@ -4808,7 +5288,9 @@ class ToolRouter:
             return resolution.data["response"]
         response_ref = resolution.data.get("response_ref")
         if isinstance(response_ref, str) and response_ref.startswith("$credential:"):
-            cred = await self._resolve_credential_value(response_ref, session, agent)
+            cred = await self._resolve_credential_value(
+                response_ref, session=session, agent=agent, tool_call=tool_call
+            )
             return cred.value
         if resolution.data.get("challenge_completed") is True:
             return ""
@@ -4817,19 +5299,93 @@ class ToolRouter:
             "Authentication challenge did not provide the requested response.",
         )
 
-    async def _resolve_credential_value(
-        self, ref: str, session: SessionModel, agent: AgentDefinition
-    ) -> CredentialResolution:
-        if self.credentials_provider is None:
-            raise ValueError("Credential resolution not available")
-        resolution = await self.credentials_provider.resolve_ref(
-            ref, agent=agent, user_email=session.user_email
+    @staticmethod
+    def _credential_owner_email(
+        session: SessionModel, agent: AgentDefinition, tool_call: ToolCall
+    ) -> str | None:
+        """Whose credential store this call uses: the turn's executor owner, or nobody."""
+
+        return turn_credential_owner_email(
+            {"executor_owner_email": tool_call.runtime_metadata.get("credential_owner_email")},
+            acting_user_email=session.user_email,
+            agent_owner_email=agent.owner_email,
         )
+
+    async def _resolve_credential_value(
+        self,
+        ref: str,
+        *,
+        session: SessionModel,
+        agent: AgentDefinition,
+        tool_call: ToolCall,
+    ) -> CredentialResolution:
+        """Resolve a ``$credential:`` ref; every failure is a fixed, content-free error.
+
+        The value comes from the call's credential owner within the agent's
+        allowlist. The one exception is the answer to an auth challenge this
+        user resolved, which only ever comes from their own store.
+        """
+
+        raw = ref[len("$credential:") :] if ref.startswith("$credential:") else ""
+        credential_id, _, field = raw.partition(".")
+        try:
+            if self.credentials_provider is None:
+                raise CredentialAccessError(CREDENTIAL_UNAVAILABLE, "")
+            challenge_id = await self._resolved_auth_challenge_id(ref, credential_id, session)
+            if challenge_id is not None:
+                resolution = await self.credentials_provider.resolve_auth_challenge_response(
+                    challenge_id, user_email=session.user_email
+                )
+            else:
+                owner_email = self._credential_owner_email(session, agent, tool_call)
+                if owner_email is None:
+                    raise CredentialAccessError(CREDENTIAL_OWNER_UNAVAILABLE, "")
+                resolution = await self.credentials_provider.resolve_ref(
+                    ref, agent=agent, user_email=owner_email
+                )
+        except Exception as exc:
+            raise safe_credential_error(
+                exc,
+                operation="resolve_credential",
+                credential_id=credential_id or None,
+                field=field or None,
+            ) from exc
         return cast(CredentialResolution, resolution)
 
+    async def _resolved_auth_challenge_id(
+        self, ref: str, credential_id: str, session: SessionModel
+    ) -> str | None:
+        """The notification ID when ``ref`` is the answer to this user's resolved challenge."""
+
+        if not credential_id.startswith("challenge_") or self.notification_service is None:
+            return None
+        notification_id = credential_id[len("challenge_") :]
+        notification = await self.notification_service.get(notification_id)
+        if (
+            notification is None
+            or notification.notification_type != "auth_challenge"
+            or notification.user_email != session.user_email
+            or notification.status != "resolved"
+            or (notification.resolution or {}).get("response_ref") != ref
+        ):
+            return None
+        return notification_id
+
     async def _persist_browser_auth_state_if_needed(
-        self, result: ToolResult, session: SessionModel, agent: AgentDefinition
+        self,
+        result: ToolResult,
+        session: SessionModel,
+        agent: AgentDefinition,
+        tool_call: ToolCall,
+        *,
+        recovered: bool = False,
     ) -> ToolResult:
+        """Store browser auth state the executor returned, in the acting user's store.
+
+        A ``recovered`` result settles an earlier dispatch: it is stored only when
+        that dispatch recorded a credential owner and it is still the current one.
+        """
+
         if self.credentials_provider is None or not isinstance(result.metadata, dict):
             return result
         auth_state = result.metadata.get("browser_auth_state")
@@ -4846,51 +5402,98 @@ class ToolRouter:
                     }
                 }
             )
-        allowed = set(agent.permissions.allowed_credentials if agent.permissions else [])
-        existing = None
-        get_credential = getattr(self.credentials_provider, "get_credential", None)
-        if callable(get_credential):
-            existing = await get_credential(credential_id, session.user_email)
-        if existing is not None and credential_id not in allowed:
-            raise CredentialAccessError(
-                "credential_not_allowed",
-                f"Credential not allowed for agent: {credential_id}",
-                credential_id=credential_id,
+        credential_owner = self._credential_owner_email(session, agent, tool_call)
+        refusal: tuple[str, str] | None = None
+        if recovered and tool_call.runtime_metadata.get(DISPATCH_CREDENTIAL_OWNER_KEY) is None:
+            refusal = (
+                CREDENTIAL_OWNER_UNRECORDED,
+                "the interrupted call did not record whose credentials it used.",
             )
-        created = await self.credentials_provider.upsert_credential(
-            credential_id=credential_id,
-            user_email=session.user_email,
-            kind=str(auth_state.get("kind", "browser_storage_state")),
-            label=label,
-            payload=payload,
-            metadata=auth_state.get("metadata")
-            if isinstance(auth_state.get("metadata"), dict)
-            else {},
-            description="Saved browser authentication state",
+        elif (
+            recovered
+            and tool_call.runtime_metadata.get(DISPATCH_CREDENTIAL_OWNER_KEY) != credential_owner
+        ):
+            refusal = (
+                CREDENTIAL_OWNER_CHANGED,
+                "whose credentials this agent uses changed after the call was sent.",
+            )
+        elif credential_owner is None:
+            refusal = (
+                CREDENTIAL_OWNER_UNAVAILABLE,
+                "this turn has no credential owner.",
+            )
+        elif credential_owner != session.user_email:
+            # The executor owner provides this turn's credentials; the acting user
+            # must not write into the owner's store.
+            refusal = (
+                CREDENTIAL_OWNER_MUST_PROVIDE,
+                "this agent uses its owner's credentials, so the agent owner must save it.",
+            )
+        if refusal is not None:
+            next_metadata = {k: v for k, v in result.metadata.items() if k != "browser_auth_state"}
+            next_metadata["credential_stored"] = False
+            next_metadata["credential_unusable_reason"] = refusal[0]
+            return result.model_copy(
+                update={
+                    "metadata": next_metadata,
+                    "output": (
+                        f"Browser auth state was not saved as credential '{credential_id}': "
+                        f"{refusal[1]}"
+                    ),
+                }
+            )
+        allowed = set(agent.permissions.allowed_credentials if agent.permissions else [])
+        try:
+            created = await self.credentials_provider.upsert_credential(
+                # A credential this agent may not use is never overwritten: insert only,
+                # refused atomically if the row exists or a concurrent writer creates it.
+                create_only=credential_id not in allowed,
+                credential_id=credential_id,
+                user_email=session.user_email,
+                kind=str(auth_state.get("kind", "browser_storage_state")),
+                label=label,
+                payload=payload,
+                metadata=auth_state.get("metadata")
+                if isinstance(auth_state.get("metadata"), dict)
+                else {},
+                description="Saved browser authentication state",
+            )
+        except Exception as exc:
+            raise safe_credential_error(
+                exc, operation="save_auth_state", credential_id=credential_id
+            ) from exc
+        access = await settle_requested_credential_access(
+            self._session_factory,
+            self.credentials_provider,
+            agent=agent,
+            credential_id=created.credential_id,
+            acting_user_email=session.user_email,
+            kind=created.kind,
+            persisted_by_resolution=False,
         )
-        grant_credential_to_agent_definition(agent, created.credential_id)
-        granted = False
-        if self._session_factory is not None:
-            async with self._session_factory() as db:
-                granted = await grant_credential_to_agent(
-                    db,
-                    agent_id=agent.agent_id,
-                    credential_id=created.credential_id,
-                    owner_email=session.user_email,
-                )
-                if granted:
-                    await db.commit()
         next_metadata = {k: v for k, v in result.metadata.items() if k != "browser_auth_state"}
         next_metadata["saved_credential_id"] = created.credential_id
-        next_metadata["credential_granted_to_agent"] = True
-        if granted:
-            next_metadata["agent_permissions_updated"] = True
-        return result.model_copy(
-            update={
-                "metadata": next_metadata,
-                "output": f"Saved browser auth state as credential '{created.credential_id}'.",
-            }
-        )
+        next_metadata.update(access)
+        output = f"Saved browser auth state as credential '{created.credential_id}'."
+        if created.version == 1:
+            similar = similar_credentials(
+                await self.credentials_provider.list_credentials_for_agent(
+                    session.user_email, agent
+                ),
+                credential_id=created.credential_id,
+                kind=created.kind,
+                label=created.label,
+                metadata=created.metadata,
+            )
+            if similar:
+                known = ", ".join(
+                    f"'{match.record.credential_id}' ({match.reason})" for match in similar
+                )
+                output += (
+                    f" Similar credentials exist: {known}. If they are for the same sign-in, keep "
+                    "one and delete the others with change_credential; save under the kept ID."
+                )
+        return result.model_copy(update={"metadata": next_metadata, "output": output})
 
     def _credential_error_result(self, exc: CredentialAccessError) -> ToolResult:
         metadata: dict[str, Any] = {"code": exc.code, "recoverable": True}
@@ -5989,6 +6592,21 @@ class ToolRouter:
             return result
         return ToolResult.model_validate(result)
 
+    def present_controller_result(self, tool_call: ToolCall, result: ToolResult) -> ToolResult:
+        """Apply the shared untrusted framing and output budget to a controller tool's result.
+
+        For controller-run tools that return content they did not author (vault item names);
+        the agent loop settles the returned result like a routed one.
+        """
+
+        return self._sanitize_result(
+            tool_call.name,
+            result,
+            50_000,
+            call_id=tool_call.call_id,
+            runtime_metadata=tool_call.runtime_metadata,
+        )
+
     def finalize_skill_result(
         self,
         tool_call: ToolCall,
@@ -6046,7 +6664,11 @@ class ToolRouter:
         call_id: str | None = None,
         runtime_metadata: dict[str, Any] | None = None,
         content_trust: str = "untrusted",
+        secrets: ResolvedSecrets | None = None,
     ) -> ToolResult:
+        # Before anything is derived from the result (saved output, anchors,
+        # presentation), so no copy of a resolved credential value survives.
+        result = mask_tool_result(result, secrets or ResolvedSecrets())
         raw_output = result.output
         token_counter = None
         max_tokens = None
@@ -6188,6 +6810,17 @@ def _has_artifact_candidate_anchor(metadata: dict[str, Any] | None) -> bool:
     )
 
 
+def _has_sensitive_refs(value: Any) -> bool:
+    """Whether call arguments carry a ``$credential:`` or ``$auth_challenge:`` ref."""
+    if isinstance(value, str):
+        return value.strip().startswith(_SENSITIVE_VALUE_REF_PREFIXES)
+    if isinstance(value, dict):
+        return any(_has_sensitive_refs(item) for item in value.values())
+    if isinstance(value, list | tuple):
+        return any(_has_sensitive_refs(item) for item in value)
+    return False
+
+
 def _guardrails_session_id(session: SessionModel) -> str:
     return session.intaris_session_id or session.session_id
 
@@ -6215,12 +6848,74 @@ def _tool_max_size(registry: ToolRegistry, tool_name: str) -> int:
     return registered_tool.definition.max_result_size
 
 
-def _default_port(scheme: str) -> int | None:
-    if scheme == "https":
-        return 443
-    if scheme == "http":
-        return 80
-    return None
+def _storage_state_from_value(value: Any) -> dict[str, Any] | None:
+    """The browser storage state a resolved ``browser_storage_state`` value holds."""
+
+    if not isinstance(value, dict):
+        return None
+    state = value.get("storage_state")
+    return state if isinstance(state, dict) else value
+
+
+def _web_fetch_ref(arguments: dict[str, Any], key: str) -> str | None:
+    """A ``web_fetch`` ref argument, or ``None`` when absent or empty.
+
+    Refs are taken verbatim: guardrails mask values starting with
+    ``$credential:``, so a padded ref would reach them unmasked.
+    """
+
+    value = arguments.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or (value and value != value.strip()):
+        raise _web_fetch_ref_error(f"{key} must be a $credential: reference string.")
+    if not value:
+        arguments.pop(key, None)
+        return None
+    return value
+
+
+def _require_checked_revision(record: Any, resolution: CredentialResolution) -> None:
+    """Refuse a value read from another revision than the record whose binding passed."""
+
+    if resolution.version != record.version:
+        raise CredentialAccessError(
+            "credential_changed",
+            f"Credential '{record.credential_id}' changed while it was read; retry the call.",
+            credential_id=record.credential_id,
+        )
+
+
+def _web_fetch_ref_error(message: str) -> CredentialAccessError:
+    return CredentialAccessError("credential_ref_invalid", message, hint=_WEB_FETCH_CREDENTIAL_HINT)
+
+
+def _invalid_credential(credential_id: str, *, operation: str) -> CredentialAccessError:
+    return safe_credential_error(
+        CredentialAccessError("credential_invalid", ""),
+        operation=operation,
+        credential_id=credential_id,
+    )
+
+
+def _storage_state_secret_values(storage_state: dict[str, Any]) -> list[str]:
+    """The cookie and localStorage values of a browser storage state worth masking.
+
+    Names, domains and origins stay readable; only values long enough for the
+    masker (``MIN_SECRET_CHARS``) are returned.
+    """
+
+    entries: list[Any] = list(storage_state.get("cookies") or [])
+    for origin in storage_state.get("origins") or []:
+        if isinstance(origin, dict):
+            entries.extend(origin.get("localStorage") or [])
+    return [
+        entry["value"]
+        for entry in entries
+        if isinstance(entry, dict)
+        and isinstance(entry.get("value"), str)
+        and len(entry["value"]) >= MIN_SECRET_CHARS
+    ]
 
 
 def _kind_for_mime_type(mime_type: str) -> ArtifactKind:

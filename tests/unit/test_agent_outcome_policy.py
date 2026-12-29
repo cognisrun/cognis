@@ -12,8 +12,10 @@ def test_agent_outcome_bounds_validate_and_serialize() -> None:
     assert capabilities.model_dump()["maximum_outcome"] == "approve"
     with pytest.raises(ValidationError):
         AgentCapabilities(maximum_outcome="unknown")
-    with pytest.raises(ValidationError):
-        AgentCapabilities(guardrails_backend="none", maximum_outcome="approve")
+    unguarded = AgentCapabilities(
+        guardrails_backend="none", maximum_outcome="approve", approval_mode="unattended"
+    )
+    assert unguarded.maximum_outcome == "approve"
 
 
 def test_session_policy_uses_agent_default_and_conversation_override() -> None:

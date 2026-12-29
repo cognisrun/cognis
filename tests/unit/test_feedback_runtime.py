@@ -2000,6 +2000,14 @@ async def test_chat_snapshot_is_atomic_immutable_and_replayable(harness: Harness
     # timestamped envelope metadata, and the selected comment body is inline.
     call = h.scheduler.calls[0]
     assert call["user_message_metadata"]["ts"]
+    # The sent message carries only content-free sizes of its comment list:
+    # one whole-source comment shows its label line and a 13-character body.
+    assert call["user_message_metadata"]["feedback"] == {
+        "submission_id": submission.submission_id,
+        "manifest_hash": preflight.manifest_hash,
+        "count": 1,
+        "layout": [[1, 0, len("Please revise"), 0]],
+    }
     context_messages = call["contextual_messages"]
     assert all(item["message_metadata"]["ts"] for item in context_messages)
     assert any(
@@ -2800,6 +2808,11 @@ async def test_agent_answers_sent_comments_with_reply_and_resolve(harness: Harne
     agent_entries = [entry for entry in thread.entries if entry.author.kind == "agent"]
     assert len(agent_entries) == 1 and agent_entries[0].body == "Which title?"
     assert thread.state == "open"
+    # The reply shows in the comment thread and the agent's chat, not as an inbox notification.
+    from cognis.store.models import InboxNotificationRow
+
+    async with h.factory() as db:
+        assert (await db.scalars(select(InboxNotificationRow))).all() == []
 
     # A plain reply resolves the comment, so it is not offered for sending again.
     replied = await answer({"comment_id": thread_id, "reply": "Changed the title."})

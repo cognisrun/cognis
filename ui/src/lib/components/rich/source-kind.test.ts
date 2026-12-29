@@ -43,6 +43,6 @@ describe('SourceListBlock', () => {
     expect(items[0].textContent).toContain('GitHub PR · github.com');
     expect(items[0].textContent).toContain('Mapping and encoding fix.');
     expect(items[1].textContent).toContain('Web · example.org');
-    expect(screen.getByRole('link', { name: 'Importer #6772' }).getAttribute('title')).toBe('https://github.com/acme/app/pull/6772');
+    expect(screen.getByRole('link', { name: /^Importer #6772/ }).getAttribute('title')).toBe('https://github.com/acme/app/pull/6772');
   });
 });

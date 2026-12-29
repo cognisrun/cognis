@@ -767,7 +767,7 @@ async def test_program_dispatches_normally_with_step_scope_and_emitted_outputs(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("nested_decision", ["approve", "deny"])
+@pytest.mark.parametrize("nested_decision", ["approve", "deny", "no_guardrails"])
 async def test_program_nested_write_gets_its_own_evaluation_before_it_executes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, nested_decision: str
 ) -> None:
@@ -815,7 +815,13 @@ async def test_program_nested_write_gets_its_own_evaluation_before_it_executes(
         created_by_agent_id="agent-1",
         workflow_state=state,
     )
-    agent = AgentDefinition(agent_id="agent-1", owner_email=_OWNER, name="Agent")
+    guarded = nested_decision != "no_guardrails"
+    agent = AgentDefinition(
+        agent_id="agent-1",
+        owner_email=_OWNER,
+        name="Agent",
+        capabilities={"guardrails_backend": "intaris" if guarded else "none"},
+    )
     registry = ToolRegistry()
     registry.register(RegisteredTool(definition=PYTHON_EXECUTE_TOOL))
     registry.register(RegisteredTool(definition=write_note))
@@ -967,12 +973,15 @@ async def test_program_nested_write_gets_its_own_evaluation_before_it_executes(
     )
 
     assert result is finalized
-    # Only the step's own call is declared; the nested write is evaluated on its own.
-    assert [declaration.tool for declaration in declarations] == [PYTHON_EXECUTE_TOOL_NAME]
-    assert declarations[0].authorized_by == "owner_configured"
-    assert evaluations == [PYTHON_EXECUTE_TOOL_NAME, "write_note"]
+    if guarded:
+        # Only the step's own call is declared; the nested write is evaluated on its own.
+        assert [declaration.tool for declaration in declarations] == [PYTHON_EXECUTE_TOOL_NAME]
+        assert declarations[0].authorized_by == "owner_configured"
+        assert evaluations == [PYTHON_EXECUTE_TOOL_NAME, "write_note"]
+    else:
+        assert declarations == evaluations == []
     output = engine._finalize_deterministic_step.await_args.args[4]
-    if nested_decision == "approve":
+    if nested_decision != "deny":
         assert writes == [{"text": "hello"}]
         assert output.outputs == {"error": False, "text": "stored"}
     else:

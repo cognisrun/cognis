@@ -26,12 +26,6 @@ const EDITOR_SELECTOR = [
   '[contenteditable]:not([contenteditable="false"])',
 ].join(',');
 
-const INTERACTIVE_COPY_TARGET_SELECTOR = [
-  'button',
-  '[role="button"]',
-  '[data-copy-exclude]',
-].join(',');
-
 const ALLOWED_TAGS = [
   'a',
   'b',
@@ -104,10 +98,6 @@ function closestElement(node: Node | null): Element | null {
 
 function isEditorNode(node: Node | null): boolean {
   return closestElement(node)?.closest(EDITOR_SELECTOR) !== null;
-}
-
-function isInteractiveCopyTarget(node: Node | null): boolean {
-  return closestElement(node)?.closest(INTERACTIVE_COPY_TARGET_SELECTOR) !== null;
 }
 
 function cleanUrl(value: string | null): string | null {
@@ -354,28 +344,40 @@ export function serializeSelectionRange(range: Range): SelectionCopyPayload {
   return { html, plainText, markdown };
 }
 
+function cleanPayload(selection: Selection): SelectionCopyPayload | null {
+  if (selection.rangeCount !== 1) return null;
+  try {
+    const payload = serializeSelectionRange(selection.getRangeAt(0));
+    // A selection of chrome alone leaves only empty wrappers.
+    return payload.plainText ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Replaces the browser's copy of page text. A native copy carries the rendered styles, so text
+ * copied in dark mode pastes as light text into mail and documents. Page text therefore reaches
+ * the clipboard only as clean HTML or, when that cannot be built, as plain text. Editors keep
+ * their native copy.
+ */
 export function handleSelectionCopy(
   event: ClipboardEvent,
   selection: Selection | null = document.getSelection(),
 ): boolean {
-  if (!event.clipboardData || !selection || selection.isCollapsed || selection.rangeCount !== 1) return false;
-  if (
-    event.defaultPrevented
-    || isEditorNode(event.target as Node | null)
-    || isInteractiveCopyTarget(event.target as Node | null)
-  ) return false;
+  if (!event.clipboardData || !selection || selection.isCollapsed || selection.rangeCount === 0) return false;
+  if (event.defaultPrevented || isEditorNode(event.target as Node | null)) return false;
   if (isEditorNode(selection.anchorNode) || isEditorNode(selection.focusNode)) return false;
 
-  try {
-    const payload = serializeSelectionRange(selection.getRangeAt(0));
-    if (!payload.html && !payload.plainText) return false;
+  const payload = cleanPayload(selection);
+  if (payload) {
     event.clipboardData.setData('text/html', payload.html);
     event.clipboardData.setData('text/plain', payload.plainText);
-    event.preventDefault();
-    return true;
-  } catch {
-    return false;
+  } else {
+    event.clipboardData.setData('text/plain', selection.toString());
   }
+  event.preventDefault();
+  return true;
 }
 
 export function installSelectionCopy(

@@ -4,6 +4,7 @@
   import TrashedResourceNotice from './TrashedResourceNotice.svelte';
   import BlockingDialog from '$lib/components/ui/BlockingDialog.svelte';
   import ResourceReader from './ResourceReader.svelte';
+  import { recordRecentItem } from '$lib/dashboard/recent-items';
   import { readerPresentation, type LibraryItem, type LibraryKind } from '$lib/library';
 
   let { kind, ref, onClose, onChanged, onTrashed }: {
@@ -29,7 +30,10 @@
     let cancelled = false;
     item = null; error = ''; trashed = null;
     void api.library.item(type, id).then((value) => {
-      if (!cancelled) item = value;
+      if (cancelled) return;
+      item = value;
+      // The modal opens without a page navigation (the Library's address only carries `lib_item`).
+      recordRecentItem(`/d/${value.id}`);
     }).catch((caught) => {
       if (cancelled) return;
       if (caught instanceof ApiError && caught.code === 'in_trash') trashed = caught;

@@ -86,8 +86,9 @@ detected, but its download fails because the build has no network.
 ### Controller image
 
 The controller contacts only the services you configure: its database, Redis,
-Mnemory, Intaris, Qdrant, S3, LLM and embedding providers, MCP servers and
-channels. Apart from those, it makes outbound requests only for features whose
+Mnemory, Intaris, Qdrant, S3, LLM and embedding providers, MCP servers,
+channels and the Bitwarden or Vaultwarden servers that users connect (see
+*Vault connections*). Apart from those, it makes outbound requests only for features whose
 purpose is to fetch something, and only when someone uses them:
 
 - `web_search` and `web_fetch`;
@@ -205,7 +206,8 @@ connections, with no temporary overflow. This preserves the previous maximum of
 15 simultaneous connections, but no longer discards connections above five after
 each burst. Reuse avoids repeated driver authentication that can block the
 controller's event loop. Connection health checks, rollback on return, and
-shutdown disposal remain enabled. SQLite continues to use `NullPool`.
+shutdown disposal remain enabled. SQLite keeps up to five connections open and
+opens more when a burst needs them.
 
 Budget PostgreSQL capacity for every controller process, overlapping processes
 during rollout, other database clients, and reserved administrative connections.
@@ -254,6 +256,111 @@ Private certificate authorities must be present in the controller's default
 certificate trust store.
 This policy does not change executor MCP connections, issuer/resource checks,
 or PKCE.
+
+## Vault connections
+
+Each user connects their own Bitwarden or Vaultwarden vault in **Settings →
+Credentials → Vault connections**. Agents can then link vault items as
+credentials without Cognis storing the values (see
+[Linked vault credentials](tools-and-skills.md#linked-vault-credentials)).
+Vault connections are not deployment configuration:
+
+- No environment variable, mounted file or Helm value configures a vault, and
+  the feature needs no new runtime environment reads or deployment variables.
+- The vault account (email, API client ID and secret, master password) is a
+  `bitwarden_account` credential, stored encrypted like any other credential.
+  Only its owner can create it; agents can never request, be granted or read it.
+- A connection is a per-user database record. `bitwarden_us` and `bitwarden_eu`
+  select the Bitwarden cloud; `custom` takes any `https://` base URL, for
+  example `https://vault.example.org`. Plain `http://` is refused.
+- Cognis has verified `custom` only against Vaultwarden 1.38.0 (a contract test).
+  The Bitwarden cloud servers are marked **unverified** in the UI: no test has
+  ever run against a live Bitwarden cloud account. Test a connection before you
+  rely on it.
+
+### Network and TLS
+
+Every controller replica needs outbound HTTPS to the vault; executors never
+contact it. For `custom` that is the host and port of the base URL (paths
+`/identity`, `/api` and `/events`). For the cloud it is `identity.`, `api.` and
+`events.` under `bitwarden.com` (US) or `bitwarden.eu` (EU). The vault client
+honors the standard proxy variables such as `HTTPS_PROXY` and `NO_PROXY`.
+
+Certificates are verified against the Python `certifi` bundle, not the
+operating system store. To trust a private certificate authority, set the
+standard `SSL_CERT_FILE` (or `SSL_CERT_DIR`) in the controller environment. It
+replaces the bundle for every HTTPS client the controller builds with `httpx`,
+so the file must also contain every public authority the controller needs. A failed handshake shows as `tls_error`.
+
+### Replica identity
+
+A replica signs in to the vault as its own device named `Cognis (<replica>)`;
+the device identifier is derived from the connection ID and the replica
+identity. The replica identity is `COGNIS_CONTROLLER_ID` when it is set,
+otherwise the hostname. Set a stable `COGNIS_CONTROLLER_ID` per replica, as the
+Helm chart does with the pod name; with a name that changes at every restart,
+Vaultwarden gets a new device each time and its device list grows.
+
+### Runtime behavior
+
+- A replica keeps one client per connection in memory. It signs in on first use,
+  unlocks in the background, and closes the client after about an hour without
+  use. The client holds an encrypted snapshot of the vault and decrypts single
+  fields on demand. The database keeps no vault values: a linked credential
+  stores only the connection and item IDs, its label (by default the item name)
+  and the item's first website origin.
+- Every use re-reads the connection and its account credential. Editing,
+  disabling or deleting a connection, or replacing its account, takes effect on
+  every replica at the next use; no restart is needed.
+- The vault is re-checked at most every 30 seconds. While it is unreachable, a
+  replica keeps resolving linked credentials from the copy of the vault it
+  already holds, for up to 24 hours after its last successful check; a replica
+  that never loaded the vault has nothing to serve. After that the connection
+  reports `snapshot_expired`, and a resolve fails with the tool error
+  `credential_source_unavailable`. Browsing a vault with `list_credentials`
+  returns `source_stale` while a copy within that limit exists but could not be
+  re-verified, and `source_unavailable` otherwise; requesting a new link is
+  refused the same way (`credential_source_stale`, `credential_source_unavailable`).
+- A replica compares the values used by MCP servers of the executors connected to it
+  about once a minute. That adds at most one small request per connection and
+  replica each minute, reads values from the copy it holds and reports nothing.
+- Each field handed to a tool or an MCP server is reported to the vault's event log as
+  "Cipher Client Viewed". Reporting is best-effort: it never blocks a resolve, and a batch that
+  cannot be sent is dropped (counted in `cognis_vaultwarden_view_events_total`).
+
+### Health and metrics
+
+Each connection's owner sees its state in Settings and in
+`/api/v1/credential-stores` (`replica_state`, `last_ok_at`, `last_error_code`).
+The controller stores `last_ok_at` and `last_error_code` on the connection, at
+most once a minute per state. These internal codes are `auth_failed`,
+`unreachable`, `tls_error`, `unsupported_kdf`, `protocol_error`, `rate_limited`,
+`account_missing`, `account_invalid` and `snapshot_expired`, never a server
+message; they are not the error codes agents see.
+
+The unauthenticated `GET /api/health` and `/api/health/providers` span every
+user's connections, so they name none: `providers.credentials.details.vaultwarden`
+(`/api/health`) or `credentials.details.vaultwarden` (`/api/health/providers`)
+holds only the number of connections this replica holds per state, for example
+`{"ready": 1, "error": 2}` (states `unlocking`, `ready`, `stale`, `error`). The
+`credentials` provider is `degraded` while any connection is unlocking, stale or
+in error. Resolutions are counted in `cognis_credential_source_resolutions_total`
+and timed in `cognis_credential_source_resolve_duration_seconds`.
+
+### Database migrations
+
+The feature adds migrations 230 (`source` and `external_ref` columns on
+`credentials`), 231 (`credential_store_connections`) and 232
+(`credential_store_operators`). Existing credentials stay built-in.
+
+- With `COGNIS_SCHEMA_MODE=auto` (the default outside HA), startup bootstrap
+  creates the equivalent schema idempotently (it does not run the Alembic
+  revisions); no manual step is needed.
+- With `COGNIS_SCHEMA_MODE=validate` (the default in HA mode, and required there),
+  startup does not change the schema and refuses to start on an incompatible one.
+  Run `cognis-controller db upgrade` before starting the new version; the Helm
+  chart does this in its pre-install/pre-upgrade migration Job when
+  `migration.enabled` is set, which HA requires (see *Upgrades*).
 
 ## Local development
 
@@ -883,6 +990,10 @@ Back up:
 - Mnemory storage and vector data
 - Intaris database and event store
 - persistent executor homes if browser profiles or workspaces matter
+
+Stop the controller before you copy or replace the SQLite database file. While it
+runs, recent changes are in the `-wal` file next to it. For a backup without a stop,
+use the `.backup` command of the `sqlite3` tool.
 
 The secrets encryption key is required to decrypt stored secrets. Losing it makes encrypted secrets unrecoverable.
 

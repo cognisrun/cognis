@@ -16,8 +16,9 @@ const NODE_PREFIX = '.svelte-kit/generated/client-optimized/nodes/';
 // Budgets (brotli bytes). They are a regression alarm, not a target: about 10% above the
 // size on 2026-11-27 (JS 515.8 KiB, CSS 35.8 KiB), so ordinary features fit without
 // splitting code just to stay under. Raise with a one-line reason when growth is intended.
+// JS 570 -> 600 KiB (25 Dec 2026): normal growth to 569.5 KiB since 2026-11-27 reached the alarm.
 const BUDGETS = {
-  chatCriticalJsBrotli: 570 * 1024,
+  chatCriticalJsBrotli: 600 * 1024,
   chatCriticalCssBrotli: 40 * 1024,
   largestCriticalChunkBrotli: 96 * 1024,
 };

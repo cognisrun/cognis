@@ -12,7 +12,7 @@
 
   let { id, endpoint, live, actions, client, payload, onOpenRun, openLive = false, accessorConversationId = '' }: {
     id: string; endpoint: string; live: LiveContext;
-    /** The reader's conversation, which a managed child's unpublished output needs. */
+    /** The reader's conversation, which authorizes a document referenced there. */
     accessorConversationId?: string;
     actions: ReturnType<typeof createActionsContext>; client?: DocumentDataClient;
     payload: unknown;

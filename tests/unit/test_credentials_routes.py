@@ -2,9 +2,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
+import cognis.api.routes.credentials as routes_credentials
 from cognis.api.app import create_app
+from cognis.store.models import CredentialRow
 from cognis.store.queries import create_agent, create_user, get_agent
 
 
@@ -85,3 +89,52 @@ def test_credentials_crud(monkeypatch: object, tmp_path: Path) -> None:
             headers=_auth_headers(client.app, email="user@example.com"),
         )
         assert deleted.status_code == 200
+        assert client.portal.call(_agent_permissions)["allowed_credentials"] == []
+
+
+def test_a_stored_credential_is_not_visible_before_its_grant(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A delete (and recreation under the same ID) must not fit between the store and the
+    # grant, so nobody else may see the new credential before the grant commits with it.
+    seen_before_grant: list[list[str]] = []
+    grant = routes_credentials.grant_credential_to_agent
+
+    with _create_test_client(monkeypatch, tmp_path) as client:
+
+        async def observing_grant(session: object, **kwargs: object) -> bool:
+            async with client.app.state.session_factory() as other:
+                seen_before_grant.append(
+                    list((await other.execute(select(CredentialRow.credential_id))).scalars())
+                )
+            return await grant(session, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(routes_credentials, "grant_credential_to_agent", observing_grant)
+
+        async def _seed() -> None:
+            async with client.app.state.session_factory() as session:
+                await create_user(
+                    session, email="user@example.com", name="User", password_hash="h", role="user"
+                )
+                await create_agent(
+                    session,
+                    agent_id="agent-1",
+                    owner_email="user@example.com",
+                    name="Agent",
+                    permissions={},
+                    status="active",
+                )
+                await session.commit()
+
+        client.portal.call(_seed)
+        body = {
+            "credential_id": "github_work",
+            "kind": "token",
+            "label": "GitHub Work",
+            "payload": {"token": "abc123"},
+            "agent_id": "agent-1",
+        }
+        headers = _auth_headers(client.app, email="user@example.com")
+        assert client.post("/api/v1/credentials", headers=headers, json=body).status_code == 200
+
+    assert seen_before_grant == [[]]

@@ -306,6 +306,22 @@ class DatabaseLeaseStore:
             await session.commit()
             return bool(cast(Any, result).rowcount)
 
+    async def current_owner(self, resource_key: str) -> str | None:
+        """Return the owner of an unexpired lease on *resource_key*, if any."""
+        async with self._session_factory() as session:
+            return await self.current_owner_in_session(session, resource_key)
+
+    @staticmethod
+    async def current_owner_in_session(session: AsyncSession, resource_key: str) -> str | None:
+        """Read the unexpired owner of *resource_key* in the caller's transaction."""
+        owner = await session.scalar(
+            select(CoordinationLeaseRow.owner_id).where(
+                CoordinationLeaseRow.resource_key == resource_key,
+                CoordinationLeaseRow.lease_expires_at > database_now_expression(session),
+            )
+        )
+        return str(owner) if owner is not None else None
+
     async def is_current(self, lease: Lease) -> bool:
         """Return whether the exact owner/fence remains current and unexpired."""
         async with self._session_factory() as session:

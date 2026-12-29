@@ -91,6 +91,21 @@ _RUNTIME = (
       try { listener(copy(value)); } catch (error) { setTimeout(() => { throw error; }); }
     }
   };
+  // The viewer sees no key pressed in here, so the window switcher's keys are passed on.
+  let switching = false;
+  window.addEventListener('keydown', event => {
+    if (!event.isTrusted || !event.ctrlKey || event.altKey || event.metaKey) return;
+    if (event.key !== 'Tab' && event.key !== '`' && event.code !== 'Backquote') return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    switching = true;
+    send('switch_window', { back: event.shiftKey, held: true });
+  }, true);
+  window.addEventListener('keyup', event => {
+    if (!switching || event.key !== 'Control') return;
+    switching = false;
+    send('switch_window', { back: false, held: false });
+  }, true);
   const themeCss = () => {
     const tokens = Object.entries(theme.tokens || {})
       .filter(([name, value]) => /^--cognis-[a-z0-9-]+$/.test(name) && typeof value === 'string' && !/[;{}<>]/.test(value))
@@ -454,6 +469,21 @@ _RUNTIME = (
   document.addEventListener('securitypolicyviolation', event => {
     report_error('Blocked by the view sandbox (' + event.effectiveDirective + '): ' + String(event.blockedURI).slice(0, 80));
   });
+  // A native copy carries the view's rendered colors, so light text on a dark view pastes as
+  // invisible text into mail. Selected view text is copied as plain text, before any listener
+  // of the view runs, so no view handler can leave the styled copy in place; a view with its
+  // own copy writes its data with setData, which replaces this. Editors keep their copy.
+  const inEditor = node => {
+    const element = node && (node.nodeType === 1 ? node : node.parentElement);
+    return !!(element && (element.isContentEditable || element.closest('input,textarea,select')));
+  };
+  window.addEventListener('copy', event => {
+    const selection = document.getSelection();
+    if (!event.clipboardData || !selection || selection.isCollapsed) return;
+    if (inEditor(event.target) || inEditor(selection.anchorNode) || inEditor(selection.focusNode)) return;
+    event.clipboardData.setData('text/plain', selection.toString());
+    event.preventDefault();
+  }, true);
   document.addEventListener('DOMContentLoaded', () => {
     new ResizeObserver(() => { if (!pendingFrame) pendingFrame = requestAnimationFrame(report); })
       .observe(document.documentElement);
@@ -688,7 +718,7 @@ _SHELL = r"""
     // A gesture inside the view activates this shell (activation reaches ancestors), one in
     // the viewer does not (it never reaches descendants), so the viewer learns where the
     // gesture happened. The block cannot set this field: it is always overwritten here.
-    if (['open_link', 'run_action', 'keep_awake'].includes(message.type)) envelope.activated = navigator.userActivation?.isActive === true;
+    if (['open_link', 'run_action', 'keep_awake', 'switch_window'].includes(message.type)) envelope.activated = navigator.userActivation?.isActive === true;
     if (JSON.stringify(envelope).length > MAX_CHARS) return;
     host.postMessage(envelope, '*');
   };

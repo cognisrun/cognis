@@ -28,7 +28,7 @@
   import { appDocumentAudioClient } from '$lib/app-document-audio';
   import DeliverableRevisionBar from '$lib/components/DeliverableRevisionBar.svelte';
   import { goto } from '$app/navigation';
-  import { leaveDocument } from '$lib/navigation/document-return';
+  import { closeDocument, registerPageLeaveGuard } from '$lib/navigation/document-return';
   import TextDocument from '$lib/components/TextDocument.svelte';
   import ArtifactPreviewContent from '$lib/components/ArtifactPreviewContent.svelte';
   import { previewKind } from '$lib/attachments/preview';
@@ -37,8 +37,10 @@
   import DocumentConversation from './DocumentConversation.svelte';
   import DocumentSidebar from './DocumentSidebar.svelte';
   import type { DocumentChatDock } from '$lib/components/rich/document-chat';
+  import { loadViewerChrome } from '$lib/components/rich/viewer-chrome';
   import RecordingViewer from './RecordingViewer.svelte';
   import { isRichPhoneViewport } from '$lib/stores/viewport';
+  import { phoneDockPage } from '$lib/dashboard/phone-dock';
   import DocumentToolbar from '$lib/components/document/DocumentToolbar.svelte';
   import { provideContentsBridge } from '$lib/components/document/toolbar-bridge';
   import { getHostedWindow } from '$lib/components/document/hosted-window';
@@ -54,7 +56,7 @@
   import { deliverablePresentation } from '$lib/deliverable-presentation';
   import { privateDeliverableMediaUrl } from '$lib/rich-deliverable';
   import { hasRevisionHistory } from '$lib/deliverable-revisions';
-  import { formatLabel, libraryHref, originLabel, type LibraryItem } from '$lib/library';
+  import { artifactViewKind, formatLabel, libraryHref, originLabel, type LibraryItem } from '$lib/library';
   import { formatBytes } from '$lib/knowledge/format';
   import DocumentLabels from './DocumentLabels.svelte';
   import type { Deliverable } from '$lib/types/api';
@@ -76,6 +78,8 @@
   } = $props();
   // The window's title bar carries the document controls, the sidebar toggle and the one close button.
   const inWindow = !!getHostedWindow();
+  // A document page with the phone's dock bar under it: the reader stays above the bar and its × is the bar's Close.
+  const docked = $derived(!inWindow && !onClose && $phoneDockPage);
   let mediaUrl = $state('');
   let htmlSource = $state<SignedHtmlPreview | null>(null);
   let editHtmlLease = $state<DocumentLease | null>(null);
@@ -101,9 +105,10 @@
   // An older revision can go on its own; the current one only with its document.
   const olderRevision = $derived(revisions.some((revision) => revision.id === item.id && !revision.is_latest));
   let reader = $state<HTMLElement>();
-  const statusShell = $derived(fullscreen && item.kind === 'deliverable' && (loading || (!!error && !deliverable)));
+  // Docked, the page itself says it is loading, under the bar.
+  const statusShell = $derived(fullscreen && !docked && item.kind === 'deliverable' && (loading || (!!error && !deliverable)));
   // A window or modal host closes the reader; a document page returns to where it was opened from.
-  const leaveFullscreen = () => { if (onClose) onClose(); else leaveDocument(item); };
+  const leaveFullscreen = () => { if (onClose) onClose(); else closeDocument(item); };
   const contents = provideContentsBridge();
   function searchDocument(event?: MouseEvent) {
     const details = event?.currentTarget instanceof Element ? event.currentTarget.closest('details') : null;
@@ -111,15 +116,16 @@
     const scope = reader?.querySelector<HTMLElement>('[data-find-scope]');
     if (scope) requestFind(scope);
   }
-  const isImage = $derived(item.format.startsWith('image/'));
-  const kind = $derived(previewKind({ filename: item.title ?? '', mime_type: item.format }));
+  // What this reader can show of a file is decided by `artifactViewKind`; lists offering documents use the same rule.
+  const viewKind = $derived(artifactViewKind(item));
+  const isImage = $derived(viewKind === 'image');
+  const kind = $derived(isImage ? null : viewKind);
   const isHTML = $derived(kind === 'html');
   const isText = $derived(['text', 'markdown', 'csv', 'mermaid'].includes(kind ?? ''));
   const searchable = $derived(!loading && !editing && (item.kind === 'deliverable' || isText || ['html', 'pdf'].includes(kind ?? '')));
   const canMutate = $derived(!item.is_readonly && $auth.user?.role !== 'viewer');
-  // The owner reads a document in the conversation that wrote it: a managed child's output
-  // stays readable only there until a regular chat publishes it. The server verifies the
-  // conversation is the caller's own; published documents do not need it.
+  // The owner reads a document in the conversation that wrote it. The server verifies the
+  // conversation is the caller's own; the owner's own documents do not need it.
   const accessorConversationId = $derived(item.kind === 'deliverable' && !item.is_readonly ? item.conversation_id ?? '' : '');
   provideDocumentSharing({
     get contentRef() { return item.kind === 'artifact' || item.kind === 'deliverable' ? item.id : null; },
@@ -150,8 +156,22 @@
     untrack(() => onRichPayload?.(payload ?? null));
   });
   $effect(() => { if (!editing) displayed = text; });
+  const mayLeave = (): boolean => !busy && (!dirty || confirm('Discard unsaved artifact changes?'))
+    && (!feedbackBusy || confirm('Leave this revision? Its private feedback draft is saved separately.'));
+  // A Close the reader already confirmed is not asked again when its page is left.
+  let leaveConfirmed = false;
   beforeNavigate((navigation) => {
-    if (busy || (dirty && !confirm('Discard unsaved artifact changes?')) || (feedbackBusy && !confirm('Leave this revision? Its private feedback draft is saved separately.'))) navigation.cancel();
+    if (leaveConfirmed) { leaveConfirmed = false; return; }
+    if (!mayLeave()) navigation.cancel();
+  });
+  // On a document page, a Close (its ×, the phone bar's Close) asks before it takes the item out of the open set.
+  $effect(() => {
+    if (inWindow || onClose) return;
+    return registerPageLeaveGuard(() => {
+      if (!mayLeave()) return false;
+      leaveConfirmed = true;
+      return true;
+    });
   });
   // Details open collapsed at every width. Only what the reader chose is remembered: in a window by the window
   // itself, elsewhere by the reader's last explicit toggle. The collapsed default is never reported or stored.
@@ -221,6 +241,8 @@
           return { revisions: [] };
         }),
         import('$lib/components/rich/RichDeliverable.svelte'),
+        // The toolbar and page bar render with the first frame instead of pushing it down.
+        loadViewerChrome(),
       ]).then(([value, history, module]) => {
         if (cancelled) return;
         deliverable = value; RichView = module.default;
@@ -295,7 +317,7 @@
       {/snippet}
     </CompactHeaderActions>
   {/if}
-  {#if onClose}<Button variant="ghost" size="icon" class="document-icon-action" aria-label="Close resource" title="Close" disabled={busy} onclick={onClose}><X size={18} /></Button>{/if}
+  {#if onClose || docked}<Button variant="ghost" size="icon" class="document-icon-action" aria-label="Close resource" title="Close" disabled={busy} onclick={leaveFullscreen}><X size={18} /></Button>{/if}
   {/key}
 {/snippet}
 
@@ -350,7 +372,7 @@
     <!-- A size container: the document's side panel sizes itself to this scroll area (cqh). -->
     <main class="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto [container-type:size]" aria-label="Document preview">
       {#if item.recording}
-        <RecordingViewer {item} {canMutate} {detailsOpen} {onClose} onToggleDetails={toggleDetails} />
+        <RecordingViewer {item} {canMutate} {detailsOpen} onClose={docked ? leaveFullscreen : onClose} onToggleDetails={toggleDetails} />
       {:else}
       {#if item.kind !== 'deliverable'}
         <DocumentToolbar title={item.title || 'Untitled document'} titleReady={!loading && !editing} showProgress={!['pdf', 'html'].includes(kind ?? '')} hostable
@@ -365,7 +387,8 @@
       {:else if item.kind === 'deliverable' && deliverable && RichView}
         <RichView payload={deliverablePresentation(deliverable)} content={deliverable.content ?? ''} title={deliverable.title ?? ''} instanceId={deliverable.deliverable_id} {accessorConversationId} mediaUrlFor={(key, revisionId) => privateDeliverableMediaUrl(revisionId ?? item.id, key, accessorConversationId)}
           surface="embedded" hosted showHostedHeader conversational inLibrary
-          fullscreenOnly={fullscreen || $isRichPhoneViewport}
+          fullscreenOnly={fullscreen || (!inWindow && $isRichPhoneViewport)}
+          dockInset={docked}
           onCloseFullscreen={leaveFullscreen}
           onCloseViewer={leaveFullscreen}
           internalUrl={documentLink(item.id)}

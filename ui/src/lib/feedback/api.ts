@@ -24,9 +24,10 @@ export interface FeedbackHistoryPage { items: FeedbackHistoryItem[]; next_cursor
 export interface FeedbackGrant { principal_email: string; capabilities: FeedbackCapabilities; expected_version: number; version: number }
 export const feedbackApi = {
   owner: () => request<{ email: string }>('/api/auth/me'),
-  text: (body: FeedbackTextRequest) => request<ScopedCanonicalFeedbackText>(`${root}/sources/text`, { method: 'POST', body: JSON.stringify(body) }),
+  // Source lookups sent as POST for their body; they change nothing, so they leave pending metadata reads alone.
+  text: (body: FeedbackTextRequest) => request<ScopedCanonicalFeedbackText>(`${root}/sources/text`, { method: 'POST', readOnly: true, body: JSON.stringify(body) }),
   resolve: (source: FeedbackSourceRef, context: FeedbackContext, signal?: AbortSignal) =>
-    request<ResolvedFeedbackSource>(`${root}/sources/resolve`, { method: 'POST', body: JSON.stringify({ source, context }), signal }),
+    request<ResolvedFeedbackSource>(`${root}/sources/resolve`, { method: 'POST', readOnly: true, body: JSON.stringify({ source, context }), signal }),
   threads: (subject: string, cursor?: string, signal?: AbortSignal) =>
     request<FeedbackThreadPage>(`${root}/subjects/${id(subject)}/threads${cursor ? `?cursor=${id(cursor)}` : ''}`, { signal }),
   createThread: (body: { creation_key: string; context: FeedbackContext; anchor: FeedbackAnchor; body: string; audience: 'internal' }) =>

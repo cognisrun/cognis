@@ -1487,7 +1487,7 @@ def test_build_channel_context_info_is_channel_only() -> None:
     assert "- Chat type: group" in content
     assert "- Chat name: Ops" in content
     assert "- Thread-bound: yes" in content
-    assert "Keep the channel unblocked" in content
+    assert "single point of contact" in content
     assert "asynchronous action" in content
     assert "delegate" not in content
     assert "agent_conversation" not in content
@@ -1553,7 +1553,7 @@ def test_build_web_main_chat_context_info_is_web_main_only() -> None:
     assert "- Channel: web" in content
     assert "- Main web chat: yes" in content
     assert "DM-like main chat" in content
-    assert "Keep this chat responsive" in content
+    assert "single point of contact" in content
     assert "asynchronous action" in content
     assert "delegate" not in content
     assert "agent_conversation" not in content
@@ -1596,7 +1596,7 @@ def test_build_web_topic_context_info_is_topic_only() -> None:
     assert "delegate" not in content
     assert "managed conversation" not in content
     assert "wait=false" not in content
-    assert "Keep this chat responsive" not in content
+    assert "single point of contact" not in content
 
 
 def test_build_agent_work_context_info_lists_only_valid_managed_options() -> None:
@@ -1641,7 +1641,7 @@ async def test_context_assembler_injects_channel_context_only_for_channel_conver
     signal_messages = [str(message.get("content", "")) for message in signal_result.messages]
 
     assert any("Conversation channel context:" in message for message in signal_messages)
-    assert any("Keep the channel unblocked" in message for message in signal_messages)
+    assert any("single point of contact" in message for message in signal_messages)
     assert not any("delegate(wait=" in message for message in signal_messages)
     assert not any("agent_conversation_create" in message for message in signal_messages)
 
@@ -1658,7 +1658,7 @@ async def test_context_assembler_injects_channel_context_only_for_channel_conver
     ]
 
     assert any("Web main chat context:" in message for message in direct_messages)
-    assert any("Keep this chat responsive" in message for message in direct_context_messages)
+    assert any("single point of contact" in message for message in direct_context_messages)
     assert not any("delegate(wait=" in message for message in direct_context_messages)
     assert not any("Conversation channel context:" in message for message in direct_messages)
 
@@ -1671,7 +1671,7 @@ async def test_context_assembler_injects_channel_context_only_for_channel_conver
     )
     web_main_messages = [str(message.get("content", "")) for message in web_main_result.messages]
     assert any("Web main chat context:" in message for message in web_main_messages)
-    assert any("Keep this chat responsive" in message for message in web_main_messages)
+    assert any("single point of contact" in message for message in web_main_messages)
     assert not any("agent_conversation_create" in message for message in web_main_messages)
 
     web_result = await assembler.assemble(
@@ -1694,7 +1694,7 @@ async def test_context_assembler_injects_channel_context_only_for_channel_conver
         "Joined execution and proportionate waiting are normal" in message
         for message in web_messages
     )
-    assert not any("Keep the channel unblocked" in message for message in web_messages)
+    assert not any("single point of contact" in message for message in web_messages)
     assert not any("Keep this direct chat responsive" in message for message in web_messages)
     assert not any(
         "keep the conversation asynchronously responsive" in message for message in web_messages

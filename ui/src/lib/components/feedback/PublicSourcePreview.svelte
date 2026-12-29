@@ -25,6 +25,8 @@
     if (['markdown', 'mermaid', 'csv', 'pdf', 'html'].includes(content.format)) return content.format as AttachmentPreviewKind;
     return previewKind(content) ?? 'text';
   });
+  // Every image, file and map tile of the document loads through the link's capability.
+  const mediaUrlFor = (mediaKey: string) => client?.mediaUrl(mediaKey) ?? '';
   const htmlSource = $derived(kind === 'html' && content.content !== null ? { text: content.content, guard } : null);
   let accountAppearance = $state<ViewerAppearance | null>(null);
   let systemDark = $state(false);
@@ -101,7 +103,7 @@
   <RichDeliverable payload={content.rich_payload} content={content.content ?? ''} title={content.filename} surface="standalone"
     instanceId={contentRef ?? ''}
     publicationThemeFamily={normalizeThemeFamily(content.theme_family)} {accountAppearance}
-    mediaUrlFor={() => ''} audioControls={controls} />
+    {mediaUrlFor} audioControls={controls} />
 {:else}
   <div data-find-container class="flex min-h-full flex-col">
     <DocumentToolbar title={content.filename} safeTop showProgress={!['pdf', 'html'].includes(kind ?? '')}

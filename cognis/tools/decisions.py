@@ -5,14 +5,12 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-import httpx
 from pydantic import JsonValue
 
 from cognis.providers.llm.systemone import (
     ChoiceQuestion,
     NoulQuestion,
     SystemOneRequest,
-    SystemOneResponseError,
     TypedQuestion,
     validate_systemone_response,
 )
@@ -59,7 +57,10 @@ async def classify_bash_retryable(
             ),
             request,
         )
-    except (SystemOneResponseError, httpx.HTTPError, TimeoutError) as exc:
+    except Exception as exc:
+        # Recovery asks while the outcome of a sent command is still open. An error
+        # raised here would replace that unknown outcome with "the tool failed",
+        # which invites the agent to repeat a command that may have had its effect.
         logger.warning(
             "bash retry classification unavailable; replay denied",
             extra={"extra_data": {"error_type": type(exc).__name__}},

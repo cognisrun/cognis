@@ -113,6 +113,28 @@ describe('application appearance through the preference owner', () => {
     delete root.dataset.nativeSurface;
   });
 
+  it('leaves the root untouched when the same appearance is projected again', async () => {
+    const { projectAppearance } = await import('./appearance');
+    const root = document.documentElement;
+    projectAppearance('paper', 'dark');
+    const records: MutationRecord[] = [];
+    const observer = new MutationObserver((batch) => records.push(...batch));
+    observer.observe(document, { subtree: true, attributes: true, childList: true });
+    projectAppearance('paper', 'dark');
+    projectAppearance('paper', 'dark');
+    await Promise.resolve();
+    expect(records.splice(0)).toEqual([]);
+    projectAppearance('paper', 'light');
+    await Promise.resolve();
+    expect(records.map((record) => record.attributeName)).toContain('data-resolved-theme');
+    expect(root.dataset.resolvedTheme).toBe('light');
+    // A root someone else changed is projected again.
+    delete root.dataset.themeFamily;
+    projectAppearance('paper', 'light');
+    expect(root.dataset.themeFamily).toBe('paper');
+    observer.disconnect();
+  });
+
   async function start() {
     const { startAppearance } = await import('./appearance');
     const preferences = await import('$lib/stores/userPreferences');

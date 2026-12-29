@@ -26,6 +26,8 @@ export interface ContentImagesOptions {
   resolve?: ContentImageResolver;
   /** Called with the file IDs whose inline image has loaded, whenever that set changes. */
   onShown?: (ids: Set<string>) => void;
+  /** Told while images are still loading, so a chat row can keep its settled height meanwhile. */
+  wait?: (pending: PromiseLike<unknown>) => void;
 }
 
 /**
@@ -57,14 +59,18 @@ export function contentImages(root: HTMLElement, options: ContentImagesOptions =
     report();
     const resolve = current.resolve;
     if (!resolve) return;
+    const pending: Promise<void>[] = [];
+    const aborted = new Promise<void>((done) => signal.addEventListener('abort', () => done(), { once: true }));
     for (const placeholder of root.querySelectorAll<HTMLElement>(`span[${CONTENT_IMAGE_ATTR}]`)) {
       const id = placeholder.getAttribute(CONTENT_IMAGE_ATTR) ?? '';
       if (!contentImageId.test(id) || placeholder.dataset.state === 'unavailable') continue;
       const unavailable = () => { placeholder.dataset.state = 'unavailable'; };
       const alt = placeholder.dataset.alt ?? placeholder.textContent ?? '';
+      let settle!: () => void;
+      pending.push(new Promise<void>((done) => { settle = done; }));
       resolve(id, signal).then(
         (url) => {
-          if (signal.aborted || !placeholder.isConnected) return;
+          if (signal.aborted || !placeholder.isConnected) { settle(); return; }
           const image = document.createElement('img');
           image.className = 'markdown-content-image';
           image.setAttribute(CONTENT_IMAGE_ATTR, id);
@@ -73,20 +79,25 @@ export function contentImages(root: HTMLElement, options: ContentImagesOptions =
           image.addEventListener('load', () => {
             image.dataset.state = 'shown';
             report();
+            settle();
           }, { once: true });
           image.addEventListener('error', () => {
             unavailable();
             image.replaceWith(placeholder);
             report();
+            settle();
           }, { once: true });
           image.src = url;
           placeholder.replaceWith(image);
         },
         () => {
           if (!signal.aborted) unavailable();
+          settle();
         },
       );
     }
+    // A newer hydration or teardown ends this wait; that one reports its own.
+    if (pending.length) current.wait?.(Promise.race([Promise.all(pending), aborted]));
   }
 
   hydrate();

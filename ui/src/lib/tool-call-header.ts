@@ -46,7 +46,6 @@ export function delegationIsQueued(item: ToolCallTimelineItem): boolean {
 export function toolDetailsStartExpanded(item: ToolCallTimelineItem): boolean {
   const name = normalizedToolName(item);
   return (['steprequestquestions', 'requestuserinput'].includes(name) && item.status !== 'started')
-    || (name === 'pythonexecute' && (isActiveToolStatus(item.status) || item.isError === true))
     || ['requestauthchallenge', 'requestcredential'].includes(name)
     || (['packageplan', 'packagemakeapp'].includes(name) && packagePlanToolPresentation(item) !== null)
     || (['writedeliverable', 'stepcomplete'].includes(name) && workflowToolPresentation(item) !== null)

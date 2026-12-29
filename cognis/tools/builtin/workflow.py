@@ -11,7 +11,7 @@ import copy
 from typing import Any
 
 from cognis.core.usage.query_models import UsageToolArguments
-from cognis.models.credential import SUPPORTED_CREDENTIAL_KINDS
+from cognis.models.credential import AGENT_CREDENTIAL_KINDS
 from cognis.models.deliverable import (
     CANONICAL_CHART_BLOCK_SCHEMA,
     CHART_COLORS_SCHEMA,
@@ -42,6 +42,7 @@ from cognis.models.document_chat import (
     DocumentActionRunArguments,
     DocumentReadArguments,
     DocumentReviseArguments,
+    DocumentWorkArguments,
 )
 from cognis.models.feedback import FeedbackPacketReference
 from cognis.models.feedback_tools import (
@@ -49,7 +50,12 @@ from cognis.models.feedback_tools import (
     FeedbackReadArguments,
     FeedbackRecordArguments,
 )
-from cognis.models.rich_actions import ACTION_ADAPTER, ROW_ACTIONS_ADAPTER, RowAction
+from cognis.models.rich_actions import (
+    ACTION_ADAPTER,
+    COPY_TEXT_LIMIT,
+    ROW_ACTIONS_ADAPTER,
+    RowAction,
+)
 from cognis.models.rich_calendar import CalendarBlock
 from cognis.models.rich_custom import CustomBlock
 from cognis.models.rich_data import (
@@ -67,9 +73,11 @@ from cognis.models.rich_genealogy import (
     PersonProfileBlock,
     PhotoGridBlock,
 )
-from cognis.models.rich_items import ActionHistoryBlock
+from cognis.models.rich_items import ActionHistoryBlock, ItemFilterBlock
+from cognis.models.rich_keymap import SHORTCUTS_ADAPTER
 from cognis.models.rich_map import MapBlock
 from cognis.models.rich_native import NativeBlock
+from cognis.models.rich_proposal import ProposalBlock, WorkListBlock
 from cognis.models.rich_quiz import QuizBlock
 from cognis.models.rich_step_timer import StepTimerBlock
 from cognis.models.rich_video import VideoBlock
@@ -704,7 +712,8 @@ DOCUMENT_READ_TOOL = ToolDefinition(
     description=(
         "Read the current revision of the document this chat is about, as JSON text in pages "
         "of 24,000 characters: part=payload for the Rich document, part=data for its evaluated "
-        "data with the reader's current params, part=source for the head of one declared data "
+        "data with the reader's current params (page and find narrow it to the rows you "
+        "need), part=source for the head of one declared data "
         "source (its artifact ID, format and text, or the tables and columns of a binary "
         "source). Use next_offset to continue. The chat context already includes the start of "
         "payload and data; read only what you need."
@@ -723,6 +732,22 @@ DOCUMENT_ACTION_RUN_TOOL = ToolDefinition(
         "document updates when the run finishes."
     ),
     parameters=DocumentActionRunArguments.model_json_schema(),
+    source=_SOURCE,
+    category="deliverable",
+    read_only=False,
+)
+DOCUMENT_WORK_TOOL = ToolDefinition(
+    name="document_work",
+    description=(
+        "Agents' work on this document's rows, for its owner, with the same checks as the "
+        "buttons of the row. list: the work with its state and the operations it takes now "
+        "(work_id: one with its whole result). start: press a verb on a row; when that row and "
+        "verb already have work, finished work included, it is returned instead (started=false). "
+        "send: write to idle work, which also continues finished work. answer: give the owner's "
+        "answer to its question. retry: run failed work again. stop: end it. Do any of these "
+        "except list only when the owner asked for it."
+    ),
+    parameters=DocumentWorkArguments.model_json_schema(),
     source=_SOURCE,
     category="deliverable",
     read_only=False,
@@ -816,7 +841,86 @@ DATA_SQL_TOOL = ToolDefinition(
 DOCUMENT_CHAT_TOOLS = (
     DOCUMENT_READ_TOOL,
     DOCUMENT_ACTION_RUN_TOOL,
+    DOCUMENT_WORK_TOOL,
     DOCUMENT_REVISE_TOOL,
+)
+
+# Resume a workflow `wait` step (docs/specs/work-board-v2.md §5). Called by a
+# deterministic tool_call step of a task with the same owner and origin.
+WORK_RESUME_TOOL = ToolDefinition(
+    name="work_resume",
+    description=(
+        "End a work item's wait with outcome met (continue) or failed (follow the step's "
+        "on_error). Name the wait by the key and generation the item's waiting shows. A "
+        "repeated call for the same wait returns resumed=false; a wait that no longer "
+        "waits on them is stale."
+    ),
+    parameters={
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["work_id", "key", "generation", "outcome"],
+        "properties": {
+            "work_id": {"type": "string", "minLength": 1, "description": "task:<task_id>"},
+            "key": {"type": "string", "minLength": 1, "maxLength": 128},
+            "generation": {"type": "integer", "minimum": 1},
+            "outcome": {"enum": ["met", "failed"]},
+            "evidence": {
+                "type": "array",
+                "maxItems": 10,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["label"],
+                    "properties": {
+                        "label": {"type": "string", "minLength": 1, "maxLength": 200},
+                        "url": {"type": "string", "maxLength": 2048},
+                        "artifact_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                    },
+                },
+            },
+        },
+    },
+    source=_SOURCE,
+    category="orchestration",
+    read_only=False,
+)
+
+# Start work on a row of the owner's item list (docs/specs/work-board-v2.md §9).
+# Called by a deterministic tool_call step of a task the document owner owns; the
+# server evaluates the row exactly as `POST /deliverables/{id}/work` does.
+WORK_START_TOOL = ToolDefinition(
+    name="work_start",
+    description=(
+        "Start work on one row of a document's item list as its owner would from the "
+        "board: the row, its verb and the pipeline are evaluated on the server. Work "
+        "already in progress for the row is returned with created=false. A started "
+        "item may wait as queued until its agent has a free slot. authorize may name "
+        "only stages the pipeline authorizes by default."
+    ),
+    parameters={
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["document_id", "block_id", "key", "verb"],
+        "properties": {
+            "document_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "block_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "key": {"type": "string", "minLength": 1, "maxLength": 512},
+            "verb": {"type": "string", "minLength": 1, "maxLength": 64},
+            "pipeline": {"type": "string", "minLength": 1, "maxLength": 64},
+            "authorize": {
+                "type": "array",
+                "maxItems": 12,
+                "uniqueItems": True,
+                "items": {"type": "string", "minLength": 1, "maxLength": 64},
+            },
+            "text": {"type": "string", "maxLength": 4000},
+            "agent_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
+        },
+    },
+    source=_SOURCE,
+    category="orchestration",
+    read_only=False,
 )
 
 STEP_COMPLETE_TOOL = ToolDefinition(
@@ -957,6 +1061,17 @@ _GENERIC_RICH_BLOCK_SCHEMA = {
         "row_action": RowAction.model_json_schema(),
         "row_actions": inline_schema(ROW_ACTIONS_ADAPTER.json_schema()),
         "content": {"oneOf": [{"type": "string"}, _BIND_SCHEMA]},
+        "copy_text": {
+            "oneOf": [
+                {"type": "string", "maxLength": COPY_TEXT_LIMIT},
+                _BIND_SCHEMA,
+                _QUERY_SCHEMA,
+            ],
+            "description": (
+                "actions block only: plain text for a Copy button (phones open the share "
+                "sheet). A query returns one row with a value column. items is then optional."
+            ),
+        },
         "sources": {
             "oneOf": [
                 {"type": "string", "minLength": 1},
@@ -1040,6 +1155,9 @@ _GENERIC_RICH_BLOCK_SCHEMA = {
                 ("video", VideoBlock),
                 ("step_timer", StepTimerBlock),
                 ("action_history", ActionHistoryBlock),
+                ("proposal", ProposalBlock),
+                ("work_list", WorkListBlock),
+                ("item_filter", ItemFilterBlock),
                 ("quiz", QuizBlock),
                 ("model", NativeBlock),
                 ("family_tree", FamilyTreeBlock),
@@ -1313,6 +1431,14 @@ _GENERIC_RICH_PAYLOAD_SCHEMA = {
         "sources": {"type": "array", "items": {"type": "object"}},
         "actions": inline_schema(ACTION_ADAPTER.json_schema()),
         "chat": inline_schema(ChatDeclaration.model_json_schema()),
+        "shortcuts": {
+            **inline_schema(SHORTCUTS_ADAPTER.json_schema()),
+            "description": (
+                "Keyboard shortcuts of the app: one printable key each, bound to one of run "
+                "(a declared action), slot (an item slot, on the focused row), page or param+value. "
+                "Standard/Vim keys need override: true; modifiers, Enter, Esc, Tab, Space, ? are reserved."
+            ),
+        },
         "data_sources": {
             "type": "object",
             "maxProperties": 16,
@@ -1567,8 +1693,11 @@ _RICH_TABLE_LAYOUT_CONTRACT: dict[str, object] = {
         "item": (
             "data_table layout items only: {title_column, kind_column?, kinds? {value: {label, "
             "icon?, hue?}}, due_column? (ISO date or datetime), source? {label_column, "
-            "url_column?, kind_column?}, work_column? (work item IDs), detail? {columns?, "
-            "notes_column?, history_column? ([{at, actor, text}])}, capture? {run, text_input, "
+            "url_column?, kind_column?}, work_column? (work item IDs), muted_column? (true dims "
+            "a row whose facts may be stale), detail? {columns?, "
+            "notes_column?, history_column? ([{at, actor, text}]), param? (a transient text "
+            "param set to the open item's key), sections? (up to 6 data blocks evaluated with "
+            "param), page? (a page id opened with param)}, capture? {run, text_input, "
             "when_input?, kind_input?, placeholder?}, and gesture slots done, snooze, edit, "
             "decide, delegate, ask, open, drop: {run, label?, inputs? {action_input: column}, "
             "when? {column, equals|in}}}. snooze adds until_input (a datetime input) and "
@@ -1586,6 +1715,14 @@ _RICH_TABLE_LAYOUT_CONTRACT: dict[str, object] = {
             "tone (or tone_column); trailing_column defaults to the next column."
         ),
         "chip_columns": "1-3 keys of declared columns shown as label and value chips on a card.",
+        "size_column": (
+            "layout news only: key of a declared column whose value sizes each story card: "
+            "hero (full width, large image, big headline), large (standard card with image) "
+            "or compact (one headline line with a small thumbnail or the outlet's initial). "
+            "Other values show a standard card. Rows read title, consequence, url, outlet, "
+            "topic, published_at and the image column. Set, the first-row-wide and preview "
+            "rules do not apply."
+        ),
         "list rows: expandable, icon_column, color_column, icon_label_column": (
             "layout list only. expandable true shows a row as its text (wrapped, with the "
             "status as one quiet marker) and opens the rest on tap: facts, long text, the "
@@ -1755,12 +1892,20 @@ _GENERIC_RICH_COMPOSITION_GUIDE: dict[str, object] = {
             ),
         },
         "living_apps": {
-            "blocks": ["data_table", "action_history"],
+            "blocks": ["data_table", "item_filter", "action_history", "proposal", "work_list"],
             "use_for": (
                 "Things the reader does or handles (tasks, requests, reminders, decisions): a "
                 "data_table with layout items and an item declaration whose gestures run "
                 "declared actions, optimistically and with undo; action_history lists what the "
-                "reader did here with Undo while the item is unchanged."
+                "reader did here with Undo while the item is unchanged. proposal lists "
+                "suggested actions from rows {n, title, proposal_id (same on every row), group?, "
+                "meta?, mode auto|ask, selected?, result? pending|done|failed|waiting, reason?} "
+                "with a toggle each; one Apply runs the declared apply action with inputs "
+                "{proposal_id (text), selected (multiple enum of integer n)}, dismiss? runs one with "
+                "{proposal_id}. work_list {limit?, filter? {agent}} shows the owner the live "
+                "work this document or its app started, grouped by state. item_filter {facets: "
+                "[{column, label, values? [{value, label}]}], search_columns, lists?} at the top "
+                "of a page filters and searches its item lists in the browser, without queries."
             ),
         },
         "prose_and_structure": {
@@ -2347,9 +2492,23 @@ REQUEST_CREDENTIAL_TOOL = ToolDefinition(
     description=(
         "Request a durable credential from the user without exposing its secret value to the "
         "LLM. This call suspends the current turn until the user approves, denies, cancels, or "
-        "the request times out. On approval, the credential is stored and granted to the current "
-        "agent before this call returns. Resume the original operation using the returned "
-        "credential ID; do not ask the user for the same credential again."
+        "the request times out. Credentials come from whoever provides the executor: on a "
+        "shared agent running on its owner's executor, the call returns the code "
+        "owner_must_provide without asking anyone, so tell the user to ask the agent owner. "
+        "Otherwise, on approval the credential is stored in the user's own store. When "
+        "the user owns the current agent, it is granted to the agent before this call returns; "
+        "for anyone else only the agent owner can allow it, and the result reports "
+        "credential_usable_by_agent, with credential_unusable_reason not_allowed_by_agent_owner "
+        "when the agent cannot use it yet. Resume the original operation using the returned "
+        "credential ID when it is usable; do not ask the user for the same credential again. "
+        "Without 'link' the user types the value, and 'kind' and 'label' are required. To use an "
+        "item the user already keeps in a vault, find it with list_credentials(store=...) and "
+        "pass 'link': no value is typed or returned, and 'kind' (derived from the item type) and "
+        "'label' (default: the item name) are optional. The user only approves or denies, unless "
+        "you are an operator of that vault connection (list_credentials shows operator_mode): "
+        "then the link is made at once, without approval or a pause, and the result says "
+        "approval: operator. When a similar credential already exists, nobody is asked and the "
+        "result lists it."
     ),
     parameters={
         "type": "object",
@@ -2357,7 +2516,7 @@ REQUEST_CREDENTIAL_TOOL = ToolDefinition(
             "credential_id": {"type": "string", "description": "Credential ID to create/update"},
             "kind": {
                 "type": "string",
-                "enum": list(SUPPORTED_CREDENTIAL_KINDS),
+                "enum": list(AGENT_CREDENTIAL_KINDS),
                 "description": ("Credential kind. Use 'username_password' for login credentials."),
             },
             "label": {"type": "string", "description": "Human-readable credential label"},
@@ -2373,8 +2532,35 @@ REQUEST_CREDENTIAL_TOOL = ToolDefinition(
             },
             "agent_id": {"type": "string", "description": "Optional agent scope override"},
             "scope": {"type": "string", "description": "Credential scope (default: user)"},
+            "store": {
+                "type": "string",
+                "enum": ["credentials", "secrets"],
+                "description": (
+                    "'secrets' keeps the value as a secret named credential_id instead; only with "
+                    "the manage_credentials tool."
+                ),
+            },
+            "allow_similar": {
+                "type": "boolean",
+                "description": "Ask even though a similar one exists, if the user needs both.",
+            },
+            "link": {
+                "type": "object",
+                "description": (
+                    "Link an existing Vaultwarden item instead of asking for a value. Use the "
+                    "connection_id and item_id returned by list_credentials(store=...). The credential is "
+                    "always granted to you as a user credential: do not combine with scope or "
+                    "agent_id."
+                ),
+                "properties": {
+                    "connection_id": {"type": "string", "minLength": 1},
+                    "item_id": {"type": "string", "minLength": 1},
+                },
+                "required": ["connection_id", "item_id"],
+                "additionalProperties": False,
+            },
         },
-        "required": ["credential_id", "kind", "label"],
+        "required": ["credential_id"],
     },
     source=_SOURCE,
     category="workflow",
@@ -2416,18 +2602,53 @@ REQUEST_AUTH_CHALLENGE_TOOL = ToolDefinition(
 LIST_CREDENTIALS_TOOL = ToolDefinition(
     name="list_credentials",
     description=(
-        "List credential metadata that the current agent is allowed to use. "
-        "Use this to discover available credential IDs before requesting or using one."
+        "List credential metadata that the current agent is allowed to use, from the store of "
+        "whoever provides the executor (the agent owner on a shared agent running on the "
+        "owner's executor). Values are never returned. Use this to discover available "
+        "credential IDs before requesting or using one. "
+        "With store set to a vault connection name or ID (or 'vault' when there is only one) it "
+        "lists the items of that vault instead, never values: item_id, name, type, field names, "
+        "website origins, collections, and operator_mode when you operate the connection. "
+        "Narrow it with 'collection' (ID or name) and 'query' (substring of the item name); the "
+        "result also lists the vault's collections. To use an item, call request_credential with "
+        "'link' and its connection_id and item_id; an operator needs no approval. "
+        "linked_credential_id means an active link exists, not that this agent may use it: check "
+        "the default store, and if it is missing there, call request_credential with that "
+        "credential_id and the same link to have it granted. linked_credential_state "
+        '"unavailable" means the item has a link that cannot be requested again (revoked or '
+        "differently scoped) and no ID is given; ask the user instead. "
+        "change_credential (see search_tools) relabels, revokes or deletes a credential."
     ),
     parameters={
         "type": "object",
         "properties": {
             "kind": {"type": "string", "description": "Optional credential kind filter"},
-            "domain": {"type": "string", "description": "Optional domain filter"},
+            "domain": {
+                "type": "string",
+                "description": "Optional site filter, a host or URL; also finds its subdomains",
+            },
             "origin": {"type": "string", "description": "Optional origin filter"},
             "label_contains": {
                 "type": "string",
                 "description": "Optional case-insensitive label filter",
+            },
+            "store": {
+                "type": "string",
+                "description": (
+                    "Where to list: 'cognis' (default) for the credentials you may use, or a "
+                    "vault connection name or ID. 'vault' means the only vault connection."
+                ),
+            },
+            "collection": {
+                "type": "string",
+                "description": "Vault only: optional collection ID or name filter",
+            },
+            "query": {
+                "type": "string",
+                "description": (
+                    "Optional case-insensitive substring of the item name (vault) or of the "
+                    "label (cognis)"
+                ),
             },
         },
     },

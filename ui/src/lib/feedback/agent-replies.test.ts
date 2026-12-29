@@ -47,3 +47,11 @@ test('supports wrapped controller calls and replays without duplicate answers', 
   expect(presented.byMessage.get('final')?.map(reply => reply.body)).toEqual(['Wrapped answer']);
   expect(commentReplyPresentation([wrapped, message('final')])).toEqual(presented);
 });
+
+test('a reply that leaves resolve out resolves the comment, as the server does', () => {
+  const reply = (id: string, resolve?: boolean) => call(id, {
+    arguments: { comment_id: 'fbt_comment', reply: 'Answer', ...(resolve === undefined ? {} : { resolve }) },
+  });
+  const presented = commentReplyPresentation([reply('default'), reply('open', false), message('final')]);
+  expect(presented.byMessage.get('final')?.map(answer => answer.resolved)).toEqual([true, false]);
+});

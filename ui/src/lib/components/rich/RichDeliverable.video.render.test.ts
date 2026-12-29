@@ -42,7 +42,7 @@ describe('video block', () => {
     expect(youtube.getAttribute('sandbox')?.split(' ')).not.toContain('allow-top-navigation');
     expect(vimeo.src).toBe('https://player.vimeo.com/video/76979871?dnt=1');
     expect(vimeo.parentElement?.style.aspectRatio).toBe('4 / 3');
-    const watch = screen.getByRole('link', { name: 'Watch on YouTube' });
+    const watch = screen.getByRole('link', { name: /^Watch on YouTube/ });
     expect(watch.getAttribute('href')).toBe('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s');
     expect(watch.getAttribute('rel')).toContain('noopener');
     expect(screen.getByText('Kenya').tagName).toBe('STRONG');
@@ -54,9 +54,9 @@ describe('video block', () => {
 
   it('shows only the link in offline copies, which cannot load a player', async () => {
     render(RichDeliverable, { props: { surface: 'standalone', exportMode: true, payload: { title: 'Advent', language: 'cs', blocks } } });
-    await waitFor(() => expect(screen.getByRole('link', { name: 'Přehrát na Vimeo' })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('link', { name: /^Přehrát na Vimeo/ })).toBeTruthy());
     expect(document.querySelector('.rich-video iframe')).toBeNull();
-    expect(screen.getByRole('link', { name: 'Přehrát na YouTube' }).getAttribute('href'))
+    expect(screen.getByRole('link', { name: /^Přehrát na YouTube/ }).getAttribute('href'))
       .toBe('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s');
     expect(screen.getByText('Žádné video.')).toBeTruthy();
   });

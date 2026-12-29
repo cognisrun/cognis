@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Sequence
 from datetime import UTC
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +22,28 @@ def task_outcome_key(task: TaskModel | Task) -> str:
         finished = finished.astimezone(UTC)
     identity = f"{task.task_id}:{task.attempt_number}:{task.status}:{finished.isoformat() if finished else ''}"
     return hashlib.sha256(identity.encode()).hexdigest()[:32]
+
+
+def may_repeat_effects(step_runs: Sequence[Any], attempt_number: int | None) -> bool:
+    """Return true when rerunning the failed attempt could repeat external writes.
+
+    A fresh task replays nothing, but it runs a write-capable deterministic step
+    again. Once such a step may have dispatched, only a completed step
+    (``approved``) without a tool error has an outcome known to be safe to
+    repeat. An error, a timeout, a crash while recording, an interrupted run or
+    a write program that stopped part way (whatever ``on_error`` or
+    ``fail_on_error`` did) may have applied some effects, so it needs
+    reconciliation instead of an early automatic retry.
+    """
+
+    return any(
+        run.attempt_number == attempt_number
+        and isinstance(run.runtime_info, dict)
+        and run.runtime_info.get("allow_side_effects") is True
+        and run.runtime_info.get("dispatch_started") is not False
+        and (run.status != "approved" or run.runtime_info.get("tool_error") is True)
+        for run in step_runs
+    )
 
 
 def task_outcome_completion_mode(task: TaskModel) -> str:

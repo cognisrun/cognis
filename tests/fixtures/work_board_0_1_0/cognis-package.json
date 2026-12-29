@@ -1,0 +1,140 @@
+{
+  "schema_version": 1,
+  "id": "cognis.work-board",
+  "publisher": "cognis",
+  "name": "Work board",
+  "version": "0.1.0",
+  "default_language": "en",
+  "license": "BSL-1.1",
+  "summary": "One project board for pull requests, issues, alerts and asks from your work sources: what needs you, what waits on others, what to watch.",
+  "store": {
+    "tagline": "Everything that needs you, from every work source",
+    "category": "productivity",
+    "keywords": ["work", "pull requests", "issues", "alerts", "triage"],
+    "icon": "media/icon.svg"
+  },
+  "description_asset": "README.md",
+  "changelog_asset": "CHANGELOG.md",
+  "agent_brief_asset": "setup.md",
+  "app": {"entry": "board", "personal_only": false, "icon": {"name": "check"}, "accent": "indigo", "category": "work"},
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["agent", "timezone", "sources"],
+    "properties": {
+      "agent": {"type": "string", "title": "Board agent / Agent nástěnky", "description": "Collects every source and runs the board's actions.", "x-cognis": "agent", "x-cognis-create-only": true},
+      "workers": {"type": "array", "title": "Agents that may start work / Agenti, kteří mohou začít práci", "description": "At most 4; empty means the board agent.", "items": {"type": "string", "x-cognis": "agent"}, "default": []},
+      "timezone": {"type": "string", "title": "Time zone / Časové pásmo", "x-cognis": "timezone"},
+      "working_hours": {
+        "type": "object", "title": "Working hours / Pracovní doba", "additionalProperties": false,
+        "default": {"days": [1, 2, 3, 4, 5], "start": "08:00", "end": "18:00"},
+        "properties": {
+          "days": {"type": "array", "title": "Days (1 = Monday) / Dny (1 = pondělí)", "items": {"type": "integer", "enum": [1, 2, 3, 4, 5, 6, 7]}, "minItems": 1, "default": [1, 2, 3, 4, 5]},
+          "start": {"type": "string", "title": "From / Od", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$", "default": "08:00"},
+          "end": {"type": "string", "title": "To / Do", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$", "default": "18:00"}
+        }
+      },
+      "sources": {
+        "type": "array", "title": "Sources / Zdroje", "description": "At most 16.", "minItems": 1,
+        "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["id", "label", "system", "agent", "collect", "kinds"],
+          "properties": {
+            "id": {"type": "string", "title": "ID", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"},
+            "label": {"type": "string", "title": "Label / Název", "pattern": "\\S", "maxLength": 60},
+            "system": {"type": "string", "title": "System / Systém", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
+            "agent": {"type": "string", "title": "Reading agent (the board agent) / Čtoucí agent (agent nástěnky)", "x-cognis": "agent"},
+            "collect": {
+              "type": "object", "additionalProperties": false, "required": ["kind", "ref"],
+              "properties": {
+                "kind": {"type": "string", "title": "Collected by / Sbírá", "enum": ["skill", "program", "feed"]},
+                "ref": {"type": "string", "title": "Skill ID, read-only builtin or MCP tool ID (builtin:… or mcp:…) or feed artifact of this project / ID dovednosti, nástroje jen pro čtení (builtin:… nebo mcp:…) nebo artefaktu tohoto projektu", "pattern": "^(?!skill:)\\S+$", "maxLength": 200}
+              }
+            },
+            "kinds": {"type": "array", "title": "Kinds / Druhy", "minItems": 1, "items": {"type": "string", "enum": ["pr", "review_request", "issue", "ask", "alert", "meeting", "deploy"]}},
+            "delta_minutes": {"type": "integer", "title": "Quick sweep every (minutes) / Rychlý průchod každých (minut)", "enum": [5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240], "default": 30},
+            "cleanup": {"type": "boolean", "title": "Let the skill clean up the source / Nechat dovednost uklidit zdroj", "default": false},
+            "act_agent": {"type": "string", "title": "Agent that acts in this source / Agent, který ve zdroji jedná", "x-cognis": "agent"}
+          }
+        }
+      },
+      "workflows": {
+        "type": "object", "title": "Work workflows / Pracovní postupy", "additionalProperties": false, "default": {},
+        "properties": {
+          "review": {"type": "string", "maxLength": 200},
+          "reply": {"type": "string", "maxLength": 200},
+          "implement": {"type": "string", "maxLength": 200}
+        }
+      }
+    }
+  },
+  "resources": [
+    {
+      "key": "ledger", "kind": "duckdb_artifact", "alias": "w", "title": "Work board ledger",
+      "use_package_label": true,
+      "meta": {"table": "meta", "key_column": "key", "value_column": "value"},
+      "version": {"key": "schema_version", "value": "1", "message": "The Work board ledger is not in the version this app reads."},
+      "maintain": [{"name": "guard", "sql": {"$asset": "guard.sql"}, "digest_row": "guard_digest"}],
+      "create_sql": [
+        {"$asset": "schema.sql"},
+        "INSERT INTO meta VALUES ('schema_version', '1')"
+      ]
+    },
+    {
+      "key": "writer", "kind": "artifact_grant", "artifact": {"$eval": "res.ledger.id"},
+      "agent_id": {"$eval": "config.agent"}, "permission": "write"
+    },
+    {
+      "key": "settings", "kind": "duckdb_rows", "artifact": {"$eval": "res.ledger.id"}, "alias": "w",
+      "table": "meta", "key_column": "key", "value_column": "value",
+      "rows": {
+        "agent": {"$eval": "config.agent"},
+        "sources": {"$text": "{{ config.sources | tojson }}"},
+        "hours": {"$text": "{{ (config.working_hours | default({'days': [1, 2, 3, 4, 5], 'start': '08:00', 'end': '18:00'})) | tojson }}"},
+        "timezone": {"$eval": "config.timezone"},
+        "workers": {"$text": "{{ (config.workers or [config.agent]) | tojson }}"},
+        "workflows": {"$text": "{{ config.workflows | default({}) | tojson }}"}
+      },
+      "event_sql": "INSERT INTO w.log VALUES (now(), NULL, current_actor(), 'setup', 'cognis.work-board')"
+    },
+    {
+      "key": "sweep", "kind": "workflow",
+      "digest_tag": "cognis-work-board:",
+      "workflow_id": {"$text": "work-board-sweep-{{ res.ledger.id[4:16] }}"},
+      "definition": {"$asset": "sweep.json", "as": "json"},
+      "overrides": {
+        "/steps/0/tool_call/args/sql": {"$asset": "plan.sql"},
+        "/steps/4/program/code": {"$asset": "collect.py"},
+        "/steps/4/program/tools": {"$eval": "((['builtin:data_sql', 'builtin:artifact_get_metadata'] + (config.sources | selectattr('collect.kind', 'equalto', 'program') | map(attribute='collect.ref') | list)) | unique | list) if (config.sources | rejectattr('agent', 'equalto', config.agent) | list | length) == 0 and (config.sources | length) <= 16 and (config.workers | default([]) | length) <= 4 else every_source_must_be_read_by_the_board_agent_with_at_most_16_sources_and_4_workers"},
+        "/steps/7/tool_call/args/sql": {"$asset": "merge.json", "as": "json"}
+      }
+    },
+    {
+      "key": "board", "kind": "rich_document", "template": "board.rich.json",
+      "bindings": {"ledger": {"$eval": "res.ledger.id"}, "timezone": {"$eval": "config.timezone"}},
+      "execution_agent": {"$eval": "config.agent"}
+    },
+    {
+      "key": "schedule.full", "kind": "schedule", "name": "${t:schedule_full}",
+      "workflow_id": {"$eval": "res.sweep.id"}, "agent_id": {"$eval": "config.agent"},
+      "match": ["workflow_id", "vars.mode", "vars.ledger"],
+      "timezone": {"$eval": "config.timezone"}, "cron_expr": "30 8 * * 1-5",
+      "vars": {"ledger": {"$eval": "res.ledger.id"}, "mode": "full"},
+      "task_title": "${t:schedule_full}",
+      "task_description": {"$text": "Sweep every source of Work board {{ res.ledger.id }}."},
+      "trigger_lineages": [],
+      "precheck": true, "allow_silent_completion": true, "enabled": true
+    },
+    {
+      "key": "schedule.delta", "kind": "schedule", "name": "${t:schedule_delta}",
+      "workflow_id": {"$eval": "res.sweep.id"}, "agent_id": {"$eval": "config.agent"},
+      "match": ["workflow_id", "vars.mode", "vars.ledger"],
+      "timezone": {"$eval": "config.timezone"}, "cron_expr": "*/5 * * * *",
+      "vars": {"ledger": {"$eval": "res.ledger.id"}, "mode": "delta"},
+      "task_title": "${t:schedule_delta}",
+      "task_description": {"$text": "Sweep the due sources of Work board {{ res.ledger.id }}."},
+      "trigger_lineages": [{"$eval": "res.ledger.id"}],
+      "precheck": true, "allow_silent_completion": true, "enabled": true
+    }
+  ]
+}

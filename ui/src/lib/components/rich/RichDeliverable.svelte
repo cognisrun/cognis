@@ -1,3 +1,12 @@
+<script lang="ts" context="module">
+  let appBandCssLoaded = false;
+  let appBandCss: Promise<unknown> | undefined;
+  function loadAppBandCss(): Promise<unknown> {
+    appBandCss ??= import('./rich-app-band.css').then(() => { appBandCssLoaded = true; });
+    return appBandCss;
+  }
+</script>
+
 <script lang="ts">
   import DocumentFind from '../DocumentFind.svelte';
   let documentFind: DocumentFind | undefined;
@@ -69,12 +78,18 @@
   import DeferredView from '../DeferredView.svelte';
   import type { DocumentAudioClient } from '$lib/document-audio';
   import { applyEvaluation, createLiveContext, DOCUMENT_DATA_CLIENT, type DocumentDataClient } from './live-data';
+  import { linkedActionPage, linkedActionRun } from './action-focus';
   import { createActionsContext, DOCUMENT_ACTION_CLIENT, type DocumentActionClient } from './actions';
   import { DOCUMENT_CHAT_CLIENT, type DocumentChatClient, type DocumentChatDock } from './document-chat';
   import type { DocumentChatView } from './document-chat-view.svelte';
   import DocumentChatOverlay from './DocumentChatOverlay.svelte';
   import { createRichViewerContext } from './viewer-context';
+  import { createKeyResolver, keyLabel, keymapProfile, type DeclaredShortcut } from '$lib/rich/keymap';
+  import { contributePaletteItems } from '$lib/palette/contributions';
+  import { inFront } from '$lib/items/page-filter';
   import { pendingSpecializedBlocks } from './specialized-blocks';
+  import { loadViewerChrome, viewerChrome as chrome } from './viewer-chrome';
+  import { createRenderBudget, setRenderBudget } from './progressive-render';
 
   export let payload: unknown;
   export let content = '';
@@ -92,7 +107,7 @@
   export let markdownUrl = '';
   export let shareLinkCallback: ((options: ShareLinkOptions) => Promise<string>) | null = null;
   export let instanceId = '';
-  /** The owner's conversation the document is read in; a managed child's output needs it. */
+  /** The reader's conversation the document is read in; it authorizes documents referenced there. */
   export let accessorConversationId = '';
   export let embeddedDocumentUrl = '';
   export let audioControls: Snippet | undefined = undefined;
@@ -104,6 +119,8 @@
   export let publicationThemeFamily: ViewerAppearance['theme_family'] | null = null;
   export let fullscreenOnly = false;
   let activeFullscreenOnly = fullscreenOnly;
+  /** A document page with the phone's dock bar under it: the full view ends at the bar, which stays shown and usable. */
+  export let dockInset = false;
   export let onCloseFullscreen: (() => void) | undefined = undefined;
   export let internalUrl = '';
   export let hosted = false;
@@ -151,6 +168,85 @@
     () => ({ evaluated: $liveState.result?.series_colors, definition: livePayload ?? payload }),
     () => normalizedPayload?.language, (mediaKey, revisionId) => mediaUrlFor(mediaKey, revisionId),
     mediaKey => authorizedMediaUrlFor(mediaKey));
+  viewerContext.documentId = () => instanceId;
+  viewerContext.shortcuts = () => normalizedPayload?.shortcuts ?? [];
+  viewerContext.keys = createKeyResolver(() => get(keymapProfile), viewerContext.shortcuts);
+  let shortcutSheet = false;
+  viewerContext.showShortcuts = () => { shortcutSheet = true; };
+  /**
+   * Keys of the whole document, after an item list had its turn: the shortcut sheet, search and the
+   * document's own shortcuts (a page, a param value or an action's control on the shown page).
+   */
+  function documentKeys(event: KeyboardEvent) {
+    if (event.defaultPrevented || exportMode) return;
+    const match = viewerContext.keys!.resolve(event);
+    if (!match) return;
+    const body = event.currentTarget as HTMLElement;
+    if (match.kind === 'command') {
+      if (match.command === 'shortcuts') { event.preventDefault(); shortcutSheet = true; }
+      if (match.command === 'search') {
+        // The page's item search first (a button on a phone, which opens the field), then its first filter.
+        const search = [...body.querySelectorAll<HTMLElement>('[data-item-filter-search]')].find((element) => element.offsetParent);
+        if (search) { event.preventDefault(); if (search instanceof HTMLInputElement) search.focus(); else search.click(); return; }
+        const field = body.querySelector<HTMLElement>(':is([data-rich-block-type="search"], [data-rich-block-type="select"], [data-rich-block-type="segmented"], [data-rich-block-type="date_range"], [data-rich-block-type="toggle"]) :is(input, select, button)');
+        if (field) { event.preventDefault(); field.focus(); }
+      }
+      // A page opened for an item (its ‹ Back link shows) goes back to where it was opened from.
+      if (match.command === 'back' && $liveState.stepBack) { event.preventDefault(); history.back(); }
+      return;
+    }
+    if (runShortcut(match.shortcut, body)) event.preventDefault();
+  }
+  /** Runs a document shortcut that is not an item slot; false when the shown page offers nothing for it. */
+  function runShortcut(shortcut: DeclaredShortcut, body: HTMLElement): boolean {
+    if (shortcut.page) { viewerContext.openPage?.(shortcut.page); return true; }
+    if (shortcut.param) { live.change(shortcut.param, shortcut.value); return true; }
+    if (!shortcut.run) return false;
+    const name = CSS.escape(shortcut.run);
+    const form = body.querySelector<HTMLFormElement>(`form[data-action-name="${name}"]`);
+    if (!form) {
+      // An action behind a launcher opens its form, as a click on the launcher does.
+      const launcher = body.querySelector<HTMLButtonElement>(`[data-action-launcher="${name}"] button:not(:disabled)`);
+      launcher?.click();
+      return !!launcher;
+    }
+    // An action with fields starts at its first field; one without runs.
+    const field = form.querySelector<HTMLElement>('input:not([type="hidden"]), textarea, select');
+    if (field) field.focus(); else form.requestSubmit();
+    return true;
+  }
+  let bodyElement: HTMLElement | null = null;
+  // The main view of a document offers its own shortcuts in ⌘K (a chat card does not).
+  let disposeShortcuts = () => {};
+  $: {
+    disposeShortcuts();
+    const offered = (hosted || fullOpen || surface === 'standalone') && !exportMode
+      ? (normalizedPayload?.shortcuts ?? []).filter((shortcut) => !shortcut.slot) : [];
+    disposeShortcuts = offered.length ? contributePaletteItems(`rich-shortcuts:${instanceId}`, offered.map((shortcut) => ({
+      id: shortcut.key, title: `${shortcut.label} (${keyLabel(shortcut.key)})`,
+      run: () => { if (bodyElement) runShortcut(shortcut, bodyElement); },
+    }))) : () => {};
+  }
+  onDestroy(() => disposeShortcuts());
+  // A page whose title is a remembered choice (an area) offers each of its values in ⌘K.
+  let disposeTitles = () => {};
+  $: {
+    disposeTitles();
+    const results = $liveState.result;
+    const offered = (hosted || fullOpen || surface === 'standalone') && !exportMode ? pages.flatMap((page) => {
+      const param = page.blocks.find((block) => block.type === 'select' && block.variant === 'title')?.param;
+      const definition = typeof param === 'string' ? $liveState.definitions[param] : undefined;
+      if (typeof param !== 'string' || definition?.type !== 'enum' || definition.transient) return [];
+      return ($liveState.options[param] ?? []).map((value, index) => ({
+        id: `${page.id}:${String(value)}`, title: `${page.title}: ${results?.option_labels?.[param]?.[index] ?? String(value)}`,
+        available: () => inFront(root), run: () => viewerContext.openPage?.(page.id, { [param]: value }),
+      }));
+    }) : [];
+    disposeTitles = offered.length ? contributePaletteItems(`rich-titles:${instanceId}`, offered, { searchOnly: true }) : () => {};
+  }
+  onDestroy(() => disposeTitles());
+  const renderBudget = createRenderBudget();
+  setRenderBudget(renderBudget);
   /** Basemap tiles of a live export, which has no tile route of its own. */
   export let mapTileUrl = '';
   $: viewerContext.mapTileUrl = mapTileUrl;
@@ -233,6 +329,9 @@
       ?? (fullOpen ? modalPanel : root)?.querySelector<HTMLElement>('[data-document-title], h1, h2');
     if (!target) return;
     if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
+    // Where reading continues, not a control: no ring around a heading or the whole page.
+    target.style.outline = 'none';
+    target.style.boxShadow = 'none';
     target.focus({ preventScroll: true });
   }
   /**
@@ -295,6 +394,9 @@
       }
       if (turnsPage) void showPage(history.state?.richTop);
     };
+    // A link to one of the document's buttons opens the page the button is on.
+    const linkedPage = window.location.hash ? undefined : linkedActionPage(normalized.pages ?? []);
+    if (linkedPage && linkedPage !== selectedPage) history.replaceState(history.state, '', `#${linkedPage}`);
     changed();
     window.addEventListener('hashchange', changed);
     window.addEventListener('popstate', changed);
@@ -308,12 +410,18 @@
     selectedPage = id;
     const url = new URL(window.location.href);
     url.hash = id;
-    history.pushState({ ...history.state, richTop: undefined, richIndex: historyIndex + 1 }, '', url);
+    history.pushState({ ...history.state, richTop: undefined, richStep: undefined, richIndex: historyIndex + 1 }, '', url);
+    forgetStep();
     pageHash = id;
     void movePage(6);
   }
+  /** The page was chosen by its own tab, not a link: no ‹ Back to where an earlier link was followed. */
+  function forgetStep() {
+    if (history.state?.richStep) history.replaceState({ ...history.state, richStep: undefined }, '');
+    liveState.update((state) => (state.stepBack ? { ...state, stepBack: undefined } : state));
+  }
   function choosePage(id: string) {
-    if (id === selectedPage) return;
+    if (id === selectedPage) { forgetStep(); return; }
     // A repeated page's tab selects its value as well.
     const tab = pages.find(page => page.id === id)?.repeatOf;
     if (tab) return viewerContext.openPage?.(tab.page, { [tab.param]: tab.value });
@@ -348,11 +456,14 @@
     live.changeMany?.(values, { page: id, top });
     void showPage();
   };
+  viewerContext.hasPage = (id) => pages.some(page => page.id === id);
   const live = createLiveContext(normalizeRichDeliverable(payload).params);
   const liveState = live.state;
   let actionOverlayHost: HTMLDivElement | null = null;
   const actions = createActionsContext(() => actionOverlayHost);
   const actionClient = getContext<DocumentActionClient | undefined>(DOCUMENT_ACTION_CLIENT);
+  // The run a notification's link names; public views have their own client and no such links.
+  let linkedRun = surface === 'standalone' && !exportMode && actionClient === undefined ? linkedActionRun() : null;
   const dataClient = getContext<DocumentDataClient | undefined>(DOCUMENT_DATA_CLIENT);
   // null: the host has no chat (for example a preview); undefined: the signed-in app client.
   const chatClient = getContext<DocumentChatClient | null | undefined>(DOCUMENT_CHAT_CLIENT);
@@ -681,6 +792,7 @@
   }
 
   function navigateToc(item: (typeof tocItems)[number]) {
+    renderBudget.flushAll();
     const visibleRoot = fullOpen ? modalPanel : root;
     const target = visibleRoot?.querySelector<HTMLElement>(`#${item.anchor}`);
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -753,9 +865,20 @@
   onDestroy(() => stopThemeRefresh?.());
   // The icon sits above the title in every full view; the inline chat card keeps its own treatment.
   $: headerView = fullOpen || (!chatCardFlow && (surface === 'standalone' || hosted));
+  // An opened view renders long content over several tasks; chat cards and exports render at once.
+  $: renderBudget.enabled = headerView && !exportMode;
+  // Loaded already when a document host opened this view; an inline card loads it on demand.
+  let chromeReady = !!chrome.toolbar;
+  $: if (!chromeReady && (headerView || paged)) void loadViewerChrome().then(() => { chromeReady = true; }, () => undefined);
   $: appBand = headerView && !exportMode && (paged || (!!metadata.viewer_identity && presentation === 'dashboard' && !payloadOwnsIdentity));
-  $: if (appBand) void import('./rich-app-band.css');
-  $: board = appBand && pages.find(page => page.id === selectedPage)?.layout === 'board';
+  // The band's stylesheet collapses the toolbar row and places the header: the view stays invisible until it
+  // applies, so the page does not paint once without it and then jump (layout shift on every app open).
+  let appBandStyled = appBandCssLoaded;
+  function showAppBand() { appBandStyled = true; void tick().then(focusFullView); }
+  // A failed load still shows the view (unstyled) rather than leaving it invisible.
+  $: if (appBand && !appBandStyled) void loadAppBandCss().then(showAppBand, showAppBand);
+  $: shownPage = pages.find(page => page.id === selectedPage);
+  $: board = appBand && shownPage?.layout === 'board';
   function boardSize(node: HTMLElement) {
     const host = node.closest<HTMLElement>('[data-app-band]')!;
     const band = host.querySelector<HTMLElement>('.rich-app-band')!;
@@ -862,6 +985,7 @@
   /** The element with this id inside `scope`. A fragment is any text, so it is not used as a CSS selector. */
   function elementIn(scope: HTMLElement, id: string): HTMLElement | null {
     if (!id) return null;
+    renderBudget.flushAll();
     const element = document.getElementById(id);
     if (element && scope.contains(element)) return element;
     return [...scope.querySelectorAll<HTMLElement>('[id]')].find(candidate => candidate.id === id) ?? null;
@@ -1115,16 +1239,19 @@
     }
   }
 
-  $: if (fullOpen && !unregisterOverlay) {
-    const handle = registerOverlay({ kind: 'fullscreen', blocksChrome: true, root: () => modalPanel });
-    overlayId = handle.id;
-    unregisterOverlay = handle.unregister;
-  }
-
-  $: if (!fullOpen && unregisterOverlay) {
-    unregisterOverlay();
+  // The open full view is an overlay; docked (`dockInset`) it is the page itself and leaves the app's chrome (the bar) shown.
+  let overlayDocked: boolean | null = null;
+  $: syncOverlay(fullOpen ? dockInset : null);
+  function syncOverlay(docked: boolean | null): void {
+    if (docked === overlayDocked) return;
+    unregisterOverlay?.();
     unregisterOverlay = null;
     overlayId = null;
+    overlayDocked = docked;
+    if (docked === null) return;
+    const handle = registerOverlay({ kind: 'fullscreen', blocksChrome: !docked, page: docked, root: () => modalPanel });
+    overlayId = handle.id;
+    unregisterOverlay = handle.unregister;
   }
 
   async function openFullView() {
@@ -1136,7 +1263,14 @@
     tocOpen = !hostedWindow && window.innerWidth >= 960 && contentsOpenByDefault();
     fullOpen = true;
     await tick();
-    (modalPanel?.querySelector<HTMLButtonElement>('[aria-label="Close"]') ?? modalPanel)?.focus();
+    focusFullView();
+  }
+
+  // A full view that is still invisible (the band's styles are loading) cannot take focus; it is focused again once
+  // it shows.
+  function focusFullView() {
+    if (!fullOpen || !modalPanel || modalPanel.contains(document.activeElement)) return;
+    (modalPanel.querySelector<HTMLButtonElement>('[aria-label="Close"]') ?? modalPanel).focus();
   }
 
   async function closeFullView() {
@@ -1172,7 +1306,8 @@
       closeFullView();
       return;
     }
-    if (event.key !== 'Tab') return;
+    // Docked, the view is the page: Tab moves on to the dock bar.
+    if (event.key !== 'Tab' || dockInset) return;
     const focusable = focusableModalElements();
     if (focusable.length === 0) return;
     const first = focusable[0];
@@ -1218,6 +1353,7 @@
   class:conversational={chatFlow}
   class="rich-deliverable"
   data-app-band={appBand && !fullOpen || undefined}
+  style:visibility={appBand && !appBandStyled ? 'hidden' : undefined}
   class:theme-palette={Boolean(viewerFamily)}
   data-theme-family={viewerFamily}
   data-resolved-theme={viewerFamily ? resolvedViewerTheme : undefined}
@@ -1301,7 +1437,15 @@
   {/snippet}
 
   {#snippet documentBody()}
-    <div class="rich-body" data-testid="rich-deliverable-body">
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="rich-body" data-testid="rich-deliverable-body" bind:this={bodyElement} on:keydown={documentKeys}>
+      {#if shortcutSheet}
+        {#await import('./ShortcutSheet.svelte') then sheet}
+          <svelte:component this={sheet.default} shortcuts={normalizedPayload?.shortcuts ?? []}
+            language={normalizedPayload?.language ?? ((typeof navigator !== 'undefined' && navigator.language.startsWith('cs')) ? 'cs' : 'en')}
+            onclose={() => { shortcutSheet = false; }} />
+        {/await}
+      {/if}
       {#if exportMode || (surface === 'standalone' && embeddedDocumentUrl)}
         {@render documentContents()}
       {:else}
@@ -1314,7 +1458,7 @@
   {#snippet documentContents()}
       {#if expiredLink}<p class="preview-notice" role="status"><strong>Shared link expired</strong> — viewing through your authenticated owner access.</p>{/if}
       {#if appBand}
-        <div class="rich-app-band" class:board use:bandSpan>
+        <div class="rich-app-band" class:board class:compact={shownPage?.header === 'compact'} use:bandSpan>
           {#if liveTheme?.celestial && typeof liveTheme.arc === 'number' && !board}
             {#await import('./RichAppSky.svelte') then sky}
               <sky.default celestial={liveTheme.celestial} arc={liveTheme.arc} />
@@ -1425,15 +1569,15 @@
   {/snippet}
   {#snippet viewerHeader(fullscreen: boolean)}
     <!-- Loaded after the first paint: the chat's critical path only carries the inline card. -->
-    {#await import('../document/DocumentToolbar.svelte') then toolbar}
-    <svelte:component this={toolbar.default} title={capsuleTitle}
+    {#if chromeReady && chrome.toolbar}
+    <svelte:component this={chrome.toolbar.default} title={capsuleTitle}
       safeTop={fullscreen || surface === 'standalone'} toc={showToc && !phoneBand} flat {appBand} {tocOpen} hostable={inWindow && !fullscreen}
       onToggleToc={toggleToc} contents={showToc ? tocItems : []} onNavigateContents={navigateToc} hasActions={!exportMode}
       themeToggle={surface === 'standalone' && !exportMode && !phoneBand} identity={identityLabel || identityIconValue || appEntry ? identityChip : undefined}
       pages={paged ? pages : []} {selectedPage} onSelectPage={choosePage} chat={chatView ?? undefined}>
       {#if !exportMode}{@render documentActions(true, fullscreen)}{/if}
     </svelte:component>
-    {/await}
+    {/if}
     {#if inWindow && !fullscreen}
       {#await import('./RichHostedLiveBadge.svelte') then badge}<badge.default onLive={showLiveStatus} />{/await}
     {/if}
@@ -1461,10 +1605,10 @@
   {/snippet}
   {#snippet pageNavigation()}
     {#if paged}
-      {#await import('./RichPageNavigation.svelte') then module}
-        <svelte:component this={module.default} {pages} selected={selectedPage}
-          prefix={`${instanceNamespace}-pages`} onChange={choosePage} onReselect={() => void showPage()} sticky={!headerView || (inWindow && !fullOpen)} />
-      {/await}
+      {#if chromeReady && chrome.pages}
+        <svelte:component this={chrome.pages.default} {pages} selected={selectedPage}
+          prefix={`${instanceNamespace}-pages`} onChange={choosePage} onReselect={() => { forgetStep(); void showPage(); }} sticky={!headerView || (inWindow && !fullOpen)} />
+      {/if}
     {/if}
   {/snippet}
   {#snippet documentActions(opened = false, fullscreen = false)}
@@ -1539,11 +1683,13 @@
     <div
       class="rich-full"
       data-app-band={appBand || undefined}
+      style:visibility={appBand && !appBandStyled ? 'hidden' : undefined}
       class:pulse={presentation === 'pulse'}
       class:dashboard={presentation === 'dashboard'}
       use:portal
       role="dialog"
-      aria-modal="true"
+      aria-modal={dockInset ? undefined : 'true'}
+      data-dock-inset={dockInset || undefined}
       tabindex="-1"
       aria-label={effectiveTitle || 'Document full view'}
       data-testid="rich-deliverable-full-view"
@@ -1601,6 +1747,12 @@
   {:catch}
     <p role="alert">Could not load action controls.</p>
   {/await}
+  {#if linkedRun}
+    {#await import('./LinkedActionRun.svelte') then module}
+      <svelte:component this={module.default} documentId={instanceId} action={linkedRun.action} runId={linkedRun.runId}
+        czech={normalized.language === 'cs'} portalTarget={actionOverlayHost} onClose={() => { linkedRun = null; }} />
+    {/await}
+  {/if}
   </div>
 {/if}
 
@@ -1954,6 +2106,12 @@
     overflow: auto;
     padding: 0;
     background: var(--rich-surface);
+  }
+  /* The page under the phone's dock bar: above the page's header (z 70), ending at the bar, below the bar's drawer (z 76)
+     and the sheets and dialogs (z 80 and up) opened over it. */
+  .rich-full[data-dock-inset] {
+    bottom: var(--app-shell-bottom-offset, 0px);
+    z-index: 75;
   }
 
   .rich-full-panel {

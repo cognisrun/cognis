@@ -100,7 +100,21 @@ RICH_ICON_SYMBOLS = {
     "bell": "🔔",
     "flag": "⚑",
     "eye": "👁",
+    # Work objects and their states, for item kinds (a change, a record, a message).
+    "pull_request": "⇄",
+    "pull_request_draft": "⇄",
+    "pull_request_closed": "⇄",
+    "merge": "⑂",
+    "issue": "◉",
+    "issue_closed": "✓",
+    "deploy": "🚀",
+    "message": "💬",
+    "mail": "✉",
+    "note": "📄",
 }
+
+# An item's priority as filled bars of three, as the live viewer's glyph shows it.
+ITEM_PRIORITY_BARS = {"urgent": "!", "high": "▮▮▮", "normal": "▮▮▯", "low": "▮▯▯"}
 
 
 def icon_symbol(value: Any) -> str:

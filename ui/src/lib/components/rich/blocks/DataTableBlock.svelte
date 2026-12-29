@@ -1,3 +1,12 @@
+<script context="module" lang="ts">
+  // The item list loads with the first `items` table and stays, so later ones render in one pass.
+  let loadedItemList: typeof import('./ItemListBlock.svelte').default | null = null;
+  let itemListRequest: Promise<typeof import('./ItemListBlock.svelte').default> | null = null;
+  function loadItemList() {
+    itemListRequest ??= import('./ItemListBlock.svelte').then((module) => (loadedItemList = module.default));
+    return itemListRequest;
+  }
+</script>
 <script lang="ts">
   import '../rich-controls.css';
   import { fade } from 'svelte/transition';
@@ -14,7 +23,8 @@
   import ConditionsStrip from './ConditionsStrip.svelte';
   import {splitConditions,taskTime} from './brief';
   let expandedGroup = false;
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
+  import { forgetList, pageFilterScope, registerList } from '$lib/items/page-filter';
   let now = new Date();
   onMount(() => {
     if (block.layout !== 'day_agenda') return;
@@ -31,6 +41,8 @@
   import { ACTIVE_PENDING_PHASES, getActionsContext, type PendingAction, type RowAction, type TableRowAction } from '../actions';
   import { getLiveContext } from '../live-data';
   import { getRichViewerContext } from '../viewer-context';
+  import { givesItem } from '$lib/items/work-card';
+  import type { ItemDeclaration } from '$lib/items/types';
   import { aggregateNumbers, FOOTER_LABELS, formatFooterAggregate, resolveNumberFormat, type FooterAggregate } from '$lib/rich-value-format';
   import { LIGHTBOX_LOAD_ERROR, lightboxOwner, type LightboxImage } from '../lightbox';
   const openLightbox = lightboxOwner();
@@ -118,8 +130,28 @@
       previewError = LIGHTBOX_LOAD_ERROR;
     }
   }
-  $: rows = tableRows(block);
-  $: columns = tableColumns(block, rows);
+  // An item list offers its rows to the page's filter bar and shows those that pass.
+  const pageFilter = pageFilterScope();
+  const pageFilterActive = pageFilter.active;
+  const listToken = Symbol('item-list');
+  onDestroy(() => forgetList(pageFilter, listToken));
+  $: allRows = tableRows(block);
+  $: columns = tableColumns(block, allRows);
+  $: listName = typeof block.id === 'string' ? block.id : '';
+  // A list that only hands the open work's item over is no part of what the filter narrows.
+  $: filterable = block.layout === 'items' && !givesItem(block.item as ItemDeclaration | undefined);
+  $: if (filterable) registerList(pageFilter, listToken, { id: listName, rows: allRows,
+    images: new Map(columns.flatMap(column => (column.images ?? []).flatMap(image => image.ref && image.url ? [[String(image.ref), String(image.url)] as const] : []))) });
+  $: narrowed = filterable && $pageFilterActive && (!$pageFilterActive.lists || $pageFilterActive.lists.includes(listName))
+    ? $pageFilterActive : null;
+  $: rows = narrowed ? allRows.filter(narrowed.passes) : allRows;
+  // `size_column` names the row field that sizes a news card; it replaces the implicit lead and headline rules.
+  $: sizeKey = typeof block.size_column === 'string' ? block.size_column : '';
+  $: newsImages = columns.find(column => column.format === 'image');
+  const newsSize = (value: unknown) => {
+    const size = String(value ?? '').trim().toLowerCase();
+    return size === 'hero' || size === 'large' || size === 'compact' ? size : '';
+  };
   $: prioritized = columns.some(column => column.priority !== undefined);
   $: shownColumns = columns.filter(column => prioritized
     ? (column.priority ?? 3) <= (width < 640 ? 1 : 2)
@@ -187,20 +219,37 @@
   $: csBrief = numberFormat.locale?.startsWith('cs') ?? false;
   $: fold = block.layout === 'list' ? Number(sorted[0]?.fold_after) : 0;
   $: visible = fold ? (expandedGroup ? sorted : sorted.slice(0,fold)) : sorted.slice(page * pageSize, (page + 1) * pageSize);
+  // An item list shows its heading and items together, not the heading first and the items a moment later.
+  let ItemList = loadedItemList;
+  $: if (block.layout === 'items' && !ItemList) void loadItemList().then((component) => { ItemList = component; });
+  // A grouped item list whose title is also one of its groups shows that name once, as the group header.
+  $: groupColumn = block.layout === 'items' ? (block.item as { group?: { column?: string } } | undefined)?.group?.column : undefined;
+  $: heading = groupColumn && rows.some((row) => String(row[groupColumn] ?? '') === blockTitle(block)) ? '' : blockTitle(block);
+  // A list the filter emptied steps aside, except a board, whose columns still take a drop.
+  $: isBoard = (block.item as { group?: { layout?: string } } | undefined)?.group?.layout === 'columns';
+  // The list knows better once mounted: it counts moved and changed rows not saved yet.
+  let matches: number | null = null;
+  let cardOpen = false;
+  // Without a filter a row moved in shows the list; one moved out leaves it mounted until the reload.
+  $: rowCount = matches === null ? rows.length : narrowed ? matches : Math.max(rows.length, matches);
+  $: shown = rowCount > 0 || (block.hide_when_empty !== true && (!narrowed || !allRows.length || isBoard));
+  // An empty item list that receives moved rows, or opens the card of live work, stays mounted, hidden.
+  $: receiving = block.layout === 'items' && (!!(block.item as ItemDeclaration)?.receive
+    || (!!(block.item as ItemDeclaration)?.run && !!(block.item as ItemDeclaration).detail?.param));
 </script>
-{#if rows.length > 0 || block.hide_when_empty !== true}
-<section class="rich-data-table" data-rich-block-type="data_table">
-  {#if blockTitle(block)}
+{#if (shown || receiving || narrowed) && (block.layout !== 'items' || ItemList)}
+<section class="rich-data-table" data-rich-block-type="data_table" hidden={!shown && !cardOpen}>
+  {#if heading && shown}
     {#if block.icon || block.count === true}
       <div class="table-heading">
         {#if block.icon}<RichKindIcon icon={block.icon} hue={block.color} size="md" />{/if}
         <h4>{block.layout === 'list' && typeof rows[0]?.section_heading === 'string' ? rows[0].section_heading : blockTitle(block)}</h4>
-        {#if block.count === true}<span class="table-count">{rows.length}</span>{/if}
+        {#if block.count === true}<span class="table-count">{rowCount}</span>{/if}
       </div>
     {:else}<h4>{blockTitle(block)}</h4>{/if}
   {/if}
   {#if block.layout === 'items'}
-    {#await import('./ItemListBlock.svelte') then list}<list.default {block} {rows} {columns} label={blockTitle(block) || 'Items'} />{/await}
+    <svelte:component this={ItemList} {block} rows={allRows} {columns} passes={narrowed?.passes ?? null} onmatches={(count: number, open: boolean) => { matches = count; cardOpen = open; }} label={blockTitle(block) || 'Items'} />
   {:else if rows.length === 0}
     <RichEmptyState empty={block.empty} />
   {:else if block.layout === 'decision' && visible[0]?.target_page && visible[0]?.section_heading}
@@ -318,14 +367,17 @@
   {:else if block.layout === 'day_agenda'}
     <DayAgendaBlock block={{type:'day_agenda', title:visible[0]?.heading, timezone:visible[0]?.zone, now:now.toISOString(), items:visible}} />
   {:else if block.layout === 'news'}
-    <div class:headlines={!!visible[0]?.preview} class="news-rows">
+    <div class:headlines={!sizeKey && !!visible[0]?.preview} class:sized={!!sizeKey} class="news-rows">
       {#each visible as row,index}
-        {@const image = columns.find(c => c.format === 'image')?.images?.find(i => i.ref === row.image_ref && i.url)}
+        {@const size = sizeKey ? newsSize(row[sizeKey]) : ''}
+        {@const ref = sizeKey && newsImages ? row[newsImages.key] : row.image_ref}
+        {@const image = newsImages?.images?.find(i => i.ref === ref && i.url)}
         <CardBlock block={{
-          type: 'card', variant: 'news', title: row.title, content: row.preview ? '' : row.consequence,
+          type: 'card', variant: 'news', title: row.title, content: row.preview || size === 'compact' ? '' : row.consequence,
           href: row.url, outlet: row.outlet, topic: row.topic,
           published_at: row.published_at, edition_at: row.edition_at,
-          lead: !row.preview && index===0, compact: !!row.preview,
+          lead: !sizeKey && !row.preview && index===0, compact: sizeKey ? size === 'compact' : !!row.preview,
+          size, initial: size === 'compact' ? [...String(row.outlet ?? '').trim()][0]?.toUpperCase() : '',
           media: image ? { url: image.url, alt: row.alt || image.alt } : undefined,
         }} />
       {/each}
@@ -440,7 +492,8 @@
 {/if}
 {#if previewError}<p role="status">{previewError}</p>{/if}
 <style>
-  :global(.rich-block-list > .rich-block-anchor):has(> .empty-table-marker) { display: none; }
+  :global(.rich-block-list > .rich-block-anchor):has(> .empty-table-marker),
+  :global(.rich-block-list > .rich-block-anchor):has(> .rich-data-table[hidden]) { display: none; }
   .edition-recap { border-inline-start: .25rem solid var(--rich-accent); padding-inline: 1rem; overflow-wrap: anywhere; }
   .edition-recap p { margin: .55rem 0; line-height: 1.5; }
   .edition-recap strong { margin-inline-end: .4rem; }
@@ -476,7 +529,12 @@
   .edition-stamp h2 { font-size:clamp(1.25rem,2.4vw,1.9rem); letter-spacing:-.03em; text-wrap:balance; margin:0; }
   .edition-stamp small { color:var(--rich-text-secondary); font-variant-numeric:tabular-nums;font-size:var(--rich-fs-label) }
   .news-rows { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); }
-  .news-rows:not(.headlines) :global(article:first-child) { grid-column: 1 / -1; }
+  .news-rows:not(.headlines):not(.sized) :global(article:first-child) { grid-column: 1 / -1; }
+  .sized :global(article.hero), .sized :global(article.row) { grid-column: 1 / -1; }
+  .sized :global(article.row) { display:flex; align-items:center; gap:.8rem; border-radius:0; }
+  .sized :global(article.row .rich-media) { flex:0 0 3.5rem; width:3.5rem; border-radius:.65rem; overflow:hidden; }
+  .sized :global(article.row .rich-media img) { height:3.5rem; aspect-ratio:1; max-height:none; object-fit:cover; }
+  .sized :global(article.row > div) { flex:1; min-width:0; }
   .task-preview {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,21rem),1fr));gap:1.6rem}
   .task-preview :global(.preview-line),.task-line {display:flex;align-items:center;text-align:left;justify-content:start;gap:.7rem;width:100%;height:auto;white-space:normal;line-height:1.35;padding:.55rem .1rem;border-bottom:1px solid color-mix(in srgb,var(--rich-text) 12%,transparent);font-size:1rem}
   .task-preview span,.task-line span {min-width:0;overflow-wrap:anywhere}
@@ -490,8 +548,8 @@
     .task-line > :global(:first-child) {grid-row:1/3}
     .task-line > :global(:nth-child(4)) {grid-area:1/3/3}
   }
-  .news-rows:not(.headlines) :global(article.story:not(.lead) h3),
-  .news-rows:not(.headlines) :global(article.story:not(.lead) h3 a) {font-size:1.35rem}
+  .news-rows:not(.headlines):not(.sized) :global(article.story:not(.lead) h3),
+  .news-rows:not(.headlines):not(.sized) :global(article.story:not(.lead) h3 a) {font-size:1.35rem}
   .news-rows.headlines :global(article.row) {
     display:flex;align-items:center;gap:.8rem;grid-column:auto;border-radius:0;
   }

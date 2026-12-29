@@ -2,17 +2,19 @@
   import Bell from 'lucide-svelte/icons/bell';
   import CircleAlert from 'lucide-svelte/icons/circle-alert';
   import CircleQuestionMark from 'lucide-svelte/icons/circle-question-mark';
-  import Ellipsis from 'lucide-svelte/icons/ellipsis';
 
   import Button from '$lib/components/ui/Button.svelte';
   import Card from '$lib/components/ui/Card.svelte';
   import ExpandableRows from './ExpandableRows.svelte';
   import HomeSectionHeader from './HomeSectionHeader.svelte';
   import IssueRow from './IssueRow.svelte';
+  import ActionRunActions from '$lib/components/agent-fix/ActionRunActions.svelte';
+  import TaskFixActions from '$lib/components/agent-fix/TaskFixActions.svelte';
+  import { failedTaskOfNotification } from '$lib/agent-fix';
   import { actionRunOpenUrl, needsYouNoticeKey, needsYouRows, NEEDS_YOU_LIMIT, taskAttentionAction } from '$lib/dashboard/home';
   import { desktopLists } from '$lib/dashboard/desktop-lists';
   import { canExpandList, listRows } from '$lib/dashboard/list-bound';
-  import { openHrefInWorkspace } from '$lib/dashboard/launcher';
+  import { openNotificationHref } from '$lib/dashboard/launcher';
   import { hscroll } from '$lib/dashboard/hscroll';
   import { inbox, markInboxRead } from '$lib/stores/inbox';
   import { formatActivityTime } from '$lib/dashboard/activity-time';
@@ -21,8 +23,8 @@
   import BlockingDialog from '$lib/components/ui/BlockingDialog.svelte';
   import { goto } from '$app/navigation';
   import { asApiError } from '$lib/api/client';
-  import { openWorkInWorkspace } from '$lib/components/work/work-opener';
   import RowMenuSheet, { type RowMenuOption } from './RowMenuSheet.svelte';
+  import RowMoreButton from './RowMoreButton.svelte';
   import SwipeRow from './SwipeRow.svelte';
   import { noticeHidden, visibleIssues } from '$lib/dashboard/notices';
   import { SNOOZE_OPTIONS, snoozeUntil, type SnoozeOption } from '$lib/dashboard/notice-snooze';
@@ -57,6 +59,9 @@
 
   let expanded = $state(false);
   let dismissed = $state<string[]>([]);
+  // Rows whose action the person tried again here: the server drops the failure at once, and the row
+  // stays to say that it runs and that it went through. A new failure brings its own row.
+  let retried = $state<ShownWorkItem[]>([]);
   // What the person dismissed or snoozed (any device, or an agent) stays out; the server drops its own
   // issues already, this keeps the page's own and a choice just made.
   const choices = $derived($userPreferences.display.dismissed_notices);
@@ -64,7 +69,7 @@
     void $workClock;
     const now = Date.now();
     return needsYouRows({
-      work,
+      work: [...work.filter((item: ShownWorkItem) => !retried.some((kept) => kept.id === item.id)), ...retried],
       conversations,
       issues: visibleIssues(issues?.issues ?? [], choices, now).filter((issue) => !dismissed.includes(issue.id)),
       notifications: $inbox.items,
@@ -78,23 +83,22 @@
   // and work that can be cancelled is cancelled on purpose, with a confirmation.
   interface RowTarget {
     key: string; title: string; dismissible: boolean; remindable: boolean;
-    open: (() => void) | null; cancellable: ShownWorkItem | null;
+    cancellable: ShownWorkItem | null;
   }
   let menu = $state<RowTarget | null>(null);
   let reminding = $state<RowTarget | null>(null);
   let cancelling = $state<ShownWorkItem | null>(null);
   const menuOptions = $derived<RowMenuOption[]>(menu ? [
-    ...(menu.open ? [{ id: 'open', label: 'Open' }] : []),
     ...(menu.dismissible ? [{ id: 'dismiss', label: 'Dismiss' }] : []),
     ...(menu.remindable ? [{ id: 'remind', label: 'Remind me later' }] : []),
-    ...(menu.cancellable ? [{ id: 'cancel', label: 'Cancel this work…', tone: 'danger' as const }] : []),
+    ...(menu.cancellable ? [{ id: 'cancel', label: 'Cancel…', tone: 'danger' as const }] : []),
   ] : []);
   const targetOf = (
     key: string, title: string,
-    options: { dismissible?: boolean; remindable?: boolean; open?: () => void; cancellable?: ShownWorkItem | null } = {},
+    options: { dismissible?: boolean; remindable?: boolean; cancellable?: ShownWorkItem | null } = {},
   ): RowTarget => ({
     key, title, dismissible: options.dismissible ?? false, remindable: options.remindable ?? true,
-    open: options.open ?? null, cancellable: options.cancellable ?? null,
+    cancellable: options.cancellable ?? null,
   });
 
   function dismissRow(key: string): void {
@@ -119,7 +123,6 @@
     if (!target) return;
     if (id === 'dismiss') dismissRow(target.key);
     else if (id === 'remind') reminding = target;
-    else if (id === 'open') target.open?.();
     else if (id === 'cancel') cancelling = target.cancellable;
   }
   async function cancelWork(item: ShownWorkItem): Promise<void> {
@@ -132,9 +135,8 @@
   // A document action that did not go through: the person pressed a button in a document, so the row says
   // so in the document's terms and opens the document at that button, where the detail (Try again,
   // Technical details) is. A later press that succeeds, or any later press, replaces the row on its own.
-  const failedTitle = (item: ShownWorkItem) => `${item.title} didn't go through`;
+  const failedTitle = (item: ShownWorkItem) => retried.some((kept) => kept.id === item.id) ? item.title : `${item.title} didn't go through`;
   const openFailed = (item: ShownWorkItem) => { void goto(actionRunOpenUrl(item) ?? item.open_url); };
-  const openWork = (item: ShownWorkItem) => { if (!openWorkInWorkspace(item.open_url)) void goto(item.open_url); };
   // The one kind a work item has no action for: a credential is entered in the board's attention form.
   // Everything else is answered through the work item's own actions.
   function attentionOf(item: ShownWorkItem): { id: string; title: string; open: (origin: HTMLElement) => void } | null {
@@ -151,18 +153,12 @@
 
   async function openNotification(item: InboxItem): Promise<void> {
     if (!item.read_at) await markInboxRead([item.notification_id]);
-    // Notifications never authorize access; destination routes check current grants.
-    // A document link is a page navigation (it scrolls to the button); what a window can show opens in the workspace.
-    if (item.href.startsWith('/') && !item.href.startsWith('//') && !item.href.includes('\\')) {
-      if (/^\/(d|apps)\/[^/]+\?action=/.test(item.href)) void goto(item.href);
-      else void openHrefInWorkspace(item.href);
-    }
+    void openNotificationHref(item.href);
   }
 </script>
 
 {#snippet more(target: RowTarget)}
-  <Button class="mr-1 hidden shrink-0 md:inline-flex" variant="ghost" size="sm" aria-label={`More actions for ${target.title}`}
-    aria-haspopup="dialog" onclick={() => { menu = target; }}><Ellipsis class="h-4 w-4" aria-hidden="true" /></Button>
+  <RowMoreButton label={`More actions for ${target.title}`} onclick={() => { menu = target; }} />
 {/snippet}
 
 {#if error || rows.length}
@@ -184,11 +180,11 @@
               <IssueRow issue={row.issue} {onRetry} {onDismiss} onDismissed={(id: string) => { dismissed = [...dismissed, id]; }} />
             {:else if row.kind === 'work' && row.item.state === 'failed'}
               {@const failed = row.item as ShownWorkItem}
-              {@const target = targetOf(needsYouNoticeKey(row) ?? '', failedTitle(failed), { dismissible: true, remindable: false, open: () => openFailed(failed) })}
-              <li class="flex min-w-0 items-center" data-testid={`dashboard-needs-you-${row.key}`}>
+              {@const target = targetOf(needsYouNoticeKey(row) ?? '', failedTitle(failed), { dismissible: true, remindable: false })}
+              <li class="group/row flex min-w-0 items-center bg-surface" data-testid={`dashboard-needs-you-${row.key}`}>
                 <div class="min-w-0 flex-1">
-                <SwipeRow right={{ label: 'Open', tone: 'accent' }} left={{ label: 'Dismiss', tone: 'warning' }}
-                  onright={() => openFailed(failed)} onleft={() => dismissRow(target.key)} onmenu={() => { menu = target; }}>
+                <SwipeRow left={{ label: 'Dismiss', tone: 'warning' }}
+                  onleft={() => dismissRow(target.key)} onmenu={() => { menu = target; }}>
                   <Button variant="ghost" size="inline" class="flex h-auto w-full min-w-0 items-center justify-start gap-3 rounded-none px-3 py-2.5 text-left font-normal"
                     data-work-item={failed.id} data-work-state="failed" aria-label={failedTitle(failed)} onclick={() => openFailed(failed)}>
                     <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-inset text-warning" aria-hidden="true"><CircleAlert class="h-4 w-4" /></span>
@@ -198,15 +194,21 @@
                     </span>
                   </Button>
                 </SwipeRow>
+                {#if failed.action_run}
+                  <div class="px-3 pb-2.5 pl-14"><ActionRunActions source={failed.action_run} title={failed.title}
+                    onStarted={() => { retried = [...retried.filter((kept) => kept.id !== failed.id), failed]; }}
+                    onFinished={(run) => { if (run.status !== 'completed') retried = retried.filter((kept) => kept.id !== failed.id); }} /></div>
+                {/if}
                 </div>
                 {@render more(target)}
               </li>
             {:else if row.kind === 'work'}
               {@const target = targetOf(needsYouNoticeKey(row) ?? '', row.item.title, { cancellable: row.item.actions.includes('cancel') ? row.item as ShownWorkItem : null })}
-              <li class="flex min-w-0 items-center" data-testid={`dashboard-needs-you-${row.key}`}>
+              {@const attention = attentionOf(row.item)}
+              <li class="group/row flex min-w-0 items-center bg-surface" data-testid={`dashboard-needs-you-${row.key}`}>
                 <div class="min-w-0 flex-1">
-                <SwipeRow right={{ label: 'Open', tone: 'accent' }} left={{ label: 'Remind me later', tone: 'warning' }}
-                  onright={(anchor) => { const attention = attentionOf(row.item); if (attention) attention.open(anchor); else openWork(row.item); }}
+                <SwipeRow right={attention ? { label: attention.title, tone: 'accent' } : null} left={{ label: 'Remind me later', tone: 'warning' }}
+                  onright={(anchor) => attention?.open(anchor)}
                   onleft={() => { reminding = target; }} onmenu={() => { menu = target; }}>
                   <WorkItemCard item={row.item} now={$workClock} row agentLabel attention={attentionOf(row.item)} />
                 </SwipeRow>
@@ -215,25 +217,28 @@
               </li>
             {:else if row.kind === 'notification'}
               {@const target = targetOf(needsYouNoticeKey(row) ?? '', row.item.title, { dismissible: true })}
-              <li class="flex min-w-0 items-center" data-testid={`dashboard-notification-${row.item.notification_id}`}>
+              <li class="group/row flex min-w-0 items-center bg-surface" data-testid={`dashboard-notification-${row.item.notification_id}`}>
               <div class="min-w-0 flex-1">
-              <SwipeRow right={{ label: 'Open', tone: 'accent' }} left={{ label: 'Dismiss', tone: 'warning' }}
-                onright={() => void openNotification(row.item)} onleft={() => dismissRow(target.key)} onmenu={() => { menu = target; }}>
-              <div class="flex min-w-0 items-center gap-3 px-3 py-2.5">
+              <SwipeRow left={{ label: 'Dismiss', tone: 'warning' }}
+                onleft={() => dismissRow(target.key)} onmenu={() => { menu = target; }}>
+              <Button variant="ghost" size="inline" class="flex h-auto w-full min-w-0 items-center justify-start gap-3 rounded-none px-3 py-2.5 text-left font-normal"
+                aria-label={row.item.title} onclick={() => void openNotification(row.item)}>
                 <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-inset text-accent" aria-hidden="true"><Bell class="h-4 w-4" /></span>
-                <div class="min-w-0 flex-1" use:hscroll>
-                  <p class="whitespace-nowrap text-sm font-medium text-strong">{row.item.title}</p>
-                  <p class="whitespace-nowrap text-xs text-muted">{row.item.body}</p>
-                </div>
-                <Button size="sm" variant="secondary" aria-label={`Open ${row.item.title}`} onclick={() => void openNotification(row.item)}>Open</Button>
-              </div>
+                <span class="min-w-0 flex-1" use:hscroll>
+                  <span class="block whitespace-nowrap text-sm font-medium text-strong">{row.item.title}</span>
+                  <span class="block whitespace-nowrap text-xs text-muted">{row.item.body}</span>
+                </span>
+              </Button>
               </SwipeRow>
+              {#if failedTaskOfNotification(row.item)}
+                <div class="px-3 pb-2.5 pl-14"><TaskFixActions taskId={failedTaskOfNotification(row.item) ?? ''} title={row.item.title} /></div>
+              {/if}
               </div>
               {@render more(target)}
               </li>
             {:else}
               {@const target = targetOf(needsYouNoticeKey(row) ?? '', row.title)}
-              <li class="flex min-w-0 items-center" data-testid={`dashboard-needs-you-${row.key}`}>
+              <li class="group/row flex min-w-0 items-center bg-surface" data-testid={`dashboard-needs-you-${row.key}`}>
               <div class="min-w-0 flex-1">
               <SwipeRow right={{ label: row.action.title, tone: 'accent' }} left={{ label: 'Remind me later', tone: 'warning' }}
                 onright={(anchor) => onOpenAttention?.(row.action, anchor)} onleft={() => { reminding = target; }} onmenu={() => { menu = target; }}>

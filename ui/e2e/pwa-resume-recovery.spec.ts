@@ -169,18 +169,20 @@ test('a screen that fails while the app recovers on return offers Reload and kee
       IDBFactory.prototype.open = open;
       throw new DOMException('Connection to Indexed Database server lost.', 'UnknownError');
     };
-    // The next screen created after the app gave way to its loading state throws.
-    const clone = Node.prototype.cloneNode;
-    new MutationObserver((_, observer) => {
-      if (!document.body.textContent?.includes('Loading workspace')) return;
-      observer.disconnect();
-      Node.prototype.cloneNode = function () {
-        Node.prototype.cloneNode = clone;
-        throw new TypeError('Simulated render failure');
-      };
-    }).observe(document.body, { childList: true, subtree: true, characterData: true });
     visibility('visible');
     window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  });
+  // The screen stays while the account is verified again; the next screen opened during that throws.
+  await page.evaluate(() => {
+    const clone = Node.prototype.cloneNode;
+    Node.prototype.cloneNode = function () {
+      Node.prototype.cloneNode = clone;
+      throw new TypeError('Simulated render failure');
+    };
+    const link = document.createElement('a');
+    link.href = '/tasks';
+    document.body.append(link);
+    link.click();
   });
 
   const failure = page.getByTestId('app-render-failure');
@@ -190,6 +192,91 @@ test('a screen that fails while the app recovers on return offers Reload and kee
     page.waitForEvent('framenavigated', { predicate: frame => frame === page.mainFrame() }),
     failure.getByRole('button', { name: 'Reload' }).click(),
   ]);
+  await page.goBack();
   await expect(composer).toHaveValue(draft);
   await expect(failure).toHaveCount(0);
 });
+
+function draftKey(page: Page) {
+  return page.evaluate(() => `composer-v3:cognis-chat-draft:conv-task-chat:account-v2:${
+    encodeURIComponent(`${location.origin}\nowner@cognis.test`)}`);
+}
+
+function sentContents(state: Awaited<ReturnType<typeof installTaskCockpitFixture>>) {
+  return state.messageRequests().map(request => request.body.content);
+}
+
+// A suspended installed app can lose its storage process: IndexedDB loses its connection and
+// localStorage comes back as last written to disk, without this window's newest draft saves. The
+// draft on screen is still this window's own, so it is saved and sent without a conflict, also after
+// a notification tap opened another page and the chat was shown again.
+test('a draft whose newest saves storage lost on return sends without a conflict', async ({ page }) => {
+  const state = await installTaskCockpitFixture(page);
+  await installAccount(page);
+  await page.goto('/chat/conv-task-chat');
+  const composer = page.getByRole('textbox', { name: 'Chat message', exact: true });
+  await composer.fill('First words.');
+  await expect.poll(() => draftSaved(page, 'First words.')).toBe(true);
+  const key = await draftKey(page);
+  const onDisk = await page.evaluate(key => localStorage.getItem(key)!, key);
+  await composer.fill('First words. Typed before leaving.');
+  await expect.poll(() => draftSaved(page, 'Typed before leaving.')).toBe(true);
+
+  await page.evaluate(([key, value]) => localStorage.setItem(key, value), [key, onDisk]);
+  await loseCoordinationDatabase(page);
+  await leaveAndReturn(page);
+  await page.evaluate(() => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {
+    data: { type: 'OPEN_NOTIFICATION_TARGET', url: `${location.origin}/` },
+  })));
+  await expect(page).toHaveURL('http://127.0.0.1:4255/');
+  await page.goBack();
+  await expect(composer).toHaveValue('First words. Typed before leaving.');
+  await composer.press('End');
+  await composer.pressSequentially(' Back.');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+
+  await expect.poll(() => sentContents(state)).toEqual(['First words. Typed before leaving. Back.']);
+  await expect(composer).toHaveValue('');
+  await expect(page.getByText(/changed in another window/)).toHaveCount(0);
+});
+
+// Another window changed the draft while this one did not hear about it (for example a page restored
+// from the back-forward cache). Sending keeps the notice until the user picks a text; one tap decides
+// and Send then works without a reload.
+for (const [choice, sent] of [
+  ['Use this text', 'Text from this window.'],
+  ['Use the other', 'Text from the other window.'],
+] as const) {
+  test(`a draft changed in another window is sent after "${choice}"`, async ({ page, context }) => {
+    const state = await installTaskCockpitFixture(page);
+    await installAccount(page);
+    await page.goto('/chat/conv-task-chat');
+    const composer = page.getByRole('textbox', { name: 'Chat message', exact: true });
+    await composer.fill('Text from this window.');
+    await expect.poll(() => draftSaved(page, 'Text from this window.')).toBe(true);
+
+    const other = await context.newPage();
+    await installTaskCockpitFixture(other);
+    await installAccount(other);
+    await other.goto('/chat/conv-task-chat');
+    const otherComposer = other.getByRole('textbox', { name: 'Chat message', exact: true });
+    await expect(otherComposer).toHaveValue('Text from this window.');
+    await page.evaluate(() => window.addEventListener('storage', event => event.stopImmediatePropagation(), true));
+    await otherComposer.fill('Text from the other window.');
+    await expect.poll(() => draftSaved(other, 'Text from the other window.')).toBe(true);
+    await other.close();
+
+    await page.bringToFront();
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    const conflict = page.getByTestId('composer-draft-conflict');
+    await expect(conflict).toContainText('changed in another window');
+    expect(sentContents(state)).toEqual([]);
+
+    await conflict.getByRole('button', { name: choice }).click();
+    await expect(conflict).toHaveCount(0);
+    await expect(composer).toHaveValue(sent);
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect.poll(() => sentContents(state)).toEqual([sent]);
+    await expect(composer).toHaveValue('');
+  });
+}

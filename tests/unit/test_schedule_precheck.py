@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from cognis.bootstrap import run_schema_bootstrap
 from cognis.core.events import EventBus, EventType
+from cognis.core.followups import parse_follow_up_metadata, render_follow_up_block
 from cognis.core.schedule_precheck import PrecheckError, PrecheckIdle, PrecheckWork
 from cognis.core.scheduler import Scheduler
 from cognis.core.web_push import WebPushRuntimeConfig, WebPushService
@@ -23,7 +24,13 @@ from cognis.core.workflow_engine import WorkflowEngine
 from cognis.core.workflow_registry import WorkflowRegistry
 from cognis.models.workflow import WorkflowState
 from cognis.store.database import create_engine, create_session_factory
-from cognis.store.models import ProjectWorkflowRow, Schedule, ScheduleFireRow, Task
+from cognis.store.models import (
+    FollowUpIntentRow,
+    ProjectWorkflowRow,
+    Schedule,
+    ScheduleFireRow,
+    Task,
+)
 from cognis.store.queries import (
     create_agent,
     create_conversation,
@@ -369,6 +376,20 @@ def _delivering_scheduler(
 
     async def capture(event: Any) -> None:
         events.append(event)
+        if event.type == EventType.FOLLOW_UP_TURN_REQUESTED:
+            # What the turn scheduler does on admission: a durable intent.
+            async with factory() as session:
+                session.add(
+                    FollowUpIntentRow(
+                        intent_id=f"fui_{len(events)}",
+                        conversation_id=event.data["conversation_id"],
+                        follow_up_id=event.data["follow_up"]["follow_up_id"],
+                        event_payload=dict(event.data),
+                        status="pending",
+                        attempt_count=0,
+                    )
+                )
+                await session.commit()
 
     bus.subscribe_all(capture)
     engine = WorkflowEngine(
@@ -456,6 +477,49 @@ async def test_a_failed_check_follows_the_schedules_completion_policy(
     assert follow_up["summary"].startswith("Precheck failed (step_failed): Step 'due' failed")
     assert follow_up["metadata"]["schedule_id"] == "schedule-1"
     assert follow_up["metadata"]["next_attempt_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_a_failing_schedule_gets_one_agent_turn_per_incident(database: Any) -> None:
+    # Repeated failures of one streak reach the agent once and the person never;
+    # a check that succeeds ends the incident, so the next failure is a new one.
+    engine, factory = await _setup(database, completion_mode_family="auto")
+    async with factory() as session:
+        await create_conversation(
+            session, "owner@example.com", "agent-1", "web", context_data={"kind": "agent_direct"}
+        )
+        await session.commit()
+    events: list[Any] = []
+    failure = PrecheckError("step_failed", "Step 'due' failed.")
+    runner = _Runner(failure)
+    scheduler, pushes = _delivering_scheduler(factory, runner, events)
+
+    async def fire(outcome: Any) -> int:
+        runner.outcome = outcome
+        async with factory() as session:
+            row = await session.get(Schedule, "schedule-1")
+            row.next_fire_at = datetime.now(UTC) - timedelta(seconds=1)
+            await session.commit()
+        await scheduler._fire_schedule("schedule-1")
+        return sum(event.type == EventType.FOLLOW_UP_TURN_REQUESTED for event in events)
+
+    try:
+        turns = [
+            await fire(failure),
+            await fire(failure),
+            await fire(PrecheckIdle("Nothing due.")),
+            await fire(failure),
+        ]
+    finally:
+        await engine.dispose()
+
+    assert turns == [1, 1, 1, 2]
+    assert pushes == []
+    first = next(e for e in events if e.type == EventType.FOLLOW_UP_TURN_REQUESTED)
+    # The agent is told to fix and re-run scheduled work, not just to report it.
+    rendered = render_follow_up_block(parse_follow_up_metadata(first.data["follow_up"]))
+    assert "run it again now" in rendered
+    assert "Do not attempt to retry" not in rendered
 
 
 @pytest.mark.asyncio

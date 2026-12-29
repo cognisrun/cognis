@@ -10,7 +10,8 @@ every action calls that owner's existing route.
 
 Tasks store where their work started (`origin`) and the external item it is
 about (`external`). Managed conversation links store `external`; their origin
-is the controller conversation they already record.
+is the controller conversation they already record, except for work a person
+started from a document (below).
 
 ```json
 "origin":   {"type": "app | document | chat | schedule | task | api", "id": "…", "anchor": "…"},
@@ -35,7 +36,59 @@ it: the REST create model and the `create_task` tool have no origin field.
 | `POST /api/v1/tasks` | `api` |
 
 Clones and reruns keep the source task's origin and external item. A fork of a
-managed conversation keeps its external item.
+managed conversation keeps its external item and origin.
+
+## Work started from a document (work board)
+
+A conversation verb on a work board row starts a managed conversation through
+`ManagedWork.start_from_board` (`cognis/core/managed_conversations.py`,
+`app.state.managed_work`). Its link records `origin` (`app` or `document`, with
+the row anchor `work:<verb>:<key>`) in `origin_type`, `origin_id` and
+`origin_anchor`; links without them are chat-controlled as before.
+
+- The controller of record is the owner's own document chat on the board
+  (`DocumentChat.owner_conversation`), so usage places the work under it. The
+  link has no controller session.
+- Only the document's owner starts it, in the document's own project (409
+  `project_mismatch` otherwise), with an active non-system agent they may use
+  there (422 otherwise).
+- The target is a new `agent_work` conversation in the document's project with
+  the chosen agent under its normal profile; the first turn is the brief, as
+  the owner's message (`source: work_board`). When the brief is not admitted,
+  the start is undone (link closed, conversation deleted) and the error
+  returns to the caller.
+- A settled turn leaves the link `completed`, which for this work means idle: the
+  owner may send the next message, also after a failed turn. Only `closed` ends
+  it, and nothing reopens a closed one. `conversation_run_usable`
+  (`cognis/models/task.py`) is the one rule, for the item's actions, sends, the
+  finish hook, "Start a new one" and the usable run of a row and verb (the
+  newest one). Chat-controlled links keep their own rules.
+- The server refuses direct messages to the conversation, also from its owner.
+  Its detail names the item (`managed_agent.work_item_id`), and every chat
+  surface that shows the conversation sends through that item.
+- Every turn (brief, send, retry, also through the managed conversation
+  routes) is admitted by `ManagedWork.submit`: the durable request and the
+  link's turn commit in one transaction that rechecks the link is usable and
+  idle, and nothing is queued, so concurrent sends or a send racing a close
+  admit at most one turn.
+- Work a person starts with a button reports into no chat: settlement creates no
+  completion follow-up (also after a cancel or a lost background wait). Work the
+  owner's document chat starts (`document_work`) is marked on its link
+  (`control_metadata.started_by` = `chat`), and the end of each of its turns, also one
+  the owner's button started, gives that chat one follow-up turn. That turn can
+  only read and never joins another turn. It reads the latest result: when the
+  owner has already sent the work a new message, the chat sees it running and
+  hears the next end. For both, a question the agent asks
+  becomes the owner's step question and approvals the owner's escalations,
+  both in the target conversation. Results reach the board through work items.
+- While a link with the same owner, origin and anchor is open and its
+  conversation not deleted, a start returns it instead (PostgreSQL advisory
+  lock, SQLite write lock, around the check and the insert).
+- The owner writes with `POST /api/v1/work-items/{id}/send` while the agent is
+  idle; retry and cancel are the usual actions.
+
+Migration `228_managed_link_origin` and `_ensure_managed_link_origin_columns`
+add the nullable columns and `ix_managed_conversation_links_owner_origin`.
 
 `external` is accepted by `POST /api/v1/tasks`, `create_task` and
 `agent_conversation_create`. `GET /api/v1/tasks` and `list_tasks` filter by
@@ -55,27 +108,52 @@ add the nullable columns and the owner-scoped indexes.
   "origin": {"type": "…", "id": "…", "label": "…", "anchor": "…"},
   "external": {"system": "…", "key": "…", "url": "…", "title": "…"},
   "state": "queued | running | waiting_for_you | paused | done | failed | cancelled",
-  "waiting": {"kind": "question | gate | approval | credential", "prompt": "…", "options": ["…"], "since": "…"},
+  "waiting": {"kind": "question | gate | approval | credential | watch", "prompt": "…", "options": ["…"], "since": "…",
+              "key": "…", "generation": 1, "deadline": "…"},
   "step": {"name": "…", "index": 2, "count": 3},
   "last_result": {"summary": "…", "deliverable_id": "…", "at": "…"},
   "failure": {"reason": "…", "at": "…"},
   "open_url": "/tasks/<id> | /chat/<conversation>",
+  "action_run": {"document_id": "…", "action": "…", "run_id": "…"},
   "started_at": "…", "updated_at": "…",
-  "actions": ["answer", "approve", "deny", "retry", "cancel", "open", "send"]
+  "actions": ["answer", "approve", "deny", "retry", "cancel", "open", "send"],
+  "stages": [{"id": "…", "label": "…", "kind": "agent | gate | watch | communication | action",
+              "state": "pending | running | waiting | done | failed | skipped | cancelled",
+              "owner": {"kind": "agent | person | other", "id": "…"},
+              "started_at": "…", "finished_at": "…",
+              "evidence": [{"label": "…", "url": "…", "artifact_id": "…"}]}],
+  "authorization": {"stages": ["…"], "by": "…", "at": "…", "pipeline": "…", "text": "…"},
+  "cost_usd": 0.42
 }
 ```
 
+`authorization` is what the person allowed when board work started
+(`core/work_authorization.py`, work-board-v2 §4 and §9): a gate of a listed stage
+passes as pre-authorized and its draft goes out as written. `cost_usd` is the
+owner's estimate from `core/work_cost.py`: null when any finished Usage attempt
+is unpriced, partially priced or not valued yet, never 0 for unknown usage.
+Board work over its agent's `max_parallel` stays `queued` until a slot frees
+(`core/work_slots.py`).
+
+`stages` is a task's pipeline, projected on read from the stage metadata of its
+effective workflow definition and its step runs (no table; empty without stage
+metadata). The step-run → stage-state mapping and the owner rule are in
+`cognis/core/work_stages.py` and [`work-board-v2.md`](work-board-v2.md) §7;
+`evidence` is the owner's only.
+
 `origin.label` is the origin's title when the caller owns the origin, else
-null. `step.index` is 1-based.
+null. `step.index` is 1-based. A managed conversation also carries `todos`
+(`[{content, status}]`, its agent's current todo list) for its owner; other
+readers get an empty list.
 
 ### State mapping
 
 | State | Task | Managed conversation |
 | --- | --- | --- |
 | queued | queued, ready | turn queued |
-| waiting_for_you | running or paused with `pending_pause_type` gate, step_input, agent_question, credential_request or auth_challenge, or a pending escalation for the task | open, with a pending question (step or agent) or escalation raised in one of its sessions |
-| running | running | turn running |
-| paused | paused without a person-facing pause (owner pause, blocked recovery) | turn waiting_controller (a channel waiting for its orchestrator) |
+| waiting_for_you | running or paused with `pending_pause_type` gate, step_input, credential_request or auth_challenge, or a pending escalation for the task | open, with a pending step question or escalation raised in one of its sessions |
+| running | running | turn running, or `background`: no turn runs but background commands the agent started still do, and their results resume it |
+| paused | paused without a person-facing pause (owner pause, blocked recovery, a `watch` on a `wait` step, an `agent_question` its agent answers) | turn waiting_controller (a channel waiting for its orchestrator) |
 | done | completed | conversation completed or closed; or open and its turn completed or idle ("done, can continue") |
 | failed | failed; `failure.reason` from `result_data.failure_reason`, `error` or the summary | open with turn failed or interrupted; `failure.reason` = `last_error` |
 | cancelled | cancelled | closed with turn interrupted, or closed/interrupted with `cancelled_by_user` |
@@ -87,7 +165,11 @@ starts, it is `queued`.
 
 Waiting kinds: gate → `gate`; step_input, step_question, agent_question →
 `question`; escalation → `approval`; credential_request, auth_challenge →
-`credential`.
+`credential`. An agent question is for the controller agent, so it leaves the
+state as the work has it (the turn's state for a conversation); the owner may
+still `answer` it. watch → `watch` (state `paused`: it waits on something outside the
+workflow, not on a person; `prompt` is the step's `until_text`, and the owner
+also gets `key`, `generation` and `deadline`).
 
 ### Recent failures
 
@@ -110,23 +192,137 @@ Only the owner of the task or conversation gets actions other than `open`.
 | approve / deny | waiting kind gate or approval | pending escalation: escalation resolve; else gate-response with an offered gate action (default `continue` / `cancel`, or `option`) | escalation resolve (not for channels) |
 | retry | task failed; conversation turn failed or interrupted | `POST /tasks/{id}/retry` (optional `instruction`) | managed retry (not for channels) |
 | cancel | task queued, ready, running, paused; conversation open | `POST /tasks/{id}/cancel` | managed close (interrupts, then closes) |
-| send | always (tasks); conversation open | task control chat | `agent_conversation_send` |
+| send | task running a `run` step with `allow_questions` (a waiting step question also takes it) | the message is queued for that step as a `context_only` comment, which its conversation takes at the next turn boundary; a waiting step question is answered with it | conversation open, started from a document, and its agent idle: `POST /work-items/{id}/send` |
 | open | always | `open_url` | `open_url` |
 
-`send` and `open` are client navigation; they have no work-items endpoint.
+`open` is client navigation; it has no work-items endpoint.
 
 ## API
 
 - `GET /api/v1/work-items` — query: `project_id`, `origin_type`, `origin_id`,
-  `origin_anchor`, `external_key`, `state` (repeatable: an item in any of the states), `agent_id`, `cursor`, `limit`
+  `origin_anchor`, `external_key` (repeatable, at most 100: an item about any of
+  the keys), `state` (repeatable: an item in any of the states), `agent_id`,
+  `include_history`, `cursor`, `limit`
   (1–200, default 50). Returns `{items, next_cursor, revision}`, newest
-  `updated_at` first. Origin type other than `chat`, or an anchor, selects
-  tasks only. `revision` is the caller's Work revision read before the page.
+  `updated_at` first. A link's origin is its document or app when a person
+  started it there, else its controller chat; origin types `schedule`, `task`
+  and `api` select tasks only. `include_history=true` also lists failures that
+  are no longer recent (a row's run history); the default list is unchanged.
+  `revision` is the caller's Work revision read before the page.
 - `GET /api/v1/work-items/{id}` — one item.
 - `POST /api/v1/work-items/{id}/{answer|approve|deny|retry|cancel}` — body
   `{answers?, mode?, option?, note?, instruction?}`; returns the updated item.
   An action the item does not offer returns 409 `action_not_available`.
   Errors of the owning route pass through unchanged.
+- `POST /api/v1/work-items/{id}/send` — body `{text, idempotency_key?}` (text
+  1–8000 chars); returns `202` with the item. A conversation starts a turn with
+  the owner's message, once per
+  `idempotency_key` and text: a repeat returns the item and starts nothing. A task
+  ignores the key and delivers the message to its active step (see Actions). 404
+  when the caller cannot see the item, 403 for another member of its project, 409 for a task in any
+  other state (`not_steerable`: gate, watch, deterministic step, not running), a
+  chat-controlled link (`chat_controlled`), a closed one (`closed`) or one whose
+  agent is still working (`active_turn_running`).
+- `POST /api/v1/work-items/{id}/resume` — body `{key, generation, outcome:
+  "met" | "failed", evidence?: [{label, url | artifact_id}]}`; the owner ends a
+  task's wait ([`14-workflow-engine.md`](14-workflow-engine.md) "Wait steps").
+  Returns the item; a repeat of the recorded outcome is a no-op. 403 for another
+  member, 409 `stale_wait` or `wait_already_resolved`.
+
+## Starting work from a row
+
+An item list (`data_table` with `layout: "items"`) may declare `item.work`:
+up to 8 verbs (`{id, label, mode: "conversation" | "task", workflow?, when?}`;
+a task verb names its workflow), up to 4 allowed `agents` (the first is the
+default), the row `context` columns (`key_column` defaulting to the block's
+`row_key`, `system_column`, `url_column`, `title_column`,
+`description_column`, `notes_column` for the private notes, up to 8 `fields`) and an optional `on_finish` naming a
+declared workflow action. Publishing checks the columns against the declared
+columns like the other item slots. The block carries an `id`, which callers
+name as `block_id`.
+
+`POST /api/v1/deliverables/{id}/work` with `{block_id, key, verb,
+idempotency_key, text?, agent_id?, params?}` starts work on one row. Only the
+document owner may call it (403 for other readers), on the lineage or its head
+revision (an older revision answers 409 `refresh_required`). A replayed
+`idempotency_key` returns the work it named before anything is evaluated
+again: the task it created, or the work it found in progress, to which the key
+is bound in `rich_work_starts` (also after that work finished). Conversation
+starts are bound the same way.
+A page-level list whose query condition hides it offers no rows. Keys with
+control characters or over 512 characters are refused (409 `row_incomplete`).
+The server evaluates the
+block's rows for the owner as `GET .../data` does (fresh rows only, `params`
+are the document params) and picks the row whose `row_key` equals `key`;
+nothing about the row is read from the request. 404 for an unknown block,
+verb or row, 409 when the verb's `when` is false for the row, 422 for an
+agent outside `agents` or not usable by the owner in the document's project.
+
+The work gets origin `{type: "app", id: <configuration>}` for a package
+document, else `{type: "document", id: <lineage>}` (the rule action runs use),
+anchor `work:<verb>:<key>`, and the external item `{system, key, url, title}`
+from the row (only `http(s)` links). The brief is a fixed server template:
+verb label and title, item, link, the description quoted line by line (at most
+2000 chars), the declared fields on one line each value flattened, and the
+owner's text. Undeclared columns never reach it.
+
+A task verb submits a task in the normal queue (`source_type
+"deliverable_work"`, the agent, the verb's workflow, the document's project,
+`vars` `{brief, verb, key, text}`, in-app notifications). A conversation verb
+starts a board-controlled managed conversation (see "Work started from a
+document"), whose open link for the same row is returned the same way. Under a
+per-owner, origin and anchor lock
+(`pg_advisory_xact_lock` on PostgreSQL), a start while non-terminal work with
+the same owner, origin and anchor exists returns that item with
+`created: false` (200); a new start returns 201 `created: true`. The same
+`idempotency_key` returns the same work.
+
+### Finish hook
+
+Each result of work started from a row runs the list's `on_finish` action
+once (`cognis/core/work_finish_hooks.py`). A result is a terminal task status,
+a terminal turn of a board conversation (once the link settled it or a later
+turn was admitted; a turn that handed over to its automatic continuation is
+not one), or the conversation's close. The action is resolved from the
+document's current head by the verb in the anchor: it runs only when every
+list declaring that verb names the same `on_finish`. It runs as the document
+owner through the normal action admission (never joining another result's
+run), with idempotency key
+`finish:<work_id>:<task status>:<attempt> | <turn_id> | closed` and the inputs the action
+declares out of `{work_id, kind, key, verb, agent_id, state, result_summary,
+deliverable_id, finished_at, cost_usd}` (`state` is `done`, `failed` or `cancelled`;
+`result_summary` at most 4000 chars and the declared length; `cost_usd` is the
+estimate of `core/work_cost.py` when the action runs, omitted while any of the
+work's usage is unpriced or not valued yet, work-board-v2 §9). The action run's
+ID derives from that key, so every pass, trigger and replica finds or joins the
+same run. An action named as `on_finish` runs only this way (403
+`action_not_declared` otherwise).
+
+Each replica runs a pass for an owner after a local commit changes that owner's
+work, and `WorkFinishReconciler` (`cognis.core.invariants.work_finish`) runs a
+pass over all board work changed in the last 7 days at startup and every 10
+minutes. A result older than that window is not recorded. Known limits: a
+task result that a retry replaces before any pass saw it is not recorded;
+conversation results carry no `deliverable_id`, and lose their summary when
+the next turn starts before a pass; renaming the `on_finish` action records
+results within the window again under the new action.
+
+The same pass tells the person: a `done` or `failed` result (never a close) of work
+they started gets one inbox entry and its push, whether or not the list declares
+`on_finish`. Its ID derives from the result's key, so replicas and repeated passes
+announce it once (a retried task that ends again is announced again); a result older
+than a day, or recorded before it could be announced, is not. It says the verb and outcome, the item's title and the agent, never
+a summary or message, and opens the document on its last list of finished work
+(`item.run`), with the work in that list's `detail.param` when it has one. It
+replaces the in-app notification a task would send by itself. Work a workflow starts
+(`work_start`) stays silent; a conversation's results are announced from the person's
+first message to it on (`control_metadata.started_by` = `task:<id>`). Work the
+document's chat starts for the owner is announced like their own, besides reporting
+to that chat.
+
+A document without a `chat` declaration still gets
+its owner's controller chat for board conversations: the producer agent with
+the default profile and no actions.
 
 ## Tool
 

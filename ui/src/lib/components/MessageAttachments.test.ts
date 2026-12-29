@@ -129,6 +129,23 @@ describe('MessageAttachments', () => {
     expect(secondSrc).toBe(firstSrc);
   });
 
+  it('signs a stored image again instead of using the URL signed when the message was sent', async () => {
+    mocks.signedUrl.mockImplementation(async (id: string) => ({
+      artifact_id: id,
+      url: `https://cognis.test/content/${id}?exp=fresh`,
+      expires_at: null,
+    }));
+    const view = render(MessageAttachments, {
+      attachments: [{
+        artifact_id: 'att_old', kind: 'image', mime_type: 'image/jpeg', filename: 'kitten.jpeg', size_bytes: 42,
+        url: 'https://cognis.test/api/v1/artifacts/content/attachments/att_old/kitten.jpeg?exp=1&sig=expired',
+      }],
+    });
+
+    await vi.waitFor(() => expect(view.container.querySelector('img')?.getAttribute('src'))
+      .toBe('https://cognis.test/content/att_old?exp=fresh'));
+  });
+
   it('signs again for another account, also when the earlier signing was still pending', async () => {
     let minted = 0;
     let releasePending!: () => void;

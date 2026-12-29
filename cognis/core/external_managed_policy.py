@@ -5,8 +5,15 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
+from cognis.core.agent_profiles import (
+    agent_switch_eligible_profiles,
+    resolve_agent_profile,
+    resolve_conversation_agent_profile,
+)
+from cognis.core.initial_profile_selection import initial_profile_pending
+from cognis.models.agent import AgentDefinition
 from cognis.models.tool import ToolDefinition, stable_tool_id
-from cognis.providers.memory.policy import MemoryRuntimePolicy
+from cognis.providers.memory.policy import MemoryRuntimePolicy, resolve_memory_policy
 
 MEMORY_SEARCH_TOOLS = frozenset({"memory_search", "memory_find", "memory_ask"})
 MEMORY_MUTATION_TOOLS = frozenset(
@@ -121,6 +128,45 @@ def restrict_external_memory_policy(
     if external_managed_policy(context) is None:
         return policy
     return replace(policy, auto_recall=False, auto_remember=False)
+
+
+def resolve_conversation_memory_policy(
+    agent: AgentDefinition,
+    session: object,
+    conversation: object,
+) -> MemoryRuntimePolicy:
+    """Resolve the memory behavior of an interactive turn in this conversation."""
+
+    return restrict_external_memory_policy(
+        resolve_memory_policy(
+            agent, resolve_conversation_agent_profile(agent, session, conversation)
+        ),
+        getattr(conversation, "context", None),
+    )
+
+
+def conversation_auto_remembers(
+    agent: AgentDefinition,
+    session: object,
+    conversation: object,
+) -> bool:
+    """Return whether the next turn writes memory automatically under any profile it may use.
+
+    Startup profile selection runs after the user message is recorded, so while it
+    is pending every profile it can select must remember automatically too.
+    """
+
+    if not resolve_conversation_memory_policy(agent, session, conversation).auto_remember:
+        return False
+    context = getattr(conversation, "context", None)
+    if not initial_profile_pending(getattr(context, "platform_data", None)):
+        return True
+    return all(
+        restrict_external_memory_policy(
+            resolve_memory_policy(agent, resolve_agent_profile(agent, profile_id)), context
+        ).auto_remember
+        for profile_id, _ in agent_switch_eligible_profiles(agent)
+    )
 
 
 def external_tool_allowed(

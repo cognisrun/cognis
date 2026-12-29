@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import multiprocessing
 import queue
 from typing import Any
@@ -10,6 +11,59 @@ from typing import Any
 import httpx
 
 from cognis.models.tool import ToolResult
+
+
+class ExtractionProcessUnavailable(RuntimeError):
+    """The executor host could not start an extraction worker process.
+
+    This is a host resource failure (for example a full ``/dev/shm``, which every
+    multiprocessing queue needs for its semaphores), not a property of the page.
+    """
+
+    def __init__(self, exc: Exception) -> None:
+        code = getattr(exc, "errno", None)
+        self.errno_name = errno.errorcode.get(code, "") if isinstance(code, int) else ""
+        self.exception_type = type(exc).__name__
+        detail = getattr(exc, "strerror", None) or self.exception_type
+        self.reason = f"{self.errno_name}: {detail}" if self.errno_name else detail
+        super().__init__(f"web extraction process failed to start ({self.reason})")
+
+    def tool_result(self) -> ToolResult:
+        """Describe the host failure to the caller without page content."""
+        hint = (
+            " Shared memory (/dev/shm) on this executor is probably full."
+            if self.errno_name == "ENOSPC"
+            else ""
+        )
+        return ToolResult(
+            output=(
+                "Web extraction is unavailable on this executor: it could not start a "
+                f"worker process ({self.reason}).{hint} Retry on another executor or ask "
+                "the executor owner to free resources."
+            ),
+            is_error=True,
+            metadata={
+                "failure_category": "extraction_process_unavailable",
+                "exception_type": self.exception_type,
+                "errno": self.errno_name or None,
+                "browser_fallback_recommended": False,
+            },
+        )
+
+
+def start_worker(target: Any, args: tuple[Any, ...]) -> tuple[Any, Any]:
+    """Start a killable spawn worker and return its result queue and process."""
+    context = multiprocessing.get_context("spawn")
+    result_queue = None
+    try:
+        result_queue = context.Queue(maxsize=1)
+        process = context.Process(target=target, args=(result_queue, *args), daemon=True)
+        process.start()
+    except Exception as exc:
+        if result_queue is not None:
+            result_queue.close()
+        raise ExtractionProcessUnavailable(exc) from exc
+    return result_queue, process
 
 
 def _document_worker(
@@ -114,17 +168,7 @@ async def _run_process(
     *,
     timeout: float,
 ) -> dict[str, Any]:
-    context = multiprocessing.get_context("spawn")
-    result_queue = None
-    process = None
-    try:
-        result_queue = context.Queue(maxsize=1)
-        process = context.Process(target=target, args=(result_queue, *args), daemon=True)
-        process.start()
-    except Exception as exc:
-        if result_queue is not None:
-            result_queue.close()
-        raise RuntimeError(f"web extraction process failed to start: {type(exc).__name__}") from exc
+    result_queue, process = start_worker(target, args)
     try:
         status, payload = await asyncio.to_thread(result_queue.get, True, timeout)
     except queue.Empty as exc:

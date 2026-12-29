@@ -125,8 +125,10 @@ SYSTEM_MANAGEMENT_SKILLS = {
    current durable state before any further change.
 5. Web backend settings use exposed `web.*` registry keys. Store API keys through
    secure credential flows, never as settings values.
-   `web_get` filters web settings; `web_update` uses the same readiness validation,
+   `web_get` filters web settings; `web_update` uses the same validation,
    cancellation-safe persistence, and executor propagation as regular updates.
+   `web.search_backends` / `web.fetch_backends` are priority-ordered lists;
+   disabled or unconfigured backends in them are skipped, not rejected.
 6. `step_profiles_list/get` returns workflow profiles and their aggregate revision.
    Use `step_profiles_create/update/reset` with that exact revision. Profile
    configuration replaces its document. Resetting a custom profile deletes it
@@ -168,6 +170,34 @@ SYSTEM_MANAGEMENT_SKILLS = {
    Superseded/revoked operations fail closed. No Kubernetes provisioner is added.
 """,
     ),
+    "cognis-credential-manager": _skill(
+        "cognis-credential-manager",
+        "Cognis Credential Manager",
+        "Review, relabel, revoke and delete the user's stored credentials and secrets.",
+        "manage_credentials",
+        """
+# Procedure
+
+1. Read `credentials_list` and `secrets_list`. `used_by` names the saved places that
+   use a value, `similar_to` the ones that look like duplicates. Scripts, notes and
+   repositories are not searched, so ask the user about values that look unused.
+2. No operation shows or accepts a value. To add one or to replace it, call
+   `request_credential`; the user types the value. Use `store="secrets"` only for a
+   configuration that reads a secret by name. For everything else ask for a credential.
+3. Pick clear labels: the service and what the value is for. The site of a credential
+   (`domain`, `origin`) changes only together with its value.
+4. For duplicates find out which one is in use, move the uses of the other one, and
+   delete it only then.
+5. Revoke and delete need the `confirmation` from `credentials_get` or `secrets_get`.
+   When something uses the value, tell the user what will stop working and pass it only
+   after their consent. It stops matching when the uses or the value change; read again
+   then. Revoke keeps the record for a new value.
+6. A linked credential (`source` other than `builtin`) keeps its value in the user's
+   vault. Deleting it here removes only the link.
+7. Values marked `protected` are read-only: system values, sign-in tokens, executor
+   tokens and vault accounts. Do not work around that.
+""",
+    ),
     "cognis-mcp-manager": _skill(
         "cognis-mcp-manager",
         "Cognis MCP Manager",
@@ -178,15 +208,24 @@ SYSTEM_MANAGEMENT_SKILLS = {
 
 1. Inspect the exact `manage_mcp` action schemas. Read servers, executor status,
    assignments, tool metadata, and visibility before making changes.
-2. Use stored credentials and documented secret references. Never paste tokens,
-   passwords, headers, or executor registration tokens into tool arguments.
-   For an existing token, set `auth_config.type=credential_bearer`,
-   `credential_ref=$credential:<credential_id>.token`, and
+2. Use stored credentials. Never paste tokens, passwords, headers, or executor
+   registration tokens into tool arguments. An `env` value, a header and
+   `auth_config.client_secret_ref` can be `$credential:<credential_id>.<field>`,
+   for a credential kept in Cognis or linked to a vault item; an `env` value or a
+   header can have text in front, as in `Bearer $credential:<credential_id>.token`.
+   Do not add `$secret:` references. To create or change a server that names stored
+   values, or to assign it, you need access to all of them; name, description and
+   timeout are exempt. On `mcp_reference_not_granted` ask the owner to grant the
+   credential or to make the change; do not replace the reference.
+   To let one agent use a server with its own token, set
+   `auth_config.type=credential_bearer`,
+   `credential_ref=$credential:<credential_id>.<field>`, and
    `credential_agent_id=<current agent_id>`. Use discovered IDs and an HTTPS
    endpoint, not templating or a copy into user secrets. The owner agent must have
    the credential grant. Assign only private WebSocket executors of that owner.
    Each call checks current grants, credential status and client generation.
-   After rotation, reconfigure the executor before retrying a stale client.
+   A changed value reaches the running server by itself within about a minute.
+   Read `value_issues` of the runtime status when a server lacks a value.
    The executor must advertise `credential-bearer-v1` on its current connection;
    `mcp_credential_executor_upgrade_required` means upgrade/reconnect it, not
    substitute a raw header or broaden access.

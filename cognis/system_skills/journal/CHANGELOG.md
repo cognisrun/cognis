@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.4.4] - 2026-12-28
+
+### Added
+
+- Choose one of the agent's profiles for each agent who follows up, and for the weekly review. A cheaper profile can do the regular follow-up while the agent keeps its own setting everywhere else. Left empty, everything works as before.
+
+### Changed
+
+- Following up costs less per run: the agent gets only the tools it usually needs at once and finds every other tool by searching, instead of getting all of them each time.
+
+## [1.4.3] - 2026-12-27
+
+### Changed
+
+- New Store pictures that show the app as it looks now.
+
+## [1.4.2] - 2026-12-25
+
+### Fixed
+
+- Work your agent starts for a decision you made goes to your preferred channel (or where the item says to deliver it), not to the conversation the item was first written down in.
+
 ## [1.4.1] - 2026-12-17
 
 ### Fixed

@@ -60,7 +60,7 @@
 
   const backgroundWork = $derived($chatWork);
   const dockPins = $derived($userPreferences.display.dock_pins);
-  const kept = (conversationId: string): boolean => isChatKeptInDock(dockPins, conversationId);
+  const kept = (conversation: Conversation): boolean => isChatKeptInDock(dockPins, conversation);
   const proposedRows = $derived(recentConversations({ conversations: conversations ?? [], waiting: waitingConversations }));
   // Rows sort by last message: a read that changes the order moves them only when nobody is looking.
   const list = createStableList(() => proposedRows.map((row) => row.conversation_id));
@@ -75,12 +75,12 @@
   let scrolls = $state(false);
   const showCount = $derived($desktopLists && !error && (scrolls || hasMore));
 
-  // Swipe right opens the chat; swipe left (or a long press) offers what applies: keep the chat in the dock
+  // The row opens the chat; swipe left (or a long press) offers what applies: keep the chat in the dock
   // (or take it out) and mark it as read. One action runs at once; two open a sheet.
   let menuConversation = $state<Conversation | null>(null);
   function actionsFor(conversation: Conversation): RowMenuOption[] {
     return [
-      { id: 'dock', label: kept(conversation.conversation_id) ? 'Remove from Dock' : 'Keep in Dock' },
+      { id: 'dock', label: kept(conversation) ? 'Remove from Dock' : 'Keep in Dock' },
       ...(conversation.has_unread ? [{ id: 'read', label: 'Mark as read' }] : []),
     ];
   }
@@ -89,7 +89,7 @@
     const conversation = menuConversation;
     if (!conversation) return;
     if (id === 'dock') {
-      await setChatKeptInDock(conversation.conversation_id, !kept(conversation.conversation_id), conversation.title);
+      await setChatKeptInDock(conversation, !kept(conversation), conversation.title);
       return;
     }
     try {
@@ -135,9 +135,7 @@
             {@const state = conversationRowState(conversation, backgroundWork)}
             {@const actions = actionsFor(conversation)}
             <li data-testid={`dashboard-conversation-row-${conversation.conversation_id}`} animate:flip={flipOptions()}>
-              <SwipeRow right={{ label: 'Open conversation', tone: 'accent' }}
-                left={actions.length ? { label: actions.length === 1 ? actions[0].label : 'Conversation actions', tone: 'warning' } : null}
-                onright={() => onOpenConversation(conversation.conversation_id)}
+              <SwipeRow left={actions.length ? { label: actions.length === 1 ? actions[0].label : 'Conversation actions', tone: 'warning' } : null}
                 onleft={() => { menuConversation = conversation; }} onmenu={actions.length ? () => { menuConversation = conversation; } : undefined}>
               <Button variant="ghost" size="inline" class={`${HOME_ROW} w-full`} onclick={() => onOpenConversation(conversation.conversation_id)}>
                 <ActivityAvatar
@@ -157,7 +155,7 @@
                   </span>
                   <span class="block whitespace-nowrap text-xs text-muted">
                     {#if state.label}<span class={tone[state.tone]} data-testid={`dashboard-conversation-state-${conversation.conversation_id}`}>{state.label}</span> · {/if}
-                    {#if kept(conversation.conversation_id)}<span data-testid={`dashboard-conversation-pinned-${conversation.conversation_id}`}>Pinned</span> · {/if}
+                    {#if kept(conversation)}<span data-testid={`dashboard-conversation-pinned-${conversation.conversation_id}`}>Pinned</span> · {/if}
                     {#if conversation.project_name}{conversation.project_name} · {/if}
                     {formatActivityTime(conversation.last_message_at)}
                   </span>

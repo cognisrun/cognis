@@ -1,30 +1,49 @@
 # My Day
 
+My Day is one page for your whole day. In the morning your agent writes a short
+edition: the one decision to make, your agenda, what is on you and the news that
+matters to you. In the evening it looks back on what got done and suggests the
+first step for tomorrow. In between, your open Journal items stay up to date.
+
+You choose which agent writes it and what it may read: your calendar, mail,
+Journal and news. Everything is off until you turn it on. Tasks need a connected
+Journal, and finishing or snoozing them here needs your permission to edit it.
+
+## Setting it up
+
 Choose up to four DuckDB feeds readable by your writer. Enable calendar,
 email actions and news independently. Journal is a separate live connection.
 News reads RSS or Atom URLs and searches for configured public interests.
-Location (latitude, longitude) goes to Open-Meteo. CZK exchange rates come
-from the Czech National Bank; indices such as ^GSPC use Yahoo Finance when
-available. The editor ranks news by relevance and impact across publishers.
+The app prefers no country, topic or outlet of its own: what an edition
+covers comes from your topics, RSS feeds, exclusions, story limit, language
+and time zone. Domestic news without a named place means the place of your
+time zone. The editor shares the stories between your topics and does not
+lean on one publisher. RSS stories count even when a search finds nothing.
+Location (latitude, longitude) goes to Open-Meteo. Exchange rates take
+any pair of currency codes, such as `EUR/USD` or `AUD/NZD`: rates to CZK come
+from the Czech National Bank, all others from Frankfurter (reference rates of
+central banks, no key). Indices such as ^GSPC use Yahoo Finance when available.
+The run's evidence names a pair or index that has no quote.
+The editor ranks news by relevance and impact across publishers.
 Only selected articles are fetched for images. Search suggestions must match
 the publisher's headline, and each picture comes from the same article.
 With calendar or mail enabled,
 the writer can also read upcoming events or recent email actions through
 the `googleworkspace` connection. The morning run stops without publishing
-if it finds no usable evidence. For an existing setup, review and apply
-the updated workflow yourself before running it.
+if it finds no usable evidence. Rows of a `morning_sections` table for that
+day are enough to publish.
 Choose your writer, language and time zone before enabling either schedule.
 The morning time defaults to 07:30 and the evening time to 19:00.
-Both schedules are off by default. There are no scheduled moments.
+Both schedules are off by default.
 
 My Day follows the day in your time zone, from sunrise and sunset computed
-for your location (07:00 and 19:00 without one). **Přehled** leads with the
+for your location (07:00 and 19:00 without one). **Overview** leads with the
 morning edition until about 11:00, then with what comes next, from two hours
 before sunset with what is still left today and the first things tomorrow,
 and after the evening edition or sunset with the evening recap. From 23:00
 it shows tomorrow quietly. The header colour and a small sun or moon follow
 the same phases. Earlier days show a neutral archive, later days a plan.
-Every tab still shows everything.
+The other tabs hold the news, tasks and agenda in full.
 
 The evening writer reads today's Journal items, your calendar for today and
 tomorrow and today's mail when they are enabled, plus the evening rows of your
@@ -51,7 +70,7 @@ Browse earlier dates with the date picker. Past task lists use current due
 and completion timestamps; changing them can change what you see for a past
 date. Disconnecting a source does not erase previously written editions.
 
-Each feed needs a `morning` table with text columns `kind` (calendar, mail
+A feed can have a `morning` table with text columns `kind` (calendar, mail
 or news), `title`, `published_at` (ISO timestamp with offset, event start
 for calendar), `consequence`, `outlet`, `url`, `topic`, `image_ref`,
 `image_url` (the article URL associated with the image) and `alt`.
@@ -59,7 +78,7 @@ Use null for absent fields. If a selected story has no matching image,
 the morning workflow requests the article's first media reference via
 `web_fetch` and saves a copy under `cognis__my_day__news`. This sends the
 article URL to the web tool. No external image URL is loaded by the viewer.
-A feed without a `morning` table adds nothing to the morning edition.
+A feed without a `morning` table adds no stories, events or mail.
 
 Feeds can also add sections of their own: a `morning_sections` table for the
 morning edition and an `evening` table for the evening edition, both with

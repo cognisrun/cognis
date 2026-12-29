@@ -197,7 +197,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 1920, height: 108
       expect(chat.height).toBe(doc.height);
       await expect(page.locator('[data-testid^="dashboard-conversation-inspector-"]')).toHaveCount(0);
       await expect(page.getByTestId('document-sidebar')).toHaveCount(0);
-      await expect(page.getByTestId('workspace-window-inspector-conversation:conv_focus')).toHaveAttribute('aria-expanded', 'false');
+      await expect(page.getByTestId('workspace-window-chat-controls-conversation:conv_focus').getByTestId('chat-header-info')).toHaveAttribute('aria-expanded', 'false');
       await expect(page.getByTestId('workspace-window-inspector-deliverable:dlv_focus')).toHaveAttribute('aria-expanded', 'false');
       await expect(page.locator('aside.rich-toc button[aria-label="Close table of contents"]')).toHaveCount(0);
       await expect(page.getByRole('button', { name: 'Open table of contents' })).toHaveAttribute('aria-expanded', 'false');
@@ -226,7 +226,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 1920, height: 108
       await page.getByTestId('workspace-window-drag-conversation:conv_focus').click({ position: { x: 40, y: 12 } });
       const before = await settled(page, () => box(page, 'workspace-window-conversation:conv_focus'));
       const column = (await columns(page)).chat.width;
-      await page.getByTestId('workspace-window-inspector-conversation:conv_focus').click();
+      await page.getByTestId('workspace-window-chat-controls-conversation:conv_focus').getByTestId('chat-header-info').click();
       const inspector = page.locator('[data-testid$="-desktop"][data-testid^="dashboard-conversation-inspector-"]');
       await expect(inspector).toBeVisible();
       const inspectorBox = await settled(page, async () => (await inspector.boundingBox())!);
@@ -243,11 +243,11 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 1920, height: 108
         }
       }
       // Hiding it gives the width back.
-      await page.getByTestId('workspace-window-inspector-conversation:conv_focus').click();
+      await page.getByTestId('workspace-window-chat-controls-conversation:conv_focus').getByTestId('chat-header-info').click();
       await page.waitForTimeout(200);
       expect(await settled(page, () => box(page, 'workspace-window-conversation:conv_focus'))).toEqual(before);
       // Shown again, moved, then hidden: the window gives back the width it grew by where it now is.
-      await page.getByTestId('workspace-window-inspector-conversation:conv_focus').click();
+      await page.getByTestId('workspace-window-chat-controls-conversation:conv_focus').getByTestId('chat-header-info').click();
       const grown = await settled(page, () => box(page, 'workspace-window-conversation:conv_focus'));
       expect(grown.width).toBeCloseTo(before.width + inspectorBox.width, 0);
       const handle = await box(page, 'workspace-window-drag-conversation:conv_focus');
@@ -258,7 +258,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 1920, height: 108
       await page.mouse.up();
       const moved = await settled(page, () => box(page, 'workspace-window-conversation:conv_focus'));
       expect(moved.x).not.toBe(grown.x);
-      await page.getByTestId('workspace-window-inspector-conversation:conv_focus').click();
+      await page.getByTestId('workspace-window-chat-controls-conversation:conv_focus').getByTestId('chat-header-info').click();
       await page.waitForTimeout(200);
       expect(await settled(page, () => box(page, 'workspace-window-conversation:conv_focus')))
         .toEqual({ ...moved, width: before.width });
@@ -292,7 +292,7 @@ test.describe('at 1100', () => {
     await page.getByTestId('workspace-window-drag-conversation:conv_focus').click({ position: { x: 40, y: 12 } });
     const before = await settled(page, () => box(page, 'workspace-window-conversation:conv_focus'));
     const column = (await columns(page)).chat.width;
-    await page.getByTestId('workspace-window-inspector-conversation:conv_focus').click();
+    await page.getByTestId('workspace-window-chat-controls-conversation:conv_focus').getByTestId('chat-header-info').click();
     await expect(page.locator('[data-testid^="dashboard-conversation-inspector-"]').first()).toBeVisible();
     await page.waitForTimeout(300);
     expect(await settled(page, () => box(page, 'workspace-window-conversation:conv_focus'))).toEqual(before);
@@ -342,7 +342,7 @@ test.describe('reload', () => {
     const key = 'conversation:conv_focus';
     await page.getByTestId(`workspace-window-drag-${key}`).click({ position: { x: 40, y: 12 } });
     const before = await settled(page, () => box(page, `workspace-window-${key}`));
-    await page.getByTestId(`workspace-window-inspector-${key}`).click();
+    await page.getByTestId(`workspace-window-chat-controls-${key}`).getByTestId('chat-header-info').click();
     const inspector = page.locator(
       `[data-testid="workspace-window-${key}"] [data-testid$="-desktop"][data-testid^="dashboard-conversation-inspector-"]`,
     );
@@ -357,7 +357,7 @@ test.describe('reload', () => {
     expect(await settled(page, () => box(page, `workspace-window-${key}`))).toEqual(open);
     // The other chat of the edge stack is on top again after the reload.
     await page.getByTestId(`workspace-window-drag-${key}`).click({ position: { x: 40, y: 12 } });
-    await page.getByTestId(`workspace-window-inspector-${key}`).click();
+    await page.getByTestId(`workspace-window-chat-controls-${key}`).getByTestId('chat-header-info').click();
     await expect(inspector).toHaveCount(0);
     expect((await settled(page, () => box(page, `workspace-window-${key}`))).width).toBe(before.width);
   });
@@ -479,4 +479,56 @@ test.describe('documents', () => {
       expect(text.width).toBeLessThan(full + 1.5);
     });
   }
+});
+
+// Window headers are plain glyph buttons with 44 px hit areas; rare actions live in the "…" menu, and find joins
+// them when the window is narrow. Set FOCUSED_WINDOWS_SHOTS=<dir> to write the captures.
+for (const [viewport, scheme] of [[{ width: 1366, height: 1024 }, 'dark'], [{ width: 1440, height: 900 }, 'light']] as const) {
+  test.describe(`window header at ${viewport.width}`, () => {
+    test.use({ viewport, colorScheme: scheme });
+
+    test('a chat window shows search, details, more, minimise and close in one 44 px row', async ({ page }) => {
+      await openFocused(page);
+      const key = 'conversation:conv_focus';
+      await settled(page, () => box(page, `workspace-window-${key}`));
+      // The document window overlaps the chat's trailing edge in the stack: bring the chat to the front.
+      await page.evaluate((windowKey) => {
+        (window as unknown as { __manager: { raise(k: string): void } }).__manager.raise(windowKey);
+      }, key);
+      const header = page.getByTestId(`workspace-window-drag-${key}`);
+      const buttons = header.getByRole('button');
+      expect(await buttons.evaluateAll((nodes) => nodes.map((node) => node.getAttribute('aria-label'))))
+        .toEqual(['Search conversation', 'Toggle session details', 'More conversation options', 'Minimize', 'Close']);
+      for (const button of await buttons.all()) {
+        const rect = (await button.boundingBox())!;
+        expect(rect.width, (await button.getAttribute('aria-label')) ?? '').toBeGreaterThanOrEqual(44);
+        expect(rect.height).toBeGreaterThanOrEqual(44);
+      }
+      expect((await header.boundingBox())!.height).toBeLessThanOrEqual(48);
+      if (SHOTS) await page.screenshot({ path: `${SHOTS}/window-header-${viewport.width}-${scheme}.png` });
+      await header.getByRole('button', { name: 'More conversation options' }).click();
+      await expect(page.getByRole('menuitem')).toHaveText(['Show comments', 'Keep in Dock', 'Open full page', 'Center / default', 'Left 50%', 'Right 50%', 'Maximize', 'Restore']);
+      await page.keyboard.press('Escape');
+      // Escape closes the menu, not the window it belongs to.
+      await expect(page.getByRole('menu')).toHaveCount(0);
+      await expect(page.getByTestId(`workspace-window-${key}`)).toBeVisible();
+    });
+  });
+}
+
+test.describe('window header, narrow window', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  test('a 420 px chat window folds search into the more menu', async ({ page }) => {
+    await openFocused(page);
+    const key = 'conversation:conv_focus';
+    const before = await settled(page, () => box(page, `workspace-window-${key}`));
+    await resizeWindow(page, key, 420, before.height);
+    await settled(page, () => box(page, `workspace-window-${key}`));
+    const header = page.getByTestId(`workspace-window-drag-${key}`);
+    await expect.poll(() => header.getByRole('button').evaluateAll((nodes) => nodes.map((node) => node.getAttribute('aria-label'))))
+      .toEqual(['Toggle session details', 'More conversation options', 'Minimize', 'Close']);
+    await header.getByRole('button', { name: 'More conversation options' }).click();
+    await expect(page.getByRole('menuitem', { name: 'Search conversation' })).toBeVisible();
+  });
 });

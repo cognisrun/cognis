@@ -19,6 +19,7 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
   import ImageLightbox from '$lib/components/ImageLightbox.svelte';
   import { api, asApiError } from '$lib/api/client';
   import { INSTANCE_MANAGEMENT_TOOLS } from '$lib/instance-management';
+  import { secretUsableByAgent } from '$lib/stored-values';
   import { thinkingEffortLabel } from '$lib/thinking';
   import {
     buildSystemPromptPreview,
@@ -143,6 +144,11 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
   let skillDetailId = $state<string | null>(null);
   let avatarPending = $state(false);
   const editableFieldSet = $derived(new Set(editableFields));
+  // An agent that lists a secret without a value cannot start; one that does can drop it here.
+  const assignableSecrets = $derived(
+    secrets.filter((secret: SecretMetadata) =>
+      secretUsableByAgent(secrets, secret.name, form.agentId) || form.allowedSecrets.includes(secret.name))
+  );
   const selectedSkillDetail = $derived(skills.find((skill: Skill) => skill.skill_id === skillDetailId) ?? null);
   const selectedMemoryBackend = $derived(
     memoryBackends.find((backend: MemoryBackendDescriptor) => backend.id === form.memoryBackend) ?? null
@@ -955,6 +961,7 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
               </select>
               <span class="block text-xs text-muted">
                 {form.guardrailsBackend === 'none' ? 'Ordinary tool-call evaluation and proactive guardrails are disabled. Mandatory checks and the event store remain active.' : 'Evaluates tool calls before execution.'}
+                Turn guardrails on for agents that deal with the outside world or handle untrusted input; a coding agent with its own executor can usually run without them.
               </span>
             </label>
             {#if form.guardrailsBackend === 'intaris'}
@@ -1271,11 +1278,11 @@ import Loader2 from 'lucide-svelte/icons/loader-2';
           </div>
         {/if}
 
-        {#if secrets.length > 0}
+        {#if assignableSecrets.length > 0}
           <div class="mt-4">
             <p class="mb-2 text-sm font-medium text-foreground">Allowed secrets</p>
             <div class="grid gap-2 md:grid-cols-2">
-              {#each secrets as secret}
+              {#each assignableSecrets as secret}
                 <label class="flex items-center gap-2 text-sm text-foreground">
                   <input checked={form.allowedSecrets.includes(secret.name)} class="h-4 w-4 rounded border-control-border bg-canvas" type="checkbox" onchange={() => toggleSecret(secret.name)} disabled={readonly} />
                   {secret.name}<span class="text-xs text-muted">({secret.scope})</span>

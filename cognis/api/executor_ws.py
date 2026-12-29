@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -13,6 +13,8 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from cognis.api.executor_runtime import (
     cancel_executor_mcp_retries,
+    check_mcp_values_soon,
+    normalize_mcp_revisions,
     persist_executor_call_snapshot,
     persist_executor_resource_snapshot,
     reconcile_executor,
@@ -23,14 +25,32 @@ from cognis.core.executor_connection_ownership import ExecutorConnectionOwnershi
 from cognis.core.executor_policy import is_executor_type_allowed, load_executor_policy
 from cognis.core.executor_token_locks import executor_token_lock
 from cognis.core.mcp_credentials import (
+    BEARER_VALUE_FIELD,
+    binding_needs_fingerprint,
     executor_supports_mcp_credentials,
-    mcp_credential_failure_status,
+    mcp_credential_issue,
     mcp_credential_revision,
     resolve_mcp_credential,
 )
 from cognis.core.mcp_oauth import MCPOAuthError, oauth_required_mcp_status
+from cognis.core.mcp_values import (
+    MCP_REVISIONS_KEY,
+    ExecutorMCPRuntime,
+    MCPRevision,
+    MCPValueIssue,
+    resolve_mcp_server_values,
+    server_revision,
+    value_failure_status,
+    value_failure_warning,
+    values_fingerprint,
+)
+from cognis.core.value_references import ResolvedValue, ValueReferenceResolver
 from cognis.logging import get_logger
-from cognis.models.credential import CredentialAccessError
+from cognis.models.credential import (
+    CredentialAccessError,
+    CredentialResolution,
+    SourceConfirmation,
+)
 from cognis.models.executor_calls import normalize_executor_call_snapshot
 from cognis.models.executor_resources import (
     ExecutorResourceSnapshot,
@@ -40,14 +60,17 @@ from cognis.models.program import PROGRAM_ENVIRONMENTS_PROTOCOL, PROGRAM_FULL_RE
 from cognis.models.runtime_capabilities import normalize_runtime_capability_report
 from cognis.models.tool import (
     BACKGROUND_SHELL_STOP_PROTOCOL,
+    CREDENTIAL_MASKING_PROTOCOL,
     MCP_CREDENTIAL_BINDING_PROTOCOL,
     MCP_SERVER_IDS_KEY,
+    MCP_SERVER_REPLACE_PROTOCOL,
     ExecutorCapabilities,
     MCPAuthConfig,
     MCPServerConfig,
     effective_mcp_auth_config,
 )
 from cognis.ownership import is_shared_owner_email
+from cognis.providers.credentials.external import BUILTIN_SOURCE
 from cognis.providers.executor.websocket import WebSocketExecutorProvider
 from cognis.providers.llm.stt_segments import STT_SEGMENTS_PROTOCOL
 from cognis.store.queries import (
@@ -305,6 +328,12 @@ async def handle_executor_websocket(
         conn.capabilities.background_shell_stop = (
             params.get("background_shell_stop_protocol") == BACKGROUND_SHELL_STOP_PROTOCOL
         )
+        conn.capabilities.mcp_server_replace = (
+            params.get("mcp_server_replace_protocol") == MCP_SERVER_REPLACE_PROTOCOL
+        )
+        conn.capabilities.credential_masking = (
+            params.get("credential_masking_protocol") == CREDENTIAL_MASKING_PROTOCOL
+        )
         conn.capabilities.stt_segments_v1 = params.get("stt_protocol") == STT_SEGMENTS_PROTOCOL
         conn.register_call_snapshot_callback(_call_snapshot_received)
         conn.start_receiver()
@@ -417,6 +446,8 @@ async def handle_executor_websocket(
                         executor_id,
                         configured_server_id,
                     )
+        # A value may have changed while the executor was away.
+        check_mcp_values_soon(ws.app, executor_id=executor_id)
 
     # Start any channel accounts assigned to this executor
     channel_manager = getattr(ws.app.state, "channel_manager", None)
@@ -502,7 +533,15 @@ async def _resolve_executor_mcp_payload(
     providers: Any,
     *,
     server_ids_override: list[str] | None = None,
-) -> tuple[list[MCPServerConfig], dict[str, str], dict[str, Any]]:
+    resolver: ValueReferenceResolver | None = None,
+    confirm: bool = False,
+) -> ExecutorMCPRuntime:
+    """Resolve the MCP servers assigned to an executor, with their values.
+
+    A server whose values cannot be resolved is left out with a status that says why; none of
+    its values are sent. ``confirm`` is for the resolver when the caller has none of its own.
+    """
+
     configured_server_ids = (row.config or {}).get(MCP_SERVER_IDS_KEY, [])
     if not isinstance(configured_server_ids, list):
         configured_server_ids = []
@@ -518,13 +557,20 @@ async def _resolve_executor_mcp_payload(
             server_id for server_id in server_ids_override if str(server_id) in configured
         ]
     if not isinstance(server_ids, list) or not server_ids:
-        return [], {}, {}
+        return ExecutorMCPRuntime()
 
-    servers: list[MCPServerConfig] = []
+    runtime = ExecutorMCPRuntime(owner_email=str(row.owner_email or ""))
+    if resolver is None:
+        resolver = ValueReferenceResolver(
+            secrets=getattr(providers, "secrets", None),
+            credentials=getattr(providers, "credentials", None),
+            confirm=confirm,
+        )
+    servers = runtime.servers
     skipped_statuses: list[dict[str, Any]] = []
     warnings: list[str] = []
-    credential_revisions: dict[str, dict[str, str | int]] = {}
-    secret_names: set[str] = set()
+    credential_revisions: dict[str, MCPRevision] = {}
+    mcp_rows: list[tuple[Any, Any]] = []
     async with providers._session_factory() as session:
         tool_timeout_raw = await get_setting_value(session, "mcp.tool_timeout_seconds", 300)
         connect_timeout_raw = await get_setting_value(session, "mcp.connect_timeout_seconds", 15)
@@ -537,211 +583,311 @@ async def _resolve_executor_mcp_payload(
                 owner_email=row.owner_email,
                 include_shared=True,
             )
-            if mcp_row is None or mcp_row.status != "active":
-                continue
-            invalid_reason = invalid_mcp_config_reason(
-                transport=mcp_row.transport,
-                command=mcp_row.command,
-                url=mcp_row.url,
-                env=mcp_row.env,
-                headers=mcp_row.headers,
-                auth_config=mcp_row.auth_config,
+            if mcp_row is not None and mcp_row.status == "active":
+                mcp_rows.append((server_id, mcp_row))
+
+    # The session is closed: a vault or an authorization server can wait on the network.
+    for server_id, mcp_row in mcp_rows:
+        invalid_reason = invalid_mcp_config_reason(
+            transport=mcp_row.transport,
+            command=mcp_row.command,
+            url=mcp_row.url,
+            env=mcp_row.env,
+            headers=mcp_row.headers,
+            auth_config=mcp_row.auth_config,
+        )
+        if invalid_reason is not None:
+            _logger.warning(
+                "Skipping invalid MCP server config",
+                extra={"extra_data": {"server_id": server_id, "reason": invalid_reason}},
             )
-            if invalid_reason is not None:
-                _logger.warning(
-                    "Skipping invalid MCP server config",
-                    extra={"extra_data": {"server_id": server_id, "reason": invalid_reason}},
+            continue
+        state = await resolve_server_value_state(row, mcp_row, providers, resolver)
+        headers = state.headers
+        auth_config = state.auth_config
+        base_revision = state.token_revision
+        if state.issues:
+            runtime.issues[str(server_id)] = list(state.issues)
+            skipped_statuses.append(value_failure_status(mcp_row, state.issues))
+            warnings.append(value_failure_warning(mcp_row, state.issues))
+            _logger.warning(
+                "Skipping MCP server without its values",
+                extra={
+                    "extra_data": {
+                        "server_id": server_id,
+                        "codes": sorted({issue.code for issue in state.issues}),
+                    }
+                },
+            )
+            continue
+        oauth_service = getattr(providers, "mcp_oauth_service", None) or getattr(
+            providers, "_mcp_oauth_service", None
+        )
+        if auth_config.type == "oauth2" and (oauth_service is None or not row.owner_email):
+            warning = (
+                f"MCP server {mcp_row.name} requires OAuth authorization, "
+                "but no OAuth context is available."
+            )
+            warnings.append(warning)
+            skipped_statuses.append(
+                oauth_required_mcp_status(
+                    server_id=server_id,
+                    server_name=mcp_row.name,
+                    reason="oauth_context_unavailable",
                 )
-                continue
-            headers = mcp_row.headers or {}
-            auth_config = effective_mcp_auth_config(mcp_row.auth_config, headers)
-            if auth_config.type == "credential_bearer":
-                try:
-                    websocket_provider = getattr(
-                        getattr(providers, "executor", None), "websocket", None
-                    )
-                    connection = (
-                        websocket_provider.get_connection(getattr(row, "executor_id", None))
-                        if websocket_provider is not None
-                        else None
-                    )
-                    if not executor_supports_mcp_credentials(
-                        getattr(connection, "capabilities", None)
-                    ):
-                        raise CredentialAccessError(
-                            "mcp_credential_executor_upgrade_required",
-                            "Executor must support credential bearer binding enforcement.",
-                        )
-                    MCPServerConfig(
-                        name=mcp_row.name,
-                        transport=mcp_row.transport,
-                        url=mcp_row.url,
-                        headers=headers,
-                        auth_config=auth_config,
-                    )
-                    if mcp_row.owner_email != row.owner_email:
-                        raise CredentialAccessError("mcp_credential_denied", "Owner mismatch.")
-                    resolved = await resolve_mcp_credential(
-                        session_factory=providers._session_factory,
-                        credentials=getattr(providers, "credentials", None),
-                        owner_email=row.owner_email,
-                        auth=auth_config,
-                    )
-                except (CredentialAccessError, ValueError) as exc:
-                    skipped_statuses.append(
-                        mcp_credential_failure_status(
-                            mcp_row,
-                            exc.code
-                            if isinstance(exc, CredentialAccessError)
-                            else "mcp_credential_invalid_config",
-                        )
-                    )
-                    continue
-                headers = {**headers, "Authorization": f"Bearer {resolved.value}"}
-                credential_revisions[str(server_id)] = mcp_credential_revision(mcp_row, resolved)
-                auth_config = MCPAuthConfig(type="static_headers")
-            oauth_service = getattr(providers, "mcp_oauth_service", None) or getattr(
-                providers, "_mcp_oauth_service", None
             )
-            if auth_config.type == "oauth2" and (oauth_service is None or not row.owner_email):
+            _logger.warning(
+                "Skipping OAuth MCP server without OAuth context",
+                extra={
+                    "extra_data": {
+                        "server_id": server_id,
+                        "server_name": mcp_row.name,
+                        "has_oauth_service": oauth_service is not None,
+                        "has_owner_email": bool(row.owner_email),
+                    }
+                },
+            )
+            continue
+        if auth_config.type == "oauth2" and oauth_service is not None and row.owner_email:
+            try:
+                result = await oauth_service.inject_authorization_header(
+                    user_email=row.owner_email,
+                    server=mcp_row,
+                    headers={k: v for k, v in headers.items() if k.lower() != "authorization"},
+                    authorization_challenge=_runtime_authorization_challenge(
+                        row,
+                        str(server_id),
+                    ),
+                    # Reconciliation must not replace an OAuth flow the user is completing.
+                    start_authorization_if_required=False,
+                )
+            except MCPOAuthError as exc:
                 warning = (
                     f"MCP server {mcp_row.name} requires OAuth authorization, "
-                    "but no OAuth context is available."
+                    "but authorization metadata could not be resolved."
                 )
                 warnings.append(warning)
                 skipped_statuses.append(
                     oauth_required_mcp_status(
                         server_id=server_id,
                         server_name=mcp_row.name,
-                        reason="oauth_context_unavailable",
+                        reason=str(exc)[:240],
                     )
                 )
                 _logger.warning(
-                    "Skipping OAuth MCP server without OAuth context",
+                    "Skipping OAuth MCP server with unresolved authorization metadata",
                     extra={
                         "extra_data": {
                             "server_id": server_id,
                             "server_name": mcp_row.name,
-                            "has_oauth_service": oauth_service is not None,
-                            "has_owner_email": bool(row.owner_email),
+                            "reason": str(exc)[:240],
                         }
                     },
                 )
                 continue
-            if auth_config.type == "oauth2" and oauth_service is not None and row.owner_email:
-                try:
-                    result = await oauth_service.inject_authorization_header(
-                        user_email=row.owner_email,
-                        server=mcp_row,
-                        headers={k: v for k, v in headers.items() if k.lower() != "authorization"},
-                        authorization_challenge=_runtime_authorization_challenge(
-                            row,
-                            str(server_id),
-                        ),
-                        # Reconciliation must not replace an OAuth flow the user is completing.
-                        start_authorization_if_required=False,
-                    )
-                except MCPOAuthError as exc:
-                    warning = (
-                        f"MCP server {mcp_row.name} requires OAuth authorization, "
-                        "but authorization metadata could not be resolved."
-                    )
-                    warnings.append(warning)
-                    skipped_statuses.append(
-                        oauth_required_mcp_status(
-                            server_id=server_id,
-                            server_name=mcp_row.name,
-                            reason=str(exc)[:240],
-                        )
-                    )
-                    _logger.warning(
-                        "Skipping OAuth MCP server with unresolved authorization metadata",
-                        extra={
-                            "extra_data": {
-                                "server_id": server_id,
-                                "server_name": mcp_row.name,
-                                "reason": str(exc)[:240],
-                            }
-                        },
-                    )
-                    continue
-                if result.authorization_required:
-                    warning = (
-                        f"MCP server {mcp_row.name} requires OAuth authorization before "
-                        "tools can be discovered."
-                    )
-                    warnings.append(warning)
-                    skipped_statuses.append(
-                        oauth_required_mcp_status(
-                            server_id=server_id,
-                            server_name=mcp_row.name,
-                            reason=result.reason,
-                            transaction_id=result.transaction_id,
-                            authorization_url=result.authorization_url,
-                            flow=result.flow,
-                            verification_uri=result.verification_uri,
-                            verification_uri_complete=result.verification_uri_complete,
-                            user_code=result.user_code,
-                            callback_mode=result.callback_mode,
-                            oauth_executor_id=result.oauth_executor_id,
-                            oauth_executor_name=result.oauth_executor_name,
-                            redirect_uri=result.redirect_uri,
-                            instructions=result.instructions,
-                            scopes=result.scopes,
-                            resource=result.resource,
-                        )
-                    )
-                    _logger.warning(
-                        "OAuth MCP server requires authorization",
-                        extra={
-                            "extra_data": {
-                                "server_id": server_id,
-                                "reason": result.reason,
-                                "transaction_id": result.transaction_id,
-                            }
-                        },
-                    )
-                    continue
-                headers = result.headers
-                auth_config = MCPAuthConfig(type="static_headers")
-                if result.token_id and result.token_version is not None:
-                    credential_revisions[str(server_id)] = {
-                        "token_id": result.token_id,
-                        "token_version": result.token_version,
-                    }
-            servers.append(
-                MCPServerConfig(
-                    name=mcp_row.name,
-                    transport=mcp_row.transport,
-                    command=mcp_row.command,
-                    url=mcp_row.url,
-                    args=mcp_row.args or [],
-                    env=mcp_row.env or {},
-                    headers=headers,
-                    auth_config=auth_config,
-                    timeout_seconds=max(int(mcp_row.timeout_seconds or 0), tool_timeout),
-                    connect_timeout_seconds=connect_timeout,
-                    server_id=mcp_row.server_id,
+            if result.authorization_required:
+                warning = (
+                    f"MCP server {mcp_row.name} requires OAuth authorization before "
+                    "tools can be discovered."
                 )
+                warnings.append(warning)
+                skipped_statuses.append(
+                    oauth_required_mcp_status(
+                        server_id=server_id,
+                        server_name=mcp_row.name,
+                        reason=result.reason,
+                        transaction_id=result.transaction_id,
+                        authorization_url=result.authorization_url,
+                        flow=result.flow,
+                        verification_uri=result.verification_uri,
+                        verification_uri_complete=result.verification_uri_complete,
+                        user_code=result.user_code,
+                        callback_mode=result.callback_mode,
+                        oauth_executor_id=result.oauth_executor_id,
+                        oauth_executor_name=result.oauth_executor_name,
+                        redirect_uri=result.redirect_uri,
+                        instructions=result.instructions,
+                        scopes=result.scopes,
+                        resource=result.resource,
+                    )
+                )
+                _logger.warning(
+                    "OAuth MCP server requires authorization",
+                    extra={
+                        "extra_data": {
+                            "server_id": server_id,
+                            "reason": result.reason,
+                            "transaction_id": result.transaction_id,
+                        }
+                    },
+                )
+                continue
+            headers = result.headers
+            auth_config = MCPAuthConfig(type="static_headers")
+            if result.token_id and result.token_version is not None:
+                base_revision = {
+                    "token_id": result.token_id,
+                    "token_version": result.token_version,
+                }
+        servers.append(
+            MCPServerConfig(
+                name=mcp_row.name,
+                transport=mcp_row.transport,
+                command=mcp_row.command,
+                url=mcp_row.url,
+                args=mcp_row.args or [],
+                env=state.env,
+                headers=headers,
+                auth_config=auth_config,
+                timeout_seconds=max(int(mcp_row.timeout_seconds or 0), tool_timeout),
+                connect_timeout_seconds=connect_timeout,
+                server_id=mcp_row.server_id,
+                called_by_controller=state.auth_config.type == "oauth2",
             )
-            for value in [*(mcp_row.env or {}).values(), *(mcp_row.headers or {}).values()]:
-                if isinstance(value, str) and value.startswith("$secret:"):
-                    secret_names.add(value[len("$secret:") :])
+        )
+        runtime.secrets.update(state.secrets)
+        revision = server_revision(base_revision, state.fingerprint)
+        if revision is not None:
+            credential_revisions[str(server_id)] = revision
+        if state.delivered:
+            runtime.uses[str(server_id)] = list(state.delivered)
 
-    secrets: dict[str, str] = {}
-    for name in secret_names:
-        try:
-            secrets[name] = await providers.secrets.get_secret(name, row.owner_email)
-        except Exception:
-            continue
-    metadata: dict[str, Any] = {}
+    metadata = runtime.metadata
     if skipped_statuses:
         metadata["mcp_servers"] = skipped_statuses
     if warnings:
         metadata["warnings"] = warnings
     if credential_revisions:
-        metadata["mcp_credential_revisions"] = credential_revisions
-    return servers, secrets, metadata
+        metadata[MCP_REVISIONS_KEY] = credential_revisions
+    return runtime
+
+
+@dataclass(frozen=True)
+class ServerValueState:
+    """The values of one MCP server as they are now, or why some of them are missing."""
+
+    env: dict[str, str]
+    headers: dict[str, str] = field(repr=False)
+    secrets: dict[str, str] = field(repr=False)
+    auth_config: MCPAuthConfig
+    issues: tuple[MCPValueIssue, ...]
+    delivered: tuple[ResolvedValue, ...] = field(repr=False)
+    # The bearer binding without the fingerprint; an OAuth token is added by the caller.
+    token_revision: MCPRevision | None
+    fingerprint: str | None
+
+    @property
+    def transient(self) -> bool:
+        """Whether every issue can pass by itself, so a running process keeps its values."""
+
+        return bool(self.issues) and all(issue.transient for issue in self.issues)
+
+
+async def resolve_server_value_state(
+    row: Any, mcp_row: Any, providers: Any, resolver: ValueReferenceResolver
+) -> ServerValueState:
+    """Read the stored values of ``mcp_row`` for the executor ``row``.
+
+    Used to build a configuration and to check whether a value changed, so both always agree.
+    Reading is not reported to a vault; see ``ExecutorMCPRuntime.record_uses``.
+    """
+
+    credentials = getattr(providers, "credentials", None)
+    values = await resolve_mcp_server_values(
+        mcp_row, executor_owner_email=str(row.owner_email or ""), resolver=resolver
+    )
+    issues = list(values.issues)
+    delivered = list(values.references)
+    headers = values.headers
+    auth_config = effective_mcp_auth_config(mcp_row.auth_config, mcp_row.headers)
+    token_revision: MCPRevision | None = None
+    fingerprinted = bool(delivered)
+    if auth_config.type == "credential_bearer":
+        try:
+            resolved = await _resolve_bearer(
+                row, mcp_row, providers, auth_config, confirm=resolver.confirmation
+            )
+        except CredentialAccessError as exc:
+            issues.append(mcp_credential_issue(exc))
+        else:
+            headers = {**headers, "Authorization": f"Bearer {resolved.value}"}
+            token_revision = mcp_credential_revision(mcp_row, resolved)
+            auth_config = MCPAuthConfig(type="static_headers")
+            fingerprinted = binding_needs_fingerprint(
+                mcp_row, resolved.linked_source or BUILTIN_SOURCE
+            )
+            delivered.append(
+                (BEARER_VALUE_FIELD, ResolvedValue(text=str(resolved.value), resolution=resolved))
+            )
+    return ServerValueState(
+        env=values.env,
+        headers=headers,
+        secrets={} if issues else values.secrets,
+        auth_config=auth_config,
+        issues=tuple(issues),
+        delivered=() if issues else tuple(value for _, value in delivered),
+        token_revision=token_revision,
+        fingerprint=(
+            values_fingerprint(
+                credentials,
+                str(mcp_row.server_id),
+                [(name, value.text) for name, value in delivered],
+            )
+            if fingerprinted and not issues
+            else None
+        ),
+    )
+
+
+async def _resolve_bearer(
+    row: Any,
+    mcp_row: Any,
+    providers: Any,
+    auth_config: MCPAuthConfig,
+    *,
+    confirm: SourceConfirmation | None,
+) -> CredentialResolution:
+    websocket_provider = getattr(getattr(providers, "executor", None), "websocket", None)
+    connection = (
+        websocket_provider.get_connection(getattr(row, "executor_id", None))
+        if websocket_provider is not None
+        else None
+    )
+    if not executor_supports_mcp_credentials(getattr(connection, "capabilities", None)):
+        raise CredentialAccessError(
+            "mcp_credential_executor_upgrade_required",
+            "Executor must support credential bearer binding enforcement.",
+        )
+    _require_valid_binding(mcp_row, auth_config)
+    if mcp_row.owner_email != row.owner_email:
+        raise CredentialAccessError("mcp_credential_denied", "Owner mismatch.")
+    return await resolve_mcp_credential(
+        session_factory=providers._session_factory,
+        credentials=getattr(providers, "credentials", None),
+        owner_email=row.owner_email,
+        auth=auth_config,
+        confirm=confirm,
+    )
+
+
+def _require_valid_binding(mcp_row: Any, auth_config: MCPAuthConfig) -> None:
+    """Refuse a stored bearer binding whose transport, URL or headers are not allowed."""
+
+    valid = True
+    try:
+        MCPServerConfig(
+            name=mcp_row.name,
+            transport=mcp_row.transport,
+            url=mcp_row.url,
+            headers=mcp_row.headers or {},
+            auth_config=auth_config,
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise CredentialAccessError(
+            "mcp_credential_invalid_config", "MCP credential binding is not valid."
+        )
 
 
 async def _validate_executor_authentication(
@@ -916,14 +1062,7 @@ def _ready_runtime_metadata(
             )
             metadata["resource_snapshot_received_at"] = received_at.isoformat()
     if isinstance(mcp_credential_revisions, dict):
-        metadata["mcp_credential_revisions"] = {
-            str(server_id): {
-                "token_id": str(revision.get("token_id") or ""),
-                "token_version": int(revision.get("token_version") or 0),
-            }
-            for server_id, revision in mcp_credential_revisions.items()
-            if isinstance(server_id, str) and isinstance(revision, dict)
-        }
+        metadata[MCP_REVISIONS_KEY] = normalize_mcp_revisions(mcp_credential_revisions)
     if observed_capabilities is not None:
         capability_report = normalize_runtime_capability_report(observed_capabilities)
         if capability_report is None:

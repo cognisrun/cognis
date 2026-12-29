@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
-import { isInternalToolCall, prepareTimelineRows } from './tool-groups';
+import { isInternalToolCall, keepUnchangedRows, prepareTimelineRows } from './tool-groups';
 import { DEFAULT_USER_PREFERENCES } from '$lib/user-preferences';
-import type { ActivitySegmentRow } from './tool-groups';
+import type { ActivitySegmentRow, TimelineRow } from './tool-groups';
 import type { MessageTimelineItem, ThinkingTimelineItem, TimelineItem, ToolCallTimelineItem } from './types';
 
 function sourceRef(seq: number) {
@@ -119,6 +119,26 @@ const SEPARATE_ASSISTANT_MESSAGES_PREFERENCES = {
   }
 };
 
+describe('keepUnchangedRows', () => {
+  const key = (row: TimelineRow) => (row.kind === 'item' ? row.item.id : row.id);
+
+  it('keeps the rows a streamed frame did not change and replaces the one it did', () => {
+    const question = message('message:q', { role: 'user', content: 'Why?' });
+    const reads = [tool('tool:a', 'read'), tool('tool:b', 'grep')];
+    const first = keepUnchangedRows(new Map(), prepareTimelineRows(
+      [question, ...reads, message('message:live', { content: 'Because', partial: true })], DEFAULT_USER_PREFERENCES), key);
+    // The next frame is a fresh grouping of equal items, with the live message grown.
+    const second = keepUnchangedRows(first.byKey, prepareTimelineRows(
+      [{ ...question }, ...reads.map((item) => ({ ...item })), message('message:live', { content: 'Because it', partial: true })],
+      DEFAULT_USER_PREFERENCES), key);
+
+    expect(second.rows.map(key)).toEqual(first.rows.map(key));
+    const changed = second.rows.filter((row, index) => row !== first.rows[index]);
+    expect(changed.map(key)).toHaveLength(1);
+    expect(JSON.stringify(changed[0])).toContain('Because it');
+  });
+});
+
 describe('prepareTimelineRows', () => {
   it('nests contiguous linked tool calls under the python execution without changing call ids', () => {
     const parent = tool('tool:program', 'python_execute', {
@@ -154,7 +174,7 @@ describe('prepareTimelineRows', () => {
     expect(rowShape(live)).toEqual(rowShape(terminal));
     expect(live.map(row => row.kind === 'tool_group' ? row.summary.kind : row.kind))
       .toEqual(['command', 'code', 'command']);
-    expect(live[1]).toMatchObject({ defaultExpanded: true });
+    expect(live[1]).toMatchObject({ defaultExpanded: false });
     expect(terminal[1]).toMatchObject({ defaultExpanded: false });
   });
 

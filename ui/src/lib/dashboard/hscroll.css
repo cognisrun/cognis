@@ -29,3 +29,43 @@
 [data-hscroll='both'] {
   mask-image: linear-gradient(to right, transparent, black 1.5rem, black calc(100% - 1.5rem), transparent);
 }
+
+/*
+ * Edge hints (`HScrollFrame.svelte`): a faint chevron on the side of the fade that still has content beyond it.
+ * Overlays only: no width, padding or margin, so the framed row never moves.
+ */
+.hscroll-frame {
+  position: relative;
+  min-width: 0;
+}
+.hscroll-hint {
+  position: absolute;
+  top: 50%;
+  display: grid;
+  width: 14px;
+  height: 32px;
+  transform: translateY(-50%);
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: rgb(var(--color-secondary));
+  opacity: 0;
+  pointer-events: none;
+}
+.hscroll-hint--start {
+  left: 0;
+}
+.hscroll-hint--end {
+  right: 0;
+}
+.hscroll-frame:has(> [data-hscroll='start'], > [data-hscroll='both']) > .hscroll-hint--start,
+.hscroll-frame:has(> [data-hscroll='end'], > [data-hscroll='both']) > .hscroll-hint--end {
+  opacity: 0.4;
+  pointer-events: auto;
+}
+@media (pointer: coarse) {
+  .hscroll-frame > .hscroll-hint {
+    pointer-events: none;
+  }
+}

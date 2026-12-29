@@ -125,7 +125,7 @@ describe('transactional profile authority', () => {
   });
 
   for (const abortThrows of [false, true]) {
-    it(`settles a suspended transaction without abort events and permits recovery: abortThrows=${abortThrows}`, async () => {
+    it(`holds the account through a stalled transaction without abort events and recovers: abortThrows=${abortThrows}`, async () => {
       const f = fixture(), a = f.create();
       await a.initialize();
       await a.verified('one@coordination.invalid');
@@ -142,25 +142,26 @@ describe('transactional profile authority', () => {
       let outcome = 'pending';
       const pending = lease.validate().then(
         () => { outcome = 'fulfilled'; },
-        error => {
-          expect(error).toBeInstanceOf(CoordinationUnavailableError);
-          outcome = 'rejected';
-        },
+        () => { outcome = 'rejected'; },
       );
       try {
         await vi.waitFor(() => expect(abort).toHaveBeenCalled(), { timeout: 4_000 });
-        expect(outcome).toBe('rejected');
-        await pending;
-        expect(lease.signal.aborted).toBe(true);
-        expect(a.owner).toBeNull();
-        // Late storage callbacks cannot revive timed-out authority or invoke the
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        // The verified account stays shown; its lease holds until the account is confirmed again.
+        expect(outcome).toBe('pending');
+        expect(lease.signal.aborted).toBe(false);
+        expect(a.provisional).toBe(true);
+        // Late storage callbacks cannot confirm the account or invoke the
         // stale transition (which would attempt to abort again on missing data).
         request.onsuccess?.call(request, new Event('success'));
         tx.oncomplete?.call(tx, new Event('complete'));
         expect(abort).toHaveBeenCalledOnce();
-        expect(a.owner).toBeNull();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(outcome).toBe('pending');
         await a.initialize();
         await a.verified('one@coordination.invalid');
+        await pending;
+        expect(outcome).toBe('fulfilled');
         await a.capture().validate();
       } finally {
         transaction.mockRestore();
@@ -169,31 +170,83 @@ describe('transactional profile authority', () => {
     }, 6_000);
   }
 
-  it('renews a lease lost with storage only for the same account, server and login', async () => {
+  it('holds an account lease while storage is lost and releases it for the same account only', async () => {
     const f = fixture(), a = f.create(), b = f.create();
     await a.initialize(); await a.verified('one@coordination.invalid');
+    const invalidated = vi.fn(), suspended = vi.fn();
+    a.onInvalidated(invalidated); a.onSuspended(suspended);
     const pending = a.capture();
     const lost = vi.spyOn(f.indexedDB, 'open').mockImplementation(() => {
       throw new DOMException('Connection to Indexed Database server lost.', 'UnknownError');
     });
-    await expect(pending.validate()).rejects.toThrow(CoordinationUnavailableError);
-    // Fail closed until the account is verified again.
-    expect(pending.signal.aborted).toBe(true);
-    expect(() => a.renew(pending)).toThrow(StaleDocumentError);
+    let passed = false;
+    const held = pending.validate().then(() => { passed = true; });
+    await vi.waitFor(() => expect(suspended).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Nothing shown is torn down, and nothing is sent until the account is verified again.
+    expect(passed).toBe(false);
+    expect(pending.signal.aborted).toBe(false);
+    expect(invalidated).not.toHaveBeenCalled();
     lost.mockRestore();
     await a.initialize(); await a.verified('one@coordination.invalid');
-    const renewed = a.renew(pending);
-    await renewed.validate();
-    expect(renewed.owner).toBe(pending.owner);
-    expect(renewed.epoch).toBe(pending.epoch);
+    await held;
+    expect(a.renew(pending)).toBe(pending);
 
-    // Another login in a sibling document is a different identity: the old work stays cancelled.
+    // Storage lost again, then it comes back with another login: the held work ends.
+    const second = a.capture();
+    const lostAgain = vi.spyOn(f.indexedDB, 'open').mockImplementation(() => {
+      throw new DOMException('Connection to Indexed Database server lost.', 'UnknownError');
+    });
+    const ended = second.validate();
+    await vi.waitFor(() => expect(suspended).toHaveBeenCalledTimes(2));
+    lostAgain.mockRestore();
     await b.beginLogin(); await b.verified('two@coordination.invalid');
     await a.initialize();
-    expect(() => a.renew(pending)).toThrow(StaleDocumentError);
-    await a.verified('two@coordination.invalid');
+    await expect(ended).rejects.toThrow(StaleDocumentError);
+    expect(invalidated).toHaveBeenCalledWith('changed');
     expect(() => a.renew(pending)).toThrow(StaleDocumentError);
     a.dispose(); b.dispose();
+  });
+
+  it('ends work holding a lock when storage is lost, so verifying the account again can take that lock', async () => {
+    const f = fixture(), a = f.create();
+    await a.initialize(); await a.verified('one@coordination.invalid');
+    const lost = vi.fn();
+    a.onSuspended(lost);
+    let entered!: () => void;
+    const inside = new Promise<void>((resolve) => { entered = resolve; });
+    let drop!: () => void;
+    const dropped = new Promise<void>((resolve) => { drop = resolve; });
+    const refresh = a.run('session', a.capture(), async () => {
+      entered();
+      await dropped;
+      return 'refreshed';
+    });
+    await inside;
+    const open = vi.spyOn(f.indexedDB, 'open').mockImplementation(() => { throw new Error('lost'); });
+    drop();
+    await expect(refresh).rejects.toThrow(CoordinationUnavailableError);
+    expect(lost).toHaveBeenCalled();
+    open.mockRestore();
+    // The account check runs under the same lock and confirms the account.
+    await a.run('session', a.capture(false), async () => {
+      await a.initialize(); await a.verified('one@coordination.invalid');
+    });
+    await a.capture().validate();
+    a.dispose();
+  });
+
+  it('ends leases when storage is lost before any account was verified', async () => {
+    const f = fixture(), a = f.create();
+    await a.initialize();
+    const invalidated = vi.fn();
+    a.onInvalidated(invalidated);
+    const lease = a.capture(false);
+    vi.spyOn(f.indexedDB, 'open').mockImplementation(() => { throw new Error('lost'); });
+    await expect(lease.validate()).rejects.toThrow(CoordinationUnavailableError);
+    expect(lease.signal.aborted).toBe(true);
+    expect(invalidated).toHaveBeenCalledWith('unavailable');
+    a.dispose();
   });
 
   it('validates authority after acquiring a lock, with no nested metadata lock', async () => {

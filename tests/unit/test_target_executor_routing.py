@@ -12,12 +12,16 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+# Recovery imports this on first use. A controller has it loaded; here the import
+# would use up the short recovery deadlines below.
+import cognis.providers.executor.websocket  # noqa: F401
 from cognis.core.executor_pool import (
     ExecutorAvailability,
     ExecutorPool,
     ResolvedExecutorTarget,
 )
 from cognis.providers.executor.delivery import AmbiguousToolOutcome
+from cognis.providers.llm.errors import LLMStreamProviderError
 
 
 def _target(executor_id: str, *, usable: bool = True) -> ResolvedExecutorTarget:
@@ -142,14 +146,17 @@ def _ctx(pool: ExecutorPool, *, active_executor_id: str | None = None) -> Any:
     ctx.same_turn_tool_call_ledger = SameTurnToolCallLedger()
     ctx.cancel_event = None
     ctx.execution_fence = None
+    ctx.executor_policy_lock = asyncio.Lock()
+    ctx.executor_policy_extra_paths = frozenset()
+    ctx.executor_policy_session_key = None
     return ctx
 
 
-def _toolcall(name: str, arguments: dict[str, Any]) -> Any:
+def _toolcall(name: str, arguments: dict[str, Any], *, call_id: str = "call-1") -> Any:
     """Build a minimal ToolCall-like object."""
     from cognis.models.tool import ToolCall
 
-    return ToolCall(call_id="call-1", name=name, arguments=arguments)
+    return ToolCall(call_id=call_id, name=name, arguments=arguments)
 
 
 @pytest.mark.asyncio
@@ -436,6 +443,75 @@ async def test_target_executor_refreshes_policy_with_target_paths_before_evaluat
 
 
 @pytest.mark.asyncio
+async def test_parallel_calls_to_one_target_executor_share_one_policy_refresh(
+    loop_with_pool,
+) -> None:
+    """Parallel calls must not race policy writes, which Intaris rejects with 409."""
+
+    from cognis.models.tool import ToolResult
+
+    pool = ExecutorPool(primary=[_target("exec-active"), _target("exec-other")])
+    ctx = _ctx(pool, active_executor_id="exec-active")
+    ws_provider = MagicMock()
+    ws_provider.get_ready_connection = MagicMock(return_value=MagicMock(name="other"))
+    ws_provider.get_handle_metadata = MagicMock(
+        return_value={"environment": {"home": "/Users/alice", "cwd": "/Users/alice/src"}}
+    )
+    loop_with_pool.providers.executor.websocket = ws_provider
+    in_flight = 0
+    applied: list[list[str] | None] = []
+
+    async def _refresh(_session: Any, **kwargs: Any) -> None:
+        nonlocal in_flight
+        if in_flight:
+            # Intaris compiles the policy against the revision it read; a second
+            # concurrent write to the same session fails with stale_policy_revision.
+            raise RuntimeError("Intaris 409: stale_policy_revision")
+        in_flight += 1
+        await asyncio.sleep(0.01)
+        in_flight -= 1
+        applied.append(kwargs["additional_allowed_paths"])
+
+    loop_with_pool.session_manager.refresh_intaris_session_policy = AsyncMock(side_effect=_refresh)
+    loop_with_pool._get_tool_registry = lambda c: c.tool_registry
+    loop_with_pool._tool_runtime_metadata = lambda c: {}
+    loop_with_pool._get_executor = lambda c: c.executor_connection
+    loop_with_pool.tool_router.execute = AsyncMock(
+        return_value=ToolResult(output="ok", is_error=False)
+    )
+
+    results = await asyncio.gather(
+        *(
+            loop_with_pool._execute_regular_tool(
+                ctx,
+                _toolcall(
+                    "web_fetch",
+                    {"url": f"https://example.com/{index}", "target_executor": "exec-other"},
+                    call_id=f"call-{index}",
+                ),
+            )
+            for index in range(3)
+        )
+    )
+
+    assert [result.output for result in results] == ["ok", "ok", "ok"]
+    assert applied == [["/Users/alice", "/Users/alice/src"]]
+
+    # Compaction rotates the session mid-turn; its fresh policy lacks the paths.
+    ctx.session = MagicMock(intaris_session_id="rotated")
+    await loop_with_pool._execute_regular_tool(
+        ctx,
+        _toolcall(
+            "web_fetch",
+            {"url": "https://example.com/after", "target_executor": "exec-other"},
+            call_id="call-after-rotation",
+        ),
+    )
+
+    assert applied == [["/Users/alice", "/Users/alice/src"]] * 2
+
+
+@pytest.mark.asyncio
 async def test_target_executor_rejected_on_non_executor_tool(loop_with_pool) -> None:
     """Defensive: target_executor on a builtin/memory tool returns a factual error."""
     from cognis.models.tool import NativeToolDefinition as ToolDefinition
@@ -678,6 +754,225 @@ async def test_read_only_tool_retries_after_same_executor_reconnect(loop_with_po
     assert 899.0 < ws_provider.wait_for_connection.await_args.kwargs["timeout"] <= 900.0
 
 
+_ALICE = "alice@example.com"
+_BOB = "bob@example.com"
+
+
+def _bobs_turn_on_alices_agent(ctx: Any, grant: dict[str, Any]) -> None:
+    """Bob uses alice's agent; ``grant`` holds the current scope the refresh observes.
+
+    ``grant["executor"]`` is how the refreshed scope sees the active executor:
+    ``usable``, ``unauthorized`` (still assigned, no longer allowed) or
+    ``missing`` (no longer in the pool).
+    """
+    from cognis.models.agent import AgentDefinition, AgentPermissions
+    from cognis.models.tool import NativeToolDefinition as ToolDefinition
+    from cognis.models.tool import ToolSource
+    from cognis.tools.registry import RegisteredTool
+
+    ctx.session.user_email = _BOB
+    ctx.agent = AgentDefinition(
+        agent_id="shared",
+        owner_email=_ALICE,
+        name="Shared",
+        permissions=AgentPermissions(allowed_credentials=["site-token"]),
+    )
+    ctx.runtime_info = {"executor_owner_email": grant["owner"]}
+    ctx.tool_registry.register(
+        RegisteredTool(
+            definition=ToolDefinition(
+                name="vault_use",
+                description="Use a token on an executor-hosted MCP server",
+                parameters={"type": "object", "properties": {"value_ref": {"type": "string"}}},
+                source=ToolSource(type="local_mcp", server_name="vault", raw_tool_name="use"),
+            )
+        )
+    )
+
+    async def refresh(current: ExecutorPool) -> ExecutorPool:
+        state = grant["executor"]
+        return ExecutorPool(
+            primary=[]
+            if state == "missing"
+            else [
+                replace(
+                    target,
+                    state=ExecutorAvailability.USABLE
+                    if state == "usable"
+                    else ExecutorAvailability.UNAUTHORIZED,
+                )
+                for target in current.primary
+            ],
+            executor_owner_email=grant["owner"],
+        )
+
+    ctx.refresh_executor_pool = refresh
+
+
+def _owner_stamping_metadata(loop_with_pool: Any) -> None:
+    from cognis.core.credential_grants import turn_credential_owner_email
+
+    loop_with_pool._tool_runtime_metadata = lambda c: {
+        "credential_owner_email": turn_credential_owner_email(
+            c.runtime_info, acting_user_email=_BOB, agent_owner_email=_ALICE
+        )
+    }
+
+
+def _vault_call() -> Any:
+    return _toolcall("vault_use", {"value_ref": "$credential:site-token.token"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("executor_after_switch", ["unauthorized", "missing"])
+async def test_credential_call_is_not_sent_to_an_executor_the_refreshed_scope_disallows(
+    loop_with_pool, executor_after_switch: str
+) -> None:
+    pool = ExecutorPool(primary=[_target("exec-alice")])
+    ctx = _ctx(pool, active_executor_id="exec-alice")
+    # The turn started on alice's executor; before this call she switched bob's
+    # grant to grantee_executor. Her executor is still connected.
+    grant = {"owner": _BOB, "executor": executor_after_switch}
+    _bobs_turn_on_alices_agent(ctx, grant)
+    ctx.runtime_info = {"executor_owner_email": _ALICE}
+    loop_with_pool._get_tool_registry = lambda c: c.tool_registry
+    loop_with_pool._get_executor = lambda c: c.executor_connection
+    _owner_stamping_metadata(loop_with_pool)
+
+    result = await loop_with_pool._execute_regular_tool(ctx, _vault_call())
+
+    # The router, which resolves the value, was never called.
+    loop_with_pool.tool_router.execute.assert_not_awaited()
+    assert result.is_error is True
+    assert result.metadata["code"] == "credential_executor_not_allowed"
+    assert result.metadata["execution_state"] == "not_dispatched"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("executor_after_switch", ["usable", "unauthorized", "missing"])
+async def test_reconnect_redispatch_takes_its_credential_owner_from_a_fresh_refresh(
+    loop_with_pool, executor_after_switch: str
+) -> None:
+    from cognis.models.tool import ToolResult
+
+    pool = ExecutorPool(primary=[_target("exec-active")])
+    ctx = _ctx(pool, active_executor_id="exec-active")
+    grant = {"owner": _ALICE, "executor": "usable"}
+    _bobs_turn_on_alices_agent(ctx, grant)
+    fresh_conn = MagicMock(name="fresh_connection")
+    ws_provider = MagicMock()
+    ws_provider.get_ready_connection = MagicMock(return_value=None)
+    ws_provider.wait_for_connection = AsyncMock(return_value=fresh_conn)
+    loop_with_pool.providers.executor.websocket = ws_provider
+    loop_with_pool._get_tool_registry = lambda c: c.tool_registry
+    loop_with_pool._get_executor = lambda c: c.executor_connection
+    _owner_stamping_metadata(loop_with_pool)
+    dispatched_owners: list[str | None] = []
+
+    async def execute(call: Any, *_args: Any, **_kwargs: Any) -> ToolResult:
+        dispatched_owners.append(call.runtime_metadata.get("credential_owner_email"))
+        if len(dispatched_owners) == 1:
+            # While the call was interrupted, alice switched bob's grant to
+            # grantee_executor.
+            grant.update(owner=_BOB, executor=executor_after_switch)
+            return ToolResult(
+                output="disconnected",
+                is_error=True,
+                metadata={
+                    "code": "executor_disconnected",
+                    "delivery_state": "not_sent",
+                    "executor_id": "exec-active",
+                    "retryable": True,
+                    "same_executor_only": True,
+                },
+            )
+        return ToolResult(output="ok")
+
+    loop_with_pool.tool_router.execute = AsyncMock(side_effect=execute)
+
+    result = await loop_with_pool._execute_regular_tool(ctx, _vault_call())
+
+    if executor_after_switch == "usable":
+        assert dispatched_owners == [_ALICE, _BOB]
+        assert result.is_error is False
+    else:
+        # Bob's credential never goes to an executor his new scope does not allow.
+        assert dispatched_owners == [_ALICE]
+        assert result.is_error is True
+        assert result.metadata["auto_retry_skipped_reason"] == "credential_executor_not_allowed"
+
+
+@pytest.mark.asyncio
+async def test_task_dispatch_records_the_credential_owner_of_a_fresh_refresh(
+    loop_with_pool,
+) -> None:
+    from cognis.core.task_execution import TaskExecutionFence
+    from cognis.models.tool import ToolResult
+
+    pool = ExecutorPool(primary=[_target("exec-active")])
+    ctx = _ctx(pool, active_executor_id="exec-active")
+    # The turn started under alice's executor; the grant is grantee_executor now.
+    grant = {"owner": _BOB, "executor": "usable"}
+    _bobs_turn_on_alices_agent(ctx, grant)
+    ctx.runtime_info = {"executor_owner_email": _ALICE}
+    ctx.execution_fence = MagicMock(spec=TaskExecutionFence)
+    loop_with_pool._get_tool_registry = lambda c: c.tool_registry
+    loop_with_pool._get_executor = lambda c: c.executor_connection
+    _owner_stamping_metadata(loop_with_pool)
+
+    async def execute(call: Any, *_args: Any, **kwargs: Any) -> ToolResult:
+        await kwargs["before_executor_send"]("exec-active", "instance-a")
+        return ToolResult(output="ok")
+
+    loop_with_pool.tool_router.execute = AsyncMock(side_effect=execute)
+
+    await loop_with_pool._execute_regular_tool(ctx, _vault_call())
+
+    dispatched = loop_with_pool.tool_router.execute.await_args.args[0]
+    assert dispatched.runtime_metadata["credential_owner_email"] == _BOB
+    bind = ctx.execution_fence.bind_tool_dispatch.await_args
+    assert bind.kwargs["dispatch_state"] == "dispatching"
+    assert bind.kwargs["credential_owner_email"] == _BOB
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call", "credential_call"),
+    [
+        # Plain text that only looks like a ref, on a controller tool.
+        (("artifact_search", {"query": "$credential:site-token.token"}), False),
+        # Not a field the router resolves.
+        (("vault_use", {"note": "$credential:site-token.token"}), False),
+        (("vault_use", {"value_ref": "$credential:site-token.token"}), True),
+    ],
+)
+async def test_only_calls_the_router_resolves_need_a_credential_owner(
+    loop_with_pool, call: tuple[str, dict[str, Any]], credential_call: bool
+) -> None:
+    from cognis.models.tool import ToolResult
+
+    # A controller-only runtime of a shared agent: no executor owner resolved.
+    ctx = _ctx(ExecutorPool())
+    _bobs_turn_on_alices_agent(ctx, {"owner": None, "executor": "missing"})
+    ctx.runtime_info = {}
+    refresh = AsyncMock(return_value=ExecutorPool())
+    ctx.refresh_executor_pool = refresh
+    loop_with_pool._get_tool_registry = lambda c: c.tool_registry
+    loop_with_pool._get_executor = lambda c: c.executor_connection
+    _owner_stamping_metadata(loop_with_pool)
+    loop_with_pool.tool_router.execute = AsyncMock(return_value=ToolResult(output="found"))
+
+    result = await loop_with_pool._execute_regular_tool(ctx, _toolcall(*call))
+
+    if credential_call:
+        refresh.assert_awaited()
+        loop_with_pool.tool_router.execute.assert_not_awaited()
+        assert result.metadata["code"] == "credential_owner_unavailable"
+    else:
+        loop_with_pool.tool_router.execute.assert_awaited_once()
+        assert result.is_error is False
+
+
 @pytest.mark.asyncio
 async def test_mutating_tool_is_not_automatically_retried_after_reconnect(
     loop_with_pool,
@@ -756,6 +1051,8 @@ class _ReconnectedConnection:
         ({}, 0.51, False),
         ({}, 0.01, False),
         ({}, -1.0, False),
+        ({}, LLMStreamProviderError("provider unavailable"), False),
+        ({}, ValueError("Classification provider unavailable"), False),
     ],
 )
 async def test_bash_unknown_outcome_uses_explicit_or_command_only_retry_decision(
@@ -793,6 +1090,8 @@ async def test_bash_unknown_outcome_uses_explicit_or_command_only_retry_decision
         loop_with_pool.providers.llm.classify.side_effect = AssertionError(
             "An explicit retry decision must not invoke inference"
         )
+    elif isinstance(safe_probability, Exception):
+        loop_with_pool.providers.llm.classify.side_effect = safe_probability
     else:
         loop_with_pool.providers.llm.classify.return_value = {
             "model": "routes/classifier",
@@ -828,6 +1127,8 @@ async def test_bash_unknown_outcome_uses_explicit_or_command_only_retry_decision
     else:
         assert result.is_error is True
         assert result.metadata["uncertain"] is True
+        assert json.loads(result.output)["status"] == "outcome_unknown"
+        assert dispatched == ["call-1"]
     if safe_probability is not None:
         request = loop_with_pool.providers.llm.classify.await_args.args[0]
         assert request.state == "git status --short"
@@ -862,8 +1163,17 @@ def _prepare_reconcile_loop(loop_with_pool, ctx, *, stale_instance: str) -> Any:
     loop_with_pool._get_executor = lambda c: c.executor_connection
 
     # Recovered results must cross the normal post-execution/trust boundary.
-    async def _finalize(*, result, tool_call, registered_tool, session, agent, turn_id=None):
-        del tool_call, registered_tool, session, agent, turn_id
+    async def _finalize(
+        *,
+        result,
+        tool_call,
+        registered_tool,
+        session,
+        agent,
+        turn_id=None,
+        masked_at_source=False,
+    ):
+        del tool_call, registered_tool, session, agent, turn_id, masked_at_source
         return result
 
     loop_with_pool.tool_router.finalize_recovered_executor_result = AsyncMock(side_effect=_finalize)
@@ -940,6 +1250,354 @@ async def test_reconnect_recovers_real_bash_outcome_instead_of_ambiguity(
     # The recovered output went through the normal sanitization pipeline.
     loop_with_pool.tool_router.finalize_recovered_executor_result.assert_awaited_once()
     clear_recovery.assert_awaited_once()
+
+
+class _ExecutorProcess:
+    """An executor process answering the controller's receipt lookups itself."""
+
+    def __init__(self, runner: Any) -> None:
+        self._runner = runner
+        self.executor_instance_id = runner.executor_instance_id
+        self.capabilities = SimpleNamespace(durable_tool_receipts=True)
+        self.messages: list[str] = []
+
+    async def send(self, message: str) -> None:
+        self.messages.append(message)
+
+    async def fetch_tool_result(
+        self, call_id: str, *, timeout: float = 30.0, scope: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        del timeout
+        await self._runner._handle_tool_result_fetch(
+            self, "fetch", {"call_id": call_id, "scope": scope}
+        )
+        return json.loads(self.messages[-1])["result"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replaced_by", ["next_process", "same_process"])
+async def test_executor_that_set_aside_a_damaged_journal_never_proves_a_call_did_not_run(
+    loop_with_pool, monkeypatch: pytest.MonkeyPatch, tmp_path, replaced_by: str
+) -> None:
+    import sqlite3
+
+    from cognis.core.executor_recovery import ExecutorRecoveryWindow
+    from cognis.executor.call_journal import CallJournal
+    from cognis.executor.runner import ExecutorRunner
+    from cognis.models.tool import ExecutorConfig
+
+    path = tmp_path / "dead_letters.sqlite3"
+    scope = {"session_id": "session-1", "turn_id": "turn-1"}
+
+    def call(call_id: str) -> dict[str, Any]:
+        return {
+            "call_id": call_id,
+            "tool_name": "bash",
+            "arguments": {"command": "make deploy"},
+            "runtime_metadata": scope,
+        }
+
+    def damage() -> None:
+        db = sqlite3.connect(path, isolation_level=None)
+        db.execute("PRAGMA writable_schema=ON")
+        db.execute("UPDATE sqlite_master SET sql='CREATE TABLE calls (' WHERE name='calls'")
+        version = db.execute("PRAGMA schema_version").fetchone()[0]
+        db.execute(f"PRAGMA schema_version={version + 1}")
+        db.close()
+
+    journal = CallJournal(path)
+    runner = ExecutorRunner(
+        ExecutorConfig(executor_id="exec-active", controller_token="token"),
+        call_journal=journal,
+    )
+    # The journal recorded call-1 as accepted by `accepting`; then it was damaged
+    # and replaced, so the journal in place no longer knows the call.
+    if replaced_by == "next_process":
+        accepting = "instance-a"
+        assert await CallJournal(path).accept(call("call-1"), accepting)
+        damage()
+        await journal.start()
+    else:
+        accepting = runner.executor_instance_id
+        await journal.start()
+        assert await journal.accept(call("call-1"), accepting)
+        damage()
+        with pytest.raises(sqlite3.DatabaseError):
+            await journal.accept(call("call-2"), accepting)
+    assert journal.status().set_aside_reason is not None
+    process = _ExecutorProcess(runner)
+
+    pool = ExecutorPool(primary=[_target("exec-active")])
+    ctx = _ctx(pool, active_executor_id="exec-active")
+    _prepare_reconcile_loop(loop_with_pool, ctx, stale_instance=accepting)
+    ws_provider = MagicMock()
+    ws_provider.get_ready_connection = MagicMock(return_value=process)
+    ws_provider.wait_for_connection = AsyncMock(return_value=process)
+    loop_with_pool.providers.executor.websocket = ws_provider
+    vars(loop_with_pool.providers)["_session_factory"] = object()
+    now = datetime.now(UTC)
+    monkeypatch.setattr(
+        "cognis.core.executor_recovery.begin_executor_recovery",
+        AsyncMock(
+            return_value=ExecutorRecoveryWindow(
+                executor_id="exec-active",
+                unavailable_since=now,
+                deadline=now + timedelta(seconds=900),
+                database_remaining_seconds=900,
+            )
+        ),
+    )
+    monkeypatch.setattr("cognis.core.executor_recovery.clear_executor_recovery", AsyncMock())
+
+    outcome = await loop_with_pool._reconcile_accepted_tool_call(
+        ctx,
+        tc=_toolcall("bash", {"command": "make deploy"}),
+        registered=ctx.tool_registry.get("bash"),
+        executor_id="exec-active",
+        failed_connection=ctx.executor_connection,
+        original_result=_accepted_unknown_result(accepting),
+        deadline=asyncio.get_running_loop().time() + 60,
+        receipt_scope=scope,
+    )
+
+    # The controller takes "unknown" as proof that a call never ran only from
+    # the process that accepted it, so that process stops claiming it.
+    state = json.loads(process.messages[-1])["result"]["state"]
+    if replaced_by == "next_process":
+        assert state == "unknown"
+        assert outcome == ("unresolved", None, "report_instance_mismatch")
+    else:
+        assert state == "indeterminate"
+        assert outcome == ("unresolved", None, "indeterminate_state")
+    loop_with_pool.tool_router.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [False, True])
+async def test_recovered_receipt_of_a_credential_call_is_withheld_unless_masked_at_source(
+    loop_with_pool, monkeypatch: pytest.MonkeyPatch, marked: bool
+) -> None:
+    """An interrupted receipt stays interrupted whether or not its content is withheld."""
+
+    from cognis.core.executor_recovery import ExecutorRecoveryWindow
+    from cognis.core.tool_router import ToolRouter
+
+    secret = "tkn-Zq81xWvY-synthetic"
+    pool = ExecutorPool(primary=[_target("exec-active")])
+    ctx = _ctx(pool, active_executor_id="exec-active")
+    _prepare_reconcile_loop(loop_with_pool, ctx, stale_instance="instance-a")
+    real_router = ToolRouter(guardrails=MagicMock(), non_bypassable_patterns=[])
+    loop_with_pool.tool_router.finalize_recovered_executor_result = (
+        real_router.finalize_recovered_executor_result
+    )
+    reconnected = _ReconnectedConnection(
+        instance_id="instance-a",
+        reports=[
+            {
+                "state": "terminal",
+                "result": {
+                    "call_id": "call-1",
+                    "output": f"cut short: {secret if not marked else '[REDACTED:secret]'}",
+                    "is_error": True,
+                    "metadata": {
+                        "code": "executor_shutdown",
+                        "execution_interrupted": True,
+                        "outcome_certainty": "unknown",
+                    },
+                    **({"credential_masked": True} if marked else {}),
+                },
+            }
+        ],
+    )
+    ws_provider = MagicMock()
+    ws_provider.get_ready_connection = MagicMock(return_value=reconnected)
+    ws_provider.wait_for_connection = AsyncMock(return_value=reconnected)
+    loop_with_pool.providers.executor.websocket = ws_provider
+    vars(loop_with_pool.providers)["_session_factory"] = object()
+    now = datetime.now(UTC)
+    monkeypatch.setattr(
+        "cognis.core.executor_recovery.begin_executor_recovery",
+        AsyncMock(
+            return_value=ExecutorRecoveryWindow(
+                executor_id="exec-active",
+                unavailable_since=now,
+                deadline=now + timedelta(seconds=900),
+                database_remaining_seconds=900,
+            )
+        ),
+    )
+    monkeypatch.setattr("cognis.core.executor_recovery.clear_executor_recovery", AsyncMock())
+    status, result, reason = await loop_with_pool._reconcile_accepted_tool_call(
+        ctx,
+        tc=_toolcall("bash", {"command": "make build", "env": {"TOKEN": "$credential:svc.token"}}),
+        registered=ctx.tool_registry.get("bash"),
+        executor_id="exec-active",
+        failed_connection=ctx.executor_connection,
+        original_result=_accepted_unknown_result("instance-a"),
+        deadline=asyncio.get_running_loop().time() + 60,
+    )
+
+    # The agent loop still recognizes the interrupted receipt, withheld or not.
+    assert (status, reason) == ("interrupted", "executor_shutdown")
+    assert result is not None
+    assert secret not in result.output
+    assert result.is_error is True
+    assert result.metadata["code"] == "executor_shutdown"
+    assert result.metadata["execution_interrupted"] is True
+    assert (result.metadata.get("result_withheld") is True) is (not marked)
+
+
+async def _credential_stores(tmp_path: Any) -> Any:
+    """A real encrypted credential provider holding alice's and bob's (empty) stores."""
+    import base64
+
+    from cognis.providers.credentials.encrypted_db import EncryptedDBCredentialsProvider
+    from cognis.store.database import create_engine, create_session_factory
+    from cognis.store.models import Base
+    from cognis.store.queries import create_user
+
+    engine = create_engine(f"sqlite+aiosqlite:///{tmp_path}/credentials.db")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = create_session_factory(engine)
+    async with factory() as db:
+        for user in ("alice@example.com", "bob@example.com"):
+            await create_user(db, user, user, "test-hash")
+        await db.commit()
+    key_path = tmp_path / "credential-key"
+    key_path.write_bytes(base64.urlsafe_b64encode(b"k" * 32))
+    return EncryptedDBCredentialsProvider(factory, str(key_path))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dispatched_under", "stored", "reason"),
+    [
+        # Sent on alice's executor, settled after bob's grant became grantee_executor.
+        ("alice@example.com", False, "credential_owner_changed"),
+        # A descriptor written before dispatches recorded their credential owner.
+        (None, False, "credential_owner_unrecorded"),
+        ("bob@example.com", True, None),
+    ],
+)
+async def test_recovered_browser_state_saves_only_under_the_owner_it_was_sent_under(
+    loop_with_pool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    dispatched_under: str | None,
+    stored: bool,
+    reason: str | None,
+) -> None:
+    from cognis.core.executor_recovery import ExecutorRecoveryWindow
+    from cognis.core.tool_router import ToolRouter
+    from cognis.models.agent import AgentDefinition, AgentPermissions
+    from cognis.models.tool import NativeToolDefinition as ToolDefinition
+    from cognis.models.tool import ToolCall, ToolSource
+    from cognis.tools.registry import RegisteredTool
+
+    cookie = "sess-Kq71NcLp-synthetic"
+    credentials = await _credential_stores(tmp_path)
+    pool = ExecutorPool(primary=[_target("exec-active")])
+    ctx = _ctx(pool, active_executor_id="exec-active")
+    ctx.tool_registry.register(
+        RegisteredTool(
+            definition=ToolDefinition(
+                name="browser_save_state",
+                description="Save the browser session",
+                parameters={"type": "object", "properties": {}},
+                source=ToolSource(type="executor"),
+                category="browser",
+            )
+        )
+    )
+    ctx.session.user_email = "bob@example.com"
+    ctx.agent = AgentDefinition(
+        agent_id="shared-agent",
+        owner_email="alice@example.com",
+        name="Shared",
+        permissions=AgentPermissions(allowed_credentials=["site-session"]),
+    )
+    _prepare_reconcile_loop(loop_with_pool, ctx, stale_instance="instance-a")
+    # The grant changed: this turn now uses bob's own executor and credentials.
+    loop_with_pool._tool_runtime_metadata = lambda c: {"credential_owner_email": "bob@example.com"}
+    real_router = ToolRouter(
+        guardrails=MagicMock(), non_bypassable_patterns=[], credentials_provider=credentials
+    )
+    loop_with_pool.tool_router.finalize_recovered_executor_result = (
+        real_router.finalize_recovered_executor_result
+    )
+    reconnected = _ReconnectedConnection(
+        instance_id="instance-a",
+        reports=[
+            {
+                "state": "terminal",
+                "result": {
+                    "call_id": "call-1",
+                    "output": "session captured",
+                    "is_error": False,
+                    "metadata": {
+                        "browser_auth_state": {
+                            "credential_id": "site-session",
+                            "label": "Site session",
+                            "payload": {
+                                "storage_state": {
+                                    "cookies": [{"name": "session", "value": cookie}],
+                                    "origins": [],
+                                }
+                            },
+                        }
+                    },
+                },
+            }
+        ],
+    )
+    ws_provider = MagicMock()
+    ws_provider.get_ready_connection = MagicMock(return_value=reconnected)
+    ws_provider.wait_for_connection = AsyncMock(return_value=reconnected)
+    loop_with_pool.providers.executor.websocket = ws_provider
+    vars(loop_with_pool.providers)["_session_factory"] = object()
+    now = datetime.now(UTC)
+    monkeypatch.setattr(
+        "cognis.core.executor_recovery.begin_executor_recovery",
+        AsyncMock(
+            return_value=ExecutorRecoveryWindow(
+                executor_id="exec-active",
+                unavailable_since=now,
+                deadline=now + timedelta(seconds=900),
+                database_remaining_seconds=900,
+            )
+        ),
+    )
+    monkeypatch.setattr("cognis.core.executor_recovery.clear_executor_recovery", AsyncMock())
+
+    status, result, _ = await loop_with_pool._reconcile_accepted_tool_call(
+        ctx,
+        tc=ToolCall(
+            call_id="call-1",
+            name="browser_save_state",
+            arguments={},
+            runtime_metadata=(
+                {"credential_owner_email": dispatched_under} if dispatched_under else {}
+            ),
+        ),
+        registered=ctx.tool_registry.get("browser_save_state"),
+        executor_id="exec-active",
+        failed_connection=ctx.executor_connection,
+        original_result=_accepted_unknown_result("instance-a"),
+        deadline=asyncio.get_running_loop().time() + 60,
+    )
+
+    assert status == "terminal"
+    assert result is not None
+    assert cookie not in result.output
+    assert "browser_auth_state" not in (result.metadata or {})
+    alice_copy = await credentials.get_credential("site-session", "alice@example.com")
+    bob_copy = await credentials.get_credential("site-session", "bob@example.com")
+    assert alice_copy is None
+    assert (bob_copy is not None) is stored
+    if reason is not None:
+        assert result.metadata["credential_stored"] is False
+        assert result.metadata["credential_unusable_reason"] == reason
 
 
 @pytest.mark.asyncio

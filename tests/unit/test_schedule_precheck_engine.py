@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from sqlalchemy import select, update
 
@@ -21,12 +22,14 @@ from cognis.models.workflow import (
     Workflow,
     WorkflowState,
 )
-from cognis.store.models import Conversation, StepRun
+from cognis.providers.guardrails.errors import IntarisHTTPError
+from cognis.store.models import Agent, Conversation, StepRun
 from cognis.store.models import Session as SessionRow
 from cognis.store.queries import (
     create_project,
     create_schedule,
     create_workflow,
+    get_task,
     list_conversations,
 )
 from cognis.tools.registry import RegisteredTool, ToolRegistry
@@ -343,6 +346,41 @@ async def test_due_items_seed_the_task_at_the_agent_step_like_the_task_path(
     assert comparable(seeded) == comparable(reached[0])
 
 
+@pytest.mark.asyncio
+async def test_a_precheck_step_input_does_not_regenerate_the_session_intention(journal) -> None:
+    workflow = _journal_workflow(await journal.write_journal("rem:1,lumi,open\n"))
+    await _persist_schedule(journal.factory, journal.task, workflow)
+    recorder = journal.engine._providers.guardrails.record_events
+
+    def reported_eligibility() -> list[bool]:
+        return [
+            event.data["intention_eligible"]
+            for call in recorder.await_args_list
+            for event in call.kwargs["events"]
+            if event.type == "user_message"
+        ]
+
+    await _precheck(journal.engine, _fire_task(journal.task), workflow)
+    assert reported_eligibility() == [False]
+
+    # The schedule's own task running the same step still reports owner-configured input.
+    recorder.reset_mock()
+    async with journal.factory() as db:
+        row = await get_task(db, journal.task.task_id)
+        row.creation_origin = "owner_delegated"
+        await db.commit()
+    run = journal.task.model_copy(
+        update={
+            "description": "handler=laforge\nHandle items.",
+            "creation_origin": "owner_delegated",
+            "source_ref": SCHEDULE_ID,
+            "workflow_id": workflow.workflow_id,
+        }
+    )
+    await journal.engine.execute_workflow(run, workflow)
+    assert reported_eligibility() == [True]
+
+
 def _parameterized_handler() -> Workflow:
     """One stored handler for every journal and agent: vars.journal and task.agent_id."""
     workflow = _journal_workflow("unused")
@@ -515,6 +553,43 @@ async def test_a_denied_check_is_a_precheck_error(journal) -> None:
         await _precheck(journal.engine, _fire_task(journal.task), workflow)
 
     assert raised.value.code == "step_failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guardrails", ["none", "intaris"])
+async def test_only_an_agent_with_guardrails_needs_a_review_for_its_check(
+    journal, guardrails
+) -> None:
+    workflow = _journal_workflow(await journal.write_journal("rem:1,laforge,open\n"))
+    await _persist_schedule(journal.factory, journal.task, workflow)
+    async with journal.factory() as db:
+        await db.execute(
+            update(Agent)
+            .where(Agent.agent_id == journal.task.agent_id)
+            .values(capabilities={"guardrails_backend": guardrails})
+        )
+        await db.commit()
+    request = httpx.Request("POST", "https://intaris.example.org/evaluate")
+    unavailable = IntarisHTTPError(
+        httpx.HTTPStatusError(
+            "review_unavailable", request=request, response=httpx.Response(503, request=request)
+        ),
+        operation="evaluate",
+    )
+    journal.guardrails.declare_workflow_step.side_effect = unavailable
+    journal.guardrails.evaluate.side_effect = unavailable
+    check = _precheck(journal.engine, _fire_task(journal.task), workflow)
+
+    if guardrails == "intaris":
+        with pytest.raises((PrecheckError, IntarisHTTPError)):
+            await check
+        return
+    outcome = await check
+    assert isinstance(outcome, PrecheckWork)
+    assert outcome.workflow_state.step_outputs["due"]["outputs"]["items"] == [{"id": "rem:1"}]
+    journal.guardrails.declare_workflow_step.assert_not_awaited()
+    journal.guardrails.evaluate.assert_not_awaited()
+    journal.engine._providers.guardrails.report_reasoning.assert_not_awaited()
 
 
 def _write_workflow() -> Workflow:

@@ -8,6 +8,7 @@ from cognis.api.app import create_app
 from cognis.api.server import run_server
 from cognis.config import load_config
 from cognis.core.shutdown import ShutdownCoordinator
+from cognis.http_keepalive import SERVER_KEEPALIVE_SECONDS
 
 
 def serve() -> None:
@@ -21,5 +22,6 @@ def serve() -> None:
         log_config=None,
         access_log=False,
         proxy_headers=False,
+        timeout_keep_alive=SERVER_KEEPALIVE_SECONDS,
     )
     run_server(server_config, shutdown_coordinator)

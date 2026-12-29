@@ -5,12 +5,15 @@
   import { isTopOverlay, overlayStack, registerOverlay } from '$lib/stores/overlays';
   import { portal } from '$lib/actions/portal';
   import { cn } from '$lib/utils';
+  import { sheetDrag } from '$lib/gestures/sheet-drag';
+  import { prefersReducedMotion } from '$lib/gestures/dom';
 
   /**
    * Mobile-first bottom sheet / side drawer / centered dialog primitive.
    *
    * - On mobile (`side="bottom"` default), renders as a bottom sheet with
-   *   a drag handle and swipe-to-dismiss.
+   *   a drag handle and drag-to-dismiss (handle, header, footer, and
+   *   scrolled-to-top content; see `gestures/sheet-drag.ts`).
    * - On desktop or when `side="center"`, renders as a centered dialog.
    * - Traps focus, restores focus on close, closes on Escape, locks body scroll.
    * - Uses ordinary bottom padding; Cognis renders through the iOS bottom safe area.
@@ -48,6 +51,8 @@
     panelStyle?: string;
     /** Extra classes on the content area, e.g. a bounded flex column for content that scrolls itself. */
     bodyClass?: string;
+    /** A bottom sheet dragged up by its handle grows to the full height. */
+    expandable?: boolean;
   }
 
   let {
@@ -68,12 +73,14 @@
     restoreFocusOnClose = true,
     modal = true,
     panelStyle,
-    bodyClass = ''
+    bodyClass = '',
+    expandable = false
   }: Props = $props();
+
+  let expanded = $state(false);
 
   let panelEl = $state<HTMLDivElement | null>(null);
   let previouslyFocused: HTMLElement | null = null;
-  let dragStartY = 0;
   let dragOffsetY = $state(0);
   let dragging = $state(false);
   let overlayId = $state<string | null>(null);
@@ -123,6 +130,7 @@
       previouslyFocused = null;
       dragOffsetY = 0;
       dragging = false;
+      expanded = false;
     }
   });
 
@@ -153,43 +161,24 @@
 
   // --- Drag-to-dismiss (bottom sheet only) --------------------------------
 
-  function onPointerDown(event: PointerEvent): void {
-    if (side !== 'bottom' || !dismissible || !backdropDismissible || !isTopOverlay(overlayId)) return;
-    if (event.pointerType === 'mouse') return;
-    dragStartY = event.clientY;
-    dragging = true;
-    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-  }
-
-  function onPointerMove(event: PointerEvent): void {
-    if (!dragging) return;
-    const dy = event.clientY - dragStartY;
-    dragOffsetY = Math.max(0, dy);
-  }
-
-  function onPointerUp(event: PointerEvent): void {
-    if (!dragging) return;
-    dragging = false;
-    try {
-      (event.currentTarget as HTMLElement).releasePointerCapture(event.pointerId);
-    } catch {
-      /* ignore */
-    }
-    if (dragOffsetY > 96 && dismissible && backdropDismissible && isTopOverlay(overlayId)) {
-      onClose();
-    } else {
-      dragOffsetY = 0;
-    }
-  }
+  // The same gate as the backdrop and Escape: a sheet that cannot be dismissed cannot be dragged away.
+  const dragEnabled = () => modal && side === 'bottom' && dismissible && backdropDismissible && isTopOverlay(overlayId);
+  const dragParams = {
+    enabled: dragEnabled,
+    expandable: () => expandable && !expanded,
+    onDrag(offset: number, isDragging: boolean) { dragOffsetY = offset; dragging = isDragging; },
+    onExpand() { expanded = true; },
+    onDismiss() { if (dragEnabled()) onClose(); }
+  };
 
   const sideClasses = $derived.by(() => {
     switch (side) {
       case 'bottom':
         return 'inset-x-0 bottom-0 rounded-t-[1.75rem]';
       case 'right':
-        return 'inset-y-0 right-0 w-[min(22rem,100vw)] rounded-l-[1.75rem]';
+        return 'inset-y-0 right-0 w-[min(22rem,100%)] rounded-l-[1.75rem]';
       case 'left':
-        return 'inset-y-0 left-0 w-[min(22rem,100vw)] rounded-r-[1.75rem]';
+        return 'inset-y-0 left-0 w-[min(22rem,100%)] rounded-r-[1.75rem]';
       case 'center':
         return 'left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(32rem,calc(100vw-2rem))] rounded-3xl';
       default:
@@ -204,7 +193,7 @@
   <div
     use:portalPanel
     class={modal ? 'app-viewport-overlay z-[80] isolate min-h-0 overflow-hidden' : 'contents'}
-    style={modal ? '--sheet-top-inset: calc(var(--app-shell-notice-height, 0px) + var(--app-shell-top-offset, 0px)); top: calc(var(--app-viewport-offset-top, 0px) + var(--sheet-top-inset)); bottom: auto; height: max(0px, calc(var(--app-viewport-height, 100dvh) - var(--sheet-top-inset) - var(--app-shell-bottom-offset, 0px)));' : undefined}
+    style={modal ? '--sheet-top-inset: var(--overlay-host-inset, calc(var(--app-shell-notice-height, 0px) + var(--app-shell-top-offset, 0px))); top: calc(var(--overlay-host-top, var(--app-viewport-offset-top, 0px)) + var(--sheet-top-inset)); bottom: auto; height: max(0px, calc(var(--overlay-host-height, var(--app-viewport-height, 100dvh)) - var(--sheet-top-inset) - var(--overlay-host-bottom, var(--app-shell-bottom-offset, 0px))));' : undefined}
     style:z-index={modal ? 80 + Math.max(0, $overlayStack.findIndex(entry => entry.id === overlayId)) : undefined}
     role={modal ? 'dialog' : undefined}
     aria-modal={modal ? 'true' : undefined}
@@ -229,6 +218,8 @@
       tabindex="-1"
       role={!modal ? 'complementary' : undefined}
       aria-label={!modal ? label : undefined}
+      data-expanded={expandable ? expanded : undefined}
+      use:sheetDrag={dragParams}
       class={cn(
         modal ? 'absolute flex min-h-0 max-h-full flex-col overflow-hidden border border-separator/80 bg-elevated shadow-overlay' : 'relative flex min-h-0 flex-col',
         modal ? sideClasses : '',
@@ -236,7 +227,7 @@
         className
       )}
       style={!modal ? panelStyle : side === 'bottom'
-        ? `max-height: min(${maxHeight}, 100%); transform: translateY(${dragOffsetY}px); transition: ${dragging ? 'none' : 'transform 180ms cubic-bezier(.32,.72,0,1)'}; padding-bottom: var(--app-bottom-control-inset);`
+        ? `max-height: ${expanded ? '100%' : `min(${maxHeight}, 100%)`}; transform: translateY(${dragOffsetY}px); transition: ${dragging || prefersReducedMotion() ? 'none' : 'transform 180ms cubic-bezier(.32,.72,0,1)'}; padding-bottom: var(--app-bottom-control-inset);`
         : side === 'right'
         ? `padding-top: calc(0.75rem + max(0px, calc(env(safe-area-inset-top) - var(--sheet-top-inset, 0px)))); padding-bottom: var(--app-bottom-control-inset); padding-right: env(safe-area-inset-right);`
         : side === 'left'
@@ -249,20 +240,13 @@
       }}
     >
       {#if modal && side === 'bottom' && dismissible}
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div
-          class="flex shrink-0 justify-center pt-2 pb-1 touch-none"
-          onpointerdown={onPointerDown}
-          onpointermove={onPointerMove}
-          onpointerup={onPointerUp}
-          onpointercancel={onPointerUp}
-        >
+        <div class="flex shrink-0 justify-center pt-2 pb-1 touch-none" data-sheet-drag-surface>
           <span aria-hidden="true" class="h-1.5 w-10 rounded-full bg-inset"></span>
         </div>
       {/if}
 
       {#if header}
-        <div class={modal ? `shrink-0 bg-elevated px-5 py-4 ${headerDivider ? 'border-b border-separator/80' : ''}` : 'flex min-w-0 shrink-0 items-center px-3 py-2'} data-testid="sheet-header-surface">
+        <div class={modal ? `shrink-0 bg-elevated px-5 py-4 ${headerDivider ? 'border-b border-separator/80' : ''}` : 'flex min-w-0 shrink-0 items-center px-3 py-2'} data-testid="sheet-header-surface" data-sheet-drag-surface>
           {@render header()}
         </div>
       {/if}
@@ -271,7 +255,7 @@
         {@render children()}
       </div>
       {#if footer}
-        <div class="shrink-0 border-t border-separator/80 bg-elevated px-5 py-4" data-testid="sheet-footer-surface">
+        <div class="shrink-0 border-t border-separator/80 bg-elevated px-5 py-4" data-testid="sheet-footer-surface" data-sheet-drag-surface>
           {@render footer()}
         </div>
       {/if}

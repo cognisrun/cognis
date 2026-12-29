@@ -4,18 +4,22 @@ import {
   actionRunOpenUrl,
   agentStripEntries,
   conversationRowState,
+  documentByline,
   dockApps,
   isDockAppDocument,
   finishedToday,
   needsYouNoticeKey,
   needsYouRows,
+  needsYouWork,
   recentConversations,
+  recentlyUpdatedDocuments,
   resolveRecentDocuments,
   usageProviders,
   waitingWork,
   workInFlightItems,
   workSummaryLine,
 } from './home';
+import type { LibraryItem } from '$lib/library';
 import type {
   Agent, AgentDirectChat, AttentionActionSummary, BackgroundWorkItem, Conversation, DashboardIssue, InboxItem,
   LinkPreviewItem, PackageConfigurationSummary, ProviderMonitor, TaskBoard, TaskBoardItem, WorkItem,
@@ -230,6 +234,57 @@ describe('resolveRecentDocuments', () => {
     expect(resolveRecentDocuments([
       { href: '/d/dlv_journal', at: 50 }, { href: '/apps/pcfg_car', at: 60 },
     ], previews, [appConfig])).toEqual([]);
+  });
+});
+
+describe('which documents the dashboard offers to open', () => {
+  const file = (id: string, format: string, title: string) => ({
+    kind: 'artifact', id, lineage_id: id, title, format, icon: null,
+  } as const);
+  const preview = (document: ReturnType<typeof file>): LinkPreviewItem => ({
+    link: `/d/${document.id}`, available: true, kind: 'document', open_href: `/d/${document.id}`, app: null, document,
+  });
+
+  it('lists the files the reader can display and leaves out the ones it can only download', () => {
+    const documents = [
+      file('art_pdf', 'application/pdf', 'Lease.pdf'), file('art_png', 'image/png', 'Render.png'),
+      file('art_html', 'text/html', 'Page.html'), file('art_md', 'text/markdown', 'Notes.md'),
+      file('art_zip', 'application/zip', 'Backup.zip'), file('art_xls', 'application/vnd.ms-excel', 'Budget.xls'),
+    ];
+    const previews = new Map(documents.map((document) => [`/d/${document.id}`, preview(document)] as const));
+
+    const entries = resolveRecentDocuments(documents.map((document, index) => ({ href: `/d/${document.id}`, at: 100 - index })), previews, []);
+
+    expect(entries.map((entry) => entry.title)).toEqual(['Lease.pdf', 'Render.png', 'Page.html', 'Notes.md']);
+  });
+
+  const libraryItem = (overrides: Partial<LibraryItem>): LibraryItem => ({
+    id: 'dlv_a', kind: 'deliverable', title: 'Quarterly report', format: 'rich', owner_email: 'alice@example.com', agent_id: null,
+    agent_name: null, project_id: null, project_name: null, conversation_id: null, conversation_title: null, task_id: null,
+    task_title: null, lineage_id: 'lin_a', revision: 1, created_at: '2026-12-16T11:00:00Z', updated_at: '2026-12-16T11:50:00Z',
+    size_bytes: 10, status: 'approved', origin: 'agent', is_readonly: false, ...overrides,
+  });
+  const journal = { id: 'dlv_journal', title: 'Journal', status: 'active', icon_url: null, app: { icon: { name: 'book' }, accent: 'green', category: 'work', entry: 'dashboard' }, entry: { kind: 'deliverable', id: 'dlv_journal', title: null } } as PackageConfigurationSummary;
+
+  it('keeps the newest-updated order, one row per document, without apps or files it cannot display', () => {
+    const items = [
+      libraryItem({ id: 'dlv_1', lineage_id: 'lin_1', title: 'Newest' }),
+      libraryItem({ id: 'dlv_1_old', lineage_id: 'lin_1', title: 'Newest, older revision' }),
+      libraryItem({ id: 'dlv_journal', lineage_id: 'dlv_journal', title: 'Journal' }),
+      libraryItem({ id: 'art_zip', kind: 'artifact', format: 'application/zip', title: 'Backup.zip', lineage_id: 'art_zip' }),
+      libraryItem({ id: 'art_pdf', kind: 'artifact', format: 'application/pdf', title: 'Lease.pdf', lineage_id: 'art_pdf' }),
+    ];
+
+    expect(recentlyUpdatedDocuments(items, [journal]).map((item) => item.title)).toEqual(['Newest', 'Lease.pdf']);
+  });
+
+  it('says what happened and who did it', () => {
+    const now = Date.parse('2026-12-16T12:00:00Z');
+    const byAgent = libraryItem({ agent_name: 'Atlas', revision: 3 });
+
+    expect(documentByline(byAgent, 'alice@example.com', now)).toMatch(/^Updated \D*10\D* · by Atlas$/);
+    expect(documentByline(libraryItem({ origin: 'user' }), 'alice@example.com', now)).toMatch(/^Created .* · by you$/);
+    expect(documentByline(libraryItem({ origin: 'user', owner_email: 'bob@example.com' }), 'alice@example.com', now)).not.toContain('by');
   });
 });
 
@@ -451,6 +506,14 @@ describe('needsYouRows', () => {
     ]);
 
     expect(flight.rows.map((item) => item.id)).toEqual(['chat-task']);
+  });
+
+  it('shows a failed action run its agent is on in Work, not in Needs you', () => {
+    const origin = { type: 'app', id: 'pcfg_1', label: 'Garden', anchor: 'action:water:row-3' } as const;
+    const handled = work('button', 'failed', { origin, agent_on_it: true });
+
+    expect(needsYouWork([handled])).toEqual([]);
+    expect(workInFlightItems([handled]).rows.map((item) => item.id)).toEqual(['button']);
   });
 });
 

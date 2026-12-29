@@ -10,18 +10,32 @@
   provideContentImageResolver(signedContentImageUrl);
   import { provideConversationChooser } from '$lib/feedback/conversation-chooser';
   provideConversationChooser(() => import('$lib/components/feedback/ConversationChooser.svelte'));
+  import { provideConversationOpener } from '$lib/feedback/conversation-opener';
+  provideConversationOpener(({ conversationId, ...rest }) =>
+    openMiniChat({ href: `/chat/${encodeURIComponent(conversationId)}`, ...rest }));
   import CognisLogo from '$lib/components/CognisLogo.svelte';
   import PaletteHost from '$lib/components/palette/PaletteHost.svelte';
   import QuickChatHost from '$lib/components/chat/QuickChatHost.svelte';
+  import DeferredView from '$lib/components/DeferredView.svelte';
+  import { closeMiniChat, miniChatRequest, openMiniChat, type MiniChatRequest } from '$lib/chat/mini-chat';
+  import { openHrefInWorkspace } from '$lib/dashboard/launcher';
+  import { isMobile } from '$lib/stores/viewport';
+  /** A mini chat's conversation as a window, or its page on a phone (which returns to here). */
+  function openMiniChatAsWindow(request: MiniChatRequest): void {
+    closeMiniChat();
+    void ($isMobile ? goto(request.href) : openHrefInWorkspace(request.href));
+  }
   import TaskDetailsHost from '$lib/components/tasks/TaskDetailsHost.svelte';
   import Search from 'lucide-svelte/icons/search';
   let commandPalette = $state<PaletteHost>();
   import { afterNavigate, goto } from '$app/navigation';
   import { page } from '$app/stores';
-  import { recordDocumentReturn } from '$lib/navigation/document-return';
+  import { PHONE_DOCK_WIDTH, documentReturn, isDashboardContext, leaveTo, openNotificationTarget, recordDocumentReturn } from '$lib/navigation/document-return';
+  import { backTarget, edgeBack } from '$lib/gestures/edge-back';
+  import { coveringOverlayActive } from '$lib/stores/overlays';
   import { recordRecentItem } from '$lib/dashboard/recent-items';
   afterNavigate((navigation) => {
-    recordDocumentReturn(navigation);
+    recordDocumentReturn(navigation, window.innerWidth < PHONE_DOCK_WIDTH);
     // A reload or Back onto a page is not a new open.
     if (navigation.to && navigation.type !== 'popstate') {
       recordRecentItem(`${navigation.to.url.pathname}${navigation.to.url.search}`);
@@ -29,7 +43,7 @@
   });
   import { provideUsageHistory } from '$lib/usage/history.svelte';
   import type { Snippet } from 'svelte';
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { availableNavigationItems, navigationItemActive, navigationItems } from '$lib/navigation';
 import ChevronsLeft from 'lucide-svelte/icons/chevrons-left';
 import ChevronsRight from 'lucide-svelte/icons/chevrons-right';
@@ -57,9 +71,10 @@ import X from 'lucide-svelte/icons/x';
   import { edgeSwipe } from '$lib/actions/edgeSwipe';
   import { scrollPersist } from '$lib/actions/scrollPersist';
   import { sidebarTooltip } from '$lib/actions/sidebarTooltip';
-  import BottomTabBar from '$lib/components/BottomTabBar.svelte';
+  // Loaded after the first paint: the dock tiles stay off the chat's critical path.
+  let PhoneDockBar = $state<typeof import('$lib/components/PhoneDockBar.svelte').default | null>(null);
   import LoadingState from '$lib/components/LoadingState.svelte';
-  import { auth } from '$lib/stores/auth';
+  import { auth, readLastVerifiedUser } from '$lib/stores/auth';
   import { mobileNavOpen as mobileNavOpenStore, mobileNavOpenSignal } from '$lib/stores/mobileNav';
    import { resetOverlayState } from '$lib/stores/overlays';
   import { usageAnalyticsEnabled, workspaceHealth } from '$lib/system';
@@ -67,8 +82,12 @@ import X from 'lucide-svelte/icons/x';
   const settingsItem = navigationItems.find((item) => item.href === '/settings')!;
   import { wsClient, wsState } from '$lib/ws/client';
   import { invalidateAllWorkScopes, invalidateWorkFromSocket } from '$lib/work/workViewState';
+  import { userPreferences } from '$lib/stores/userPreferences';
+  import { keymapProfile } from '$lib/rich/keymap';
 
   let { children }: { children: Snippet } = $props();
+  // Every app answers to the person's keyboard profile, kept with their preferences.
+  $effect(() => keymapProfile.set($userPreferences.display.keymap));
   const usageHistory = provideUsageHistory(() => $page.state);
   export const snapshot = usageHistory;
 
@@ -80,6 +99,24 @@ import X from 'lucide-svelte/icons/x';
   let workspaceRunning = false;
   let workspaceLoadingSlow = $state(false);
   let workspaceLoadingSlowTimer: number | null = null;
+  // Binding the account's device storage takes a few frames on a start; a label flashed for that
+  // long reads as a reload, so it shows only when binding is actually slow.
+  let preparingVisible = $state(false);
+  $effect(() => {
+    if ($deviceDataReady || $deviceDataError) {
+      preparingVisible = false;
+      return;
+    }
+    const timer = window.setTimeout(() => { preparingVisible = true; }, 1_000);
+    return () => window.clearTimeout(timer);
+  });
+  // Likewise while a returning account is resumed from the device (app.html hides the splash for it).
+  let loadingVisible = $state(readLastVerifiedUser() === null);
+  $effect(() => {
+    if (loadingVisible) return;
+    const timer = window.setTimeout(() => { loadingVisible = true; }, 1_000);
+    return () => window.clearTimeout(timer);
+  });
 
   function openMobileNav(): void {
     mobileNavOpen = true;
@@ -177,6 +214,22 @@ import X from 'lucide-svelte/icons/x';
   let isDeliverableWindowMode = $derived(/^\/library\/deliverable\/[^/]+\/?$/.test($page.url.pathname) && $page.url.searchParams.get('window') === '1');
   let isWindowMode = $derived(isChatWindowMode || isProjectWindowMode || isDeliverableWindowMode);
   let isDashboardRoute = $derived($page.url.pathname === '/');
+  // The phone's dock belongs to the dashboard's context: the dashboard and the pages opened from it. The Chat app and the other
+  // areas reached from the menu have none.
+  let inDashboardContext = $derived(isDashboardContext($page.url, $documentReturn));
+  // A page with a back target goes back from the left edge; the other pages open the navigation there.
+  let swipeBack = $derived(
+    isWindowMode || $page.url.searchParams.get('window') === '1'
+      ? null
+      : backTarget($page.url.pathname, $page.url.searchParams, $documentReturn)
+  );
+  function swipeBackNow(): void {
+    if (!swipeBack) return;
+    if (swipeBack.kind === 'origin') leaveTo(swipeBack.fallback);
+    else void goto(swipeBack.href, { replaceState: true });
+  }
+  // A document page is its docked full view, portaled to the body: it is the page that follows the finger.
+  const dockedPageSurface = (): HTMLElement | null => document.querySelector<HTMLElement>('.rich-full[data-dock-inset]');
   let showMobileHeader = $derived(!isChatDetailRoute && !isWindowMode);
   let shouldReserveBottomTabSpace = $derived(!isChatDetailRoute && !isWindowMode);
   let contentShellClass = $derived.by(() => {
@@ -266,22 +319,41 @@ import X from 'lucide-svelte/icons/x';
     startAuthBootstrap();
   }
 
+  // Like the connection banner, a brief reconnect after a connection (an app resume, a network
+  // handover) keeps showing Connected; a persisting outage shows after the same delay.
+  const WS_STATUS_SETTLE_MS = 2_500;
+  let shownWs = $state({ status: $wsState.status, offline: $wsState.offline });
+  // Counted from the moment the socket left Connected, not from its latest retry.
+  let wsLeftConnectedAt: number | null = null;
+  $effect(() => {
+    const next = { status: $wsState.status, offline: $wsState.offline };
+    if (next.status === 'connected' || untrack(() => shownWs.status) !== 'connected') {
+      wsLeftConnectedAt = null;
+      shownWs = next;
+      return;
+    }
+    wsLeftConnectedAt ??= Date.now();
+    const timer = window.setTimeout(() => { shownWs = next; }, Math.max(0, wsLeftConnectedAt + WS_STATUS_SETTLE_MS - Date.now()));
+    return () => window.clearTimeout(timer);
+  });
+
   function websocketStatusLabel(): string {
-    if ($wsState.status === 'connected') return 'Connected';
-    if ($wsState.offline) return 'Offline';
-    if ($wsState.status === 'stalled') return 'Disconnected';
-    if ($wsState.status === 'reconnecting') return 'Reconnecting';
-    if ($wsState.status === 'connecting') return 'Connecting';
+    if (shownWs.status === 'connected') return 'Connected';
+    if (shownWs.offline) return 'Offline';
+    if (shownWs.status === 'stalled') return 'Disconnected';
+    if (shownWs.status === 'reconnecting') return 'Reconnecting';
+    if (shownWs.status === 'connecting') return 'Connecting';
     return 'Idle';
   }
 
   function websocketStatusTone(): string {
-    if ($wsState.status === 'connected') return 'bg-success';
-    if ($wsState.status === 'stalled') return 'bg-danger';
+    if (shownWs.status === 'connected') return 'bg-success';
+    if (shownWs.status === 'stalled') return 'bg-danger';
     return 'bg-accent';
   }
 
   onMount(() => {
+    void import('$lib/components/PhoneDockBar.svelte').then((module) => { PhoneDockBar = module.default; });
     const stopPinMigration = isWorkspaceReplica() ? () => {} : startLegacyConversationPinMigration();
     const stopInbox = isNativeHost() ? () => {} : startInbox();
     const stopNavigationAttention = isWorkspaceReplica() ? () => {} : startNavigationAttention();
@@ -294,7 +366,7 @@ import X from 'lucide-svelte/icons/x';
       if (data?.type !== 'OPEN_NOTIFICATION_TARGET' || typeof data.url !== 'string') return;
       const target = new URL(data.url, window.location.origin);
       if (target.origin !== window.location.origin) return;
-      void goto(`${target.pathname}${target.search}${target.hash}`);
+      openNotificationTarget(`${target.pathname}${target.search}${target.hash}`);
     };
     navigator.serviceWorker?.addEventListener('message', handleServiceWorkerMessage);
 
@@ -337,7 +409,7 @@ import X from 'lucide-svelte/icons/x';
 
   $effect(() => {
     if (typeof window === 'undefined') return;
-    const loadingWorkspace = !bootstrapped || $auth.status === 'loading';
+    const loadingWorkspace = $auth.status !== 'authenticated' && (!bootstrapped || $auth.status === 'loading');
     if (!loadingWorkspace) {
       workspaceLoadingSlow = false;
       clearWorkspaceLoadingSlowTimer();
@@ -356,7 +428,13 @@ import X from 'lucide-svelte/icons/x';
     }
 
     if ($auth.status === 'authenticated') {
-      startWorkspace();
+      // A screen shown from the last verified account connects once the server confirmed it; a resume that is
+      // confirming again keeps its socket, which reconnects by itself.
+      if (!$auth.provisional) {
+        startWorkspace();
+        // Connect again after a resume's confirmation: reconnect attempts made while it was pending were held.
+        wsClient.connect();
+      }
       return;
     }
 
@@ -385,7 +463,9 @@ import X from 'lucide-svelte/icons/x';
 
 <!-- The account's screens exist only while it is signed in: signed out, they would run for an
      account that is gone while the redirect to sign-in is pending. -->
-{#if !bootstrapped || $auth.status !== 'authenticated'}
+<!-- The last verified account's screen shows at once on a cold start and stays through a resume while the server
+     confirms it (auth `provisional`); a rejected session or another account ends it. -->
+{#if $auth.status !== 'authenticated'}
   <div class="app-fullscreen-safe mx-auto flex max-w-5xl items-center justify-center">
     {#if workspaceLoadingSlow}
       <section class="mx-4 max-w-md rounded-3xl border border-accent/30 bg-accent-subtle px-6 py-8 text-center text-sm text-accent shadow-card">
@@ -395,7 +475,7 @@ import X from 'lucide-svelte/icons/x';
           <Button variant="secondary" onclick={retryWorkspaceLoad}>Retry</Button>
         </div>
       </section>
-    {:else}
+    {:else if loadingVisible}
       <LoadingState label="Loading workspace" description="Restoring your Cognis session and preparing the UI shell." />
     {/if}
   </div>
@@ -405,6 +485,19 @@ import X from 'lucide-svelte/icons/x';
   <ConfirmDialog />
   <PaletteHost bind:this={commandPalette} />
   <QuickChatHost />
+  {#if $miniChatRequest}
+    {@const mini = $miniChatRequest}
+    <!-- The mini chat loads on first open, off the critical path. -->
+    <DeferredView load={() => import('$lib/components/chat-surface/ChatPanel.svelte').then((module) => module.default)} label="">
+      {#snippet children(ChatPanel)}
+        {#key mini.id}
+          <ChatPanel conversationId={mini.conversationId} sideThreadId={mini.sideThreadId ?? null} workItemId={mini.workItemId ?? null} title={mini.title}
+            context={mini.context ?? ''} anchor={mini.anchor} onClose={closeMiniChat}
+            onOpenAsWindow={mini.sideThreadId ? undefined : () => openMiniChatAsWindow(mini)} />
+        {/key}
+      {/snippet}
+    </DeferredView>
+  {/if}
   <TaskDetailsHost />
   <div class="app-shell-viewport app-viewport-frame fixed inset-x-0 overflow-hidden overscroll-none bg-chrome flex flex-col">
     <div bind:this={connectionNoticeSlotEl} class="max-h-[50%] shrink-0 overflow-y-auto" data-testid="connection-notice-slot">
@@ -552,7 +645,7 @@ import X from 'lucide-svelte/icons/x';
         principle: content sits directly on the page background, and
         sections rely on subtle dividers and typography for hierarchy.
       -->
-      <main class={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-transparent ${!isChatRoute ? 'pt-[var(--app-shell-top-offset,0px)] pb-[var(--app-shell-bottom-offset,0px)] lg:pt-0 lg:pb-0' : ''}`} id="main-content">
+      <main class={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-transparent ${!isChatRoute ? 'pt-[var(--app-shell-top-offset,0px)] pb-[var(--app-shell-bottom-offset,0px)] lg:pt-0 lg:pb-0' : 'pb-[var(--app-shell-bottom-offset,0px)] lg:pb-0'}`} id="main-content">
         {#if showMobileHeader}
         <!-- The iOS-managed viewport already starts below the status area. -->
         <header bind:this={mobileHeaderEl} class="app-keyboard-stable-header fixed inset-x-0 z-[70] flex shrink-0 items-center justify-between gap-2 border-b border-separator/80 bg-chrome px-3 py-1 sm:gap-3 sm:px-4 sm:py-1 lg:hidden" style="top: var(--app-shell-notice-height, 0px); padding-left: max(0.75rem, env(safe-area-inset-left)); padding-right: max(0.75rem, env(safe-area-inset-right));">
@@ -568,8 +661,8 @@ import X from 'lucide-svelte/icons/x';
           <div class="flex shrink-0 items-center gap-2">
             <InboxBell />
             <span
-              class={`inline-flex h-2.5 w-2.5 rounded-full ${$wsState.status === 'connected' ? 'bg-success' : $wsState.status === 'stalled' ? 'bg-danger' : 'bg-accent'}`}
-              aria-label={`WebSocket ${$wsState.status}`}
+              class={`inline-flex h-2.5 w-2.5 rounded-full ${websocketStatusTone()}`}
+              aria-label={`WebSocket ${shownWs.status}`}
               title={`WebSocket ${$wsState.status}${$wsState.status === 'reconnecting' || $wsState.status === 'stalled' ? ` (attempt ${$wsState.attempts}/10)` : ''}`}
             ></span>
             {#if $wsState.status === 'stalled'}
@@ -601,15 +694,16 @@ import X from 'lucide-svelte/icons/x';
           role="presentation"
           use:adaptiveBottomInset={{ disabled: !isChatRoute || !shouldReserveBottomTabSpace }}
           use:scrollPersist={{ key: $page.url.pathname, disabled: isChatDetailRoute }}
-          use:edgeSwipe={{ edge: 'left', onTrigger: handleLeftEdgeSwipe, disabled: isChatDetailRoute || mobileNavOpen || isWindowMode }}
+          use:edgeBack={{ disabled: !swipeBack || $coveringOverlayActive, key: $page.url.pathname, onBack: swipeBackNow, surface: dockedPageSurface }}
+          use:edgeSwipe={{ edge: 'left', onTrigger: handleLeftEdgeSwipe, disabled: isChatDetailRoute || mobileNavOpen || isWindowMode || swipeBack !== null }}
           use:edgeSwipe={{ edge: 'right', onTrigger: handleRightEdgeSwipe, disabled: !mobileNavOpen }}
         >
             {#if $deviceDataReady}
         {@render children()}
              {:else if $deviceDataError}
                <p class="p-6 text-sm text-warning" role="alert">{$deviceDataError} Local data remains preserved; sending is disabled.</p>
-             {:else}
-               <LoadingState label="Preparing workspace" description="Binding verified account storage." />
+              {:else if preparingVisible}
+                <LoadingState label="Preparing workspace" description="Binding verified account storage." />
             {/if}
         </div>
       </main>
@@ -694,7 +788,6 @@ import X from 'lucide-svelte/icons/x';
     </div>
   </Sheet>
 
-  <!-- Mobile bottom tab bar: primary navigation on small screens. Hidden inside
-       chat detail views so the composer owns the bottom safe-area. -->
-  <BottomTabBar hidden={isChatDetailRoute || isWindowMode} />
+  <!-- The phone's dock bar replaces the tab bar in the dashboard's context; the menu keeps the five areas. -->
+  {#if PhoneDockBar}<PhoneDockBar hidden={isWindowMode || !inDashboardContext} />{/if}
 {/if}

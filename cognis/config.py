@@ -267,6 +267,9 @@ class CognisConfig:
     trusted_evidence_max_attempts: int = 8
     trusted_evidence_max_age_seconds: int = 3600
 
+    # True when COGNIS_CONTROLLER_ID was set; otherwise ``controller_id`` is random per boot.
+    controller_id_explicit: bool = False
+
     # Test-only control-plane routes
     e2e_mode: bool = False
     inference_credential_dir: Path | None = None
@@ -346,6 +349,7 @@ def load_config() -> CognisConfig:
     public_mnemory_ui_url = os.environ.get("PUBLIC_MNEMORY_UI_URL", mnemory_url).rstrip("/")
     public_intaris_ui_url = os.environ.get("PUBLIC_INTARIS_UI_URL", intaris_url).rstrip("/")
 
+    controller_id_explicit = bool(os.environ.get("COGNIS_CONTROLLER_ID", "").strip())
     config = CognisConfig(
         map_tile_url=os.environ.get(
             "COGNIS_MAP_TILE_URL", "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
@@ -363,6 +367,7 @@ def load_config() -> CognisConfig:
         schema_mode=schema_mode,
         controller_id=os.environ.get("COGNIS_CONTROLLER_ID", "").strip()
         or f"controller-{uuid.uuid4().hex}",
+        controller_id_explicit=controller_id_explicit,
         controller_internal_url=os.environ.get("COGNIS_CONTROLLER_INTERNAL_URL", "")
         .strip()
         .rstrip("/"),
@@ -574,9 +579,7 @@ def load_config() -> CognisConfig:
             maximum=120.0,
         ),
     )
-    _validate_config(
-        config, controller_id_explicit=bool(os.environ.get("COGNIS_CONTROLLER_ID", "").strip())
-    )
+    _validate_config(config, controller_id_explicit=controller_id_explicit)
     return config
 
 

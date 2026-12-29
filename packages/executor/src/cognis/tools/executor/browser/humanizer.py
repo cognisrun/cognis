@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import random
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -245,6 +246,27 @@ async def humanize_pause(intensity: str, rng: random.Random | None = None) -> No
     """Sleep for one dwell interval of ``intensity`` (no-op when off)."""
     profile = PROFILES[normalize_intensity(intensity)]
     await _sleep_ms(_jitter(rng or random.Random(), profile.dwell_ms * 2))
+
+
+@contextlib.asynccontextmanager
+async def mouse_button_held(
+    page: Any, *, button: str = "left", click_count: int = 1
+) -> AsyncIterator[None]:
+    """Press a mouse button and always release it, also on failure or cancellation."""
+    await page.mouse.down(button=button, click_count=click_count)
+    try:
+        yield
+    finally:
+        await page.mouse.up(button=button, click_count=click_count)
+
+
+async def humanize_press(
+    page: Any, intensity: str, *, button: str = "left", click_count: int = 1
+) -> None:
+    """Press and release a mouse button where the pointer is, with human dwell times."""
+    await humanize_pause(intensity)
+    async with mouse_button_held(page, button=button, click_count=click_count):
+        await humanize_pause(intensity)
 
 
 async def humanize_type(

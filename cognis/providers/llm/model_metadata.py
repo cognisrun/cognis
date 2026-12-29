@@ -298,6 +298,74 @@ def resolve_model_metadata(
         result["pricing"] = {**catalog.get("pricing", {}), **normalized_remote.get("pricing", {})}
     sources = {key: f"catalog:{hosting}" for key in catalog}
     sources.update({key: "provider" for key in normalized_remote})
+    if hosting == "openai" and model_id.removeprefix("openai/") == "gpt-6.2-cyber":
+        # OpenAI documents this as a text-only Responses model. Cyber access
+        # and approval remain enforced by the provider for the API project.
+        result.update(
+            context_window=1_050_000,
+            max_context_window=1_050_000,
+            max_input_tokens=922_000,
+            max_output_tokens=128_000,
+            input_cost_per_mtok=40,
+            cache_read_cost_per_mtok=2,
+            cache_write_cost_per_mtok=None,
+            output_cost_per_mtok=200,
+            supports_prompt_caching=True,
+            supports_vision=False,
+            supports_pdf_input=False,
+            supports_file_input=False,
+            supports_reasoning=True,
+            reasoning_efforts=[],
+            supports_responses_api=True,
+            supports_tools=False,
+            supports_tool_search=False,
+            supports_openai_apply_patch=False,
+            supports_streaming=False,
+            supports_structured_output=True,
+            pricing={
+                "input_cost_per_token_above_272k_tokens": 0.00008,
+                "cache_read_input_token_cost_above_272k_tokens": 0.000004,
+                "output_cost_per_token_above_272k_tokens": 0.0003,
+                "input_cost_per_token_cache_write_30m": 0.00005,
+                "input_cost_per_token_cache_write_12h": 0.0001,
+                "input_cost_per_token_cache_write_30m_above_272k_tokens": 0.0001,
+                "input_cost_per_token_cache_write_12h_above_272k_tokens": 0.0002,
+            },
+        )
+        sources.update(
+            {
+                field: "catalog:openai"
+                for field in (
+                    "input_cost_per_mtok",
+                    "cache_read_cost_per_mtok",
+                    "output_cost_per_mtok",
+                )
+            }
+        )
+        sources.update(
+            {
+                field: "catalog:openai"
+                for field in (
+                    "context_window",
+                    "max_context_window",
+                    "max_input_tokens",
+                    "max_output_tokens",
+                    "supports_vision",
+                    "supports_pdf_input",
+                    "supports_file_input",
+                    "supports_reasoning",
+                    "reasoning_efforts",
+                    "supports_prompt_caching",
+                    "supports_responses_api",
+                    "supports_tools",
+                    "supports_tool_search",
+                    "supports_openai_apply_patch",
+                    "supports_streaming",
+                    "supports_structured_output",
+                    "pricing",
+                )
+            }
+        )
     if hosting == "openai" and model_id.removeprefix("openai/") == "gpt-6.3-astra":
         # Discovery metadata is saved as model overrides, so the direct-API policy
         # must apply here, not only in the runtime merge. The API documents fixed

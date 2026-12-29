@@ -1,7 +1,9 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { tick } from 'svelte';
+import { get } from 'svelte/store';
 import 'fake-indexeddb/auto';
+import { confirmStore, resolveConfirm } from '$lib/stores/confirm';
 import { ProfileIntentStore } from '$lib/profile-intent';
 
 const fixtureProfileIntents = new Map<string, unknown>();
@@ -425,6 +427,43 @@ describe('mounted full and embedded timeline parity (synthetic local data only)'
     expect(screen.getByText('good.png')).toBeInTheDocument();
     await waitFor(() => expect(hydrateComposer(new DocumentDrafts(), fixture.conversationId).input.attachments
       .map((ref) => ref.filename)).toEqual(['failed.zip', 'good.png']));
+    full.unmount();
+  });
+
+  it('keeps an attachment the send left out in the same draft write that clears the sent text', async () => {
+    const send = vi.spyOn(chatV2Api, 'sendMessage').mockImplementation(async (conversationId, transactionId, request) => ({
+      status: 'accepted' as const, client_txn_id: transactionId, client_message_id: request.client_message_id,
+      conversation_id: conversationId, server_time: '2030-04-16T12:00:00Z',
+    }));
+    const failed = { artifact_id: 'local:mounted-held', local_id: 'mounted-held', filename: 'held.zip',
+      mime_type: 'application/zip', kind: 'file' as const, size_bytes: 9, upload_state: 'failed' as const,
+      upload_error: 'Upload failed (502)' };
+    conversationComposer().update(fixture.conversationId, { text: 'Sent without the file', attachments: [failed],
+      chat_mode: null, input_revision: crypto.randomUUID() });
+    // What a reload right after the write that consumes the sent draft would show.
+    const reloadedAfterConsume: Array<{ text: string; files: string[] }> = [];
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+      setItem.call(this, key, value);
+      if (!key.startsWith('composer-v3:cognis-chat-draft:') || key.includes(':retained:')) return;
+      if (!(JSON.parse(value) as { consumed: boolean }).consumed) return;
+      const input = hydrateComposer(new DocumentDrafts(), fixture.conversationId).input;
+      reloadedAfterConsume.push({ text: input.text, files: input.attachments.map((ref) => ref.filename) });
+    });
+    const full = render(FullChat);
+    await screen.findByText('Canonical mounted parity row');
+    const composer = screen.getByRole('textbox', { name: 'Chat message' }) as HTMLTextAreaElement;
+    await waitFor(() => expect(composer.value).toBe('Sent without the file'));
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(get(confirmStore)?.confirmLabel).toBe('Send without them'));
+    resolveConfirm(true);
+
+    await waitFor(() => expect(send).toHaveBeenCalledOnce());
+    expect(send.mock.calls[0][2].content).toBe('Sent without the file');
+    expect(reloadedAfterConsume).toEqual([{ text: '', files: ['held.zip'] }]);
+    await waitFor(() => expect(composer.value).toBe(''));
+    expect(screen.getByText('held.zip')).toBeInTheDocument();
     full.unmount();
   });
 

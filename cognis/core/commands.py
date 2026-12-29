@@ -28,12 +28,13 @@ from cognis.core.agent_profiles import (
     resolve_conversation_agent_profile,
 )
 from cognis.core.chat_modes import CHAT_MODE_CONTEXT_KEY, ChatMode, chat_mode_system_message
+from cognis.core.chat_renewal import is_renewing_chat_context
 from cognis.core.compaction import live_compaction_instruction
 from cognis.core.detached_inference import detached_summary_request, prepare_detached_inference
 from cognis.core.events import Event, EventType
 from cognis.core.inference_preparation import AuxiliaryInference
 from cognis.core.legacy_approvals import escalation_call_id, resolve_legacy_approval
-from cognis.core.long_lived_chat import is_channel_context_type, is_long_lived_chat_context
+from cognis.core.long_lived_chat import is_channel_context_type
 from cognis.core.notifications import NotificationType
 from cognis.core.project_access import (
     ProjectAssignmentError,
@@ -65,6 +66,12 @@ from cognis.runtime_context import RuntimeAccessContext
 logger = get_logger(__name__)
 
 _EXECUTION_PATH_CONTEXT_KEYS = frozenset({"workspace_root", "working_directory"})
+# Commands that read or rotate the active session's history. A chat renewal
+# between turns rotates the session without a running turn, so these wait for
+# it (side threads check it themselves when they pick their source).
+_RENEWAL_EXCLUSIVE_COMMANDS = frozenset(
+    {"/compact", "/summarize", "/fork", "/undo", "/redo", "/recap", "/handoff"}
+)
 _EXACT_SYSTEM_SLASH_COMMANDS = frozenset(
     {
         "/compact",
@@ -1223,6 +1230,14 @@ class CommandDispatcher:
         if not stripped.startswith("/"):
             return None
         has_busy_turn = has_active_turn if has_busy_turn is None else has_busy_turn
+        if stripped.split(maxsplit=1)[0] in _RENEWAL_EXCLUSIVE_COMMANDS:
+            renewing = getattr(self._turn_scheduler, "chat_renewal_in_progress", None)
+            if callable(renewing) and await renewing(conversation.conversation_id):
+                return CommandResult(
+                    type="error",
+                    text="This chat is renewing its session. Try again in a minute.",
+                    data={"code": "chat_renewing"},
+                )
         if is_side_thread_command(stripped):
             # Never takes the turn admission lock: it runs beside a busy turn.
             return await self._handle_btw(
@@ -1591,7 +1606,7 @@ class CommandDispatcher:
                     runtime_factory = self._skill_runtime_factory
                     instruction = live_compaction_instruction(
                         trigger="manual",
-                        long_lived_chat=is_long_lived_chat_context(
+                        long_lived_chat=is_renewing_chat_context(
                             getattr(conversation, "context", None)
                         ),
                     )

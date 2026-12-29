@@ -146,7 +146,9 @@ def test_an_allowed_section_link_validates_and_renders(href: str) -> None:
     normalize_required_rich_payload(_section_payload({"title": "Cars", "link": link}))
 
     html = _html([{"type": "section", "title": "Cars", "link": link}])
-    assert f'<a class="section-link" href="{href}">Go</a></h2>' in html
+    # A link that leaves the document carries the external-link mark after its label.
+    mark = "" if href.startswith("#") else '<span class="external-link-mark" .*?</span>'
+    assert re.search(rf'<a class="section-link" href="{re.escape(href)}">Go{mark}</a></h2>', html)
 
 
 def test_an_export_numbers_repeated_headings_across_pages_in_page_order() -> None:
@@ -417,3 +419,74 @@ def test_a_hero_dek_can_be_bound_to_a_query(tmp_path: Path) -> None:
     )
 
     assert result["blocks"]["$.blocks[0]"]["fields"] == {"dek": "2 cars, one thing coming up"}
+
+
+@pytest.mark.parametrize(
+    ("query", "content"),
+    [
+        (
+            "SELECT '**' || count(*) || ' cars.** Two due.' AS value FROM garage.cars",
+            "**2 cars.** Two due.",
+        ),
+        ("SELECT CAST(NULL AS VARCHAR) AS value", None),
+    ],
+    ids=["text", "null"],
+)
+def test_a_markdown_block_can_take_its_text_from_a_query(
+    tmp_path: Path, query: str, content: str | None
+) -> None:
+    path = tmp_path / "garage.duckdb"
+    with duckdb.connect(str(path)) as connection:
+        connection.execute("CREATE TABLE cars(id VARCHAR)")
+        connection.execute("INSERT INTO cars VALUES ('a'), ('b')")
+    payload, _warnings = normalize_required_rich_payload(
+        {
+            "data_sources": {"garage": {"artifact": "art_" + "0" * 32}},
+            "blocks": [{"type": "markdown", "content": {"query": query}}],
+        }
+    )
+
+    result = evaluate_job(
+        {
+            "payload": payload,
+            "sources": {"garage": {"path": str(path), "format": "duckdb"}},
+            "directory": str(tmp_path),
+            "now": "2026-12-13T09:00:00+00:00",
+            "params": {},
+        }
+    )
+
+    assert result["blocks"]["$.blocks[0]"]["fields"] == {"content": content}
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT 'a' AS text",
+        "SELECT 1 AS value",
+        "SELECT 'a' AS value UNION ALL SELECT 'b'",
+    ],
+    ids=["no-value-column", "not-text", "two-rows"],
+)
+def test_a_markdown_query_that_is_not_one_text_value_fails_its_block(
+    tmp_path: Path, query: str
+) -> None:
+    payload, _warnings = normalize_required_rich_payload(
+        {"blocks": [{"type": "markdown", "content": {"query": query}}]}
+    )
+
+    result = evaluate_job(
+        {
+            "payload": payload,
+            "sources": {},
+            "directory": str(tmp_path),
+            "now": "2026-12-13T09:00:00+00:00",
+            "params": {},
+        }
+    )
+
+    block = result["blocks"]["$.blocks[0]"]
+    assert (block["status"], block["error"], block["fields"]) == ("failed", "binding_failed", {})
+    assert block["diagnostic"] == (
+        "ValueError: markdown content query requires at most one row with a text value"
+    )

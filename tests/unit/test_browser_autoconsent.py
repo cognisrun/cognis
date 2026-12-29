@@ -19,6 +19,11 @@ class _FakeContext:
         self.scripts.append(script)
 
 
+def _autoconsent_config(script: str) -> dict[str, object]:
+    """The configuration the autoconsent script is called with."""
+    return json.loads(script.rsplit("\n})(", 1)[1].rsplit(");", 1)[0])
+
+
 # ---------------------------------------------------------------------------
 # autoconsent
 # ---------------------------------------------------------------------------
@@ -30,11 +35,7 @@ async def test_autoconsent_init_script_registered_when_enabled() -> None:
     ctx = _FakeContext()
     await manager._apply_autoconsent_init_script(ctx)  # noqa: SLF001
     assert len(ctx.scripts) == 1
-    payload = ctx.scripts[0]
-    config_line = payload.splitlines()[0]
-    assert config_line.startswith("window.__cognis_autoconsent = ")
-    cfg_json = config_line.removeprefix("window.__cognis_autoconsent = ").rstrip(";")
-    cfg = json.loads(cfg_json)
+    cfg = _autoconsent_config(ctx.scripts[0])
     assert cfg["action"] == "accept"
     assert cfg["delayMs"] == 800
     assert cfg["disabledHosts"] == []
@@ -53,8 +54,7 @@ async def test_autoconsent_action_reject_propagates() -> None:
     manager = BrowserManager(auto_consent="reject")
     ctx = _FakeContext()
     await manager._apply_autoconsent_init_script(ctx)  # noqa: SLF001
-    cfg_json = ctx.scripts[0].splitlines()[0].split("=", 1)[1].strip().rstrip(";")
-    assert json.loads(cfg_json)["action"] == "reject"
+    assert _autoconsent_config(ctx.scripts[0])["action"] == "reject"
 
 
 @pytest.mark.asyncio
@@ -65,8 +65,7 @@ async def test_autoconsent_disabled_domains_normalized() -> None:
     )
     ctx = _FakeContext()
     await manager._apply_autoconsent_init_script(ctx)  # noqa: SLF001
-    cfg_json = ctx.scripts[0].splitlines()[0].split("=", 1)[1].strip().rstrip(";")
-    assert json.loads(cfg_json)["disabledHosts"] == ["example.com", "foo.bar"]
+    assert _autoconsent_config(ctx.scripts[0])["disabledHosts"] == ["example.com", "foo.bar"]
 
 
 @pytest.mark.asyncio
@@ -95,7 +94,7 @@ async def test_autoconsent_invalid_action_raises() -> None:
 
 @pytest.mark.asyncio
 async def test_fingerprint_hardening_registers_three_scripts_for_ephemeral() -> None:
-    manager = BrowserManager(fingerprint_hardening=True)
+    manager = BrowserManager(runtime="playwright", fingerprint_hardening=True)
     ctx = _FakeContext()
     await manager._apply_fingerprint_hardening_init_scripts(ctx)  # noqa: SLF001
     # audio + battery + viewport (ephemeral keeps viewport jitter)
@@ -106,7 +105,7 @@ async def test_fingerprint_hardening_registers_three_scripts_for_ephemeral() -> 
 
 @pytest.mark.asyncio
 async def test_fingerprint_hardening_drops_viewport_for_persistent_profile() -> None:
-    manager = BrowserManager(fingerprint_hardening=True)
+    manager = BrowserManager(runtime="playwright", fingerprint_hardening=True)
     ctx = _FakeContext()
     await manager._apply_fingerprint_hardening_init_scripts(  # noqa: SLF001
         ctx, profile_id="example-com"
@@ -120,7 +119,7 @@ async def test_fingerprint_hardening_drops_viewport_for_persistent_profile() -> 
 
 @pytest.mark.asyncio
 async def test_fingerprint_hardening_skipped_when_disabled() -> None:
-    manager = BrowserManager(fingerprint_hardening=False)
+    manager = BrowserManager(runtime="playwright", fingerprint_hardening=False)
     ctx = _FakeContext()
     await manager._apply_fingerprint_hardening_init_scripts(ctx)  # noqa: SLF001
     assert ctx.scripts == []
@@ -128,8 +127,8 @@ async def test_fingerprint_hardening_skipped_when_disabled() -> None:
 
 @pytest.mark.asyncio
 async def test_fingerprint_hardening_seed_is_deterministic_per_profile() -> None:
-    m1 = BrowserManager(fingerprint_hardening=True)
-    m2 = BrowserManager(fingerprint_hardening=True)
+    m1 = BrowserManager(runtime="playwright", fingerprint_hardening=True)
+    m2 = BrowserManager(runtime="playwright", fingerprint_hardening=True)
     c1 = _FakeContext()
     c2 = _FakeContext()
     await m1._apply_fingerprint_hardening_init_scripts(c1, profile_id="reddit")  # noqa: SLF001
@@ -139,7 +138,7 @@ async def test_fingerprint_hardening_seed_is_deterministic_per_profile() -> None
 
 @pytest.mark.asyncio
 async def test_fingerprint_hardening_seed_differs_across_profiles() -> None:
-    m = BrowserManager(fingerprint_hardening=True)
+    m = BrowserManager(runtime="playwright", fingerprint_hardening=True)
     c_a = _FakeContext()
     c_b = _FakeContext()
     await m._apply_fingerprint_hardening_init_scripts(c_a, profile_id="reddit")  # noqa: SLF001
@@ -152,6 +151,7 @@ async def test_fingerprint_hardening_seed_differs_across_profiles() -> None:
 @pytest.mark.asyncio
 async def test_fingerprint_hardening_per_evasion_exclusion() -> None:
     manager = BrowserManager(
+        runtime="playwright",
         fingerprint_hardening=True,
         stealth_evasions=["audio_context", "battery_api"],
     )
@@ -168,23 +168,30 @@ async def test_fingerprint_hardening_per_evasion_exclusion() -> None:
 
 
 def test_stage_c_defaults_keep_autoconsent_independent_from_stealth() -> None:
-    on_manager = BrowserManager()  # default playwright + stealth on
+    on_manager = BrowserManager(runtime="playwright")  # stealth on by default
     assert on_manager.auto_consent == "accept"
     assert on_manager.humanize_input is True
     assert on_manager.fingerprint_hardening is True
 
-    off_manager = BrowserManager(stealth_enabled=False)
+    off_manager = BrowserManager(runtime="playwright", stealth_enabled=False)
     assert off_manager.auto_consent == "accept"
     assert off_manager.humanize_input is False
     assert off_manager.fingerprint_hardening is False
 
 
-def test_stage_c_defaults_for_patchright_keep_shared_hardening() -> None:
+def test_stage_c_defaults_for_patchright_leave_the_fingerprint_alone() -> None:
     manager = BrowserManager(runtime="patchright")
-    # Patchright uses shared hardening without stacking Playwright Stealth.
     assert manager.auto_consent == "accept"
     assert manager.humanize_input is True
-    assert manager.fingerprint_hardening is True
+    assert manager.fingerprint_hardening is False
+
+
+def test_patchright_session_cannot_turn_fingerprint_hardening_on() -> None:
+    manager = BrowserManager(runtime="patchright", fingerprint_hardening=True)
+    settings = manager._resolve_session_settings({"fingerprint_hardening": True})  # noqa: SLF001
+
+    assert manager.fingerprint_hardening is False
+    assert settings.as_dict()["fingerprint_hardening"] is False
 
 
 @pytest.mark.asyncio
@@ -201,7 +208,7 @@ async def test_per_session_autoconsent_off_skips_script_without_mutating_default
 
 @pytest.mark.asyncio
 async def test_per_session_fingerprint_hardening_off_skips_without_mutating_default() -> None:
-    manager = BrowserManager(fingerprint_hardening=True)
+    manager = BrowserManager(runtime="playwright", fingerprint_hardening=True)
     ctx = _FakeContext()
     settings = manager._resolve_session_settings({"fingerprint_hardening": False})  # noqa: SLF001
 
@@ -272,7 +279,7 @@ def test_apply_context_defaults_invokes_stage_c_paths(
     """Smoke-test: _apply_context_defaults wires both autoconsent + fingerprint."""
     import asyncio
 
-    manager = BrowserManager()
+    manager = BrowserManager(runtime="playwright")
     ctx = _FakeContext()
 
     # Disable stealth entirely so we don't need playwright_stealth in scope.
@@ -323,6 +330,7 @@ def test_handler_get_manager_constructs_with_stage_c_args() -> None:
             "auto_consent_disabled_domains": "first.com, second.com",
             "humanize_input": True,
             "humanize_intensity": "medium",
+            "runtime": "playwright",
             "fingerprint_hardening": True,
         }
     }

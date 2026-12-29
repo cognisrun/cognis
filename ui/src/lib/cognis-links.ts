@@ -1,4 +1,5 @@
 import { request } from '$lib/api/client';
+import { offlineCache } from '$lib/offline/cache';
 import type { LinkPreviewItem } from '$lib/types/api';
 
 /**
@@ -63,6 +64,7 @@ const MAX_BATCH = 100;
 const CACHE_MS = 5 * 60_000;
 // A long-lived tab forgets the oldest answers rather than every link it ever showed.
 const MAX_CACHED = 1000;
+const MAX_KNOWN = 300;
 
 /**
  * Resolves links in batches: every request made in the same task goes out as one call,
@@ -72,7 +74,15 @@ export function createLinkPreviewResolver(fetcher: Fetcher = fetchPreviews, now:
   const cache = new Map<string, { at: number; value: Promise<LinkPreviewItem> }>();
   // Answers already in, so a re-render can draw the chip at once instead of flashing the link.
   const settled = new Map<string, LinkPreviewItem>();
+  // The last answer seen for a link, kept on the device: a chat drawn again shows it while the current one loads.
+  const known = new Map<string, LinkPreviewItem>();
+  const knownListeners = new Set<() => void>();
   let generation = 0;
+  function learn(item: LinkPreviewItem): void {
+    known.delete(item.link);
+    known.set(item.link, item);
+    while (known.size > MAX_KNOWN) known.delete(known.keys().next().value as string);
+  }
   let queue: Array<{
     href: string;
     generation: number;
@@ -126,7 +136,12 @@ export function createLinkPreviewResolver(fetcher: Fetcher = fetchPreviews, now:
       }
       // Only the newest question for a link may record or drop its answer.
       value.then(
-        (item) => { if (cache.get(href)?.value === value) settled.set(href, item); },
+        (item) => {
+          if (cache.get(href)?.value !== value) return;
+          settled.set(href, item);
+          learn(item);
+          for (const listener of knownListeners) listener();
+        },
         () => {
           if (cache.get(href)?.value !== value) return;
           cache.delete(href);
@@ -140,13 +155,53 @@ export function createLinkPreviewResolver(fetcher: Fetcher = fetchPreviews, now:
       cache.delete(href);
       return this.resolve(href);
     },
+    /** The last answer seen for a link, however old: a stand-in of the right size until the current one is in. */
+    remembered(href: string): LinkPreviewItem | undefined {
+      return known.get(href);
+    },
+    /** Answers kept from an earlier visit; newer answers already seen win. */
+    restore(items: LinkPreviewItem[], forGeneration: number): void {
+      if (forGeneration !== generation) return;
+      for (const item of items) if (!known.has(item.link)) learn(item);
+    },
+    /** The answers to keep, newest last, and a way to hear about new ones. */
+    knownItems(): LinkPreviewItem[] {
+      return [...known.values()];
+    },
+    onKnownChange(listener: () => void): () => void {
+      knownListeners.add(listener);
+      return () => { knownListeners.delete(listener); };
+    },
+    get generation(): number {
+      return generation;
+    },
     /** Forget every answer: they were what the previous account may read. */
     clear(): void {
       generation += 1;
       cache.clear();
       settled.clear();
+      known.clear();
     },
   };
 }
 
 export const linkPreviews = createLinkPreviewResolver();
+
+// Kept in the signed-in account's offline cache, which is dropped with the account.
+const KNOWN_ID = 'link-previews';
+let saveTimer: ReturnType<typeof setTimeout> | undefined;
+linkPreviews.onKnownChange(() => {
+  clearTimeout(saveTimer);
+  const owner = offlineCache.currentOwner;
+  if (!owner) return;
+  saveTimer = setTimeout(() => { void offlineCache.put('meta', KNOWN_ID, linkPreviews.knownItems(), owner); }, 1000);
+});
+offlineCache.onOwnerChange(() => {
+  clearTimeout(saveTimer);
+  // Nothing the previous account saw may be shown, answered late or saved for the next one.
+  linkPreviews.clear();
+  const generation = linkPreviews.generation;
+  void offlineCache.get<LinkPreviewItem[]>('meta', KNOWN_ID).then((items) => {
+    if (Array.isArray(items)) linkPreviews.restore(items, generation);
+  });
+});

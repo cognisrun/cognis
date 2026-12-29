@@ -393,7 +393,10 @@ class InferenceRouter:
         owner_email: str | None = None,
         backend_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        if (request_kwargs or {}).get("cognis_llm_api") in {"embeddings", "systemone"}:
+        request_kwargs = dict(request_kwargs or {})
+        # Set by the controller for models that reject streamed provider requests.
+        nonstreaming = bool(request_kwargs.pop("cognis_nonstreaming", False))
+        if nonstreaming or request_kwargs.get("cognis_llm_api") in {"embeddings", "systemone"}:
             from cognis.providers.llm.recovery import stream_failure
 
             conn = await self._find_executor(
@@ -405,7 +408,6 @@ class InferenceRouter:
             )
             if conn is None:
                 raise RuntimeError("No executor matches the provider selector")
-            request_kwargs = dict(request_kwargs or {})
             usage_binding = take_binding(request_kwargs, model=model)
             backend_metadata, usage_context = executor_metadata(
                 usage_binding,

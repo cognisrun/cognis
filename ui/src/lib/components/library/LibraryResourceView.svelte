@@ -7,6 +7,8 @@
   import { readerPresentation, type LibraryItem } from '$lib/library';
   import { preloadRichViewer } from '$lib/components/rich/preload';
   import { documentFallback, documentReturn, documentReturnHref, documentReturnLabel, leaveDocument } from '$lib/navigation/document-return';
+  import { phonePageDocument } from '$lib/dashboard/phone-dock';
+  import { page } from '$app/state';
 
   // `resolveRef` picks the revision to open; it runs again on retry.
   let { kind, resolveRef, windowMode = false }: {
@@ -28,7 +30,12 @@
     item = null; error = ''; trashed = null;
     if (currentKind !== 'artifact' && currentKind !== 'deliverable') { error = 'Unknown resource type.'; return; }
     // The viewer loads while the revision and its metadata are read, not after them.
-    if (currentKind === 'deliverable') preloadRichViewer();
+    // So is the chrome a page view draws above the content: arriving after it, it pushed the content down.
+    if (currentKind === 'deliverable') {
+      preloadRichViewer();
+      void import('$lib/components/document/DocumentToolbar.svelte').catch(() => undefined);
+      void import('$lib/components/rich/RichPageNavigation.svelte').catch(() => undefined);
+    }
     void resolve().then((ref) => api.library.item(currentKind, ref)).then((result) => {
       if (!cancelled) item = result;
     }).catch((caught) => {
@@ -37,6 +44,15 @@
       else error = caught instanceof Error ? caught.message : 'Resource unavailable.';
     });
     return () => { cancelled = true; };
+  });
+  // The page's document names the phone bar's open item for it.
+  $effect(() => {
+    if (windowMode || !item) return;
+    phonePageDocument.set({
+      pathname: page.url.pathname, title: item.title || 'Untitled document', icon: item.icon ?? null,
+      appConfigurationId: item.app_configuration_id ?? null,
+    });
+    return () => phonePageDocument.set(null);
   });
 </script>
 

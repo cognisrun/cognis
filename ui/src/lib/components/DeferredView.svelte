@@ -1,9 +1,12 @@
 <script lang="ts" generics="T">
   import { onMount, type Snippet } from 'svelte';
+  import { asyncBlockWaiter } from '$lib/chat-v2/row-heights';
 
-  let { load, children, label = 'Loading view…', onCancel, overlay = false }: {
+  let { load, children, placeholder, label = 'Loading view…', onCancel, overlay = false }: {
     load: () => Promise<T>;
     children: Snippet<[T]>;
+    /** Drawn while the view loads instead of the status line, e.g. space the view will take. */
+    placeholder?: Snippet;
     label?: string;
     onCancel?: () => void;
     overlay?: boolean;
@@ -12,6 +15,9 @@
   let failed = $state(false);
   let loading = $state(false);
   let mounted = false;
+  // In a chat row, the row keeps its settled height until the view is there.
+  const waiter = asyncBlockWaiter();
+  $effect(() => waiter.waiting(value === undefined && !failed));
 
   async function retry(): Promise<void> {
     if (loading) return;
@@ -42,6 +48,8 @@
 <svelte:window onkeydown={keydown} />
 {#if value !== undefined}
   {@render children(value)}
+{:else if placeholder && !failed}
+  {@render placeholder()}
 {:else}
   <div class={overlay
     ? 'fixed inset-0 z-50 grid place-content-center gap-3 bg-base/90 p-3 text-sm text-muted'

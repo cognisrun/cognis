@@ -36,7 +36,9 @@ describe('typed JSON operation deadline', () => {
     metadataReadFlights.invalidate();
     await vi.advanceTimersByTimeAsync(10_001);
     await rejected;
-    expect(fetch).toHaveBeenCalledTimes(3);
+    // Invalidation waits for the pending request instead of restarting it; the deadline still ends it.
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][1].signal.aborted).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -131,5 +133,39 @@ describe('typed JSON operation deadline', () => {
     expect(fetch.mock.calls[0][1].method).toBe('POST');
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('rate-limited requests', () => {
+  const limited = (retryAfter?: string) => new Response('', {
+    status: 429, headers: retryAfter ? { 'Retry-After': retryAfter } : {},
+  });
+
+  it('sends a rate-limited read again after Retry-After and returns its answer', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(limited('2'))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ revision: 7 }), { status: 200, headers }));
+    vi.stubGlobal('fetch', fetch);
+    const sidebar = api.conversations.sidebar();
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1_001);
+    await expect(sidebar).resolves.toEqual({ revision: 7 });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives up on a read after three retries and never resends a mutation', async () => {
+    const fetch = vi.fn(async () => limited());
+    vi.stubGlobal('fetch', fetch);
+    const read = api.conversations.sidebar();
+    const readRejected = expect(read).rejects.toMatchObject({ status: 429 });
+    await vi.advanceTimersByTimeAsync(20_000);
+    await readRejected;
+    expect(fetch).toHaveBeenCalledTimes(4);
+
+    fetch.mockClear();
+    const write = api.notifications.resolve('synthetic-mutation', { decision: 'continue' });
+    await expect(write).rejects.toMatchObject({ status: 429 });
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });

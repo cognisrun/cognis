@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from functools import cache
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 
 from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
+from cognis.core import evaluation_runtime
 from cognis.core.task_execution import TaskExecutionFence, TaskExecutionStore
 from cognis.providers.llm.usage_capture import UsageCapture
 from cognis.store.database import create_engine, create_session_factory
@@ -18,6 +21,71 @@ from cognis.store.queries import (
     create_step_run,
     create_task,
 )
+
+_create_all = Base.metadata.create_all
+
+
+@cache
+def _sqlite_schema_script() -> str:
+    """The DDL that SQLAlchemy emits for the full schema, as one script."""
+    engine = sa.create_engine("sqlite://")
+    with engine.begin() as connection:
+        _create_all(connection)
+        statements = connection.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY rowid"
+        ).scalars()
+        script = ";\n".join(["BEGIN", *statements, "COMMIT;"])
+    engine.dispose()
+    return script
+
+
+def _create_all_from_script(bind: Any, tables: Any = None, checkfirst: Any = True) -> None:
+    """``Base.metadata.create_all`` that fills an empty SQLite database from the script.
+
+    Compiling and checking hundreds of tables and indexes again for each test
+    database is a large part of the suite's CPU time. The script commits, so a caller's
+    open transaction keeps the original.
+    """
+    if (
+        tables is not None
+        or not isinstance(bind, sa.Connection)
+        or bind.dialect.name != "sqlite"
+        or bind.exec_driver_sql("SELECT 1 FROM sqlite_master LIMIT 1").first()
+        or bind.connection.driver_connection.in_transaction
+    ):
+        _create_all(bind, tables=tables, checkfirst=checkfirst)
+        return
+    connection: Any = bind.connection.dbapi_connection
+    script = _sqlite_schema_script()
+    if bind.dialect.is_async:
+        connection.run_async(lambda driver: driver.executescript(script))
+    else:
+        connection.executescript(script)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def reuse_sqlite_schema_script() -> Iterator[None]:
+    """Create the full schema of empty SQLite test databases from one prepared script."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Base.metadata, "create_all", _create_all_from_script)
+        yield
+
+
+class _OnDemandEvaluationRuntime(evaluation_runtime.EvaluationRuntime):
+    def start(self) -> None:
+        """Leave each worker to its first job."""
+
+
+@pytest.fixture(scope="session", autouse=True)
+def start_evaluation_workers_on_demand() -> Iterator[None]:
+    """Keep app starts from warming two worker processes that few tests use.
+
+    The app looks the class up when it starts. Tests that import the class themselves
+    get the real one.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(evaluation_runtime, "EvaluationRuntime", _OnDemandEvaluationRuntime)
+        yield
 
 
 @pytest.fixture

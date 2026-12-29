@@ -10,7 +10,7 @@
    * "Label: First +2"; the menu lists the options with a search field when the list is long,
    * as checkboxes (`multiple`) or single choices. A clear button resets a selection.
    */
-  interface Option { value: string; label: string }
+  interface Option { value: string; label: string; image?: string; count?: number }
   interface Props {
     label: string;
     options: Option[];
@@ -23,10 +23,12 @@
     clearable?: boolean;
     locale?: 'cs' | 'en';
     disabled?: boolean;
+    /** The choice reads as the page's title. */
+    title?: boolean;
   }
   let {
     label, options, selected, multiple = false, onchange, inlineLabel = true, clearable = multiple,
-    locale = 'en', disabled = false,
+    locale = 'en', disabled = false, title = false,
   }: Props = $props();
 
   const copy = $derived(locale === 'cs'
@@ -87,12 +89,12 @@
 
 <svelte:window onpointerdown={outside} />
 
-<span class="choice-menu" class:active={selected.length > 0}>
+<span class="choice-menu" class:active={selected.length > 0 && !title} class:title>
   <details bind:this={menu} bind:open ontoggle={opened}>
     <summary class:disabled aria-label={`${label}: ${summary}`} aria-haspopup="menu" aria-controls={panelId}
       onclick={event => { if (disabled) event.preventDefault(); }} onkeydown={triggerKeydown}>
-      <span class="text">{#if inlineLabel}<span class="name">{label}:</span>&nbsp;{/if}<span class="value">{summary}</span></span>
-      <ChevronDown size={14} aria-hidden="true" />
+      <span class="text">{#if inlineLabel && !title}<span class="name">{label}:</span>&nbsp;{/if}<span class="value">{summary}</span></span>
+      <ChevronDown size={title ? 20 : 14} aria-hidden="true" />
     </summary>
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div class="panel" id={panelId} use:anchoredMenu onkeydown={keydown}>
@@ -106,7 +108,9 @@
             <button type="button" role={multiple ? 'menuitemcheckbox' : 'menuitemradio'} aria-checked={checked}
               onclick={() => toggle(option.value)}>
               <span class="box" class:radio={!multiple} class:checked aria-hidden="true">{#if checked}<Check size={12} />{/if}</span>
+              {#if option.image}<img src={option.image} alt="" width="16" height="16" referrerpolicy="no-referrer" />{/if}
               <span>{option.label}</span>
+              {#if option.count !== undefined}<span class="count">{option.count}</span>{/if}
             </button>
           {:else}
             <p class="empty">{copy.noMatch}</p>
@@ -124,6 +128,10 @@
   .choice-menu { display: inline-flex; align-items: center; max-width: 100%; min-width: 0; border: 1px solid var(--rich-control-border, rgb(var(--color-control-border))); border-radius: 8px; background: var(--rich-surface-raised, rgb(var(--color-surface))); color: var(--rich-text, rgb(var(--color-foreground))); }
   .choice-menu.active { border-color: color-mix(in srgb, var(--rich-accent, rgb(var(--color-accent))) 55%, transparent); }
   details { min-width: 0; }
+  /* The page's title, which opens the choice. */
+  .choice-menu.title { border: 0; background: none; }
+  .title summary { max-width: 100%; padding: 0; font-family: var(--rich-font-heading, inherit); font-size: clamp(1.375rem, 1.1rem + 1.2vw, 1.75rem); font-weight: 600; line-height: 1.2; letter-spacing: -.01em; white-space: normal; }
+  .title summary :global(svg) { flex: none; opacity: .6; }
   summary { display: inline-flex; align-items: center; gap: .35rem; min-height: 34px; max-width: 18rem; padding: 0 .6rem; font: inherit; font-size: .8125rem; cursor: pointer; list-style: none; white-space: nowrap; }
   summary::-webkit-details-marker { display: none; }
   summary.disabled { opacity: .6; cursor: default; }
@@ -135,6 +143,8 @@
   [role="menu"] { display: grid; max-height: 18rem; overflow-y: auto; }
   [role="menu"] button { display: flex; align-items: center; gap: .5rem; width: 100%; min-height: 32px; padding: .25rem .45rem; border: 0; border-radius: 6px; background: transparent; color: inherit; font: inherit; font-size: .8125rem; text-align: start; cursor: pointer; }
   [role="menu"] button:hover, [role="menu"] button:focus-visible { background: color-mix(in srgb, var(--rich-accent, rgb(var(--color-accent))) 12%, transparent); outline: none; }
+  .count { margin-inline-start: auto; padding-inline-start: .75rem; opacity: .6; font-variant-numeric: tabular-nums; }
+  img { flex: none; padding: 1px; border-radius: 4px; background: white; object-fit: contain; }
   .box { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 1rem; height: 1rem; border: 1px solid currentColor; border-radius: 4px; opacity: .7; }
   .box.radio { border-radius: 50%; }
   .box.checked { border-color: var(--rich-accent, rgb(var(--color-accent))); background: var(--rich-accent, rgb(var(--color-accent))); color: var(--rich-on-accent, #fff); opacity: 1; }

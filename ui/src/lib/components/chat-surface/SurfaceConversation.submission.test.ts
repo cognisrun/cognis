@@ -8,10 +8,12 @@ import { createIndexedDbChatV2Outbox, IndexedDbChatV2Outbox } from '$lib/chat-v2
 import SurfaceConversation from './SurfaceConversation.svelte';
 import { DocumentDrafts } from '$lib/offline/document-drafts';
 
-const mocks = vi.hoisted(() => ({ send: vi.fn(), confirm: vi.fn(async () => true) }));
+const mocks = vi.hoisted(() => ({ send: vi.fn(), confirm: vi.fn(async () => true),
+  workSend: vi.fn(), transcribe: vi.fn() }));
 vi.mock('$lib/stores/confirm', () => ({ confirmAction: mocks.confirm }));
 vi.mock('$lib/api/client', () => ({
-  api: { conversations: { sidebar: async () => ({ background_work: { items: [] } }) } },
+  api: { conversations: { sidebar: async () => ({ background_work: { items: [] } }) },
+    workItems: { send: mocks.workSend }, stt: { transcribeArtifact: mocks.transcribe } },
 }));
 vi.mock('$lib/chat-v2/api', async (original) => {
   const module = await original<typeof import('$lib/chat-v2/api')>();
@@ -115,7 +117,9 @@ describe('compact durable submission', () => {
     expect(body.attachments.map((ref) => ref.artifact_id)).toEqual(['art_synthetic']);
     expect(screen.getByLabelText('Composer text')).toHaveValue('');
     expect(screen.getByTestId('fixture-attachments')).toHaveTextContent('broken.zip');
-    await waitFor(() => expect(drafts.readComposite(key)?.attachments.map((ref) => ref.filename)).toEqual(['broken.zip']));
+    // The sent input is consumed and what the send left out follows it in the same write.
+    await waitFor(() => expect(drafts.readComposite(key)?.consumed).toBe(true));
+    expect(drafts.readComposite(key)?.next?.attachments.map((ref) => ref.filename)).toEqual(['broken.zip']);
   });
 
   it('adds a pick and sends it right away while the limits request is still pending', async () => {
@@ -316,13 +320,16 @@ describe('compact durable submission', () => {
     expect(await createIndexedDbChatV2Outbox().list(f.conversationId)).toMatchObject([{ status: 'preparing' }]);
   });
 
-  it('preserves newer edits while the captured submission commits', async () => {
+  it('sends the captured text and clears it when a keyboard commits other text meanwhile', async () => {
     const f = await start();
-    await fireEvent.input(screen.getByLabelText('Composer text'), { target: { value: 'new edits' } });
+    // The real field is disabled during a send: only a keyboard's late autocorrection still arrives.
+    await fireEvent.input(screen.getByLabelText('Composer text'), { target: { value: 'corrected by the keyboard' } });
     f.pending.resolve();
     await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
-    expect(screen.getByLabelText('Composer text')).toHaveValue('new edits');
-    expect(screen.getByTestId('fixture-attachments')).toHaveTextContent('synthetic.png');
+    expect(mocks.send).toHaveBeenCalledWith(f.conversationId, expect.any(String),
+      expect.objectContaining({ content: 'keep me' }));
+    await waitFor(() => expect(screen.getByLabelText('Composer text')).toHaveValue(''));
+    expect(screen.getByTestId('fixture-attachments').textContent).toBe('');
   });
 
   it('does not clear a replacement conversation after preparation completes', async () => {
@@ -356,7 +363,7 @@ describe('compact durable submission', () => {
     expect((await createIndexedDbChatV2Outbox().list(f.conversationId))[0].client_txn_id).toBe(original.client_txn_id);
   });
 
-  it('sends a closed preparation, and reopening it keeps the same binding and admits once', async () => {
+  it('sends a closed preparation once, and reopening shows an empty composer', async () => {
     const f = await start();
     const original = (await createIndexedDbChatV2Outbox().list(f.conversationId))[0];
     f.unmount();
@@ -364,9 +371,9 @@ describe('compact durable submission', () => {
     // The conversation sends what the closed view activated.
     await waitFor(async () => expect((await createIndexedDbChatV2Outbox().list(f.conversationId))[0].status).toBe('acked'));
     render(SurfaceConversation, { conversationId: f.conversationId });
-    await waitFor(() => expect(screen.getByLabelText('Composer text')).toHaveValue('keep me'));
-    await fireEvent.click(screen.getByTestId('compact-composer-fixture'));
     await waitFor(() => expect(screen.getByLabelText('Composer text')).toHaveValue(''));
+    expect(screen.getByTestId('fixture-attachments')).toHaveTextContent('');
+    await fireEvent.click(screen.getByTestId('compact-composer-fixture'));
     expect(await createIndexedDbChatV2Outbox().list(f.conversationId)).toHaveLength(1);
     await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
     expect(mocks.send.mock.calls[0][1]).toBe(original.client_txn_id);
@@ -379,5 +386,27 @@ describe('compact durable submission', () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(mocks.send).not.toHaveBeenCalled();
     expect(screen.getByLabelText('Composer text')).toHaveValue('keep me');
+  });
+
+  it('sends a recording to work again with the words it became the first time', async () => {
+    const workItemId = `conv:${crypto.randomUUID()}`;
+    await new DocumentDrafts().writeComposite(`cognis-chat-draft:work-item:${workItemId}`, {
+      input_revision: crypto.randomUUID(), text: '', chat_mode: null, attachments: [{
+        artifact_id: 'art_voice', filename: 'voice.webm', kind: 'audio', mime_type: 'audio/webm', size_bytes: 9, voice_recording: true,
+      }],
+    });
+    mocks.transcribe.mockResolvedValueOnce({ text: 'Post it' }).mockResolvedValue({ text: 'Post it.' });
+    mocks.workSend.mockRejectedValueOnce(new Error('Reply lost')).mockResolvedValue({ id: workItemId });
+    render(SurfaceConversation, { conversationId: crypto.randomUUID(), workItemId });
+    await waitFor(() => expect(screen.getByTestId('fixture-attachments')).toHaveTextContent('voice.webm'));
+
+    await fireEvent.click(screen.getByTestId('compact-composer-fixture'));
+    await screen.findByText('Reply lost');
+    await fireEvent.click(screen.getByTestId('compact-composer-fixture'));
+
+    await waitFor(() => expect(mocks.workSend).toHaveBeenCalledTimes(2));
+    expect(mocks.workSend.mock.calls[0][1]).toBe('Post it');
+    expect(mocks.workSend.mock.calls[1]).toEqual(mocks.workSend.mock.calls[0]);
+    await waitFor(() => expect(screen.getByTestId('fixture-attachments')).toHaveTextContent(''));
   });
 });

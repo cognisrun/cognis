@@ -3,13 +3,21 @@
   import { loadInspectorTabs as loadInspector } from '$lib/components/lazy-component';
   import Button from '$lib/components/ui/Button.svelte';
   import { openHrefInWorkspace } from '$lib/dashboard/launcher';
-  import { onDestroy, onMount, tick, untrack } from 'svelte';
+  import { onDestroy, onMount, setContext, tick, untrack } from 'svelte';
+  import { portal } from '$lib/actions/portal';
+  import ChatHeaderActions from '$lib/components/chat/ChatHeaderActions.svelte';
+  import { takeChatHeaderHost, takeChatHeaderSlot } from '$lib/components/chat/chat-header-slot';
+  import { CommentWorkspace, provideCommentWorkspace } from '$lib/feedback/comment-workspace';
+  import { forkAssistantMessageContext, type ForkAssistantMessage } from '$lib/chat-message-actions';
+  import { SideThreadHub } from '$lib/side-threads/hub.svelte';
+  import { provideSideThreads } from '$lib/side-threads/context';
+  import { addToast } from '$lib/stores/toasts';
+  import { asApiError } from '$lib/api/client';
   import DeferredView from '$lib/components/DeferredView.svelte';
   import SurfaceConversation from './SurfaceConversation.svelte';
   import SurfaceSession from './SurfaceSession.svelte';
   import SelectedSessionLead from './SelectedSessionLead.svelte';
   import { SessionNavigation } from './session-navigation.svelte';
-  import SessionDetailsButton from '$lib/components/session/SessionDetailsButton.svelte';
   import { provideChatNavigation } from '$lib/chat-v2/navigation';
   import {
     conversationTimelineScope,
@@ -55,7 +63,7 @@
     onInitialLoaded,
     composerFocusRequest = null,
     inspectorOpen = variant === 'window',
-    inspectorControlInHeader = false,
+    keepInDock = true,
     inspectorDocked,
     onInspectorStateChange,
     onInspectorWidthChange,
@@ -66,6 +74,9 @@
     composerAriaLabel,
     composerTestId,
     sendAriaLabel,
+    sideThreadId = null,
+    workItemId = null,
+    onOpenAsWindow,
   }: {
     conversationId: string;
     /** Logs only: the session the transcript shows. Other variants follow the conversation's active session. */
@@ -78,8 +89,8 @@
     onInitialLoaded?: (conversationId: string) => void | Promise<void>;
     composerFocusRequest?: string | null;
     inspectorOpen?: boolean;
-    /** The host renders the inspector toggle in its own header (see getInspectorState/toggleInspector). */
-    inspectorControlInHeader?: boolean;
+    /** Off for a chat that cannot be kept in the Dock (a task's control chat). */
+    keepInDock?: boolean;
     /**
      * Set by a workspace window, which sizes itself for the inspector: true when the inspector fits beside the
      * full-width chat column, false when it should overlay the chat. Unset, the container width decides.
@@ -95,6 +106,12 @@
     composerAriaLabel?: string;
     composerTestId?: string;
     sendAriaLabel?: string;
+    /** Shows this side thread of the conversation (its own session) instead of the conversation; follow-ups go to it. */
+    sideThreadId?: string | null;
+    /** The work item that controls this conversation, when the host knows it; otherwise the conversation's detail names it. */
+    workItemId?: string | null;
+    /** Mini: a nested session opens the conversation as a window; the host decides how and closes itself. */
+    onOpenAsWindow?: () => void;
   } = $props();
   const mountId = $props.id();
 
@@ -113,7 +130,11 @@
   let session: SurfaceSession | undefined = $state();
 
   let workspaceElement = $state<HTMLDivElement | null>(null);
-  let narrowToggleContainer = $state<HTMLSpanElement | null>(null);
+  // The header actions live in the host's header row (see provideChatHeaderSlot); a host without one shows none.
+  const headerSlot = takeChatHeaderSlot();
+  const headerHost = takeChatHeaderHost();
+  let headerControls = $state<HTMLElement | null>(null);
+  let searchOpen = $state(false);
   let narrowInspectorElement = $state<HTMLElement | null>(null);
   let narrowLayout = $state(false);
   let containerWidth = $state(0);
@@ -168,6 +189,8 @@
   let resizeFrame: number | null = null;
   /** The root timeline: the task step or session transcript for logs, the conversation otherwise. */
   const rootScope = $derived.by<TimelineScope>(() => {
+    // A side thread's events carry the parent conversation id, so its scope names only the session.
+    if (sideThreadId) return sessionTimelineScope(sideThreadId);
     if (variant !== 'logs') return conversationTimelineScope(effectiveConversationId);
     const label = logsContext?.label;
     return logsContext?.stepRunId && logsContext.taskId
@@ -177,10 +200,13 @@
           session_id: sessionId, label };
   });
   const scope = $derived(navigation.scope);
+  const controllingItemId = $derived(workItemId ?? controller.workItem?.id ?? null);
   const features = $derived(surfaceFeatures(variant, {
     readOnly: !controller.editableForCaller || Boolean(selectedSession),
     scopeKind: scope.kind,
     managed: selectedSession?.node?.kind === 'managed',
+    sideThread: Boolean(sideThreadId),
+    workItem: !controllingItemId ? null : controller.workItem?.closed ? 'closed' : 'usable',
   }));
   const rootAgent = $derived(variant === 'logs'
     ? agents.find((item: Agent) => item.agent_id === logsContext?.stepRun?.agent_id) ?? agents[0] ?? null
@@ -333,14 +359,49 @@
     if (typeof response.data?.conversation_id === 'string' && response.data.conversation_id) {
       effectiveConversationId = response.data.conversation_id;
     }
+    if (response.result_type === 'side_thread_started') {
+      void sideThreads.startBtw(response.data?.thread as import('$lib/side-threads/types').SideThread);
+    }
     void onCommandResponse?.(response);
   }
 
   async function viewSession(selectedSessionId: string, node?: WorkstreamRef): Promise<void> {
+    if (features.navigation === 'window') {
+      onOpenAsWindow?.();
+      return;
+    }
     // An overlaid inspector covers the chat; opening a session from it shows that session.
     if (await navigation.view(selectedSessionId, node) && narrowLayout) setInspectorOpen(false);
   }
   provideChatNavigation(() => scope, viewSession);
+
+  // The conversation-wide comment list, side threads and forking, as on the conversation page.
+  const comments = new CommentWorkspace(() => controller.editableForCaller);
+  const commentState = comments.state;
+  provideCommentWorkspace(comments);
+  $effect(() => { comments.reset(effectiveConversationId); });
+  $effect(() => comments.setRevealer(source => chat?.revealCommentSource(source) ?? Promise.resolve(false)));
+  const sideThreads = new SideThreadHub();
+  provideSideThreads(sideThreads);
+  $effect(() => {
+    const id = variant === 'logs' ? null : effectiveConversationId;
+    const writable = controller.editableForCaller;
+    untrack(() => sideThreads.bind(id, writable));
+  });
+  const forkAssistantMessage: ForkAssistantMessage = async (sourceSessionId, sourceSeq) => {
+    try {
+      const fork = await chatV2Api.forkAssistantMessage(effectiveConversationId, {
+        source_session_id: sourceSessionId,
+        source_seq: sourceSeq,
+      });
+      addToast('Conversation forked.', 'success');
+      openHrefInWorkspace(`/chat/${encodeURIComponent(fork.conversation_id)}`);
+    } catch (caught) {
+      addToast(asApiError(caught).message, 'error', 4000, 'Unable to fork conversation');
+      throw caught;
+    }
+  };
+  setContext(forkAssistantMessageContext, forkAssistantMessage);
 
   async function openWork(category: WorkCategory): Promise<void> {
     inspectorTab = 'work';
@@ -405,8 +466,8 @@
     await tick();
     if (nextOpen && narrowLayout) {
       (focusableInspectorElements()[0] ?? narrowInspectorElement)?.focus({ preventScroll: true });
-    } else if (!nextOpen && restoreFocus && !inspectorControlInHeader) {
-      narrowToggleContainer?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
+    } else if (!nextOpen && restoreFocus) {
+      headerControls?.querySelector<HTMLButtonElement>('[data-testid="chat-header-info"]')?.focus({ preventScroll: true });
     }
   }
 
@@ -549,6 +610,8 @@
     navigation.reset();
     cleanupResize();
     focusedDiagnosticsController.dispose();
+    comments.dispose();
+    sideThreads.dispose();
   });
 </script>
 
@@ -559,17 +622,23 @@
   data-variant={variant}
   data-testid="chat-surface"
 >
-  {#if !inspectorControlInHeader}
-  <div class="flex shrink-0 items-center justify-end border-b border-separator px-3 py-2" data-testid="conversation-mobile-inspector-control">
-    <span bind:this={narrowToggleContainer} data-dashboard-conversation-inspector-toggle>
-      <SessionDetailsButton
-        open={inspectorVisible}
-        ariaControls={inspectorElementId}
-        testId={`${inspectorIdBase}-mobile-toggle`}
-        onclick={() => { void toggleInspector(); }}
-      />
-    </span>
-  </div>
+  {#if $headerSlot}
+    <div bind:this={headerControls} use:portal={$headerSlot} class="flex shrink-0 items-center"
+      data-testid="chat-header-controls" data-find-actions>
+      <ChatHeaderActions conversation={controller.summary && { ...controller.summary, context: controller.context }} {keepInDock} origin={controller.origin}
+        host={headerHost}
+        {searchOpen}
+        onToggleSearch={() => { if (searchOpen) chat?.closeSearch(); else void chat?.openSearch(); }}
+        onOpenSearch={() => { void chat?.openSearch(); }}
+        {comments}
+        infoOpen={inspectorVisible} infoControls={inspectorElementId}
+        onToggleInfo={() => { void toggleInspector(); }} />
+    </div>
+  {/if}
+  {#if $commentState.active || $commentState.list}
+    <DeferredView load={() => import('$lib/components/feedback/FeedbackConversationWorkspace.svelte')} label="Loading comments…">
+      {#snippet children(loaded)}<loaded.default workspace={comments} conversationId={effectiveConversationId} viewport={workspaceElement} />{/snippet}
+    </DeferredView>
   {/if}
   <div class="relative flex min-h-0 flex-1">
     <div
@@ -605,13 +674,18 @@
       <div class="min-h-0 flex-1">
       <SurfaceConversation
         bind:this={chat}
+        bind:searchOpen
         onRuntimeChange={handleRootRuntime}
         {composerFocusRequest}
         conversationId={effectiveConversationId}
+        {sideThreadId}
+        workItemId={features.composerTarget === 'work_item' ? controllingItemId : null}
+        workClosed={controller.workItem?.closed ?? false}
+        ongoingWork={features.ongoingWork}
         timelineScope={scope}
         controllerSessionIds={displayedControllerSessionIds}
         agent={rootAgent}
-        readOnly={!features.composer}
+        readOnly={features.composerTarget !== 'conversation' && features.composerTarget !== 'side_thread'}
         stepRun={logsContext?.stepRun ?? null}
         deliverableFreshness={logsContext?.deliverableFreshness}
         {emptyLabel}
@@ -635,7 +709,7 @@
       </div>
       {/if}
     </div>
-    {#if narrowLayout && inspectorVisible}
+    {#if narrowLayout && inspectorVisible && features.inspector}
       <Button
         variant="ghost"
         size="inline"
@@ -658,7 +732,7 @@
         {@render inspectorTabs()}
       </div>
     {/if}
-    {#if !narrowLayout && inspectorVisible}
+    {#if !narrowLayout && inspectorVisible && features.inspector}
       <aside
         id={inspectorElementId}
         class="relative shrink-0 overflow-y-auto border-l border-separator p-4"

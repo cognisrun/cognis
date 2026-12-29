@@ -439,6 +439,7 @@
     </span>
   {:else if recording}
     <span
+      data-update-hold
       class={`inline-flex items-center gap-2 rounded-full px-2.5 py-1 text-[11px] font-medium ${cancelling ? 'bg-danger-subtle text-danger' : 'bg-danger-subtle text-danger'}`}
       aria-live="polite"
     >

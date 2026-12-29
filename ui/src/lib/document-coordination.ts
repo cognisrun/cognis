@@ -51,8 +51,13 @@ export class DocumentCoordination {
   private metadataQueue: Promise<unknown> = Promise.resolve();
   private controller = new AbortController();
   private verifiedAccount: string | null = null;
+  /** Set while a cached account is shown before the server confirmed it: account leases wait for it. */
+  private confirmation: { promise: Promise<void>; resolve: () => void } | null = null;
   private readonly listeners = new Set<(reason: DocumentInvalidationReason) => void>();
   private readonly verifiedListeners = new Set<() => void>();
+  private readonly suspendedListeners = new Set<() => void>();
+  /** Leases whose action holds a Web Lock (run): they never wait for confirmation while holding it. */
+  private readonly holding = new WeakMap<DocumentLease, number>();
   private readonly unsubscribe: () => void;
 
   constructor(private readonly environment: CoordinationEnvironment) {
@@ -76,9 +81,32 @@ export class DocumentCoordination {
         return { ...this.current, revision: 1 };
       });
     } catch (error) {
-      this.revoke(error instanceof CoordinationUnavailableError ? 'unavailable' : 'changed');
+      // Lost storage was handled where the transaction failed (storageLost).
+      if (!(error instanceof CoordinationUnavailableError)) this.revoke('changed');
       throw error;
     }
+  }
+
+  /**
+   * Storage failed (WebKit drops the IndexedDB connection of a suspended Home Screen app). With a verified
+   * account the document keeps its leases and everything shown with them: account leases wait in `validate()`
+   * until the same account is confirmed again (`verified()`), and end if another account, server or login
+   * replaced it. Without one, leases end as before.
+   */
+  private storageLost(): void {
+    if (!this.verifiedAccount || this.disposed) { this.revoke('unavailable'); return; }
+    if (!this.confirmation) {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => { resolve = done; });
+      this.confirmation = { promise, resolve };
+    }
+    for (const listener of this.suspendedListeners) listener();
+  }
+
+  /** Storage failed while an account is shown; it stays shown until confirmed again or replaced. */
+  onSuspended(listener: () => void): () => void {
+    this.suspendedListeners.add(listener);
+    return () => this.suspendedListeners.delete(listener);
   }
 
   private checkEnvironment(): void {
@@ -90,6 +118,7 @@ export class DocumentCoordination {
     this.controller.abort(new StaleDocumentError());
     this.controller = new AbortController();
     this.verifiedAccount = null;
+    this.releaseConfirmation();
     if (typeof navigator !== 'undefined') {
       navigator.serviceWorker?.controller?.postMessage({ type: 'REVOKE_MEDIA_SCOPE' });
     }
@@ -119,7 +148,7 @@ export class DocumentCoordination {
       return state;
     } catch (error) {
       if (error instanceof StaleDocumentError) throw error;
-      this.revoke('unavailable');
+      this.storageLost();
       throw new CoordinationUnavailableError();
     }
   }
@@ -131,7 +160,7 @@ export class DocumentCoordination {
         return raw;
       });
     } catch (error) {
-      this.revoke(error instanceof CoordinationUnavailableError ? 'unavailable' : 'changed');
+      if (!(error instanceof CoordinationUnavailableError)) this.revoke('changed');
       throw error;
     }
   }
@@ -155,12 +184,33 @@ export class DocumentCoordination {
 
   get blocked(): boolean { return this.current.blocked; }
   get supported(): boolean { return Boolean(this.environment.locks && (this.environment.indexedDB ?? globalThis.indexedDB)); }
-  async resumeCachedAccount(email: string): Promise<boolean> {
+  /**
+   * Use the account this profile last verified without asking the server, so its local data can be shown.
+   * `provisional`: the server is being asked now; account leases (every network request made with one) wait in
+   * `validate()` until `verified()` confirms the account, and end with the lease if it does not. Without it
+   * (offline), leases are usable at once.
+   */
+  async resumeCachedAccount(email: string, provisional = false): Promise<boolean> {
     await this.synchronize();
     if (this.current.blocked || this.current.account !== email.trim().toLowerCase()) return false;
     this.verifiedAccount = this.current.account;
+    if (!provisional) this.releaseConfirmation();
+    else if (!this.confirmation) {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => { resolve = done; });
+      this.confirmation = { promise, resolve };
+    }
     this.notifyVerified();
     return true;
+  }
+
+  /** True while the shown account waits for the server's confirmation. */
+  get provisional(): boolean { return this.confirmation !== null; }
+
+  private releaseConfirmation(): void {
+    const confirmation = this.confirmation;
+    this.confirmation = null;
+    confirmation?.resolve();
   }
   get refreshVersion(): string { return this.current.refresh; }
   get owner(): string | null {
@@ -179,6 +229,7 @@ export class DocumentCoordination {
     });
     lease.assertCurrent();
     this.verifiedAccount = account;
+    this.releaseConfirmation();
     if (typeof navigator !== 'undefined') {
       navigator.serviceWorker?.controller?.postMessage({
         type: 'BIND_MEDIA_SCOPE', owner: `${this.profile}\n${account}`, epoch: this.current.epoch,
@@ -211,10 +262,16 @@ export class DocumentCoordination {
   }
 
   async invalidate(blocked = true, lease = this.capture(false)): Promise<void> {
-    await this.update(lease, (state) => {
-      if (state.account && lease.owner !== `${this.profile}\n${state.account}`) throw new StaleDocumentError();
-      return { ...state, epoch: this.environment.uuid(), account: null, blocked, refresh: '' };
-    });
+    try {
+      await this.update(lease, (state) => {
+        if (state.account && lease.owner !== `${this.profile}\n${state.account}`) throw new StaleDocumentError();
+        return { ...state, epoch: this.environment.uuid(), account: null, blocked, refresh: '' };
+      });
+    } catch (error) {
+      // An explicit sign-out ends this document's account even when storage is lost; it never stays suspended.
+      if (error instanceof CoordinationUnavailableError) this.revoke('unavailable');
+      throw error;
+    }
   }
 
   /** Explicit user login, not an unverified bootstrap or a network callback. */
@@ -252,17 +309,35 @@ export class DocumentCoordination {
       }
     };
     assertCurrent();
-    return {
+    const lease: DocumentLease = {
       owner: account && this.verifiedAccount === account ? `${this.profile}\n${account}` : null,
       signal: controller.signal,
       epoch,
       assertCurrent,
       validate: async () => {
         assertCurrent();
-        await this.synchronize();
+        try {
+          await this.synchronize();
+        } catch (error) {
+          // Storage is gone while the account stays shown: wait below for it to be confirmed again.
+          if (!(requireAccount && error instanceof CoordinationUnavailableError && this.confirmation)) throw error;
+        }
         assertCurrent();
+        // An account lease of a provisionally shown account sends nothing until the server confirmed it.
+        // Revocation (another account, server or login) releases the wait and fails the check below.
+        const confirmation = requireAccount ? this.confirmation : null;
+        if (confirmation) {
+          // Inside a Web Lock it ends instead: re-verifying the account needs that lock (the session refresh).
+          if (this.holding.get(lease)) throw new CoordinationUnavailableError();
+          await new Promise<void>((resolve) => {
+            controller.signal.addEventListener('abort', () => resolve(), { once: true });
+            void confirmation.promise.then(resolve);
+          });
+          assertCurrent();
+        }
       },
     };
+    return lease;
   }
 
   /** Stable namespace, independent of transient login epochs. Never opens legacy stores. */
@@ -289,10 +364,15 @@ export class DocumentCoordination {
       await lease.validate();
       return await locks.request(`cognis:${this.profile}:${name}`, { signal: queue.signal }, async () => {
         clearTimeout(timer);
-        await lease.validate();
-        const result = await action();
-        await lease.validate();
-        return result;
+        this.holding.set(lease, (this.holding.get(lease) ?? 0) + 1);
+        try {
+          await lease.validate();
+          const result = await action();
+          await lease.validate();
+          return result;
+        } finally {
+          this.holding.set(lease, this.holding.get(lease)! - 1);
+        }
       });
     } finally {
       clearTimeout(timer);
@@ -304,12 +384,22 @@ export class DocumentCoordination {
     this.disposed = true;
     this.unsubscribe();
     this.controller.abort(new StaleDocumentError());
+    this.releaseConfirmation();
     this.listeners.clear();
+    this.suspendedListeners.clear();
     this.verifiedListeners.clear();
   }
 }
 
 let instance: DocumentCoordination | undefined;
+
+/**
+ * For requests made without a lease (rich live data): waits while the shown account awaits the server's
+ * confirmation and throws StaleDocumentError when it ends instead. Immediate otherwise, also for share readers.
+ */
+export async function accountConfirmed(): Promise<void> {
+  if (instance?.provisional) await instance.capture().validate();
+}
 
 export function documentCoordination(): DocumentCoordination {
   if (!instance) {

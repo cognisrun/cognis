@@ -75,11 +75,50 @@ it('does not rebase a stale edit over an empty consumed tombstone', async () => 
   });
 });
 
-it('does not treat a missing canonical draft as empty initialization', async () => {
-  const drafts = new DocumentDrafts();
+// A suspended iOS app's storage can come back as last flushed: without this window's newest saves,
+// or without its draft at all. Neither is another window's input, so the newer input is saved.
+it('saves over its own lost writes and a vanished draft without a conflict', async () => {
+  const drafts = new DocumentDrafts(), key = documentCoordination().storageName('composer-v3:draft');
   await drafts.writeComposite('draft', input());
-  localStorage.removeItem(documentCoordination().storageName('composer-v3:draft'));
-  expect(await drafts.persistComposite('draft', input())).toBeNull();
+  const flushed = localStorage.getItem(key)!;
+  await drafts.writeComposite('draft', input());
+  localStorage.setItem(key, flushed);
+  const afterRollback = input();
+  expect(await drafts.persistComposite('draft', afterRollback)).toMatchObject(afterRollback);
+  localStorage.removeItem(key);
+  const afterLoss = input();
+  expect(await drafts.persistComposite('draft', afterLoss)).toMatchObject(afterLoss);
+  expect(new DocumentDrafts().readComposite('draft')).toMatchObject(afterLoss);
+  expect(Object.keys(localStorage).some((key) => key.includes(':retained:'))).toBe(false);
+});
+
+it('replaces only the other window\'s revision the user chose to replace, and retains it', async () => {
+  const drafts = new DocumentDrafts(), other = new DocumentDrafts();
+  await drafts.writeComposite('draft', input());
+  other.readComposite('draft');
+  const theirs = { ...input(), text: 'theirs' }, newer = { ...input(), text: 'theirs, newer' }, ours = input();
+  await other.writeComposite('draft', theirs);
+  expect(await drafts.writeComposite('draft', ours)).toBeNull();
+  const shown = drafts.storedComposite('draft')!.revision;
+  await other.writeComposite('draft', newer);
+  expect(await drafts.writeComposite('draft', ours, { replacing: shown })).toBeNull();
+  expect(new DocumentDrafts().readComposite('draft')).toMatchObject(newer);
+  const replacing = drafts.storedComposite('draft')!.revision;
+  expect(await drafts.writeComposite('draft', ours, { replacing })).toMatchObject(ours);
+  const retainedKey = Object.keys(localStorage).find((key) => key.endsWith(`:retained:${newer.input_revision}`));
+  expect(JSON.parse(localStorage.getItem(retainedKey!)!)).toMatchObject(newer);
+});
+
+// This window opened the other window's draft and saved its edit over it; storage then lost the edit.
+it('saves over another window\'s draft it already saw without a conflict', async () => {
+  const other = new DocumentDrafts(), drafts = new DocumentDrafts(), key = documentCoordination().storageName('composer-v3:draft');
+  await other.writeComposite('draft', input());
+  drafts.readComposite('draft');
+  const flushed = localStorage.getItem(key)!;
+  await drafts.writeComposite('draft', input());
+  localStorage.setItem(key, flushed);
+  const edit = input();
+  expect(await drafts.persistComposite('draft', edit)).toMatchObject(edit);
 });
 
 it('does not reuse one input revision for different content while rebasing empty initialization', async () => {

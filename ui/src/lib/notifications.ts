@@ -8,6 +8,7 @@
 import { api } from '$lib/api/client';
 import { auth } from '$lib/stores/auth';
 import { isNativeHost } from '$lib/native/host';
+import { openNotificationTarget } from '$lib/navigation/document-return';
 
 const PERMISSION_KEY = 'cognis_notification_permission_asked';
 const WEB_PUSH_ENABLED_KEY = 'cognis_web_push_enabled';
@@ -387,7 +388,8 @@ export function showNotification(
     notification.onclick = () => {
       window.focus();
       if (conversationId) {
-        window.location.href = `/chat/${conversationId}`;
+        // The router, not a document load: the app keeps running, in the dashboard's context when the person is there.
+        openNotificationTarget(`/chat/${encodeURIComponent(conversationId)}`);
       }
       notification.close();
     };

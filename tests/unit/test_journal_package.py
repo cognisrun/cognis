@@ -13,6 +13,7 @@ import json
 import re
 import shutil
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -136,6 +137,7 @@ async def test_a_journal_setup_deployment_adopts_in_place(tmp_path: Path) -> Non
             "handlers": [
                 {
                     "agent_id": ATLAS,
+                    "agent_profile_id": "",
                     "active_days": [1, 2, 3, 4, 5],
                     "cron": "0 8-20 * * 1-5",
                     "enabled": True,
@@ -143,6 +145,7 @@ async def test_a_journal_setup_deployment_adopts_in_place(tmp_path: Path) -> Non
                 },
                 {
                     "agent_id": BROOK,
+                    "agent_profile_id": "",
                     "active_days": [1, 2, 3, 4, 5, 6, 7],
                     "cron": "0 7-21 * * *",
                     "enabled": True,
@@ -156,6 +159,7 @@ async def test_a_journal_setup_deployment_adopts_in_place(tmp_path: Path) -> Non
             "triage_interval_minutes": 60,
             "review": {
                 "agent_id": CEDAR,
+                "agent_profile_id": "",
                 "cron": "0 17 * * 5",
                 "enabled": False,
                 "extra_vars": {"note": "review"},
@@ -956,6 +960,79 @@ async def test_a_new_journal_is_created_reconfigured_and_removed(tmp_path: Path)
             assert list(await db.scalars(sa.select(PackageClaimRow))) == []
         detail = await service.get_configuration(OWNER, result.configuration_id)
         assert detail.status == "removed" and detail.resources == []
+
+
+def lay_journal_without_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the bundled Journal 1.4.3, the last one without the profile settings."""
+    root = tmp_path / "system_skills"
+    shutil.copytree(JOURNAL_ROOT, root / "journal")
+    path = root / "journal/cognis-package.json"
+    manifest = json.loads(path.read_text())
+    manifest["version"] = "1.4.3"
+    fields = manifest["config_schema"]["properties"]
+    del fields["handlers"]["items"]["properties"]["agent_profile_id"]
+    del fields["review"]["properties"]["agent_profile_id"]
+    for resource in manifest["resources"]:
+        resource.pop("agent_profile_id", None)
+    path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(package_manifest, "BUNDLED_ROOT", root)
+    bundled_packages.cache_clear()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_an_existing_journal_gets_a_profile_for_a_handler_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    lay_journal_without_profiles(tmp_path, monkeypatch)
+    async with package_env(tmp_path, backend) as env:
+        service = await make_service(env)
+        created = await plan(service, action="configure", config=NEW_CONFIG)
+        result = await service.apply_plan(OWNER, created.plan_id, created.plan_hash)
+        assert result.status == "applied", result
+        fired = datetime(2026, 12, 27, 8, 0, tzinfo=UTC)
+        async with env.factory() as db:
+            for agent_id in (ATLAS, CEDAR):
+                (await db.get(Agent, agent_id)).agent_profiles = {"light": {}}
+            await db.execute(sa.update(Schedule).values(last_fired_at=fired, consecutive_errors=2))
+            await db.commit()
+
+        async def schedules() -> dict[str, tuple[Any, ...]]:
+            async with env.factory() as db:
+                return {
+                    row.name: (row.schedule_id, row.consecutive_errors, row.agent_profile_id)
+                    for row in await db.scalars(sa.select(Schedule))
+                    if row.last_fired_at is not None
+                }
+
+        before = await schedules()
+        monkeypatch.undo()
+        bundled_packages.cache_clear()
+        service = await make_service(env)
+        update = await plan(service, action="configure", configuration_id=result.configuration_id)
+        assert changes(update) == {}
+
+        chosen = {
+            **NEW_CONFIG,
+            "handlers": [
+                {"agent_id": ATLAS, "agent_profile_id": "light"},
+                NEW_CONFIG["handlers"][1],  # type: ignore[index]
+            ],
+            "review": {"agent_id": CEDAR, "agent_profile_id": "light", "enabled": True},
+        }
+        switched = await plan(
+            service, action="configure", configuration_id=result.configuration_id, config=chosen
+        )
+        assert changes(switched) == {
+            f"schedule.handler[{ATLAS}]": ("update", None),
+            "schedule.review": ("update", None),
+        }
+        applied = await service.apply_plan(OWNER, switched.plan_id, switched.plan_hash)
+        assert applied.status == "applied", applied
+        profiles = {f"Journal handler - {ATLAS}": "light", "Journal review": "light"}
+        assert await schedules() == {
+            name: (schedule_id, errors, profiles.get(name))
+            for name, (schedule_id, errors, _) in before.items()
+        }
 
 
 async def test_a_configuration_names_its_resources_as_a_person_knows_them(tmp_path: Path) -> None:

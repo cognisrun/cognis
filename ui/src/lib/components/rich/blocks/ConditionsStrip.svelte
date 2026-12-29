@@ -31,6 +31,8 @@
   $: items = conditions(facts);
   $: decimal = new Intl.NumberFormat(locale);
   $: quote = new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  // Two decimals would show a small rate, such as VND/USD, as zero.
+  $: small = new Intl.NumberFormat(locale, { minimumSignificantDigits: 4, maximumSignificantDigits: 4 });
 </script>
 
 {#if items.length}
@@ -43,7 +45,7 @@
         </span>
       {:else}
         {@const czk = item.symbol.endsWith('/CZK')}
-        <span class="quote">{czk ? item.symbol.slice(0, -4) : item.symbol} {quote.format(item.value)}{czk ? (locale?.startsWith('cs') ? ' Kč' : ' CZK') : ''}</span>
+        <span class="quote">{czk ? item.symbol.slice(0, -4) : item.symbol} {(item.value > 0 && item.value < 1 ? small : quote).format(item.value)}{czk ? (locale?.startsWith('cs') ? ' Kč' : ' CZK') : ''}</span>
       {/if}
     {/each}
   </div>

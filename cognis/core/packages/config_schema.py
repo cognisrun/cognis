@@ -4,7 +4,8 @@ The subset (draft 2020-12): ``type`` (one name or a list), ``properties``,
 ``required``, ``additionalProperties`` (boolean), ``items``, ``enum``,
 ``default``, ``minItems``, ``maxLength``, ``pattern``, ``title``,
 ``description``. Extensions: ``x-cognis`` (widget of a string),
-``x-cognis-filter``, ``x-cognis-agent`` and ``x-cognis-create-only``.
+``x-cognis-filter``, ``x-cognis-agent``, ``x-cognis-create-only`` and
+``x-cognis-profile-of`` (the agent field next to an ``agent_profile`` one).
 Anything else is a manifest error, so a package cannot rely on validation the
 server does not perform.
 """
@@ -34,11 +35,23 @@ _KEYWORDS = frozenset(
         "x-cognis-filter",
         "x-cognis-agent",
         "x-cognis-create-only",
+        "x-cognis-profile-of",
         "x-cognis-readers",
     }
 )
 _TYPES = frozenset({"object", "array", "string", "integer", "number", "boolean", "null"})
-WIDGETS = frozenset({"agent", "executor", "artifact", "timezone", "project", "credential", "cron"})
+WIDGETS = frozenset(
+    {
+        "agent",
+        "agent_profile",
+        "executor",
+        "artifact",
+        "timezone",
+        "project",
+        "credential",
+        "cron",
+    }
+)
 
 
 class ConfigSchemaError(ValueError):
@@ -60,6 +73,8 @@ class WidgetValue:
     path: str
     widget: str
     value: str
+    # For ``agent_profile``: the agent its ``x-cognis-profile-of`` field names.
+    agent: str | None = None
 
 
 def check_schema(schema: Any, path: str = "") -> None:
@@ -77,10 +92,26 @@ def check_schema(schema: Any, path: str = "") -> None:
         raise ConfigSchemaError(f"{path or '/'}: x-cognis {widget!r} needs a string widget")
     if "pattern" in schema:
         re.compile(schema["pattern"])
-    for name, child in (schema.get("properties") or {}).items():
+    properties = schema.get("properties") or {}
+    for name, child in properties.items():
         check_schema(child, f"{path}/{name}")
+        profile_of = child.get("x-cognis-profile-of")
+        if (child.get("x-cognis") == "agent_profile") != (profile_of is not None):
+            raise ConfigSchemaError(
+                f"{path}/{name}: x-cognis 'agent_profile' and x-cognis-profile-of need each other"
+            )
+        if profile_of is not None and (
+            not isinstance(profile_of, str)
+            or not isinstance(properties.get(profile_of), dict)
+            or properties[profile_of].get("x-cognis") != "agent"
+        ):
+            raise ConfigSchemaError(
+                f"{path}/{name}: x-cognis-profile-of must name an agent field next to it"
+            )
     if "items" in schema:
         check_schema(schema["items"], f"{path}/items")
+        if schema["items"].get("x-cognis") == "agent_profile":
+            raise ConfigSchemaError(f"{path}/items: a profile needs an agent field next to it")
 
 
 def _types(schema: dict[str, Any]) -> set[str]:
@@ -118,7 +149,7 @@ def validate_config(schema: dict[str, Any], value: Any) -> tuple[dict[str, Any],
         raise ConfigErrors(errors)
     if not isinstance(result, dict):
         raise ConfigErrors([{"path": "", "message": "config must be an object"}])
-    return result, widgets
+    return result, widgets + chosen_profiles(schema, result)
 
 
 def _validate(
@@ -161,7 +192,7 @@ def _validate(
             errors.append({"path": path, "message": f"is longer than {schema['maxLength']}"})
         if "pattern" in schema and not re.search(schema["pattern"], value):
             errors.append({"path": path, "message": "does not match the required pattern"})
-        if schema.get("x-cognis"):
+        if schema.get("x-cognis") not in {None, "agent_profile"}:
             widgets.append(WidgetValue(path, schema["x-cognis"], value))
     return value
 
@@ -182,6 +213,30 @@ def widget_values(schema: dict[str, Any], value: Any, widget: str) -> list[str]:
     if isinstance(value, list) and isinstance(schema.get("items"), dict):
         return [found for item in value for found in widget_values(schema["items"], item, widget)]
     return []
+
+
+def chosen_profiles(schema: dict[str, Any], value: Any, path: str = "") -> list[WidgetValue]:
+    """The agent profiles a config names, each with its agent; an empty one is not chosen."""
+    found: list[WidgetValue] = []
+    if isinstance(value, dict):
+        for name, child in (schema.get("properties") or {}).items():
+            item = value.get(name)
+            if child.get("x-cognis") != "agent_profile":
+                found += chosen_profiles(child, item, f"{path}/{name}")
+            elif isinstance(item, str) and item:
+                agent = value.get(child["x-cognis-profile-of"])
+                found.append(
+                    WidgetValue(
+                        f"{path}/{name}",
+                        "agent_profile",
+                        item,
+                        agent if isinstance(agent, str) and agent else None,
+                    )
+                )
+    elif isinstance(value, list) and isinstance(schema.get("items"), dict):
+        for index, item in enumerate(value):
+            found += chosen_profiles(schema["items"], item, f"{path}/{index}")
+    return found
 
 
 def create_only_paths(schema: dict[str, Any], path: str = "") -> list[str]:

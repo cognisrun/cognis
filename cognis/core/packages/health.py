@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 import sqlalchemy as sa
@@ -22,10 +23,14 @@ from cognis.api.package_models import (
     PackageHealthSeverity,
     PackageHealthStatus,
 )
+from cognis.core.agent_profiles import resolve_agent_profile
 from cognis.core.packages.adoption import IN_PLACE, in_place
+from cognis.core.packages.config_schema import chosen_profiles
 from cognis.core.packages.manifest import ArtifactGrantSpec, LoadedPackage
 from cognis.core.packages.planner import _PERMISSION_RANK
 from cognis.core.workflow_step_scope import GRANTING_ORIGINS
+from cognis.models.agent import AgentDefinition
+from cognis.models.task import task_input_result_data
 from cognis.store.content_liveness import artifact_live_clause, deliverable_live_clause
 from cognis.store.models import (
     Agent,
@@ -42,6 +47,7 @@ from cognis.store.models import (
 )
 
 APPLY_FAILED = "The last change did not finish. Review the changes again to fix the setup."
+RETRY_UPDATE = "Review the changes again to retry it; only what did not apply is left."
 MISSING = {
     "workflow": "A workflow is missing. Review the setup to replace it.",
     "schedule": "A schedule is missing. Review the setup to replace it.",
@@ -54,6 +60,14 @@ MISSING = {
 }
 SCHEDULE_DISABLED = "A schedule is off. Open it to turn it back on."
 TASK_FAILED = "The last scheduled run failed. Open it to see what happened."
+CHECK_FAILED = (
+    "Its scheduled runs keep failing before they start, so its work is not done. "
+    "Open the schedule to see why."
+)
+PROFILE_MISSING = (
+    "The profile chosen for some of the app’s work is gone or turned off, so the agent’s own "
+    "setting is used. Choose another in the app’s settings."
+)
 TASK_WAITING = "The last scheduled run is waiting. Open it to answer or approve."
 _ISSUE_TITLES: dict[PackageHealthCode, str] = {
     "apply_failed": "Changes didn’t finish",
@@ -62,7 +76,18 @@ _ISSUE_TITLES: dict[PackageHealthCode, str] = {
     "needs_owner_approval": "This app needs the owner's approval",
     "task_failed": "Scheduled run failed",
     "task_waiting": "Scheduled run needs a reply",
+    "data_stale": "Some data is out of date",
+    "profile_missing": "A chosen profile is not available",
 }
+
+
+@dataclass(frozen=True)
+class DataAge:
+    """One thing an app keeps reading: when it was read, and from when that is too long ago."""
+
+    label: str
+    since: str
+    stale_at: datetime | None
 
 
 @dataclass(frozen=True)
@@ -108,12 +133,72 @@ def incident_token(findings: Sequence[Finding]) -> str:
     return hashlib.sha256("\n".join(pairs).encode()).hexdigest()[:32]
 
 
+def data_ages(rows: Sequence[Mapping[str, Any]]) -> list[DataAge]:
+    """The rows of an app's health query (``DataHealthSpec``); ``ValueError`` for any other
+    answer, so one app's query cannot break the health of the others."""
+    ages = []
+    for row in rows:
+        if not row.get("label") or not row.get("since") or "stale_at" not in row:
+            raise ValueError("health rows need label, since and stale_at")
+        stale_at = None
+        if row["stale_at"] is not None:
+            stale_at = datetime.fromisoformat(str(row["stale_at"]))
+            if stale_at.tzinfo is None:
+                raise ValueError("stale_at needs a time zone")
+        ages.append(DataAge(str(row["label"])[:200], str(row["since"])[:40], stale_at))
+    return ages
+
+
+def stale_data(resource_key: str, ages: Sequence[DataAge], now: datetime) -> list[Finding]:
+    """The finding for what the app has not read for too long."""
+    late = [f"{a.label} (since {a.since})" for a in ages if a.stale_at and a.stale_at <= now]
+    if not late:
+        return []
+    return [Finding("warning", "data_stale", f"Not read: {', '.join(late)}.", resource_key)]
+
+
 def grant_permissions(package: LoadedPackage | None) -> dict[str, str]:
     """The permission a package's manifest gives each grant resource, by resource key."""
     return {
         spec.key: spec.permission
         for spec in (package.manifest.resources if package else [])
         if isinstance(spec, ArtifactGrantSpec)
+    }
+
+
+def agent_has_profile(agent: Agent, profile_id: str) -> bool:
+    """Whether the agent can run with this profile now."""
+    from cognis.api.serializers import agent_to_response
+
+    definition = AgentDefinition.model_validate(agent_to_response(agent).model_dump())
+    try:
+        resolve_agent_profile(definition, profile_id)
+    except ValueError:
+        return False
+    return True
+
+
+async def _missing_profiles(
+    db: Any, configurations: Sequence[tuple[PackageConfigurationRow, LoadedPackage | None]]
+) -> set[str]:
+    """The configurations that name a profile their agent no longer has."""
+    chosen = {
+        row.configuration_id: chosen_profiles(package.manifest.config_schema, row.config)
+        for row, package in configurations
+        if package is not None
+    }
+    wanted = {found.agent for items in chosen.values() for found in items if found.agent}
+    if not wanted:
+        return set()
+    agents = {
+        agent.agent_id: agent
+        for agent in await db.scalars(sa.select(Agent).where(Agent.agent_id.in_(sorted(wanted))))
+    }
+    return {
+        configuration_id
+        for configuration_id, items in chosen.items()
+        for found in items
+        if found.agent in agents and not agent_has_profile(agents[found.agent], found.value)
     }
 
 
@@ -128,34 +213,32 @@ async def configuration_health(
             sa.select(PackageLedgerRow).where(PackageLedgerRow.configuration_id.in_(ids))
         ):
             ledgers[item.configuration_id][item.resource_key] = item
-    return await check_health(
-        db,
-        [
-            (row, ledgers[row.configuration_id], grant_permissions(package))
-            for row, package in configurations
-        ],
-    )
+    return await check_health(db, configurations, ledgers)
 
 
 async def check_health(
     db: Any,
-    configurations: Sequence[
-        tuple[PackageConfigurationRow, dict[str, PackageLedgerRow], Mapping[str, str]]
-    ],
+    configurations: Sequence[tuple[PackageConfigurationRow, LoadedPackage | None]],
+    ledgers: Mapping[str, dict[str, PackageLedgerRow]],
 ) -> dict[str, list[Finding]]:
     """The findings of each configuration, errors first, by configuration ID.
 
-    Each configuration comes with its ledger and the permission its package's
-    manifest gives each grant resource (by resource key, as the planner compares).
+    Each configuration comes with its package, whose manifest gives the permission of
+    each grant resource (by resource key, as the planner compares) and names the
+    profiles its settings choose, and with its ledger.
     Resources are read as their configuration's owner, so the queries repeat once
     per distinct owner (a project's apps can have several).
     """
     by_owner: dict[str, list[Any]] = {}
-    for item in configurations:
-        by_owner.setdefault(item[0].owner_email, []).append(item)
+    for row, package in configurations:
+        by_owner.setdefault(row.owner_email, []).append(
+            (row, ledgers[row.configuration_id], grant_permissions(package))
+        )
     results: dict[str, list[Finding]] = {}
     for owner, group in by_owner.items():
         results.update(await _check_owner_health(db, owner, group))
+    for configuration_id in await _missing_profiles(db, configurations):
+        results[configuration_id].append(Finding("warning", "profile_missing", PROFILE_MISSING))
     return results
 
 
@@ -178,14 +261,24 @@ async def _check_owner_health(
             WorkflowRow.workflow_id.in_(found), WorkflowRow.owner_email == owner
         ),
     )
-    schedules: dict[str, tuple[bool, str | None]] = {}
+    schedules: dict[str, tuple[bool, str | None, bool]] = {}
     if schedule_ids := ids("schedule"):
         schedules = {
-            schedule_id: (bool(value), origin)
-            for schedule_id, value, origin in await db.execute(
-                sa.select(Schedule.schedule_id, Schedule.enabled, Schedule.creation_origin).where(
-                    Schedule.schedule_id.in_(schedule_ids), Schedule.created_by == owner
-                )
+            schedule_id: (
+                bool(value),
+                origin,
+                # One failure is retried; a schedule a person paused is only off.
+                (errors or 0) >= 2
+                and (bool(value) or (reason or "").startswith("auto_precheck_failures:")),
+            )
+            for schedule_id, value, origin, errors, reason in await db.execute(
+                sa.select(
+                    Schedule.schedule_id,
+                    Schedule.enabled,
+                    Schedule.creation_origin,
+                    Schedule.consecutive_check_errors,
+                    Schedule.disabled_reason,
+                ).where(Schedule.schedule_id.in_(schedule_ids), Schedule.created_by == owner)
             )
         }
     artifact = sa.func.coalesce(ArtifactRecordRow.lineage_id, ArtifactRecordRow.artifact_id)
@@ -217,6 +310,11 @@ async def _check_owner_health(
         db, owner, [row.configuration_id for row, _, _ in configurations]
     )
     tasks = await _latest_tasks(db, owner, list(schedules))
+    pending = await pending_updates(
+        db,
+        owner,
+        [row.configuration_id for row, _, _ in configurations if row.status == "needs_attention"],
+    )
     alive = {
         "workflow": workflows,
         "schedule": set(schedules),
@@ -230,7 +328,27 @@ async def _check_owner_health(
     results: dict[str, list[Finding]] = {}
     for row, ledger, permissions in configurations:
         found: list[Finding] = []
-        if row.status == "needs_attention":
+        if (
+            row.status == "needs_attention"
+            and row.configuration_id in pending
+            and row.status_detail
+        ):
+            waiting = ledger.get(pending[row.configuration_id][0])
+            found.append(
+                Finding(
+                    "error",
+                    "apply_failed",
+                    f"{row.status_detail} {RETRY_UPDATE}",
+                    # A document adopted in place is named only to readers who may read
+                    # it (``PackageService._as_read_by``); the finding is for everyone.
+                    resource_key=(
+                        waiting.resource_key
+                        if waiting is not None and not in_place(waiting.detail)
+                        else None
+                    ),
+                )
+            )
+        elif row.status == "needs_attention":
             found.append(Finding("error", "apply_failed", APPLY_FAILED))
         missing_files = {
             item.resource_id
@@ -254,7 +372,7 @@ async def _check_owner_health(
                 continue
             if schedule_id is None:
                 continue
-            enabled, origin = schedules[schedule_id]
+            enabled, origin, failing = schedules[schedule_id]
             # A schedule the app adopted keeps its own approval: the app neither set it
             # up nor can restore it (the Schedules page does).
             if origin not in GRANTING_ORIGINS and not in_place(item.detail):
@@ -272,7 +390,9 @@ async def _check_owner_health(
                     Finding("warning", "schedule_disabled", SCHEDULE_DISABLED, key, schedule_id)
                 )
             task_id, status = tasks.get(schedule_id, (None, None))
-            if status == "failed":
+            if failing:
+                found.append(Finding("error", "task_failed", CHECK_FAILED, key, schedule_id))
+            elif status == "failed":
                 found.append(
                     Finding("error", "task_failed", TASK_FAILED, key, schedule_id, task_id)
                 )
@@ -405,26 +525,95 @@ async def _wanted_enabled(
         .group_by(PackagePlanRow.configuration_id)
         .subquery()
     )
+    # A plan that failed after that one still applied its done operations (an update
+    # of a document can fail while the rest applies, ``Applier.run``): they count too,
+    # in the order they applied.
     plans = await db.execute(
-        sa.select(PackagePlanRow.configuration_id, PackagePlanRow.operations).join(
+        sa.select(
+            PackagePlanRow.configuration_id,
+            PackagePlanRow.status,
+            PackagePlanRow.operations,
+            PackagePlanRow.operation_results,
+        )
+        .join(
             latest,
             sa.and_(
                 PackagePlanRow.configuration_id == latest.c.configuration_id,
-                PackagePlanRow.claimed_at == latest.c.at,
-                PackagePlanRow.status == "applied",
+                PackagePlanRow.claimed_at >= latest.c.at,
+                PackagePlanRow.status.in_(("applied", "failed")),
             ),
         )
+        .order_by(PackagePlanRow.claimed_at)
     )
-    return {
-        (configuration_id, op["resource_key"]): bool(op["payload"]["enabled"])
-        for configuration_id, operations in plans
-        for op in operations
-        # The schedules the plan wanted to exist, with their desired state. One adopted
-        # in place is as its owner keeps it: the app wants no state of it.
-        if op["kind"] == "schedule"
-        and op["action"] in {"create", "update", "adopt", "noop"}
-        and op.get("detail") != IN_PLACE
-    }
+    wanted: dict[tuple[str, str], bool] = {}
+    for configuration_id, status, operations, results in plans:
+        done = {
+            item.get("index") for item in results or [] if item and item.get("status") == "done"
+        }
+        for op in operations:
+            # The schedules the plan wanted to exist, with their desired state. One
+            # adopted in place is as its owner keeps it: the app wants no state of it.
+            if (
+                op["kind"] == "schedule"
+                and op["action"] in {"create", "update", "adopt", "noop"}
+                and op.get("detail") != IN_PLACE
+                and (status == "applied" or op["index"] in done)
+            ):
+                wanted[(configuration_id, op["resource_key"])] = bool(op["payload"]["enabled"])
+    return wanted
+
+
+async def pending_updates(
+    db: Any, owner: str, configuration_ids: list[str]
+) -> dict[str, list[str]]:
+    """The operations of each setup that an incomplete apply left waiting for a retry
+    (``Applier.run``), by resource key.
+
+    They wait from the latest plan that left any until a plan applies completely, or
+    until a later plan did them; a plan that failed or was stopped for another reason
+    in between does not end the wait.
+    """
+    if not configuration_ids:
+        return {}
+    plans = await db.execute(
+        sa.select(
+            PackagePlanRow.configuration_id,
+            PackagePlanRow.status,
+            PackagePlanRow.operations,
+            PackagePlanRow.operation_results,
+        )
+        .where(
+            PackagePlanRow.owner_email == owner,
+            PackagePlanRow.configuration_id.in_(configuration_ids),
+            PackagePlanRow.claimed_at.is_not(None),
+        )
+        .order_by(PackagePlanRow.claimed_at.desc())
+    )
+    pending: dict[str, list[str]] = {}
+    settled: set[str] = set()
+    done_later: dict[str, set[str]] = {}
+    for configuration_id, status, operations, results in plans:
+        if configuration_id in settled:
+            continue
+        if status == "applied":
+            settled.add(configuration_id)
+            continue
+        items = [item for item in results or [] if item]
+        waiting = [str(item["resource_key"]) for item in items if item.get("pending")]
+        later = done_later.setdefault(configuration_id, set())
+        if waiting:
+            settled.add(configuration_id)
+            keys = [key for key in waiting if key not in later]
+            if keys:
+                pending[configuration_id] = keys
+            continue
+        keys_by_index = {op["index"]: op["resource_key"] for op in operations or []}
+        later.update(
+            keys_by_index[item["index"]]
+            for item in items
+            if item.get("status") == "done" and item.get("index") in keys_by_index
+        )
+    return pending
 
 
 async def _latest_tasks(db: Any, owner: str, schedule_ids: list[str]) -> dict[str, tuple[str, str]]:
@@ -450,4 +639,127 @@ async def _latest_tasks(db: Any, owner: str, schedule_ids: list[str]) -> dict[st
         .where(Task.created_by == owner, Task.source_type == "scheduler")
         .order_by(Task.task_id)
     )
-    return {str(ref): (task_id, status) for ref, task_id, status in rows}
+    newest = {str(ref): (task_id, status) for ref, task_id, status in rows}
+    superseded = await superseded_failures(
+        db, owner, [task_id for task_id, status in newest.values() if status == "failed"]
+    )
+    return {ref: item for ref, item in newest.items() if item[0] not in superseded}
+
+
+async def superseded_failures(db: Any, owner: str, failed_ids: list[str]) -> set[str]:
+    """The failed tasks that a newer run of the same work has since completed.
+
+    The same work is the same workflow with the same ``vars`` (a sweep's mode), whatever
+    started the run: its schedule, an action or a person. A var that the run's pinned
+    workflow definition maps in ``work`` to a step output is the value that step
+    reported: a quick sweep that took a person's request for a full one reports mode
+    ``full`` from its plan step. A failed run that stopped before that step keeps its
+    var; a completed run that never reported it did unknown work and repairs nothing.
+    A run of another workflow or with other ``vars`` does not repair the failure. A
+    task without a workflow has no identity to compare, so nothing supersedes it.
+    """
+    if not failed_ids:
+        return set()
+    columns = (
+        Task.task_id,
+        Task.workflow_id,
+        Task.created_at,
+        Task.result_data,
+        Task.workflow_state,
+    )
+    failed = {
+        task_id: (workflow_id, created_at, _vars_of(result_data), _work_of(state))
+        for task_id, workflow_id, created_at, result_data, state in await db.execute(
+            sa.select(*columns).where(
+                Task.created_by == owner,
+                Task.task_id.in_(failed_ids),
+                Task.workflow_id.is_not(None),
+            )
+        )
+    }
+    if not failed:
+        return set()
+    wanted = {
+        task_id: {name: found.get(name, value) for name, value in task_vars.items()}
+        for task_id, (_, _, task_vars, (_, found)) in failed.items()
+    }
+
+    def did(run_vars: dict[str, Any], work: tuple[dict[str, str], dict[str, Any]]) -> Any:
+        mapping, found = work
+        if any(name in run_vars and name not in found for name in mapping):
+            return None
+        return {name: found.get(name, value) for name, value in run_vars.items()}
+
+    superseded: set[str] = set()
+    workflows = {row[0] for row in failed.values()}
+    earliest = min(row[1] for row in failed.values())
+    # Newest runs first, a page at a time: the newest same work usually comes early.
+    page = 0
+    while True:
+        batch = [
+            (task_id, workflow_id, created_at, _vars_of(result_data), _work_of(state))
+            for task_id, workflow_id, created_at, result_data, state in await db.execute(
+                sa.select(*columns)
+                .where(
+                    Task.created_by == owner,
+                    Task.status == "completed",
+                    Task.workflow_id.in_(workflows),
+                    Task.created_at > earliest,
+                )
+                .order_by(Task.created_at.desc(), Task.task_id)
+                .offset(page)
+                .limit(200)
+            )
+        ]
+        if not batch:
+            break
+        page += len(batch)
+        superseded |= {
+            task_id
+            for task_id, (workflow_id, created_at, _, _) in failed.items()
+            if task_id not in superseded
+            and any(
+                run_workflow == workflow_id
+                and run_at > created_at
+                and did(run_vars, work) == wanted[task_id]
+                for _, run_workflow, run_at, run_vars, work in batch
+            )
+        }
+        if superseded == set(failed):
+            break
+    return superseded
+
+
+def _work_of(workflow_state: Any) -> tuple[dict[str, str], dict[str, Any]]:
+    """The vars a task's steps reported, as the ``work`` mapping of the definition it
+    pinned names them, and that mapping. Step outputs live in the task's workflow
+    state, also for steps a schedule precheck ran; a step that failed or was skipped
+    reported nothing."""
+    state = workflow_state if isinstance(workflow_state, dict) else {}
+    definition = state.get("effective_workflow_definition")
+    work = definition.get("work") if isinstance(definition, dict) else None
+    if not isinstance(work, dict):
+        return {}, {}
+    outputs: dict[str, Any] = (
+        state["step_outputs"] if isinstance(state.get("step_outputs"), dict) else {}
+    )
+    skipped = set(state.get("skipped_steps") or [])
+    found: dict[str, Any] = {}
+    for var, ref in work.items():
+        step, _, name = str(ref).partition(".")
+        output = outputs.get(step) if step not in skipped else None
+        if not isinstance(output, dict) or output.get("error"):
+            continue
+        metadata = output.get("metadata")
+        # A step skipped by its `when` can still publish `on_skip` fallback outputs.
+        if isinstance(metadata, dict) and metadata.get("skipped"):
+            continue
+        reported = output.get("outputs")
+        value = reported.get(name) if isinstance(reported, dict) else None
+        if isinstance(value, str | int | float | bool):
+            found[var] = value
+    return dict(work), found
+
+
+def _vars_of(result_data: Any) -> dict[str, Any]:
+    return task_input_result_data(result_data).get("vars") or {}

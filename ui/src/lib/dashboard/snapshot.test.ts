@@ -1,8 +1,16 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// The account this document holds (document coordination owner: profile and account).
+const coordination = vi.hoisted(() => ({ owner: 'profile\na@example.com' as string | null }));
+vi.mock('$lib/document-coordination', () => ({ documentCoordination: () => coordination }));
 
 import {
   flushSnapshots, forgetDashboardSnapshots, readSnapshot, settleInitialLoads, trackInitialLoad, writeSnapshot,
 } from './snapshot';
+
+const stored = () => Object.keys(localStorage).filter(key => key.startsWith('cognis.dashboard.snapshot.'));
+
+beforeEach(() => { coordination.owner = 'profile\na@example.com'; });
 
 afterEach(() => {
   forgetDashboardSnapshots();
@@ -17,25 +25,47 @@ describe('the dashboard snapshot', () => {
     expect(readSnapshot(null, 'home')).toBeNull();
   });
 
-  it('survives a reload through session storage', async () => {
+  it('survives the app being closed and started again', async () => {
     writeSnapshot('a@example.com', 'home', { agents: ['atlas'] });
     flushSnapshots('a@example.com');
-    // A reload starts a fresh module with an empty memory, and the same tab storage.
+    // A new start has a fresh module with an empty memory, and the same device storage.
     vi.resetModules();
-    const reloaded = await import('./snapshot');
-    expect(reloaded.readSnapshot('a@example.com', 'home')).toEqual({ agents: ['atlas'] });
+    const restarted = await import('./snapshot');
+    expect(restarted.readSnapshot('a@example.com', 'home')).toEqual({ agents: ['atlas'] });
+    expect(restarted.readSnapshot('b@example.com', 'home')).toBeNull();
+  });
+
+  it('keeps one account on the device', () => {
+    writeSnapshot('a@example.com', 'home', { agents: ['atlas'] });
+    flushSnapshots('a@example.com');
+    coordination.owner = 'profile\nb@example.com';
+    writeSnapshot('b@example.com', 'home', { agents: ['vela'] });
+    flushSnapshots('b@example.com');
+    expect(stored()).toHaveLength(1);
+    expect(localStorage.getItem(stored()[0])).toContain('vela');
+  });
+
+  it('is not written by a window whose account was signed out elsewhere', () => {
+    writeSnapshot('a@example.com', 'home', { agents: ['atlas'] });
+    coordination.owner = null;
+    flushSnapshots('a@example.com');
+    expect(stored()).toEqual([]);
   });
 
   it('is gone after logout', () => {
     writeSnapshot('a@example.com', 'home', { agents: ['atlas'] });
     flushSnapshots('a@example.com');
     forgetDashboardSnapshots();
-    expect(sessionStorage.getItem('cognis.dashboard.snapshot.v1:a@example.com')).toBeNull();
+    expect(stored()).toEqual([]);
     expect(readSnapshot('a@example.com', 'home')).toBeNull();
   });
 
   it('ignores unreadable stored data', () => {
-    sessionStorage.setItem('cognis.dashboard.snapshot.v1:a@example.com', '{not json');
+    writeSnapshot('a@example.com', 'home', { agents: ['atlas'] });
+    flushSnapshots('a@example.com');
+    const [key] = stored();
+    forgetDashboardSnapshots();
+    localStorage.setItem(key, '{not json');
     expect(readSnapshot('a@example.com', 'home')).toBeNull();
   });
 });

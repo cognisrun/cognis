@@ -547,6 +547,10 @@ def test_mark_read_always_emits_authoritative_acknowledgement(
         app = cast(Any, client.app)
         send_to_user = AsyncMock()
         app.state.ws_manager = SimpleNamespace(send_to_user=send_to_user)
+        publish = AsyncMock(return_value=True)
+        monkeypatch.setattr(app.state.cluster_signals, "publish", publish)  # type: ignore[attr-defined]
+        # Stamped by another replica whose clock is ahead.
+        last_message_at = datetime.now(UTC) + timedelta(seconds=30)
 
         async def _seed() -> str:
             async with app.state.session_factory() as session:
@@ -571,19 +575,34 @@ def test_mark_read_always_emits_authoritative_acknowledgement(
                     context_type="web",
                     title="Unread conversation",
                 )
-                last_message_at = datetime.now(UTC)
                 conversation.last_message_at = last_message_at
-                conversation.last_read_at = last_message_at - timedelta(minutes=1)
+                conversation.last_read_at = last_message_at - timedelta(minutes=2)
                 await session.commit()
                 return conversation.conversation_id
 
         conversation_id = client.portal.call(_seed)
         headers = _auth_headers(app, email="user@example.com")
 
+        # What a reload or another device reads before the read: unread, and counted by the rail.
+        assert client.get(f"/api/v1/conversations/{conversation_id}", headers=headers).json()[
+            "has_unread"
+        ]
+        summary = client.get("/api/v1/dashboard/navigation-summary", headers=headers).json()
+        assert [group["count"] for group in summary["chat_groups"] if group["has_unread"]] == [1]
+
         response = client.post(f"/api/v1/conversations/{conversation_id}/read", headers=headers)
 
         assert response.status_code == 200
-        assert response.json() == {"ok": True}
+        body = response.json()
+        assert body["ok"] is True
+        # The client keeps the stored time, so a list from before the read cannot undo it.
+        assert datetime.fromisoformat(body["last_read_at"]) >= last_message_at
+        # The read is the stored cursor: a reload shows the chat read and the rail stops counting it.
+        assert not client.get(f"/api/v1/conversations/{conversation_id}", headers=headers).json()[
+            "has_unread"
+        ]
+        summary = client.get("/api/v1/dashboard/navigation-summary", headers=headers).json()
+        assert [group for group in summary["chat_groups"] if group["has_unread"]] == []
         send_to_user.assert_awaited_once()
         user_email, payload = send_to_user.await_args.args  # type: ignore[union-attr]
         assert user_email == "user@example.com"
@@ -592,6 +611,16 @@ def test_mark_read_always_emits_authoritative_acknowledgement(
         assert payload["has_unread"] is False
         assert isinstance(payload["last_read_at"], str)
         assert isinstance(payload["last_message_at"], str)
+        # Clients on other replicas learn about the read through the cluster.
+        reads = [
+            item.kwargs["scope"]
+            for item in publish.await_args_list
+            if item.args[0] == "conversation_read_changed"
+        ]
+        assert [scope.conversation_id for scope in reads] == [conversation_id]
+        assert app.state.cluster_signals.owner_token_matches(
+            "user@example.com", reads[0].owner_token
+        )
 
         async def _last_read_at() -> datetime | None:
             async with app.state.session_factory() as session:
@@ -1071,6 +1100,13 @@ def test_conversation_deliverable_detail_allows_a_managed_descendant_from_its_co
                     password_hash=app.state.password_hasher.hash("password123"),
                     role="user",
                 )
+                await create_user(
+                    session,
+                    email="other@example.com",
+                    name="Other",
+                    password_hash=app.state.password_hasher.hash("password123"),
+                    role="user",
+                )
                 await create_agent(
                     session,
                     agent_id="agent-controller",
@@ -1126,6 +1162,11 @@ def test_conversation_deliverable_detail_allows_a_managed_descendant_from_its_co
             f"/api/v1/deliverables/{deliverable_id}",
             headers=headers,
         )
+        other_response = client.get(
+            f"/api/v1/deliverables/{deliverable_id}",
+            params={"accessor_conversation_id": controller_conversation_id},
+            headers=_auth_headers(app, email="other@example.com"),
+        )
         controller_response = client.get(
             f"/api/v1/deliverables/{deliverable_id}",
             params={"accessor_conversation_id": controller_conversation_id},
@@ -1137,7 +1178,9 @@ def test_conversation_deliverable_detail_allows_a_managed_descendant_from_its_co
             headers=headers,
         )
 
-        assert unscoped_response.status_code == 404
+        # The owner reads it whatever conversation wrote it; nobody else does.
+        assert unscoped_response.status_code == 200
+        assert other_response.status_code == 404
         assert controller_response.status_code == 200
         assert controller_response.json()["deliverable_id"] == deliverable_id
         assert controller_response.json()["content"] == "Child deliverable"

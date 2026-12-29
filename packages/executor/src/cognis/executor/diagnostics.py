@@ -6,6 +6,7 @@ import asyncio
 import os
 import shutil
 import socket
+import sqlite3
 import ssl
 import sys
 import uuid
@@ -200,11 +201,49 @@ def check_dependencies() -> list[DiagnosticResult]:
     return results
 
 
+def check_receipt_journal(path: Path) -> list[DiagnosticResult]:
+    """Check the tool-call receipt journal read-only and report set-aside copies."""
+    from cognis.executor.call_journal import journal_damage
+
+    results: list[DiagnosticResult] = []
+    if path.is_file():
+        try:
+            damage = journal_damage(path)
+            message = (
+                "integrity check OK"
+                if damage is None
+                else f"damaged ({damage}); the executor sets it aside on its next start"
+            )
+        except sqlite3.Error as exc:
+            damage = type(exc).__name__
+            message = f"unreadable ({damage}); check permissions and disk space"
+        results.append(
+            DiagnosticResult(
+                "receipt-journal", "pass" if damage is None else "fail", "storage", message
+            )
+        )
+    else:
+        results.append(DiagnosticResult("receipt-journal", "info", "storage", "not created yet"))
+    retired = sorted(path.parent.glob("*-retired-*")) if path.parent.is_dir() else []
+    if retired:
+        results.append(
+            DiagnosticResult(
+                "receipt-journal-set-aside",
+                "info",
+                "storage",
+                f"{len(retired)} set-aside journal(s) in {path.parent}, newest "
+                f"{retired[-1].name}; delete them once no longer needed",
+            )
+        )
+    return results
+
+
 async def run_doctor(
     settings: ExecutorSettings,
     *,
     test_connection: bool = False,
     connector: Callable[..., Any] | None = None,
+    receipt_journal: Path | None = None,
 ) -> list[DiagnosticResult]:
     """Run configuration, workspace, dependency, and optional network checks."""
     results: list[DiagnosticResult] = []
@@ -229,6 +268,8 @@ async def run_doctor(
             DiagnosticResult("workspace", "fail", "configuration", "workspace is not a directory")
         )
     results.extend(check_dependencies())
+    if receipt_journal is not None:
+        results.extend(check_receipt_journal(receipt_journal))
     if test_connection:
         results.append(
             await check_controller_connection(

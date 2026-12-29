@@ -74,7 +74,7 @@ describe('Apple safe-area contract', () => {
   it('uses one ordinary bottom comfort inset for application chrome', () => {
     const styles = readFileSync('src/app.css', 'utf8')
       + readFileSync('src/lib/theme/primitives.css', 'utf8');
-    const tabBar = readFileSync('src/lib/components/BottomTabBar.svelte', 'utf8');
+    const tabBar = readFileSync('src/lib/components/PhoneDockBar.svelte', 'utf8');
     const chat = readFileSync('src/routes/(app)/chat/[conversationId]/+page.svelte', 'utf8');
     const compactChat = readFileSync('src/lib/components/chat-surface/SurfaceConversation.svelte', 'utf8');
     const viewport = readFileSync('src/lib/stores/viewport.ts', 'utf8');
@@ -84,7 +84,7 @@ describe('Apple safe-area contract', () => {
     expect(styles).toContain('env(safe-area-inset-bottom, 0px)');
     expect(styles).toContain('env(safe-area-max-inset-bottom, 0px)');
     expect(styles).toContain(":root[data-standalone-pwa='true']");
-    expect(viewport).toContain("root.dataset.standalonePwa = standalonePwa ? 'true' : 'false'");
+    expect(viewport).toContain('root.dataset.standalonePwa = standaloneValue');
     expect(styles).toContain('--app-bottom-control-inset: var(--app-bottom-comfort-inset)');
     expect(styles).toContain('max(var(--app-overlay-gap), var(--app-bottom-control-inset))');
     expect(tabBar).toContain('padding-bottom: var(--app-bottom-control-inset)');
@@ -158,6 +158,6 @@ describe('Apple safe-area contract', () => {
     expect(chat).toContain('app-keyboard-stable-header chat-header-shell relative z-20');
     expect(layout).toContain('app-keyboard-stable-header fixed inset-x-0');
     expect(layout).toContain('top: var(--app-shell-notice-height, 0px)');
-    expect(workspaceWindow).toContain('app-keyboard-stable-header relative z-20 flex min-h-[40px]');
+    expect(workspaceWindow).toContain('app-keyboard-stable-header relative z-20 flex min-h-[44px]');
   });
 });

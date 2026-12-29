@@ -122,6 +122,7 @@ NON_REFERENCE_FIELDS: dict[str, str] = {
     "source": "Mermaid diagram source text",
     "revision_source": "name of a workflow step, not content",
     "photos": "row column holding photo IDs granted through image_purpose",
+    "image_column": "filter facet: name of a declared image column, granted there",
     "documents": "row column holding document IDs granted through document_purpose",
     "max_files": "action file input limit",
     "redact_args": "inline action option, not content",

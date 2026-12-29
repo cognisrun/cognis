@@ -253,44 +253,14 @@ test.describe('Control Center', () => {
     expect(taskDetailRequests).toBe(0);
 
     await page.setViewportSize({ width: 390, height: 844 });
-    let dismissMutationRequests = 0;
-    page.on('request', (request) => {
-      if (
-        request.method() === 'POST'
-        && new URL(request.url()).pathname.includes('/api/v1/attention-actions/')
-      ) dismissMutationRequests += 1;
-    });
-    const mobileAction = needsYou.getByTestId('dashboard-attention-approval-action');
-    await mobileAction.click();
-    const closeButton = page.getByTestId('attention-dialog-close');
-    await expect(closeButton).toBeVisible();
-    const closeBox = await closeButton.boundingBox();
-    expect(closeBox?.width).toBeGreaterThanOrEqual(44);
-    expect(closeBox?.height).toBeGreaterThanOrEqual(44);
-    await closeButton.click();
-    await expect(closeButton).toHaveCount(0);
-    await expect(mobileAction).toBeFocused();
-    expect(dismissMutationRequests).toBe(0);
-    await expect(page.locator('[data-app-content="true"]')).not.toHaveAttribute('data-overlay-scroll-locked');
-    expect(await page.evaluate(() => history.state?.cognisAttentionActionId ?? null)).toBeNull();
-
-    await mobileAction.click();
-    await page.keyboard.press('Escape');
-    await expect(closeButton).toHaveCount(0);
-    await expect(mobileAction).toBeFocused();
-    expect(dismissMutationRequests).toBe(0);
-
-    await mobileAction.click();
+    // A phone has no windows and a request has no page of its own: it opens as the page of the task or chat it belongs to,
+    // in the dashboard's context, with the dock bar under it. Back returns to the dashboard.
+    await needsYou.getByTestId('dashboard-attention-approval-action').click();
+    await expect(page).toHaveURL(/\/(tasks|chat)\/[^/]+$/);
+    await expect(page.getByTestId('attention-dialog-close')).toHaveCount(0);
+    await expect(page.getByTestId('phone-dock-bar')).toBeVisible();
     await page.goBack();
-    await expect(closeButton).toHaveCount(0);
     await expect(page).toHaveURL('/');
-    await expect(mobileAction).toBeFocused();
-    expect(dismissMutationRequests).toBe(0);
-
-    await mobileAction.click();
-    await expect(closeButton).toBeVisible();
-    await closeButton.click();
-    await expect(mobileAction).toBeFocused();
   });
 
   test.use({ serviceWorkers: 'block' });
@@ -1030,7 +1000,7 @@ test.describe('Control Center', () => {
     await expect(modalComposer).toHaveValue('draft survives companion events');
     await expect(mobileChat).toHaveAttribute('data-auto-tail', 'paused');
     await expect(mobileChat.getByText('Loading timeline…')).toHaveCount(0);
-    const mobileInspectorToggle = page.getByTestId('dashboard-entity-modal-inspector');
+    const mobileInspectorToggle = page.getByTestId('dashboard-entity-modal').getByTestId('chat-header-info');
     await expect(page.locator(
       '[data-testid^="dashboard-conversation-inspector-"][data-testid$="-mobile-toggle"]'
     )).toHaveCount(0);
@@ -1108,7 +1078,7 @@ test.describe('Control Center', () => {
     const taskComposer = taskWindow.getByTestId('task-control-composer');
     await taskComposer.fill('Independent task draft');
 
-    await taskWindow.getByLabel('Window layout').click();
+    await taskWindow.getByRole('button', { name: 'More window options' }).click();
     await taskWindow.getByRole('menuitem', { name: 'Right 50%' }).click();
     await expect.poll(() => taskWindow.evaluate((node) => {
       const rect = (node as HTMLElement).getBoundingClientRect();
@@ -1700,7 +1670,7 @@ test.describe('Control Center', () => {
     expect(compactLayout.timelineHeight).toBeGreaterThan(0);
     expect(compactLayout.composerBottom).toBeLessThanOrEqual(compactLayout.bodyBottom + 1);
 
-    await agentWindow.getByLabel('Window layout').click();
+    await agentWindow.getByRole('button', { name: 'More conversation options' }).click();
     await agentWindow.getByRole('menuitem', { name: 'Left 50%' }).click();
     await expect(workspace).toHaveAttribute('data-layout', 'narrow');
     await expect(desktopInspector).toHaveCount(0);
@@ -1728,7 +1698,7 @@ test.describe('Control Center', () => {
     const restoredWorkspace = restoredAgent.getByTestId('conversation-modal-workspace');
     await expect(restoredWorkspace).toHaveAttribute('data-layout', 'narrow');
 
-    const narrowToggle = restoredAgent.getByTestId('workspace-window-inspector-conversation:conv-task-chat');
+    const narrowToggle = restoredAgent.getByTestId('workspace-window-chat-controls-conversation:conv-task-chat').getByTestId('chat-header-info');
     await expect(restoredAgent.getByTestId('conversation-mobile-inspector-control')).toHaveCount(0);
     await expect(narrowToggle).toHaveAttribute('aria-expanded', 'false');
     await narrowToggle.click();
@@ -1799,15 +1769,9 @@ test.describe('Control Center', () => {
     const fillerWindow = page.getByTestId('workspace-window-conversation:conv-task-chat-b');
     await expect(fillerWindow).toBeVisible();
     await page.getByTestId('dashboard-conversation-row-conv-task-chat').getByRole('button').press('Enter');
-    await expect(page.getByText('Visible window limit reached (2). Minimize or close a window before restoring or opening another.')).toBeVisible();
-    await expect(restoredAgent).toHaveAttribute('data-minimized', 'true');
-    await expect(restoredWorkspace).toHaveAttribute('data-read-lifetime', 'retained');
-    expect(targetReadRequests).toBe(readsBeforeCapacity);
-    expect(targetSnapshots).toBe(snapshotsBeforeCapacity);
-
-    await fillerWindow.getByLabel('Close', { exact: true }).click();
-    await page.getByTestId('workspace-dock-restore-conversation:conv-task-chat').click();
+    await expect(page.getByText('Could not open workspace window')).toHaveCount(0);
     await expect(restoredAgent).toHaveAttribute('data-minimized', 'false');
+    await expect(fillerWindow).toBeVisible();
     await expect(restoredWorkspace).toHaveAttribute('data-read-lifetime', 'retained');
     expect(targetSnapshots).toBe(snapshotsBeforeCapacity);
     expect(targetReadRequests).toBe(readsBeforeCapacity);
@@ -1859,7 +1823,7 @@ test.describe('Control Center', () => {
     const headerBox = await page.locator('header').filter({
       has: page.getByRole('button', { name: 'Open navigation' }),
     }).boundingBox();
-    const navBox = await page.getByRole('navigation', { name: 'Primary' }).boundingBox();
+    const navBox = await page.getByRole('navigation', { name: 'Dock' }).boundingBox();
     expect((agentBox?.y ?? 0)).toBeGreaterThanOrEqual(
       (headerBox?.y ?? 0) + (headerBox?.height ?? 0),
     );
@@ -1971,7 +1935,7 @@ test.describe('Control Center', () => {
     await expect(page.getByTestId('dashboard-task-modal-panel-steps')).toBeVisible();
     await page.getByTestId('dashboard-task-modal-tab-control-chat').click();
     await expect(page.getByTestId('task-control-native-chat')).toBeVisible();
-    await expect(page.getByRole('navigation', { name: 'Primary' })).toHaveCount(0);
+    await expect(page.getByRole('navigation', { name: 'Dock' })).toHaveCount(0);
     expect(await page.getByRole('dialog').evaluate((dialog) =>
       dialog.parentElement?.parentElement?.parentElement === document.body
     )).toBe(true);

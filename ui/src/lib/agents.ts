@@ -341,7 +341,7 @@ export function createEmptyAgentForm(): AgentFormState {
     memoryMode: 'full_auto',
     memoryBackendOptions: {},
     guardrailsBackend: 'intaris',
-    analyticsEnabled: true,
+    analyticsEnabled: false,
     intarisEvaluation: DEFAULT_INTARIS_EVALUATION,
     minimumOutcome: '',
     maximumOutcome: '',

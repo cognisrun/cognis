@@ -38,6 +38,14 @@
   const latestStatus = new URLSearchParams(location.search).get('status') ?? 'running';
   const footerFixture = new URLSearchParams(location.search).has('footer');
   let childOpen = $state(true);
+  // The mini chat: anchored to a control on the page, optionally showing a side thread.
+  const miniThread = new URLSearchParams(location.search).get('thread');
+  const miniSecondHost = new URLSearchParams(location.search).has('second');
+  // ?work=<id>: the conversation is controlled by that work item, which takes the owner's messages.
+  const miniWorkItem = new URLSearchParams(location.search).get('work');
+  let miniOpen = $state(true);
+  let miniAnchor = $state<HTMLElement | null>(null);
+  let miniOpenedAsWindow = $state(0);
   let drawerOpenedSession = $state('');
   let inspectorFixtureOpen = $state(true);
   const inspectorFixturePresentation = new URLSearchParams(location.search).get('presentation') as 'overlay' | 'focus' | 'pinned' | null;
@@ -64,6 +72,16 @@
     return [scope.key, scope] as const;
   }));
   const manager = new WorkspaceManager('desktop', { x: 12, y: 12, width: 1500, height: 940 });
+  // A chat window fills the viewport: its title bar is the only header above the chat.
+  const hostedChat = surface === 'window' || surface === 'main';
+  const chatWindowManager = new WorkspaceManager('desktop', { x: 0, y: 0, width: innerWidth, height: innerHeight });
+  if (hostedChat) {
+    const opened = chatWindowManager.open(surface === 'main'
+      ? { kind: 'agent', entityId: 'engineer', title: 'Unified chat acceptance · synthetic data', canonicalHref: '/agents/engineer' }
+      : { kind: 'conversation', entityId: 'acceptance-conversation-3', title: 'Unified chat acceptance · synthetic data',
+        canonicalHref: '/chat/acceptance-conversation-3' });
+    if ('key' in opened) chatWindowManager.applyPreset(opened.key, 'maximize');
+  }
   const retained = new ConversationWorkspace();
   const counters = { publications: 0, retainedPublications: 0, writes: 0, json: 0 };
   onMount(() => {
@@ -110,6 +128,20 @@
 
 {#if surface && !ownerReady}
   <p>Signing in…</p>
+{:else if hostedChat}
+  {#each $chatWindowManager as windowState (windowState.key)}
+    <WorkspaceWindow window={windowState} manager={chatWindowManager}>
+      {#if surface === 'main'}
+        <!-- An agent's main chat as a dashboard window: resolved from the agent, not opened by id. -->
+        <AgentQuickChatModal agent={{ agent_id: 'engineer', name: 'Engineer' } as Agent} onClose={() => {}} embedded />
+      {:else}
+        <!-- Fills the window body like the dashboard's conversation window does. -->
+        <div class="flex h-full min-h-0 flex-col">
+          <ChatSurface variant="window" conversationId="acceptance-conversation-3" sessionId="acceptance-session-3" />
+        </div>
+      {/if}
+    </WorkspaceWindow>
+  {/each}
 {:else if surface}
   <main class="flex h-dvh flex-col bg-canvas text-foreground">
     <header class="flex h-14 shrink-0 items-center justify-between border-b border-separator px-4">
@@ -162,6 +194,24 @@
           <SessionDetailsButton compact open={childInspectorOpen} ariaControls="child-inspector" testId="child-header-info" onclick={() => { childInspectorOpen = !childInspectorOpen; }} />
         {/snippet}
       </SurfaceSession>
+    {:else if surface === 'mini'}
+      <section class="min-h-0 flex-1 p-4 text-sm">
+        <p>Synthetic document text with a <button bind:this={miniAnchor} class="underline" onclick={() => { miniOpen = true; }}>quoted selection</button> in it.</p>
+        <output data-testid="mini-opened-as-window">{miniOpenedAsWindow}</output>
+        {#if miniSecondHost}
+          <div class="mt-4 h-[360px]" data-testid="mini-second-host">
+            <SurfaceConversation conversationId="acceptance-conversation-3" embedded />
+          </div>
+        {/if}
+      </section>
+      {#if miniOpen && miniAnchor}
+        {@const anchorEl = miniAnchor}
+        <ChatPanel conversationId="acceptance-conversation-3" title={miniThread ? 'Explain' : 'Synthetic maintenance chat'}
+          context={miniThread ? 'quoted selection' : ''} sideThreadId={miniThread} workItemId={miniWorkItem}
+          anchor={{ rects: () => [anchorEl.getBoundingClientRect()], focus: () => anchorEl }}
+          onOpenAsWindow={() => { miniOpenedAsWindow += 1; miniOpen = false; }}
+          onClose={() => { miniOpen = false; }} />
+      {/if}
     {:else if surface !== 'task'}
       {#if surface === 'panel'}
         <!-- An app page with the conversation in its side panel (a full sheet on a phone). -->
@@ -169,11 +219,6 @@
           <section class="min-w-0 flex-1 p-4 text-sm text-muted">Synthetic app content beside the conversation.</section>
           <ChatPanel conversationId="acceptance-conversation-3" title="Synthetic maintenance chat" onClose={() => {}} />
         </div>
-      {:else if surface === 'main'}
-        <!-- An agent's main chat as a dashboard window: resolved from the agent, not opened by id. -->
-        <AgentQuickChatModal agent={{ agent_id: 'engineer', name: 'Engineer' } as Agent} onClose={() => {}} embedded inspectorControlInHeader />
-      {:else}
-        <ChatSurface variant="window" conversationId="acceptance-conversation-3" sessionId="acceptance-session-3" />
       {/if}
     {:else if logsOpen}
       {@const latest = attempts[attempts.length - 1]}

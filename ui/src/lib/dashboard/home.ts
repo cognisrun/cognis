@@ -13,7 +13,10 @@ import {
 } from '$lib/dashboard/dashboard';
 import { isSidebarConversationWaiting } from '$lib/conversation-sidebar';
 import { backgroundWorkItemIsRunning } from '$lib/ongoing-work';
+import { formatActivityTime } from '$lib/dashboard/activity-time';
 import { rowNoticeKey } from '$lib/dashboard/notices';
+import { ACTION_LINK } from '$lib/share-links';
+import { canDisplayResource, type LibraryItem } from '$lib/library';
 import { usageWindowName } from '$lib/provider-usage-windows';
 import type {
   Agent,
@@ -39,8 +42,8 @@ export const NEEDS_YOU_LIMIT = 3;
 export const RECENT_CONVERSATIONS_LIMIT = 6;
 /** A phone shows fewer first, so the sections below stay within reach. */
 export const RECENT_CONVERSATIONS_LIMIT_PHONE = 5;
-/** One tile alone looks broken, so the row of recently opened documents waits for a second. */
-export const RECENT_DOCUMENTS_MIN = 2;
+/** Rows the recent documents card shows; the Library has the rest. */
+export const RECENT_DOCUMENTS_LIMIT = 6;
 export const RECENT_CONVERSATIONS_PAGE = 10;
 export const WORK_IN_FLIGHT_LIMIT = 6;
 
@@ -126,7 +129,11 @@ export function isActionRunWork(item: WorkItem): boolean {
  * Where a document action run's person-facing surfaces open: the document (or app) it came from,
  * scrolled to its button. Never the run's task. `null` when the origin does not name an action.
  */
-export function actionRunOpenUrl(item: Pick<WorkItem, 'origin'>): string | null {
+export function actionRunOpenUrl(item: Pick<WorkItem, 'origin' | 'action_run'>): string | null {
+  if (item.action_run) {
+    const { document_id, action, run_id } = item.action_run;
+    return `/d/${encodeURIComponent(document_id)}?${new URLSearchParams({ action, run: run_id })}`;
+  }
   const origin = item.origin;
   const name = origin?.anchor?.split(':')[1];
   if (!origin?.id || !name || !origin.anchor?.startsWith('action:')) return null;
@@ -137,10 +144,11 @@ export function actionRunOpenUrl(item: Pick<WorkItem, 'origin'>): string | null 
 /**
  * What Needs you lists as work: what waits for the person, and each failed document action run, once.
  * The server lists a failure only while it is recent and no later run of the same action replaced it,
- * so a retry that succeeds drops it from this list by itself.
+ * so a retry that succeeds drops it from this list by itself. A failure its agent is on stays in Work.
  */
 export function needsYouWork<T extends WorkItem>(items: readonly T[]): T[] {
-  return items.filter((item) => item.state === 'waiting_for_you' || (item.state === 'failed' && isActionRunWork(item)))
+  return items.filter((item) => item.state === 'waiting_for_you'
+    || (item.state === 'failed' && isActionRunWork(item) && !item.agent_on_it))
     .sort((left, right) => workTime(right) - workTime(left));
 }
 
@@ -158,8 +166,8 @@ const IN_FLIGHT_RANK: Record<string, number> = { paused: 0, failed: 1, running: 
  */
 export function workInFlightItems<T extends WorkItem>(items: readonly T[]): WorkInFlightItems<T> {
   const rows = items.filter((item) => {
-    // A failed action run is one entry in Needs you, not a second one here.
-    if (item.state === 'failed') return !isActionRunWork(item);
+    // A failed action run is one entry in Needs you, not a second one here, unless its agent is on it.
+    if (item.state === 'failed') return !isActionRunWork(item) || item.agent_on_it === true;
     if (item.state === 'paused') return true;
     if (item.state === 'running' || item.state === 'queued') return item.origin?.type !== 'schedule';
     return false;
@@ -232,7 +240,8 @@ export interface RecentDocument {
 
 /**
  * The documents the recent links resolve to. Apps are left out, since the Apps strip always shows them,
- * and so is an app's own entry document. A link the reader may no longer open is dropped.
+ * and so is an app's own entry document. A link the reader may no longer open is dropped, and so is a file
+ * the reader cannot display in a window.
  */
 export function resolveRecentDocuments(
   recents: readonly { href: string; at: number }[],
@@ -244,7 +253,7 @@ export function resolveRecentDocuments(
     const preview = previews.get(recent.href);
     if (!preview?.available || !preview.open_href || preview.kind !== 'document' || !preview.document) continue;
     const { document } = preview;
-    if (isDockAppDocument(document, apps)) continue;
+    if (isDockAppDocument(document, apps) || !canDisplayResource(document)) continue;
     const entry: RecentDocument = {
       key: `document:${document.lineage_id}`, at: recent.at, title: document.title,
       openHref: preview.open_href, document,
@@ -253,6 +262,29 @@ export function resolveRecentDocuments(
     if (!known || known.at < entry.at) byKey.set(entry.key, entry);
   }
   return [...byKey.values()].sort((left, right) => right.at - left.at);
+}
+
+/**
+ * The documents and files most recently created or updated, newest first, as the Library lists them: one row per
+ * document, none the Apps strip already shows, none the reader cannot display.
+ */
+export function recentlyUpdatedDocuments(items: readonly LibraryItem[], apps: readonly PackageConfigurationSummary[]): LibraryItem[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    const key = item.lineage_id ?? `${item.kind}:${item.id}`;
+    if (seen.has(key) || isDockAppDocument(item, apps) || !canDisplayResource(item)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/** "Updated 10 min. ago · by Agent name": what happened to the document and who did it. */
+export function documentByline(item: LibraryItem, userEmail: string | null | undefined, now = Date.now()): string {
+  const when = formatActivityTime(item.updated_at, { now });
+  const parts = [`${item.revision > 1 ? 'Updated' : 'Created'} ${when}`.trim()];
+  if (item.origin === 'agent') parts.push(`by ${item.agent_name ?? 'an agent'}`);
+  else if (item.origin === 'user' && userEmail && item.owner_email === userEmail) parts.push('by you');
+  return parts.join(' · ');
 }
 
 export interface RecentConversationsInput {
@@ -384,9 +416,6 @@ function quickConversationAction(conversation: Conversation): AttentionActionSum
     && action.can_resolve === true && action.has_action_form === true
   )) ?? null;
 }
-
-/** A link to a document (or app) at one of its actions, as a failed action's notification carries. */
-const ACTION_LINK = /^\/(d|apps)\/[^/?#]+\?action=/;
 
 /** The task or conversation a link opens (`/tasks/<id>`, `/chat/<id>`), as `task:<id>` or `chat:<id>`. */
 function underlyingOfHref(href: string): string | null {

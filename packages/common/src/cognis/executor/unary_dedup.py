@@ -23,6 +23,7 @@ REPLAY_SAFE_UNARY_METHODS = frozenset(
         "llm.discover_models",
         "llm.discover_voices",
         "executor.mcp.reload_credentials",
+        "executor.mcp.replace_server",
     }
 )
 

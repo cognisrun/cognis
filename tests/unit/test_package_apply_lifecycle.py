@@ -533,6 +533,14 @@ async def test_apply_reports_rich_binding_without_private_diagnostics(
             "guard",
             ("data_rejected", "The change did not pass the app’s data checks."),
         ),
+        (
+            "named guard",
+            (
+                "data_rejected",
+                "The change did not pass the app’s data checks: "
+                "38 rows break the rule item_without_link.",
+            ),
+        ),
         ("engine", ("sql_commit_failed", "The app could not save the data.")),
         (
             "unexpected",
@@ -554,6 +562,12 @@ async def test_upstream_failure_text_never_reaches_the_person(
         if upstream == "guard":
             # A statement's error() quotes the row it judged.
             return sql_error("sql_user_error", message=f"item {UPSTREAM_SECRET}: unknown state")
+        if upstream == "named guard":
+            return sql_error(
+                "sql_user_error",
+                message=f"item {UPSTREAM_SECRET}: no link",
+                fields={"rule": "item_without_link", "rows": 38},
+            )
         if upstream == "engine":
             return sql_error(
                 "sql_invalid_statement",

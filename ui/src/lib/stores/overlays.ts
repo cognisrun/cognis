@@ -7,6 +7,8 @@ interface OverlayEntry {
   kind: OverlayKind;
   blocksChrome: boolean;
   locksScroll: boolean;
+  /** The overlay is the page itself (a document's docked full view): page gestures such as swipe back still apply. */
+  page?: boolean;
   root?: () => HTMLElement | null;
 }
 
@@ -92,7 +94,15 @@ export const blockingOverlayActive = readable(false, (set) => {
   return () => listeners.delete(listener);
 });
 
-export function registerOverlay(options: { kind: OverlayKind; blocksChrome: boolean; locksScroll?: boolean; root?: () => HTMLElement | null }): {
+/** Whether an overlay covers the page, as opposed to being the page. */
+export const coveringOverlayActive = readable(false, (set) => {
+  const listener = (): void => set(entries.some((entry) => !entry.page));
+  listeners.add(listener);
+  listener();
+  return () => listeners.delete(listener);
+});
+
+export function registerOverlay(options: { kind: OverlayKind; blocksChrome: boolean; locksScroll?: boolean; page?: boolean; root?: () => HTMLElement | null }): {
   id: string;
   unregister: () => void;
 } {

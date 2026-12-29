@@ -484,6 +484,25 @@ async def get_signed_url(
     }
 
 
+async def _current_text(
+    request: Request, deliverable: Any, *, viewer_email: str | None = None
+) -> str:
+    """The document's text as of now; a live one that cannot be evaluated is retryable."""
+    from cognis.core.deliverable_preview import current_text
+    from cognis.core.evaluation_runtime import EvaluationError
+
+    try:
+        return await current_text(
+            deliverable,
+            session_factory=request.app.state.session_factory,
+            viewer_email=viewer_email,
+        )
+    except EvaluationError as exc:
+        raise api_exception(
+            503, str(exc), "The document's data cannot be evaluated right now; try again"
+        ) from exc
+
+
 @router.get("/{artifact_id}/text-preview")
 async def get_text_preview(request: Request, artifact_id: str) -> dict[str, object]:
     user = require_current_user(request)
@@ -496,12 +515,13 @@ async def get_text_preview(request: Request, artifact_id: str) -> dict[str, obje
         if ref is None:
             raise api_exception(404, "not_found", "Artifact not found")
         note_content_access("deliverable", artifact_id, "person")
+        text = await _current_text(request, ref.deliverable, viewer_email=user.email)
         return {
             "artifact_id": artifact_id,
             **_text_preview_payload(
                 filename=ref.filename,
                 content_type=ref.mime_type,
-                content=ref.content_bytes,
+                content=text.encode(),
             ),
         }
 
@@ -613,7 +633,8 @@ async def _serve_signed_deliverable(
         if not await public_ref_allowed(session, deliverable_id):
             raise api_exception(404, "not_found", "Artifact not found")
         ref = await get_deliverable_ref_unscoped(session, artifact_store, deliverable_id)
-    if ref is not None and mode == "download" and filename != ref.filename:
+    authoring_source = ref is not None and mode == "download" and filename != ref.filename
+    if ref is not None and authoring_source:
         from cognis.core.content_refs import deliverable_authoring_source
 
         ref = deliverable_authoring_source(ref)
@@ -636,13 +657,17 @@ async def _serve_signed_deliverable(
             status_code=307,
             headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
         )
+    content = ref.content_bytes
+    if not authoring_source:
+        # The document's text, not its authoring source: as of now for a live one.
+        content = (await _current_text(request, ref.deliverable)).encode()
     headers = _artifact_response_headers(
         filename=ref.filename,
         content_type=ref.mime_type,
-        content_length=ref.size_bytes,
+        content_length=len(content),
         mode=mode,
     )
-    return Response(content=ref.content_bytes, media_type=ref.mime_type, headers=headers)
+    return Response(content=content, media_type=ref.mime_type, headers=headers)
 
 
 @router.get("/content/{namespace}/{object_id}/{filename:path}")

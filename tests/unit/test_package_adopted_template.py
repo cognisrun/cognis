@@ -115,9 +115,11 @@ async def source_of(env: PackageEnv, artifact_id: str) -> dict[str, bytes]:
 async def bags(env: PackageEnv, lineage: str) -> Any:
     """What the document's live data shows now: the count of bags in its data file."""
     head = await head_of(env, lineage)
-    shown = await RichDataService(env.factory, env.store, env.runtime).evaluate(
-        head, {}, strict=True
-    )
+    service = RichDataService(env.factory, env.store, env.runtime)
+    try:
+        shown = await service.evaluate(head, {}, strict=True)
+    finally:
+        await service.close()
     return shown.model_dump()["blocks"]["$.blocks[0]"]["fields"]["value"]
 
 
@@ -231,6 +233,41 @@ async def test_a_changed_template_updates_the_same_document_and_its_live_data(
             ),
         )
         assert {op.action for op in again.operations} == {"noop"}
+
+
+@BACKENDS
+async def test_a_template_may_declare_a_chat_but_not_one_that_revises_the_document(
+    tmp_path: Path, backend: str
+) -> None:
+    async with package_env(tmp_path, backend) as env:
+        document, _configuration_id, source = await made_app(env)
+        first = (await head_of(env, document)).deliverable_id
+        template = json.loads((await source_of(env, source))[TEMPLATE])
+        chat = {"greeting": "Ask about the shelf."}
+
+        revising = {**template, "chat": {**chat, "allow_revisions": True}}
+        released = await release_package(
+            service(env),
+            OWNER,
+            PackageReleaseRequest(package_id=APP, files={TEMPLATE: json.dumps(revising)}),
+        )
+        assert [(plan.plan, plan.error) for plan in released.plans] == [
+            (None, "invalid_manifest_value")
+        ]
+        assert await revisions(env, document) == [first]
+
+        plan = await release(env, {TEMPLATE: json.dumps({**template, "chat": chat})})
+        assert (await apply(env, plan)).status == "applied"
+        head = await head_of(env, document)
+        assert head.rich_payload["chat"]["greeting"] == "Ask about the shelf."
+        assert head.render_metadata["chat_step_profile"] == "system:document-chat"
+        # A later release changes the document that has a chat like any other.
+        template = json.loads((await source_of(env, source))[TEMPLATE])
+        template["title"] = "The shelf"
+        assert (await apply(env, await release(env, {TEMPLATE: json.dumps(template)}))).status == (
+            "applied"
+        )
+        assert (await head_of(env, document)).title == "The shelf"
 
 
 @BACKENDS
@@ -452,6 +489,48 @@ async def test_a_picture_the_document_shows_stays_through_an_update(
         head = await head_of(env, document)
         assert head.rich_payload["title"] == "Káva doma"
         assert head.rich_payload["blocks"][1]["assets"] == {"bean": record.artifact_id}
+
+
+@BACKENDS
+async def test_a_template_showing_another_file_is_refused_when_planned(
+    tmp_path: Path, backend: str
+) -> None:
+    """Apply lets an adopted document show only the files its reviewed head shows and the
+    app's own pictures. A template naming any other file of the owner's (which the owner's
+    agents could publish in a draft) is refused when planned, not after review."""
+    async with package_env(tmp_path, backend) as env:
+        pictures = []
+        for color in ((90, 60, 30), (30, 60, 90)):
+            image = BytesIO()
+            Image.new("RGB", (16, 16), color).save(image, format="PNG")
+            record, _ = await write_artifact_document(
+                session_factory=env.factory,
+                artifact_store=env.store,
+                actor=ContentActor(OWNER, None, None, None, human=True),
+                content=image.getvalue(),
+                filename="bean.png",
+                mime_type="image/png",
+                kind="image",
+                purpose="user_artifact",
+            )
+            pictures.append(record.artifact_id)
+        document, _, source = await made_app(env, picture=pictures[0])
+        first = (await head_of(env, document)).deliverable_id
+        template = json.loads((await source_of(env, source))[TEMPLATE])
+        template["blocks"][1]["assets"]["roast"] = pictures[1]
+
+        released = await release_package(
+            service(env),
+            OWNER,
+            PackageReleaseRequest(
+                package_id=APP, files={TEMPLATE: json.dumps(template, ensure_ascii=False)}
+            ),
+        )
+
+        (planned,) = released.plans
+        assert (planned.plan, planned.error) == (None, "invalid_manifest_value")
+        assert planned.message is not None and "images/" in planned.message
+        assert await revisions(env, document) == [first]
 
 
 @BACKENDS

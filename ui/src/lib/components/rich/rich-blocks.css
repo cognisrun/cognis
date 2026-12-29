@@ -1393,6 +1393,14 @@
   max-width: 68ch;
 }
 
+/* Fine print: quieter and on its own tighter leading. */
+.rich-markdown small {
+  color: var(--rich-muted);
+  font-size: var(--rich-fs-sm);
+  line-height: var(--rich-lh-normal);
+}
+.rich-markdown p:has(> small:only-child) { line-height: var(--rich-lh-normal); }
+
 .rich-markdown ul,
 .rich-markdown ol {
   margin: .7rem 0;
@@ -1775,6 +1783,24 @@
     grid-column: span 1 !important;
   }
 }
+
+/* A split whose second column has nothing to show (its lists came back empty) gives the first the whole width. */
+.rich-grid[data-rich-grid-layout^='split']:has(> .rich-block-list > .rich-block-anchor:nth-child(2):last-child > :is(.empty-table-marker, .rich-data-table[hidden])),
+.rich-grid[data-rich-grid-layout^='split']:has(> .rich-block-list > .rich-block-anchor:nth-child(2):last-child > section.rich-panel):not(:has(
+  > .rich-block-list > .rich-block-anchor:last-child > .rich-panel > :is(header, .rich-markdown),
+  > .rich-block-list > .rich-block-anchor:last-child > .rich-panel > .rich-stack > .rich-block-list > :not(.rich-block-anchor),
+  > .rich-block-list > .rich-block-anchor:last-child > .rich-panel > .rich-stack > .rich-block-list > .rich-block-anchor > :not([hidden], .rich-legacy-anchor, .rich-stale-note)
+)) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* Too narrow for a side column that can still be read, such as a window on half an iPad: stack. */
+@container rich-inline (max-width: 560px) {
+  .rich-grid[data-rich-grid-layout^='split'] { grid-template-columns: minmax(0, 1fr); }
+  .rich-grid[data-rich-grid-layout^='split'] > .rich-block-list > .rich-block-anchor { grid-column: span 1 !important; }
+}
+
+.rich-stale-note { margin: 0; color: var(--rich-muted); font-size: var(--rich-fs-sm); }
 
 /* Embedded rich cards can be narrow even in a wide desktop viewport. Follow
    the renderer's measured container as well as the viewport. */

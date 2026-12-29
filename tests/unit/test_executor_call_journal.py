@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import logging
 import os
 import sqlite3
 import time
@@ -333,7 +335,9 @@ async def test_store_keeps_the_newest_results_within_its_cap(tmp_path, monkeypat
     assert (await journal.fetch(oversized["call_id"], instance))["state"] == "indeterminate"
 
 
-def _legacy_receipts(db: sqlite3.Connection) -> None:
+def _legacy_journal(path: Path, *, stale_index_entry: bool = False) -> bytes:
+    """Write a 0.19 to 0.22.2 journal holding one unacknowledged result."""
+    db = sqlite3.connect(path, isolation_level=None)
     db.execute("CREATE TABLE identity (id TEXT PRIMARY KEY)")
     db.execute("INSERT INTO identity VALUES (?)", (uuid4().hex,))
     db.execute(
@@ -341,156 +345,434 @@ def _legacy_receipts(db: sqlite3.Connection) -> None:
         "instance_id TEXT NOT NULL, scope TEXT NOT NULL, result TEXT, "
         "acknowledged INTEGER NOT NULL DEFAULT 0, settled_at REAL)"
     )
+    db.execute(
+        "INSERT INTO receipts VALUES ('call-kept','digest',?,'{}',?,0,NULL)",
+        (uuid4().hex, json.dumps({"output": "legacy result text"})),
+    )
+    db.close()
+    if stale_index_entry:
+        _add_stale_call_id_entry(path, "receipts")
+    return path.read_bytes()
+
+
+def _add_stale_call_id_entry(path: Path, table: str) -> None:
+    """Damage a journal as two processes writing at once left it on a Mac.
+
+    The call_id index gains an entry for a call the table does not hold: an
+    index b-tree holding exactly those entries is swapped in.
+    """
+    index = f"sqlite_autoindex_{table}_1"
+    db = sqlite3.connect(path, isolation_level=None)
+    call_id, rowid = db.execute(f"SELECT call_id, rowid FROM {table} LIMIT 1").fetchone()
+    db.execute(
+        "CREATE TABLE stale (call_id TEXT, rid INTEGER, PRIMARY KEY (call_id, rid)) WITHOUT ROWID"
+    )
+    db.executemany("INSERT INTO stale VALUES (?, ?)", [("call-gone", rowid), (call_id, rowid)])
+    roots = dict(db.execute("SELECT name, rootpage FROM sqlite_master"))
+    db.execute("PRAGMA writable_schema=ON")
+    db.execute("BEGIN")
+    for name, other in ((index, "stale"), ("stale", index)):
+        db.execute("UPDATE sqlite_master SET rootpage=? WHERE name=?", (roots[other], name))
+    db.execute("COMMIT")
+    db.close()
+    db = sqlite3.connect(path, isolation_level=None)
+    db.execute("DROP TABLE stale")
+    assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+    assert db.execute("PRAGMA integrity_check").fetchall() == [
+        (f"wrong # of entries in index {index}",)
+    ]
+    db.close()
+
+
+def _damage_open_journal(path: Path) -> None:
+    """Make the journal's schema unparseable; its open connection fails next with SQLITE_CORRUPT."""
+    db = sqlite3.connect(path, isolation_level=None)
+    db.execute("PRAGMA writable_schema=ON")
+    db.execute("UPDATE sqlite_master SET sql='CREATE TABLE calls (' WHERE name='calls'")
+    version = db.execute("PRAGMA schema_version").fetchone()[0]
+    db.execute(f"PRAGMA schema_version={version + 1}")
+    db.close()
+
+
+def _journal_before_retirement(path: Path, call: dict) -> None:
+    """Write the dead-letter journal as 0.22.3 to 0.26 left it, with one stored result."""
+    digest, scope = CallJournal._identity(call)
+    db = sqlite3.connect(path, isolation_level=None)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute(
+        "CREATE TABLE calls (call_id TEXT PRIMARY KEY, digest TEXT NOT NULL, "
+        "instance_id TEXT NOT NULL, scope TEXT NOT NULL, created_at REAL NOT NULL, "
+        "acknowledged INTEGER NOT NULL DEFAULT 0, result TEXT, stored_at REAL, "
+        "legacy_imported INTEGER NOT NULL DEFAULT 0)"
+    )
+    db.execute("CREATE TABLE legacy_receipts_imported (id TEXT PRIMARY KEY, digest TEXT NOT NULL)")
+    db.execute(
+        "INSERT INTO calls VALUES (?,?,?,?,?,0,?,?,1)",
+        (
+            call["call_id"],
+            digest,
+            uuid4().hex,
+            scope,
+            time.time(),
+            '{"output":"kept"}',
+            time.time(),
+        ),
+    )
+    db.close()
 
 
 @pytest.mark.asyncio
-async def test_previous_journal_preserves_unsettled_results_and_acceptances(tmp_path):
-    legacy, instance, restarted = tmp_path / "calls.sqlite3", uuid4().hex, uuid4().hex
-    settled, completed, running = (_call() for _ in range(3))
-    result = {"output": "old", "is_error": False, "attachments": []}
-    with sqlite3.connect(legacy) as db:
-        _legacy_receipts(db)
-        for call, payload, acknowledged in (
-            (settled, {"output": "already settled"}, 1),
-            (completed, result, 0),
-            (running, None, 0),
-        ):
-            digest, scope = CallJournal._identity(call)
-            db.execute(
-                "INSERT INTO receipts VALUES (?,?,?,?,?,?,NULL)",
-                (
-                    call["call_id"],
-                    digest,
-                    instance,
-                    scope,
-                    json.dumps(payload) if payload else None,
-                    acknowledged,
-                ),
+@pytest.mark.parametrize("installed", ["0.18", "0.22.2", "0.22.2-damaged", "0.26"])
+async def test_upgraded_executor_runs_calls_whatever_receipts_it_finds(
+    tmp_path, monkeypatch, caplog, installed
+):
+    async def command(_arguments, _ctx):
+        return "ran after upgrade"
+
+    legacy, path = tmp_path / "calls.sqlite3", tmp_path / "dead_letters.sqlite3"
+    stored = _call()
+    original = b""
+    if installed.startswith("0.22.2"):
+        # 0.22.2-damaged is the journal that kept an upgraded executor from running anything.
+        original = _legacy_journal(legacy, stale_index_entry=installed == "0.22.2-damaged")
+        # A crash can leave a rollback journal, which only means anything next to its database.
+        legacy.with_name("calls.sqlite3-journal").write_bytes(b"rollback journal")
+    elif installed == "0.26":
+        _journal_before_retirement(path, stored)
+    runner = _runner(CallJournal(path), command)
+    params, request = _execute_params(), uuid4().hex
+    responses: dict[str, dict] = {}
+
+    async def serve_once():
+        runner.stop()
+        responses.update(
+            await _serve(
+                runner,
+                _WireSocket(),
+                monkeypatch,
+                {"method": "tool.execute", "id": request, "params": params},
             )
-    journal = CallJournal(tmp_path / "dead_letters.sqlite3")
-    for call in (settled, completed, running):
-        assert not await journal.accept(call, restarted)
-    receipt_scope = completed["runtime_metadata"]
-    assert await journal.fetch(
-        completed["call_id"], restarted, scope=receipt_scope, require_scope=True
-    ) == {
-        "call_id": completed["call_id"],
-        "executor_instance_id": restarted,
-        "accepted_executor_instance_id": instance,
-        "durable_receipt": True,
-        "state": "terminal",
-        "result": result,
-    }
-    assert (await journal.fetch(running["call_id"], restarted))["state"] == "indeterminate"
-    assert not await journal.acknowledge(
-        running["call_id"], scope=running["runtime_metadata"], require_scope=True
-    )
-    assert (await journal.fetch(running["call_id"], restarted))["state"] == "indeterminate"
-    assert (await journal.fetch(settled["call_id"], restarted))["state"] == (
-        "terminal_result_unavailable"
-    )
-    assert not legacy.exists()
-    assert await journal.acknowledge(completed["call_id"], scope=receipt_scope, require_scope=True)
-    assert (await journal.fetch(completed["call_id"], restarted))["state"] == (
-        "terminal_result_unavailable"
-    )
-    with sqlite3.connect(journal.path) as db:
-        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-        assert db.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+        )
 
+    monkeypatch.setattr(runner, "_connect_and_serve", serve_once)
+    caplog.set_level(logging.WARNING, logger="cognis.executor.call_journal")
+    await runner.run()
 
-@pytest.mark.asyncio
-async def test_previous_journal_is_kept_while_it_cannot_be_read(tmp_path):
-    legacy, accepted = tmp_path / "calls.sqlite3", _call()
-    holder = sqlite3.connect(legacy, isolation_level=None)
-    _legacy_receipts(holder)
-    digest, scope = CallJournal._identity(accepted)
-    holder.execute(
-        "INSERT INTO receipts VALUES (?,?,?,?,NULL,0,NULL)",
-        (accepted["call_id"], digest, "old", scope),
-    )
-    holder.execute("BEGIN EXCLUSIVE")
-    journal = CallJournal(tmp_path / "dead_letters.sqlite3")
-    try:
-        with pytest.raises(sqlite3.OperationalError):
-            await journal.accept(_call(), uuid4().hex)
-        assert legacy.exists()
-    finally:
-        holder.rollback()
-        holder.close()
-    assert not await journal.accept(accepted, uuid4().hex)
-    assert not legacy.exists()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "damage",
-    [
-        "not-a-database",
-        "missing-table",
-        "missing-payload-column",
-        "missing-settled-at",
-        "malformed-result",
-    ],
-)
-async def test_previous_journal_is_kept_when_corrupt_or_partial(tmp_path, damage):
-    legacy = tmp_path / "calls.sqlite3"
-    if damage == "not-a-database":
-        legacy.write_bytes(b"partial database")
+    assert responses[request]["result"]["output"] == "ran after upgrade"
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("calls.")) == []
+    retired = list(tmp_path.glob("calls-retired-*"))
+    if installed.startswith("0.22.2"):
+        (directory,) = retired
+        assert sorted(p.name for p in directory.iterdir()) == [
+            "calls.sqlite3",
+            "calls.sqlite3-journal",
+        ]
+        assert (directory / "calls.sqlite3").read_bytes() == original
+        assert (directory / "calls.sqlite3-journal").read_bytes() == b"rollback journal"
+        assert "set aside a receipt journal" in caplog.text
+        assert "reason=legacy_journal" in caplog.text
+        assert "legacy result text" not in caplog.text
     else:
-        with sqlite3.connect(legacy) as db:
-            _legacy_receipts(db)
-            if damage == "missing-table":
-                db.execute("DROP TABLE receipts")
-            elif damage == "missing-payload-column":
-                db.execute("ALTER TABLE receipts DROP COLUMN result")
-            elif damage == "missing-settled-at":
-                db.execute("ALTER TABLE receipts DROP COLUMN settled_at")
-            else:
-                db.execute("INSERT INTO receipts VALUES ('call','digest','old','{}','{',0,NULL)")
-    original = legacy.read_bytes()
-    journal = CallJournal(tmp_path / "dead_letters.sqlite3")
-    with pytest.raises(sqlite3.DatabaseError):
-        await journal.accept(_call(), uuid4().hex)
-    assert legacy.read_bytes() == original
-    with sqlite3.connect(journal.path) as db:
-        assert db.execute("SELECT count(*) FROM calls").fetchone() == (0,)
+        assert retired == []
+    if installed == "0.26":
+        report = await runner._call_journal.fetch(stored["call_id"], runner.executor_instance_id)
+        assert report["result"] == {"output": "kept"}
 
 
 @pytest.mark.asyncio
-async def test_migration_retries_cleanup_and_imports_a_new_legacy_journal(tmp_path, monkeypatch):
+async def test_previous_journal_that_cannot_be_moved_never_blocks_calls(
+    tmp_path, monkeypatch, caplog
+):
     legacy = tmp_path / "calls.sqlite3"
-    path = tmp_path / "dead_letters.sqlite3"
-    first, second = _call(), _call()
-    result = {"output": "pending"}
+    original = _legacy_journal(legacy, stale_index_entry=True)
 
-    def populate(call):
-        digest, scope = CallJournal._identity(call)
-        with sqlite3.connect(legacy) as db:
-            _legacy_receipts(db)
-            db.execute(
-                "INSERT INTO receipts VALUES (?,?,?,?,?,0,NULL)",
-                (call["call_id"], digest, "old", scope, json.dumps(result)),
+    def refuse(*_args):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(call_journal_module.os, "rename", refuse)
+    caplog.set_level(logging.WARNING, logger="cognis.executor.call_journal")
+    journal = CallJournal(tmp_path / "dead_letters.sqlite3")
+    await journal.start()
+    for _ in range(3):
+        assert await journal.accept(_call(), uuid4().hex)
+    assert legacy.read_bytes() == original
+    assert caplog.text.count("could not set aside a receipt journal") == 1
+
+
+@pytest.mark.asyncio
+async def test_previous_journals_set_aside_in_the_same_second_stay_apart(tmp_path, monkeypatch):
+    # A rollback to 0.22.2 and back can recreate the old journal within one second.
+    monkeypatch.setattr(
+        call_journal_module,
+        "time",
+        SimpleNamespace(time=lambda: 1_000_000.0, monotonic=time.monotonic),
+    )
+    legacy = tmp_path / "calls.sqlite3"
+    first = _legacy_journal(legacy)
+    legacy.with_name("calls.sqlite3-journal").write_bytes(b"rollback journal")
+    await CallJournal(tmp_path / "dead_letters.sqlite3").start()
+    second = _legacy_journal(legacy)
+    await CallJournal(tmp_path / "dead_letters.sqlite3").start()
+    retired = {
+        (directory / "calls.sqlite3").read_bytes(): sorted(p.name for p in directory.iterdir())
+        for directory in tmp_path.glob("calls-retired-*")
+    }
+    assert retired == {
+        first: ["calls.sqlite3", "calls.sqlite3-journal"],
+        second: ["calls.sqlite3"],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["not-a-database", "stale-index"])
+async def test_damaged_journal_is_set_aside_at_start(tmp_path, monkeypatch, caplog, damage):
+    async def command(_arguments, _ctx):
+        return "ran on a fresh journal"
+
+    path, earlier, private = tmp_path / "dead_letters.sqlite3", _call(), uuid4().hex
+    if damage == "not-a-database":
+        path.write_bytes(f"not a database {private}".encode())
+    else:
+        _journal_before_retirement(path, earlier)
+        _add_stale_call_id_entry(path, "calls")
+    original = path.read_bytes()
+    runner = _runner(CallJournal(path), command)
+    params, request, fetch = _execute_params(), uuid4().hex, uuid4().hex
+    responses: dict[str, dict] = {}
+
+    async def serve_once():
+        runner.stop()
+        responses.update(
+            await _serve(
+                runner,
+                _WireSocket(),
+                monkeypatch,
+                {"method": "tool.execute", "id": request, "params": params},
+                {
+                    "method": "tool.result_fetch",
+                    "id": fetch,
+                    "params": {"call_id": earlier["call_id"], "scope": earlier["runtime_metadata"]},
+                },
             )
+        )
 
-    populate(first)
-    unlink = Path.unlink
+    monkeypatch.setattr(runner, "_connect_and_serve", serve_once)
+    caplog.set_level(logging.WARNING, logger="cognis.executor.call_journal")
+    await runner.run()
 
-    def interrupted(self, *args, **kwargs):
-        if self == legacy:
-            raise OSError("interrupted cleanup")
-        return unlink(self, *args, **kwargs)
+    assert responses[request]["result"]["output"] == "ran on a fresh journal"
+    # A call the previous process accepted is unknown to this process, which
+    # the controller never reads as proof that the call did not run.
+    assert responses[fetch]["result"] == {
+        "call_id": earlier["call_id"],
+        "executor_instance_id": runner.executor_instance_id,
+        "state": "unknown",
+    }
+    (retired,) = tmp_path.glob("dead_letters-retired-*")
+    if damage == "not-a-database":
+        assert (retired / "dead_letters.sqlite3").read_bytes() == original
+    reason = "sqlite_notadb" if damage == "not-a-database" else "integrity_check_failed"
+    assert f"reason={reason}" in caplog.text
+    assert private not in caplog.text
+    status = runner._call_journal.status()
+    assert (status.state, status.set_aside_reason) == ("ok", reason)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "unlink", interrupted)
-        with pytest.raises(OSError, match="interrupted cleanup"):
-            await CallJournal(path).fetch(first["call_id"], "new")
-    assert legacy.exists()
-    assert (await CallJournal(path).fetch(first["call_id"], "new"))["result"] == result
-    assert not legacy.exists()
-    populate(second)  # A rollback to 0.22.2 can create a new source in the same directory.
-    assert (await CallJournal(path).fetch(second["call_id"], "new"))["result"] == result
-    assert not legacy.exists()
+
+@pytest.mark.asyncio
+async def test_journal_damaged_while_running_never_drops_the_connection(
+    tmp_path, monkeypatch, caplog
+):
+    runs: list[str] = []
+
+    async def command(_arguments, _ctx):
+        runs.append("run")
+        return f"run {len(runs)}"
+
+    path = tmp_path / "dead_letters.sqlite3"
+    runner = _runner(CallJournal(path), command)
+    ran, met_damage, after, refused = (_execute_params() for _ in range(4))
+
+    async def serve(*messages):
+        frames = [
+            {"method": method, "id": uuid4().hex, "params": params} for method, params in messages
+        ]
+        # Returning at all means the message loop survived every answer.
+        responses = await _serve(runner, _WireSocket(), monkeypatch, *frames)
+        return [responses[frame["id"]] for frame in frames]
+
+    caplog.set_level(logging.WARNING, logger="cognis.executor.call_journal")
+    (first,) = await serve(("tool.execute", dict(ran)))
+    assert first["result"]["output"] == "run 1"
+
+    _damage_open_journal(path)
+    failed, recovered = await serve(("tool.execute", met_damage), ("tool.execute", after))
+    # The call that met the damage is refused unrun, and the journal is replaced.
+    assert failed["result"]["metadata"]["reason"] == "sqlite"
+    assert failed["result"]["metadata"]["storage_error_code"] == sqlite3.SQLITE_CORRUPT
+    assert failed["result"]["metadata"]["delivery_state"] == "not_sent"
+    assert recovered["result"]["output"] == "run 2"
+    assert "reason=sqlite_corrupt" in caplog.text
+
+    # The new journal does not know what this process accepted before: such a
+    # call is neither run again nor answered with a result, whatever scope a
+    # redelivery claims, and absence no longer means "never ran".
+    other_scope = {"session_id": "other-session", "turn_id": "other-turn"}
+    redelivered, reclaimed, wrong_scope, never_seen, malformed = await serve(
+        ("tool.execute", dict(ran)),
+        ("tool.execute", {**ran, "runtime_metadata": other_scope}),
+        ("tool.result_fetch", {"call_id": ran["call_id"], "scope": other_scope}),
+        ("tool.result_fetch", {"call_id": "never-seen", "scope": ran["runtime_metadata"]}),
+        ("tool.result_fetch", {"call_id": ran["call_id"], "scope": "session"}),
+    )
+    for response in (redelivered, reclaimed):
+        assert response["error"]["message"].startswith("Tool call already accepted")
+    assert wrong_scope["result"]["state"] == "terminal_result_unavailable"
+    assert "result" not in wrong_scope["result"]
+    assert never_seen["result"]["state"] == "indeterminate"
+    assert malformed["error"]["code"] == -32602
+    assert runs == ["run", "run"]
+
+    # Damaged again within the hour: every request is answered, and the damaged
+    # journal stays out of use until it can be replaced.
+    _damage_open_journal(path)
+    fetch, ack, execute = await serve(
+        ("tool.result_fetch", {"call_id": after["call_id"], "scope": after["runtime_metadata"]}),
+        ("tool.result_ack", {"call_id": after["call_id"], "scope": after["runtime_metadata"]}),
+        ("tool.execute", refused),
+    )
+    assert fetch["error"]["data"]["storage_error_code"] == sqlite3.SQLITE_CORRUPT
+    for response in (fetch, ack):
+        assert response["error"]["code"] == -32000
+        assert response["error"]["data"]["code"] == "executor_receipt_journal_unavailable"
+    assert execute["result"]["metadata"]["reason"] == "sqlite"
+    assert runs == ["run", "run"]
+    assert len(list(tmp_path.glob("dead_letters-retired-*"))) == 1
+    assert runner._call_journal.status().state == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_call_redelivered_as_its_journal_is_replaced_is_not_run_again(tmp_path, monkeypatch):
+    runs: list[str] = []
+
+    async def command(_arguments, _ctx):
+        runs.append("run")
+        return "ran"
+
+    path = tmp_path / "dead_letters.sqlite3"
+    runner = _runner(CallJournal(path), command)
+    call = _execute_params()
+
+    async def execute() -> dict:
+        request = uuid4().hex
+        responses = await _serve(
+            runner,
+            _WireSocket(),
+            monkeypatch,
+            {"method": "tool.execute", "id": request, "params": dict(call)},
+        )
+        return responses[request]
+
+    assert (await execute())["result"]["output"] == "ran"
+    # The redelivery's admission queues behind a due sweep, which meets the
+    # damage and replaces the journal just before the call is checked.
+    _damage_open_journal(path)
+    runner._call_journal._sweep_due = 0.0
+    redelivered = await execute()
+    assert redelivered["error"]["message"].startswith("Tool call already accepted")
+    assert runs == ["run"]
+    assert len(list(tmp_path.glob("dead_letters-retired-*"))) == 1
+
+
+@pytest.mark.asyncio
+async def test_damaged_journal_that_cannot_be_moved_stays_out_of_use(tmp_path, monkeypatch):
+    clock = SimpleNamespace(mono=0.0)
+    monkeypatch.setattr(
+        call_journal_module,
+        "time",
+        SimpleNamespace(time=time.time, monotonic=lambda: clock.mono),
+    )
+    path = tmp_path / "dead_letters.sqlite3"
+    _journal_before_retirement(path, _call())
+    _add_stale_call_id_entry(path, "calls")
+    original = path.read_bytes()
+    rename = os.rename
+
+    def refuse(*_args):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(call_journal_module.os, "rename", refuse)
+    journal = CallJournal(path)
+    await journal.start()
+
+    for _ in range(2):
+        with pytest.raises(sqlite3.DatabaseError):
+            await journal.accept(_call(), "instance")
+    assert path.read_bytes() == original
+    assert journal.status().state == "unavailable"
+
+    monkeypatch.setattr(call_journal_module.os, "rename", rename)
+    clock.mono += 3601
+    assert await journal.accept(_call(), "instance")
+    (retired,) = tmp_path.glob("dead_letters-retired-*")
+    assert (retired / "dead_letters.sqlite3").read_bytes() == original
+    assert journal.status().state == "ok"
+
+
+@pytest.mark.asyncio
+async def test_journal_damaged_again_is_replaced_only_after_a_growing_wait(tmp_path, monkeypatch):
+    clock = SimpleNamespace(mono=0.0)
+    monkeypatch.setattr(
+        call_journal_module,
+        "time",
+        SimpleNamespace(time=time.time, monotonic=lambda: clock.mono),
+    )
+    path = tmp_path / "dead_letters.sqlite3"
+    journal = CallJournal(path)
+
+    async def admitted() -> bool:
+        try:
+            return await journal.accept(_call(), "instance")
+        except sqlite3.DatabaseError:
+            return False
+
+    def replaced() -> int:
+        return len(list(tmp_path.glob("dead_letters-retired-*")))
+
+    assert await admitted()
+    _damage_open_journal(path)
+    assert not await admitted()
+    assert await admitted()
+    assert replaced() == 1
+    for count, wait in ((1, 3600), (2, 7200)):
+        _damage_open_journal(path)
+        clock.mono += wait - 1
+        assert not await admitted()
+        assert not await admitted()
+        assert replaced() == count
+        clock.mono += 2
+        await admitted()  # This call or a due sweep meets the damage and replaces the journal.
+        assert await admitted()
+        assert replaced() == count + 1
+
+
+def test_doctor_reports_damaged_and_set_aside_journals(tmp_path):
+    from cognis.executor.diagnostics import check_receipt_journal
+
+    path = tmp_path / "dead_letters.sqlite3"
+    assert [(r.name, r.status) for r in check_receipt_journal(path)] == [
+        ("receipt-journal", "info")
+    ]
+    path.write_bytes(b"not a database")
+    assert [(r.name, r.status) for r in check_receipt_journal(path)] == [
+        ("receipt-journal", "fail")
+    ]
+    path.unlink()
+    _journal_before_retirement(path, _call())
+    (tmp_path / "dead_letters-retired-20261223T120000Z-x1").mkdir()
+    healthy, retired = check_receipt_journal(path)
+    assert (healthy.name, healthy.status) == ("receipt-journal", "pass")
+    assert (retired.name, retired.status) == ("receipt-journal-set-aside", "info")
+    assert "dead_letters-retired-20261223T120000Z-x1" in retired.message
 
 
 @pytest.mark.asyncio
@@ -695,30 +977,6 @@ async def test_admission_failure_is_actionable_logged_and_never_executes(
     assert secret not in json.dumps(result)
     if failure == "filesystem":
         assert result["metadata"]["storage_error_code"] == 28
-
-
-@pytest.mark.asyncio
-async def test_corrupt_journal_is_reported_without_dispatch_or_content_exposure(
-    tmp_path, monkeypatch, caplog
-):
-    path = tmp_path / "dead_letters.sqlite3"
-    private_bytes = uuid4().hex.encode()
-    path.write_bytes(private_bytes)
-    runner = _runner(CallJournal(path))
-    call, request = _call(), uuid4().hex
-    responses = await _serve(
-        runner,
-        _WireSocket(),
-        monkeypatch,
-        {"method": "tool.execute", "id": request, "params": call},
-    )
-    result = responses[request]["result"]
-    assert result["metadata"]["reason"] == "sqlite"
-    assert result["metadata"]["storage_error_code"] == sqlite3.SQLITE_NOTADB
-    assert result["metadata"]["delivery_state"] == "not_sent"
-    assert path.read_bytes() == private_bytes
-    assert private_bytes.decode() not in caplog.text
-    assert not runner._durable_tool_tasks
 
 
 @pytest.mark.asyncio

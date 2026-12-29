@@ -117,6 +117,9 @@ async def read_source(report, name, request):
 
 
 async def conditions(options, report):
+    async def load(name, url):
+        return json.loads(await read_source(report, name, fetch(url)))
+
     facts = {}
     location = options.get("location", "").strip()
     if location:
@@ -124,17 +127,14 @@ async def conditions(options, report):
             lat, lon = map(float, location.split(","))
             if not (-90 <= lat <= 90 and -180 <= lon <= 180):
                 raise ValueError
-            body = await read_source(
-                report,
+            body = await load(
                 "weather",
-                fetch(
-                    f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
-                    "&current=temperature_2m,precipitation,wind_speed_10m"
-                ),
+                f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+                "&current=temperature_2m,precipitation,wind_speed_10m",
             )
-            current = json.loads(body)["current"]
+            now = body["current"]
             values = [
-                float(current[key]) for key in ("temperature_2m", "precipitation", "wind_speed_10m")
+                float(now[key]) for key in ("temperature_2m", "precipitation", "wind_speed_10m")
             ]
             if not all(map(math.isfinite, values)):
                 raise ValueError
@@ -148,31 +148,29 @@ async def conditions(options, report):
         if not symbol:
             continue
         try:
-            if re.fullmatch("[A-Z]{3}/CZK", symbol):
-                if rates is None:
-                    rates = {}
-                    body = await read_source(
-                        report, symbol, fetch("https://api.cnb.cz/cnbapi/exrates/daily?lang=EN")
-                    )
-                    rates = {row["currencyCode"]: row for row in json.loads(body)["rates"]}
-                row = rates[symbol[:3]]
+            pair = re.fullmatch("([A-Z]{3})/([A-Z]{3})", symbol)
+            czk = pair and pair[2] == "CZK"
+            if czk and rates is None:
+                body = await load(symbol, "https://api.cnb.cz/cnbapi/exrates/daily?lang=EN")
+                rates = {row["currencyCode"]: row for row in body["rates"]}
+            if czk and pair[1] in rates:
+                row = rates[pair[1]]
                 price = float(row["rate"]) / int(row["amount"])
                 stamp = row["validFor"]
+            elif pair:
+                row = await load(symbol, f"https://api.frankfurter.dev/v2/rate/{symbol}")
+                price, stamp = float(row["rate"]), row["date"]
             elif re.fullmatch(r"\^[A-Z0-9.]{1,12}", symbol):
-                body = await read_source(
-                    report,
+                body = await load(
                     symbol,
-                    fetch(
-                        f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol)}?interval=1d&range=5d"
-                    ),
+                    f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol)}?interval=1d&range=5d",
                 )
-                meta = json.loads(body)["chart"]["result"][0]["meta"]
+                meta = body["chart"]["result"][0]["meta"]
                 if meta["symbol"] != symbol:
                     raise ValueError
                 price = float(meta["regularMarketPrice"])
-                stamp = datetime.fromtimestamp(
-                    meta["regularMarketTime"], ZoneInfo("UTC")
-                ).isoformat()
+                at = datetime.fromtimestamp(meta["regularMarketTime"], ZoneInfo("UTC"))
+                stamp = at.isoformat()
             else:
                 report[symbol] = "failed: unsupported market"
                 continue
@@ -356,8 +354,9 @@ async def verify_article(url, story, known, fire):
     )
     address = re.match(r"\s*URL: (\S+)", body)
     canonical = fields.get("Canonical URL") or (address[1] if address else None)
-    if not article_url(canonical) or not (fields.get("Published") or fields.get("Date")):
+    if not article_url(canonical):
         return None, None
+    # The feed dates a prepared story.
     if not known:
         # A proposed search result alone is not evidence. Verify it against
         # the publisher's page, not a quoted URL from the article body.
@@ -368,13 +367,13 @@ async def verify_article(url, story, known, fire):
         ):
             return None, None
         # Never substitute a modification date or a timestamp in the article text.
-        publication = fields.get("Published") or fields.get("Date")
-        if publication and len(publication) == 10 and story[4]:
+        publication = fields.get("Published") or fields.get("Date") or ""
+        if len(publication) == 10 and story[4]:
             if publication != story[4][:10]:
                 return None, None
             publication = story[4]
         try:
-            stamp = datetime.fromisoformat(publication or story[4] or "")
+            stamp = datetime.fromisoformat(publication)
         except ValueError:
             return None, None
         if not stamp.tzinfo or not 0 <= (fire - stamp).total_seconds() <= 86400:
@@ -382,6 +381,14 @@ async def verify_article(url, story, known, fire):
         story[4] = stamp.isoformat()
         story[2] = text(fields.get("Site"), 80) or urlsplit(canonical).hostname.removeprefix("www.")
     return canonical, page
+
+
+def start_on(stamp, day, zone):
+    """Start on `day`: all day for a multi-day entry begun earlier, None if later."""
+    local = stamp.astimezone(zone).date()
+    if local > day:
+        return None
+    return stamp if local == day else datetime.combine(day, datetime.min.time(), zone)
 
 
 def edited_agenda(fire, evidence, proposal):
@@ -398,13 +405,16 @@ def edited_agenda(fire, evidence, proposal):
             stamp = datetime.fromisoformat(str(event.get("start")))
         except ValueError:
             raise ValueError(f"edition.events[{i}].start needs an ISO timestamp") from None
-        if not stamp.tzinfo or stamp.astimezone(zone).date() != fire.astimezone(zone).date():
-            raise ValueError(f"edition.events[{i}].start needs today's date and offset")
+        if not stamp.tzinfo:
+            raise ValueError(f"edition.events[{i}].start needs an offset")
         description = event.get("description", "")
         if description != "" and not text(description, 180):
             raise ValueError(f"Invalid edition.events[{i}].description")
+        stamp = start_on(stamp, fire.astimezone(zone).date(), zone)
+        # None keeps the notes aligned.
         events.append(
-            {
+            stamp
+            and {
                 "start": stamp.isoformat(),
                 "title": event["title"].strip(),
                 "description": description,
@@ -417,6 +427,8 @@ def edited_agenda(fire, evidence, proposal):
         raise ValueError(f"edition.notes: expected 0, {len(prepared)} or {len(events)} short notes")
     agenda = {}
     for i, event in enumerate(events):
+        if event is None:
+            continue
         stamp = datetime.fromisoformat(event["start"])
         if stamp < fire and stamp.astimezone(zone).time() != datetime.min.time():
             continue
@@ -574,7 +586,7 @@ async def kept_draft(receipt, ref, name):
     return json.loads(body)
 
 
-async def edited_morning(fire, evidence, proposal, cs):
+async def edited_morning(fire, evidence, proposal, sections):
     for field in ("events", "actions", "notes", "stories"):
         if not isinstance(proposal.get(field, []), list):
             raise ValueError(f"edition.{field} must be a list")
@@ -651,7 +663,7 @@ async def edited_morning(fire, evidence, proposal, cs):
             break
     if (evidence["candidates"] or proposal.get("stories")) and not selected:
         raise ValueError("No verified stories in selection")
-    if not (agenda or selected or mail or evidence["facts"] or evidence["summary"]):
+    if not (agenda or selected or mail or sections or evidence["facts"] or evidence["summary"]):
         raise ValueError(f"No usable morning evidence. {evidence['sources']}")
     return sorted(selected.values(), key=lambda row: not row[6]), agenda
 
@@ -842,9 +854,10 @@ def edited_evening(fire, evidence, proposal):
     unknown = set(proposal) - {"narrative", "decision", "done", "open", "tomorrow", "sections"}
     if unknown:
         raise ValueError(f"Unknown edition fields: {sorted(unknown)}")
+    # Periods also end dates ("3. 1.") and abbreviations: check only the length.
     narrative = text(proposal.get("narrative"), 500)
-    if not 2 <= len(re.findall(r"[.!?]+(?:\s|$)", narrative)) <= 4:
-        raise ValueError("Expected an evening narrative of 2 to 4 sentences")
+    if not narrative:
+        raise ValueError("Invalid edition.narrative: plain text up to 500 characters")
     decision = proposal.get("decision", "")
     if decision != "" and not text(decision, 200):
         raise ValueError("Invalid edition.decision")
@@ -863,13 +876,11 @@ def edited_evening(fire, evidence, proposal):
             raise ValueError(f"edition.tomorrow[{i}].start needs an ISO timestamp") from None
         title = text(event.get("title"), 150)
         description = event.get("description", "")
-        if (
-            not title
-            or not stamp.tzinfo
-            or stamp.astimezone(zone).date() != tomorrow
-            or (description != "" and not text(description, 180))
-        ):
+        if not title or not stamp.tzinfo or (description != "" and not text(description, 180)):
             raise ValueError(f"Invalid edition.tomorrow[{i}]")
+        stamp = start_on(stamp, tomorrow, zone)
+        if stamp is None:
+            continue
         agenda.append({"start": stamp.isoformat(), "title": title, "description": description})
     written = proposal.get("sections", [])
     if not isinstance(written, list) or len(written) > 6:
@@ -939,6 +950,12 @@ def event_line(event, zone, cs):
     return f"{stamp:%H:%M} {event['title']}"
 
 
+def first_event(events, zone):
+    """The first timed event, else the first all-day one."""
+    timed = [e for e in events if not whole_day(e, zone)]
+    return (timed or events)[:1]
+
+
 async def attention_counts():
     """The Journal's own counts (v_attention), or None without a Journal or items on you."""
     journal = inputs.get("journal")
@@ -974,11 +991,10 @@ async def on_you(cs):
 
 
 async def short_message(phase, cs, zone, edition):
-    """A few lines for the owner's channel: the gist and a link to the app."""
+    """A few lines for the owner's chat or channel: the gist and a link to the app."""
     if phase == "morning":
         lines = [f"{'Můj den · ráno' if cs else 'My Day · morning'}: {edition['decision']}"]
-        timed = [e for e in edition["events"] if not whole_day(e, zone)]
-        upcoming = (timed or edition["events"])[:1]
+        upcoming = first_event(edition["events"], zone)
         if upcoming:
             lines.append(f"{'Další' if cs else 'Next'}: {event_line(upcoming[0], zone, cs)}")
         lines.append(await on_you(cs))
@@ -989,17 +1005,18 @@ async def short_message(phase, cs, zone, edition):
         if edition["decision"]:
             lines.append(f"{'Zítra začni' if cs else 'Start tomorrow with'}: {edition['decision']}")
         if edition["tomorrow"]:
-            first = event_line(edition["tomorrow"][0], zone, cs)
+            first = event_line(first_event(edition["tomorrow"], zone)[0], zone, cs)
             lines.append(f"{'Zítra první' if cs else 'First tomorrow'}: {first}")
-    lines.append(f"/d/{inputs['entry']}?from=apps")
+    # A Markdown link, not a bare path: chat shows it as an app chip, and channel
+    # delivery rewrites it to an absolute URL with the app's name.
+    lines.append(f"[{'Můj den' if cs else 'My Day'}](/d/{inputs['entry']}?from=apps)")
     return "\n".join(line for line in lines if line)
 
 
 def status_line(phase, cs, zone, edition, you):
     """The one line the dashboard shows: the phase, what is on the owner and what comes next."""
     if phase == "morning":
-        timed = [e for e in edition["events"] if not whole_day(e, zone)]
-        upcoming = (timed or edition["events"])[:1]
+        upcoming = first_event(edition["events"], zone)
         parts = ["Ráno" if cs else "Morning"]
         if you:
             parts.append(f"{you} na tobě" if cs else f"{you} on you")
@@ -1007,7 +1024,7 @@ def status_line(phase, cs, zone, edition, you):
     else:
         parts = ["Večer" if cs else "Evening"]
         if edition["tomorrow"]:
-            first = event_line(edition["tomorrow"][0], zone, cs)
+            first = event_line(first_event(edition["tomorrow"], zone)[0], zone, cs)
             parts.append(f"{'zítra' if cs else 'tomorrow'} {first}")
         else:
             parts.append(edition["decision"])
@@ -1152,7 +1169,8 @@ async def publish():
                     raise ValueError("Invalid deadline")
                 params["deadline"] = deadline
                 children += "; INSERT INTO b.meta VALUES ('deadline:' || $receipt, $deadline)"
-            stories, events = await edited_morning(fire, basis, proposal, cs)
+            sections, refused = await feed_sections(inputs["sources"], "morning_sections", day, {})
+            stories, events = await edited_morning(fire, basis, proposal, sections)
             facts = basis["facts"]
             if facts:
                 params["facts_json"] = json.dumps(facts, allow_nan=False)
@@ -1168,7 +1186,6 @@ async def publish():
                 params.update(zip(keys, story, strict=True))
                 values = ", ".join("$" + key for key in keys)
                 children += f"; INSERT INTO b.stories VALUES ($receipt, {rank}, {rank}=1, {values})"
-            sections, refused = await feed_sections(inputs["sources"], "morning_sections", day, {})
             edition = {"decision": summary, "events": events, "stories": stories}
             if basis["candidates"]:
                 params["candidates"] = basis["candidates"]

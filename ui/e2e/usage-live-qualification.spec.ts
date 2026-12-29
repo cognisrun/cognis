@@ -398,7 +398,7 @@ test('non-usage non-chat mobile shell bounds its scrolling paint between measure
   const bounds = await page.evaluate(() => {
     const content = document.querySelector('[data-app-content]')!.getBoundingClientRect();
     const header = document.querySelector('#main-content > header')!.getBoundingClientRect();
-    const nav = document.querySelector('nav[aria-label="Primary"]')!.getBoundingClientRect();
+    const nav = document.querySelector('nav[aria-label="Dock"]')!.getBoundingClientRect();
     return { top: content.top, bottom: content.bottom, headerBottom: header.bottom, navTop: nav.top };
   });
   expect(bounds.top).toBeGreaterThanOrEqual(bounds.headerBottom - 1);

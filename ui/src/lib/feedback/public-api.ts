@@ -92,6 +92,11 @@ export class PublicFeedbackClient {
     return this.request('sources/resolve', { method: 'POST', body: JSON.stringify({ source, context: { kind: 'standalone' } }) });
   }
   content(): Promise<PublicFeedbackContent> { return this.request('source'); }
+  /** Image URL for the shared document; an `<img>` cannot send the capability header. */
+  mediaUrl(mediaKey: string): string {
+    if (!this.capability) return '';
+    return `/api/v1/public/feedback/media/${encodeURIComponent(mediaKey)}?${new URLSearchParams({ capability: this.capability })}`;
+  }
   data(): DocumentDataClient {
     return {
       evaluate: (params, page) => this.request(`data?${new URLSearchParams({ params: JSON.stringify(params), ...(page ? { page } : {}) })}`),

@@ -464,9 +464,9 @@ async def test_lineages_list_documents_with_all_their_revisions(client):
 
 
 async def test_project_lists_respect_the_read_predicate(client):
+    # A project document is the project's whichever conversation wrote it.
     member = (await _get(client, "lineages", MEMBER, scope=f"project:{PROJECT}")).json()
-    assert [item["id"] for item in member["items"]] == ["dlv_x2", "art_a3"]
-    assert "Fenced child output" not in str(member)
+    assert [item["id"] for item in member["items"]] == ["dlv_x2", "art_a3", "dlv_managed"]
     owner = (await _get(client, "lineages", OWNER, scope=f"project:{PROJECT}")).json()
     assert [item["id"] for item in owner["items"]] == ["dlv_x2", "art_a3", "dlv_managed"]
 
@@ -475,7 +475,7 @@ async def test_cached_project_lists_drop_documents_the_viewer_can_no_longer_read
     storage_db, client
 ):
     listed = (await _get(client, "lineages", MEMBER, scope=f"project:{PROJECT}")).json()
-    assert [item["id"] for item in listed["items"]] == ["dlv_x2", "art_a3"]
+    assert [item["id"] for item in listed["items"]] == ["dlv_x2", "art_a3", "dlv_managed"]
     # The document leaves the project (its chat became private); the member keeps the role.
     async with storage_db() as session:
         await session.execute(
@@ -486,7 +486,7 @@ async def test_cached_project_lists_drop_documents_the_viewer_can_no_longer_read
         await session.commit()
     cached = (await _get(client, "lineages", MEMBER, scope=f"project:{PROJECT}")).json()
     assert cached["computed_at"] == listed["computed_at"]
-    assert [item["id"] for item in cached["items"]] == ["dlv_x2"]
+    assert [item["id"] for item in cached["items"]] == ["dlv_x2", "dlv_managed"]
     assert "art_a3" not in str(cached)
 
 
@@ -633,8 +633,8 @@ async def test_library_items_carry_their_document_totals(client):
     } == {"dlv_x2": (2, 7_500), "dlv_managed": (1, 200)}
 
 
-async def test_document_totals_count_only_revisions_the_viewer_can_read(storage_db, client):
-    # A managed child wrote revision 1; a regular chat published revision 2 in the project.
+async def test_document_totals_count_every_revision_of_a_project_document(storage_db, client):
+    # A managed child wrote revision 1; a regular chat wrote revision 2 in the project.
     async with storage_db() as session:
         session.add_all(
             [
@@ -667,10 +667,10 @@ async def test_document_totals_count_only_revisions_the_viewer_can_read(storage_
         return body["revision_count"], body["lineage_original_bytes"]
 
     assert await totals(OWNER) == (2, 700)
-    assert await totals(MEMBER) == (1, 400)
+    assert await totals(MEMBER) == (2, 700)
     listed = (await _get(client, "lineages", MEMBER, scope=f"project:{PROJECT}")).json()
     mixed = next(item for item in listed["items"] if item["id"] == "dlv_m2")
-    assert (mixed["revision_count"], mixed["original_bytes"]) == (1, 400)
+    assert (mixed["revision_count"], mixed["original_bytes"]) == (2, 700)
 
 
 async def test_results_are_reused_for_sixty_seconds(storage_db):

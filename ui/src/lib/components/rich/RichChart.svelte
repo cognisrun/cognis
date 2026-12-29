@@ -3,6 +3,7 @@
   import type { ChartConfiguration, ChartType as ChartJsType } from 'chart.js';
   import type Chart from 'chart.js/auto';
   import Button from '../ui/Button.svelte';
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import { renderInlineMarkdown } from '$lib/markdown';
   import { blockText, blockTitle, safeUrl, type RichBlock } from '$lib/rich-deliverable';
   import { formatPercentShare } from '$lib/rich-value-format';
@@ -580,7 +581,7 @@
 
 {#snippet provenance()}
   <p class="rich-data-source" data-testid="rich-chart-provenance">
-    {#if sourceLabel || sourceUrl}<span>{cs() ? 'Zdroj' : 'Source'}: {#if sourceUrl}<a href={sourceUrl} target="_blank" rel="noreferrer">{sourceLabel || sourceUrl}</a>{:else}{@html renderInlineMarkdown(sourceLabel)}{/if}</span>{/if}
+    {#if sourceLabel || sourceUrl}<span>{cs() ? 'Zdroj' : 'Source'}: {#if sourceUrl}<a href={sourceUrl} target="_blank" rel="noreferrer">{sourceLabel || sourceUrl}<ExternalLinkMark href={sourceUrl} language={cs()} /></a>{:else}{@html renderInlineMarkdown(sourceLabel)}{/if}</span>{/if}
     {#each libraryLinks as link}<span>Data: <a href={link.href}>{link.name}</a></span>{/each}
     {#if observedAt}<span>{cs() ? 'Aktualizováno' : 'Updated'}: {observedAt}</span>{/if}
   </p>

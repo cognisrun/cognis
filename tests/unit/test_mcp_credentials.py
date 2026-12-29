@@ -243,6 +243,8 @@ async def _configuration_arguments(binding, action):
         "server_id": server.server_id,
         "expected_updated_at": server.updated_at.isoformat(),
         "description": "Configured for the consumer",
+        # Every call changes the server: a resend of the same configuration needs no access.
+        "url": f"https://music.test/{uuid.uuid4().hex}",
         "auth_config": dict(AUTH),
     }
 
@@ -399,9 +401,9 @@ async def test_ready_binding_rechecks_consumer_grant_not_configurator_grant(
     executor = SimpleNamespace(
         executor_id="music-executor", owner_email=OWNER, config={"mcp_server_ids": ["mcp_music"]}
     )
-    servers, _, metadata = await _resolve_executor_mcp_payload(executor, providers)
-    assert len(servers) == 1
-    ready_revision = metadata["mcp_credential_revisions"]["mcp_music"]
+    runtime = await _resolve_executor_mcp_payload(executor, providers)
+    assert len(runtime.servers) == 1
+    ready_revision = runtime.metadata["mcp_credential_revisions"]["mcp_music"]
     async with factory() as session:
         await update_agent(
             session, revoked_principal, updates={"permissions": {"allowed_credentials": []}}
@@ -561,10 +563,11 @@ async def test_executor_payload_and_dispatch_authorization(binding):
     row = SimpleNamespace(
         executor_id="music-executor", owner_email=OWNER, config={"mcp_server_ids": ["mcp_music"]}
     )
-    servers, secrets, metadata = await _resolve_executor_mcp_payload(row, providers)
+    runtime = await _resolve_executor_mcp_payload(row, providers)
+    servers, metadata = runtime.servers, runtime.metadata
     assert len(servers) == 1
     assert servers[0].headers == {"Authorization": "Bearer secret-music-token"}
-    assert not secrets
+    assert not runtime.secrets
     assert "secret-music-token" not in str(metadata)
     revision = await authorize_mcp_dispatch(
         session_factory=factory,
@@ -583,9 +586,11 @@ async def test_executor_payload_and_dispatch_authorization(binding):
             agent_id="other-agent",
         )
     await credentials.revoke_credential("music-token", OWNER)
-    servers, _, metadata = await _resolve_executor_mcp_payload(row, providers)
-    assert not servers
-    assert metadata["mcp_servers"][0]["phase"] == "credential_resolution"
+    runtime = await _resolve_executor_mcp_payload(row, providers)
+    metadata = runtime.metadata
+    assert not runtime.servers
+    assert metadata["mcp_servers"][0]["phase"] == "value_resolution"
+    assert metadata["mcp_servers"][0]["error_class"] == "value_inactive"
     assert "secret-music-token" not in str(metadata)
 
 
@@ -596,7 +601,7 @@ async def test_executor_payload_and_dispatch_authorization(binding):
         {"url": "https://user:password@music.test/mcp"},
         {"headers": {"authorization": "literal"}},
         {"transport": "stdio", "command": "python"},
-        {"auth_config": {**AUTH, "credential_ref": "$credential:music-token.password"}},
+        {"auth_config": {**AUTH, "credential_ref": "$credential:music-token.otp"}},
     ],
 )
 def test_binding_contract_rejects_unsafe_configuration(updates):
@@ -772,6 +777,8 @@ async def test_executor_checks_live_binding_revision_before_call():
     client = SimpleNamespace(call_tool=AsyncMock(return_value={"players": []}))
     runner._mcp_clients = {runtime_mcp_server_key(tool.source): client}
     runner._mcp_client_active_calls = {}
+    runner._mcp_replacements = {}
+    runner._mcp_unavailable = {}
     revision = {"token_id": "credential:binding-hash", "token_version": 1}
     runner._mcp_credential_revisions = {"mcp_music": revision}
     handler = runner._build_mcp_handler(tool)
@@ -844,6 +851,16 @@ async def test_credential_recreation_changes_cached_client_identity(binding):
         label="Music",
         payload={"token": "replacement-token"},
     )
+    # Deleting the credential removed its grant; the replacement needs the owner's grant.
+    with pytest.raises(CredentialAccessError):
+        await authorize_mcp_dispatch(**kwargs)
+    async with factory() as session:
+        await update_agent(
+            session,
+            "music-agent",
+            updates={"permissions": {"allowed_credentials": ["music-token"]}},
+        )
+        await session.commit()
     recreated = await authorize_mcp_dispatch(**kwargs)
     assert first["token_version"] == recreated["token_version"] == 1
     assert first["token_id"] != recreated["token_id"]
@@ -1015,8 +1032,9 @@ async def test_older_executor_never_receives_bearer(binding, capabilities):
     row = SimpleNamespace(
         executor_id="music-executor", owner_email=OWNER, config={"mcp_server_ids": ["mcp_music"]}
     )
-    servers, _, metadata = await _resolve_executor_mcp_payload(row, providers)
-    assert not servers
+    runtime = await _resolve_executor_mcp_payload(row, providers)
+    metadata = runtime.metadata
+    assert not runtime.servers
     resolve.assert_not_awaited()
     assert metadata["mcp_servers"][0]["error_class"] == "mcp_credential_executor_upgrade_required"
     assert "secret-music-token" not in str(metadata)

@@ -59,6 +59,7 @@ function detail(overrides: Partial<AttentionActionDetail> = {}): AttentionAction
       credential_kind: null,
       credential_label: null,
       credential_scope: null,
+      credential_link: null,
       authorization_url: null,
       user_code: null,
       callback_mode: null,

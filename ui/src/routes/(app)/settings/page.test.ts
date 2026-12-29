@@ -1,8 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '$lib/api/client';
 import { confirmAction } from '$lib/stores/confirm';
+import { addToast } from '$lib/stores/toasts';
 import Settings from './+page.svelte';
 import { DEFAULT_USER_PREFERENCES } from '$lib/user-preferences';
 import { saveUserPreferences, userPreferences } from '$lib/stores/userPreferences';
@@ -271,6 +272,7 @@ describe('Settings loading and unsaved changes', () => {
   });
 
   describe('MCP server executor assignment', () => {
+    const settled = () => new Promise((resolve) => setTimeout(resolve, 50));
     const baseExecutor = {
       executor_type: 'websocket', available: true, unavailable_reason: null, labels: {},
       enabled_tools: ['*'], enabled_tool_groups: [], status: 'active', runtime_state: 'active',
@@ -290,7 +292,7 @@ describe('Settings loading and unsaved changes', () => {
     const server = {
       server_id: 'github', name: 'github', transport: 'stdio', command: 'npx', args: [], url: null,
       env: {}, headers: {}, auth_config: { type: 'none' }, timeout_seconds: 30, description: null,
-      status: 'active', shared: false, owner_email: 'owner@cognis.local', invalid_reason: null
+      status: 'active', shared: false, owner_email: 'owner@cognis.local', invalid_reason: null, value_issues: []
     } as never;
 
     it('shows where a server is assigned and saves a changed assignment per executor', async () => {
@@ -322,6 +324,77 @@ describe('Settings loading and unsaved changes', () => {
         expected_config_version: 3
       });
       await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Executors for github' })).not.toBeInTheDocument());
+    });
+
+    it('lists the servers while the values for their form are loading and when they fail to', async () => {
+      let fail: (error: Error) => void = () => {};
+      vi.mocked(api.tools.listMcpServerConfigs).mockResolvedValue([server]);
+      vi.spyOn(api.agents, 'list').mockResolvedValue({ items: [], cursor: null, has_more: false });
+      vi.spyOn(api.credentialStores, 'list').mockReturnValue(new Promise((_, reject) => { fail = reject; }));
+      window.history.replaceState({}, '', '/settings?tab=tools');
+      render(Settings);
+
+      expect(await screen.findByTestId('mcp-server-executors')).toHaveTextContent('Not assigned to any executor');
+      fail(new Error('The vaults did not answer'));
+      await waitFor(() => expect(addToast).toHaveBeenCalledWith(
+        'The vaults did not answer', 'error', 6_000, 'Unable to load stored values'
+      ));
+      expect(screen.getByTestId('mcp-server-executors')).toBeInTheDocument();
+    });
+
+    it('leaves the vaults to the tab of secrets when its own list of them arrives late', async () => {
+      let answer: (list: never[]) => void = () => {};
+      vi.spyOn(api.agents, 'list').mockResolvedValue({ items: [], cursor: null, has_more: false });
+      vi.spyOn(api.credentialStores, 'servers').mockResolvedValue([]);
+      vi.spyOn(api.credentialStores, 'list')
+        .mockReturnValueOnce(new Promise((resolve) => { answer = resolve; })).mockResolvedValue([]);
+      window.history.replaceState({}, '', '/settings?tab=tools');
+      const { container } = render(Settings);
+      await screen.findByRole('button', { name: 'New MCP server' });
+      await fireEvent.click(container.querySelector('[data-settings-tab="secrets"]')!);
+      expect(await screen.findByText('No secrets yet.')).toBeInTheDocument();
+      expect(await screen.findByText(/^No vault connected/)).toBeInTheDocument();
+
+      answer([{
+        connection_id: 'gone', name: 'Removed vault', provider: 'vaultwarden', server: 'custom',
+        base_url: 'https://vault.example.org', enabled: true, link_count: 0, replica_state: 'ready', operators: []
+      } as never]);
+      await settled();
+
+      expect(screen.queryByText('Removed vault')).not.toBeInTheDocument();
+    });
+
+    it('keeps a value saved in the form when an older list of values arrives after it', async () => {
+      let answer: (list: never[]) => void = () => {};
+      const stored: never[] = [];
+      vi.mocked(api.credentials.list).mockReset()
+        .mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }))
+        .mockImplementation(async () => [...stored]);
+      vi.spyOn(api.credentials, 'upsert').mockImplementation(async () => {
+        stored.push({
+          credential_id: 'weather-key', label: 'Weather key', kind: 'token', source: 'builtin', field_names: ['token']
+        } as never);
+        return stored[0];
+      });
+      vi.spyOn(api.agents, 'list').mockResolvedValue({ items: [], cursor: null, has_more: false });
+      vi.spyOn(api.credentialStores, 'list').mockResolvedValue([]);
+      window.history.replaceState({}, '', '/settings?tab=tools');
+      render(Settings);
+      await fireEvent.click(await screen.findByRole('button', { name: 'New MCP server' }));
+      await fireEvent.click(screen.getByRole('button', { name: 'Add variable' }));
+      await fireEvent.change(screen.getByLabelText('Source'), { target: { value: 'stored' } });
+      await fireEvent.click(screen.getByRole('button', { name: /^Choose the value of/ }));
+      await fireEvent.click(screen.getByRole('button', { name: 'New value' }));
+      const picker = screen.getByRole('dialog', { name: /^Choose a value/ });
+      await fireEvent.input(within(picker).getByLabelText('Name'), { target: { value: 'Weather key' } });
+      await fireEvent.input(within(picker).getByLabelText('Value'), { target: { value: 'synthetic-value' } });
+      await fireEvent.click(screen.getByRole('button', { name: 'Save and use' }));
+      expect(await screen.findByTestId('stored-value')).toHaveTextContent('Weather key · Token');
+
+      answer([]);
+      await settled();
+
+      expect(screen.getByTestId('stored-value')).toHaveTextContent('Weather key · Token');
     });
 
     it('flags an unassigned server and keeps a private server off shared executors', async () => {
@@ -368,6 +441,28 @@ describe('Settings loading and unsaved changes', () => {
     }));
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'New secret' })).not.toBeInTheDocument());
     expect(await screen.findByText('github_token')).toBeInTheDocument();
+  });
+
+  it('saves a secret of the user without the agent that was chosen before the scope changed', async () => {
+    const upsert = vi.spyOn(api.secrets, 'upsert').mockResolvedValue({} as never);
+    vi.spyOn(api.agents, 'list').mockResolvedValue({
+      items: [{ agent_id: 'research', name: 'Research' }], cursor: null, has_more: false
+    } as never);
+    window.history.replaceState({}, '', '/settings?tab=secrets');
+    render(Settings);
+    await screen.findByText('No secrets yet.');
+    await fireEvent.click(screen.getByRole('button', { name: 'New secret' }));
+    const dialog = await screen.findByRole('dialog', { name: 'New secret' });
+    await fireEvent.input(within(dialog).getByLabelText(/^Name/), { target: { value: 'github_token' } });
+    await fireEvent.input(within(dialog).getByLabelText(/^Value/), { target: { value: 's3cret' } });
+    await fireEvent.change(within(dialog).getByLabelText('Scope'), { target: { value: 'agent' } });
+    await fireEvent.change(await within(dialog).findByLabelText('Agent'), { target: { value: 'research' } });
+    await fireEvent.change(within(dialog).getByLabelText('Scope'), { target: { value: 'user' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save secret' }));
+
+    await waitFor(() => expect(upsert).toHaveBeenCalledWith({
+      name: 'github_token', value: 's3cret', scope: 'user', agent_id: null, description: null
+    }));
   });
 
   it.each(['tools', 'executors'])('loads cross-panel tool dependencies on a fresh %s deep link', async (tab) => {

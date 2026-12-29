@@ -284,11 +284,12 @@ export function photoUrl(artifactId: string, mediaUrlFor: RichMediaUrlFor, width
   return url ? richMediaDisplayUrl(url, width) : '';
 }
 
-const MEDIA_ROUTE = /^(\/api\/v1\/deliverables\/(?:share\/[^/?#]+|[^/?#]+))\/media\/[^/?#]+(\?[^#]*)?$/;
+const MEDIA_ROUTE = /^(\/api\/v1\/(?:deliverables\/(?:share\/[^/?#]+|[^/?#]+)|public\/feedback))\/media\/[^/?#]+(\?[^#]*)?$/;
 
 /**
  * Same-origin tile URL template for the document a media URL belongs to, keeping the media URL's
- * query (the reader's chat scope). Empty when the viewer has no media route (offline copies).
+ * query (the reader's chat scope or a comment link's capability). Empty when the viewer has no
+ * media route (offline copies).
  */
 export function tileUrlTemplate(mediaUrlFor: RichMediaUrlFor): string {
   const probe = mediaUrlFor('media_00000000000000000000000000000000');

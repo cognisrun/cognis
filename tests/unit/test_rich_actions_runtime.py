@@ -90,6 +90,7 @@ async def actions(harness: Harness):  # noqa: F811
     ) as client:
         yield h, service, client
     await service.close()
+    await data.close()
     await runtime.close()
 
 
@@ -398,6 +399,17 @@ async def test_checklist_action_work_sits_under_its_item(actions):
         row.lineage_id,
         "action:tick:3",
     )
+
+
+@pytest.mark.asyncio
+async def test_a_removed_action_runs_for_nobody(actions):
+    h, _, client = actions
+    row = await publish(h, extra={"person_only": True})
+    pressed = await client.post(
+        endpoint(row), headers={"x-test-user": OWNER}, json={"idempotency_key": "own"}
+    )
+    assert pressed.status_code == 409, pressed.text
+    assert "action_removed" in pressed.text
 
 
 @pytest.mark.asyncio
@@ -905,9 +917,13 @@ async def _turns(h: Harness, conversation_id: str) -> int:
 
 @pytest.mark.asyncio
 async def test_chat_action_runs_in_its_own_reused_conversation(actions):
-    from cognis.store.models import Conversation
+    from cognis.store.models import Agent, Conversation
 
     h, _, client = actions
+    async with h.factory() as db:
+        agent = await db.get(Agent, h.agent_id)
+        agent.execution = {"auto_profile_selection": {"enabled": True}}
+        await db.commit()
     row = await publish(h, chat=True)
     headers = {"x-test-user": OWNER}
     first = await client.post(endpoint(row), headers=headers, json={"idempotency_key": "one"})
@@ -920,6 +936,9 @@ async def test_chat_action_runs_in_its_own_reused_conversation(actions):
         conversation = await db.get(Conversation, conversation_id)
         assert (conversation.user_email, conversation.agent_id) == (OWNER, h.agent_id)
         assert (conversation.title, conversation.visibility) == ("Stock · Record stock", "private")
+        # As in a new chat, the first turn picks the profile when the agent's Auto is on.
+        selection = conversation.context_data["initial_agent_profile_selection"]
+        assert (selection["mode"], selection["status"]) == ("auto", "pending")
     assert await _turns(h, conversation_id) == 2
     assert await _turns(h, h.conversation_id) == 0
     history = await client.get(

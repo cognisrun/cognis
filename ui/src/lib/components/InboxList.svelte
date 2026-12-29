@@ -1,10 +1,14 @@
 <script lang="ts">
-  import { openHrefInWorkspace } from '$lib/dashboard/launcher';
+  import { openNotificationHref } from '$lib/dashboard/launcher';
   import Bell from 'lucide-svelte/icons/bell';
   import Check from 'lucide-svelte/icons/check';
   import { inbox, markInboxRead, refreshInbox, setInboxUnreadOnly } from '$lib/stores/inbox';
   import type { InboxItem } from '$lib/types/api';
   import { useSectionConnectivity } from '$lib/connectivity-section.svelte';
+  import TaskFixActions from '$lib/components/agent-fix/TaskFixActions.svelte';
+  import ActionRunActions from '$lib/components/agent-fix/ActionRunActions.svelte';
+  import { isFailedAction } from '$lib/action-retry';
+  import { failedTaskOfNotification } from '$lib/agent-fix';
 
   let { compact = false }: { compact?: boolean } = $props();
   const unreadOnly = $derived($inbox.unreadOnly);
@@ -14,8 +18,7 @@
   const showError = $derived(Boolean($inbox.error) && !net.hideErrors);
   async function open(item: InboxItem): Promise<void> {
     if (!item.read_at) await markInboxRead([item.notification_id]);
-    // Notifications never authorize access; destination routes check current grants.
-    if (item.href.startsWith('/') && !item.href.startsWith('//') && !item.href.includes('\\')) void openHrefInWorkspace(item.href);
+    void openNotificationHref(item.href);
   }
 </script>
 
@@ -46,7 +49,8 @@
   {/if}
   <ul class="divide-y divide-separator/70">
     {#each displayed as item (item.notification_id)}
-      <li class={`flex items-start gap-2 px-4 py-3 ${!item.read_at ? 'bg-accent-subtle' : ''}`}>
+      {@const failedTask = failedTaskOfNotification(item)}
+      <li class={`flex flex-wrap items-start gap-2 px-4 py-3 ${!item.read_at ? 'bg-accent-subtle' : ''}`}>
         <span class={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${item.read_at ? 'bg-transparent' : 'bg-accent'}`} aria-label={item.read_at ? 'Read' : 'Unread'}></span>
         <button type="button" class="min-w-0 flex-1 text-left" onclick={() => void open(item)}>
           <span class="block text-sm font-medium text-foreground">{item.title}</span>
@@ -56,6 +60,8 @@
         {#if !item.read_at}
           <button type="button" class="rounded-lg p-2 text-muted hover:bg-raised hover:text-strong" aria-label={`Mark ${item.title} as read`} onclick={() => void markInboxRead([item.notification_id])}><Check class="h-4 w-4" /></button>
         {/if}
+        {#if failedTask}<div class="w-full pl-3.5"><TaskFixActions taskId={failedTask} title={item.title} /></div>
+        {:else if isFailedAction(item)}<div class="w-full pl-3.5"><ActionRunActions source={item} title={item.title} /></div>{/if}
       </li>
     {/each}
   </ul>

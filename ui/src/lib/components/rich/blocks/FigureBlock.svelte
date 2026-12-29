@@ -1,6 +1,7 @@
 <script lang="ts">
   import { editionLanguage } from '../edition';
   const cs = editionLanguage();
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import { renderInlineMarkdown } from '$lib/markdown';
   import {
     blockText,
@@ -63,7 +64,7 @@
     <p class="rich-figure-source">
       {#if sourceLabel || sourceUrl}
         {cs() ? 'Zdroj' : 'Source'}:
-        {#if sourceUrl}<a href={sourceUrl} target="_blank" rel="noreferrer">{sourceLabel || sourceUrl}</a>{:else}{@html renderInlineMarkdown(sourceLabel)}{/if}
+        {#if sourceUrl}<a href={sourceUrl} target="_blank" rel="noreferrer">{sourceLabel || sourceUrl}<ExternalLinkMark href={sourceUrl} language={cs()} /></a>{:else}{@html renderInlineMarkdown(sourceLabel)}{/if}
         {#if timestamp} · {/if}
       {:else}
         {cs() ? 'Aktualizováno' : 'Updated'}:

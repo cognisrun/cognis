@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { loginFixtureAccount } from '../../test/verified-account';
-import { api } from './client';
+import { api, request } from './client';
+import { feedbackApi } from '$lib/feedback/api';
+import { installFeedbackTransport } from '$lib/feedback/transport';
+import type { FeedbackSourceRef } from '$lib/feedback/types';
 import { metadataReadFlights } from './read-flights';
 import { auth } from '$lib/stores/auth';
 import { CognisWebSocketClient } from '$lib/ws/client';
@@ -57,12 +60,29 @@ it('reissues an invalidated flight once for all waiting consumers without publis
   (client as unknown as { handleMessage(raw: string): void }).handleMessage(
     JSON.stringify({ type: 'scope_invalidated', reason: 'sidebar_changed' }),
   );
-  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(pending[0].signal.aborted).toBe(false);
   pending[0].resolve(response(1));
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
   pending[1].resolve(response(2));
   await expect(a).resolves.toEqual({ revision: 2 });
   await expect(b).resolves.toEqual({ revision: 2 });
   client.disconnect();
+});
+
+it('keeps pending metadata reads through a document source lookup, which changes nothing', async () => {
+  installFeedbackTransport(request);
+  const { fetch, pending } = fixtureTransport();
+  const detail = api.conversations.detail('conv-open', { includeState: false });
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+  const lookup = feedbackApi.resolve({ kind: 'document', content_ref: 'dlv_open' } as FeedbackSourceRef, { kind: 'standalone' });
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  pending[1].resolve(response(7));
+  await expect(lookup).resolves.toEqual({ revision: 7 });
+  pending[0].resolve(response(1));
+  await expect(detail).resolves.toEqual({ revision: 1 });
+  expect(fetch).toHaveBeenCalledTimes(2);
 });
 
 it('keeps one delayed sidebar transport and one trailing refresh through a realtime burst', async () => {
@@ -175,8 +195,9 @@ it('keeps mutation invalidation and account cancellation effective for refresh-o
   const result = api.conversations.sidebar(null, {}, { invalidationOwner: 'refresh' });
   await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
   metadataReadFlights.invalidate();
+  expect(pending[0].signal.aborted).toBe(false);
+  pending[0].resolve(response(1));
   await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
-  expect(pending[0].signal.aborted).toBe(true);
   const rejected = expect(result).rejects.toBeDefined();
   await auth.clear();
   await rejected;
@@ -193,8 +214,8 @@ it('still invalidates refresh-owned reads for access changes', async () => {
     (client as unknown as { handleMessage(raw: string): void }).handleMessage(
       JSON.stringify({ type: 'scope_invalidated', reason: 'access_changed' }),
     );
+    pending[0].resolve(response(1));
     await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
-    expect(pending[0].signal.aborted).toBe(true);
     pending[1].resolve(response(2));
     await expect(result).resolves.toEqual({ revision: 2 });
   } finally {
@@ -216,7 +237,9 @@ it('keeps pending metadata reads through read-only POSTs and reissues them after
   expect(pending[0].signal.aborted).toBe(false);
 
   void api.library.favorite('deliverable', 'dlv_1', true).catch(() => null);
-  await vi.waitFor(() => expect(pending[0].signal.aborted).toBe(true));
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+  expect(pending[0].signal.aborted).toBe(false);
+  pending[0].resolve(response(1));
   const reissued = () => fetch.mock.calls.filter(([url]) => String(url).includes('/conversations/sidebar'));
   await vi.waitFor(() => expect(reissued()).toHaveLength(2));
   void sidebar.catch(() => null);
@@ -236,7 +259,9 @@ it("keeps the navigation summary read through a page load's own mutations, but n
     (client as unknown as { handleMessage(raw: string): void }).handleMessage(
       JSON.stringify({ type: 'scope_invalidated', reason: 'access_changed' }),
     );
-    await vi.waitFor(() => expect(pending[0].signal.aborted).toBe(true));
+    pending[0].resolve(new Response(JSON.stringify({}), {
+      status: 200, headers: { 'Content-Type': 'application/json' },
+    }));
     await vi.waitFor(() => expect(
       fetch.mock.calls.filter(([url]) => String(url).includes('navigation-summary')),
     ).toHaveLength(2));

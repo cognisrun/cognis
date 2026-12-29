@@ -301,6 +301,33 @@ when their shared task conversation cannot admit a controller turn.
 - Existing direct question IDs, user response APIs, interaction-mode limits,
   and question replay contracts remain supported.
 
+### Credential, sign-in and approval requests from managed work
+
+A `credential_request`, `auth_challenge` or guardrail `escalation` raised in
+managed work (or in a delegate inside it) is a user-facing notification at the
+top of the managed chain: only the person answers it, from its request card. A
+credential value goes from that card to the credential store, never through an
+agent. `NotificationService.create` also reports it to the controller agent with
+an `other` follow-up whose metadata names the request (`pending_request_id`, type,
+credential or challenge kind or the tool awaiting approval, credential ID, link,
+work conversation, and where the request is shown;
+`followups.build_pending_request_follow_up`). A tool approval's arguments and
+reasoning stay on the person's card. It uses an origin kind every
+replica already parses, so a rolling upgrade can admit or run it anywhere. The
+follow-up wakes a joined wait like any queued follow-up, so the controller can
+tell the person what the work waits for. It goes to the immediate controller; a
+managed channel conversation (outside people) never gets it, the owner's
+conversation above it does. It carries the controller's session as its origin (a
+`/new` drops it). A currency check admits it while the request is `pending` or
+`resolving` (an approval whose write fails returns the request to `pending`) and
+drops it once the request is resolved or expired. Answering, denial, cancellation
+and timeout stay owned by the notification row and the requesting call's waiter;
+`answer_question` and `forward_question` refuse these requests. Accepted limits:
+the notice is published after the request is committed, without its own recovery
+scan, so a crash in between loses the notice (the request itself stays visible to
+the person); replicas older than this change admit the notice without the
+currency check.
+
 ## Fine-tuning point
 
 The centralized policy lives in `cognis/core/orchestration_policy.py`. Adjust

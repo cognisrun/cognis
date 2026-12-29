@@ -1566,9 +1566,21 @@ async def _handle_artifact_read(
                 output="Use rendered=true for structured analysis of a Rich document.",
                 is_error=True,
             )
+        from cognis.core.deliverable_preview import current_text
+        from cognis.core.evaluation_runtime import EvaluationError
+
+        try:
+            text = await current_text(
+                ref.deliverable, session_factory=session_factory, viewer_email=user_email
+            )
+        except EvaluationError as exc:
+            return ToolResult(
+                output=f"The document's data cannot be evaluated right now ({exc}). Try again.",
+                is_error=True,
+            )
         return ToolResult(
             output=_render_text_excerpt(
-                ref.deliverable.content, offset, limit, column=column, paginate_long_lines=True
+                text, offset, limit, column=column, paginate_long_lines=True
             ),
             metadata={
                 "artifact_id": ref.artifact_id,
@@ -3004,7 +3016,7 @@ async def analyze_attachment_ref(
         used_fallback_route = True
     output = extract_text_from_response(response).strip()
     if output_schema is not None:
-        from cognis.core.structured_analysis import validated_analysis
+        from cognis.core.structured_analysis import answer_shape, validated_analysis
 
         for attempt in range(2):
             try:
@@ -3021,6 +3033,18 @@ async def analyze_attachment_ref(
                 )
             except ValueError as exc:
                 validation_error = str(exc)
+            logger.warning(
+                "Structured analysis answer failed validation",
+                extra={
+                    "extra_data": {
+                        "artifact_id": attachment.artifact_id,
+                        "analysis_model": selected_model,
+                        "analysis_provider_id": selected_provider_id,
+                        "attempt": attempt + 1,
+                        **answer_shape(output, output_schema),
+                    }
+                },
+            )
             if attempt == 0:
                 correction = {
                     "role": "user",
@@ -3334,32 +3358,67 @@ async def _generate_analysis(
     output_schema: dict[str, Any] | None = None,
     owner_email: str | None = None,
 ) -> Any:
-    kwargs: dict[str, Any] = {}
+    formats: list[tuple[str, dict[str, Any]]] = [("text", {})]
     if output_schema is not None:
         info = (
             await _get_model_info(llm, model, provider_id, acting_user_email=owner_email)
             if model
             else None
         )
-        kwargs["response_format"] = (
-            {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "artifact_analysis",
-                    "schema": output_schema,
-                    "strict": False,
+        formats = _analysis_formats(output_schema, info)
+    for index, (name, kwargs) in enumerate(formats):
+        try:
+            return await llm.generate(
+                messages=messages,
+                model=model,
+                task_type=task_type,
+                provider_id=provider_id,
+                **kwargs,
+            )
+        except Exception as exc:
+            if index == len(formats) - 1 or not _response_format_refused(exc):
+                raise
+            logger.warning(
+                "Analysis response format refused; using a weaker one",
+                extra={
+                    "extra_data": {
+                        "analysis_model": model,
+                        "analysis_provider_id": provider_id,
+                        "response_format": name,
+                        "error": _safe_analysis_error(exc),
+                    }
                 },
+            )
+    raise AssertionError("unreachable")
+
+
+def _analysis_formats(schema: dict[str, Any], info: Any) -> list[tuple[str, dict[str, Any]]]:
+    """Response formats to try, strongest first."""
+    from cognis.core.structured_analysis import strict_schema
+
+    def json_schema(value: dict[str, Any], *, strict: bool) -> dict[str, Any]:
+        return {
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "artifact_analysis", "schema": value, "strict": strict},
             }
-            if getattr(info, "supports_structured_output", False)
-            else {"type": "json_object"}
-        )
-    return await llm.generate(
-        messages=messages,
-        model=model,
-        task_type=task_type,
-        provider_id=provider_id,
-        **kwargs,
-    )
+        }
+
+    json_object = ("json_object", {"response_format": {"type": "json_object"}})
+    if not getattr(info, "supports_structured_output", False):
+        return [json_object]
+    loose = ("json_schema", json_schema(schema, strict=False))
+    if not getattr(info, "supports_responses_api", False):
+        return [loose]
+    strict = strict_schema(schema)
+    if strict is None:
+        return [loose, json_object]
+    return [("json_schema_strict", json_schema(strict, strict=True)), loose, json_object]
+
+
+def _response_format_refused(error: Exception) -> bool:
+    message = str(error).lower()
+    return any(name in message for name in ("response_format", "text.format", "json_schema"))
 
 
 class _FallbackAnalysisFailed(RuntimeError):

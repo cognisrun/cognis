@@ -5,7 +5,7 @@
  */
 import type { ActivityAvatarState } from '$lib/conversation-activity';
 import { pinnedActivityRank } from '$lib/dashboard/pinned-dock';
-import type { Agent, Conversation, PackageConfigurationSummary, Project } from '$lib/types/api';
+import type { Agent, Conversation, ConversationContext, PackageConfigurationSummary, Project } from '$lib/types/api';
 
 export type DockLeftKind = 'agent' | 'app' | 'project' | 'chat';
 
@@ -15,6 +15,8 @@ export interface DockAgentEntry {
   agent: Agent;
   state: ActivityAvatarState;
   lastActivity: number;
+  /** The agent's main chat, which this tile opens; a window of it belongs to the tile. Null without one. */
+  mainConversationId: string | null;
   /** The chat whose background work is running, for Show running work; null when none runs. */
   runningWorkConversationId: string | null;
 }
@@ -89,10 +91,102 @@ export const DOCK_CAPS: Readonly<Record<'desktop' | 'tablet', DockCaps>> = {
   tablet: { agents: 3, apps: 3, projects: 2 },
 };
 
+/** The desktop dock's geometry in px: a tile, the gap between children, a separator with its margins, the `+` tile, the padding and border. The gap and the separator mirror `--dock-gap` and `.dock-sep` in `WorkspaceDock.svelte`; the gap clears the badges that hang 6 px past a neighbouring tile. */
+const DOCK_TILE = 44;
+const DOCK_GAP = 14;
+const DOCK_SEPARATOR = 5;
+const DOCK_PLUS = 26;
+const DOCK_CHROME = 26;
+
+/** How many tiles (a stack is one) each group of the desktop dock holds; 0 leaves the group out. */
+export interface DockLayout {
+  chip: boolean;
+  agents: number;
+  apps: number;
+  projects: number;
+  /** The pinned chats, and the open windows after them: two groups, divided by a separator. */
+  pinned: number;
+  windows: number;
+  plus: boolean;
+}
+
+/** The width of the desktop dock for `layout`: its groups, one separator between neighbours, and the system group last. */
+export function dockRowWidth(layout: DockLayout): number {
+  const run = (tiles: number) => tiles * DOCK_TILE + (tiles - 1) * DOCK_GAP;
+  const groups = [layout.chip ? 1 : 0, layout.agents, layout.apps, layout.projects, layout.pinned, layout.windows]
+    .filter((tiles) => tiles > 0)
+    .map(run);
+  groups.push(DOCK_TILE + (layout.plus ? DOCK_GAP + DOCK_PLUS : 0));
+  return DOCK_CHROME + groups.reduce((sum, width) => sum + width, 0) + (groups.length - 1) * (2 * DOCK_GAP + DOCK_SEPARATOR);
+}
+
+type LauncherKind = keyof DockCaps;
+
+export interface DockFitInput {
+  /** The row the dock may take; null before it is measured, which fits everything. */
+  width: number | null;
+  /** The most each launcher kind may show. */
+  caps: DockCaps;
+  /** Per kind: how many candidates there are, and how many of them are pinned, open or current and so never stacked. */
+  counts: Record<LauncherKind, { total: number; forced: number }>;
+  pinnedChats: number;
+  /** The open windows that are not an agent's or an app's tile. */
+  windows: number;
+  chip: boolean;
+  plus: boolean;
+}
+
+/**
+ * What fits in the width, by state: pinned, open and current items always show, and so do the windows, so what is
+ * left goes to the recently active items of each kind, and the rest of a kind collapses into its stack. The kind
+ * with the most fill gives one up first, the last kind on a tie, and each keeps at least its stack. Only when the
+ * windows alone exceed the width do some of them go into the `+N` stack (`windowSlots`, the stack included).
+ */
+export function dockFit(input: DockFitInput): { caps: DockCaps; windowSlots: number } {
+  const kinds: LauncherKind[] = ['agents', 'apps', 'projects'];
+  const caps = { ...input.caps };
+  if (input.width === null) return { caps, windowSlots: input.windows };
+  const shown = (kind: LauncherKind) => Math.max(input.counts[kind].forced, Math.min(input.counts[kind].total, caps[kind]));
+  const tiles = (kind: LauncherKind) => {
+    const { total } = input.counts[kind];
+    return total === 0 ? 0 : shown(kind) + (total > shown(kind) ? 1 : 0);
+  };
+  const widthWith = (windows: number) => dockRowWidth({
+    chip: input.chip, agents: tiles('agents'), apps: tiles('apps'), projects: tiles('projects'),
+    pinned: input.pinnedChats, windows, plus: input.plus,
+  });
+  const fill = (kind: LauncherKind) => shown(kind) - input.counts[kind].forced;
+  while (widthWith(input.windows) > input.width) {
+    const kind = [...kinds].reverse().reduce<LauncherKind | null>(
+      (best, candidate) => (fill(candidate) > 0 && (best === null || fill(candidate) > fill(best)) ? candidate : best), null,
+    );
+    if (kind === null) break;
+    caps[kind] = shown(kind) - 1;
+  }
+  let windowSlots = input.windows;
+  while (windowSlots > 1 && widthWith(windowSlots) > input.width) windowSlots -= 1;
+  return { caps, windowSlots };
+}
+
 export const dockAgentKey = (agentId: string): string => `agent:${agentId}`;
 export const dockAppKey = (configurationId: string): string => `app:${configurationId}`;
 export const dockProjectKey = (projectId: string): string => `project:${projectId}`;
 export const dockChatKey = (conversationId: string): string => `conversation:${conversationId}`;
+
+/** The part of a chat that decides what keeping it in the dock keeps. */
+export interface DockPinnableChat {
+  conversation_id: string;
+  agent_id: string;
+  context?: Pick<ConversationContext, 'type' | 'platform_data'> | null;
+}
+
+/** An agent's main chat is its agent tile, so the dock never holds it as a pinned chat. */
+export const isAgentMainChat = (chat: Pick<DockPinnableChat, 'context'>): boolean =>
+  chat.context?.type === 'web' && chat.context.platform_data?.kind === 'agent_direct';
+
+/** What *Keep in Dock* keeps for a chat: the agent for its main chat, else the chat itself. */
+export const dockPinKeyOfChat = (chat: DockPinnableChat): string =>
+  isAgentMainChat(chat) ? dockAgentKey(chat.agent_id) : dockChatKey(chat.conversation_id);
 /** The conversation ids among dock pins, in pin order. */
 export const dockChatPinIds = (pins: readonly string[]): string[] =>
   pins.filter((pin) => pin.startsWith('conversation:')).map((pin) => pin.slice('conversation:'.length));
@@ -258,10 +352,18 @@ export class DockOrderGate {
       pins: readonly string[];
       /** The item the person just pinned or unpinned. */
       pinChange?: string;
+      /** The room for the kinds changed: the proposed items take effect at once, in the order the held ones are in. */
+      refit?: boolean;
     },
   ): string[] {
     const due = input.now - this.sortedAt >= this.interval;
     const shown = this.shown ?? [];
+    if (input.refit && this.shown !== null) {
+      const kept = shown.filter((key) => proposed.includes(key));
+      this.shown = [...kept, ...proposed.filter((key) => !kept.includes(key))];
+      for (const key of this.shown) this.loadedKinds.add(kindOf(key));
+      return [...this.shown];
+    }
     if (this.shown === null || (!input.interacting && due)) {
       if (this.shown === null || !sameOrder(shown, proposed)) this.sortedAt = shown.length || proposed.length ? input.now : -Infinity;
       this.shown = [...proposed];

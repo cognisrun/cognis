@@ -11,6 +11,7 @@ import json
 import time
 import uuid
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,7 +23,7 @@ import httpx
 import pyotp
 import pytest
 from fastapi.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
 import cognis.api.websocket as websocket_module
 from cognis.api.chat_v2.realtime import (
@@ -2802,6 +2803,37 @@ def test_delegation_completed_payload_includes_durable_result_fields() -> None:
     assert payload["result_source"] == "assistant_messages"
     assert payload["result_anchors"] == [{"anchor": "assistant_message:1"}]
     assert payload["result_truncated"] is False
+
+
+@pytest.mark.parametrize(
+    ("notification_type", "frame_type"),
+    [
+        ("gate", "workflow_gate_resolved"),
+        ("step_question", "workflow_step_question_resolved"),
+    ],
+)
+def test_resolved_task_request_frame_names_its_task(
+    notification_type: str, frame_type: str
+) -> None:
+    # Task surfaces (task cockpit, dashboard) match requests by task, so the
+    # frame that retires a card must carry the task or the card stays.
+    event = Event(
+        type=EventType.NOTIFICATION_RESOLVED,
+        data={
+            "notification_id": "gate-1",
+            "notification_type": notification_type,
+            "conversation_id": "conversation-1",
+            "task_id": "task-1",
+            "decision": "deny",
+        },
+    )
+
+    payload = _event_to_payload(event, "conversation-1")
+
+    assert payload is not None
+    assert payload["type"] == frame_type
+    assert payload["notification_id"] == "gate-1"
+    assert payload["task_id"] == "task-1"
 
 
 def test_user_message_payload_exposes_stable_live_identity() -> None:
@@ -5924,6 +5956,7 @@ def test_ws_auth_uses_current_database_role_and_name(monkeypatch: object, tmp_pa
             )
             socket = SimpleNamespace(
                 app=app,
+                application_state=WebSocketState.CONNECTED,
                 cookies={},
                 receive_json=AsyncMock(return_value={"type": "auth", "token": token}),
                 close=AsyncMock(),
@@ -6393,6 +6426,33 @@ def test_ws_browser_session_rejects_stale_bound_version(
         ):
             ws.receive_json()
         assert exc_info.value.code == 4401
+
+
+@pytest.mark.asyncio
+async def test_ws_refused_browser_session_ends_without_waiting_for_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        websocket_module, "get_browser_session_by_token", AsyncMock(return_value=None)
+    )
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "websocket.connect"}
+
+    async def send(message: Any) -> None:
+        sent.append(message)
+
+    app = SimpleNamespace(state=SimpleNamespace(session_factory=nullcontext))
+    scope = {
+        "type": "websocket",
+        "path": "/api/ws",
+        "headers": [(b"cookie", b"cognis_session=revoked")],
+        "app": app,
+    }
+    await websocket_module.handle_websocket(WebSocket(scope, receive, send))
+    assert [message["type"] for message in sent] == ["websocket.accept", "websocket.close"]
+    assert sent[-1]["code"] == 4401
 
 
 def test_ws_ping_returns_pong(monkeypatch: object, tmp_path: Path) -> None:

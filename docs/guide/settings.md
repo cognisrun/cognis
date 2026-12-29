@@ -94,6 +94,7 @@ inherit management tools merely because those tools are assignable.
 | `manage_routes` | Custom named inference routes and system task bindings | `cognis-route-manager` |
 | `manage_settings` | Typed settings, web settings and workflow step profiles | `cognis-settings-manager` |
 | `manage_executors` | Executor CRUD, defaults and reconfiguration | `cognis-executor-manager` |
+| `manage_credentials` | Every stored credential and secret, without values; see [Managing stored credentials and secrets](tools-and-skills.md#managing-stored-credentials-and-secrets) | `cognis-credential-manager` |
 
 Management is an explicit agent opt-in, not an authorization bypass. Tools execute
 only in the owner's root primary chat, not tasks, delegates, participant chats, or
@@ -274,6 +275,50 @@ for example:
 - saved browser authentication state
 - MFA-related recovery material such as TOTP seeds or recovery codes
 
+### Vault connections
+
+Above the credentials list (`/settings/secrets`), the **Vault connections** card
+connects your own Bitwarden or Vaultwarden vault. Agents can then link items from
+it as credentials; the values stay in the vault. Each user manages their own
+connections, and an administrator cannot see or use another user's.
+
+**Connect a vault.** Choose **Connect a vault**, name the connection and pick a
+server: Bitwarden US cloud, Bitwarden EU cloud, or Vaultwarden / self-hosted
+(an `https://` address such as `https://vault.example.org`). The Bitwarden cloud
+options are marked *Unverified*: Cognis has not been tested against a live cloud
+account. Then pick an existing vault account or enter a new one: the account
+email, the API client ID and client secret, and the master password. Cognis
+stores them as a credential that only you can manage; agents cannot request,
+read or be granted it, and it is never shown again. **Test** signs in with a
+temporary client and reports the number of items and collections, or why it
+failed. Tests are limited to five a minute. Testing with newly entered account
+details first saves them as a credential, because the test signs in with a saved
+account. Cancelling the form or a failed test does not delete that credential;
+delete it from the Credentials list if you do not want it.
+
+**Manage a connection.** Select it to see its state (Connected, Connecting,
+Offline using the last sync, Off, or the reason for a failure), the server,
+the account, the number of linked credentials and its operators. From there you
+can **Test connection**, switch **Enabled** off and on, **Edit** it (name,
+server, account, operators) or **Delete** it. A change applies at the next use
+without a restart. A vault account that a connection uses cannot be revoked or
+deleted until you change or delete the connection.
+
+**Delete warning.** Deleting a connection deletes every credential linked to it
+and removes the agents' access to them. The items stay in your vault.
+
+**Operators.** Under **Agents that can link items**, tick your own agents to make
+them operators of the connection. An operator links vault items with
+`request_credential` without asking you first; every other agent asks, and you
+only approve or deny. Operators are *read only*: they can link existing items,
+never change the vault. Removing an operator keeps the links it made.
+
+**Linked credentials.** In the credentials list a credential linked to a vault
+shows a *Vaultwarden* badge, the name of its vault connection and **Used by**,
+the agents that may use it, and can only be deleted: deleting removes the link,
+never the vault item. A vault account that a connection signs in with cannot be
+deleted until that connection is deleted or switched to another account.
+
 ## Web search
 
 The web search section controls which search provider integrations are available to the workspace. Configure this early if your agents or tools need live web results.
@@ -338,6 +383,14 @@ the task step fails or asks for attention, the chat turn is refused, and a
 document chat shows the message in its panel.
 
 This split matters because agents inherit tools from their executor rather than talking to MCP servers directly.
+
+A value of an MCP server (an environment variable, a header, the OAuth client secret
+or the bearer token of one agent) can be a **Stored value**. **Choose…** opens one
+list of what Cognis keeps and of the items in your connected vaults; pick the value
+and its field, or save a new one. Picking a vault item links it as a credential, with
+no access for any agent. A server that misses a value shows which one and why, and a
+changed value reaches a running server by itself. See
+[Stored values in MCP servers](tools-and-skills.md#stored-values-in-mcp-servers).
 
 HTTP MCP servers can use controller-managed OAuth when their authentication mode
 is set to `oauth2`. Cognis starts an authorization challenge, stores the

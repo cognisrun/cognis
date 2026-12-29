@@ -27,7 +27,11 @@ class ActiveManagedChannelBinding:
 
 
 class ManagedChannelBindingLookup(Protocol):
-    """Resolve an active managed conversation for an observed channel target."""
+    """Resolve the active managed conversation that occupies an exclusive route.
+
+    Cognis app channels run as separate topic conversations and never occupy
+    the participant route, so they are not returned.
+    """
 
     async def find_active_binding(
         self,
@@ -80,6 +84,7 @@ class DatabaseManagedChannelBindingLookup:
                     ManagedChannelBinding.account_id == account_id,
                     ManagedChannelBinding.chat_id == chat_id,
                     ManagedChannelBinding.thread_key == (thread_id or ""),
+                    ManagedChannelBinding.channel_type != "web",
                     ManagedChannelBinding.active_route_key.is_not(None),
                     ManagedConversationLink.user_email == user_email,
                     ManagedConversationLink.kind == "channel",

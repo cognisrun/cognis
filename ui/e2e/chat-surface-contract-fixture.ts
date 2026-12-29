@@ -44,12 +44,100 @@ export async function expectCaretAtPlaceholder(field: Locator): Promise<void> {
   expect(Math.abs(textStart - placeholderStart), `text starts at ${textStart}px, the placeholder at ${placeholderStart}px`).toBeLessThanOrEqual(1);
 }
 
+/** Controls a host adds around a chat; they may differ between the page, a window and a panel. */
+const HOST_CHROME = new Set([
+  'Open conversation in separate window', 'Return to task',
+  // A window's own items in the chat's "…" menu.
+  'Open full page', 'Center / default', 'Left 50%', 'Right 50%', 'Maximize', 'Restore',
+]);
+
+async function visibleNames(scope: Locator, selector: string): Promise<string[]> {
+  const names = await scope.locator(selector).evaluateAll(nodes => nodes
+    .filter(node => (node as HTMLElement).offsetParent !== null && node.getBoundingClientRect().width > 0)
+    .map(node => (node.getAttribute('aria-label') ?? node.textContent ?? '').trim()));
+  return names.filter(name => name && !HOST_CHROME.has(name));
+}
+
+export type ChatInventory = { header: string[]; menu: string[]; composer: string[]; row: string[] };
+
+/**
+ * What one chat offers its reader, by accessible name: the header actions in the host's header row,
+ * the "…" menu's items, the composer's controls and an assistant reply's actions.
+ */
+export async function chatInventory(page: Page, chat: Locator, reply: string): Promise<ChatInventory> {
+  const controls = page.getByTestId('chat-header-controls');
+  await expect(controls).toHaveCount(1);
+  const header = await visibleNames(controls, 'button');
+  let menu: string[] = [];
+  const more = controls.getByRole('button', { name: 'More conversation options' });
+  if (await more.isVisible()) {
+    await more.click();
+    await expect(page.getByRole('menu', { name: 'Conversation options' })).toBeVisible();
+    menu = await visibleNames(page.getByRole('menu', { name: 'Conversation options' }), '[role="menuitem"], button');
+    await page.keyboard.press('Escape');
+  }
+  const composer = await visibleNames(chat.locator('.chat-composer-surface'), 'button, label[aria-label]');
+  const article = chat.locator('article[data-message-role="assistant"]').filter({ hasText: reply }).first();
+  const row = await visibleNames(article, 'button');
+  return { header, menu, composer, row };
+}
+
+/** What every chat offers, on the page, in a window and in a panel: only host chrome may differ. */
+export const CHAT_INVENTORY: Record<'desktop' | 'phone', ChatInventory> = {
+  desktop: {
+    header: ['Search conversation', 'Toggle session details', 'More conversation options'],
+    menu: ['Show comments', 'Keep in Dock'],
+    composer: ['Attach files', 'Chat settings', 'Open conversation mode', 'Record voice message. Tap to start, or press and hold to record.'],
+    row: ['Read aloud', 'Copy raw markdown', 'Comment on this message', 'Fork conversation from this message'],
+  },
+  phone: {
+    header: ['Toggle session details', 'More conversation options'],
+    menu: ['Show comments', 'Search conversation', 'Keep in Dock'],
+    composer: ['Attach files', 'Chat settings', 'Open conversation mode', 'Record voice message. Tap to start, or press and hold to record.'],
+    row: ['Read aloud', 'Copy raw markdown', 'Comment on this message', 'Fork conversation from this message'],
+  },
+};
+
+/**
+ * The transcript starts directly under the host's single header row: between the row that holds the chat's header
+ * actions and the scrolling transcript there is no room for another row.
+ */
+export async function expectTranscriptUnderHeader(page: Page, chat: Locator): Promise<void> {
+  const headerBottom = await page.getByTestId('chat-header-controls').evaluate(node =>
+    (node.closest('header, [data-testid="chat-header"]') as HTMLElement).getBoundingClientRect().bottom);
+  const transcriptTop = await chat.locator('article[data-message-role]').first().evaluate(node => {
+    let scroller: HTMLElement | null = node.parentElement;
+    while (scroller && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+    return scroller!.getBoundingClientRect().top;
+  });
+  // A header row of controls is at least 32px tall: a gap below that cannot hold one.
+  expect(transcriptTop - headerBottom, 'the transcript starts right under the host header').toBeLessThan(16);
+  expect(transcriptTop - headerBottom).toBeGreaterThanOrEqual(-1);
+}
+
 export const CONVERSATION = 'acceptance-conversation-3';
 export const SESSION = 'acceptance-session-3';
 /** The session a compaction rotates to; it runs the conversation's pinned profile. */
 export const ROTATED_SESSION = 'acceptance-session-4';
 export const SCOPE = { key: `conversation:${CONVERSATION}`, kind: 'conversation', conversation_id: CONVERSATION };
 export const NOW = '2026-08-01T00:00:00Z';
+/** The delegate's own todos: one of three done. */
+export const DELEGATE_TODOS = [
+  { content: 'Read the service code', status: 'completed', priority: 'normal' },
+  { content: 'Write the fix', status: 'in_progress', priority: 'normal' },
+  { content: 'Run the tests', status: 'pending', priority: 'normal' },
+];
+/** A managed conversation this chat started: two of four todos done, a title too long for one row. */
+export const MANAGED_WORK = {
+  id: 'conv:link-managed', kind: 'conversation', title: 'Migrate the synthetic billing service to the new queue and verify every consumer',
+  agent_id: 'engineer', project_id: null, origin: { type: 'chat', id: CONVERSATION, label: null, anchor: null }, external: null,
+  state: 'running', waiting: null, step: null, last_result: null, failure: null, open_url: '/chat/managed-conversation',
+  started_at: NOW, updated_at: NOW, actions: ['open'],
+  todos: [
+    { content: 'Inventory consumers', status: 'completed' }, { content: 'Switch producers', status: 'completed' },
+    { content: 'Switch consumers', status: 'in_progress' }, { content: 'Verify', status: 'pending' },
+  ],
+};
 
 export type Wire = {
   socket?: WebSocketRoute; sent: Array<Record<string, unknown>>; resolved: string[]; detailReads: number;
@@ -64,7 +152,8 @@ export type Wire = {
 export function message(index: number, content: string) {
   return {
     id: `message:${index}`, message_id: `message-${index}`, kind: 'message', role: 'assistant', content,
-    sort_key: `0001:${String(index).padStart(10, '0')}:0000:message`, source_refs: [], created_at: NOW,
+    sort_key: `0001:${String(index).padStart(10, '0')}:0000:message`,
+    source_refs: [{ store: 'intaris', session_id: SESSION, seq: index, event_type: 'assistant_message' }], created_at: NOW,
     status: 'complete', stable: true, partial: false, attachments: [],
   };
 }
@@ -78,7 +167,13 @@ const compaction = {
 };
 
 /** What the conversation looks like when it opens: a running turn, or older history before its first page. */
-export type ConversationShape = { runningTurn?: boolean; olderCursor?: string | null };
+export type ConversationShape = {
+  runningTurn?: boolean; olderCursor?: string | null;
+  /** The chat is a task's chat: the detail read carries the server's linked-task state. */
+  task?: { id: string; title: string };
+  /** The transcript rows instead of the default earlier replies; read on every snapshot. */
+  items?: unknown[];
+};
 
 export async function mockConversation(page: Page, earlierRows = 1, failedDetailReads = 0, shape: ConversationShape = {}): Promise<Wire> {
   const wire: Wire = { sent: [], resolved: [], detailReads: 0, frames: [], queue: [], activeSession: SESSION };
@@ -96,7 +191,7 @@ export async function mockConversation(page: Page, earlierRows = 1, failedDetail
       schema_version: 2, projection_version: 'contract', scope: SCOPE,
       conversation: { conversation_id: CONVERSATION, agent_id: 'engineer', status: 'active', active_session_id: wire.activeSession, agent_profile_id: 'developer' },
       timeline: {
-        items: [
+        items: shape.items ?? [
           ...Array.from({ length: earlierRows }, (_, index) => message(index + 1, index ? `Synthetic progress ${index}\n\n${'Checked one more service. '.repeat(12)}` : 'Earlier synthetic reply')),
           { ...compaction, sort_key: `0001:${String(earlierRows + 2).padStart(10, '0')}:0000:compaction` },
         ],
@@ -130,9 +225,10 @@ export async function mockConversation(page: Page, earlierRows = 1, failedDetail
       background_work_changed: true,
       background_work: { truncated: false, items: [{
         kind: 'delegated_session', work_id: 'delegated_session:review', controller_conversation_id: CONVERSATION,
-        title: 'Review delegate', session_id: 'session-delegate', parent_session_id: SESSION, agent_id: 'engineer', status: 'running', todos: [], actions: [],
+        title: 'Review delegate', session_id: 'session-delegate', parent_session_id: SESSION, agent_id: 'engineer', status: 'running', todos: DELEGATE_TODOS, actions: [],
       }] },
     };
+    else if (path === '/api/v1/work-items') body = { items: [MANAGED_WORK], next_cursor: null, revision: 1 };
     else if (path.endsWith(`/sessions/${SESSION}/intaris`) || path.endsWith(`/sessions/${ROTATED_SESSION}/intaris`)) body = {
       session_id: path.split('/').at(-2), intaris_session_id: path.split('/').at(-2), status: 'active',
       runtime_selection: { revision: 1, profile_id: path.includes(SESSION) ? 'architect' : 'developer', profile_source: 'session', model: 'model-a', provider_id: 'provider-a',
@@ -164,9 +260,13 @@ export async function mockConversation(page: Page, earlierRows = 1, failedDetail
       return;
     }
     else if (path.endsWith(`/conversations/${CONVERSATION}`)) body = {
-      conversation_id: CONVERSATION, agent_id: 'engineer', title: 'Synthetic maintenance chat', active_session_id: SESSION,
-      status: 'active', agent_profile_id: 'developer', is_readonly_for_caller: false,
-    };
+       conversation_id: CONVERSATION, agent_id: 'engineer', title: 'Synthetic maintenance chat', active_session_id: SESSION,
+       status: 'active', agent_profile_id: 'developer', is_readonly_for_caller: false,
+       ...(shape.task ? { conversation_state: {
+         conversation_id: CONVERSATION, conversation_kind: 'task', linked_task_id: shape.task.id,
+         task: { task_id: shape.task.id, title: shape.task.title, status: 'running' },
+       } } : {}),
+     };
     else if (path.endsWith('/timeline')) body = { schema_version: 2, projection_version: 'contract', scope: SCOPE, items: [], has_more_before: false, before_cursor: null, server_time: NOW };
     else if (['/sessions', '/models', '/interactions', '/todos', '/side-threads'].some(suffix => path.endsWith(suffix))) body = path.endsWith('/side-threads') ? { threads: [] } : [];
     await route.fulfill({ json: body });

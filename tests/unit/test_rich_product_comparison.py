@@ -189,10 +189,13 @@ def test_static_export_renders_cards_before_a_highlighted_table() -> None:
     table = html.index('<table class="product-table">')
     assert cards < table
     assert '<article class="product-card recommended">' in html
-    assert '<th class="recommended" scope="col">Benlemi LUCKY</th>' in html
+    assert '<th scope="col" class="recommended">Benlemi LUCKY</th>' in html
     assert '<td class="recommended">5/5 Excellent</td>' in html
     assert "<strong>5/5 Excellent</strong> <small>Lie down next to</small>" in html
     assert '<strong class="product-price">8\u00a0491–11\u00a0090\u00a0CZK</strong>' in html
-    assert '<a class="product-link" href="https://www.benlemi.cz/lucky/">benlemi.cz ↗</a>' in html
+    assert (
+        '<a class="product-link" href="https://www.benlemi.cz/lucky/">benlemi.cz'
+        '<span class="external-link-mark"'
+    ) in html
     assert "<td>3/5</td>" in html
     assert "<td>—</td>" in html

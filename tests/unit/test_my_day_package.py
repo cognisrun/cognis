@@ -16,13 +16,17 @@ from cognis.core.document_sharing import public_link
 from cognis.core.packages.live import LiveReader, LiveReadError, owner_actor
 from cognis.core.packages.planner import PackageError
 from cognis.core.workflow_rendering import WorkflowRenderer
-from cognis.store.models import ArtifactRecordRow, DeliverableRow, PackageLedgerRow, Schedule
+from cognis.store.models import Agent, ArtifactRecordRow, DeliverableRow, PackageLedgerRow, Schedule
 from tests.unit.journal_skill_support import ToolExecutionError, ToolFn, run_program, tool_value
-from tests.unit.package_env import ATLAS, OWNER, package_env
+from tests.unit.package_env import ATLAS, DUNE, OWNER, package_env
 from tests.unit.test_journal_package import NEW_CONFIG, make_service, plan
 from tests.unit.test_project_apps import PROJECT, seed_project
 
 STATUS_LINES: list[dict[str, Any]] = []
+NARRATIVE = (
+    "Klidný den, školka má prázdniny do 3. 1. Revize prošla. "
+    "Zůstává jedna odpověď, tj. pro místo konání. Termín je 27. 12."
+)
 
 
 async def package_status(**kwargs: Any) -> Any:
@@ -314,6 +318,31 @@ async def test_morning_without_duckdb_feeds() -> None:
     assert written["story1_3"] == "https://example.org/rail"
     assert written["story2_3"] == "https://example.org/science"
     written.clear()
+    # A school holiday that began yesterday and runs on shows as all day today;
+    # an entry of a later day is left out and the notes stay with their events.
+    ongoing = {
+        **edition,
+        "events": [
+            {
+                "start": "2026-03-28T10:00:00+01:00",
+                "title": "School holiday",
+                "description": "Closed until 5 April",
+            },
+            {"start": "2026-03-30T09:00:00+02:00", "title": "Dentist", "description": ""},
+            edition["events"][1],
+        ],
+        "notes": ["Kids at home until 5 April", "Not today", "Meet at platform"],
+    }
+    await run_program("../my-day/publish.py", await drafted(mixed, ongoing), tools)
+    assert json.loads(written["agenda"]) == [
+        {
+            "start": "2026-03-29T00:00:00+01:00",
+            "title": "School holiday",
+            "description": "Kids at home until 5 April",
+        },
+        {"start": "2026-03-29T14:00:00+02:00", "title": "Tour", "description": "Meet at platform"},
+    ]
+    written.clear()
     for field, invalid in [
         ("notes", ["Unmatched"]),
         ("events", [{}]),
@@ -503,7 +532,8 @@ async def test_today(tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPat
                 }
                 if phase == "morning"
                 else {
-                    "narrative": "A quiet day. The review went through and one reply waits.",
+                    # Four sentences; the dates and the abbreviation end in periods too.
+                    "narrative": NARRATIVE,
                     "decision": "Answer the reply first",
                     "done": ["Review meeting held"],
                     "open": ["Reply to the venue"],
@@ -511,7 +541,13 @@ async def test_today(tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPat
                         {
                             "start": f"{fire[:8]}{int(fire[8:10]) + 1:02d}T09:00:00+02:00",
                             "title": "Standup",
-                        }
+                        },
+                        # Began before tomorrow and still runs: all day tomorrow.
+                        {
+                            "start": "2026-03-28T10:00:00+01:00",
+                            "title": "School holiday",
+                            "description": "Closed until 5 April",
+                        },
                     ],
                     "sections": [],
                 }
@@ -596,7 +632,11 @@ async def test_today(tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPat
             run("morning", morning, race), run("morning", morning, race)
         )
         assert sorted(outcomes) == ["duplicate", "published"]
-        link = f"/d/{resources['today']}?from=apps"
+        # A Markdown link, so chat renders a chip and channels get an absolute URL.
+        link = (
+            f"[{'Můj den' if backend == 'postgres' else 'My Day'}]"
+            f"(/d/{resources['today']}?from=apps)"
+        )
         # Only the run that published tells the channel; the duplicate stays silent.
         assert sorted(messages["morning"], key=str) == [
             (
@@ -649,7 +689,12 @@ async def test_today(tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPat
             "done": ["Review meeting held"],
             "open": ["Reply to the venue"],
             "tomorrow": [
-                {"start": "2026-03-30T09:00:00+02:00", "title": "Standup", "description": ""}
+                {
+                    "start": "2026-03-30T00:00:00+02:00",
+                    "title": "School holiday",
+                    "description": "Closed until 5 April",
+                },
+                {"start": "2026-03-30T09:00:00+02:00", "title": "Standup", "description": ""},
             ],
         }
         # Only the valid row of that day; the HTML and javascript: rows are counted.
@@ -659,10 +704,10 @@ async def test_today(tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPat
         assert meta["refused"] == "2"
         assert await run("evening", "2026-03-30T17:00:00Z") == "published"
         assert messages["evening"][-1] == (
-            "Můj den · večer: A quiet day. The review went through and one reply waits.\n"
+            f"Můj den · večer: {NARRATIVE}\n"
             "Zítra začni: Answer the reply first\nZítra první: 09:00 Standup\n" + link
             if backend == "postgres"
-            else "My Day · evening: A quiet day. The review went through and one reply waits.\n"
+            else f"My Day · evening: {NARRATIVE}\n"
             "Start tomorrow with: Answer the reply first\nFirst tomorrow: 09:00 Standup\n" + link
         )
         assert await run("morning", "2026-03-30T05:30:00Z") == "stale"
@@ -1905,3 +1950,94 @@ def test_today_at_local_midnight(instant: str, start: str, end: str) -> None:
 
     now = datetime.fromisoformat(instant).astimezone(ZoneInfo("Europe/Prague"))
     assert [t.isoformat() for t in resolve_date_preset("today", now)] == [start, end]
+
+
+async def test_a_writer_that_cannot_read_the_journal_is_refused_before_anything_is_made(
+    tmp_path: Path,
+) -> None:
+    async with package_env(tmp_path) as env:
+        async with env.factory() as db:
+            await db.execute(
+                sa.update(Agent).where(Agent.agent_id == DUNE).values(display_name="Dune")
+            )
+            await db.commit()
+        service = await make_service(env)
+        journal = await plan(service, action="configure", config=NEW_CONFIG)
+        applied = await service.apply_plan(OWNER, journal.plan_id, journal.plan_hash)
+        assert applied.status == "applied"
+
+        base = {"timezone": "Europe/Prague", "morning": True, "evening": False}
+
+        async def my_day(agent: str, **options: Any) -> Any:
+            config = {**base, "agent": agent, **options}
+            return await plan(
+                service, package_id="cognis.my-day", action="configure", config=config
+            )
+
+        # Dune is not one of the Journal's agents.
+        with pytest.raises(PackageError) as refused:
+            await my_day(DUNE, journal=True)
+        assert (refused.value.status, refused.value.code) == (422, "invalid_config")
+        [error] = refused.value.details["errors"]
+        assert error["path"] == "/journal"
+        assert error["message"] == refused.value.message
+        assert "Dune cannot read your Journal data" in error["message"]
+        assert "Add this agent in the Journal setup" in error["message"]
+        assert "turn this option off" in error["message"]
+
+        # Each way out the message names leads to a plan.
+        await my_day(ATLAS, journal=True)
+        alone = await my_day(DUNE, journal=False)
+        applied = await service.apply_plan(OWNER, alone.plan_id, alone.plan_hash)
+        assert applied.status == "applied"
+
+        # An existing setup cannot change its writer, so it is not told to.
+        with pytest.raises(PackageError) as refused:
+            await plan(
+                service,
+                package_id="cognis.my-day",
+                action="configure",
+                configuration_id=applied.configuration_id,
+                config={**base, "agent": DUNE, "journal": True},
+            )
+        assert "Dune cannot read your Journal data" in refused.value.message
+        assert "choose an agent" not in refused.value.message
+
+
+async def test_a_journal_whose_first_revision_is_gone_can_still_be_connected(
+    tmp_path: Path,
+) -> None:
+    async with package_env(tmp_path) as env:
+        service = await make_service(env)
+        journal = await plan(service, action="configure", config=NEW_CONFIG)
+        applied = await service.apply_plan(OWNER, journal.plan_id, journal.plan_hash)
+        assert applied.status == "applied"
+        async with env.factory() as db:
+            lineage = await db.scalar(
+                sa.select(PackageLedgerRow.resource_id).where(
+                    PackageLedgerRow.configuration_id == applied.configuration_id,
+                    PackageLedgerRow.resource_key == "journal",
+                )
+            )
+        assert lineage is not None
+        written = await controller_sql(
+            {
+                "sources": {"j": lineage},
+                "sql": ["INSERT INTO j.meta VALUES ('note', 'x')"],
+                "commit": "a second revision",
+            },
+            factory=env.factory,
+            store=env.store,
+            actor=owner_actor(OWNER),
+            call_id="second-revision",
+        )
+        assert not written.is_error, written.output
+        # The lineage keeps the ID of its first revision after that one is purged.
+        async with env.factory() as db:
+            await db.execute(
+                sa.delete(ArtifactRecordRow).where(ArtifactRecordRow.artifact_id == lineage)
+            )
+            await db.commit()
+
+        assert await LiveReader(env.factory, env.store, OWNER).agent_reads(lineage, ATLAS)
+        assert not await LiveReader(env.factory, env.store, OWNER).agent_reads(lineage, DUNE)

@@ -104,3 +104,35 @@ def test_hidden_settings_are_preserved_but_explicitly_deprecated() -> None:
     assert hidden
     assert hidden <= known_setting_keys()
     assert all(SETTINGS_REGISTRY[key].deprecated for key in hidden)
+
+
+@pytest.mark.parametrize(
+    ("key", "default", "accepted", "rejected"),
+    [
+        (
+            "web.browser_search.engines",
+            ["google", "duckduckgo", "brave", "startpage"],
+            [["startpage", "google"]],
+            [[], ["bing"], ["google", "google"], "google"],
+        ),
+        ("web.browser_search.parallel", 2, [1, 4], [0, 5, 2.5, True]),
+        ("web.browser_search.max_sessions_per_user", 4, [1, 8], [0, 9]),
+        ("web.browser_search.session_idle_seconds", 900, [60, 3600], [59, 3601]),
+        ("web.browser_search.min_interval_seconds", 3, [1, 60], [0, 61]),
+        ("web.browser_search.captcha_cooldown_seconds", 1800, [60, 86400], [59, 86401]),
+        ("web.browser.human_timing", "normal", ["off", "low", "high"], ["fast", ""]),
+        ("web.search_browser_budget_seconds", 75, [10, 300], [9, 301]),
+        ("web.fetch_primary_budget_ratio", 0.4, [0.1, 0.9, 0.5], [0.05, 0.95, "0.4"]),
+    ],
+)
+def test_web_browser_knobs_have_reliability_first_defaults_and_ranges(
+    key: str, default: object, accepted: list[object], rejected: list[object]
+) -> None:
+    assert DEFAULT_SETTINGS[key] == ("web", default)
+    assert SETTINGS_REGISTRY[key].application_scope == "next_runtime"
+    validate_setting_value(key, default)
+    for value in accepted:
+        validate_setting_value(key, value)
+    for value in rejected:
+        with pytest.raises(ValueError):
+            validate_setting_value(key, value)

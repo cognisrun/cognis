@@ -1203,6 +1203,9 @@ class SideThreadCreateRequest(StrictModel):
 
 class SideThreadMessageRequest(StrictModel):
     content: str = Field(min_length=1, max_length=8000)
+    attachments: list[AttachmentRef] = Field(
+        default_factory=list, max_length=MAX_MESSAGE_ATTACHMENTS
+    )
 
 
 class SideThreadListResponse(StrictModel):

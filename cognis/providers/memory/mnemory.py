@@ -10,6 +10,7 @@ import httpx
 from prometheus_client import Counter
 
 from cognis.core.truncation import middle_truncate
+from cognis.http_keepalive import service_limits
 from cognis.logging import get_logger
 from cognis.models.agent import AgentDefinition
 from cognis.models.config import ProviderHealth
@@ -147,7 +148,7 @@ class MnemoryProvider:
         self.base_url = base_url.rstrip("/")
         self.auth_provider = auth_provider
         self.service_user_email = user_email
-        self.client = httpx.AsyncClient(base_url=self.base_url, timeout=60)
+        self.client = httpx.AsyncClient(base_url=self.base_url, timeout=60, limits=service_limits())
         self.breaker = CircuitBreaker(failure_threshold=5, recovery_timeout=30.0)
 
     async def _call_with_retry(

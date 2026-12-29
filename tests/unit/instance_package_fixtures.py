@@ -150,6 +150,8 @@ def notes_release(
     match: list[str] | None = None,
     triggers: Any = None,
     schedule_vars: Any = None,
+    schedule_profile: Any = None,
+    step_profile: Any = None,
     extra_vars: Any = None,
     schedule_workflow: Any = None,
     workflow_id: Any = None,
@@ -217,6 +219,10 @@ def notes_release(
         ],
     }
     manifest["config_schema"]["properties"].update(config or {})
+    if schedule_profile is not None:
+        manifest["resources"][1]["agent_profile_id"] = schedule_profile
+    if step_profile is not None:
+        manifest["resources"][0]["overrides"] = {"/steps/0/agent_profile_id": step_profile}
     if ledger:
         manifest["resources"].insert(0, _ledger_resource())
     if settings is not None or grant is not None or triggers is not None or schedule_vars:

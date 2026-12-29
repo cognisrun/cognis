@@ -68,6 +68,8 @@ def route_model_is_eligible(task_type: str, *, model_id: str, model_info: Any) -
         return mode == "video" or bool(getattr(model_info, "supports_video_generation", False))
     if task_type == "video_analysis":
         return chat and bool(getattr(model_info, "supports_video_input", False))
+    if task_type == "captcha_solving":
+        return chat and bool(getattr(model_info, "supports_vision", False))
     if task_type == "attachment_analysis":
         return chat and any(
             getattr(model_info, key, False)

@@ -388,8 +388,8 @@ complete spend or invoice claim.
 Conversation `direct` accounting covers all retained own conversation history,
 including compaction, reset, renew, and undo, without delegated, hook, or managed
 children. `inclusive` adds authorized descendants to that same history.
-A focused `execution` selector pins only that execution and its compaction
-rotations, with the same anchor for either inclusion choice. Legacy conversation
+A focused `execution` selector pins only that execution and its compaction and
+renewal rotations, with the same anchor for either inclusion choice. Legacy conversation
 `self` already includes same-conversation children: do not label it as excluding
 children. Unknown or malformed accounting remains unavailable rather than zero.
 

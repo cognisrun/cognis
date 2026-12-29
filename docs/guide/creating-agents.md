@@ -42,36 +42,40 @@ override is configured; safety warnings remain visible even when the group is
 collapsed. With **None**, evaluation and approval controls are hidden; the backend
 selector and **Session analytics** toggle remain available.
 
-**Session analytics** (`capabilities.analytics_enabled`, default `true`) controls
+**Session analytics** (`capabilities.analytics_enabled`) controls
 Intaris summaries and behavioral analytics independently of the guardrails
-backend. Turning it off does not remove session events or tool audit records.
+backend. It is off for new agents. An agent stored without a value, from before
+this default, keeps it on. Turning it off does not remove session events or tool
+audit records. [What you miss without it](security-and-privacy.md#without-session-analytics).
 With guardrails **None**, ordinary evaluation and proactive intention/alignment
-work are disabled; explicit mandatory evaluation still runs. All four
-guardrails/analytics combinations are supported.
+work are disabled, in chats as well as in the agent's tasks, schedules and
+workflow steps. Tools you deny stay denied, and an agent still needs your approval
+to change its own settings. All four guardrails/analytics combinations are
+supported.
 
 | Guardrails | Session analytics | Effect |
 |---|---|---|
-| Intaris | On | Preventive tool evaluation plus retrospective session and behavioral analysis. Usual baseline for personal assistants and autonomous or public-facing agents handling untrusted input. |
-| Intaris | Off | Preventive evaluation and recording remain, without retrospective analytics. Useful for trusted, lower-risk automation where analytics are not needed. |
+| Intaris | On | Preventive tool evaluation plus retrospective session and behavioral analysis. For agents that deal with the outside world and whose behavior you want to review over time. |
+| Intaris | Off | Preventive evaluation and recording remain, without retrospective analytics. For agents that deal with the outside world or handle untrusted input. |
 | None | On | Retrospective monitoring without ordinary preventive guardrail evaluation. Analytics can identify patterns later; they do not block the action being analyzed. |
-| None | Off | No Intaris guardrail or analytics LLM calls on the normal Cognis path. Session storage and audit remain; this is not a promise of zero total inference cost. |
+| None | Off | No Intaris guardrail or analytics LLM calls on the normal Cognis path. Session storage and audit remain; this is not a promise of zero total inference cost. For coding agents and other agents with little outside contact, when something else contains the risk. |
 
-For isolated coding agents, turn analytics off when its additional monitoring is
-not useful. Consider **None** only when filesystem/network isolation, scoped tools,
-and the task's risk provide adequate containment. Guardrails are not a replacement
-for that isolation. For personal assistants and autonomous or public-facing agents,
-keep both controls on as the usual baseline. For trusted lower-risk automation,
-keep guardrails on and choose analytics according to monitoring needs.
+Turn guardrails on for an agent that deals with other people or handles untrusted
+input, such as incoming mail, web pages or messages from strangers. A coding agent,
+an agent with little outside contact, or one with its own executor usually does not
+need them, and the checks cost money and time. With guardrails off, limit what the
+agent can reach instead. See [When to turn guardrails on](security-and-privacy.md#when-to-turn-guardrails-on).
 
-These choices do not change defaults or automatically update existing agents.
+New agents start with Intaris guardrails on and session analytics off. A copy of your
+own agent keeps the settings of the original. Existing agents are never changed
+automatically.
 
 Owner root primary agents can also manage guardrails with `manage_agents`:
 `settings_update` accepts `guardrails_backend`, `intaris_evaluation`,
 `approval_mode`, `minimum_outcome`, and `maximum_outcome`. The same fields are
 available on `create`, and `settings_get` returns their effective defaults.
 Supplied settings patch existing capabilities; nullable outcome bounds clear
-with `null`. Switching guardrails to `none` requires clearing outcome bounds
-and restoring approval mode to `ask` in the same update.
+with `null`.
 
 `tools_get`, `tools_set`, `tools_add`, and `tools_remove` cover builtin and
 caller-assignable MCP tool IDs, `disabled_tools`, `disabled_mcp_servers`,
@@ -216,6 +220,10 @@ Conversation create/open/resolve APIs and `agent_conversation_create` /
 Omitting it follows the target agent's configuration, not the controller's profile.
 `agent_profile_id` remains a real profile identifier and takes precedence.
 Workflow/task/step profile overrides keep their explicit/default behavior.
+Work you start from a document (a button, a menu item, or a comment handed to an agent)
+also follows the agent's startup setting, as a new chat does; a profile you pick,
+or one set on a workflow step, wins. A task classifies its first request once and keeps
+the result for all its steps.
 
 ### Personality
 
@@ -328,8 +336,8 @@ Agent settings can select a **minimum evaluation outcome** (`deny`, `escalate`, 
 In this ordering, deny is the strictest outcome. The minimum selects a stricter
 result; the maximum can turn a denial into an escalation or approval. When both
 apply, the stricter minimum wins. These settings affect calls actually evaluated
-by Intaris, not tools explicitly denied or allowed by Cognis permissions. They
-require the Intaris guardrails backend.
+by Intaris, not tools explicitly denied or allowed by Cognis permissions. An
+agent with guardrails off can carry them, but ordinary calls are not evaluated.
 
 **Maximum allow is dangerous (yolo):** evaluated critical and denied calls may
 execute. Intaris retains the original result, risk, and policy override in its

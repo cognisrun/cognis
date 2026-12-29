@@ -49,6 +49,30 @@ def prices():
     )
 
 
+def cyber_prices():
+    return pricing_snapshot(
+        SimpleNamespace(
+            input_cost_per_mtok=40.0,
+            output_cost_per_mtok=200.0,
+            cache_read_cost_per_mtok=2.0,
+            cache_write_cost_per_mtok=None,
+            pricing={
+                "input_cost_per_token_above_272k_tokens": 0.00008,
+                "cache_read_input_token_cost_above_272k_tokens": 0.000004,
+                "output_cost_per_token_above_272k_tokens": 0.0003,
+            },
+            provider_metadata={
+                "field_sources": {
+                    "input_cost_per_mtok": "catalog:openai",
+                    "output_cost_per_mtok": "catalog:openai",
+                    "cache_read_cost_per_mtok": "catalog:openai",
+                    "pricing": "catalog:openai",
+                }
+            },
+        )
+    )
+
+
 def test_counts_and_estimates_do_not_double_count_subsets():
     usage = {
         "prompt_tokens": 100,
@@ -64,6 +88,41 @@ def test_counts_and_estimates_do_not_double_count_subsets():
     cost = estimated_cost(usage, fields, prices())
     assert cost["estimated_cost_usd"] == pytest.approx((60 * 2 + 40 * 0.5 + 20 * 8) / 1e6)
     assert cost["pricing"]["sources"]["input_cost_per_mtok"] == "configured"
+
+
+@pytest.mark.parametrize(
+    "input_tokens,input_rate,output_rate",
+    [(272_000, 40.0, 200.0), (272_001, 80.0, 300.0)],
+)
+def test_cyber_pricing_uses_documented_context_tier(
+    input_tokens: int, input_rate: float, output_rate: float
+) -> None:
+    usage = {"input_tokens": input_tokens, "output_tokens": 100, "total_tokens": input_tokens + 100}
+    fields = usage_log_fields(usage, llm_token_values(usage), "success")
+    cost = estimated_cost(usage, fields, cyber_prices())
+    assert cost["estimated_cost_usd"] == pytest.approx(
+        (input_tokens * input_rate + 100 * output_rate) / 1_000_000
+    )
+
+
+def test_flat_pricing_applies_above_the_cyber_context_tier() -> None:
+    usage = {"input_tokens": 300_000, "output_tokens": 100, "total_tokens": 300_100}
+    fields = usage_log_fields(usage, llm_token_values(usage), "success")
+    cost = estimated_cost(usage, fields, prices())
+    assert cost["estimated_cost_usd"] == pytest.approx((300_000 * 2 + 100 * 8) / 1_000_000)
+
+
+def test_cyber_cache_write_usage_remains_unpriced_without_retention_contract() -> None:
+    usage = {
+        "input_tokens": 1_000,
+        "output_tokens": 100,
+        "cache_write_tokens": 1_000,
+        "total_tokens": 1_100,
+    }
+    fields = usage_log_fields(usage, llm_token_values(usage), "success")
+    cost = estimated_cost(usage, fields, cyber_prices())
+    assert cost["estimated_cost_usd"] is None
+    assert cost["cost_status"] == "unknown"
 
 
 @pytest.mark.parametrize(

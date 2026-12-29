@@ -35,6 +35,7 @@ from cognis.channels.route_admission import (
     active_managed_binding_id,
     channel_route_blockers,
     lock_channel_route,
+    route_exclusive_channel,
 )
 from cognis.core.agent_profiles import normalize_agent_profile_id, resolve_agent_profile
 from cognis.core.artifact_inputs import (
@@ -109,7 +110,6 @@ async def managed_final_outbox_content(
             str(deliverable_id),
             user_email=binding.user_email,
             conversation_id=conversation_id,
-            participant_email=binding.chat_id,
         )
         return {
             # final_content mirrors the document body; the card carries the document.
@@ -178,10 +178,20 @@ def managed_route_key(
     account_id: str,
     chat_id: str,
     thread_id: str | None,
+    *,
+    topic_link_id: str | None = None,
 ) -> str:
-    """Return a non-reversible stable key for active-route uniqueness."""
+    """Return a non-reversible stable key for active-route uniqueness.
 
-    raw = "\x00".join((user_email, account_id, chat_id, thread_id or ""))
+    ``topic_link_id`` scopes the key to one managed conversation on channels
+    that are not route-exclusive (``route_exclusive_channel``), so concurrent
+    topics toward one participant never collide.
+    """
+
+    parts = [user_email, account_id, chat_id, thread_id or ""]
+    if topic_link_id is not None:
+        parts.append(topic_link_id)
+    raw = "\x00".join(parts)
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
@@ -2807,6 +2817,12 @@ async def _active_binding_for_message_route(
             ManagedConversationLink.conversation_state == "open",
         )
     )
+    if message.channel_type == "web":
+        # A participant can hold several app topics; each reply names its own.
+        statement = statement.where(
+            ManagedChannelBinding.binding_id
+            == str(message.platform_data.get("app_binding_id") or "")
+        )
     if lock:
         statement = statement.with_for_update()
     return (await session.execute(statement)).tuples().one_or_none()
@@ -3245,12 +3261,17 @@ async def create_managed_channel_conversation(
         try:
             async with db.begin():
                 await lock_channel_route(db, target.account_id)
-                pending_one_shot = await active_channel_tool_delivery_blocker(
-                    db,
-                    user_email=user_email,
-                    account_id=target.account_id,
-                    chat_id=target.chat_id,
-                    thread_id=target.thread_id,
+                route_exclusive = route_exclusive_channel(target.channel_type)
+                pending_one_shot = (
+                    await active_channel_tool_delivery_blocker(
+                        db,
+                        user_email=user_email,
+                        account_id=target.account_id,
+                        chat_id=target.chat_id,
+                        thread_id=target.thread_id,
+                    )
+                    if route_exclusive
+                    else None
                 )
                 if pending_one_shot is not None:
                     raise _ActiveOneShotRouteError(pending_one_shot)
@@ -3280,7 +3301,11 @@ async def create_managed_channel_conversation(
                     thread_key=target.thread_id or "",
                     sender_id=target.sender_id,
                     active_route_key=managed_route_key(
-                        user_email, target.account_id, target.chat_id, target.thread_id
+                        user_email,
+                        target.account_id,
+                        target.chat_id,
+                        target.thread_id,
+                        topic_link_id=None if route_exclusive else link.link_id,
                     ),
                     state="processing",
                     version=1,

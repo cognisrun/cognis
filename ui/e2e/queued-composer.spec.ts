@@ -7,8 +7,8 @@ test.use({ serviceWorkers: 'block' });
 const conversationId = 'conv-task-chat';
 const installedPages = new WeakSet<Page>();
 
-async function installConversation(page: Page, handoffText?: string, conversationId = 'conv-task-chat'): Promise<ChatSnapshot> {
-  if (!installedPages.has(page)) {
+async function installBase(page: Page): Promise<void> {
+  if (installedPages.has(page)) return;
   installedPages.add(page);
   await installTaskCockpitFixture(page);
   await page.routeWebSocket('**/api/ws', (socket) => {
@@ -22,7 +22,10 @@ async function installConversation(page: Page, handoffText?: string, conversatio
   } }));
   await page.route('**/api/health**', (route) => route.fulfill({ json: { status: 'ok', providers: {} } }));
   await page.route('**/api/v1/skills', (route) => route.fulfill({ json: [] }));
-  }
+}
+
+async function installConversation(page: Page, handoffText?: string, conversationId = 'conv-task-chat'): Promise<ChatSnapshot> {
+  await installBase(page);
   const { runtime, state } = queuedComposerRuntime(conversationId);
   const conversation = {
     conversation_id: conversationId, agent_id: 'agent-stage39', title: 'Queued composer regression',
@@ -381,7 +384,7 @@ test('handoff creates an unsent recipient draft and preserves the source compose
   await expect(page.getByRole('heading', { name: 'Review handoff' })).toHaveCount(0);
   await page.getByRole('button', { name: 'New conversation from handoff' }).click();
   const dialog = page.getByRole('dialog', { name: 'Continue from handoff' });
-  await expect(dialog.getByTestId('quick-chat-agent')).toBeDisabled();
+  await expect(dialog.getByTestId('quick-chat-agent')).toBeEnabled();
   await expect(dialog.getByTestId('quick-chat-project')).toHaveCount(0);
   await dialog.getByTestId('quick-chat-close').click();
   expect(createdConversations).toBe(0);
@@ -407,4 +410,190 @@ test('handoff creates an unsent recipient draft and preserves the source compose
   await expect(composer).toHaveValue(handoff);
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   await expect.poll(() => sentMessages).toBe(1);
+});
+
+// Every send leaves the composer empty, also after a reload: a direct send, a send queued behind a
+// running turn, a send right after fast typing, a send still in flight when the user switches to
+// another chat, and a send from one of two windows on the same chat.
+test.describe('composer is empty after a send', () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  async function openChat(page: Page, running: boolean) {
+    if (running) await installConversation(page);
+    else await installBase(page);
+    const sent: string[] = [];
+    await page.route(`**/api/v1/chat/v2/conversations/${conversationId}/messages/*`, async (route) => {
+      const request = route.request().postDataJSON();
+      sent.push(request.content);
+      await route.fulfill({ json: {
+        status: running ? 'queued' : 'accepted', conversation_id: conversationId,
+        client_txn_id: new URL(route.request().url()).pathname.split('/').pop(),
+        client_message_id: request.client_message_id, server_time: '2030-04-16T12:00:00Z',
+      } });
+    });
+    await page.goto(`/chat/${conversationId}`);
+    const composer = page.getByRole('textbox', { name: 'Chat message', exact: true });
+    await expect(composer).toBeEditable();
+    const send = page.getByRole('button', { name: running ? 'Queue message' : 'Send', exact: true });
+    return { composer, send, sent };
+  }
+
+  function draftSaved(page: Page, id: string, text: string) {
+    return page.evaluate(({ id, text }) => Object.keys(localStorage).some((key) =>
+      key.startsWith(`composer-v3:cognis-chat-draft:${id}:`) && localStorage.getItem(key)!.includes(text)), { id, text });
+  }
+
+  /** Draft lock requests of this page after the next `after` ones wait until released: a send can be
+   *  held before it pins its draft (0) or between pinning and consuming it (1). */
+  async function installDraftLockGate(page: Page) {
+    await page.addInitScript(() => {
+      const locks = navigator.locks;
+      const request = locks.request.bind(locks) as (...args: unknown[]) => Promise<unknown>;
+      let passing = Infinity, held = 0, open = () => {};
+      let opened: Promise<void> = Promise.resolve();
+      Object.assign(window, { draftLockGate: {
+        hold: (after: number) => { passing = after; opened = new Promise<void>((resolve) => { open = resolve; }); },
+        release: () => { passing = Infinity; open(); },
+        held: () => held,
+      } });
+      locks.request = ((...args: unknown[]) => {
+        if (!String(args[0]).includes(':draft:') || passing-- > 0) return request(...args);
+        held += 1;
+        return opened.then(() => request(...args));
+      }) as typeof locks.request;
+    });
+  }
+
+  function gate(page: Page, action: 'hold' | 'release' | 'held', after = 0) {
+    return page.evaluate(({ action, after }) => (window as unknown as { draftLockGate: {
+      hold(after: number): void; release(): void; held(): number;
+    } }).draftLockGate[action](after), { action, after });
+  }
+
+  async function staysEmpty(page: Page) {
+    const composer = page.getByRole('textbox', { name: 'Chat message', exact: true });
+    await expect(composer).toHaveValue('');
+    await page.waitForTimeout(500);
+    await expect(composer).toHaveValue('');
+    await page.reload();
+    await expect(composer).toBeEditable();
+    await expect(composer).toHaveValue('');
+  }
+
+  for (const running of [false, true]) {
+    test(`${running ? 'a queued' : 'a direct'} send clears the composer`, async ({ page }) => {
+      const { composer, send, sent } = await openChat(page, running);
+      await composer.fill('Synthetic message to send');
+      await send.click();
+      await expect.poll(() => sent).toEqual(['Synthetic message to send']);
+      await staysEmpty(page);
+    });
+
+    test(`${running ? 'a queued' : 'a direct'} send right after fast typing clears the composer`, async ({ page }) => {
+      const { composer, send, sent } = await openChat(page, running);
+      await composer.fill('Synthetic');
+      // Keystrokes and the tap in one task: their draft saves are still queued when Send runs.
+      await send.evaluate((button) => {
+        const field = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Chat message"]')!;
+        for (const word of [' fast', ' typed', ' words']) {
+          field.value += word;
+          field.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: word }));
+        }
+        (button as HTMLButtonElement).click();
+      });
+      await expect.poll(() => sent).toEqual(['Synthetic fast typed words']);
+      await staysEmpty(page);
+    });
+
+    // The send waits for the draft lock while the user already switched to another chat: the
+    // message goes out, and the chat it left must not show it again.
+    test(`${running ? 'a queued' : 'a direct'} send still in flight when the user switches chats clears that chat`, async ({ page }) => {
+      await installConversation(page, undefined, 'conv-switch-target');
+      await installDraftLockGate(page);
+      const { composer, send, sent } = await openChat(page, running);
+      await composer.fill('Synthetic message to send');
+      await expect.poll(() => draftSaved(page, conversationId, 'Synthetic message to send')).toBe(true);
+      await gate(page, 'hold', 0);
+      await send.click();
+      await spaNavigate(page, 'conv-switch-target');
+      await gate(page, 'release');
+      await expect.poll(() => sent).toEqual(['Synthetic message to send']);
+      await spaNavigate(page, conversationId);
+      await staysEmpty(page);
+    });
+
+    // The field is disabled while a send runs, but a keyboard can still commit a pending
+    // autocorrection into it: an input event with the same or a corrected text the user did not type.
+    for (const [kind, committed] of [['the same', 'Synthetic mesage'], ['a corrected', 'Synthetic message']]) {
+      test(`${running ? 'a queued' : 'a direct'} send clears the composer when the keyboard commits ${kind} text meanwhile`, async ({ page }) => {
+        await installDraftLockGate(page);
+        const { composer, send, sent } = await openChat(page, running);
+        await composer.fill('Synthetic mesage');
+        await expect.poll(() => draftSaved(page, conversationId, 'Synthetic mesage')).toBe(true);
+        await gate(page, 'hold', 1);
+        await send.click();
+        await expect.poll(() => gate(page, 'held')).toBe(1);
+        await composer.evaluate((field: HTMLTextAreaElement, text) => {
+          field.value = text;
+          field.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertReplacementText' }));
+        }, committed);
+        await gate(page, 'release');
+        await expect.poll(() => sent).toEqual(['Synthetic mesage']);
+        await staysEmpty(page);
+      });
+    }
+  }
+
+  // Text typed after the send (here in another window) is newer than the message and stays, and so
+  // does the draft of the chat the sender switched to.
+  test('a send in flight keeps a newer draft from another window and the draft of the chat switched to', async ({ page, context }) => {
+    await installConversation(page, undefined, 'conv-switch-target');
+    await installDraftLockGate(page);
+    const { composer, send, sent } = await openChat(page, false);
+    await spaNavigate(page, 'conv-switch-target');
+    await composer.fill('Draft of the chat switched to');
+    await expect.poll(() => draftSaved(page, 'conv-switch-target', 'Draft of the chat switched to')).toBe(true);
+    await spaNavigate(page, conversationId);
+    await composer.fill('Synthetic message to send');
+    await expect.poll(() => draftSaved(page, conversationId, 'Synthetic message to send')).toBe(true);
+    const other = await context.newPage();
+    const second = await openChat(other, false);
+    await expect(second.composer).toHaveValue('Synthetic message to send');
+
+    await page.bringToFront();
+    await gate(page, 'hold', 1);  // the send pins its draft, then waits before consuming it
+    await send.click();
+    await expect.poll(() => gate(page, 'held')).toBe(1);
+    await spaNavigate(page, 'conv-switch-target');
+    await expect(composer).toHaveValue('Draft of the chat switched to');
+    await second.composer.fill('Newer text from another window');
+    await expect.poll(() => draftSaved(other, conversationId, 'Newer text from another window')).toBe(true);
+    await gate(page, 'release');
+    await expect.poll(() => [...sent, ...second.sent]).toEqual(['Synthetic message to send']);
+
+    await page.reload();
+    await expect(composer).toHaveValue('Draft of the chat switched to');
+    await spaNavigate(page, conversationId);
+    await expect(composer).toHaveValue('Newer text from another window');
+    await expect(second.composer).toHaveValue('Newer text from another window');
+    expect([...sent, ...second.sent]).toEqual(['Synthetic message to send']);
+  });
+
+  test('a send in one window clears it there and the other window does not bring it back', async ({ page, context }) => {
+    const { composer, send, sent } = await openChat(page, false);
+    const other = await context.newPage();
+    const second = await openChat(other, false);
+    await second.composer.fill('Synthetic text typed in the other window');
+    await expect(composer).toHaveValue('Synthetic text typed in the other window');
+    await page.bringToFront();
+    await composer.press('End');
+    await composer.pressSequentially(' and finished here.');
+    await expect(second.composer).toHaveValue('Synthetic text typed in the other window and finished here.');
+    await send.click();
+    await expect.poll(() => sent).toEqual(['Synthetic text typed in the other window and finished here.']);
+    await expect(second.composer).toHaveValue('');
+    await staysEmpty(other);
+    await staysEmpty(page);
+    expect(second.sent).toEqual([]);
+  });
 });

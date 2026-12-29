@@ -77,6 +77,44 @@ describe('schedule loading boundaries', () => {
     expect(instructions).toBeEnabled();
   });
 
+  it('says a failed check in plain words and keeps the raw error behind Technical details', async () => {
+    const raw = "Precheck failed (step_failed): Step 'collect' failed: Program failed: boom";
+    vi.mocked(api.schedules.detail).mockResolvedValue({
+      ...schedule, precheck: { workflow_id: 'w' }, consecutive_errors: 2, allow_silent_completion: true,
+      last_checked_at: '2026-12-20T16:30:00Z', last_check_outcome: 'failed', last_check_summary: raw,
+      idle_checks_since_run: 467, last_run_status: 'failed',
+    } as unknown as Schedule);
+    render(ScheduleDetailWorkspace, { id: schedule.schedule_id });
+    expect(await screen.findByText(/Couldn't check at/)).toBeVisible();
+    expect(screen.getByText("Last run didn't go through")).toBeVisible();
+    expect(screen.queryByText(/Precheck failed/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/467/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Silent allowed/)).not.toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('button', { name: 'Technical details' }));
+    expect(screen.getByText(raw)).toBeVisible();
+    expect(screen.getByText('467')).toBeVisible();
+  });
+
+  it('says why a check was skipped', async () => {
+    vi.mocked(api.schedules.detail).mockResolvedValue({
+      ...schedule, precheck: true, last_checked_at: '2026-12-20T16:30:00Z',
+      last_check_outcome: 'skipped', last_check_summary: 'host-1 is offline.',
+    });
+    render(ScheduleDetailWorkspace, { id: schedule.schedule_id });
+    expect(await screen.findByText('Skipped. host-1 is offline.')).toBeVisible();
+    expect(screen.queryByText(/Couldn't check at/)).not.toBeInTheDocument();
+  });
+
+  it('keeps Run now and Edit schedule visible and puts Disable and Delete in the actions menu', async () => {
+    render(ScheduleDetailWorkspace, { id: schedule.schedule_id });
+    expect(await screen.findByRole('button', { name: 'Run now' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Edit schedule' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Disable' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: 'Disable', hidden: true })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: 'Delete', hidden: true })).toBeInTheDocument();
+  });
+
   it('opens as a read view and returns to it when editing is cancelled', async () => {
     render(ScheduleDetailWorkspace, { id: schedule.schedule_id });
     expect(await screen.findByTestId('schedule-read-view')).toBeVisible();

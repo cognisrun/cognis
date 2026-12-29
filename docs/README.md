@@ -28,12 +28,17 @@ The public guides explain how to run and use Cognis. The [specifications](specs/
 | [Projects](guide/projects.md) | Project sources, workflow bindings, grants, project-aware tasks, and revision flows |
 | [Managing Tasks](guide/managing-tasks.md) | Task board, workflow runs, approvals, deliverables, revisions, and results delivery |
 | [Schedules](guide/schedules.md) | Recurring task creation and scheduled workflow execution |
-| [Journal](guide/journal.md) | Shared agent state, open loops, checks, and setup |
+| [How Cognis Apps Work](guide/how-apps-work.md) | Start here: the building blocks, what is generic, preset and yours, and what a tap does |
+| [Work Board](guide/work-board.md) | Work from many places on one board, given to agents and summed up in a recap |
+| [Journal](guide/journal.md) | Promises, reminders and things you wait for, handled when they are due |
+| [My Day](guide/my-day.md) | A morning edition and an evening recap about your day |
+| [Packages and Apps](guide/packages.md) | Set up, update, share and remove apps, and use the Store |
 | [Workflows](guide/workflows.md) | Build reusable workflows and understand step behavior |
 | [Tools and Skills](guide/tools-and-skills.md) | Inspect tools, MCP-backed capabilities, reusable skills, and skill-loaded tools |
 | [Content and Temporary Sharing](guide/content-and-sharing.md) | Artifacts, documents, temporary signed links, HTML viewing, and recovery |
 | [Recordings](guide/recordings.md) | Upload audio, transcripts with speakers, retries, sharing and delete |
 | [Work Feedback](guide/work-feedback.md) | Exact-revision annotations, chat staging, reviewed routing, sharing, and result history |
+| [Rich Documents at a Glance](guide/rich-at-a-glance.md) | The short version: elements, live data, buttons, and where a document can be shown |
 | [Rich Deliverables](guide/rich-deliverables.md) | Structured durable outputs and their renderer targets |
 | [Rich Deliverable Composition](guide/rich-deliverable-composition.md) | Compose blocks, assets, evidence, and accessible fallbacks |
 | [Rich Deliverable Layout Blocks](guide/rich-deliverable-blocks-layout.md) | Layout, narrative, status, and action block reference |
@@ -74,11 +79,16 @@ When Cognis serves the bundled UI, these guides are also available directly insi
 - `/docs/projects`
 - `/docs/managing-tasks`
 - `/docs/schedules`
+- `/docs/how-apps-work`
+- `/docs/work-board`
 - `/docs/journal`
+- `/docs/my-day`
+- `/docs/packages`
 - `/docs/workflows`
 - `/docs/tools-and-skills`
 - `/docs/content-and-sharing`
 - `/docs/work-feedback`
+- `/docs/rich-at-a-glance`
 - `/docs/rich-deliverables`
 - `/docs/rich-deliverable-composition`
 - `/docs/rich-deliverable-blocks-layout`

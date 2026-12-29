@@ -1,0 +1,11 @@
+[
+  "CREATE TEMP TABLE reopening AS SELECT o.id, o.key, o.restore_state, i.lane FROM w.reopenable o JOIN w.items i ON i.id = o.id JOIN w.links k ON k.key = i.id WHERE starts_with(o.id, 'manual:') AND starts_with(o.key, 'manual:') AND k.state = 'gone' AND o.state = 'gone' AND coalesce(i.person_state, '') NOT IN ('done', 'dropped') AND NOT EXISTS (SELECT 1 FROM w.meta WHERE key = 'reopened_manual')",
+  "UPDATE w.links SET prev_state = state, state = r.restore_state, reopened_at = now(), missing_since = coalesce(last_verified_at, now()), prev_fingerprint = fingerprint, fingerprint = coalesce(prev_fingerprint, md5(concat_ws('|', kind, r.restore_state, coalesce(owner, ''), coalesce(waiting_on, ''), coalesce(url, '')))) FROM reopening r WHERE w.links.key = r.key",
+  "DELETE FROM w.curation WHERE item_id IN (SELECT id FROM reopening) AND (merge_into IS NOT NULL OR verdict = 'noise')",
+  "INSERT INTO w.log SELECT now(), r.id, current_actor(), 'changed', r.lane || ' -> ' || f.lane || ' · ' || f.state FROM (SELECT DISTINCT id, lane FROM reopening) r JOIN w.item_facts f ON f.id = r.id",
+  "UPDATE w.items SET lane = f.lane, fingerprint = f.fingerprint FROM (SELECT id, lane, fingerprint FROM w.item_facts WHERE id IN (SELECT id FROM reopening)) f WHERE w.items.id = f.id",
+  "INSERT INTO w.meta VALUES ('reopened_manual', 'true') ON CONFLICT (key) DO NOTHING",
+  "DROP TABLE reopening",
+  "UPDATE w.items SET owner = (SELECT nullif(trim(from_json(max(value), '[\"varchar\"]')[1]), '') FROM w.meta WHERE key = 'owners') WHERE coalesce(owner, '') = '' AND lane <> 'done' AND coalesce(person_state, '') NOT IN ('done', 'dropped') AND (starts_with(id, 'manual:') OR id IN (SELECT a.item_id FROM w.proposal_actions a JOIN w.proposals p ON p.id = a.proposal_id WHERE a.kind = 'item.create' AND a.result = 'done' AND p.origin = 'quick_input')) AND NOT EXISTS (SELECT 1 FROM w.meta WHERE key = 'owned_manual')",
+  "INSERT INTO w.meta SELECT 'owned_manual', 'true' WHERE (SELECT nullif(trim(from_json(max(value), '[\"varchar\"]')[1]), '') FROM w.meta WHERE key = 'owners') IS NOT NULL ON CONFLICT (key) DO NOTHING"
+]

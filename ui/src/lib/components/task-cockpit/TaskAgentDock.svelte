@@ -17,8 +17,9 @@
   import { addToast } from '$lib/stores/toasts';
   import { overlayStack, registerOverlay } from '$lib/stores/overlays';
     import { taskAgentDock, taskDockWorkKey } from '$lib/stores/taskAgentDock.svelte';
-  import type { Agent, BackgroundWorkItem, CognisWebSocketEvent, Conversation, QuestionSetAnswer, TaskControlChatResponse, TaskDetail } from '$lib/types/api';
+  import type { Agent, BackgroundWorkItem, CognisWebSocketEvent, Conversation, GateDraftResponse, QuestionSetAnswer, TaskControlChatResponse, TaskDetail } from '$lib/types/api';
   import { wsClient } from '$lib/ws/client';
+  import { provideChatHeaderSlot } from '$lib/components/chat/chat-header-slot';
 
   let {
     task,
@@ -28,10 +29,12 @@
   } = $props<{
     task: TaskDetail;
     agent: Agent | null;
-    onGate: (action: string, instruction: string) => boolean | void | Promise<boolean | void>;
+    onGate: (action: string, instruction: string, draft?: GateDraftResponse) => boolean | void | Promise<boolean | void>;
     onQuestion: (answers: QuestionSetAnswer[]) => boolean | void | Promise<boolean | void>;
   }>();
   let chat = $state<TaskControlChatResponse | null>(null);
+  // The task chat's header actions sit in the dock's header row.
+  const headerSlot = provideChatHeaderSlot();
   let chatLoading = $state(false);
   let createRequested = false;
   let chatError = $state<string | null>(null);
@@ -167,11 +170,11 @@
     }
   }
 
-  async function respondToGate(action: string, instruction: string): Promise<void> {
+  async function respondToGate(action: string, instruction: string, draft?: GateDraftResponse): Promise<void> {
     if (decisionBusy) return;
     decisionBusy = true;
     try {
-      const resolved = await onGate(action, instruction);
+      const resolved = await onGate(action, instruction, draft);
       if (resolved === false) return;
       addToast(action === 'continue' || action === 'approve' ? 'Task approved.' : 'Revision requested.', 'success');
     } catch (error) {
@@ -385,7 +388,7 @@
           !(sibling instanceof HTMLElement)
           || sibling === current
           || sibling.contains(panel)
-          || sibling.matches('[data-task-agent-modal]')
+          || sibling.matches('[data-task-agent-modal], [data-testid="update-offer"]')
         ) continue;
         inertBackground.set(sibling, Boolean(sibling.inert));
         sibling.inert = true;
@@ -544,7 +547,8 @@
         />
         <div class="min-w-0"><p class="truncate text-sm font-semibold text-strong">{agentName}</p><p class="truncate text-xs text-muted">Scoped to: {task.title}</p></div>
       </div>
-      <div class="flex shrink-0 gap-1">
+      <div class="flex shrink-0 items-center gap-1">
+        <div bind:this={$headerSlot} class="contents"></div>
         {#if taskAgentDock.state === 'open'}<Button size="sm" variant="ghost" aria-label="Expand agent to full screen" onclick={() => taskAgentDock.expand()}><Maximize2 class="h-4 w-4" /></Button>{/if}
         {#if taskAgentDock.state === 'fullscreen'}<Button size="sm" variant="ghost" onclick={() => taskAgentDock.open()}>Return to task</Button>{/if}
         <Button size="sm" variant="ghost" aria-label="Minimize agent dock" onclick={minimize}>
@@ -572,7 +576,7 @@
 
     {#if task.pending_pause && task.status === 'paused'}
       <div class="max-h-[45%] shrink-0 overflow-y-auto border-b border-separator p-3">
-        <AttentionPanel pause={task.pending_pause} compact busy={decisionBusy} onGate={respondToGate} onQuestion={respondToQuestion} />
+        <AttentionPanel pause={task.pending_pause} work={{ task_id: task.task_id, title: task.title, origin: task.origin ?? null }} compact busy={decisionBusy} onGate={respondToGate} onQuestion={respondToQuestion} />
       </div>
     {/if}
 
@@ -596,6 +600,7 @@
             variant="panel"
             conversationId={activeChat.conversation_id}
             agents={agent ? [agent] : []}
+            keepInDock={false}
             onSent={ensureChat}
             onRuntimeActiveChange={(active) => handleRuntimeActiveChange(active, activeChat)}
             emptyLabel="Start a task-control conversation." composerAriaLabel="Task control message"

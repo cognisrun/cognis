@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, text, update
@@ -33,11 +34,13 @@ from cognis.core.task_execution import (
 from cognis.core.task_recovery_errors import TaskRecoveryBlocked
 from cognis.core.task_tool_recovery import recover_task_tools
 from cognis.core.untrusted_content import unwrap_untrusted_tool_output
+from cognis.models.agent import AgentCapabilities
 from cognis.models.session import EventAppendResult, EventReadResult, SessionModel
 from cognis.models.tool import EvaluationResult, ToolCall, ToolResult
 from cognis.models.workflow import StepOutput
 from cognis.providers.executor.delivery import ExecutorDeliveryError
 from cognis.providers.guardrails.conflicts import EvaluationConflict
+from cognis.providers.guardrails.errors import IntarisHTTPError
 from cognis.store.database import create_engine, create_session_factory
 from cognis.store.models import Agent, Base, CoordinationLeaseRow, Session, Task, User
 from cognis.store.queries import create_conversation, create_task
@@ -891,6 +894,10 @@ async def test_recovery_pause_is_coherent_and_normal_cancellation_remains_availa
     )
     engine = _build_engine()
     engine._session_factory = database
+    # A pause that needs the owner is explained in the agent's main chat.
+    engine._session_manager.get_or_create_agent_direct_conversation = AsyncMock(
+        return_value=SimpleNamespace(conversation_id=conversation_id)
+    )
     engine._execute_run_step = AsyncMock(
         side_effect=TaskRecoveryBlocked(
             "Canonical parent call turn cannot be proven; cancel and start a fresh run."
@@ -1706,6 +1713,83 @@ async def test_run_step_replays_an_undelivered_read_once_under_its_own_admission
     (result,) = _results(ledger, session_id, call_id)
     assert result["is_error"] is False
     assert unwrap_untrusted_tool_output(result["output"]) == "/notes/item.md: checked"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guardrails", ["none", "intaris"])
+async def test_run_step_without_guardrails_runs_and_recovers_while_intaris_refuses(
+    database, guardrails
+):
+    from cognis.core.runtime import TransientExecutorUnavailable
+
+    ids = await _seed(database)
+    task_id, session_id, read_id, _, _ = ids
+    read = ToolCall(call_id=read_id, name="read", arguments={"file_path": "/notes/item.md"})
+    write, uncertain = (
+        ToolCall(
+            call_id=uuid4().hex,
+            name="write",
+            arguments={"file_path": f"/notes/{name}.md", "content": name},
+        )
+        for name in ("done", "uncertain")
+    )
+    executions: list[str] = []
+    ledger = _AdmissionLedger()
+    request = httpx.Request("POST", "https://intaris.example.org/evaluate")
+    ledger.evaluate = AsyncMock(
+        side_effect=IntarisHTTPError(
+            httpx.HTTPStatusError(
+                "review_unavailable",
+                request=request,
+                response=httpx.Response(503, request=request),
+            ),
+            operation="evaluate",
+        )
+    )
+
+    def context(fence, executor):
+        ctx = _run_step_ctx(ids, fence, executor)
+        ctx.agent = ctx.agent.model_copy(
+            update={"capabilities": AgentCapabilities(guardrails_backend=guardrails)}
+        )
+        return ctx
+
+    first = _Executor(
+        executions,
+        instance="instance-one",
+        drop_before_send={read_id},
+        stop_after_send={uncertain.call_id},
+    )
+    controller = _run_step_controller(database, ledger, first)
+    fence = await _claim(database, task_id, "controller-one")
+    ctx = context(fence, first)
+    if guardrails == "intaris":
+        assert (await _dispatch(controller, ctx, ledger, write)).is_error
+        assert executions == []
+        return
+    assert not (await _dispatch(controller, ctx, ledger, write)).is_error
+    with pytest.raises(TransientExecutorUnavailable):
+        await _dispatch(controller, ctx, ledger, read)
+    with pytest.raises(_ControllerStopped):
+        await _dispatch(controller, ctx, ledger, uncertain)
+    assert executions == [write.call_id, uncertain.call_id]
+    await fence.complete_tool_dispatch(
+        session_id=session_id, turn_id=ctx.turn_id, call_ids=[write.call_id]
+    )
+
+    # A new controller replays only the undelivered read; the write whose outcome
+    # is unknown stays uncertain although nothing asks Intaris about it.
+    executor = _Executor(executions, instance="instance-two")
+    await _expire(database)
+    fence = await _claim(database, task_id, "controller-two")
+    output = await _run_step_controller(database, ledger, executor).run_step(
+        context(fence, executor)
+    )
+    assert output is not None and output.summary == "Recovered"
+    assert executions == [write.call_id, uncertain.call_id, read_id]
+    (uncertain_result,) = _results(ledger, session_id, uncertain.call_id)
+    assert uncertain_result["uncertain"] is True
+    ledger.evaluate.assert_not_awaited()
 
 
 @pytest.mark.asyncio

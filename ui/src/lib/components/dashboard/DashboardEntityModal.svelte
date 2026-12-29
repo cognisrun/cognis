@@ -23,9 +23,31 @@
   import SessionLogsDrawer from '$lib/components/tasks/SessionLogsDrawer.svelte';
   import { api, asApiError } from '$lib/api/client';
   import { auth } from '$lib/stores/auth';
-  import type { Agent, Conversation, QuestionSetAnswer, StepRun, TaskControlChatResponse, TaskDetail } from '$lib/types/api';
-  import KeepInDockButton from '$lib/components/chat/KeepInDockButton.svelte';
+  import type { Agent, Conversation, GateDraftResponse, QuestionSetAnswer, StepRun, TaskControlChatResponse, TaskDetail } from '$lib/types/api';
   import { conversationWorkspace as retainedWorkspace } from '$lib/dashboard/conversation-workspace';
+  import { offlineCache } from '$lib/offline/cache';
+  import { deviceDataReady } from '$lib/offline/session';
+
+  /** Resolves once this account's device data is bound, or false after `budgetMs`. */
+  function whenDeviceDataReady(budgetMs: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      let stop: (() => void) | undefined;
+      const timer = setTimeout(() => { stop?.(); resolve(false); }, budgetMs);
+      stop = deviceDataReady.subscribe((ready) => {
+        if (!ready) return;
+        clearTimeout(timer);
+        queueMicrotask(() => stop?.());
+        resolve(true);
+      });
+    });
+  }
+
+  /** The conversation as this account last saw it on this device, so a restored window opens at once. */
+  async function deviceConversation(id: string): Promise<Conversation | null> {
+    if (!await whenDeviceDataReady(2_000)) return null;
+    const cached = await offlineCache.get<Conversation>('conversation', id);
+    return cached?.conversation_id === id ? cached : null;
+  }
 
   type TaskTab = 'description' | 'steps' | 'control' | 'control-chat' | 'activity' | 'deliverable';
 
@@ -43,7 +65,6 @@
     onTaskMutationSettled,
     onMetadataChange,
     inspectorOpen = false,
-    inspectorControlInHeader = false,
     inspectorDocked,
     onInspectorStateChange,
     onInspectorWidthChange,
@@ -68,7 +89,6 @@
       agentId: string | null;
     }) => void;
     inspectorOpen?: boolean;
-    inspectorControlInHeader?: boolean;
     /** Set by a workspace window: whether the inspector sits beside the chat or over it. */
     inspectorDocked?: boolean;
     onInspectorStateChange?: (open: boolean) => void;
@@ -116,9 +136,6 @@
     sidebarWidth(): number | null;
   } | null>(null);
   let modalInspectorOpen = $state(false);
-  let modalInspectorControlInHeader = $derived(
-    inspectorControlInHeader || (!embedded && kind === 'conversation'),
-  );
 
   $effect(() => {
     modalInspectorOpen = inspectorOpen;
@@ -192,6 +209,8 @@
       refreshing = true;
       refreshError = null;
     }
+    // Set when the server denies the conversation; a device copy read later must not bring it back.
+    let denied = false;
     try {
       if (kind === 'task' && taskId) {
         const detail = await api.tasks.detail(taskId);
@@ -208,9 +227,20 @@
               : 'control';
         }
       } else if (kind === 'conversation' && conversationId) {
-        const detail = await api.conversations.detail(conversationId, { includeState: false });
+        const id = conversationId;
+        if (blocking) {
+          // Paint from the device while the server answers; its answer then replaces it in place.
+          void deviceConversation(id).then((cached) => {
+            if (!cached || denied || conversationDetail || request !== loadRequest || requestKey !== boundKey) return;
+            conversationDetail = cached;
+            loading = false;
+          });
+        }
+        // The dashboard reads the same chat with its attention actions when the window opens: one shared request.
+        const detail = await api.conversations.detail(id, { includeState: false, includeAttentionActions: true });
         if (request !== loadRequest || requestKey !== boundKey) return 'superseded';
         conversationDetail = detail;
+        void offlineCache.put('conversation', id, detail);
         retainedWorkspace.updateConversation(detail);
         onMetadataChange?.({
           title: detail.title ?? 'Conversation',
@@ -222,19 +252,29 @@
       if (request !== loadRequest || requestKey !== boundKey) return 'superseded';
       const apiError = asApiError(caught);
       const message = apiError.message || 'Could not open this item.';
-      if (blocking) error = message;
-      else refreshError = message;
+      if (kind === 'conversation' && conversationId && (apiError.status === 404 || apiError.status === 403)) {
+        // Gone or no longer readable: nothing from the device copy stays on screen or on the device.
+        denied = true;
+        conversationDetail = null;
+        error = message;
+        void offlineCache.delete('conversation', conversationId);
+      } else if (blocking && !(kind === 'conversation' && conversationDetail)) {
+        error = message;
+      } else {
+        // A window shown from the device (or already loaded) keeps showing; the failure is a refresh failure.
+        refreshError = message;
+      }
       return apiError.status === 404 ? 'not-found' : 'failed';
     } finally {
       if (request === loadRequest && requestKey === boundKey) {
-        if (blocking) loading = false;
-        else refreshing = false;
+        loading = false;
+        refreshing = false;
       }
     }
     return 'refreshed';
   }
 
-  async function respondToGate(action: string, instruction?: string): Promise<void> {
+  async function respondToGate(action: string, instruction?: string, draft?: GateDraftResponse): Promise<void> {
     if (!taskId || !activePause) return;
     actionBusy = true;
     actionError = null;
@@ -243,7 +283,8 @@
         pause_id: activePause.pause_id,
         step_name: activePause.step_name,
         action,
-        feedback: instruction?.trim() || null
+        feedback: instruction?.trim() || null,
+        ...draft
       });
       await load(false);
     } catch (caught) {
@@ -447,13 +488,6 @@
     {onClose}
     testId="dashboard-entity-modal"
     {embedded}
-    inspectorOpen={kind === 'conversation' ? modalInspectorOpen : undefined}
-    inspectorControlsId={kind === 'conversation' && resolvedConversationId
-      ? `dashboard-conversation-inspector-${resolvedConversationId}`
-      : undefined}
-    onToggleInspector={kind === 'conversation' && resolvedConversationId
-      ? () => { void toggleInspector(); }
-      : undefined}
   >
     {#if !loading && refreshError && !net.hideErrors}
       <div
@@ -574,9 +608,6 @@
         {/if}
       </div>
     {:else if kind === 'conversation' && resolvedConversationId}
-      {#if !embedded && !contactBindingId}
-        <div class="flex shrink-0 justify-end border-b border-separator px-3"><KeepInDockButton conversation={conversationDetail} /></div>
-      {/if}
       {#if contactBindingId}
         <AppContactChat contactId={contactBindingId} {agent}
           onInitialLoaded={() => onConversationInitialLoaded?.(resolvedConversationId)} />
@@ -596,7 +627,6 @@
         {agents}
         onInitialLoaded={onConversationInitialLoaded}
         inspectorOpen={modalInspectorOpen}
-        inspectorControlInHeader={modalInspectorControlInHeader}
         {inspectorDocked}
         onInspectorStateChange={handleInspectorStateChange}
         {onInspectorWidthChange}

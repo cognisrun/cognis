@@ -1,30 +1,54 @@
 # Journal
 
-The bundled `cognis-journal` system skill gives a crew a shared, structured
-state: what is open, who handles it, who owes the next move, and when to look
-again. Its first use is tracking open loops: commitments, things waiting for
-someone, reminders, decisions, deadlines and conditional instructions.
+The Journal remembers what must not be forgotten: promises, reminders,
+decisions, deadlines and things you wait for. It knows when to look at each one
+again and which agent handles it.
 
-The source of truth is a DuckDB artifact. Agents and deterministic code query
-it with SQL and write transactional batches; Cognis keeps artifact revisions.
-Use one journal per scope, such as a personal crew or a project. Access still
-depends on the artifact's grants and the acting user's authority.
+![Journal with sample data: one line to add something, then the lists Decide, Deadlines and You promised](../assets/screenshots/journal-lists.webp)
 
-This is not a replacement for notes or memory. Notes and Obsidian hold prose
-and knowledge; memory holds context and preferences. The journal holds
-operational state that must survive a conversation. Markdown is a
-human-readable export, not a second source of truth.
+You use it by talking to your agents. Say "Remind me on Friday to call the
+printer", or "I promised Anna the slides today". The agent writes the item down
+and comes back to it in time. You can also type it into the page yourself.
+
+The first half of this page is for everyone. From *Set up a journal* on, it gets
+technical.
+
+## A tour of the pages
+
+| Page | What it shows |
+|---|---|
+| **For you** | One list per kind: Decide, Deadlines, You promised, Reminders, Other, You wait for others, Snoozed, Coming up. Empty lists are hidden |
+| **Agents** | What your agents handle or wait for, and what they did this week |
+| **History** | What was closed and changed, and what you did yourself |
+| **Activity** | Everything that happened, for a day, a week, a month or a year |
+| **Checks** | Which sources are read, when, and whether the last read worked |
+| **Garden** | The same data as a garden: finished items are flowers, open ones are weeds |
+
+![Garden page of the Journal with sample data: flowers for finished items, weeds for open ones](../assets/screenshots/journal.webp)
+
+On an item you can choose **Done**, **Snooze**, **Edit**, **Hand to agent** or
+**Drop**, and **Decide** when there is a choice to make. The buttons save your
+change at once and need no model. An agent may then act on it. Done,
+Snooze and Drop can be undone.
 
 ## How it works
 
-![Journal architecture: two jobs. Ingest: collect checks read the sources without an LLM and write finished items and triage items to the journal. Action: a handler per agent wakes on journal changes and due times and handles its due items, triage included. Briefs, the dashboard and the Markdown export only read the journal. An optional weekly review reads the journal's evidence and writes improvement proposals back as decisions](../assets/images/cognis-journal-architecture.svg)
+![How the Journal works. Checks read mail, calendar, chats and tasks every 30 minutes during the day without a model. Agents also write items from a chat. Both write to the Journal, which holds open items, who acts and when to look again. A step without a model asks whether anything is due and stops if not. Otherwise the item's agent, the handler, acts on it. The dashboard, My Day and a text copy read the Journal. An optional weekly review proposes improvements](../assets/images/cognis-journal-architecture.svg)
+
+The data is in a DuckDB file. Agents and fixed steps read and write it with SQL,
+and Cognis keeps its revisions. Use one journal per scope, such as your own agents
+or a project. Access depends on the file's grants and on what the acting person or
+agent may do.
+
+The Journal does not replace notes or memory. Notes hold prose and knowledge.
+Memory holds context and preferences. The Journal holds what is still open.
 
 The journal has exactly two jobs.
 
-- **Ingest.** The collector runs configured read-only checks every 30 minutes,
-  without an LLM, and updates the journal. Targeted checks write finished
+- **Ingest.** The collector runs configured read-only checks, by default every 30
+  minutes from 7:00 to 21:30, without an LLM, and updates the journal. Targeted checks write finished
   items, such as calendar events or a reply in a thread you wait on. Sweep
-  checks look at everything new in mail, chats and Todoist and write
+  checks look for recent changes in mail, chats and task lists and write
   **triage items**: pointers to new content that needs judgment. The journal
   never stores the message text.
 - **Action.** Handler schedules check deterministically for their own due
@@ -35,8 +59,8 @@ The journal has exactly two jobs.
 Briefs, summaries and plans stay outside these jobs and only read the journal.
 An optional weekly improvement review (see Improvement review below) reads the same
 evidence and proposes changes as decisions for you; it changes nothing itself.
-When new messages arrive every 30 minutes, the handler runs every 30 minutes;
-when nothing is new, nothing runs. A journal revision, a
+New mail, chats, tasks and events that are not urgent wake a handler at most once an
+hour by default; when nothing is due, no agent runs. A journal revision, a
 calculated wake time, and a safety poll can trigger a handler precheck. The
 agent that wrote an item normally handles it; a handoff changes `agent_id` and
 records a handoff event. The handler checks the source before acting. Small
@@ -50,17 +74,17 @@ conversation in `source_ref` (`conv_...`); the guard rejects one that does not.
 Before writing an item that continues such work, the agent saves the state of
 the work in artifacts (a research diary, notes, a branch, a ledger) and lists
 them in `data.context`; the transcript alone is not the state. `data.deliver_to`
-is the conversation the result goes back to, by default the source
-conversation. When the item is due, the handler reads the last messages of that
+is the conversation the result goes back to; without it, the result reaches you
+on your preferred channel. When the item is due, the handler reads the last messages of that
 conversation and the `data.context` references before it acts, and a task it
 creates carries `source_ref`, `data.context` and the instruction and delivers to
-`data.deliver_to`. The guard checks this when an item is created; items written
+`data.deliver_to`, or to your preferred channel. The guard checks this when an item is created; items written
 before the rule keep working. A `waiting_for` item on a mail thread uses
 `source = 'mail'` with the thread ID in `source_ref`.
 
-![Item lifecycle: an item is written, waits until next_at, becomes due, is handled by its agent and is closed, snoozed with a new next_at or handed off; a watch uses a one-shot check or a time to look again and expires when nothing happens](../assets/images/cognis-journal-item-lifecycle.svg)
+![The life of a Journal item. It is written by you, an agent or a check. It waits, and nothing looks at it before its time. It becomes due when its time comes or a check sees a change. Its agent or you handle it. Snoozed or handed over, it waits again. Otherwise it is done or dropped. You can reopen it, and a check reopens it when its source changes](../assets/images/cognis-journal-item-lifecycle.svg)
 
-`next_at` decides when an item comes back. While it is in the future, nothing
+`next_at` decides when an item comes back. While it is in the future, normally nothing
 looks at the item. A handler that cannot finish sets a new `next_at` (snooze,
 or wait for someone) or hands the item to another agent. A check whose source
 changes reopens a closed item by writing it again.
@@ -82,8 +106,8 @@ The journal is the **Journal** app (package `cognis.journal`, see
 Journal** under **Skills** and save; attach it to every agent that writes or
 handles journal items, including the collector.
 
-Open **Packages**, choose **Journal** and **Set up**. You can also ask one of
-your agents: it reads the package with `package_get`, computes a plan with
+Open **Apps**, choose **Store**, then **Journal** and **Set up**. You can also
+ask one of your agents: it reads the package with `package_get`, computes a plan with
 `package_plan` and, when you asked for the setup or change, applies it with
 `package_apply` and tells you what changed. Ask only what would change and it
 shows you the plan instead. Nothing changes until a plan is applied.
@@ -93,11 +117,12 @@ The settings are:
 | Setting | Meaning |
 |---|---|
 | Collector | The agent that runs the checks, and its schedule (default every 30 minutes, 07:00 through the 21st hour). |
-| Handlers | The agents that handle items, each with its working days (ISO weekdays, 1 Monday through 7 Sunday), safety poll (default hourly, 07:00 through the 21st hour) and on/off state. |
+| Handlers | The agents that handle items, each with its working days (ISO weekdays, 1 Monday through 7 Sunday), safety poll (default hourly, 07:00 through the 21st hour) and on/off state. Each can use one of its agent's profiles; without one, the agent's own setting applies. |
 | Time zone, quiet hours | Fixed when the journal is created. |
-| Dashboard language | `en` or `cs`, used only when the dashboard is created; item titles stay as written. |
+| Language | `en` or `cs`. A change updates the dashboard through a normal plan; item titles stay as written. |
 | Triage rules | Your own rules for triaging new mail, chats and tasks, as free text: the language of item titles, which calendar to use, what to keep private. They are added to the handler's instructions. |
-| Weekly review | The optional improvement review (see Improvement review below), its agent and schedule (default `0 18 * * 0`). |
+| Follow up on new mail and events | How often new mail, chats, tasks and calendar events may wake an agent (default 60 minutes). |
+| Weekly review | The optional improvement review (see Improvement review below), its agent, an optional profile of that agent and its schedule (default `0 18 * * 0`). |
 | Markdown export | An optional export document, its agent and schedule (default 06:00). |
 
 Applying creates the journal, write access for the handlers, the collector and
@@ -125,7 +150,6 @@ unmanaged.
 **Removing** the setup deletes its schedules and workflows and the write
 access it added. The journal and the dashboard stay in your Library.
 
-
 ## Checks and recipes
 
 A check works with any read-only tool, whether it returns JSON or plain text.
@@ -133,7 +157,7 @@ The agent writes the check's transform once, against the tool's real output,
 and tests it. From then on the collector runs it on schedule without an LLM.
 A recipe is a ready-made check for a common tool, not a requirement.
 
-![Setting up a check: call the tool, write the transform, test it on the real output and store the check; every collect run transforms the output, and output that makes no rows and is not the tool's empty answer fails the check](../assets/images/cognis-journal-check-setup.svg)
+![Adding a check in five steps. The agent tries the tool and reads a real answer. It writes the rule, SQL that turns the answer into items. The rule is tested on the real answer, and a failed test stores nothing. The check is stored in the journal. From then on it runs on schedule with no model. If an answer is not understood, the check fails visibly, leaves its items as they were, and by default turns itself off after five failures in a row](../assets/images/cognis-journal-check-setup.svg)
 
 Ask the agent to call `journal_add_check` with `journal`, a unique `check_id`,
 `agent_id` for the items' handler, and either a `recipe` with `params` or a
@@ -324,8 +348,8 @@ decisions and leaves its other due items for later.
 
 The handler treats a choice made by the journal owner as an explicit
 instruction for exactly that option, within the scope the card described. It
-does a small action itself or starts a task for real work, delivered to the
-item's conversation, then closes the decision or keeps it open until that task
+does a small action itself or starts a task for real work, delivered to your
+preferred channel (or to `data.deliver_to`), then closes the decision or keeps it open until that task
 finishes. A choice made by anyone else is not acted on; the handler reopens
 the decision for the owner with a note naming who chose what.
 
@@ -411,6 +435,18 @@ preserves legacy checks as custom checks; convert one to a recipe by calling
 workflows: adopt the journal in the Journal app afterward and verify the
 schedules before retiring the old ones. Version 2 is a no-op; other versions
 are unsupported.
+
+## How generic it is
+
+The core knows items, owners, times and checks. It names no person, company or
+agent. The ready-made recipes cover Gmail, Google Calendar, Todoist and chats
+bridged to Matrix, and they are optional: any read-only tool works through a check
+of your own. The source rules that skip senders work only for Gmail, and those for
+chat rooms only for Matrix. The app
+comes in English and Czech.
+
+[How Cognis apps work](how-apps-work.md) explains how the Journal differs from
+[Work board](work-board.md) and [My Day](my-day.md) and how they work together.
 
 ## Troubleshooting
 

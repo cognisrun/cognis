@@ -143,6 +143,13 @@ SKILL_LOAD_TOOL = ToolDefinition(
         "type": "object",
         "properties": {
             "skill_id": {"type": "string", "description": "The skill ID to load"},
+            "template": {
+                "type": "string",
+                "description": (
+                    "Load only this prompt template of the skill. Large template sets are "
+                    "listed by name when the skill loads; open just the ones you need."
+                ),
+            },
             "require_assets_ready": {
                 "type": "boolean",
                 "default": False,
@@ -659,6 +666,77 @@ def _resolved_skill_tool_ids(
     return resolved_tool_ids
 
 
+# Templates of one skill go into the context in full up to this total. Loaded skills
+# are never projected away, so a larger set would hold the window for the whole session.
+INLINE_TEMPLATE_CHARS = 8_000
+_TEMPLATE_PREVIEW_CHARS = 200
+
+
+def _prompt_templates_section(
+    skill_id: str, templates: dict[str, Any], version_id: str | None, *, index_large: bool
+) -> str:
+    """Render the templates of a loaded skill, or their index when they are large."""
+
+    from cognis import json_codec as json
+
+    rendered = json.dumps(templates, indent=2, default=str)
+    if index_large and len(rendered) > INLINE_TEMPLATE_CHARS:
+        # The version makes an edited set differ from its earlier index, so a reload
+        # is not mistaken for an unchanged one.
+        lines = [
+            f"The templates of version {version_id} are not loaded. When one fits the task, "
+            f'load it with skill_load(skill_id="{skill_id}", template="<name>"). If it comes '
+            "back with another version, load the whole skill again first."
+        ]
+        preview_chars = min(_TEMPLATE_PREVIEW_CHARS, INLINE_TEMPLATE_CHARS // len(templates))
+        for name, content in templates.items():
+            text = " ".join(str(content).split())
+            preview = text[:preview_chars]
+            ellipsis = "..." if len(text) > len(preview) else ""
+            lines.append(f"- {name} ({len(str(content))} characters): {preview}{ellipsis}")
+        rendered = "\n".join(lines)
+    return f"<prompt_templates>\n{rendered}\n</prompt_templates>"
+
+
+def _load_skill_template(
+    skill_id: str, templates: dict[str, Any] | None, name: str, version_id: str | None
+) -> ToolResult:
+    """Supply one prompt template as trusted skill context."""
+
+    from cognis import json_codec as json
+
+    if name not in (templates or {}):
+        available = ", ".join(templates or {}) or "none"
+        return ToolResult(
+            output=f"Skill '{skill_id}' has no template '{name}'. Available: {available}",
+            is_error=True,
+        )
+    content = str((templates or {})[name])
+    return ToolResult(
+        output=json.dumps(
+            {
+                "status": "template_loaded",
+                "skill_id": skill_id,
+                "template": name,
+                "version_id": version_id,
+                "message": "Template loaded into working context for this turn.",
+            },
+            indent=2,
+        ),
+        metadata={
+            "skill_template": name,
+            "protected_context": (
+                "<skill_template>\n"
+                f"<skill_id>{skill_id}</skill_id>\n"
+                f"<version_id>{version_id}</version_id>\n"
+                f"<name>{name}</name>\n"
+                f"<content>\n{content}\n</content>\n"
+                "</skill_template>"
+            ),
+        },
+    )
+
+
 def materialize_loaded_skill_context(
     *,
     skill_id: str,
@@ -678,8 +756,13 @@ def materialize_loaded_skill_context(
     prepared_assets: list[dict[str, Any]] | None = None,
     python_environment: dict[str, Any] | None = None,
     preparation_warning: str | None = None,
+    index_large_templates: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Build the protected context and activation metadata for a loaded skill."""
+    """Build the protected context and activation metadata for a loaded skill.
+
+    *index_large_templates* is for callers whose model can open a template with
+    ``skill_load``; others keep every template in full.
+    """
 
     from cognis import json_codec as json
 
@@ -713,9 +796,9 @@ def materialize_loaded_skill_context(
         protected_context_parts.append(f"<asset_guidance>{asset_guidance}</asset_guidance>")
     if templates:
         protected_context_parts.append(
-            "<prompt_templates>\n"
-            + json.dumps(templates, indent=2, default=str)
-            + "\n</prompt_templates>"
+            _prompt_templates_section(
+                skill_id, templates, version_id, index_large=index_large_templates
+            )
         )
     if python_environment:
         protected_context_parts.append(
@@ -1237,6 +1320,19 @@ async def _handle_skill_load(
         templates = (
             version_row.prompt_templates if version_row is not None else row.prompt_templates
         )
+        template_name = str(arguments.get("template") or "")
+        if template_name:
+            if arguments.get("require_assets_ready") is True:
+                return ToolResult(
+                    output="Use template and require_assets_ready in separate skill_load calls.",
+                    is_error=True,
+                )
+            return _load_skill_template(
+                row.skill_id,
+                templates,
+                template_name,
+                version_row.version_id if version_row is not None else None,
+            )
         asset_refs = (
             await load_skill_asset_refs(session, version_row) if version_row is not None else []
         )
@@ -1291,6 +1387,7 @@ async def _handle_skill_load(
         else None,
         python_environment=preparation.python_environment,
         preparation_warning=preparation.warning,
+        index_large_templates=True,
     )
     result["asset_preparation"] = {
         "status": "incomplete" if preparation.warning else "ready",

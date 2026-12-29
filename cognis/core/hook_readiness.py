@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from cognis.store.models import MANAGED_BUSY_TURN_STATES
 from cognis.store.queries import (
     list_active_delegation_sessions,
     list_active_tasks_by_source_conversation,
@@ -39,7 +40,7 @@ async def has_attached_work(factory: Any, scheduler: Any, conversation: Any) -> 
         return True
     for link in links:
         if (
-            link.turn_state in {"queued", "running"}
+            link.turn_state in MANAGED_BUSY_TURN_STATES
             or await scheduler.durable_running_turn_state(link.target_conversation_id) is not None
             or await scheduler.get_queued_messages(link.target_conversation_id)
         ):

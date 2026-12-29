@@ -32,6 +32,7 @@ from cognis.core.packages.make_app import make_app, preview_app
 from cognis.core.packages.planner import PackageError
 from cognis.core.packages.service import PackageService
 from cognis.core.packages.sources import release_package
+from cognis.core.share_targets import ShareTarget, share_targets
 
 router = APIRouter(prefix="/api/v1", tags=["packages"])
 
@@ -110,6 +111,14 @@ async def apply_plan(
     user = require_current_user(request)
     forbid_mutation_for_viewer(request)
     return await _call(_service(request).apply_plan(user.email, plan_id, body.plan_hash))
+
+
+@router.get("/package-share-targets", response_model=list[ShareTarget])
+async def list_share_targets(request: Request) -> list[ShareTarget]:
+    """The caller's apps whose entry takes shared content through an intake action."""
+    user = require_current_user(request)
+    actions = request.app.state.rich_actions
+    return await _call(share_targets(_service(request), actions.factory, actions.store, user.email))
 
 
 @router.get("/package-apps/preview", response_model=PackageMakeAppPreview)

@@ -1,4 +1,8 @@
-"""Exact document reads must not repeatedly authorize the whole content catalog."""
+"""Exact agent-scoped document reads must not repeatedly authorize the whole content catalog.
+
+A person reads their own documents whatever conversation wrote them; these reads are the
+agent scope that a chat's references of task and managed-work outputs still go through.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +13,6 @@ import sqlalchemy as sa
 
 from cognis.artifacts.store import ArtifactStore, ArtifactStoreConfig
 from cognis.core import artifact_access
-from cognis.core.deliverable_reads import readable_deliverables
 from cognis.store.models import (
     Agent,
     ArtifactGrantRow,
@@ -56,11 +59,12 @@ async def documents(read_db, tmp_path):
 
 async def _read(factory, ids):
     async with factory() as db:
-        return await readable_deliverables(
+        return await artifact_access.readable_deliverable_ids(
             db,
             ids,
-            OWNER,
-            accessor_conversation_id="conv-controller",
+            owner_email=OWNER,
+            agent_id="agent-owner",
+            conversation_id="conv-controller",
         )
 
 

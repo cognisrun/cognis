@@ -1,0 +1,1521 @@
+{
+ "description": "A synthetic Work board ledger in the shape real boards have (release gate).",
+ "config": {
+  "agent": "$agent",
+  "timezone": "UTC",
+  "presets": [
+   "engineering"
+  ],
+  "working_hours": {
+   "days": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+   ],
+   "start": "00:00",
+   "end": "23:59"
+  },
+  "owners": [
+   "person",
+   "person@example.com"
+  ],
+  "owner_statuses": [
+   "issue/in_progress"
+  ],
+  "workers": [
+   "$agent"
+  ],
+  "sources": [
+   {
+    "id": "tracker",
+    "label": "Tracker",
+    "system": "tracker",
+    "agent": "$agent",
+    "collect": {
+     "kind": "skill",
+     "ref": "example-tracker-skill"
+    },
+    "kinds": [
+     "pr",
+     "review_request",
+     "issue",
+     "ask"
+    ],
+    "key_prefix": "tracker:",
+    "key_rule": "tracker:<project>#<number>",
+    "delta_minutes": 15,
+    "icon": "pull_request"
+   },
+   {
+    "id": "mail",
+    "label": "Mail",
+    "system": "mail",
+    "agent": "$agent",
+    "collect": {
+     "kind": "skill",
+     "ref": "example-mail-skill"
+    },
+    "kinds": [
+     "ask"
+    ],
+    "key_prefix": "mail:",
+    "key_rule": "mail:<message id>",
+    "delta_minutes": 30,
+    "icon": "mail"
+   },
+   {
+    "id": "ops",
+    "label": "Operations",
+    "system": "ops",
+    "agent": "$agent",
+    "collect": {
+     "kind": "program",
+     "ref": "mcp:mcp_example:list_alerts",
+     "args": {
+      "active": true
+     },
+     "transform": "SELECT 'ops:' || json_extract_string(j, '$.name') AS key, 'alert' AS kind, json_extract_string(j, '$.name') AS title, 'firing_warning' AS status FROM (SELECT unnest(from_json(data, '[\"json\"]')) AS j FROM result)"
+    },
+    "kinds": [
+     "alert",
+     "deploy"
+    ],
+    "key_prefix": "ops:",
+    "key_rule": "ops:<alert name>",
+    "delta_minutes": 5,
+    "icon": "alert"
+   },
+   {
+    "id": "notes",
+    "label": "Notes",
+    "system": "notes",
+    "agent": "$agent",
+    "collect": {
+     "kind": "skill",
+     "ref": "example-notes-skill"
+    },
+    "kinds": [
+     "ask",
+     "chore"
+    ],
+    "key_prefix": "notes:",
+    "key_rule": "notes:<path>#<heading>",
+    "delta_minutes": 30,
+    "scope": "the open questions section of each note"
+   },
+   {
+    "id": "chat",
+    "label": "Chat",
+    "system": "chat",
+    "agent": "$agent",
+    "collect": {
+     "kind": "skill",
+     "ref": "example-chat-skill"
+    },
+    "kinds": [
+     "ask"
+    ],
+    "key_prefix": "chat:",
+    "key_rule": "chat:<channel>/<thread>",
+    "delta_minutes": 20
+   }
+  ],
+  "kinds": [
+   {
+    "kind": "chore",
+    "label": "Chore",
+    "family": "task",
+    "statuses": [
+     {
+      "status": "todo",
+      "lane": "needs_you",
+      "definition": "A chore the person wrote down."
+     },
+     {
+      "status": "blocked",
+      "lane": "waiting",
+      "definition": "A chore that waits on someone."
+     }
+    ],
+    "evidence": "the line of the note",
+    "person_is": "owner"
+   }
+  ],
+  "lanes": [
+   {
+    "kind": "pr",
+    "status": "failing_unreviewed",
+    "lane": "needs_you",
+    "definition": "An open change whose checks fail and that has no review yet."
+   },
+   {
+    "kind": "alert",
+    "status": "firing_warning",
+    "lane": "watch",
+    "definition": "A warning alert that is firing."
+   }
+  ],
+  "areas": [
+   {
+    "id": "operations",
+    "label": "Operations",
+    "match": {
+     "families": [
+      "signal"
+     ]
+    }
+   },
+   {
+    "id": "inbox",
+    "label": "Inbox",
+    "match": {
+     "systems": [
+      "mail",
+      "chat"
+     ]
+    }
+   }
+  ],
+  "curation": {
+   "top_n": 3,
+   "next_up_max": 7,
+   "evidence": "the last comment and who wrote it"
+  }
+ },
+ "rows": [
+  {
+   "source": "tracker",
+   "key": "tracker:app#100",
+   "kind": "pr",
+   "status": "waiting_review",
+   "title": "Change 0 to the app",
+   "url": "https://example.org/tracker:app#100",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 1
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#101",
+   "kind": "pr",
+   "status": "changes_requested",
+   "title": "Change 1 to the app",
+   "url": "https://example.org/tracker:app#101",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 2
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#102",
+   "kind": "pr",
+   "status": "approved_green",
+   "title": "Change 2 to the app",
+   "url": "https://example.org/tracker:app#102",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 3
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#103",
+   "kind": "pr",
+   "status": "dirty_conflict",
+   "title": "Change 3 to the app",
+   "url": "https://example.org/tracker:app#103",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 4
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#104",
+   "kind": "pr",
+   "status": "waiting_review",
+   "title": "Change 4 to the app",
+   "url": "https://example.org/tracker:app#104",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 5
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#105",
+   "kind": "pr",
+   "status": "changes_requested",
+   "title": "Change 5 to the app",
+   "url": "https://example.org/tracker:app#105",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 6
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#106",
+   "kind": "pr",
+   "status": "approved_green",
+   "title": "Change 6 to the app",
+   "url": "https://example.org/tracker:app#106",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 7
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#107",
+   "kind": "pr",
+   "status": "dirty_conflict",
+   "title": "Change 7 to the app",
+   "url": "https://example.org/tracker:app#107",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 8
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#108",
+   "kind": "pr",
+   "status": "waiting_review",
+   "title": "Change 8 to the app",
+   "url": "https://example.org/tracker:app#108",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 9
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#109",
+   "kind": "pr",
+   "status": "changes_requested",
+   "title": "Change 9 to the app",
+   "url": "https://example.org/tracker:app#109",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 10
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#110",
+   "kind": "pr",
+   "status": "approved_green",
+   "title": "Change 10 to the app",
+   "url": "https://example.org/tracker:app#110",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 11
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#111",
+   "kind": "pr",
+   "status": "dirty_conflict",
+   "title": "Change 11 to the app",
+   "url": "https://example.org/tracker:app#111",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 12
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#112",
+   "kind": "pr",
+   "status": "waiting_review",
+   "title": "Change 12 to the app",
+   "url": "https://example.org/tracker:app#112",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 13
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#113",
+   "kind": "pr",
+   "status": "changes_requested",
+   "title": "Change 13 to the app",
+   "url": "https://example.org/tracker:app#113",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 14
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#114",
+   "kind": "pr",
+   "status": "approved_green",
+   "title": "Change 14 to the app",
+   "url": "https://example.org/tracker:app#114",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 15
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#115",
+   "kind": "pr",
+   "status": "dirty_conflict",
+   "title": "Change 15 to the app",
+   "url": "https://example.org/tracker:app#115",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 16
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#116",
+   "kind": "pr",
+   "status": "waiting_review",
+   "title": "Change 16 to the app",
+   "url": "https://example.org/tracker:app#116",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 17
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#117",
+   "kind": "pr",
+   "status": "changes_requested",
+   "title": "Change 17 to the app",
+   "url": "https://example.org/tracker:app#117",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 18
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#118",
+   "kind": "pr",
+   "status": "approved_green",
+   "title": "Change 18 to the app",
+   "url": "https://example.org/tracker:app#118",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 19
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#119",
+   "kind": "pr",
+   "status": "dirty_conflict",
+   "title": "Change 19 to the app",
+   "url": "https://example.org/tracker:app#119",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 20
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#120",
+   "kind": "pr",
+   "status": "waiting_review",
+   "title": "Change 20 to the app",
+   "url": "https://example.org/tracker:app#120",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 21
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#121",
+   "kind": "pr",
+   "status": "changes_requested",
+   "title": "Change 21 to the app",
+   "url": "https://example.org/tracker:app#121",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 22
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#122",
+   "kind": "pr",
+   "status": "approved_green",
+   "title": "Change 22 to the app",
+   "url": "https://example.org/tracker:app#122",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 23
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:app#123",
+   "kind": "pr",
+   "status": "dirty_conflict",
+   "title": "Change 23 to the app",
+   "url": "https://example.org/tracker:app#123",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 24
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:lib#200",
+   "kind": "review_request",
+   "status": "requested",
+   "title": "Review library change 0",
+   "url": "https://example.org/tracker:lib#200",
+   "owner": "dev0",
+   "waiting_on": "person",
+   "activity_days": 1
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:lib#201",
+   "kind": "review_request",
+   "status": "requested",
+   "title": "Review library change 1",
+   "url": "https://example.org/tracker:lib#201",
+   "owner": "dev1",
+   "waiting_on": "person",
+   "activity_days": 2
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:lib#202",
+   "kind": "review_request",
+   "status": "requested",
+   "title": "Review library change 2",
+   "url": "https://example.org/tracker:lib#202",
+   "owner": "dev2",
+   "waiting_on": "person",
+   "activity_days": 3
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:lib#203",
+   "kind": "review_request",
+   "status": "requested",
+   "title": "Review library change 3",
+   "url": "https://example.org/tracker:lib#203",
+   "owner": "dev3",
+   "waiting_on": "person",
+   "activity_days": 4
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:lib#204",
+   "kind": "review_request",
+   "status": "requested",
+   "title": "Review library change 4",
+   "url": "https://example.org/tracker:lib#204",
+   "owner": "dev4",
+   "waiting_on": "person",
+   "activity_days": 5
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:lib#205",
+   "kind": "review_request",
+   "status": "requested",
+   "title": "Review library change 5",
+   "url": "https://example.org/tracker:lib#205",
+   "owner": "dev5",
+   "waiting_on": "person",
+   "activity_days": 6
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:lib#206",
+   "kind": "review_request",
+   "status": "requested",
+   "title": "Review library change 6",
+   "url": "https://example.org/tracker:lib#206",
+   "owner": "dev6",
+   "waiting_on": "person",
+   "activity_days": 7
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:lib#207",
+   "kind": "review_request",
+   "status": "requested",
+   "title": "Review library change 7",
+   "url": "https://example.org/tracker:lib#207",
+   "owner": "dev7",
+   "waiting_on": "person",
+   "activity_days": 8
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:lib#208",
+   "kind": "review_request",
+   "status": "requested",
+   "title": "Review library change 8",
+   "url": "https://example.org/tracker:lib#208",
+   "owner": "dev8",
+   "waiting_on": "person",
+   "activity_days": 9
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:lib#209",
+   "kind": "review_request",
+   "status": "requested",
+   "title": "Review library change 9",
+   "url": "https://example.org/tracker:lib#209",
+   "owner": "dev9",
+   "waiting_on": "person",
+   "activity_days": 10
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:svc#300",
+   "kind": "issue",
+   "status": "assigned_me",
+   "title": "Service issue 0",
+   "url": "https://example.org/tracker:svc#300",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 2
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:svc#301",
+   "kind": "issue",
+   "status": "stale",
+   "title": "Service issue 1",
+   "url": "https://example.org/tracker:svc#301",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 7
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:svc#302",
+   "kind": "issue",
+   "status": "in_progress",
+   "title": "Service issue 2",
+   "url": "https://example.org/tracker:svc#302",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 12
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:svc#303",
+   "kind": "issue",
+   "status": "open",
+   "title": "Service issue 3",
+   "url": "https://example.org/tracker:svc#303",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 17
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:svc#304",
+   "kind": "issue",
+   "status": "assigned_me",
+   "title": "Service issue 4",
+   "url": "https://example.org/tracker:svc#304",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 22
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:svc#305",
+   "kind": "issue",
+   "status": "stale",
+   "title": "Service issue 5",
+   "url": "https://example.org/tracker:svc#305",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 27
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:svc#306",
+   "kind": "issue",
+   "status": "in_progress",
+   "title": "Service issue 6",
+   "url": "https://example.org/tracker:svc#306",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 32
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:svc#307",
+   "kind": "issue",
+   "status": "open",
+   "title": "Service issue 7",
+   "url": "https://example.org/tracker:svc#307",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 37
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:svc#308",
+   "kind": "issue",
+   "status": "assigned_me",
+   "title": "Service issue 8",
+   "url": "https://example.org/tracker:svc#308",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 42
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:svc#309",
+   "kind": "issue",
+   "status": "stale",
+   "title": "Service issue 9",
+   "url": "https://example.org/tracker:svc#309",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 47
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:svc#310",
+   "kind": "issue",
+   "status": "in_progress",
+   "title": "Service issue 10",
+   "url": "https://example.org/tracker:svc#310",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 52
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:svc#311",
+   "kind": "issue",
+   "status": "open",
+   "title": "Service issue 11",
+   "url": "https://example.org/tracker:svc#311",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 57
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:svc#312",
+   "kind": "issue",
+   "status": "assigned_me",
+   "title": "Service issue 12",
+   "url": "https://example.org/tracker:svc#312",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 62
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:svc#313",
+   "kind": "issue",
+   "status": "stale",
+   "title": "Service issue 13",
+   "url": "https://example.org/tracker:svc#313",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 67
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:svc#314",
+   "kind": "issue",
+   "status": "in_progress",
+   "title": "Service issue 14",
+   "url": "https://example.org/tracker:svc#314",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 72
+  },
+  {
+   "source": "tracker",
+   "key": "tracker:svc#315",
+   "kind": "issue",
+   "status": "open",
+   "title": "Service issue 15",
+   "url": "https://example.org/tracker:svc#315",
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 77
+  },
+  {
+   "source": "mail",
+   "key": "mail:m0",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Question 0 by mail",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 0.5
+  },
+  {
+   "source": "mail",
+   "key": "mail:m1",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Question 1 by mail",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 1.5
+  },
+  {
+   "source": "mail",
+   "key": "mail:m2",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Question 2 by mail",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 2.5
+  },
+  {
+   "source": "mail",
+   "key": "mail:m3",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Question 3 by mail",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 3.5
+  },
+  {
+   "source": "mail",
+   "key": "mail:m4",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Question 4 by mail",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 4.5
+  },
+  {
+   "source": "mail",
+   "key": "mail:m5",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Question 5 by mail",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 5.5
+  },
+  {
+   "source": "mail",
+   "key": "mail:m6",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Question 6 by mail",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 6.5
+  },
+  {
+   "source": "mail",
+   "key": "mail:m7",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Question 7 by mail",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 7.5
+  },
+  {
+   "source": "mail",
+   "key": "mail:m8",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Question 8 by mail",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 8.5
+  },
+  {
+   "source": "mail",
+   "key": "mail:m9",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Question 9 by mail",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 9.5
+  },
+  {
+   "source": "mail",
+   "key": "mail:m10",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Question 10 by mail",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 10.5
+  },
+  {
+   "source": "mail",
+   "key": "mail:m11",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Question 11 by mail",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 11.5
+  },
+  {
+   "source": "mail",
+   "key": "manual:m0",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Hand-written ask 0",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 3
+  },
+  {
+   "source": "mail",
+   "key": "manual:m1",
+   "kind": "ask",
+   "status": "waiting_reply",
+   "title": "Hand-written ask 1",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 4
+  },
+  {
+   "source": "mail",
+   "key": "manual:m2",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Hand-written ask 2",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 5
+  },
+  {
+   "source": "mail",
+   "key": "manual:m3",
+   "kind": "ask",
+   "status": "waiting_reply",
+   "title": "Hand-written ask 3",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 6
+  },
+  {
+   "source": "mail",
+   "key": "manual:m4",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Hand-written ask 4",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 7
+  },
+  {
+   "source": "mail",
+   "key": "manual:m5",
+   "kind": "ask",
+   "status": "waiting_reply",
+   "title": "Hand-written ask 5",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 8
+  },
+  {
+   "source": "chat",
+   "key": "chat:team/0",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Chat thread 0",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 0.2
+  },
+  {
+   "source": "chat",
+   "key": "chat:team/1",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Chat thread 1",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 1.2
+  },
+  {
+   "source": "chat",
+   "key": "chat:team/2",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Chat thread 2",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 2.2
+  },
+  {
+   "source": "chat",
+   "key": "chat:team/3",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Chat thread 3",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 3.2
+  },
+  {
+   "source": "chat",
+   "key": "chat:team/4",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Chat thread 4",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 4.2
+  },
+  {
+   "source": "chat",
+   "key": "chat:team/5",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Chat thread 5",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 5.2
+  },
+  {
+   "source": "chat",
+   "key": "chat:team/6",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Chat thread 6",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 6.2
+  },
+  {
+   "source": "chat",
+   "key": "chat:team/7",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Chat thread 7",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 7.2
+  },
+  {
+   "source": "notes",
+   "key": "notes:plan.md#0",
+   "kind": "chore",
+   "status": "todo",
+   "title": "Note chore 0",
+   "url": null,
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 4
+  },
+  {
+   "source": "notes",
+   "key": "notes:plan.md#1",
+   "kind": "chore",
+   "status": "blocked",
+   "title": "Note chore 1",
+   "url": null,
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 5
+  },
+  {
+   "source": "notes",
+   "key": "notes:plan.md#2",
+   "kind": "chore",
+   "status": "todo",
+   "title": "Note chore 2",
+   "url": null,
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 6
+  },
+  {
+   "source": "notes",
+   "key": "notes:plan.md#3",
+   "kind": "chore",
+   "status": "blocked",
+   "title": "Note chore 3",
+   "url": null,
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 7
+  },
+  {
+   "source": "notes",
+   "key": "notes:plan.md#4",
+   "kind": "chore",
+   "status": "todo",
+   "title": "Note chore 4",
+   "url": null,
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 8
+  },
+  {
+   "source": "notes",
+   "key": "notes:plan.md#5",
+   "kind": "chore",
+   "status": "blocked",
+   "title": "Note chore 5",
+   "url": null,
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 9
+  },
+  {
+   "source": "notes",
+   "key": "notes:plan.md#6",
+   "kind": "chore",
+   "status": "todo",
+   "title": "Note chore 6",
+   "url": null,
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 10
+  },
+  {
+   "source": "notes",
+   "key": "notes:plan.md#7",
+   "kind": "chore",
+   "status": "blocked",
+   "title": "Note chore 7",
+   "url": null,
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 11
+  },
+  {
+   "source": "notes",
+   "key": "notes:plan.md#8",
+   "kind": "chore",
+   "status": "todo",
+   "title": "Note chore 8",
+   "url": null,
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 12
+  },
+  {
+   "source": "notes",
+   "key": "notes:plan.md#9",
+   "kind": "chore",
+   "status": "blocked",
+   "title": "Note chore 9",
+   "url": null,
+   "owner": "person",
+   "waiting_on": null,
+   "activity_days": 13
+  },
+  {
+   "source": "notes",
+   "key": "notes:faq.md#0",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Open question 0",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 2
+  },
+  {
+   "source": "notes",
+   "key": "notes:faq.md#1",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Open question 1",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 3
+  },
+  {
+   "source": "notes",
+   "key": "notes:faq.md#2",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Open question 2",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 4
+  },
+  {
+   "source": "notes",
+   "key": "notes:faq.md#3",
+   "kind": "ask",
+   "status": "unanswered",
+   "title": "Open question 3",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 5
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert0",
+   "kind": "alert",
+   "status": "firing_critical",
+   "title": "Alert 0 on host 0",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 1
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert1",
+   "kind": "alert",
+   "status": "firing_warning",
+   "title": "Alert 1 on host 1",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 2
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert2",
+   "kind": "alert",
+   "status": "firing_critical",
+   "title": "Alert 2 on host 2",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 3
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert3",
+   "kind": "alert",
+   "status": "firing_warning",
+   "title": "Alert 3 on host 3",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 4
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert4",
+   "kind": "alert",
+   "status": "firing_critical",
+   "title": "Alert 4 on host 4",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 5
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert5",
+   "kind": "alert",
+   "status": "firing_warning",
+   "title": "Alert 5 on host 0",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 6
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert6",
+   "kind": "alert",
+   "status": "firing_critical",
+   "title": "Alert 6 on host 1",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 7
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert7",
+   "kind": "alert",
+   "status": "firing_warning",
+   "title": "Alert 7 on host 2",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 8
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert8",
+   "kind": "alert",
+   "status": "firing_critical",
+   "title": "Alert 8 on host 3",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 9
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert9",
+   "kind": "alert",
+   "status": "firing_warning",
+   "title": "Alert 9 on host 4",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 10
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert10",
+   "kind": "alert",
+   "status": "firing_critical",
+   "title": "Alert 10 on host 0",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 11
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert11",
+   "kind": "alert",
+   "status": "firing_warning",
+   "title": "Alert 11 on host 1",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 12
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert12",
+   "kind": "alert",
+   "status": "firing_critical",
+   "title": "Alert 12 on host 2",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 13
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert13",
+   "kind": "alert",
+   "status": "firing_warning",
+   "title": "Alert 13 on host 3",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 14
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert14",
+   "kind": "alert",
+   "status": "firing_critical",
+   "title": "Alert 14 on host 4",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 15
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert15",
+   "kind": "alert",
+   "status": "firing_warning",
+   "title": "Alert 15 on host 0",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 16
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert16",
+   "kind": "alert",
+   "status": "firing_critical",
+   "title": "Alert 16 on host 1",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 17
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert17",
+   "kind": "alert",
+   "status": "firing_warning",
+   "title": "Alert 17 on host 2",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 18
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert18",
+   "kind": "alert",
+   "status": "firing_critical",
+   "title": "Alert 18 on host 3",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 19
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert19",
+   "kind": "alert",
+   "status": "firing_warning",
+   "title": "Alert 19 on host 4",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 20
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert20",
+   "kind": "alert",
+   "status": "firing_critical",
+   "title": "Alert 20 on host 0",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 21
+  },
+  {
+   "source": "ops",
+   "key": "ops:alert21",
+   "kind": "alert",
+   "status": "firing_warning",
+   "title": "Alert 21 on host 1",
+   "url": null,
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 22
+  },
+  {
+   "source": "ops",
+   "key": "ops:deploy0",
+   "kind": "deploy",
+   "status": "failed",
+   "title": "Deploy 0 of the service",
+   "url": "https://example.org/ops:deploy0",
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 0.5
+  },
+  {
+   "source": "ops",
+   "key": "ops:deploy1",
+   "kind": "deploy",
+   "status": "succeeded",
+   "title": "Deploy 1 of the service",
+   "url": "https://example.org/ops:deploy1",
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 1.5
+  },
+  {
+   "source": "ops",
+   "key": "ops:deploy2",
+   "kind": "deploy",
+   "status": "failed",
+   "title": "Deploy 2 of the service",
+   "url": "https://example.org/ops:deploy2",
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 2.5
+  },
+  {
+   "source": "ops",
+   "key": "ops:deploy3",
+   "kind": "deploy",
+   "status": "succeeded",
+   "title": "Deploy 3 of the service",
+   "url": "https://example.org/ops:deploy3",
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 3.5
+  },
+  {
+   "source": "ops",
+   "key": "ops:deploy4",
+   "kind": "deploy",
+   "status": "failed",
+   "title": "Deploy 4 of the service",
+   "url": "https://example.org/ops:deploy4",
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 4.5
+  },
+  {
+   "source": "ops",
+   "key": "ops:deploy5",
+   "kind": "deploy",
+   "status": "succeeded",
+   "title": "Deploy 5 of the service",
+   "url": "https://example.org/ops:deploy5",
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 5.5
+  },
+  {
+   "source": "ops",
+   "key": "ops:deploy6",
+   "kind": "deploy",
+   "status": "failed",
+   "title": "Deploy 6 of the service",
+   "url": "https://example.org/ops:deploy6",
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 6.5
+  },
+  {
+   "source": "ops",
+   "key": "ops:deploy7",
+   "kind": "deploy",
+   "status": "succeeded",
+   "title": "Deploy 7 of the service",
+   "url": "https://example.org/ops:deploy7",
+   "owner": null,
+   "waiting_on": null,
+   "activity_days": 7.5
+  }
+ ],
+ "seed_sweep": {
+  "sweep_id": "seed_by_hand_1",
+  "mode": "seed",
+  "sources": [
+   "mail"
+  ],
+  "new": 6,
+  "changed": 0,
+  "retired": 0
+ }
+}

@@ -9,15 +9,23 @@ import re
 from datetime import date
 from typing import Any
 
+from cognis.models.captcha import CAPTCHA_SOLVE_RPC_KEY
 from cognis.models.tool import ToolResult
+from cognis.tools.executor.browser.captcha import CAPTCHA_SOLVER_OPTION
+from cognis.tools.executor.browser.human_timing import intensity_from_metadata
 from cognis.tools.executor.browser.manager import BROWSER_MANAGER_KEY
 from cognis.tools.executor.web.backends import (
+    backend_chain,
+    fetch_backend_for,
     get_browser_fetch_backend,
     get_headed_browser_fetch_backend,
     resolve_fetch_backend,
-    resolve_search_backend,
+    search_backend_for,
 )
-from cognis.tools.executor.web.backends.formatting import build_fetch_tool_result
+from cognis.tools.executor.web.backends.formatting import (
+    build_fetch_tool_result,
+    render_backend_provenance,
+)
 from cognis.tools.executor.web.backends.reddit import logged_out_reddit_url
 from cognis.tools.executor.web.backends.tavily import TavilyBackend
 from cognis.tools.executor.web.concurrency import (
@@ -25,7 +33,12 @@ from cognis.tools.executor.web.concurrency import (
     get_or_create_controller,
     host_for,
 )
+from cognis.tools.executor.web.definitions import (
+    DEFAULT_WEB_TIMEOUT_SECONDS,
+    MAX_WEB_TIMEOUT_SECONDS,
+)
 from cognis.tools.executor.web.semantic_quality import STATUS_RANKS
+from cognis.tools.executor.web.session_fetch import browser_session_fetch
 from cognis.tools.registry import ToolExecutionContext
 
 logger = logging.getLogger(__name__)
@@ -241,6 +254,19 @@ def _browser_block_signal(result: ToolResult) -> str | None:
     return str(signal) if isinstance(signal, str) and signal else None
 
 
+def _primary_is_gate(result: ToolResult) -> bool:
+    """Whether a nominally successful direct page is a block or verification shell."""
+    metadata = result.metadata or {}
+    extracted = metadata.get("extracted_document")
+    quality = extracted.get("semantic_quality") if isinstance(extracted, dict) else None
+    blocked = isinstance(quality, dict) and quality.get("status") == "blocked"
+    return blocked or _looks_like_blocked_empty_extraction(metadata)
+
+
+def _captcha_required(result: ToolResult) -> bool:
+    return (result.metadata or {}).get("browser_failure_category") == "captcha_required"
+
+
 def _browser_block_failure(mode: str, result: ToolResult, signal: str) -> ToolResult:
     return ToolResult(
         output=(
@@ -280,19 +306,17 @@ def _should_attempt_browser_fallback(
     result: ToolResult,
     primary_backend_name: str,
     runtime_metadata: dict[str, Any],
-    user_override: str | None,
+    browser_attempts: list[tuple[str, Any]],
 ) -> bool:
     """Decide if we should retry a failed fetch through the browser backend.
 
     Skips when:
-    * caller forced a non-direct backend,
     * fallback is disabled via ``web.fetch_fallback_browser`` setting,
     * we're already on the browser backend,
     * the failure is not the kind a browser would fix,
-    * no BrowserManager is available on this executor.
+    * browser does not follow the primary in the fetch order or no
+      BrowserManager is available on this executor.
     """
-    if user_override and user_override.lower() not in {"", "direct"}:
-        return False
     if primary_backend_name == "browser":
         return False
     if not _result_is_browser_fallback_candidate(result):
@@ -300,7 +324,7 @@ def _should_attempt_browser_fallback(
     fallback_setting = runtime_metadata.get("web_fetch_fallback_browser", True)
     if fallback_setting is False:
         return False
-    return bool(_browser_fallback_attempts(runtime_metadata))
+    return bool(browser_attempts)
 
 
 def _explain_skipped_fallback(
@@ -308,7 +332,7 @@ def _explain_skipped_fallback(
     primary_label: str,
     primary_result: ToolResult,
     runtime_metadata: dict[str, Any],
-    user_override: str | None,
+    browser_in_chain: bool,
 ) -> ToolResult:
     """Annotate primary errors when no browser fallback was attempted.
 
@@ -320,16 +344,11 @@ def _explain_skipped_fallback(
     metadata.setdefault("primary_backend", primary_label)
     metadata["browser_fallback_attempted"] = False
     fallback_disabled = runtime_metadata.get("web_fetch_fallback_browser", True) is False
-    explicit_non_direct = bool(
-        user_override
-        and isinstance(user_override, str)
-        and user_override.lower() not in {"", "direct"}
-    )
     suffix: str | None = None
-    if explicit_non_direct:
-        metadata["browser_fallback_skipped_reason"] = "explicit_backend_override"
-    elif primary_label == "browser":
+    if primary_label == "browser":
         metadata["browser_fallback_skipped_reason"] = "primary_is_browser"
+    elif not browser_in_chain:
+        metadata["browser_fallback_skipped_reason"] = "browser_not_in_backend_order"
     elif fallback_disabled:
         metadata["browser_fallback_skipped_reason"] = "fallback_disabled"
         suffix = (
@@ -393,6 +412,20 @@ def _combined_fallback_failure(
     for mode, result in fallback_results:
         if result.metadata:
             metadata.setdefault(f"{mode}_fallback_metadata", dict(result.metadata))
+            # A host failure is the reason the fetch failed, not a page property:
+            # surface it at the top level like a direct-path failure.
+            if result.metadata.get("failure_category") == "extraction_process_unavailable":
+                metadata["failure_category"] = "extraction_process_unavailable"
+                metadata["errno"] = result.metadata.get("errno")
+            # The latest browser attempt's gate outcome, for the result text.
+            for key in ("browser_challenge_attempted", "browser_challenge_resolved"):
+                if key in result.metadata:
+                    metadata[key] = result.metadata[key]
+            if "browser_captcha" in result.metadata:
+                metadata["browser_captcha"] = result.metadata["browser_captcha"]
+            if _captcha_required(result):
+                metadata["browser_failure_category"] = "captcha_required"
+                metadata["browser_block_signal"] = result.metadata.get("browser_block_signal")
         metadata[f"{mode}_fallback_error"] = (result.output or "")[:500]
     if headed_skipped_reason:
         metadata["headed_fallback_skipped_reason"] = headed_skipped_reason[:500]
@@ -623,11 +656,138 @@ def _merge_result_metadata(result: ToolResult, metadata: dict[str, Any]) -> Tool
     return result
 
 
+_BACKEND_DISPLAY_NAMES = {
+    "browser": "Browser",
+    "searxng": "SearXNG",
+    "brave": "Brave",
+    "tavily": "Tavily",
+    "direct": "Direct",
+}
+
+
+def _display_name(backend: str) -> str:
+    return _BACKEND_DISPLAY_NAMES.get(backend, backend)
+
+
+def _requested_backend(arguments: dict[str, Any]) -> str | None:
+    value = _normalize_optional_web_value(arguments.get("backend"))
+    return value.strip().lower() if isinstance(value, str) and value.strip() else None
+
+
+def _runtime_metadata_with_browser(context: ToolExecutionContext) -> dict[str, Any]:
+    """Return the per-call metadata with the executor's persistent BrowserManager.
+
+    The manager lives in ``shared_runtime_metadata``; resolver helpers look it
+    up in the per-call dict only.
+    """
+    runtime_metadata = context.runtime_metadata
+    shared = context.shared_runtime_metadata or {}
+    if BROWSER_MANAGER_KEY not in runtime_metadata and BROWSER_MANAGER_KEY in shared:
+        runtime_metadata[BROWSER_MANAGER_KEY] = shared[BROWSER_MANAGER_KEY]
+    return runtime_metadata
+
+
+def _browser_profile_owner(context: ToolExecutionContext, default_scope: str) -> dict[str, str]:
+    return {
+        "execution_scope_id": getattr(context, "execution_scope_id", None) or default_scope,
+        "user_email": _web_fetch_user_identity(context),
+    }
+
+
+def _captcha_solver(context: ToolExecutionContext) -> Any:
+    """Return the call's captcha solve callable; only calls the controller bound have one."""
+    solver = context.runtime_metadata.get(CAPTCHA_SOLVE_RPC_KEY)
+    return solver if callable(solver) else None
+
+
+def _chain_metadata(
+    *,
+    backend: str | None,
+    requested: str | None,
+    attempted: list[str],
+    reasons: dict[str, str],
+) -> dict[str, Any]:
+    return {
+        "backend": backend,
+        "requested_backend": requested,
+        "backends_attempted": list(attempted),
+        "fallback_reasons": dict(reasons),
+    }
+
+
+def _chain_result(
+    result: ToolResult,
+    *,
+    backend: str | None,
+    requested: str | None,
+    attempted: list[str],
+    reasons: dict[str, str],
+) -> ToolResult:
+    """Record the chain outcome on a final result and show it in the result text."""
+    result = _merge_result_metadata(
+        result,
+        _chain_metadata(backend=backend, requested=requested, attempted=attempted, reasons=reasons),
+    )
+    return render_backend_provenance(result)
+
+
+def _no_runnable_backend(
+    axis: str, *, requested: str | None, reasons: dict[str, str]
+) -> ToolResult:
+    if reasons:
+        output = (
+            f"No web {axis} backend can run on this executor (unavailable: {', '.join(reasons)})."
+        )
+    else:
+        output = (
+            f"No web {axis} backend is active. An administrator can enable one in the "
+            f"web {axis} backend order."
+        )
+    return _chain_result(
+        ToolResult(output=output, is_error=True),
+        backend=None,
+        requested=requested,
+        attempted=[],
+        reasons=reasons,
+    )
+
+
+def _bounded_timeout(value: Any, *, default: int, maximum: int) -> int:
+    try:
+        seconds = int(value) if value else default
+    except (TypeError, ValueError):
+        seconds = default
+    return min(max(1, seconds), maximum)
+
+
+# Defaults of the web.search_browser_budget_seconds and
+# web.fetch_primary_budget_ratio settings, for metadata without them.
+_SEARCH_BROWSER_BUDGET_SECONDS = 75.0
+_FETCH_PRIMARY_BUDGET_RATIO = 0.4
+# Time a search fallback keeps after a browser attempt when the timeout is short.
+_SEARCH_FALLBACK_RESERVE_SECONDS = 15.0
+
+
+def _metadata_number(
+    metadata: dict[str, Any], key: str, *, default: float, minimum: float, maximum: float
+) -> float:
+    """A numeric runtime knob, its default when missing or unusable, clamped to its range."""
+    value = metadata.get(key)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return default
+    return min(max(float(value), minimum), maximum)
+
+
 async def handle_web_fetch(arguments: dict[str, Any], context: ToolExecutionContext) -> ToolResult:
     """Fetch content from a URL and return it as text or markdown."""
     requested_url = arguments.get("url", "")
+    credentialed = isinstance(arguments.get("login"), dict) or isinstance(
+        arguments.get("auth_state"), dict
+    )
     fetch_url = (
-        logged_out_reddit_url(requested_url) if isinstance(requested_url, str) else requested_url
+        logged_out_reddit_url(requested_url)
+        if isinstance(requested_url, str) and not credentialed
+        else requested_url
     )
     if fetch_url == requested_url:
         return await _fetch_url(arguments, context)
@@ -647,7 +807,11 @@ async def _fetch_url(arguments: dict[str, Any], context: ToolExecutionContext) -
         return ToolResult(output="No URL provided.", is_error=True)
 
     output_format = arguments.get("format", "markdown")
-    timeout = arguments.get("timeout", 60)
+    timeout_int = _bounded_timeout(
+        arguments.get("timeout"),
+        default=DEFAULT_WEB_TIMEOUT_SECONDS,
+        maximum=MAX_WEB_TIMEOUT_SECONDS,
+    )
     options = _collect_optional_options(
         arguments,
         (
@@ -660,30 +824,87 @@ async def _fetch_url(arguments: dict[str, Any], context: ToolExecutionContext) -
         ),
     )
 
-    # Stage C: web_fetch fallback must see the persistent BrowserManager.
-    # Merge BROWSER_MANAGER_KEY from shared_runtime_metadata into the per-call
-    # dict so all resolver helpers find it without extra traversal.
-    runtime_metadata = context.runtime_metadata
-    shared = context.shared_runtime_metadata or {}
-    if BROWSER_MANAGER_KEY not in runtime_metadata and BROWSER_MANAGER_KEY in shared:
-        runtime_metadata[BROWSER_MANAGER_KEY] = shared[BROWSER_MANAGER_KEY]
+    runtime_metadata = _runtime_metadata_with_browser(context)
     controller = _concurrency_controller(context)
 
-    primary_backend = resolve_fetch_backend(runtime_metadata)
-    primary_label = _backend_label(primary_backend)
+    requested = _requested_backend(arguments)
+    chain, fallback_reasons = backend_chain(runtime_metadata, "fetch", requested)
+    call_deadline = asyncio.get_running_loop().time() + timeout_int
+    session_attempt = await _fetch_in_own_session(
+        arguments,
+        context,
+        url=url,
+        output_format=output_format,
+        deadline=call_deadline,
+        options=options,
+        chain=chain,
+        requested=requested,
+    )
+    if session_attempt is not None:
+        session_result, final = session_attempt
+        rest = [name for name in chain if name != "browser"]
+        if final:
+            return session_result
+        if not rest:
+            return render_backend_provenance(session_result)
+        # An anonymous browser-first attempt that failed: the rest of the chain
+        # (direct reads a Reddit thread through its HTTP adapter) gets the time left.
+        fallback_reasons["browser"] = _fetch_failure_reason(session_result)
+        return await _fetch_after_browser_failure(
+            session_result,
+            controller=controller,
+            runtime_metadata=runtime_metadata,
+            chain=rest,
+            url=url,
+            output_format=output_format,
+            options=options or None,
+            deadline=call_deadline,
+            requested=requested,
+            reasons=fallback_reasons,
+        )
+    primary_label = ""
+    primary_backend: Any = None
+    for name in chain:
+        primary_backend = fetch_backend_for(runtime_metadata, name)
+        if primary_backend is not None:
+            primary_label = name
+            break
+        fallback_reasons[name] = "unavailable"
+    if primary_backend is None:
+        return _no_runnable_backend("fetch", requested=requested, reasons=fallback_reasons)
+    browser_in_chain = "browser" in chain[chain.index(primary_label) + 1 :]
 
-    timeout_int = int(timeout) if timeout else 60
+    def _finish(result: ToolResult, backend: str | None, attempted: list[str]) -> ToolResult:
+        return _chain_result(
+            result,
+            backend=backend,
+            requested=requested,
+            attempted=attempted,
+            reasons=fallback_reasons,
+        )
+
     fetch_options = options if options else None
     deadline = asyncio.get_running_loop().time() + timeout_int
-    browser_attempts = _browser_fallback_attempts(runtime_metadata)
+    browser_attempts = _browser_fallback_attempts(runtime_metadata) if browser_in_chain else []
     browser_options = dict(fetch_options or {})
-    browser_options["_browser_profile_owner"] = {
-        "execution_scope_id": getattr(context, "execution_scope_id", None) or "web-fetch",
-        "user_email": _web_fetch_user_identity(context),
-    }
+    browser_options["_browser_profile_owner"] = _browser_profile_owner(context, "web-fetch")
+    browser_options[CAPTCHA_SOLVER_OPTION] = _captcha_solver(context)
+    # Leave most of the budget to a browser fallback that can follow the first attempt.
+    primary_ratio = _metadata_number(
+        runtime_metadata,
+        "web_fetch_primary_budget_ratio",
+        default=_FETCH_PRIMARY_BUDGET_RATIO,
+        minimum=0.1,
+        maximum=0.9,
+    )
+    fallback_possible = (
+        bool(browser_attempts)
+        and primary_label != "browser"
+        and runtime_metadata.get("web_fetch_fallback_browser", True) is not False
+    )
     primary_budget = (
-        min(timeout_int, max(1, int(timeout_int * 0.55)))
-        if browser_attempts and primary_label != "browser"
+        min(timeout_int, max(1, int(timeout_int * primary_ratio)))
+        if fallback_possible
         else timeout_int
     )
     try:
@@ -712,7 +933,7 @@ async def _fetch_url(arguments: dict[str, Any], context: ToolExecutionContext) -
         result=primary_result,
         primary_backend_name=primary_label,
         runtime_metadata=runtime_metadata,
-        user_override=None,
+        browser_attempts=browser_attempts,
     ):
         if not primary_result.is_error and _result_semantic_quality(primary_result):
             primary_result.metadata = {
@@ -723,22 +944,31 @@ async def _fetch_url(arguments: dict[str, Any], context: ToolExecutionContext) -
                 "selected_mode": "primary",
             }
         if primary_result.is_error:
-            return _explain_skipped_fallback(
+            explained = _explain_skipped_fallback(
                 primary_label=primary_label,
                 primary_result=primary_result,
                 runtime_metadata=runtime_metadata,
-                user_override=None,
+                browser_in_chain=browser_in_chain,
             )
-        return build_fetch_tool_result(
-            url=url,
-            content=primary_result.output,
-            metadata=primary_result.metadata,
+            fallback_reasons[primary_label] = _fetch_failure_reason(primary_result)
+            skipped = (explained.metadata or {}).get("browser_fallback_skipped_reason")
+            if skipped == "not_browser_fixable":
+                fallback_reasons.setdefault("browser", "not_fixable")
+            elif skipped in {"fallback_disabled", "browser_disabled", "browser_unavailable"}:
+                fallback_reasons.setdefault("browser", "unavailable")
+            return _finish(explained, None, [primary_label])
+        return _finish(
+            build_fetch_tool_result(
+                url=url,
+                content=primary_result.output,
+                metadata=primary_result.metadata,
+            ),
+            primary_label,
+            [primary_label],
         )
 
     fallback_attempts: list[tuple[str, ToolResult]] = []
     modes_attempted: list[str] = []
-    if not browser_attempts:
-        return primary_result
 
     headed_skipped_reason: str | None = None
 
@@ -808,10 +1038,16 @@ async def _fetch_url(arguments: dict[str, Any], context: ToolExecutionContext) -
                 attempted=modes_attempted,
                 selected_backend=primary_label if selected is primary_result else "browser",
             )
-            return build_fetch_tool_result(
-                url=url,
-                content=selected.output,
-                metadata=selected.metadata,
+            if selected is not primary_result:
+                fallback_reasons[primary_label] = _fetch_failure_reason(primary_result)
+            return _finish(
+                build_fetch_tool_result(
+                    url=url,
+                    content=selected.output,
+                    metadata=selected.metadata,
+                ),
+                primary_label if selected is primary_result else "browser",
+                [primary_label, "browser"],
             )
         if block_signal:
             browser_result = _browser_block_failure(mode, browser_result, block_signal)
@@ -820,7 +1056,11 @@ async def _fetch_url(arguments: dict[str, Any], context: ToolExecutionContext) -
     if not any(mode == "headed" for mode in modes_attempted):
         headed_skipped_reason = _headed_fallback_skipped_reason(runtime_metadata)
 
-    if not primary_result.is_error and fallback_attempts:
+    # Behind a captcha gate, a blocked or empty primary page is that gate.
+    captcha_gated = _primary_is_gate(primary_result) and any(
+        _captcha_required(result) for _mode, result in fallback_attempts
+    )
+    if not primary_result.is_error and fallback_attempts and not captcha_gated:
         mode, fallback_result = fallback_attempts[-1]
         selected = _annotate_fallback_comparison(
             primary_result,
@@ -830,19 +1070,217 @@ async def _fetch_url(arguments: dict[str, Any], context: ToolExecutionContext) -
             attempted=modes_attempted,
             selected_backend=primary_label,
         )
-        return build_fetch_tool_result(
-            url=url,
-            content=selected.output,
-            metadata=selected.metadata,
+        fallback_reasons["browser"] = _fetch_failure_reason(fallback_result)
+        return _finish(
+            build_fetch_tool_result(
+                url=url,
+                content=selected.output,
+                metadata=selected.metadata,
+            ),
+            primary_label,
+            [primary_label, "browser"] if modes_attempted else [primary_label],
         )
 
-    return _combined_fallback_failure(
-        primary_label=primary_label,
-        primary_result=primary_result,
-        fallback_results=fallback_attempts,
-        modes_attempted=modes_attempted,
-        headed_skipped_reason=headed_skipped_reason,
+    fallback_reasons[primary_label] = _fetch_failure_reason(primary_result)
+    if fallback_attempts:
+        fallback_reasons["browser"] = _fetch_failure_reason(fallback_attempts[-1][1])
+    return _finish(
+        _combined_fallback_failure(
+            primary_label=primary_label,
+            primary_result=primary_result,
+            fallback_results=fallback_attempts,
+            modes_attempted=modes_attempted,
+            headed_skipped_reason=headed_skipped_reason,
+        ),
+        None,
+        [primary_label, "browser"] if modes_attempted else [primary_label],
     )
+
+
+async def _fetch_after_browser_failure(
+    browser_failure: ToolResult,
+    *,
+    controller: WebConcurrencyController,
+    runtime_metadata: dict[str, Any],
+    chain: list[str],
+    url: str,
+    output_format: str,
+    options: dict[str, Any] | None,
+    deadline: float,
+    requested: str | None,
+    reasons: dict[str, str],
+) -> ToolResult:
+    """Try each backend of ``chain`` in turn after a failed browser-first attempt.
+
+    The first one that returns the page answers. Every attempt, admission
+    included, ends by ``deadline`` (event-loop time); a backend left without
+    time is recorded as ``timeout``. When none answers, the last failure does.
+    """
+    loop = asyncio.get_running_loop()
+    attempted = ["browser"]
+    failure = browser_failure
+    for name in chain:
+        backend = fetch_backend_for(runtime_metadata, name)
+        if backend is None:
+            reasons[name] = "unavailable"
+            continue
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            reasons[name] = "timeout"
+            continue
+        attempted.append(name)
+        try:
+            result = await asyncio.wait_for(
+                _run_fetch_with_concurrency(
+                    controller=controller,
+                    backend=backend,
+                    backend_label=name,
+                    url=url,
+                    output_format=output_format,
+                    timeout=max(1, math.ceil(remaining)),
+                    admission_timeout=min(10.0, remaining),
+                    options=options,
+                ),
+                timeout=remaining,
+            )
+        except TimeoutError:
+            result = ToolResult(
+                output=f"Web fetch timed out after {remaining:.1f}s ({name}).",
+                is_error=True,
+                metadata={"failure_category": "timeout"},
+            )
+        if not result.is_error:
+            return _chain_result(
+                build_fetch_tool_result(url=url, content=result.output, metadata=result.metadata),
+                backend=name,
+                requested=requested,
+                attempted=attempted,
+                reasons=reasons,
+            )
+        reasons[name] = _fetch_failure_reason(result)
+        failure = result
+    return _chain_result(
+        failure, backend=None, requested=requested, attempted=attempted, reasons=reasons
+    )
+
+
+async def _fetch_in_own_session(
+    arguments: dict[str, Any],
+    context: ToolExecutionContext,
+    *,
+    url: str,
+    output_format: str,
+    deadline: float,
+    options: dict[str, Any],
+    chain: list[str],
+    requested: str | None,
+) -> tuple[ToolResult, bool] | None:
+    """Run a credentialed fetch or an anonymous Reddit thread in one browser session.
+
+    Returns the result and whether it is final, or ``None`` to leave the call
+    to the backend chain. A credentialed result is always final: it never
+    falls back to an anonymous backend. An anonymous Reddit thread goes to the
+    browser first only when the call names no other backend, the browser is
+    in the active chain and browser fallback is enabled; its failure lets the
+    rest of the chain run. The attempt, admission included, ends by
+    ``deadline`` (event-loop time).
+    """
+    runtime_metadata = context.runtime_metadata
+    credentialed = isinstance(arguments.get("login"), dict) or isinstance(
+        arguments.get("auth_state"), dict
+    )
+    browser_allowed = "browser" in chain and (
+        credentialed
+        or (
+            requested in {None, "browser"}
+            and runtime_metadata.get("web_fetch_fallback_browser", True) is not False
+        )
+    )
+    attempts = _browser_fallback_attempts(runtime_metadata) if browser_allowed else []
+    session_fetch = browser_session_fetch(
+        arguments,
+        url=url,
+        browser=attempts[0][1] if attempts else None,
+        owner=_browser_profile_owner(context, "web-fetch"),
+        solver=runtime_metadata.get(CAPTCHA_SOLVE_RPC_KEY),
+        human_timing=intensity_from_metadata(runtime_metadata),
+    )
+    if session_fetch is None:
+        return None
+    attempted = ["browser"]
+    if isinstance(session_fetch, ToolResult):
+        result = session_fetch
+        attempted = []
+    else:
+        loop = asyncio.get_running_loop()
+        budget = deadline - loop.time()
+        if not credentialed and any(name != "browser" for name in chain):
+            # Leave the rest of the chain time to answer when the browser fails.
+            budget *= _metadata_number(
+                runtime_metadata,
+                "web_fetch_primary_budget_ratio",
+                default=_FETCH_PRIMARY_BUDGET_RATIO,
+                minimum=0.1,
+                maximum=0.9,
+            )
+        budget = max(1.0, budget)
+        try:
+            # One deadline for admission and the fetch, as for the browser
+            # fallback; a cancelled open's teardown fits the tool's hard limit.
+            result = await asyncio.wait_for(
+                _run_fetch_with_concurrency(
+                    controller=_concurrency_controller(context),
+                    backend=session_fetch,
+                    backend_label="browser",
+                    url=url,
+                    output_format=output_format,
+                    timeout=max(1, math.ceil(budget)),
+                    admission_timeout=min(10.0, max(2.0, budget * 0.25)),
+                    options=options,
+                ),
+                timeout=budget,
+            )
+        except TimeoutError:
+            result = ToolResult(
+                output=f"Browser fetch timed out after {budget:.0f}s.",
+                is_error=True,
+                metadata={"browser_failure_category": "browser_timeout"},
+            )
+    reasons = {} if not result.is_error else {"browser": _fetch_failure_reason(result)}
+    if not result.is_error:
+        result = build_fetch_tool_result(url=url, content=result.output, metadata=result.metadata)
+    backend = None if result.is_error else "browser"
+    final = credentialed or not result.is_error
+    if final and attempted:
+        return (
+            _chain_result(
+                result, backend=backend, requested=requested, attempted=attempted, reasons=reasons
+            ),
+            final,
+        )
+    # A non-final failure goes on to the rest of the chain, which renders the
+    # outcome; a refusal before any attempt is not a backend outcome.
+    return (
+        _merge_result_metadata(
+            result,
+            _chain_metadata(
+                backend=backend, requested=requested, attempted=attempted, reasons=reasons
+            ),
+        ),
+        final,
+    )
+
+
+def _fetch_failure_reason(result: ToolResult) -> str:
+    """Classify why a fetch attempt did not answer, for ``fallback_reasons``."""
+    metadata = result.metadata or {}
+    if metadata.get("failure_category") == "timeout" or metadata.get(
+        "browser_failure_category"
+    ) in {"browser_timeout", "fetch_deadline_exhausted"}:
+        return "timeout"
+    # A non-error primary only loses to the browser when its extraction was
+    # empty or incomplete.
+    return "error" if result.is_error else "empty"
 
 
 def _browser_fallback_attempts(runtime_metadata: dict[str, Any]) -> list[tuple[str, Any]]:
@@ -974,14 +1412,172 @@ async def handle_web_search(arguments: dict[str, Any], context: ToolExecutionCon
         ),
     )
 
-    query_to_run = str(query).strip()
+    timeout = _bounded_timeout(
+        arguments.get("timeout"),
+        default=DEFAULT_WEB_TIMEOUT_SECONDS,
+        maximum=MAX_WEB_TIMEOUT_SECONDS,
+    )
+    requested = _requested_backend(arguments)
+    runtime_metadata = _runtime_metadata_with_browser(context)
+    controller = _concurrency_controller(context)
+    chain, fallback_reasons = backend_chain(runtime_metadata, "search", requested)
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    attempted: list[str] = []
+    failures: list[tuple[str, ToolResult]] = []
+    browser_budget = _metadata_number(
+        runtime_metadata,
+        "web_search_browser_budget_seconds",
+        default=_SEARCH_BROWSER_BUDGET_SECONDS,
+        minimum=1.0,
+        maximum=float(MAX_WEB_TIMEOUT_SECONDS),
+    )
+    for position, name in enumerate(chain):
+        backend = search_backend_for(runtime_metadata, name)
+        if backend is None:
+            fallback_reasons[name] = "unavailable"
+            continue
+        remaining = deadline - loop.time()
+        if name == "browser" and position < len(chain) - 1 and remaining > 0:
+            # A slow browser search must leave time for the backends after it,
+            # also when the call's timeout is shorter than the browser budget.
+            reserve = min(_SEARCH_FALLBACK_RESERVE_SECONDS, remaining / 2)
+            remaining = min(remaining - reserve, browser_budget)
+        if remaining <= 0:
+            fallback_reasons[name] = "timeout"
+            failures.append(
+                (
+                    name,
+                    ToolResult(
+                        output="skipped because the search deadline was exhausted.",
+                        is_error=True,
+                    ),
+                )
+            )
+            continue
+        attempted.append(name)
+        backend_options = dict(options)
+        if name == "browser":
+            backend_options["timeout"] = max(1, math.ceil(remaining))
+            backend_options["_browser_profile_owner"] = _browser_profile_owner(
+                context, "web-search"
+            )
+            backend_options[CAPTCHA_SOLVER_OPTION] = _captcha_solver(context)
+        try:
+            result = await asyncio.wait_for(
+                _search_with_backend(
+                    backend=backend,
+                    backend_label=name,
+                    controller=controller,
+                    query=str(query).strip(),
+                    num_results=num_results,
+                    options=backend_options,
+                ),
+                timeout=remaining,
+            )
+        except TimeoutError:
+            fallback_reasons[name] = "timeout"
+            failures.append(
+                (name, ToolResult(output=f"timed out after {remaining:.1f}s.", is_error=True))
+            )
+            continue
+        except Exception as exc:
+            # A provider bug or malformed response must not hide the next backend.
+            # Only the exception type is reported: its text can echo the query URL.
+            logger.warning(
+                "web: search backend %s raised %s; trying the next backend",
+                name,
+                type(exc).__name__,
+            )
+            fallback_reasons[name] = "error"
+            failures.append(
+                (
+                    name,
+                    ToolResult(
+                        output=f"failed unexpectedly ({type(exc).__name__}).",
+                        is_error=True,
+                        metadata={"exception_type": type(exc).__name__},
+                    ),
+                )
+            )
+            continue
+        if result.is_error:
+            fallback_reasons[name] = "error"
+            failures.append((name, result))
+            continue
+        if _is_empty_search_result(result):
+            fallback_reasons[name] = "empty"
+            failures.append((name, result))
+            continue
+        return _chain_result(
+            result,
+            backend=name,
+            requested=requested,
+            attempted=attempted,
+            reasons=fallback_reasons,
+        )
+
+    if len(failures) == 1 or (
+        failures and all(_is_empty_search_result(result) for _, result in failures)
+    ):
+        # A single attempt keeps its own diagnostics; when every backend ran
+        # and found nothing, that is an answer, not an error.
+        name, result = failures[-1]
+        return _chain_result(
+            result,
+            backend=None if result.is_error else name,
+            requested=requested,
+            attempted=attempted,
+            reasons=fallback_reasons,
+        )
+    if not failures:
+        return _no_runnable_backend("search", requested=requested, reasons=fallback_reasons)
+    return _combined_search_failure(
+        failures, requested=requested, attempted=attempted, reasons=fallback_reasons
+    )
+
+
+def _combined_search_failure(
+    failures: list[tuple[str, ToolResult]],
+    *,
+    requested: str | None,
+    attempted: list[str],
+    reasons: dict[str, str],
+) -> ToolResult:
+    """Build one diagnostic when no search backend returned results."""
+    lines = [
+        f"{_display_name(name)} search failed: {result.output.strip() or 'unknown error'}"
+        for name, result in failures
+    ]
+    lines.extend(
+        f"{_display_name(name)} search skipped: unavailable on this executor."
+        for name, reason in reasons.items()
+        if reason == "unavailable"
+    )
+    metadata = _chain_metadata(
+        backend=None, requested=requested, attempted=attempted, reasons=reasons
+    )
+    for name, result in failures:
+        metadata[f"{name}_error"] = (result.output or "")[:500]
+    return render_backend_provenance(
+        ToolResult(output="\n".join(lines), is_error=True, metadata=metadata)
+    )
+
+
+async def _search_with_backend(
+    *,
+    backend: Any,
+    backend_label: str,
+    controller: WebConcurrencyController,
+    query: str,
+    num_results: int,
+    options: dict[str, Any],
+) -> ToolResult:
+    """Run one search attempt, with Tavily query normalization and empty-result retry."""
+    query_to_run = query
     query_normalized = False
     retry_attempted = False
-
-    runtime_metadata = context.runtime_metadata
-    controller = _concurrency_controller(context)
-    backend = resolve_search_backend(runtime_metadata)
-    backend_label = _backend_label(backend)
     concurrency_label = "direct_search" if backend_label == "direct" else backend_label
     is_tavily_backend = isinstance(backend, TavilyBackend)
     if is_tavily_backend:

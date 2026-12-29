@@ -26,7 +26,15 @@ describe('conversation yolo visibility', () => {
     expect(conversationYoloEnabled({
       ...conversation,
       context: { ...conversation.context, platform_data: { maximum_outcome_override: 'approve' } }
-    }, { ...agent, capabilities: { ...agent.capabilities!, guardrails_backend: 'none' } })).toBe(false);
+    }, null)).toBe(true);
+  });
+
+  it('shows yolo for an agent without guardrails', () => {
+    const unguarded = { ...agent, capabilities: { ...agent.capabilities!, guardrails_backend: 'none' } };
+    expect(conversationYoloEnabled({
+      ...conversation,
+      context: { ...conversation.context, platform_data: { maximum_outcome_override: 'approve' } }
+    }, unguarded)).toBe(true);
   });
 
   it('reads a focused child session policy instead of the parent conversation override', () => {

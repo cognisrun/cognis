@@ -24,12 +24,12 @@ function inlineClasses(file, rows, findings) {
 /** Small ratchet over added production lines, not a debt snapshot. */
 export function lintDiff(diff) {
   const findings = [];
-  let file = '', line = 0, script = false, style = false;
+  let file = '', line = 0, script = false, style = false, buttonRule = false;
   let rows = [];
   for (const entry of diff.split('\n')) {
     if (entry.startsWith('+++ b/')) {
       inlineClasses(file, rows, findings); rows = [];
-      file = entry.slice(6); script = false; style = false; continue;
+      file = entry.slice(6); script = false; style = false; buttonRule = false; continue;
     }
     const hunk = /^@@ .* \+(\d+)(?:,\d+)? @@/.exec(entry);
     if (hunk) { line = Number(hunk[1]); continue; }
@@ -38,6 +38,8 @@ export function lintDiff(diff) {
     const text = entry.slice(1);
     rows.push({ text, added, line });
     const eligible = file.startsWith('ui/src/') && /\.(svelte|ts|js|css|html)$/.test(file) && !excluded.test(file);
+    const css = (style || file.endsWith('.css')) && !/^\s*(?:\/\*|\*)/.test(text);
+    if (css && /^[^{}]*(?:\bbutton\b|\.btn[\w-]*)[^{}]*\{/.test(text) && !/focus/.test(text)) buttonRule = true;
     if (eligible && added) {
       const report = (rule) => findings.push({ file, line, rule });
       if (/\btext-\[\d+(?:\.\d+)?px\]/.test(text)) report('Use the type scale, not text-[Npx]');
@@ -48,11 +50,15 @@ export function lintDiff(diff) {
       if (!file.startsWith('ui/src/lib/components/ui/')) {
         if (/<button(?:\s|>|$)/.test(text)) report('Use Button from components/ui');
       }
+      // Button owns every button's elevation; a rule that selects a button never adds its own shadow.
+      if (!file.startsWith('ui/src/lib/components/ui/') && !file.startsWith('ui/src/lib/theme/button-')
+        && buttonRule && /\bbox-shadow\s*:/.test(text)) report('Buttons get their elevation from Button and the --button-* tokens, not a local box-shadow');
       if (!style && !/^\s*(?:\/\/|\/\*|\*|<!--)/.test(text)) {
         const candidates = file.endsWith('.svelte') && !script ? [text] : [...text.matchAll(/(['"`])((?:\\.|(?!\1).)*)\1/g)].map((m) => m[2]);
         if (candidates.some((value) => bannedPhrases.test(value))) report('Replace defensive or implementation copy with a fact or action');
       }
     }
+    if (css && text.includes('}')) buttonRule = false;
     if (/<script\b/.test(text)) script = true;
     if (/<\/script>/.test(text)) script = false;
     if (/<style\b/.test(text)) style = true;

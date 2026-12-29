@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -16,12 +15,13 @@ from cognis.tools.executor.web.backends import (
     BrowserFetchBackend,
     available_fetch_backends,
     available_search_backends,
+    backend_chain,
     get_browser_fetch_backend,
     get_headed_browser_fetch_backend,
     get_preferred_browser_fetch_backend,
     resolve_fetch_backend,
-    resolve_search_backend,
 )
+from cognis.tools.executor.web.backends import browser as browser_backend_module
 from cognis.tools.executor.web.backends.browser import _classify_browser_extract_quality
 
 # ---------------------------------------------------------------------------
@@ -40,24 +40,20 @@ def test_resolve_fetch_picks_split_key_over_legacy() -> None:
     assert type(backend).__name__ == "DirectBackend"
 
 
-def test_resolve_search_picks_split_key_over_legacy() -> None:
+def test_search_chain_without_ordered_list_uses_split_key_then_direct() -> None:
     metadata = {
         "web_backend": "direct",
         "web_search_backend": "brave",
         "web_fetch_backend": "direct",
-        "web_secrets": {"brave_api_key": "k"},
     }
-    backend = resolve_search_backend(metadata)
-    assert type(backend).__name__ == "BraveBackend"
+    assert backend_chain(metadata, "search", None) == (["brave", "direct"], {})
 
 
-def test_resolve_search_falls_back_to_legacy_when_split_missing() -> None:
-    metadata = {
-        "web_backend": "tavily",
-        "web_secrets": {"tavily_api_key": "k"},
-    }
-    backend = resolve_search_backend(metadata)
-    assert type(backend).__name__ == "TavilyBackend"
+def test_search_chain_without_split_key_uses_legacy_backend() -> None:
+    assert backend_chain({"web_backend": "tavily"}, "search", None) == (
+        ["tavily", "direct"],
+        {},
+    )
 
 
 def test_resolve_fetch_brave_falls_back_to_direct() -> None:
@@ -536,11 +532,11 @@ async def test_browser_challenge_waits_for_real_content_before_http_rejection() 
     session = SimpleNamespace(page=page)
     backend = BrowserFetchBackend(_FakeManager())  # type: ignore[arg-type]
 
-    attempted, resolved = await backend._resolve_browser_challenge(  # noqa: SLF001
+    outcome = await backend._resolve_browser_challenge(  # noqa: SLF001
         session,
         requested_url=page.url,
     )
-    assert (attempted, resolved) == (True, True)
+    assert outcome is not None and outcome.passed
     assert page.goto_calls == 0
 
 
@@ -574,11 +570,11 @@ async def test_blank_initial_403_gets_bounded_challenge_transition_wait() -> Non
     page.session = session
     backend = BrowserFetchBackend(_FakeManager())  # type: ignore[arg-type]
 
-    attempted, resolved = await backend._resolve_browser_challenge(  # noqa: SLF001
+    outcome = await backend._resolve_browser_challenge(  # noqa: SLF001
         session,
         requested_url=page.url,
     )
-    assert (attempted, resolved) == (True, True)
+    assert outcome is not None and outcome.passed
 
 
 @pytest.mark.asyncio
@@ -961,6 +957,43 @@ def test_get_browser_fetch_backend_caches_per_manager() -> None:
     assert c is not a
 
 
+@pytest.mark.parametrize("headed", [False, True])
+@pytest.mark.asyncio
+async def test_browser_fetch_challenge_uses_configured_human_timing(
+    monkeypatch: pytest.MonkeyPatch, headed: bool
+) -> None:
+    seen: list[str | None] = []
+
+    async def _resolve(_session: Any, **kwargs: Any) -> None:
+        timing = kwargs["timing"]
+        seen.append(timing.intensity if timing is not None else None)
+
+    monkeypatch.setattr(browser_backend_module, "resolve_challenge", _resolve)
+    manager = BrowserManager(enabled=True, headed_allowed=True)
+    get_backend = get_headed_browser_fetch_backend if headed else get_browser_fetch_backend
+
+    class _ChallengePage:
+        url = "https://shop.example/"
+
+        async def evaluate(self, _script: str) -> dict[str, str]:
+            return {"title": "Just a moment...", "text": "Checking your browser."}
+
+    session = SimpleNamespace(page=_ChallengePage())
+    for intensity in ("high", "off"):
+        backend = get_backend({BROWSER_MANAGER_KEY: manager, "web_browser_human_timing": intensity})
+        assert backend is not None
+        await backend._resolve_browser_challenge(  # noqa: SLF001
+            session, requested_url=_ChallengePage.url
+        )
+    default_backend = get_backend({BROWSER_MANAGER_KEY: manager})
+    assert default_backend is not None
+    await default_backend._resolve_browser_challenge(  # noqa: SLF001
+        session, requested_url=_ChallengePage.url
+    )
+
+    assert seen == ["high", "off", "normal"]
+
+
 def test_preferred_browser_fetch_uses_headed_when_available() -> None:
     manager = BrowserManager(enabled=True, headed_allowed=True)
     metadata = {BROWSER_MANAGER_KEY: manager}
@@ -1130,7 +1163,7 @@ async def test_handle_web_fetch_auto_fallback_uses_browser_on_cloudflare(
 
     monkeypatch.setattr(
         handlers,
-        "resolve_fetch_backend",
+        "fetch_backend_for",
         lambda *args, **kwargs: _FakePrimary(),  # noqa: ARG005
     )
     monkeypatch.setattr(
@@ -1179,7 +1212,7 @@ async def test_handle_web_fetch_auto_fallback_uses_browser_on_blank_response(
             browser_calls.append(url)
             return ToolResult(output="rendered content")
 
-    monkeypatch.setattr(handlers, "resolve_fetch_backend", lambda *_args, **_kwargs: _FakePrimary())
+    monkeypatch.setattr(handlers, "fetch_backend_for", lambda *_args, **_kwargs: _FakePrimary())
     monkeypatch.setattr(
         handlers,
         "get_browser_fetch_backend",
@@ -1224,7 +1257,7 @@ async def test_handle_web_fetch_explicit_direct_still_allows_fallback(
 
     monkeypatch.setattr(
         handlers,
-        "resolve_fetch_backend",
+        "fetch_backend_for",
         lambda *args, **kwargs: _FakePrimary(),  # noqa: ARG005
     )
     monkeypatch.setattr(
@@ -1275,7 +1308,7 @@ async def test_handle_web_fetch_empty_verification_page_attempts_browser_fallbac
 
     monkeypatch.setattr(
         handlers,
-        "resolve_fetch_backend",
+        "fetch_backend_for",
         lambda *args, **kwargs: _FakePrimary(),  # noqa: ARG005
     )
     monkeypatch.setattr(
@@ -1290,9 +1323,8 @@ async def test_handle_web_fetch_empty_verification_page_attempts_browser_fallbac
             "web_fetch_fallback_browser": True,
         }
     )
-    result = await handlers.handle_web_fetch(
-        {"url": "https://www.reddit.com/r/quails/comments/t8r4dd/example/"}, ctx
-    )
+    # A subreddit page: thread pages go to the browser without a direct attempt.
+    result = await handlers.handle_web_fetch({"url": "https://www.reddit.com/r/quails/"}, ctx)
 
     assert not result.is_error
     assert browser_used is True
@@ -1320,7 +1352,7 @@ async def test_handle_web_fetch_reads_old_reddit_through_www_reddit(
 
     monkeypatch.setattr(
         handlers,
-        "resolve_fetch_backend",
+        "fetch_backend_for",
         lambda *args, **kwargs: _FakePrimary(),  # noqa: ARG005
     )
     monkeypatch.setattr(handlers, "get_browser_fetch_backend", lambda metadata: _FakeBrowser())
@@ -1369,7 +1401,7 @@ async def test_handle_web_fetch_preserves_partial_primary_when_browser_fallback_
 
     monkeypatch.setattr(
         handlers,
-        "resolve_fetch_backend",
+        "fetch_backend_for",
         lambda *args, **kwargs: _FakePrimary(),  # noqa: ARG005
     )
     monkeypatch.setattr(
@@ -1417,7 +1449,7 @@ async def test_handle_web_fetch_reserves_deadline_for_browser_after_primary_time
                 },
             )
 
-    monkeypatch.setattr(handlers, "resolve_fetch_backend", lambda *_args, **_kwargs: _SlowPrimary())
+    monkeypatch.setattr(handlers, "fetch_backend_for", lambda *_args, **_kwargs: _SlowPrimary())
     monkeypatch.setattr(
         handlers,
         "get_headed_browser_fetch_backend",
@@ -1461,7 +1493,7 @@ async def test_handle_web_fetch_disabled_fallback_returns_primary_error(
 
     monkeypatch.setattr(
         handlers,
-        "resolve_fetch_backend",
+        "fetch_backend_for",
         lambda *args, **kwargs: _FakePrimary(),  # noqa: ARG005
     )
     monkeypatch.setattr(
@@ -1506,7 +1538,7 @@ async def test_handle_web_fetch_no_fallback_for_4xx_user_error(
 
     monkeypatch.setattr(
         handlers,
-        "resolve_fetch_backend",
+        "fetch_backend_for",
         lambda *args, **kwargs: _FakePrimary(),  # noqa: ARG005
     )
     monkeypatch.setattr(
@@ -1542,7 +1574,7 @@ async def test_handle_web_fetch_retries_401_through_browser(
 
     monkeypatch.setattr(
         handlers,
-        "resolve_fetch_backend",
+        "fetch_backend_for",
         lambda *args, **kwargs: _FakePrimary(),  # noqa: ARG005
     )
     monkeypatch.setattr(
@@ -1587,7 +1619,7 @@ async def test_handle_web_fetch_retries_provider_error_page_through_browser(
 
     monkeypatch.setattr(
         handlers,
-        "resolve_fetch_backend",
+        "fetch_backend_for",
         lambda *args, **kwargs: _FakePrimary(),  # noqa: ARG005
     )
     monkeypatch.setattr(
@@ -1632,7 +1664,7 @@ async def test_handle_web_fetch_skips_browser_for_terminal_transport_failure(
 
     monkeypatch.setattr(
         handlers,
-        "resolve_fetch_backend",
+        "fetch_backend_for",
         lambda *args, **kwargs: _FakePrimary(),  # noqa: ARG005
     )
     monkeypatch.setattr(
@@ -1652,30 +1684,6 @@ async def test_handle_web_fetch_skips_browser_for_terminal_transport_failure(
     assert result.is_error
     assert "Could not resolve host" in result.output
     assert (result.metadata or {}).get("browser_fallback_recommended") is False
-
-
-@pytest.mark.asyncio
-async def test_fetch_ignores_stale_backend_override_and_uses_configured_policy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from cognis.tools.executor.web import handlers
-
-    metadata: dict[str, Any] = {"web_fetch_backend": "direct"}
-
-    class _FakeDirect:
-        async def fetch(self, *_args: object, **_kwargs: object) -> ToolResult:
-            return ToolResult(output="configured direct")
-
-    resolver = MagicMock(return_value=_FakeDirect())
-    monkeypatch.setattr(handlers, "resolve_fetch_backend", resolver)
-
-    ctx = _FakeContext(metadata)
-    result = await handlers.handle_web_fetch(
-        {"url": "https://example.com", "backend": "browser"}, ctx
-    )
-    assert not result.is_error
-    assert "configured direct" in result.output
-    resolver.assert_called_once_with(metadata)
 
 
 @pytest.mark.asyncio
@@ -1706,7 +1714,7 @@ async def test_handle_web_fetch_escalates_to_headed_when_enabled(
 
     monkeypatch.setattr(
         handlers,
-        "resolve_fetch_backend",
+        "fetch_backend_for",
         lambda *args, **kwargs: _FakePrimary(),  # noqa: ARG005
     )
     monkeypatch.setattr(
@@ -1762,7 +1770,7 @@ async def test_handle_web_fetch_combined_diagnostic_when_all_fallbacks_fail(
 
     monkeypatch.setattr(
         handlers,
-        "resolve_fetch_backend",
+        "fetch_backend_for",
         lambda *args, **kwargs: _FakePrimary(),  # noqa: ARG005
     )
     monkeypatch.setattr(
@@ -1796,6 +1804,55 @@ async def test_handle_web_fetch_combined_diagnostic_when_all_fallbacks_fail(
 
 
 @pytest.mark.asyncio
+async def test_handle_web_fetch_reports_host_failure_of_headed_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+
+    from cognis.tools.executor.web import handlers
+    from cognis.tools.executor.web.extraction_process import ExtractionProcessUnavailable
+
+    class _FakePrimary:
+        async def fetch(self, url: str, **_: Any) -> ToolResult:
+            return ToolResult(
+                output="Direct HTTP fetch was blocked by Cloudflare",
+                is_error=True,
+                metadata={"cloudflare_blocked": True, "direct_fetch_blocked": True},
+            )
+
+    class _FakeHeaded:
+        async def fetch(self, url: str, **_: Any) -> ToolResult:
+            return ExtractionProcessUnavailable(
+                OSError(errno.ENOSPC, "No space left on device")
+            ).tool_result()
+
+    monkeypatch.setattr(
+        handlers,
+        "fetch_backend_for",
+        lambda *args, **kwargs: _FakePrimary(),  # noqa: ARG005
+    )
+    monkeypatch.setattr(handlers, "get_browser_fetch_backend", lambda metadata: None)
+    monkeypatch.setattr(
+        handlers, "get_headed_browser_fetch_backend", lambda metadata: _FakeHeaded()
+    )
+
+    ctx = _FakeContext(
+        {
+            "web_fetch_backend": "direct",
+            "web_fetch_fallback_browser": True,
+            "web_browser_fetch_headed_fallback_enabled": True,
+        }
+    )
+    result = await handlers.handle_web_fetch({"url": "https://example.com"}, ctx)
+
+    assert result.is_error
+    assert "ENOSPC" in result.output
+    metadata = result.metadata or {}
+    assert metadata.get("failure_category") == "extraction_process_unavailable"
+    assert metadata.get("errno") == "ENOSPC"
+
+
+@pytest.mark.asyncio
 async def test_headed_fallback_unavailable_uses_headless(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1823,7 +1880,7 @@ async def test_headed_fallback_unavailable_uses_headless(
 
     monkeypatch.setattr(
         handlers,
-        "resolve_fetch_backend",
+        "fetch_backend_for",
         lambda *args, **kwargs: _FakePrimary(),  # noqa: ARG005
     )
     monkeypatch.setattr(
@@ -1886,7 +1943,7 @@ async def test_handle_web_fetch_treats_headed_empty_extraction_as_failure(
 
     monkeypatch.setattr(
         handlers,
-        "resolve_fetch_backend",
+        "fetch_backend_for",
         lambda *args, **kwargs: _FakePrimary(),  # noqa: ARG005
     )
     monkeypatch.setattr(
@@ -1915,6 +1972,124 @@ async def test_handle_web_fetch_treats_headed_empty_extraction_as_failure(
     metadata = result.metadata or {}
     assert metadata.get("browser_fallback_modes_attempted") == ["headed"]
     assert metadata.get("browser_fallback_success") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("shell_output", "shell_document"),
+    [
+        (
+            "Accept cookies",
+            {"extractor": "empty", "extraction_score": 0, "title": "Please verify you are human"},
+        ),
+        (
+            "Verify you are human by completing the action below.",
+            {
+                "extractor": "trafilatura_default",
+                "extraction_score": 12.0,
+                "title": "Please verify",
+                "semantic_quality": {"status": "blocked", "score": 5.0},
+            },
+        ),
+    ],
+)
+async def test_handle_web_fetch_reports_captcha_instead_of_the_direct_shell(
+    monkeypatch: pytest.MonkeyPatch,
+    shell_output: str,
+    shell_document: dict[str, Any],
+) -> None:
+    from cognis.tools.executor.web import handlers
+
+    class _FakePrimary:
+        async def fetch(self, url: str, **_: Any) -> ToolResult:
+            # A nominally successful direct fetch of the verification shell.
+            return ToolResult(
+                output=shell_output,
+                metadata={"extracted_document": dict(shell_document)},
+            )
+
+    class _FakeHeaded:
+        async def fetch(self, url: str, **_: Any) -> ToolResult:
+            return ToolResult(
+                output="The site requires a human-verification captcha (recaptcha).",
+                is_error=True,
+                metadata={
+                    "browser_block_signal": "captcha:recaptcha",
+                    "browser_failure_category": "captcha_required",
+                },
+            )
+
+    monkeypatch.setattr(handlers, "fetch_backend_for", lambda *a, **k: _FakePrimary())
+    monkeypatch.setattr(handlers, "get_browser_fetch_backend", lambda metadata: _FakeHeaded())
+    monkeypatch.setattr(
+        handlers, "get_headed_browser_fetch_backend", lambda metadata: _FakeHeaded()
+    )
+
+    ctx = _FakeContext(
+        {
+            "web_fetch_backend": "direct",
+            "web_fetch_fallback_browser": True,
+            "web_browser_fetch_headed_fallback_enabled": True,
+        }
+    )
+    result = await handlers.handle_web_fetch({"url": "https://example.com/gated"}, ctx)
+
+    assert result.is_error
+    assert "human-verification captcha (recaptcha)" in result.output
+    metadata = result.metadata or {}
+    assert metadata.get("browser_failure_category") == "captcha_required"
+    assert metadata.get("browser_block_signal") == "captcha:recaptcha"
+
+
+@pytest.mark.asyncio
+async def test_handle_web_fetch_keeps_partial_primary_content_behind_a_captcha(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cognis.tools.executor.web import handlers
+
+    class _FakePrimary:
+        async def fetch(self, url: str, **_: Any) -> ToolResult:
+            return ToolResult(
+                output="Opening hours: Monday to Friday, 9 to 17.",
+                metadata={
+                    "extracted_document": {
+                        "extractor": "trafilatura_default",
+                        "extraction_score": 40.0,
+                        "title": "Opening hours",
+                        "semantic_quality": {"status": "partial", "score": 30.0},
+                    }
+                },
+            )
+
+    class _FakeHeaded:
+        async def fetch(self, url: str, **_: Any) -> ToolResult:
+            return ToolResult(
+                output="The site requires a human-verification captcha (hcaptcha).",
+                is_error=True,
+                metadata={
+                    "browser_block_signal": "captcha:hcaptcha",
+                    "browser_failure_category": "captcha_required",
+                },
+            )
+
+    monkeypatch.setattr(handlers, "fetch_backend_for", lambda *a, **k: _FakePrimary())
+    monkeypatch.setattr(handlers, "get_browser_fetch_backend", lambda metadata: _FakeHeaded())
+    monkeypatch.setattr(
+        handlers, "get_headed_browser_fetch_backend", lambda metadata: _FakeHeaded()
+    )
+
+    ctx = _FakeContext(
+        {
+            "web_fetch_backend": "direct",
+            "web_fetch_fallback_browser": True,
+            "web_browser_fetch_headed_fallback_enabled": True,
+        }
+    )
+    result = await handlers.handle_web_fetch({"url": "https://example.com/hours"}, ctx)
+
+    assert not result.is_error
+    assert "Monday to Friday" in result.output
+    assert (result.metadata or {}).get("browser_fallback_attempted") is True
 
 
 @pytest.mark.asyncio
@@ -1975,7 +2150,7 @@ async def test_web_fetch_fallback_uses_manager_from_shared_runtime_metadata(
             browser_used = True
             return ToolResult(output="rendered from browser")
 
-    monkeypatch.setattr(handlers, "resolve_fetch_backend", lambda *a, **k: _FakePrimary())
+    monkeypatch.setattr(handlers, "fetch_backend_for", lambda *a, **k: _FakePrimary())
     monkeypatch.setattr(handlers, "get_browser_fetch_backend", lambda metadata: _FakeBrowser())
 
     manager = BrowserManager(enabled=True)

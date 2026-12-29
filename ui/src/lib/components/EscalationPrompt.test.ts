@@ -14,7 +14,7 @@ it('collapses without resolving or losing the note and preserves expiry and queu
   const onApprove = vi.fn();
   const onDeny = vi.fn();
   render(EscalationPrompt, { item, secondsRemaining: 42, queuedCount: 2, onApprove, onDeny });
-  const toggle = screen.getByRole('button', { name: 'Approval required · deploy_service' });
+  const toggle = screen.getByRole('button', { name: 'Approval required' });
   const note = screen.getByRole('textbox', { name: 'Note (optional)' });
   await fireEvent.input(note, { target: { value: 'Staging only' } });
   await fireEvent.click(toggle);
@@ -28,6 +28,18 @@ it('collapses without resolving or losing the note and preserves expiry and queu
   expect(screen.getByRole('textbox', { name: 'Note (optional)' })).toHaveValue('Staging only');
   await fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
   expect(onApprove).toHaveBeenCalledWith('Staging only');
+});
+
+it('keeps the summary and decision in view and the tool, session and command behind Details', () => {
+  const command = { ...item, session_id: 'session-example', arguments_display: { command: 'deploy --env staging --force' } };
+  render(EscalationPrompt, { item: command, secondsRemaining: 42, onApprove: vi.fn(), onDeny: vi.fn() });
+  expect(screen.getByText('Deploy to staging')).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Approve' })).toBeVisible();
+  const details = screen.getByTestId('tool-invocation-details');
+  expect(details).not.toHaveAttribute('open');
+  for (const internal of [/deploy --env staging/, /session-example/, /approval-staging/]) {
+    for (const node of screen.getAllByText(internal)) expect(details.contains(node)).toBe(true);
+  }
 });
 
 it('reopens and clears the note for a different approval but not a countdown refresh', async () => {

@@ -105,13 +105,12 @@ test('phone app header: the page row scrolls by its arrows and by a swipe, and s
   } finally { await context.close(); }
 });
 
-test('phone reader: the status bar samples the app colour from a fixed strip that paints nothing', async ({ browser, browserName }, info) => {
+test('phone reader: the status bar samples the app colour from a fixed strip that paints nothing, and the theme colour again once it closes', async ({ browser, browserName }, info) => {
   const context = await newContext(browser, browserName, 390);
   try {
     const page = await context.newPage();
-    await open(page, 'chat fullscreen', 'testar');
+    await open(page, 'chat card', 'testar');
     const view = page.getByTestId('rich-deliverable-full-view');
-    await expect(view.locator('.rich-app-band')).toBeVisible();
     const strip = page.locator('[data-status-bar-colour]');
     // WebKit colours the status bar of a Home Screen app from a fixed, full-width element more than 10px tall
     // at the top edge, by its background-color (LocalFrameView::fixedContainerEdges).
@@ -126,7 +125,14 @@ test('phone reader: the status bar samples the app colour from a fixed strip tha
       return { position: style.position, top: rect.top, height: rect.height, wide: rect.width >= innerWidth * 0.9,
         colour: hex(style.backgroundColor), meta: meta.toLowerCase(), topmost };
     });
-    await expect.poll(async () => (await state()).colour).toBe((await state()).meta);
+    const colours = async () => { const { colour, meta } = await state(); return { colour, meta }; };
+    const fullscreen = page.getByRole('button', { name: 'Open fullscreen' });
+    await expect(fullscreen).toBeVisible();
+    const theme = await colours();
+    expect(theme.colour, 'the strip carries the theme colour').toBe(theme.meta);
+    await fullscreen.click();
+    await expect(view.locator('.rich-app-band')).toBeVisible();
+    await expect.poll(async () => { const now = await state(); return now.colour === now.meta && now.colour !== theme.colour; }).toBe(true);
     const rest = await state();
     expect(rest).toMatchObject({ position: 'fixed', top: 0, wide: true, topmost: true });
     expect(rest.height).toBeGreaterThan(10);
@@ -145,7 +151,8 @@ test('phone reader: the status bar samples the app colour from a fixed strip tha
     await expect.poll(async () => { const now = await state(); return now.colour === now.meta; }).toBe(true);
     await page.keyboard.press('Escape');
     await expect(view).toBeHidden();
-    await expect(strip).toHaveCount(0);
+    // The strip stays for the whole session, or iOS would not sample the theme colour again.
+    await expect.poll(colours).toEqual(theme);
   } finally { await context.close(); }
 });
 

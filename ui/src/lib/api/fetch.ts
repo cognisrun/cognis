@@ -134,6 +134,20 @@ export function cancelResponseOnAbort(response: Response, signal?: AbortSignal |
   return () => signal?.removeEventListener('abort', cancel);
 }
 
+/**
+ * Sees every request before it is sent: answers a GET from data the app already holds, or returns
+ * null to send it. A write passes through it too, so held answers it may change are dropped first.
+ */
+export type GetAnswerer = (
+  url: string, method: string, signal: AbortSignal | null | undefined,
+) => Promise<Response | null> | null;
+let answerGet: GetAnswerer | null = null;
+
+/** Installed by the app (startup reads); embedded viewers never install one. */
+export function installGetAnswerer(answerer: GetAnswerer | null): void {
+  answerGet = answerer;
+}
+
 export async function fetchWithTimeout(
   input: RequestInfo | URL,
   init: RequestInit = {},
@@ -141,6 +155,15 @@ export async function fetchWithTimeout(
 ): Promise<Response> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? DEFAULT_API_REQUEST_TIMEOUT_MS;
+  // Only requests bound for the network itself; a caller's own transport (tests, proxies) keeps it.
+  if (answerGet && fetchImpl === globalThis.fetch) {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const method = (init.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    const answer = answerGet(url, method, init.signal);
+    const response = answer && await answer;
+    init.signal?.throwIfAborted();
+    if (response) return response;
+  }
 
   // Explicit opt-out for long-running uploads, downloads, audio synthesis, and
   // other calls that must not be aborted by the default API deadline.

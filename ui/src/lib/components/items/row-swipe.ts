@@ -1,7 +1,10 @@
 /**
  * The touch gesture layer of an actionable row: swipe right and swipe left commit an action, a long
- * press opens the row's menu. Used by `ItemRow` and by the dashboard's rows, so every list answers the
- * same gestures. Presentation stays with the owner: the action reports the drag offset and the owner
+ * press opens the row's menu. On a row that can be dragged the long press also lifts it: moving the
+ * finger on from there drags it (`onDragStart`, whose owner closes the menu). A swipe may start on
+ * one of the row's buttons (the trailing ⋯ and × fill its right edge); it then never taps the button,
+ * and a press on a button never opens the menu. Used by `ItemRow` and by the dashboard's rows, so every
+ * list answers the same gestures. Presentation stays with the owner: the action reports the drag offset and the owner
  * draws what lies under the row and runs the action.
  *
  * Touch pointers only. `touch-action: pan-y` on the row hands vertical drags to the page scroll (the
@@ -22,10 +25,16 @@ export interface RowSwipeParams {
   /** The row springs back: the owner may animate the return. */
   onSettle(): void;
   onCommit(direction: SwipeDirection, anchor: HTMLElement): void;
-  /** Long press, or a far swipe with reduced motion. */
+  /** Long press (unless `onPress` takes it), or a far swipe with reduced motion. */
   onMenu(anchor: HTMLElement): void;
+  /** Long press, when it does something else than open the menu (a list that selects rows). */
+  onPress?(anchor: HTMLElement): void;
   /** The long press began: lift the row. */
   onLift(): void;
+  /** The row can be dragged now; read at the long press. */
+  canDrag?(): boolean;
+  /** The lifted row moved: the owner drags it from here on with this pointer. */
+  onDragStart?(event: PointerEvent): void;
 }
 
 /**
@@ -48,25 +57,32 @@ export function rowSwipe(node: HTMLElement, initial: RowSwipeParams) {
   let axis: 'x' | 'y' | null = null;
   let pressTimer: ReturnType<typeof setTimeout> | undefined;
   let pressed = false;
+  // Lifted by a long press on a draggable row: moving on drags it.
+  let held = false;
   let moved = 0;
   const threshold = () => Math.min(120, (node.offsetWidth || 360) * 0.3);
 
   function pointerdown(event: PointerEvent) {
     if (event.pointerType === 'mouse') return;
     // A second finger is a pinch or scroll, never a swipe.
-    if (start) { cancel(); return; }
+    if (start) { cancel(event); return; }
     if (event.clientX < EDGE || event.clientX > window.innerWidth - EDGE) return;
-    if ((event.target as Element).closest('a, input, textarea, [data-item-control]')) return;
+    const target = event.target as Element;
+    if (target.closest('a, input, textarea, select')) return;
+    // The grip and other non-button controls keep their own handling.
+    const onButton = !!target.closest('button, [role="button"]');
+    if (!onButton && target.closest('[data-item-control]')) return;
     start = { x: event.clientX, y: event.clientY, id: event.pointerId };
     axis = null;
     pressed = false;
-    pressTimer = setTimeout(() => {
+    if (!onButton) pressTimer = setTimeout(() => {
       if (!start || axis) return;
       pressed = true;
       params.onLift();
       navigator.vibrate?.(10);
-      params.onMenu(node);
-      start = null;
+      held = !!params.canDrag?.() && !!params.onDragStart;
+      (params.onPress ?? params.onMenu)(node);
+      if (!held) start = null;
     }, LONG_PRESS);
   }
 
@@ -74,6 +90,14 @@ export function rowSwipe(node: HTMLElement, initial: RowSwipeParams) {
     if (!start || event.pointerId !== start.id) return;
     const dx = event.clientX - start.x;
     const dy = event.clientY - start.y;
+    if (held) {
+      if (Math.abs(dx) < SLOP && Math.abs(dy) < SLOP) return;
+      held = false;
+      pressed = false;
+      start = null;
+      params.onDragStart?.(event);
+      return;
+    }
     if (!axis) {
       if (Math.abs(dx) < SLOP && Math.abs(dy) < SLOP) return;
       clearTimeout(pressTimer);
@@ -87,9 +111,15 @@ export function rowSwipe(node: HTMLElement, initial: RowSwipeParams) {
     params.onOffset(moved);
   }
 
-  /** The click a browser may still send when the finger lifts after a long press would land on what the press opened. */
-  function swallowClick() {
-    const stop = (event: Event) => { event.preventDefault(); event.stopPropagation(); done(); };
+  /**
+   * The click a browser may still send where the finger lifts (after a long press it would land on what
+   * the press opened). Only a click at that point: a tap on another row right after stays a tap.
+   */
+  function swallowClick(at: { clientX: number; clientY: number }) {
+    const stop = (event: MouseEvent) => {
+      if (Math.hypot(event.clientX - at.clientX, event.clientY - at.clientY) > EDGE) return;
+      event.preventDefault(); event.stopPropagation(); done();
+    };
     const done = () => { window.removeEventListener('click', stop, true); clearTimeout(timer); };
     window.addEventListener('click', stop, true);
     const timer = setTimeout(done, 400);
@@ -98,8 +128,12 @@ export function rowSwipe(node: HTMLElement, initial: RowSwipeParams) {
   function pointerup(event: PointerEvent) {
     if (start && event.pointerId !== start.id) return;
     clearTimeout(pressTimer);
-    if (pressed) { pressed = false; swallowClick(); }
+    // Let go without moving: the long press was for the menu it opened.
+    if (held) { held = false; start = null; }
+    if (pressed) { pressed = false; swallowClick(event); }
     if (!start || axis !== 'x') { start = null; return; }
+    // A swipe that started on a button must not also press it.
+    swallowClick(event);
     const dx = event.clientX - start.x;
     start = null;
     const far = Math.abs(dx) >= threshold();
@@ -110,9 +144,10 @@ export function rowSwipe(node: HTMLElement, initial: RowSwipeParams) {
     else if (dx < 0 && params.canLeft()) params.onCommit('left', node);
   }
 
-  function cancel() {
+  function cancel(event: PointerEvent) {
     clearTimeout(pressTimer);
-    if (pressed) { pressed = false; swallowClick(); }
+    held = false;
+    if (pressed) { pressed = false; swallowClick(event); }
     start = null;
     axis = null;
     if (moved) settle();
@@ -124,10 +159,14 @@ export function rowSwipe(node: HTMLElement, initial: RowSwipeParams) {
     params.onOffset(0);
   }
 
+  // A lifted row keeps the finger: the page does not start scrolling under it.
+  function touchmove(event: TouchEvent) { if (held && event.cancelable) event.preventDefault(); }
+
   node.addEventListener('pointerdown', pointerdown);
   node.addEventListener('pointermove', pointermove);
   node.addEventListener('pointerup', pointerup);
   node.addEventListener('pointercancel', cancel);
+  node.addEventListener('touchmove', touchmove, { passive: false });
   return {
     update(next: RowSwipeParams) { params = next; },
     destroy() {
@@ -136,6 +175,7 @@ export function rowSwipe(node: HTMLElement, initial: RowSwipeParams) {
       node.removeEventListener('pointermove', pointermove);
       node.removeEventListener('pointerup', pointerup);
       node.removeEventListener('pointercancel', cancel);
+      node.removeEventListener('touchmove', touchmove);
     },
   };
 }

@@ -118,6 +118,11 @@ TASK_TOOL_NAMES = {
 # Owner-scoped status reads that every orchestration mode admits, so task steps,
 # workflow programs and schedule prechecks can check task health unattended.
 TASK_STATUS_READ_TOOL_NAMES = frozenset({"list_tasks", "list_work_items", "get_task"})
+# Controller tools a workflow step calls on other work. Never in a model's schema;
+# definitions in tools/builtin/workflow.py. Authority is checked per call.
+WORK_CONTROL_TOOL_NAMES = frozenset({"work_resume", "work_start"})
+# Orchestration tools a deterministic tool_call step or a precheck may call directly.
+WORKFLOW_STEP_ORCHESTRATION_TOOL_NAMES = TASK_STATUS_READ_TOOL_NAMES | WORK_CONTROL_TOOL_NAMES
 WORKFLOW_TOOL_NAMES = {
     "list_workflows",
     "get_workflow",
@@ -150,6 +155,7 @@ ORCHESTRATION_TOOL_NAMES = (
     | TASK_TOOL_NAMES
     | WORKFLOW_TOOL_NAMES
     | COMPOSITION_TOOL_NAMES
+    | WORK_CONTROL_TOOL_NAMES
 )
 
 # ---------------------------------------------------------------------------
@@ -684,6 +690,16 @@ LIST_WORK_ITEMS_TOOL = ToolDefinition(
                 "description": "Only items in this state.",
             },
             "agent_id": {"type": "string", "description": "Only items run by this agent."},
+            "external_keys": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 512},
+                "maxItems": 100,
+                "description": "Only items about any of these external keys.",
+            },
+            "include_history": {
+                "type": "boolean",
+                "description": "Also list failures that are no longer recent (run history).",
+            },
             "cursor": {
                 "type": "string",
                 "description": "next_cursor from a previous call, to read the next page.",
@@ -1251,6 +1267,10 @@ AGENT_CONVERSATION_CREATE_CHANNEL_TOOL = ToolDefinition(
         "Create a sender-owned managed channel conversation for one opaque observed target, "
         "including Cognis app users. Native recipients see the exchange in normal app chat, "
         "without access to the sender's execution session. Prefer this when feedback is useful. "
+        "Each Cognis app channel is its own topic chat for the recipient, so several may run "
+        "toward the same person at once, from any controller, and replies reach only their own "
+        "conversation. An external target (Signal, Matrix, ...) allows one active managed "
+        "conversation per route; a second create returns managed_channel_route_active. "
         "The objective, target identity, expiry, and tool allowlist are immutable. "
         "expires_at must be in the future and no more than 30 days away. "
         "Grant tools with allowed_tools, step_profile_id, or both (their union); only tools "

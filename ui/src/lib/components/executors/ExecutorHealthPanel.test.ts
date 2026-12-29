@@ -36,6 +36,7 @@ function snapshot(overrides: Partial<ExecutorResourceSnapshot> = {}): ExecutorRe
       total_bytes: 1024 * 1024 ** 3,
       free_bytes: 640 * 1024 ** 3
     },
+    shared_memory: null,
     ollama: {
       status: 'reachable',
       version: '0.9.1',
@@ -117,6 +118,21 @@ describe('ExecutorHealthPanel', () => {
     expect(screen.getAllByText('Not reported').length).toBeGreaterThan(0);
     expect(screen.getByText('Status unknown')).toBeTruthy();
     expect(screen.queryByRole('progressbar', { name: 'CPU now' })).toBeNull();
+  });
+
+  it('shows how full shared memory is when the executor reports it', () => {
+    render(ExecutorHealthPanel, {
+      executor: executor({
+        resource_snapshot: snapshot({
+          shared_memory: { total_bytes: 8 * 1024 ** 3, free_bytes: 0 }
+        })
+      })
+    });
+
+    expect(screen.getByRole('progressbar', { name: 'Shared memory used' })).toHaveAttribute(
+      'aria-valuenow',
+      '100'
+    );
   });
 
   it('renders a useful empty state for older executors', () => {

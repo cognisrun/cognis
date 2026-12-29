@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ExternalLinkMark from '$lib/components/ExternalLinkMark.svelte';
   import { renderInlineMarkdown, renderInlineMarkdownNoLinks, stripMarkdown } from '$lib/markdown';
   import { blockText, blockTitle, type RichBlock } from '$lib/rich-deliverable';
   import { tableRangeGrid, valueText } from '../block-helpers';
@@ -121,7 +122,7 @@
                     {#each rowSourceList as source, sourceIndex}
                       <li>
                         {#if source.url}
-                          <a href={source.url} target="_blank" rel="noreferrer">[{sourceLabel(source, sourceIndex)}] {@html renderInlineMarkdownNoLinks(source.title)}</a>
+                          <a href={source.url} target="_blank" rel="noreferrer">[{sourceLabel(source, sourceIndex)}] {@html renderInlineMarkdownNoLinks(source.title)}<ExternalLinkMark href={source.url} /></a>
                         {:else}
                           <span>[{sourceLabel(source, sourceIndex)}] {@html renderInlineMarkdown(source.title)}</span>
                         {/if}

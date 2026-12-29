@@ -1516,10 +1516,12 @@ async def test_deliver_failed_task_channel_fallback_identifies_task(tmp_path: ob
     async with session_factory() as session:
         row = await get_channel_delivery_outbox(session, delivery_id)
         assert row is not None
-        assert "Task failed: Build and rollout restart Cognis" in row.fallback_text
-        assert "Failed to resolve step runtime." in row.fallback_text
-        assert "partial" in row.fallback_text
-        assert "/tasks/task-failed-1" not in row.fallback_text
+        # The plain notice for an agent that could not get to the failure names
+        # the task and never repeats the raw error.
+        assert row.fallback_text == (
+            "\"Build and rollout restart Cognis\" didn't finish, and I couldn't look into "
+            "it yet. Open the conversation for details."
+        )
 
     await engine.dispose()
 

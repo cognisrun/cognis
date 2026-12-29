@@ -179,7 +179,7 @@ for (const width of [390, 900]) test.describe(`real bottom app chrome at ${width
   test.use({ viewport: { width, height: 844 }, hasTouch: true });
   test('app chrome leaves normal Resume draft and Save touch targets reachable', async ({ page }) => {
     const { saved, sourceText } = await fixture(page, 'text', true, true);
-    const nav = page.getByRole('navigation', { name: 'Primary', exact: true });
+    const nav = page.getByRole('navigation', { name: 'Dock', exact: true });
     await expect(nav).toBeVisible();
     await page.locator('main').evaluate(element => { element.scrollTop = element.scrollHeight; });
     const start = sourceText.lastIndexOf('Native');

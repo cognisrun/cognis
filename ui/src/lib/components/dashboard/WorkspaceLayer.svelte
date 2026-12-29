@@ -3,6 +3,7 @@
   // The document measure is set in Archivo; declaring the face lets the probe measure with it.
   import '$lib/components/rich/rich-fonts.css';
   import { registerFindWorkspace } from '$lib/find';
+  import { conversationHoldsUnsentWork } from '$lib/chat-v2/unsent-work';
   import { portal } from '$lib/actions/portal';
   import AgentQuickChatModal from './AgentQuickChatModal.svelte';
   import DeferredPrivateView from '$lib/components/ui/DeferredPrivateView.svelte';
@@ -10,11 +11,12 @@
   import DashboardEntityModal from './DashboardEntityModal.svelte';
   import DashboardDocument from './DashboardDocument.svelte';
   import WorkspaceDock from './WorkspaceDock.svelte';
-  import WorkspaceSwitcherPill from './WorkspaceSwitcherPill.svelte';
   import WorkspaceWindow from './WorkspaceWindow.svelte';
   import WorkspaceVeil from './WorkspaceVeil.svelte';
+  import WindowSwitcher from './WindowSwitcher.svelte';
   import {
     workspaceDeviceClass,
+    visibleWindowLimit,
     workspaceSafeRectFromContent,
     workspaceSafeRectAboveDock,
     dispatchWorkspaceEscape,
@@ -34,7 +36,6 @@
     conversations = [],
     onConversationInitialLoaded,
     onAgentConversationResolved,
-    onCapacityCapped,
     onAttentionSettled,
     onAttentionUnavailable,
     onTaskMutationSettled,
@@ -45,15 +46,12 @@
     dockLauncher = null,
     dockProject = null,
     dockTasks = [],
-    onPhoneOpen = null,
-    onPhoneEmptied = null,
   } = $props<{
     manager: WorkspaceManager;
     agents?: Agent[];
     conversations?: Conversation[];
     onConversationInitialLoaded?: (conversationId: string) => void | Promise<void>;
     onAgentConversationResolved?: (key: string, conversationId: string) => void;
-    onCapacityCapped?: (limit: number) => void;
     onAttentionSettled?: (action: AttentionActionDetail) => void | Promise<void>;
     onAttentionUnavailable?: (actionId: string) => void | Promise<void>;
     onTaskMutationSettled?: (taskId: string, changed: boolean) => void | Promise<void>;
@@ -65,18 +63,17 @@
     dockLauncher?: DockLauncher | null;
     /** A project dashboard's project, which the dock shows first. */
     dockProject?: DockProjectChip | null;
-    /** On a phone, where windows do not show, the switcher pill opens a window's entity this way. */
-    onPhoneOpen?: ((window: WorkspaceWindowState) => void) | null;
-    /** The last window was closed from the phone's switcher with the keyboard: the page takes focus back. */
-    onPhoneEmptied?: (() => void) | null;
     dockTasks?: TaskBoardItem[];
   }>();
 
-  // A conversation window left minimized unmounts its body, so it costs no
-  // rendering; the view reloads from resident stores and its persisted draft.
-  // The mounted view vetoes parking while it still holds unsaved state.
+  // On a tablet, a conversation or document window left minimized unmounts its
+  // body, so it costs no memory where the system discards pages that hold much;
+  // a chat reloads from resident stores and its persisted draft, a document from
+  // the server. The mounted view vetoes parking while it still holds unsaved
+  // state. A desktop parks only windows that start minimized; once opened, a
+  // body stays mounted, so restoring it never reloads it.
   function parkable(windowState: WorkspaceWindowState): boolean {
-    return windowState.kind === 'conversation';
+    return windowState.kind === 'conversation' || windowState.kind === 'artifact' || windowState.kind === 'deliverable';
   }
 
   let measuredDevice = $state<'desktop' | 'tablet' | 'phone'>('desktop');
@@ -85,9 +82,6 @@
     toggleInspector?: (open?: boolean) => Promise<void> | undefined;
     canPark?: () => boolean;
     sidebarWidth?: () => number | null;
-  };
-  type WorkspaceWindowRef = {
-    focusInspectorToggle(): void;
   };
 
   let entityRefs = $state<Record<string, WorkspaceEntityRef | undefined>>({});
@@ -100,8 +94,8 @@
     const key = device === 'phone' ? null : manager.focusedTopVisibleKey();
     return key ? findRoots.get(key) ?? null : null;
   }));
-  let windowRefs = $state<Record<string, WorkspaceWindowRef | undefined>>({});
   let inspectorStates = $state<Record<string, boolean | undefined>>({});
+  let dock = $state<ReturnType<typeof WorkspaceDock>>();
   let dockLeft = $state(12);
   let dockTop = $state<number | null>(null);
   let snapPreview = $state<'left' | 'right' | 'maximize' | null>(null);
@@ -109,10 +103,19 @@
   const visibleWindows = $derived(
     $manager.filter((window: WorkspaceWindowState) => !window.minimized),
   );
+  // A phone has no windows, so nothing mounts there, also not a window restored from the saved workspace: a document's reader
+  // takes the whole screen on a phone. A document window already mounted on a larger screen stays mounted (hidden) while the
+  // screen is narrow, so its unsaved edits survive the way back.
+  let mountedOnLargerScreen = $state<ReadonlySet<string>>(new Set());
+  $effect(() => {
+    if (device !== 'phone') mountedOnLargerScreen = new Set($manager.map((window: WorkspaceWindowState) => window.key));
+  });
+  const mountedWindows = $derived(device === 'phone'
+    ? $manager.filter((window: WorkspaceWindowState) => (window.kind === 'artifact' || window.kind === 'deliverable') && mountedOnLargerScreen.has(window.key))
+    : $manager);
 
   function closeWindow(key: string): void {
     entityRefs[key] = undefined;
-    windowRefs[key] = undefined;
     inspectorStates[key] = undefined;
     manager.close(key);
   }
@@ -121,9 +124,8 @@
     const key = manager.focusedTopVisibleKey();
     if (!key || inspectorStates[key] !== true) return false;
     const entity = entityRefs[key];
-    if (!entity?.handleEscape()) return false;
-    queueMicrotask(() => windowRefs[key]?.focusInspectorToggle());
-    return true;
+    // The chat returns focus to its own inspector toggle in the title bar.
+    return entity?.handleEscape() ?? false;
   }
 
   // A document window's panel is its sidebar. The window state holds it, so it follows the window through
@@ -148,7 +150,7 @@
     }
   });
 
-  function setInspectorOpen(key: string, open: boolean, restoreFocus = false): void {
+  function setInspectorOpen(key: string, open: boolean): void {
     const document = $manager.find((entry: WorkspaceWindowState) => entry.key === key && isDocumentWindow(entry));
     if (document) {
       // The window follows the panels the document shows (documentPanels).
@@ -159,7 +161,6 @@
     // inspector overlays the chat and the window keeps its size.
     manager.setSidebar(key, inspectorWidth(key), open);
     inspectorStates[key] = open;
-    if (restoreFocus && !open) queueMicrotask(() => windowRefs[key]?.focusInspectorToggle());
   }
 
   const DEFAULT_INSPECTOR_WIDTH = 352;
@@ -243,25 +244,10 @@
     return () => observer.disconnect();
   });
 
-  function toggleInspector(key: string): void {
-    const open = !inspectorOpen(key);
-    setInspectorOpen(key, open);
-    void entityRefs[key]?.toggleInspector?.(open);
-  }
-
-  function inspectorConversationId(windowState: WorkspaceWindowState): string | null {
-    if (windowState.kind === 'conversation') return windowState.entityId;
-    return windowState.resolvedConversationId ?? null;
-  }
-
-  function inspectorControlId(windowState: WorkspaceWindowState): string | undefined {
-    const conversationId = inspectorConversationId(windowState);
-    return conversationId ? `dashboard-conversation-inspector-${conversationId}` : undefined;
-  }
-
+  // A chat window's inspector toggle is the chat's own, in the title bar's chat controls.
   function inspectorToggleHandler(windowState: WorkspaceWindowState): (() => void) | undefined {
-    return isDocumentWindow(windowState) || inspectorConversationId(windowState)
-      ? () => toggleInspector(windowState.key)
+    return isDocumentWindow(windowState)
+      ? () => setInspectorOpen(windowState.key, !inspectorOpen(windowState.key))
       : undefined;
   }
 
@@ -269,6 +255,8 @@
     if (event.defaultPrevented) return;
     if (event.key !== 'Escape') return;
     if ($blockingOverlayActive || document.querySelector('[data-blocking-overlay]')) return;
+    // An open header "…" menu takes this Escape itself; it must not close the window it belongs to.
+    if (event.target instanceof Element && event.target.closest('[data-header-menu]')) return;
     if (closeFocusedConversationInspector()) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -292,17 +280,26 @@
     for (const key of Object.keys(entityRefs)) {
       if (!mountedKeys.has(key)) entityRefs[key] = undefined;
     }
-    for (const key of Object.keys(windowRefs)) {
-      if (!mountedKeys.has(key)) windowRefs[key] = undefined;
-    }
     for (const key of Object.keys(inspectorStates)) {
       if (!mountedKeys.has(key)) inspectorStates[key] = undefined;
     }
   });
 
+  /**
+   * Where the page area is laid out. An edge swipe back moves it with the finger (a transform), which is no new layout: measured
+   * while the swipe takes the page off screen (a tablet), it would leave the windows no room at all.
+   */
+  function contentBounds(appContent: HTMLElement): { top: number; right: number; bottom: number; left: number } {
+    const bounds = appContent.getBoundingClientRect();
+    const transform = getComputedStyle(appContent).transform;
+    if (!transform || transform === 'none') return bounds;
+    const { m41: dx, m42: dy } = new DOMMatrixReadOnly(transform);
+    return { top: bounds.top - dy, right: bounds.right - dx, bottom: bounds.bottom - dy, left: bounds.left - dx };
+  }
+
   function safeRect(): WorkspaceSafeRect {
     const appContent = document.querySelector<HTMLElement>('[data-app-content="true"]');
-    const bounds = appContent?.getBoundingClientRect();
+    const bounds = appContent ? contentBounds(appContent) : undefined;
     const contentStyle = appContent ? getComputedStyle(appContent) : null;
     const rootStyle = getComputedStyle(document.documentElement);
     const number = (value: string | null | undefined): number => Number.parseFloat(value ?? '') || 0;
@@ -326,28 +323,42 @@
    * dock. Written only when it changes: the root style is observed, so an unchanged write would loop.
    */
   function publishDockClearance(appContent: HTMLElement | null): void {
-    // The phone's switcher pill stands where the dock stands elsewhere.
-    const dock = document.querySelector<HTMLElement>('[data-testid="workspace-dock"], [data-testid="workspace-switcher-pill"]');
+    const dock = document.querySelector<HTMLElement>('[data-testid="workspace-dock"]');
     const pageBottom = appContent?.getBoundingClientRect().bottom ?? window.innerHeight;
     const value = dock ? `${Math.max(0, Math.ceil(pageBottom - dock.getBoundingClientRect().top)) + 8}px` : '0px';
     const root = document.documentElement;
     if (root.style.getPropertyValue('--workspace-dock-clearance') !== value) root.style.setProperty('--workspace-dock-clearance', value);
   }
 
+  // Windows shown at once are bounded by the screen. Opening or restoring one beyond that minimizes the least recently
+  // used shown window; one that holds a draft or a queued send stays, so nothing is stranded.
+  let viewportWidth = $state(0);
+  $effect(() => {
+    void $manager;
+    if (device === 'phone' || !viewportWidth) return;
+    void manager.limitVisible(visibleWindowLimit(viewportWidth), async (windowState: WorkspaceWindowState) => {
+      const conversationId = windowState.kind === 'conversation' ? windowState.entityId : windowState.resolvedConversationId;
+      return conversationId ? conversationHoldsUnsentWork(conversationId) : false;
+    });
+  });
+
   function syncViewport(): void {
+    viewportWidth = window.innerWidth;
     measuredDevice = workspaceDeviceClass(
       window.innerWidth,
       window.matchMedia?.('(any-pointer: coarse)').matches ?? false,
     );
     manager.setDevice(measuredDevice);
+    publishDockClearance(document.querySelector<HTMLElement>('[data-app-content="true"]'));
+    // A phone lays out no windows. Its page area is narrower than a window can be: laying the saved windows out in it
+    // rewrote the layouts the larger screens share, and the windows and the retained chats never agreed on a size again
+    // (the page hung).
+    if (measuredDevice === 'phone') return;
     const baseSafe = safeRect();
     const renderedDockTop = document.querySelector<HTMLElement>('[data-testid="workspace-dock"]')
       ?.getBoundingClientRect().top ?? dockTop;
-    const safe = measuredDevice === 'phone'
-      ? baseSafe
-      : workspaceSafeRectAboveDock(baseSafe, renderedDockTop);
+    const safe = workspaceSafeRectAboveDock(baseSafe, renderedDockTop);
     currentSafeRect = safe;
-    publishDockClearance(document.querySelector<HTMLElement>('[data-app-content="true"]'));
     dockLeft = baseSafe.x;
     manager.setSafeRect(safe);
   }
@@ -425,25 +436,26 @@
         style={`left:${previewRect.x}px;top:${previewRect.y}px;width:${previewRect.width}px;height:${previewRect.height}px;z-index:79`}
       ></div>
     {/if}
-    {#each $manager.filter((window: WorkspaceWindowState) => device !== 'phone' || window.kind === 'artifact' || window.kind === 'deliverable') as workspaceWindow (workspaceWindow.key)}
+    <!-- One stacking context for all windows: their z-index grows with their number, and must never pass the dock's. -->
+    <div class="isolate" data-testid="workspace-windows">
+    {#each mountedWindows as workspaceWindow (workspaceWindow.key)}
       <WorkspaceWindow
-        bind:this={windowRefs[workspaceWindow.key]}
         window={workspaceWindow}
         {manager}
-        largeControls={device === 'tablet'}
         onSnapPreview={(target) => snapPreview = target}
         inspectorExpanded={inspectorOpen(workspaceWindow.key)}
-        inspectorControlsId={inspectorControlId(workspaceWindow)}
         inspectorName={isDocumentWindow(workspaceWindow) ? 'document sidebar' : undefined}
         onToggleInspector={inspectorToggleHandler(workspaceWindow)}
         parkWhenMinimized={parkable(workspaceWindow)}
+        keepOpened={device === 'desktop'}
         canPark={() => entityRefs[workspaceWindow.key]?.canPark?.() ?? false}
+        holdsUnsentWork={workspaceWindow.kind === 'conversation' ? () => conversationHoldsUnsentWork(workspaceWindow.entityId) : undefined}
         topicIcon={workspaceWindow.kind === 'conversation'
           ? conversations.find((item: Conversation) => item.conversation_id === workspaceWindow.entityId)?.icon ?? null
           : undefined}
       >
         {#snippet children()}
-          <div class="contents" data-find-window inert={workspaceWindow.minimized} use:findWindow={workspaceWindow.key}>
+          <div class="contents" data-find-window use:findWindow={workspaceWindow.key}>
            {#if workspaceWindow.kind === 'attention'}
                {#key workspaceWindow.entityId}
                  <DeferredPrivateView
@@ -479,9 +491,8 @@
                 }}
                 {onConversationInitialLoaded}
                 inspectorOpen={inspectorOpen(workspaceWindow.key)}
-                inspectorControlInHeader
                 inspectorDocked={inspectorDocked(workspaceWindow)}
-                onInspectorStateChange={(open) => setInspectorOpen(workspaceWindow.key, open, true)}
+                onInspectorStateChange={(open) => setInspectorOpen(workspaceWindow.key, open)}
                 onInspectorWidthChange={(width) => inspectorResized(workspaceWindow.key, width)}
               />
             {/if}
@@ -515,9 +526,8 @@
                {canMutateSchedule}
               onMetadataChange={(metadata) => manager.updateMetadata(workspaceWindow.key, metadata)}
               inspectorOpen={inspectorOpen(workspaceWindow.key)}
-              inspectorControlInHeader={workspaceWindow.kind === 'conversation'}
               inspectorDocked={inspectorDocked(workspaceWindow)}
-              onInspectorStateChange={(open) => setInspectorOpen(workspaceWindow.key, open, true)}
+              onInspectorStateChange={(open) => setInspectorOpen(workspaceWindow.key, open)}
               onInspectorWidthChange={(width) => inspectorResized(workspaceWindow.key, width)}
             />
           {/if}
@@ -525,8 +535,10 @@
         {/snippet}
       </WorkspaceWindow>
     {/each}
+    </div>
     {#if device !== 'phone'}
       <WorkspaceDock
+        bind:this={dock}
         windows={$manager}
         {manager}
         {agents}
@@ -536,23 +548,14 @@
         tasks={dockTasks}
         left={dockLeft}
         onTopChange={handleDockTop}
-        {onCapacityCapped}
+      />
+      <WindowSwitcher
+        {manager}
+        tileOf={(window: WorkspaceWindowState) => dock?.switcherTile(window) ?? null}
+        onFocusDock={() => dock?.focusDock()}
       />
     {/if}
   </div>
-  {#if device === 'phone' && onPhoneOpen}
-    <WorkspaceSwitcherPill
-      onShownChange={() => publishDockClearance(document.querySelector<HTMLElement>('[data-app-content="true"]'))}
-      windows={$manager}
-      pinned={dockLauncher?.chats ?? []}
-      {agents}
-      {conversations}
-      tasks={dockTasks}
-      onOpen={onPhoneOpen}
-      onClose={(window) => void manager.close(window.key)}
-      onEmptiedFromKeyboard={onPhoneEmptied ?? undefined}
-    />
-  {/if}
 
 <style>
   .workspace-measure-probe {

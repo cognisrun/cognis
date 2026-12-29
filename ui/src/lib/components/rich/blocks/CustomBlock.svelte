@@ -12,6 +12,7 @@
   import { loadCustomLibrary, type CustomLibrary } from '$lib/rich-custom/libraries';
   import { customFrameTheme } from '$lib/rich-custom/theme';
   import { canKeepAwake, keepAwake as holdScreen, releaseKeepAwake } from '$lib/rich-custom/wake-lock';
+  import { WINDOW_SWITCH_EVENT, type WindowSwitchDetail } from '$lib/dashboard/window-switcher';
   import { dataFailureText } from '../data-failure';
   import { getLiveContext, type LiveState } from '../live-data';
   import { ACTION_OVERLAY_TARGET, getActionsContext, type ActionDefinition, type ActionState } from '../actions';
@@ -330,6 +331,7 @@
       actions: frameActionMetadata(declaredActions, viewer?.actions() ?? $actionState.definitions, ownResult?.action_options ?? {}),
       state, theme: () => customFrameTheme(container), resize, setParams, runAction, openLink,
       canKeepAwake: canKeepAwake(), keepAwake,
+      switchWindow: (back, held) => window.dispatchEvent(new CustomEvent<WindowSwitchDetail>(WINDOW_SWITCH_EVENT, { detail: { back, held } })),
       // The view's own failures go to the reader's console, which is where an author debugging
       // the live document looks; the view keeps running.
       error: message => console.warn(`Custom view "${String(block.title ?? '')}": ${message}`),

@@ -401,7 +401,7 @@ async def handle_data_sql(arguments: dict[str, Any], context: ToolExecutionConte
                 copy.busy = False
                 copy.expiry = asyncio.get_running_loop().call_later(_IDLE_SECONDS, _expire, key)
     except SQLUserError as exc:
-        details = {"code": str(exc), "message": exc.message}
+        details = {"code": str(exc), "message": exc.message, **exc.details}
         return ToolResult(output=json.dumps(details), is_error=True, metadata=details)
     except SQLError as exc:
         return ToolResult(

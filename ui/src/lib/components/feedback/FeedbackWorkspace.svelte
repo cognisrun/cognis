@@ -24,7 +24,7 @@
     return () => { disposed = true; stop?.(); };
   });
 </script>
-<div class="relative flex h-full min-h-0 min-w-0 flex-1" data-feedback-workspace>
+<div class="flex h-full min-h-0 min-w-0 flex-1" data-feedback-workspace>
   <div class="min-h-0 min-w-0 flex-1">
     <div bind:this={source} class={`h-full min-h-0 min-w-0 ${contentClass}`} data-feedback-source-viewport={owner || undefined}>{@render children()}</div>
   </div>

@@ -124,7 +124,7 @@ test.describe('Stage 41 decision-first Task Cockpit', () => {
     await expect(page.getByTestId('task-agent-dock')).toHaveCSS('width', '390px');
     await expect(page.getByTestId('task-agent-dock')).toHaveAttribute('aria-modal', 'true');
     await expect(page.getByTestId('task-cockpit-surface')).toHaveAttribute('inert', '');
-    await expect(page.getByRole('navigation', { name: 'Primary' })).toBeHidden();
+    await expect(page.getByRole('navigation', { name: 'Dock' })).toBeHidden();
     const composer = page.getByTestId('task-control-composer');
     await expect(composer).toBeVisible();
     const composerBox = await composer.boundingBox();

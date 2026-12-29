@@ -1,4 +1,5 @@
 import { request } from '$lib/chat-v2/api';
+import type { AttachmentRef } from '$lib/types/api';
 import type { CreateExplainRequest, SideThread } from './types';
 
 /** Side-thread REST client. Loaded lazily with the store, never on the chat critical path. */
@@ -19,10 +20,11 @@ export const sideThreadApi = {
   },
 
   /** Rejects with a 409 ChatV2ApiError when follow-ups are not allowed. */
-  sendSideThreadMessage(threadId: string, content: string): Promise<SideThread> {
+  sendSideThreadMessage(threadId: string, content: string, attachments: AttachmentRef[] = []): Promise<SideThread> {
+    const refs = attachments.map(({ upload_progress, upload_state, upload_error, ...ref }) => ref);
     return request<SideThread>(
       `/api/v1/side-threads/${encodeURIComponent(threadId)}/messages`,
-      { method: 'POST', body: JSON.stringify({ content }) },
+      { method: 'POST', body: JSON.stringify({ content, attachments: refs }) },
     );
   },
 };

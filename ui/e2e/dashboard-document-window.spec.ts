@@ -76,18 +76,14 @@ test('the document controls live in the window title bar, with one close button 
   await expect(header.getByRole('heading', { name: 'Káva' })).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('doc-window-titlebar.png') });
 
-  // The sidebar toggle is the window's own, sized and placed like the chat window's.
+  // The sidebar toggle is the window's own, a plain glyph with a 44 px hit area like the window's other buttons.
   const toggle = header.getByTestId('workspace-window-inspector-deliverable:dlv_kava');
-  const external = header.getByTestId('workspace-window-external-deliverable:dlv_kava');
+  const minimize = header.getByTestId('workspace-window-minimize-deliverable:dlv_kava');
   const box = (await toggle.boundingBox())!;
-  const link = (await external.boundingBox())!;
+  const link = (await minimize.boundingBox())!;
   expect(box.width).toBeCloseTo(link.width, 0);
   expect(box.height).toBeCloseTo(link.height, 0);
   expect(box.x + box.width).toBeLessThanOrEqual(link.x);
-  for (const button of await header.getByTestId('document-toolbar').getByRole('button').all()) {
-    const name = (await button.getAttribute('aria-label')) ?? (await button.innerText());
-    expect(Math.abs((await button.boundingBox())!.width - link.width), name).toBeLessThan(0.5);
-  }
   const controls = (await header.getByTestId('document-toolbar').boundingBox())!;
   expect(controls.x + controls.width).toBeLessThanOrEqual(box.x);
   await expect(win.getByRole('button', { name: 'Hide details panel' })).toHaveCount(0);
@@ -180,6 +176,8 @@ test('the document controls stay clear of the window buttons', async ({ page }, 
   const key = 'deliverable:dlv_kava';
   const win = page.getByTestId(`workspace-window-${key}`);
   await expect(win.getByTestId('document-toolbar')).toBeVisible();
+  // The layer re-measures the page as the dock settles and would undo the safe rect set below.
+  await page.waitForTimeout(800);
   await page.evaluate((windowKey) => {
     const manager = (window as unknown as { __manager: { setSafeRect(r: object): void; applyPreset(k: string, p: string): void } }).__manager;
     manager.setSafeRect({ x: 0, y: 0, width: 1000, height: 700 });
@@ -195,15 +193,11 @@ test('the document controls stay clear of the window buttons', async ({ page }, 
   const toggle = (await header.getByTestId(`workspace-window-inspector-${key}`).boundingBox())!;
   expect(controls.x + controls.width).toBeLessThanOrEqual(toggle.x);
   expect(await header.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
-  // "Open full page" gives its button to the document controls and moves into the layout menu, so no
-  // action is lost; the layout menu itself stays.
-  if (compact) await expect(header.getByTestId(`workspace-window-external-${key}`)).toBeHidden();
-  else await expect(header.getByTestId(`workspace-window-external-${key}`)).toBeVisible();
-  await expect(header.getByTestId(`workspace-window-menu-${key}`)).toBeVisible();
-  await header.getByTestId(`workspace-window-menu-${key}`).click();
-  if (compact) await expect(win.getByTestId(`workspace-window-external-menu-${key}`)).toBeVisible();
-  else await expect(win.getByTestId(`workspace-window-external-menu-${key}`)).toBeHidden();
+  // "Open full page" and the layout presets are in the window's "…" menu at every width.
+  await header.getByRole('button', { name: 'More window options' }).click();
+  await expect(win.getByRole('menuitem', { name: 'Open full page' })).toBeVisible();
   await page.keyboard.press('Escape');
+  await expect(win).toBeVisible();
   const bar = (await header.boundingBox())!;
   // The compact controls are 28px, even on touch: six of them fit before the window's buttons.
   if (compact) expect(toggle.x - bar.x).toBeGreaterThanOrEqual(6 * 28);

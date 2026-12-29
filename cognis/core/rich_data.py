@@ -37,6 +37,7 @@ from cognis.models.rich_data import (
     SourceRevision,
     block_definitions,
 )
+from cognis.models.rich_items import DETAIL_SECTIONS_PATH, detail_section_blocks
 from cognis.models.rich_live import is_live_block, photo_refs
 from cognis.rendering.chart_colors import SERIES_COLORS_KEY
 from cognis.rendering.control_values import control_value_text
@@ -49,7 +50,7 @@ if TYPE_CHECKING:
 EVALUATOR_VERSION = "rich-data-2"
 # Exports, previews and authoring checks evaluate every page of a document, each in
 # its own job with this timeout. The whole of a 6-page dashboard with 60 blocks and
-# 49 queries per page took about 2.2 s on a loaded host, against the runtime's 5 s
+# 49 queries per page took about 2.2 s on a loaded host, against the runtime's 10 s
 # default for one viewer page.
 DOCUMENT_EVALUATION_TIMEOUT_SECONDS = 20.0
 # How long evaluated data is reused for the same document revision, source revisions
@@ -216,6 +217,11 @@ def _bound_blocks(payload: dict[str, Any], page: str | None = None) -> dict[str,
                         [item if isinstance(item, dict) else {} for item in block[key]],
                         f"{address}.{key}",
                     )
+            if sections := detail_section_blocks(block):
+                visit(
+                    [item if isinstance(item, dict) else {} for item in sections],
+                    f"{address}.{DETAIL_SECTIONS_PATH}",
+                )
 
     from cognis.rendering.rich_pages import rich_page_roots
 
@@ -472,9 +478,25 @@ class RichDataService:
         *,
         pinned: frozenset[str] = frozenset(),
     ) -> tuple[dict[str, Any], dict[str, bytes], bytes | None]:
-        """Stage authorized sources and collect bounded private SQL outputs."""
+        """Stage authorized sources and collect bounded private SQL outputs.
+
+        A job that publishes (``commit``, ``save_as``) or rehearses a write runs in a
+        write slot with the longer write deadline; a read keeps the page deadline.
+        """
         if self._offload is not None:
             return await self._offload.sql_job(sources, job, pinned=pinned)
+        if job.get("commit") or job.get("save_as") or job.get("rehearsal"):
+            async with self.runtime.write_slot() as timeout:
+                return await self._sql_job(sources, job, pinned, timeout)
+        return await self._sql_job(sources, job, pinned, None)
+
+    async def _sql_job(
+        self,
+        sources: dict[str, Any],
+        job: dict[str, Any],
+        pinned: frozenset[str],
+        timeout: float | None,
+    ) -> tuple[dict[str, Any], dict[str, bytes], bytes | None]:
         async with self.runtime.admit() as execute:
             directory = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix="cognis-sql-")
             entries: list[_Staged] = []
@@ -498,7 +520,8 @@ class RichDataService:
                         "operation": "data_sql",
                         "directory": directory.name,
                         "sources": descriptors,
-                    }
+                    },
+                    timeout=timeout,
                 )
                 written = {
                     name: Path(directory.name) / filename
@@ -1057,6 +1080,8 @@ class RichDataService:
                     {
                         "reason": "rich_binding_failed",
                         "path": path,
+                        # The evaluator's code (such as evaluation_memory_limit), never text.
+                        "error": block.error or "",
                         "expected": "binding that evaluates to the concrete field contract"
                         + (
                             f" (evaluation failed: {(block.diagnostic or block.error or '')[:300]})"
@@ -1131,6 +1156,16 @@ class RichDataService:
                     reason="rich_binding_failed",
                     path="$.data_sources",
                     expected="sources and definitions that evaluate within resource limits",
+                    issues=[
+                        {
+                            "reason": "rich_binding_failed",
+                            "path": "$.data_sources",
+                            # The evaluator's code, as for one block (never text).
+                            "error": str(exc),
+                            "expected": "sources and definitions that evaluate within "
+                            "resource limits",
+                        }
+                    ],
                 ) from exc
             candidates = [
                 item
@@ -1253,12 +1288,73 @@ def _reads_viewer(payload: Any) -> bool:
     )
 
 
+def _note_columns(block: dict[str, Any]) -> dict[str, Any] | None:
+    """The notes an item list declares (`item.detail.notes`), or None."""
+    item = block.get("item") if block.get("type") == "data_table" else None
+    detail = item.get("detail") if isinstance(item, dict) else None
+    notes = detail.get("notes") if isinstance(detail, dict) else None
+    return notes if isinstance(notes, dict) else None
+
+
+def has_item_notes(payload: Any) -> bool:
+    """Whether a document keeps notes on its items."""
+    return isinstance(payload, dict) and any(
+        _note_columns(block) for block in _bound_blocks(payload).values()
+    )
+
+
+def item_notes_for(
+    payload: Any, response: DeliverableDataResponse, reader: str | None
+) -> DeliverableDataResponse:
+    """The evaluated data with item notes as ``reader`` may have them.
+
+    Notes are for the people of the document's project: the caller passes the reader's
+    email only for its owner or a project member, whose own notes are then marked
+    ``mine``. For everyone else (None) the notes and their search text are left out.
+    The evaluation may be shared with other readers, so it is never changed in place.
+    """
+    changed: dict[str, Any] = {}
+    for path, block in _bound_blocks(payload).items() if isinstance(payload, dict) else ():
+        notes = _note_columns(block)
+        data = response.blocks.get(path)
+        if notes is None or data is None or not isinstance(data.fields.get("rows"), list):
+            continue
+        listed, searched = notes["list_column"], notes.get("search_column")
+
+        def cells(
+            row: dict[str, Any], listed: str = listed, searched: str | None = searched
+        ) -> dict[str, Any]:
+            if reader is None:
+                return {name: None for name in (listed, searched) if name in row}
+            value = row.get(listed)
+            entries = json.loads(value) if isinstance(value, str) and value else value
+            if not isinstance(entries, list):
+                return {}
+            return {
+                listed: [
+                    {**entry, "mine": entry.get("author") == reader}
+                    for entry in entries
+                    if isinstance(entry, dict)
+                ]
+            }
+
+        rows = [
+            {**row, **cells(row)} if isinstance(row, dict) else row for row in data.fields["rows"]
+        ]
+        changed[path] = data.model_copy(update={"fields": {**data.fields, "rows": rows}})
+    if not changed:
+        return response
+    return response.model_copy(update={"blocks": {**response.blocks, **changed}})
+
+
 def evaluated_payload(
     payload: dict[str, Any], response: DeliverableDataResponse, *, keep_filter_blocks: bool = False
 ) -> dict[str, Any]:
     """Apply transient values to a copy for UI/export; definitions remain immutable."""
     from cognis.rendering.rich_pages import rich_block_roots
 
+    # A copy leaves the document, so it never carries its items' notes.
+    response = item_notes_for(payload, response, None)
     result = copy.deepcopy(payload)
     bound = _bound_blocks(result)
     # Top-level blocks a query `when` hid, by identity: page filtering below moves addresses.
