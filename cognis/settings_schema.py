@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Final, Literal
@@ -91,6 +92,8 @@ _DEFAULT_VALUES: Final[dict[str, tuple[str, object]]] = {
     "security.max_connections": ("security", 100),
     "security.ws_auth_timeout_seconds": ("security", 10),
     "security.mfa_policy": ("security", "optional"),
+    "security.sso_auto_provision": ("security", False),
+    "security.sso_auto_provision_domains": ("security", []),
     "mcp.tool_timeout_seconds": ("mcp", 300),
     "mcp.connect_timeout_seconds": ("mcp", 15),
     "web.backend": ("web", "direct"),
@@ -216,6 +219,8 @@ _NEXT_OPERATION_KEYS: Final[set[str]] = {
     "loop.max_expiry_days",
     "search.display_min_score",
     "security.mfa_policy",
+    "security.sso_auto_provision",
+    "security.sso_auto_provision_domains",
     "executors.secondary_assignment_ttl_seconds",
     "executors.secondary_disconnect_retry_seconds",
     "executors.secondary_disconnect_retry_interval_seconds",
@@ -377,7 +382,18 @@ _DESCRIPTIONS: Final[dict[str, str]] = {
         "Maximum time a new WebSocket connection may remain unauthenticated."
     ),
     "security.mfa_policy": (
-        "Require TOTP enrollment at the next password login, or allow users to opt in."
+        "Require TOTP enrollment at the next password login, or allow users to opt in. "
+        "Single sign-on is not affected: the identity provider owns its second factor."
+    ),
+    "security.sso_auto_provision": (
+        "Create a Cognis account with the user role when someone without one signs in "
+        "through single sign-on. When off, an administrator creates each account first. "
+        "Applies only when single sign-on is configured."
+    ),
+    "security.sso_auto_provision_domains": (
+        "Email domains whose users get an account on their first single sign-on, for "
+        "example example.com. Empty allows every email the identity provider reports. "
+        "Subdomains are not included."
     ),
     "executors.allow_in_process": "Allow new tool runtimes to use the controller process.",
     "executors.allow_subprocess": "Allow new tool runtimes to use local subprocess executors.",
@@ -445,6 +461,8 @@ _DESCRIPTIONS: Final[dict[str, str]] = {
 
 _LABELS: Final[dict[str, str]] = {
     "usage.enabled": "Usage analytics",
+    "security.sso_auto_provision": "Create accounts on first single sign-on",
+    "security.sso_auto_provision_domains": "Single sign-on account domains",
     "packages.official_store.enabled": "Use Cognis Store",
     "packages.official_store.url": "Store address",
 }
@@ -484,6 +502,23 @@ _UNITS.update(
 
 OFFICIAL_STORE_ENABLED_KEY: Final = "packages.official_store.enabled"
 OFFICIAL_STORE_URL_KEY: Final = "packages.official_store.url"
+SSO_AUTO_PROVISION_KEY: Final = "security.sso_auto_provision"
+SSO_AUTO_PROVISION_DOMAINS_KEY: Final = "security.sso_auto_provision_domains"
+_EMAIL_DOMAIN: Final = re.compile(r"[^\s@.]+(?:\.[^\s@.]+)*")
+_MAX_EMAIL_DOMAINS: Final = 200
+
+
+def validate_email_domains(key: str, value: object) -> None:
+    """Require a list of distinct email domains, written as they follow the ``@``."""
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError(f"Setting {key} must be a list of strings")
+    if len(value) > _MAX_EMAIL_DOMAINS:
+        raise ValueError(f"Setting {key} must have at most {_MAX_EMAIL_DOMAINS} items")
+    for item in value:
+        if len(item) > 253 or _EMAIL_DOMAIN.fullmatch(item) is None:
+            raise ValueError(f"Setting {key} items must be email domains such as example.com")
+    if len({item.casefold() for item in value}) != len(value):
+        raise ValueError(f"Setting {key} must not contain duplicates")
 
 
 def validate_https_origin(key: str, value: str) -> None:
@@ -597,6 +632,10 @@ def setting_category(key: str) -> str:
 
 def validate_setting_value(key: str, value: Any) -> None:
     spec = get_setting_spec(key, require_exposed=True)
+
+    if key == SSO_AUTO_PROVISION_DOMAINS_KEY:
+        validate_email_domains(key, value)
+        return
 
     if spec.value_type == "string_list" and spec.options:
         if not isinstance(value, list) or not value:

@@ -535,6 +535,9 @@
   // `avatar_image_id: undefined` keeps the user's current avatar; null removes it.
   let userEditForm = $state({ name: '', role: 'user' as UserRole, password: '', confirm_password: '', avatar_image_id: undefined as string | null | undefined, avatar_url: null as string | null });
   let userAvatarPending = $state(false);
+  // With a single sign-on provider an account can exist without a password.
+  let ssoConfigured = $state(false);
+  let accountHasPassword = $state(true);
   let accountNameForm = $state('');
   let accountNameDirty = $state(false);
   let selectedExecutorId = $state<string | null>(null);
@@ -1635,6 +1638,8 @@
         apiKeys = await api.auth.listApiKeys();
         accountNameForm = auth.getSnapshot().user?.name ?? '';
         accountNameDirty = false;
+        // Sign-in responses omit it, so the profile is the source.
+        accountHasPassword = (await api.auth.me().catch(() => null))?.has_password !== false;
         break;
       case 'notifications':
         await loadUserPreferences(auth.getSnapshot().user?.email);
@@ -2854,10 +2859,49 @@
 
   async function loadUsers(): Promise<void> {
     try {
-      const page = await api.users.list(showDisabledUsers);
+      const [page, methods] = await Promise.all([
+        api.users.list(showDisabledUsers),
+        api.auth.methods().catch(() => null)
+      ]);
       userList = page.items;
+      ssoConfigured = !!methods?.sso;
     } catch {
       userList = [];
+    }
+  }
+
+  function userSignIn(user: UserDetail): string {
+    const methods = [
+      ...(user.has_password === false ? [] : ['password']),
+      ...(user.sso_linked ? ['single sign-on'] : [])
+    ];
+    return methods.length > 0 ? methods.join(', ') : 'single sign-on, not used yet';
+  }
+
+  function userCreatePasswordValid(): boolean {
+    const { password, confirm_password } = userCreateForm;
+    if (!password && !confirm_password) return ssoConfigured;
+    return password.length >= 8 && password === confirm_password;
+  }
+
+  async function unlinkUserSso(user: UserDetail): Promise<void> {
+    const confirmed = await confirmAction({
+      title: 'Remove single sign-on link?',
+      message: `${user.email} is signed out on every device. The next single sign-on with this email links the account again.`,
+      confirmLabel: 'Remove link',
+      variant: 'danger'
+    });
+    if (!confirmed) return;
+    busy = true;
+    try {
+      const updated = await api.users.unlinkSso(user.email);
+      if (editingUser?.email === updated.email) editingUser = updated;
+      await loadUsers();
+      addToast('Single sign-on link removed.', 'success');
+    } catch (caughtError) {
+      addToast(asApiError(caughtError).message, 'error', 4_000, 'Unable to remove the link');
+    } finally {
+      busy = false;
     }
   }
 
@@ -2883,7 +2927,7 @@
       await api.users.create({
         email: userCreateForm.email,
         name: userCreateForm.name || undefined,
-        password: userCreateForm.password,
+        password: userCreateForm.password || undefined,
         role: userCreateForm.role,
         avatar_image_id: userCreateForm.avatar_image_id
       });
@@ -5800,6 +5844,20 @@
                   <p class="text-xs uppercase tracking-[0.25em] text-muted">JWT key fingerprint</p>
                   <p class="mt-2 text-sm text-foreground">{diagnostics.key_fingerprint ?? 'unavailable'}</p>
                 </div>
+                {#if typeof diagnostics.config.sso_status === 'string' && diagnostics.config.sso_status !== 'not_configured'}
+                  <div class="rounded-2xl border border-separator bg-canvas/70 px-4 py-4 md:col-span-2">
+                    <div class="flex items-center justify-between gap-3">
+                      <p class="text-xs uppercase tracking-[0.25em] text-muted">Single sign-on</p>
+                      <ProviderStatusBadge status={diagnostics.config.sso_status} />
+                    </div>
+                    <p class="mt-2 break-all text-sm text-foreground">{String(diagnostics.config.sso_issuer ?? '')}</p>
+                    {#if diagnostics.config.sso_error}
+                      <p class="mt-1 text-xs text-muted">Last provider request failed: {String(diagnostics.config.sso_error)}</p>
+                    {:else if diagnostics.config.sso_status === 'unknown'}
+                      <p class="mt-1 text-xs text-muted">The provider is contacted at the first sign-in.</p>
+                    {/if}
+                  </div>
+                {/if}
               </div>
 
               <div class="mt-4 rounded-2xl border border-separator bg-canvas/70 p-4">
@@ -6224,6 +6282,9 @@
                   <p class="text-sm text-muted">{user.name ?? ''}</p>
                   <div class="mt-1 flex flex-wrap gap-3 text-xs text-quiet">
                     <span>Role: <span class="text-secondary">{user.role}</span></span>
+                    {#if ssoConfigured}
+                      <span>Sign-in: <span class="text-secondary">{userSignIn(user)}</span></span>
+                    {/if}
                     <span>Last login: {user.last_login_at ? new Date(user.last_login_at).toLocaleDateString() : 'never'}</span>
                     <span>Created: {user.created_at ? new Date(user.created_at).toLocaleDateString() : ''}</span>
                     {#if user.disabled_by}
@@ -6269,18 +6330,27 @@
             {#if accountNameDirty}
               <Button onclick={saveAccountName} disabled={busy}>Save name</Button>
             {/if}
-            <div class="grid gap-4 md:grid-cols-2">
-              <label class="space-y-2 text-sm font-medium text-foreground"><span>Current password</span><Input bind:value={passwordForm.current_password} type="password" /></label>
-              <label class="space-y-2 text-sm font-medium text-foreground"><span>New password</span><Input bind:value={passwordForm.new_password} type="password" /></label>
-              <label class="space-y-2 text-sm font-medium text-foreground md:col-span-2"><span>Confirm new password</span><Input bind:value={passwordForm.confirm_password} type="password" /></label>
-            </div>
+            {#if accountHasPassword}
+              <div class="grid gap-4 md:grid-cols-2">
+                <label class="space-y-2 text-sm font-medium text-foreground"><span>Current password</span><Input bind:value={passwordForm.current_password} type="password" /></label>
+                <label class="space-y-2 text-sm font-medium text-foreground"><span>New password</span><Input bind:value={passwordForm.new_password} type="password" /></label>
+                <label class="space-y-2 text-sm font-medium text-foreground md:col-span-2"><span>Confirm new password</span><Input bind:value={passwordForm.confirm_password} type="password" /></label>
+              </div>
+            {:else}
+              <p class="text-sm text-muted">This account signs in with single sign-on and has no password. An administrator can set one.</p>
+            {/if}
             <div class="flex flex-wrap gap-2">
-              <Button onclick={changePassword} disabled={busy}>Change password</Button>
+              {#if accountHasPassword}
+                <Button onclick={changePassword} disabled={busy}>Change password</Button>
+              {/if}
               <Button variant="secondary" onclick={() => openTargetUi('intaris')}>Open Intaris</Button>
               <Button variant="secondary" onclick={() => openTargetUi('mnemory')}>Open Mnemory</Button>
               <Button variant="danger" onclick={async () => { await auth.logout(); await goto('/login'); }}>Sign out</Button>
             </div>
-            <MfaSettings />
+            <!-- Enrolling an authenticator asks for the account password. -->
+            {#if accountHasPassword}
+              <MfaSettings />
+            {/if}
             <VideoSettings />
           </div>
         </Card>
@@ -6480,20 +6550,23 @@
           </select>
         </label>
         <label class="space-y-2 text-sm font-medium text-foreground">
-          <span>Password</span>
-          <Input bind:value={userCreateForm.password} type="password" />
+          <span>{ssoConfigured ? 'Password (optional)' : 'Password'}</span>
+          <Input bind:value={userCreateForm.password} type="password" autocomplete="new-password" />
         </label>
         <label class="space-y-2 text-sm font-medium text-foreground">
           <span>Confirm password</span>
-          <Input bind:value={userCreateForm.confirm_password} type="password" />
+          <Input bind:value={userCreateForm.confirm_password} type="password" autocomplete="new-password" />
         </label>
+        {#if ssoConfigured}
+          <p class="text-sm text-muted">Without a password the user signs in with single sign-on only.</p>
+        {/if}
       </div>
     {/snippet}
 
     {#snippet footer()}
       <div class="flex justify-end gap-2">
         <Button variant="secondary" onclick={() => (showUserCreateModal = false)}>Cancel</Button>
-        <Button onclick={createUserSubmit} disabled={busy || userAvatarPending || !userCreateForm.email.trim() || userCreateForm.password.length < 8 || userCreateForm.password !== userCreateForm.confirm_password}>Create user</Button>
+        <Button onclick={createUserSubmit} disabled={busy || userAvatarPending || !userCreateForm.email.trim() || !userCreatePasswordValid()}>Create user</Button>
       </div>
     {/snippet}
   </BlockingDialog>
@@ -6545,6 +6618,15 @@
             <Input bind:value={userEditForm.confirm_password} type="password" autocomplete="new-password" placeholder="Repeat new password" />
           </label>
         </div>
+        {#if editingUser?.sso_linked}
+          <div class="flex items-center justify-between gap-3 border-t border-separator pt-4">
+            <div>
+              <p class="text-sm font-medium text-foreground">Single sign-on</p>
+              <p class="text-sm text-muted">Linked to an identity at the provider.</p>
+            </div>
+            <Button size="sm" variant="danger" onclick={() => { if (editingUser) void unlinkUserSso(editingUser); }} disabled={busy}>Remove link</Button>
+          </div>
+        {/if}
       </div>
     {/snippet}
 

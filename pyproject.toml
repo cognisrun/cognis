@@ -254,4 +254,4 @@ name = "Upgrade notes"
 showcontent = true
 
 [tool.cognis.changelog]
-next_version = "0.27.0"
+next_version = "0.28.0"

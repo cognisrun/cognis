@@ -970,6 +970,71 @@ def test_task_tools_expose_delivery_and_finish_instruction_updates():
         assert "direct" in properties["completion_mode_family"]["enum"]
 
 
+def test_single_sign_on_contracts_match_ui_and_specification() -> None:
+    from typing import get_args
+
+    from fastapi import FastAPI
+
+    from cognis.api.models import (
+        AuthMethodsResponse,
+        ProfileResponse,
+        SsoMethodResponse,
+        UserCreateRequest,
+        UserResponse,
+    )
+    from cognis.api.routes import auth_oidc, users
+    from cognis.core.sso_login import SsoErrorCode
+
+    app = FastAPI()
+    app.include_router(auth_oidc.router)
+    app.include_router(users.router)
+    paths = app.openapi()["paths"]
+
+    def returned(path: str, method: str) -> dict[str, str]:
+        return paths[path][method]["responses"]["200"]["content"]["application/json"]["schema"]
+
+    assert returned("/api/auth/methods", "get") == {
+        "$ref": "#/components/schemas/AuthMethodsResponse"
+    }
+    assert returned("/api/v1/admin/users/{email}/sso-identity", "delete") == {
+        "$ref": "#/components/schemas/UserResponse"
+    }
+    # A browser follows these two; they are not operations of the API.
+    assert not {auth_oidc.LOGIN_PATH, auth_oidc.CALLBACK_PATH} & set(paths)
+
+    types = Path("ui/src/lib/types/api.ts").read_text()
+
+    def ui_fields(name: str) -> set[str]:
+        body = re.search(rf"export interface {name}(?: extends \w+)? \{{(.*?)\n\}}", types, re.S)
+        assert body is not None, name
+        return set(re.findall(r"^\s+(\w+)\??:", body.group(1), re.M))
+
+    assert ui_fields("AuthMethodsResponse") == set(AuthMethodsResponse.model_fields)
+    assert ui_fields("SsoMethod") == set(SsoMethodResponse.model_fields)
+    assert ui_fields("UserSummary") == set(ProfileResponse.model_fields)
+    assert ui_fields("UserSummary") | ui_fields("UserDetail") == set(UserResponse.model_fields)
+    assert ui_fields("UserCreatePayload") == set(UserCreateRequest.model_fields)
+    # An account may be created without a password, and sign-in responses carry
+    # no `has_password`: both stay optional for the UI.
+    assert not UserCreateRequest.model_fields["password"].is_required()
+    assert re.search(r"interface UserCreatePayload \{[^}]*\bpassword\?:", types)
+    assert re.search(r"interface UserSummary \{[^}]*\bhas_password\?:", types)
+    assert ProfileResponse(email="ada@example.com", role="user").has_password is True
+    assert UserResponse(email="ada@example.com", role="user").sso_linked is False
+
+    codes = set(get_args(SsoErrorCode))
+    messages = re.search(
+        r"const SSO_ERRORS: Record<string, string> = \{(.*?)\n\};",
+        Path("ui/src/lib/auth/sso.ts").read_text(),
+        re.S,
+    )
+    assert messages is not None
+    assert set(re.findall(r"^\s+(\w+):", messages.group(1), re.M)) == codes
+    specification = Path("docs/specs/07-security-identity.md").read_text()
+    table = specification.split("| `sso_error` | Meaning |", 1)[1].split("\n\n", 1)[0]
+    assert set(re.findall(r"^\| `(\w+)` \|", table, re.M)) == codes
+
+
 def test_identity_payloads_mark_disabled_users() -> None:
     from types import SimpleNamespace
 

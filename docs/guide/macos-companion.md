@@ -108,7 +108,8 @@ destinations are `/`, `/chat/new`, `/tasks` and `/notifications`.
 `?window=1` is supported only for conversations, projects and deliverables.
 An empty host means the active server; `cognis://host[:port]/…` must match the
 active server's host/port. A mismatched server raises an alert and **never**
-switches or adds a server. Signed-out users must sign in first.
+switches or adds a server. Signed-out users must sign in first. The companion
+signs in with email and password; single sign-on is available in a browser only.
 
 App links only navigate/show windows: they cannot send text, approve, delete,
 or run tools. Opening Home may resolve/create the caller's agent-direct

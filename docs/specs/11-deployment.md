@@ -133,6 +133,27 @@ COGNIS_INITIAL_ADMIN_PASSWORD=...
 
 Creates the admin user on startup if the users table is empty.
 
+#### Single sign-on (optional)
+
+```bash
+COGNIS_OIDC_ISSUER=https://idp.example.com/realms/main  # exactly as the provider reports it
+COGNIS_OIDC_CLIENT_ID=cognis
+COGNIS_OIDC_CLIENT_SECRET=...          # omit for a public client (PKCE only)
+COGNIS_OIDC_SCOPES=openid email profile
+COGNIS_OIDC_DISPLAY_NAME=Single sign-on  # label of the login button
+COGNIS_OIDC_TRUST_UNVERIFIED_EMAIL=false
+```
+
+Setting the issuer and the client ID adds sign-in through one OpenID Connect
+provider next to password login. It requires `COGNIS_PUBLIC_BASE_URL`; register
+`<COGNIS_PUBLIC_BASE_URL>/api/auth/oidc/callback` as the redirect URI. An
+incomplete configuration fails at startup. The provider is contacted on the
+first sign-in, not at startup; every controller replica needs outbound HTTPS to
+it. In the Helm chart these are the `oidc.*` values, with the client secret
+read from `oidc.existingSecret`. See
+[07-security-identity.md](07-security-identity.md#single-sign-on-oidc) and the
+[deployment guide](../guide/deployment.md#single-sign-on).
+
 #### Optional
 
 ```bash

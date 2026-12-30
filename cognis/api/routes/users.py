@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Request
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognis.api.common import api_exception, require_admin
 from cognis.api.models import (
@@ -25,6 +26,11 @@ from cognis.store.queries import (
     list_users,
     update_user,
 )
+from cognis.store.sso_identities import (
+    delete_user_sso_identity,
+    get_user_sso_identity,
+    sso_linked_user_emails,
+)
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 
@@ -32,7 +38,21 @@ VALID_ROLES = {"admin", "user", "viewer", "service"}
 _SYSTEM_ROLE = "system"
 
 
-def _user_response(user: object) -> UserResponse:
+def _sso_issuer(request: Request) -> str | None:
+    """The configured single sign-on provider, or ``None`` when there is none."""
+    client = getattr(request.app.state, "oidc_client", None)
+    return str(client.issuer) if client is not None else None
+
+
+async def _sso_linked(request: Request, session: AsyncSession, email: str) -> bool:
+    issuer = _sso_issuer(request)
+    return (
+        issuer is not None
+        and await get_user_sso_identity(session, issuer=issuer, user_email=email) is not None
+    )
+
+
+def _user_response(user: object, *, sso_linked: bool = False) -> UserResponse:
     return UserResponse(
         email=user.email,  # type: ignore[attr-defined]
         name=user.name,  # type: ignore[attr-defined]
@@ -45,6 +65,8 @@ def _user_response(user: object) -> UserResponse:
         disabled_by=getattr(user, "disabled_by", None),
         avatar_image_id=getattr(user, "avatar_image_id", None),
         avatar_url=user_avatar_url(user),
+        has_password=getattr(user, "password_hash", "") is not None,
+        sso_linked=sso_linked,
     )
 
 
@@ -70,10 +92,18 @@ async def admin_list_users(
     limit: int = 100,
 ) -> CursorPage[UserResponse]:
     require_admin(request)
+    issuer = _sso_issuer(request)
     async with request.app.state.session_factory() as session:
         users = await list_users(session, include_disabled=include_disabled, limit=limit)
+        linked = (
+            await sso_linked_user_emails(
+                session, issuer=issuer, user_emails=[user.email for user in users]
+            )
+            if issuer is not None
+            else set()
+        )
     return CursorPage(
-        items=[_user_response(u) for u in users],
+        items=[_user_response(u, sso_linked=u.email in linked) for u in users],
         cursor=None,
         has_more=False,
     )
@@ -84,6 +114,11 @@ async def admin_create_user(request: Request, payload: UserCreateRequest) -> Use
     admin = require_admin(request)
     if payload.role not in VALID_ROLES:
         raise api_exception(400, "validation_error", f"Invalid role: {payload.role}")
+    if payload.password is None and _sso_issuer(request) is None:
+        # Without single sign-on nobody could ever sign in to the account.
+        raise api_exception(
+            400, "validation_error", "A password is required unless single sign-on is configured"
+        )
 
     app_state = request.app.state
     async with app_state.session_factory() as session:
@@ -100,7 +135,11 @@ async def admin_create_user(request: Request, payload: UserCreateRequest) -> Use
     async with app_state.session_factory() as session:
         if await get_user(session, payload.email) is not None:
             raise api_exception(409, "conflict", f"User {payload.email} already exists")
-        password_hash = app_state.password_hasher.hash(payload.password)
+        password_hash = (
+            app_state.password_hasher.hash(payload.password)
+            if payload.password is not None
+            else None
+        )
         user = await create_user(
             session,
             email=payload.email,
@@ -119,9 +158,10 @@ async def admin_get_user(request: Request, email: str) -> UserResponse:
     require_admin(request)
     async with request.app.state.session_factory() as session:
         user = await get_user(session, email)
-    if user is None or user.role == _SYSTEM_ROLE:
-        raise api_exception(404, "not_found", f"User {email} not found")
-    return _user_response(user)
+        if user is None or user.role == _SYSTEM_ROLE:
+            raise api_exception(404, "not_found", f"User {email} not found")
+        sso_linked = await _sso_linked(request, session, email)
+    return _user_response(user, sso_linked=sso_linked)
 
 
 @router.patch("/users/{email}", response_model=UserResponse)
@@ -177,11 +217,12 @@ async def admin_update_user(
             await revoke_user_auth_sessions(session, user_email=email)
         await session.commit()
         await session.refresh(user)
+        sso_linked = await _sso_linked(request, session, email)
     if password_hash is not None:
         ws_manager = getattr(request.app.state, "ws_manager", None)
         if ws_manager is not None:
             await ws_manager.disconnect_user(email)
-    return _user_response(user)
+    return _user_response(user, sso_linked=sso_linked)
 
 
 @router.post("/users/{email}/disable", response_model=UserResponse)
@@ -204,6 +245,7 @@ async def admin_disable_user(request: Request, email: str) -> UserResponse:
         user = await disable_user(session, email, disabled_by=admin.email)
         await session.commit()
         await session.refresh(user)
+        sso_linked = await _sso_linked(request, session, email)
     ws_manager = getattr(request.app.state, "ws_manager", None)
     if ws_manager is not None:
         await ws_manager.disconnect_user(
@@ -211,7 +253,7 @@ async def admin_disable_user(request: Request, email: str) -> UserResponse:
             code=4403,
             reason="Account disabled",
         )
-    return _user_response(user)
+    return _user_response(user, sso_linked=sso_linked)
 
 
 @router.post("/users/{email}/enable", response_model=UserResponse)
@@ -229,6 +271,33 @@ async def admin_enable_user(request: Request, email: str) -> UserResponse:
             raise api_exception(404, "not_found", f"User {email} not found")
         await session.commit()
         await session.refresh(user)
+        sso_linked = await _sso_linked(request, session, email)
+    return _user_response(user, sso_linked=sso_linked)
+
+
+@router.delete("/users/{email}/sso-identity", response_model=UserResponse)
+async def admin_unlink_sso_identity(request: Request, email: str) -> UserResponse:
+    """Remove a user's single sign-on link and end the user's sessions.
+
+    The next single sign-on with a verified email of this account links it again,
+    to whoever the provider then names.
+    """
+    require_admin(request)
+    issuer = _sso_issuer(request)
+    if issuer is None:
+        raise api_exception(404, "not_found", "Single sign-on is not configured")
+    async with request.app.state.session_factory() as session:
+        user = await get_user(session, email)
+        if user is None or user.role == _SYSTEM_ROLE:
+            raise api_exception(404, "not_found", f"User {email} not found")
+        if not await delete_user_sso_identity(session, issuer=issuer, user_email=email):
+            raise api_exception(404, "not_found", f"User {email} has no single sign-on identity")
+        await revoke_user_auth_sessions(session, user_email=email)
+        await session.commit()
+        await session.refresh(user)
+    ws_manager = getattr(request.app.state, "ws_manager", None)
+    if ws_manager is not None:
+        await ws_manager.disconnect_user(email)
     return _user_response(user)
 
 

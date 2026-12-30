@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import ipaddress
 import mmap
 import re
 import tempfile
@@ -34,6 +33,7 @@ from cognis.api.authentication import (
     authenticate_access_token,
 )
 from cognis.api.models import ErrorBody, ErrorResponse
+from cognis.api.proxy import trusted_client_ip
 from cognis.core.recordings.uploader import is_uploader_key, uploader_route_allowed
 from cognis.ownership import SYSTEM_USER_EMAIL
 from cognis.runtime_context import current_user_email
@@ -316,6 +316,9 @@ PUBLIC_ROUTES = {
     ("POST", "/api/auth/mfa/setup/start"),
     ("POST", "/api/auth/mfa/setup/confirm"),
     ("POST", "/api/auth/mfa/verify"),
+    ("GET", "/api/auth/methods"),
+    ("GET", "/api/auth/oidc/login"),
+    ("GET", "/api/auth/oidc/callback"),
     ("GET", "/api/v1/mcp/oauth/callback"),
     ("GET", "/.well-known/agent.json"),
     # Static custom block sandbox: no document data, served with an opaque-origin CSP.
@@ -436,30 +439,7 @@ def _public_deliverable_share_token(path: str) -> str | None:
 
 
 def _public_share_client_ip(request: Request) -> str:
-    client_host = request.client.host if request.client is not None else "unknown"
-    try:
-        peer_ip = ipaddress.ip_address(client_host)
-    except ValueError:
-        return client_host
-    config = getattr(request.app.state, "config", None)
-    trusted_cidrs = getattr(config, "trusted_proxy_cidrs", ())
-    trusted_networks = tuple(ipaddress.ip_network(cidr, strict=False) for cidr in trusted_cidrs)
-    if not any(peer_ip in network for network in trusted_networks):
-        return str(peer_ip)
-    try:
-        forwarded_ips = [
-            ipaddress.ip_address(value.strip())
-            for value in request.headers.get("x-forwarded-for", "").split(",")
-            if value.strip()
-        ]
-    except ValueError:
-        return str(peer_ip)
-    if not forwarded_ips:
-        return str(peer_ip)
-    for candidate in reversed(forwarded_ips):
-        if not any(candidate in network for network in trusted_networks):
-            return str(candidate)
-    return str(forwarded_ips[0])
+    return trusted_client_ip(request)
 
 
 def _public_share_rate_key(client_ip: str, token: str) -> str:

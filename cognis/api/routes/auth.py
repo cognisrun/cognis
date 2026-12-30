@@ -60,7 +60,7 @@ from cognis.mfa import (
     verify_totp_or_recovery,
 )
 from cognis.security import generate_api_key_material
-from cognis.store.models import MfaChallenge, MfaRecoveryCode, UserTotpFactor
+from cognis.store.models import BrowserSession, MfaChallenge, MfaRecoveryCode, UserTotpFactor
 from cognis.store.queries import (
     count_users,
     create_api_key,
@@ -195,6 +195,29 @@ async def _disconnect_user_websockets(request: Request, user_email: str) -> None
         await manager.disconnect_user(user_email)
 
 
+async def start_browser_session(
+    request: Request, session: AsyncSession, *, user: Any
+) -> tuple[BrowserSession, str]:
+    """Create and commit a browser session for a user who has just signed in.
+
+    Returns the session and its raw token, which exists only here and in the cookie.
+    """
+    browser_session, raw_token = await create_browser_session(
+        session,
+        user_email=user.email,
+        expires_at=_browser_session_expiry(request),
+        auth_version=user.auth_version,
+        user_agent=request.headers.get("user-agent"),
+    )
+    await session.commit()
+    return browser_session, raw_token
+
+
+def set_browser_session_cookie(response: Response, request: Request, raw_token: str) -> None:
+    """Put a browser session's token into the session cookie of a response."""
+    _set_session_cookie(response, request, raw_token, _browser_session_max_age(request))
+
+
 async def _issue_authenticated_session(
     request: Request,
     session: AsyncSession,
@@ -220,14 +243,7 @@ async def _issue_authenticated_session(
             refresh_token=refresh_token,
             auth_version=user.auth_version,
         ).model_copy(update={"recovery_codes": recovery_codes})
-    browser_session, raw_token = await create_browser_session(
-        session,
-        user_email=user.email,
-        expires_at=_browser_session_expiry(request),
-        auth_version=user.auth_version,
-        user_agent=request.headers.get("user-agent"),
-    )
-    await session.commit()
+    browser_session, raw_token = await start_browser_session(request, session, user=user)
     body = BrowserSessionResponse(
         user={
             "email": user.email,
@@ -239,7 +255,7 @@ async def _issue_authenticated_session(
         recovery_codes=recovery_codes,
     )
     response = JSONResponse(content=body.model_dump(mode="json"))
-    _set_session_cookie(response, request, raw_token, _browser_session_max_age(request))
+    set_browser_session_cookie(response, request, raw_token)
     return response
 
 
@@ -660,7 +676,11 @@ async def me(request: Request) -> ProfileResponse:
     async with request.app.state.session_factory() as session:
         row = await get_user(session, user.email)
     return ProfileResponse(
-        email=user.email, name=user.name, role=user.role, avatar_url=user_avatar_url(row)
+        email=user.email,
+        name=user.name,
+        role=user.role,
+        avatar_url=user_avatar_url(row),
+        has_password=row is None or row.password_hash is not None,
     )
 
 
@@ -807,7 +827,11 @@ async def update_profile(request: Request, payload: ProfileUpdateRequest) -> Pro
             raise api_exception(404, "not_found", "User not found")
         await session.commit()
     return ProfileResponse(
-        email=user.email, name=user.name, role=user.role, avatar_url=user_avatar_url(user)
+        email=user.email,
+        name=user.name,
+        role=user.role,
+        avatar_url=user_avatar_url(user),
+        has_password=user.password_hash is not None,
     )
 
 
@@ -821,8 +845,14 @@ async def change_password(request: Request, payload: PasswordChangeRequest) -> d
 
     async with app_state.session_factory() as session:
         row = await get_user(session, user.email)
-        if row is None or row.password_hash is None:
+        if row is None:
             raise api_exception(404, "not_found", "User not found")
+        if row.password_hash is None:
+            raise api_exception(
+                409,
+                "password_not_set",
+                "This account has no password. An administrator can set one.",
+            )
         try:
             app_state.password_hasher.verify(row.password_hash, payload.current_password)
         except Exception as exc:

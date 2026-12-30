@@ -136,3 +136,39 @@ def test_web_browser_knobs_have_reliability_first_defaults_and_ranges(
     for value in rejected:
         with pytest.raises(ValueError):
             validate_setting_value(key, value)
+
+
+def test_single_sign_on_account_settings_default_to_administrator_created_accounts() -> None:
+    provision = SETTINGS_REGISTRY["security.sso_auto_provision"]
+    domains = SETTINGS_REGISTRY["security.sso_auto_provision_domains"]
+
+    assert (provision.default, provision.value_type) == (False, "boolean")
+    assert (domains.default, domains.value_type) == ([], "string_list")
+    for spec in (provision, domains):
+        assert spec.application_scope == "next_operation"
+        assert spec.key in exposed_setting_keys()
+    validate_setting_value(provision.key, True)
+    validate_setting_value(domains.key, [])
+    validate_setting_value(domains.key, ["example.com", "sub.example.org"])
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "example.com",
+        [1],
+        ["@example.com"],
+        ["ada@example.com"],
+        ["example .com"],
+        [""],
+        [".example.com"],
+        ["example.com."],
+        ["example..com"],
+        ["example.com", "EXAMPLE.com"],
+        ["a" * 254],
+        [f"d{index}.example.com" for index in range(201)],
+    ],
+)
+def test_single_sign_on_account_domains_must_be_plain_email_domains(value: object) -> None:
+    with pytest.raises(ValueError, match="security.sso_auto_provision_domains"):
+        validate_setting_value("security.sso_auto_provision_domains", value)

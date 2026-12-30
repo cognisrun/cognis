@@ -504,11 +504,11 @@ async def create_user(
     session: AsyncSession,
     email: str,
     name: str | None,
-    password_hash: str,
+    password_hash: str | None,
     role: str = "user",
     avatar_image_id: str | None = None,
 ) -> User:
-    """Create a new user."""
+    """Create a new user. Without a password hash the account has no password login."""
     user = User(
         email=email,
         name=name,

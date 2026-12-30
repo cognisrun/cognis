@@ -49,6 +49,7 @@ from cognis.api.routes.app_contacts import router as app_contacts_router
 from cognis.api.routes.artifact_documents import router as artifact_documents_router
 from cognis.api.routes.artifacts import router as artifacts_router
 from cognis.api.routes.auth import router as auth_router
+from cognis.api.routes.auth_oidc import router as auth_oidc_router
 from cognis.api.routes.channels import router as channels_router
 from cognis.api.routes.content_lifecycle_rules import (
     router as content_lifecycle_rules_router,
@@ -129,6 +130,7 @@ from cognis.core.shutdown import (
     ShutdownCallbacks,
     ShutdownCoordinator,
 )
+from cognis.core.sso_login import SsoLoginStateCodec
 from cognis.core.step_evaluator import StepEvaluator
 from cognis.core.step_profiles import StepProfileRegistry
 from cognis.core.storage_stats import StorageStatsService
@@ -143,6 +145,7 @@ from cognis.core.workflow_registry import WorkflowRegistry
 from cognis.logging import get_logger, setup_logging
 from cognis.models.config import ProviderHealth
 from cognis.providers.auth.jwt import JWTAuthProvider
+from cognis.providers.auth.oidc import OidcClient, OidcClientSettings
 from cognis.providers.registry import ProviderRegistry, build_provider_registry
 from cognis.security import LoginRateLimiter, RequestRateLimiter, create_password_hasher
 from cognis.store.database import pool_snapshot
@@ -159,6 +162,8 @@ def _configure_read_rate_limiters(app: FastAPI) -> None:
         ("public_share_tile_rate_limiter", 600),
         ("public_share_tile_client_rate_limiter", 1200),
         ("map_tile_rate_limiter", 1200),
+        # Per client address: each single sign-on callback costs the provider a token request.
+        ("sso_callback_rate_limiter", 60),
     ):
         setattr(
             app.state,
@@ -543,6 +548,22 @@ def create_app(
         from cognis.mfa import MfaSecretCipher
 
         mfa_cipher = MfaSecretCipher(config_runtime.secrets_key_path)
+        # Single sign-on: nothing is fetched from the provider until the first sign-in.
+        oidc_client: OidcClient | None = None
+        sso_state_codec: SsoLoginStateCodec | None = None
+        if config_runtime.oidc_enabled:
+            oidc_client = OidcClient(
+                OidcClientSettings(
+                    issuer=config_runtime.oidc_issuer,
+                    client_id=config_runtime.oidc_client_id,
+                    client_secret=config_runtime.oidc_client_secret,
+                    scopes=config_runtime.oidc_scopes,
+                    redirect_uri=config_runtime.oidc_redirect_uri,
+                )
+            )
+            sso_state_codec = SsoLoginStateCodec(
+                mfa_cipher.key_material, issuer=config_runtime.oidc_issuer
+            )
         evidence_policy_fingerprint = trusted_evidence_policy_fingerprint(
             key=mfa_cipher.key_material,
             enabled=config_runtime.trusted_evidence_enabled,
@@ -1762,6 +1783,8 @@ def create_app(
         app.state.password_hasher = password_hasher
         app.state.auth_provider = auth_provider
         app.state.mfa_cipher = mfa_cipher
+        app.state.oidc_client = oidc_client
+        app.state.sso_state_codec = sso_state_codec
         app.state.providers = providers
         app.state.local_model_catalog = local_model_catalog
         app.state.login_rate_limiter = LoginRateLimiter()
@@ -2539,6 +2562,8 @@ def create_app(
         await managed_background_waits.stop()
         await content_access.stop()
         await official_store.aclose()
+        if oidc_client is not None:
+            await oidc_client.aclose()
         for loop_stop, _ in periodic_loops:
             loop_stop.set()
         for _, loop_task in periodic_loops:
@@ -2718,6 +2743,7 @@ def create_app(
 
         app.include_router(internal_offload_router)
     app.include_router(auth_router)
+    app.include_router(auth_oidc_router)
     app.include_router(profiling_router)
     from cognis.api.routes.hooks import router as hooks_router
 

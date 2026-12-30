@@ -79,6 +79,32 @@ Omit `redis.existingSecret` for the supported Redis-free profile. Remote
 observers then receive PostgreSQL-backed active-turn state and canonical
 Intaris recovery rather than owner-live token/thinking/tool detail.
 
+## Single sign-on
+
+Set the provider and the client to add sign-in through one OpenID Connect
+provider next to password login:
+
+```yaml
+config:
+  publicBaseUrl: https://cognis.example.com
+oidc:
+  issuer: https://idp.example.com/realms/main
+  clientId: cognis
+  existingSecret: cognis-oidc   # key client-secret; omit for a public client
+  displayName: Example ID
+```
+
+```bash
+kubectl -n cognis create secret generic cognis-oidc \
+  --from-literal=client-secret='REDACTED'
+```
+
+Register `<config.publicBaseUrl>/api/auth/oidc/callback` as the redirect URI at
+the provider. The chart refuses an issuer without a client ID or without
+`config.publicBaseUrl`. See the
+[deployment guide](../../../docs/guide/deployment.md#single-sign-on) for who can
+sign in and for troubleshooting.
+
 ## HA StatefulSet rollout, migration, and rollback
 
 HA controller pods have stable identities (`<release>-cognis-0`,

@@ -443,6 +443,7 @@ The system tab is the best place to confirm that a new deployment is healthy. It
 - provider health
 - database details
 - JWT key fingerprint
+- single sign-on provider and the state of its connection, when configured
 - configuration summary
 - system settings editor for advanced operators
 
@@ -458,6 +459,21 @@ Admins can manage users from settings, including:
 - delete users
 
 Individual users can also manage their own API keys and account details from the account area.
+
+With [single sign-on](deployment.md#single-sign-on) configured:
+
+- The user list shows how each person signs in: password, single sign-on, or both.
+- An administrator can create a user without a password. That user signs in
+  through the provider only, and their account area has no password or
+  authenticator section.
+- **Remove link** in the user editor detaches the provider identity and signs
+  the user out everywhere. The next single sign-on with the same email links the
+  account again.
+- Two system settings decide who gets an account automatically:
+  `security.sso_auto_provision` (off by default) creates an account at a
+  person's first single sign-on, and `security.sso_auto_provision_domains`
+  limits that to the listed email domains (empty allows every domain;
+  subdomains are not included).
 
 ## Recommended operator flow
 

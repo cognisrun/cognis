@@ -149,6 +149,21 @@ probes:
     timeoutSeconds: 3
     failureThreshold: 3
 
+# Single sign-on through one OpenID Connect provider, next to password login.
+# Set issuer and clientId to enable it; it needs config.publicBaseUrl. Register
+# <config.publicBaseUrl>/api/auth/oidc/callback as the redirect URI at the provider.
+oidc:
+  issuer: ""
+  clientId: ""
+  # Secret that holds the client secret. Empty means a public client (PKCE only).
+  existingSecret: ""
+  clientSecretKey: client-secret
+  scopes: "openid email profile"
+  # Label of the button on the login page.
+  displayName: "Single sign-on"
+  # Accept an email address the provider did not mark as verified.
+  trustUnverifiedEmail: false
+
 config:
   dataDir: /data
   publicBaseUrl: ""

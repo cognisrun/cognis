@@ -178,6 +178,76 @@ def test_trusted_evidence_allowlist_uses_optional_secret_reference() -> None:
     }
 
 
+_SSO_VALUES = (
+    "oidc.issuer=https://idp.example.com/realms/main",
+    "oidc.clientId=cognis",
+    "config.publicBaseUrl=https://cognis.example.com",
+)
+
+
+def _controller_env(*set_values: str) -> dict[str, dict[str, Any]]:
+    args = ["template", "cognis", str(CHART), "--namespace", "cognis"]
+    args.extend(["-f", str(EXAMPLES / "values-ha.yaml")])
+    for value in set_values:
+        args.extend(["--set", value])
+    resources = [item for item in yaml.safe_load_all(_helm(*args).stdout) if isinstance(item, dict)]
+    container = _one(resources, "StatefulSet")["spec"]["template"]["spec"]["containers"][0]
+    return {item["name"]: item for item in container["env"]}
+
+
+def test_single_sign_on_is_off_unless_configured() -> None:
+    assert not [name for name in _controller_env() if name.startswith("COGNIS_OIDC_")]
+
+
+def test_single_sign_on_reads_its_client_secret_from_a_secret() -> None:
+    env = _controller_env(
+        *_SSO_VALUES,
+        "oidc.existingSecret=cognis-sso",
+        "oidc.clientSecretKey=secret",
+        "oidc.displayName=Example ID",
+        "oidc.trustUnverifiedEmail=true",
+    )
+
+    assert env["COGNIS_OIDC_ISSUER"]["value"] == "https://idp.example.com/realms/main"
+    assert env["COGNIS_OIDC_CLIENT_ID"]["value"] == "cognis"
+    assert env["COGNIS_OIDC_CLIENT_SECRET"]["valueFrom"] == {
+        "secretKeyRef": {"name": "cognis-sso", "key": "secret"}
+    }
+    assert "value" not in env["COGNIS_OIDC_CLIENT_SECRET"]
+    assert env["COGNIS_OIDC_SCOPES"]["value"] == "openid email profile"
+    assert env["COGNIS_OIDC_DISPLAY_NAME"]["value"] == "Example ID"
+    assert env["COGNIS_OIDC_TRUST_UNVERIFIED_EMAIL"]["value"] == "true"
+    assert env["COGNIS_PUBLIC_BASE_URL"]["value"] == "https://cognis.example.com"
+
+
+def test_a_public_single_sign_on_client_has_no_secret() -> None:
+    env = _controller_env(*_SSO_VALUES)
+
+    assert env["COGNIS_OIDC_CLIENT_ID"]["value"] == "cognis"
+    assert "COGNIS_OIDC_CLIENT_SECRET" not in env
+    assert env["COGNIS_OIDC_TRUST_UNVERIFIED_EMAIL"]["value"] == "false"
+
+
+@pytest.mark.parametrize(
+    ("set_values", "message"),
+    [
+        (["oidc.issuer=https://idp.example.com"], "oidc.issuer requires oidc.clientId"),
+        (["oidc.clientId=cognis"], "oidc.clientId requires oidc.issuer"),
+        (
+            ["oidc.issuer=https://idp.example.com", "oidc.clientId=cognis"],
+            "oidc.issuer requires config.publicBaseUrl",
+        ),
+    ],
+)
+def test_incomplete_single_sign_on_values_are_rejected(set_values: list[str], message: str) -> None:
+    args = ["template", "cognis", str(CHART), "-f", str(EXAMPLES / "values-simple.yaml")]
+    for value in set_values:
+        args.extend(["--set", value])
+    result = _helm(*args, check=False)
+    assert result.returncode != 0
+    assert message in result.stderr
+
+
 def test_ha_migration_job_is_preinstall_preupgrade_hook() -> None:
     job = _one(_render("values-ha.yaml"), "Job")
     annotations = job["metadata"]["annotations"]

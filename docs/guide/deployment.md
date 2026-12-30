@@ -87,8 +87,8 @@ detected, but its download fails because the build has no network.
 
 The controller contacts only the services you configure: its database, Redis,
 Mnemory, Intaris, Qdrant, S3, LLM and embedding providers, MCP servers,
-channels and the Bitwarden or Vaultwarden servers that users connect (see
-*Vault connections*). Apart from those, it makes outbound requests only for features whose
+channels, the single sign-on provider (see *Single sign-on*) and the Bitwarden
+or Vaultwarden servers that users connect (see *Vault connections*). Apart from those, it makes outbound requests only for features whose
 purpose is to fetch something, and only when someone uses them:
 
 - `web_search` and `web_fetch`;
@@ -966,6 +966,83 @@ The HA chart uses two replicas, a StatefulSet rolling update, and a PDB with
 `minAvailable: 1`. The StatefulSet controller replaces one ordinal at a time.
 The external watchdog verifies availability during the update because the PDB
 does not control normal StatefulSet replacement order.
+
+## Single sign-on
+
+Cognis can sign people in through one OpenID Connect provider, such as Keycloak,
+Microsoft Entra ID, Google Workspace, Okta or Authentik. Password login stays
+available next to it, so a local administrator can still sign in when the
+provider is down.
+
+1. Set `COGNIS_PUBLIC_BASE_URL` to the address people open Cognis at, for example
+   `https://cognis.example.com`.
+2. Register a client (application) for Cognis at the provider:
+   - type: web application with the authorization code flow and PKCE;
+   - redirect URI: `https://cognis.example.com/api/auth/oidc/callback`;
+   - scopes: `openid`, `email` and `profile`.
+3. Give Cognis the provider's issuer and the client:
+
+   ```bash
+   COGNIS_OIDC_ISSUER=https://idp.example.com/realms/main
+   COGNIS_OIDC_CLIENT_ID=cognis
+   COGNIS_OIDC_CLIENT_SECRET=...        # omit for a public client
+   COGNIS_OIDC_DISPLAY_NAME=Example ID  # optional label of the button
+   ```
+
+   With the Helm chart, set `oidc.issuer`, `oidc.clientId` and
+   `oidc.existingSecret`, a Secret that holds the client secret under the key
+   `client-secret`.
+4. Restart the controller. The login page shows **Continue with Example ID**.
+
+The issuer must be the `issuer` value of the provider's
+`/.well-known/openid-configuration`, character for character, and use HTTPS
+(`http` works for `localhost` only). Keep the client secret in your secret
+store, not in a values file.
+
+### Who can sign in
+
+- A person whose verified email at the provider matches a Cognis user signs in
+  as that user. The first sign-in links the account to the provider identity.
+  Later sign-ins use the link, so a changed email at the provider never moves a
+  person to another account.
+- People without a Cognis account are refused. To let them in, turn on
+  **Create accounts on first single sign-on** in Settings → System
+  (`security.sso_auto_provision`), and optionally list the allowed email domains
+  in `security.sso_auto_provision_domains`. New accounts get the role `user` and
+  no password.
+- The first administrator is created on the setup page as before. Single
+  sign-on never creates an administrator. An administrator can create a user
+  without a password in Settings → Users; that user signs in through the
+  provider only.
+- A disabled Cognis account cannot sign in. Removing a person at the provider
+  does not end a Cognis session that already exists: disable the Cognis account
+  too.
+
+The provider decides how people prove who they are, including the second
+factor. The Cognis MFA policy applies to password logins only. Signing out of
+Cognis does not sign the person out of the provider.
+
+Whoever administers the provider can sign in as any Cognis user, including
+administrators. Use a provider you trust with that.
+
+### When a sign-in fails
+
+The login page says why. The controller logs `sso: sign-in failed` with a code
+and a reason, never with tokens or personal data, and Settings → System shows
+the state of the provider connection.
+
+| The login page says | Check |
+|---|---|
+| Single sign-on is not available right now | The issuer URL, the client secret, the redirect URI at the provider, and that the controller can reach the provider over HTTPS |
+| The sign-in took too long or was started elsewhere | People open Cognis at `COGNIS_PUBLIC_BASE_URL`, cookies are allowed, and the sign-in finished within 10 minutes |
+| There is no Cognis account for you yet | Create the user, or turn on account creation for their email domain |
+| The provider did not share your email address | The client may request the `email` scope, and the provider puts `email` into the ID token or its UserInfo response |
+| Your email address is not verified at the provider | Verify the address at the provider. Set `COGNIS_OIDC_TRUST_UNVERIFIED_EMAIL=true` only when the provider itself assigns the addresses |
+| This account is linked to another single sign-on identity | Settings → Users → Edit → **Remove link**, then let the person sign in again |
+
+Not supported: several providers, SAML, roles from provider groups, single
+logout, a UI served from another origin than the API, and the macOS companion,
+which keeps password sign-in.
 
 ## Multi-user hardening
 

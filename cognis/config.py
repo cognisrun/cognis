@@ -52,6 +52,43 @@ def _bool_env(name: str, default: bool) -> bool:
     raise ValueError(f"{name} must be a boolean")
 
 
+_OIDC_DEFAULT_SCOPES = ("openid", "email", "profile")
+_OIDC_DEFAULT_DISPLAY_NAME = "Single sign-on"
+_OIDC_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+# RFC 6749 scope-token characters.
+_OIDC_SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")
+
+
+def oidc_url_allowed(url: str, *, allow_query: bool = False) -> bool:
+    """Whether a single sign-on URL is absolute and uses TLS.
+
+    Plain HTTP is accepted for a loopback host only, for local development.
+    """
+    try:
+        parsed = urlsplit(url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return False
+    if not hostname or port == 0 or parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.fragment or (parsed.query and not allow_query):
+        return False
+    if parsed.scheme == "https":
+        return True
+    return parsed.scheme == "http" and hostname in _OIDC_LOOPBACK_HOSTS
+
+
+def _oidc_scopes(raw: str) -> tuple[str, ...]:
+    """Parse a space- or comma-separated scope list, keeping the first of each."""
+    scopes = tuple(dict.fromkeys(raw.replace(",", " ").split()))
+    if not scopes:
+        return _OIDC_DEFAULT_SCOPES
+    if any(_OIDC_SCOPE_TOKEN.fullmatch(scope) is None for scope in scopes):
+        raise ValueError("COGNIS_OIDC_SCOPES contains an invalid scope")
+    return scopes
+
+
 def _trusted_proxy_cidrs(raw: str) -> tuple[str, ...]:
     cidrs = tuple(value.strip() for value in raw.split(",") if value.strip())
     for cidr in cidrs:
@@ -294,6 +331,24 @@ class CognisConfig:
     recording_max_duration_hours: int = 12
     recording_max_total_duration_hours: int = 8
     recording_scratch_max_bytes: int = 2048 * 1024 * 1024
+
+    # Single sign-on through one OpenID Connect provider (enabled by issuer + client ID)
+    oidc_issuer: str = ""
+    oidc_client_id: str = ""
+    oidc_client_secret: str = ""
+    oidc_scopes: tuple[str, ...] = _OIDC_DEFAULT_SCOPES
+    oidc_display_name: str = _OIDC_DEFAULT_DISPLAY_NAME
+    oidc_trust_unverified_email: bool = False
+
+    @property
+    def oidc_enabled(self) -> bool:
+        """Whether single sign-on is configured."""
+        return bool(self.oidc_issuer and self.oidc_client_id)
+
+    @property
+    def oidc_redirect_uri(self) -> str:
+        """The callback URL to register at the identity provider."""
+        return f"{self.public_base_url}/api/auth/oidc/callback"
 
 
 def load_config() -> CognisConfig:
@@ -578,6 +633,14 @@ def load_config() -> CognisConfig:
             minimum=5.0,
             maximum=120.0,
         ),
+        oidc_issuer=os.environ.get("COGNIS_OIDC_ISSUER", "").strip(),
+        oidc_client_id=os.environ.get("COGNIS_OIDC_CLIENT_ID", "").strip(),
+        # Compose represents an unset secret as an empty string: a public client.
+        oidc_client_secret=os.environ.get("COGNIS_OIDC_CLIENT_SECRET", ""),
+        oidc_scopes=_oidc_scopes(os.environ.get("COGNIS_OIDC_SCOPES", "")),
+        oidc_display_name=os.environ.get("COGNIS_OIDC_DISPLAY_NAME", "").strip()
+        or _OIDC_DEFAULT_DISPLAY_NAME,
+        oidc_trust_unverified_email=_bool_env("COGNIS_OIDC_TRUST_UNVERIFIED_EMAIL", False),
     )
     _validate_config(config, controller_id_explicit=controller_id_explicit)
     return config
@@ -606,6 +669,7 @@ def _validate_config(config: CognisConfig, *, controller_id_explicit: bool) -> N
             or parsed.path not in {"", "/"}
         ):
             raise ValueError("COGNIS_CONTROLLER_INTERNAL_URL must be an absolute HTTP(S) origin")
+    _validate_oidc(config)
     if config.runtime_mode != "ha":
         return
     errors: list[str] = []
@@ -628,6 +692,41 @@ def _validate_config(config: CognisConfig, *, controller_id_explicit: bool) -> N
         errors.append("COGNIS_CONTROLLER_INTERNAL_URL must be set")
     if errors:
         raise ValueError("Invalid HA configuration: " + "; ".join(errors))
+
+
+def _validate_oidc(config: CognisConfig) -> None:
+    """Reject a partial single sign-on configuration before the server starts."""
+    if not config.oidc_issuer and not config.oidc_client_id:
+        return
+    if not config.oidc_enabled:
+        raise ValueError("COGNIS_OIDC_ISSUER and COGNIS_OIDC_CLIENT_ID must be set together")
+    if not oidc_url_allowed(config.oidc_issuer):
+        raise ValueError(
+            "COGNIS_OIDC_ISSUER must be an https URL without query or fragment "
+            "(http is accepted for localhost)"
+        )
+    if "openid" not in config.oidc_scopes:
+        raise ValueError("COGNIS_OIDC_SCOPES must contain 'openid'")
+    if len(config.oidc_display_name) > 60:
+        raise ValueError("COGNIS_OIDC_DISPLAY_NAME must be at most 60 characters")
+    try:
+        base = urlsplit(config.public_base_url)
+        valid_base = (
+            base.scheme in {"http", "https"}
+            and bool(base.hostname)
+            and base.port != 0
+            and base.username is None
+            and base.password is None
+            and not base.query
+            and not base.fragment
+        )
+    except ValueError:
+        valid_base = False
+    if not valid_base:
+        raise ValueError(
+            "COGNIS_PUBLIC_BASE_URL must be an absolute HTTP(S) URL when single sign-on "
+            "is configured: the identity provider redirects to it"
+        )
 
 
 def _valid_origin_hostname(hostname: str) -> bool:
@@ -711,6 +810,15 @@ ENV_TEMPLATE = """\
 # COGNIS_BROWSER_SESSION_TTL_SECONDS=2592000
 # COGNIS_SESSION_COOKIE_DOMAIN=
 # COGNIS_SESSION_COOKIE_SAMESITE=lax
+
+# Single sign-on (one OpenID Connect provider; needs COGNIS_PUBLIC_BASE_URL)
+# Register <COGNIS_PUBLIC_BASE_URL>/api/auth/oidc/callback as the redirect URI.
+# COGNIS_OIDC_ISSUER=https://idp.example.com/realms/main
+# COGNIS_OIDC_CLIENT_ID=cognis
+# COGNIS_OIDC_CLIENT_SECRET=
+# COGNIS_OIDC_SCOPES=openid email profile
+# COGNIS_OIDC_DISPLAY_NAME=Single sign-on
+# COGNIS_OIDC_TRUST_UNVERIFIED_EMAIL=false
 
 # MCP OAuth refresh (controller-owned, wall-clock bounded)
 # COGNIS_MCP_OAUTH_REFRESH_TIMEOUT_SECONDS=30

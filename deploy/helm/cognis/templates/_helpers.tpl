@@ -41,6 +41,11 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if ne .Values.database.type "postgresql" }}{{ fail "migration.enabled=true requires database.type=postgresql" }}{{ end -}}
 {{- if not .Values.database.existingSecret }}{{ fail "migration.enabled=true requires database.existingSecret" }}{{ end -}}
 {{- end -}}
+{{- if or .Values.oidc.issuer .Values.oidc.clientId -}}
+{{- if not .Values.oidc.issuer }}{{ fail "oidc.clientId requires oidc.issuer" }}{{ end -}}
+{{- if not .Values.oidc.clientId }}{{ fail "oidc.issuer requires oidc.clientId" }}{{ end -}}
+{{- if not .Values.config.publicBaseUrl }}{{ fail "oidc.issuer requires config.publicBaseUrl" }}{{ end -}}
+{{- end -}}
 {{- if eq .Values.mode "ha" -}}
 {{- if lt (int .Values.replicaCount) 2 }}{{ fail "mode=ha requires replicaCount >= 2" }}{{ end -}}
 {{- if ne .Values.database.type "postgresql" }}{{ fail "mode=ha requires database.type=postgresql" }}{{ end -}}
@@ -77,6 +82,25 @@ app.kubernetes.io/instance: {{ .Release.Name }}
   value: {{ .Values.config.intarisUrl | quote }}
 - name: COGNIS_PUBLIC_BASE_URL
   value: {{ .Values.config.publicBaseUrl | quote }}
+{{- if .Values.oidc.issuer }}
+- name: COGNIS_OIDC_ISSUER
+  value: {{ .Values.oidc.issuer | quote }}
+- name: COGNIS_OIDC_CLIENT_ID
+  value: {{ .Values.oidc.clientId | quote }}
+{{- if .Values.oidc.existingSecret }}
+- name: COGNIS_OIDC_CLIENT_SECRET
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.oidc.existingSecret | quote }}
+      key: {{ .Values.oidc.clientSecretKey | quote }}
+{{- end }}
+- name: COGNIS_OIDC_SCOPES
+  value: {{ .Values.oidc.scopes | quote }}
+- name: COGNIS_OIDC_DISPLAY_NAME
+  value: {{ .Values.oidc.displayName | quote }}
+- name: COGNIS_OIDC_TRUST_UNVERIFIED_EMAIL
+  value: {{ .Values.oidc.trustUnverifiedEmail | quote }}
+{{- end }}
 - name: COGNIS_LOG_LEVEL
   value: {{ .Values.config.logLevel | quote }}
 - name: COGNIS_LOG_FORMAT

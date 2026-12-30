@@ -10,7 +10,9 @@
   import Input from '$lib/components/ui/Input.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import { auth } from '$lib/stores/auth';
+  import { loadSsoMethod, safeReturnPath, ssoErrorMessage, ssoLoginUrl } from '$lib/auth/sso';
   import { isCancellation } from '$lib/document-coordination';
+  import type { SsoMethod } from '$lib/types/api';
 
   let bootstrapping = true;
   let email = '';
@@ -23,26 +25,46 @@
   let qrDataUrl = '';
   let code = '';
   let recoveryCodes: string[] = [];
+  let sso: SsoMethod | null = null;
+  let leaving = false;
 
   function returnTarget(): string {
-    const target = $page.url.searchParams.get('returnTo');
-    return target && target.startsWith('/') ? target : '/';
+    return safeReturnPath($page.url.searchParams.get('returnTo'));
   }
 
   onMount(() => {
     void (async () => {
+      // Asked beside the session check, so the form appears once, with or without the provider's button.
+      const ssoMethod = loadSsoMethod();
       try {
         await auth.bootstrap();
+        // The server returned here from the provider: the session it created becomes this profile's login.
+        if (auth.getSnapshot().status !== 'authenticated' && $page.url.searchParams.get('sso') === 'complete') {
+          await auth.completeSso();
+        }
         if (auth.getSnapshot().status === 'authenticated') {
           await goto(returnTarget(), { replaceState: true });
+        } else {
+          error = ssoErrorMessage($page.url.searchParams.get('sso_error')) ?? '';
         }
       } catch (caughtError) {
         if (!isCancellation(caughtError)) error = caughtError instanceof Error ? caughtError.message : 'Unable to verify your session.';
       } finally {
+        sso = await ssoMethod;
         bootstrapping = false;
       }
     })();
+    // Back from the provider can restore this page as it was left.
+    const restored = (event: PageTransitionEvent) => { if (event.persisted) leaving = false; };
+    window.addEventListener('pageshow', restored);
+    return () => window.removeEventListener('pageshow', restored);
   });
+
+  function startSso(): void {
+    if (!sso) return;
+    leaving = true;
+    window.location.assign(ssoLoginUrl(sso, returnTarget()));
+  }
 
   async function handleSubmit(event: SubmitEvent): Promise<void> {
     event.preventDefault();
@@ -162,10 +184,20 @@
           </p>
         {/if}
 
-        <Button class="w-full justify-center" type="submit" disabled={submitting}>
+        <Button class="w-full justify-center" type="submit" disabled={submitting || leaving}>
           {submitting ? 'Signing in…' : 'Sign in'}
         </Button>
       </form>
+      {#if sso}
+        <div class="flex items-center gap-3 text-xs text-muted" aria-hidden="true">
+          <span class="h-px flex-1 bg-separator/60"></span>
+          <span>or</span>
+          <span class="h-px flex-1 bg-separator/60"></span>
+        </div>
+        <Button class="w-full justify-center" variant="secondary" onclick={startSso} disabled={submitting || leaving}>
+          {leaving ? 'Opening sign-in…' : `Continue with ${sso.display_name}`}
+        </Button>
+      {/if}
       {/if}
     </div>
   </Card>

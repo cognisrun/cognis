@@ -41,5 +41,12 @@ async def test_auth_me_producer_returns_flat_identity_for_the_browser_contract(
     route = next(route for route in router.routes if route.path == "/api/auth/me")
     assert route.endpoint is me
     response = (await me(request)).model_dump()
-    assert response == {"email": MEMBER, "name": user.name, "role": "user", "avatar_url": None}
+    assert response == {
+        "email": MEMBER,
+        "name": user.name,
+        "role": "user",
+        "avatar_url": None,
+        # This row has no password hash.
+        "has_password": False,
+    }
     assert "user" not in response

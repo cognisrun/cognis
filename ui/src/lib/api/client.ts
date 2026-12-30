@@ -47,6 +47,7 @@ import type {
   StoreUpdateResult,
   StoreVisibilityRequest,
   ApiKeyCreateResponse,
+  AuthMethodsResponse,
   Agent,
   AgentGrant,
   AttentionActionDetail,
@@ -746,6 +747,11 @@ export const api = {
       return request<UserSummary>('/api/auth/me');
     },
 
+    /** How people sign in to this server; `sso` is null without a single sign-on provider. */
+    methods(): Promise<AuthMethodsResponse> {
+      return request<AuthMethodsResponse>('/api/auth/methods', { auth: false });
+    },
+
     changePassword(payload: { current_password: string; new_password: string }): Promise<{ ok: boolean }> {
       return request<{ ok: boolean }>('/api/auth/change-password', {
         method: 'POST',
@@ -815,6 +821,13 @@ export const api = {
     enable(email: string): Promise<UserDetail> {
       return request<UserDetail>(`/api/v1/admin/users/${encodeURIComponent(email)}/enable`, {
         method: 'POST'
+      });
+    },
+
+    /** Remove the user's single sign-on link and end their sessions; the next sign-on by email links again. */
+    unlinkSso(email: string): Promise<UserDetail> {
+      return request<UserDetail>(`/api/v1/admin/users/${encodeURIComponent(email)}/sso-identity`, {
+        method: 'DELETE'
       });
     },
 

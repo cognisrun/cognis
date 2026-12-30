@@ -19,10 +19,140 @@ POST /api/auth/login
 ```
 
 MVP supports: username + password (**argon2id**), API key.
-Future: OAuth 2.0 / OIDC, passkeys.
+Single sign-on through one OpenID Connect provider is described below.
+Future: passkeys.
 
 Password hashing: argon2id with `time_cost=3, memory_cost=65536 (64 MiB),
 parallelism=4`. No bcrypt — argon2id is the modern standard.
+
+### Single Sign-On (OIDC)
+
+Cognis can delegate sign-in to one OpenID Connect provider. Password login
+stays available next to it, so a local administrator can still sign in when the
+provider is unreachable.
+
+**Configuration** is infrastructure configuration:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `COGNIS_OIDC_ISSUER` | Issuer URL, exactly as the provider reports it | unset |
+| `COGNIS_OIDC_CLIENT_ID` | Client ID registered for Cognis | unset |
+| `COGNIS_OIDC_CLIENT_SECRET` | Client secret; unset means a public client that relies on PKCE | unset |
+| `COGNIS_OIDC_SCOPES` | Requested scopes; must contain `openid` | `openid email profile` |
+| `COGNIS_OIDC_DISPLAY_NAME` | Label of the sign-in button | `Single sign-on` |
+| `COGNIS_OIDC_TRUST_UNVERIFIED_EMAIL` | Accept an email the provider did not mark as verified | `false` |
+
+Single sign-on is enabled when the issuer and the client ID are set. It
+requires `COGNIS_PUBLIC_BASE_URL`: the redirect URI to register at the provider
+is `<COGNIS_PUBLIC_BASE_URL>/api/auth/oidc/callback`. An incomplete
+configuration fails at startup. Every provider URL must use `https`; plain
+`http` is accepted for `localhost` only.
+
+Provider metadata and signing keys are fetched on first use and cached for an
+hour, so an unreachable provider never blocks startup. A failed refresh keeps
+the cached copy; with nothing cached the provider is asked again after five
+seconds, not for each attempt. An unknown signing key ID fetches the keys again,
+at most once a minute. The token request is never retried, because an
+authorization code is single-use.
+
+**Flow** (authorization code with PKCE `S256`):
+
+```
+GET /api/auth/methods        → {password, sso: {display_name, login_url} | null}
+GET /api/auth/oidc/login     → 302 to the provider (?returnTo=<path>)
+GET /api/auth/oidc/callback  → 302 to /login?sso=complete&returnTo=<path>
+                               or /login?sso_error=<code>
+```
+
+All three routes are public. The two `oidc` routes answer `404` when single
+sign-on is not configured.
+
+1. `login` creates `state`, `nonce` and the PKCE verifier. It seals them with
+   the return path into the cookie `cognis_sso_state` (`HttpOnly`,
+   `SameSite=Lax`, path `/api/auth/oidc`, 10 minutes). The value is encrypted
+   and authenticated with a key derived from the Cognis secrets key and is bound
+   to the issuer. The controller keeps no other state, so any replica can
+   complete a sign-in that another replica started. A new attempt replaces the
+   cookie of an earlier one.
+2. `callback` first compares `state` with the cookie; a response this browser
+   did not ask for goes no further. It then exchanges the code and validates
+   the ID token: signature against the provider's JWKS (`RS256/384/512` and
+   `ES256/384/512` only, never a shared-secret algorithm), `iss`, `aud` and
+   `azp`, `exp`, `iat` and `nonce`. When the ID token carries no email, the
+   claims come from the UserInfo endpoint, whose `sub` must match.
+3. It resolves the Cognis user, creates a normal browser session, clears the
+   state cookie and redirects to the login page, which completes the sign-in in
+   the UI. `returnTo` keeps a path on the same origin of at most 1024
+   characters; anything else becomes `/`.
+
+Callbacks are limited to 60 per minute for one client address and replica,
+because each one with a live state costs the provider a token request.
+
+**Account resolution.** The table `user_sso_identities` binds one provider
+identity `(issuer, sub)` to one Cognis user, and one user to at most one
+identity per issuer.
+
+1. A known `(issuer, sub)` signs in as its linked user. The email claim is not
+   consulted again, so a changed or reassigned email at the provider cannot
+   move a person to another account.
+2. Otherwise the email must be present and verified (`email_verified=true`,
+   unless `COGNIS_OIDC_TRUST_UNVERIFIED_EMAIL` is set). An existing user with
+   that email (compared without case) is linked and signed in. When several
+   users differ only by case, only an exact match is linked.
+3. Otherwise, when `security.sso_auto_provision` is on and the email domain is
+   listed in `security.sso_auto_provision_domains` (empty allows every domain;
+   subdomains are not included), Cognis creates a user with the role `user`,
+   the lower-case email and no password, and links it. Both settings default to
+   administrator-created accounts and apply to the next sign-in.
+4. Otherwise the sign-in is rejected.
+
+A disabled account is rejected. So is a user already linked to another `sub` of
+the same issuer; an administrator removes the link at the configured provider
+with `DELETE /api/v1/admin/users/:email/sso-identity`, which also revokes that
+user's sessions. The `system` user never signs in this way. Two first sign-ins
+of one identity are decided by the table's unique constraints; the loser
+resolves again and signs in to the winner's link.
+
+The first administrator is created by the setup page as before. With single
+sign-on configured an administrator can create a user without a password, who
+then signs in through the provider only. User responses carry `has_password`
+and `sso_linked`; the profile carries `has_password`.
+
+| `sso_error` | Meaning |
+|---|---|
+| `unavailable` | The provider could not be reached or returned an invalid answer |
+| `provider_denied` | The provider or the user refused the request |
+| `expired` | The sign-in attempt is missing, expired, or does not match this browser |
+| `email_missing` | The provider released no email for a first sign-in |
+| `email_unverified` | The provider did not mark the email as verified |
+| `not_provisioned` | No Cognis account exists and automatic creation does not apply |
+| `account_disabled` | The Cognis account is disabled |
+| `identity_conflict` | The account is linked to another identity of this provider |
+| `rate_limited` | Too many sign-in attempts from this address |
+
+**MFA.** The provider owns the second factor. A single sign-on creates the
+session directly; `security.mfa_policy` and enrolled TOTP factors apply to
+password logins only. An account without a password cannot enroll TOTP or
+change a password (`409 password_not_set`); an administrator can set one.
+
+**Sessions and logout.** A single sign-on issues the same opaque browser
+session as a password login, with the same expiry, refresh and `auth_version`
+revocation. Logout ends the Cognis session only. Removing a person at the
+provider does not end an existing Cognis session: disable the Cognis account.
+
+**Trust.** Whoever controls the configured provider can sign in as any Cognis
+user it names: by the linked subject, or, for a user without a link, by a
+verified email. That includes administrators. Configure a provider you trust
+with that authority.
+
+**Diagnostics.** Failed sign-ins are logged with their `sso_error` code and a
+content-free reason, never with tokens, codes or claims. The administrator
+diagnostics report the issuer and the outcome of the last metadata or key fetch
+(`sso_issuer`, `sso_status`, `sso_error`).
+
+**Not covered:** several providers, SAML, group-to-role mapping, single logout,
+a UI served from another origin than the API, and the macOS companion, whose
+web view does not follow the provider redirect and keeps password sign-in.
 
 ### JWT Token Structure
 
@@ -445,6 +575,8 @@ Two complementary audit mechanisms:
 | Threat | Mitigation |
 |--------|-----------|
 | User impersonation | JWT with short TTL, ES256 |
+| Reassigned or spoofed email at the identity provider | Accounts bind to `(issuer, sub)`; a first link requires a verified email |
+| Forged or replayed single sign-on response | `state` and `nonce` bound to an encrypted browser cookie, PKCE, ID token signature and audience checks |
 | Cross-tenant access | User-scoped queries, controller-mediated service calls |
 | Secret exfiltration | Encrypted at rest, executor gets only allowed secrets |
 | Prompt injection via tools | Intaris evaluates, non-bypassable for destructive tools |

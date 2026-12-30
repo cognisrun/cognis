@@ -357,10 +357,13 @@ provider URLs, or secrets.
 
 ```
 POST   /api/auth/login           → Authenticate, get JWT (email + password)
+GET    /api/auth/methods         → Sign-in methods of this server (public): {password, sso: {display_name, login_url} | null}
+GET    /api/auth/oidc/login      → Start single sign-on: 302 to the provider (?returnTo=<path>; 404 when not configured)
+GET    /api/auth/oidc/callback   → Finish single sign-on: 302 to /login?sso=complete or /login?sso_error=<code>
 POST   /api/auth/refresh         → Refresh JWT
 POST   /api/auth/logout          → Invalidate token
-POST   /api/auth/change-password → Change current user's password
-GET    /api/auth/me              → Current user info (email, name, role, avatar_url)
+POST   /api/auth/change-password → Change current user's password (409 password_not_set for an account without one)
+GET    /api/auth/me              → Current user info (email, name, role, avatar_url, has_password)
 PATCH  /api/auth/me              → Update current user's profile (name, avatar_image_id; null removes the avatar)
 GET    /api/v1/users/:email/avatar → Active user's current avatar image (any signed-in user; 404 when none)
 GET    /api/v1/auth/api-keys     → List current user's API keys
@@ -381,7 +384,13 @@ PATCH  /api/v1/admin/users/:email       → Update user (name, role, password, a
 DELETE /api/v1/admin/users/:email       → Hard delete user + cascade (?confirm=true)
 POST   /api/v1/admin/users/:email/disable → Disable user (soft delete)
 POST   /api/v1/admin/users/:email/enable  → Re-enable user
+DELETE /api/v1/admin/users/:email/sso-identity → Remove the user's single sign-on link and end their sessions
 ```
+
+User responses carry `has_password` and `sso_linked`. `password` is optional
+on create only when single sign-on is configured; such a user signs in through
+the provider. The single sign-on flow, its error codes and account resolution
+are specified in [07-security-identity.md](07-security-identity.md#single-sign-on-oidc).
 
 Safety guards:
 - Cannot delete/disable yourself

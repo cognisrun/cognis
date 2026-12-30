@@ -364,6 +364,15 @@ async def update_onboarding_state(
     return OnboardingStateResponse(status=payload.status)
 
 
+async def _sso_diagnostics(request: Request) -> dict[str, Any]:
+    """Single sign-on configuration and the outcome of the last provider request."""
+    client = getattr(request.app.state, "oidc_client", None)
+    if client is None:
+        return {"sso_issuer": None, "sso_status": "not_configured", "sso_error": None}
+    health = await client.health()
+    return {"sso_issuer": client.issuer, "sso_status": health.status, "sso_error": health.error}
+
+
 @router.get("/api/v1/system/diagnostics", response_model=SystemDiagnosticsResponse)
 async def diagnostics(request: Request) -> SystemDiagnosticsResponse:
     require_admin(request)
@@ -432,6 +441,7 @@ async def diagnostics(request: Request) -> SystemDiagnosticsResponse:
             "log_level": config.log_level,
             "log_format": config.log_format,
             "cors_origins": config.cors_origins,
+            **await _sso_diagnostics(request),
         },
         providers=provider_rows,
         agents={

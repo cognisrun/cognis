@@ -90,6 +90,27 @@
         "maxAgeSeconds"
       ]
     },
+    "oidc": {
+      "type": "object",
+      "properties": {
+        "issuer": {"type": "string"},
+        "clientId": {"type": "string"},
+        "existingSecret": {"type": "string"},
+        "clientSecretKey": {"type": "string", "minLength": 1},
+        "scopes": {"type": "string"},
+        "displayName": {"type": "string", "maxLength": 60},
+        "trustUnverifiedEmail": {"type": "boolean"}
+      },
+      "required": [
+        "issuer",
+        "clientId",
+        "existingSecret",
+        "clientSecretKey",
+        "scopes",
+        "displayName",
+        "trustUnverifiedEmail"
+      ]
+    },
     "topologySpreadConstraints": {
       "type": "array"
     }

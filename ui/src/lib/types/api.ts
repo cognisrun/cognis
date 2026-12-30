@@ -34,6 +34,8 @@ export interface UserSummary {
   name: string | null;
   role: UserRole;
   avatar_url?: string | null;
+  /** False for an account that signs in only through single sign-on. Sign-in responses omit it. */
+  has_password?: boolean;
 }
 
 export interface UserDetail extends UserSummary {
@@ -44,14 +46,28 @@ export interface UserDetail extends UserSummary {
   disabled_at: string | null;
   disabled_by: string | null;
   avatar_image_id: string | null;
+  /** True when an identity of the configured single sign-on provider is linked to the account. */
+  sso_linked?: boolean;
 }
 
+/** Without a password the account signs in through single sign-on only. */
 export interface UserCreatePayload {
   email: string;
   name?: string | null;
-  password: string;
+  password?: string;
   role?: UserRole;
   avatar_image_id?: string | null;
+}
+
+export interface SsoMethod {
+  display_name: string;
+  login_url: string;
+}
+
+/** The sign-in methods this server offers (`GET /api/auth/methods`). */
+export interface AuthMethodsResponse {
+  password: boolean;
+  sso: SsoMethod | null;
 }
 
 /** `avatar_image_id: null` removes the avatar; omit it to keep the current one. */

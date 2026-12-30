@@ -261,6 +261,21 @@ class SetupRequest(BaseModel):
     password: str = Field(min_length=8)
 
 
+class SsoMethodResponse(BaseModel):
+    """The single sign-on provider the login page offers."""
+
+    display_name: str
+    # Open in the browser itself (not fetch): it redirects to the provider.
+    login_url: str
+
+
+class AuthMethodsResponse(BaseModel):
+    """The ways to sign in to this server."""
+
+    password: bool = True
+    sso: SsoMethodResponse | None = None
+
+
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
@@ -395,6 +410,10 @@ class UserResponse(BaseModel):
     disabled_by: str | None = None
     avatar_image_id: str | None = None
     avatar_url: str | None = None
+    # False for an account that signs in only through single sign-on.
+    has_password: bool = True
+    # Linked to an identity at the configured single sign-on provider.
+    sso_linked: bool = False
 
 
 class UserDataDeleteResponse(BaseModel):
@@ -407,7 +426,8 @@ class UserDataDeleteResponse(BaseModel):
 class UserCreateRequest(BaseModel):
     email: EmailStr
     name: str | None = None
-    password: str = Field(min_length=8)
+    # Omit for an account that signs in only through single sign-on.
+    password: str | None = Field(default=None, min_length=8)
     role: str = "user"
     # An image the admin uploaded; the user receives their own copy.
     avatar_image_id: str | None = None
@@ -432,6 +452,8 @@ class ProfileResponse(BaseModel):
     name: str | None = None
     role: str
     avatar_url: str | None = None
+    # False for an account that signs in only through single sign-on.
+    has_password: bool = True
 
 
 class UserDisplayPreferences(BaseModel):

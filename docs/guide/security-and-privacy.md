@@ -57,6 +57,32 @@ WebAuthn and passkeys are intentionally deferred. The challenge responses
 include a method discriminator so a future release can add another method
 without changing the password-login contract.
 
+## Single sign-on
+
+An operator can add sign-in through one OpenID Connect provider next to password
+login; the [deployment guide](deployment.md#single-sign-on) has the setup.
+
+- The provider owns authentication, including the second factor.
+  `security.mfa_policy` and enrolled authenticator apps apply to password logins
+  only.
+- Cognis links a provider identity to one account on the first sign-in, by
+  verified email. After that only the link counts, so a changed or reassigned
+  email at the provider cannot move a person to another account.
+- People without an account are refused unless an administrator turns on
+  `security.sso_auto_provision`. New accounts get the role `user`; single sign-on
+  never grants the administrator role.
+- An account without a password signs in through the provider only. It cannot
+  change a password or enroll an authenticator app until an administrator sets a
+  password.
+- Signing out ends the Cognis session, not the session at the provider.
+  Disabling a Cognis account ends its access even when the provider still lists
+  the person.
+- Whoever administers the provider can sign in as any Cognis user. Choose a
+  provider you trust with that.
+
+Cognis keeps no provider tokens. It reads the identity once, at sign-in, and
+logs failed sign-ins with a reason code only.
+
 ## What the LLM can still see
 
 The LLM receives the prompt, user-visible conversation context, tool schemas, selected memory/context, and tool results that Cognis intentionally exposes for the turn. It should not receive raw secrets, but it may receive content returned by tools, web pages, files, or MCP servers.

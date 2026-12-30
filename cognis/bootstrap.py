@@ -262,6 +262,7 @@ async def run_schema_bootstrap(engine: AsyncEngine) -> None:
         await conn.run_sync(_ensure_mfa_tables)
         await conn.run_sync(_ensure_user_auth_version)
         await conn.run_sync(_ensure_session_auth_versions)
+        await conn.run_sync(_ensure_user_sso_identities_table)
         await conn.run_sync(_ensure_push_subscriptions_table)
         await conn.run_sync(_ensure_channel_preferred_delivery_column)
         await conn.run_sync(_ensure_projects_tables)
@@ -2050,6 +2051,14 @@ def _ensure_session_auth_versions(sync_conn: object) -> None:
             sync_conn.execute(  # type: ignore[attr-defined]
                 text(f"ALTER TABLE {table_name} ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0")
             )
+
+
+def _ensure_user_sso_identities_table(sync_conn: object) -> None:
+    """Create the table that binds identity-provider subjects to users."""
+
+    from cognis.store.models import UserSsoIdentity
+
+    _create_model_table(UserSsoIdentity, sync_conn)
 
 
 def _ensure_push_subscriptions_table(sync_conn: object) -> None:

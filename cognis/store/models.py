@@ -685,6 +685,32 @@ class MfaAttemptBudget(Base):
     )
 
 
+class UserSsoIdentity(Base):
+    """One identity-provider subject bound to one Cognis user.
+
+    Single sign-on resolves the account by ``(issuer, subject)``, never by the
+    mutable email claim. A user has at most one identity per issuer.
+    """
+
+    __tablename__ = "user_sso_identities"
+    __table_args__ = (
+        Index("ix_user_sso_identities_user_email", "user_email"),
+        UniqueConstraint("issuer", "subject", name="uq_user_sso_identities_issuer_subject"),
+        UniqueConstraint("issuer", "user_email", name="uq_user_sso_identities_issuer_user"),
+    )
+
+    identity_id: Mapped[str] = mapped_column(String, primary_key=True)
+    issuer: Mapped[str] = mapped_column(String, nullable=False)
+    subject: Mapped[str] = mapped_column(String, nullable=False)
+    user_email: Mapped[str] = mapped_column(
+        String, ForeignKey("users.email", ondelete="CASCADE"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_utcnow
+    )
+    last_login_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+
+
 class Agent(Base):
     """Agent definitions."""
 

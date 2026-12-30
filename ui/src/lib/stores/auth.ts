@@ -458,6 +458,26 @@ async function refreshBrowserSession(lease: DocumentLease, quiet = false): Promi
   return true;
 }
 
+const SSO_INCOMPLETE = 'Single sign-on did not complete. Try again.';
+
+/**
+ * An explicit sign-in by the person: ends whatever account this profile showed, in every window, and returns
+ * the lease of the new login. Only a server response that names an account makes it this profile's account.
+ */
+async function beginExplicitLogin(): Promise<DocumentLease> {
+  const owner = coordination();
+  automaticAuthenticationBlocked = true;
+  recoveryGeneration++;
+  localRevocation = true;
+  try { await owner.beginLogin(); }
+  finally { localRevocation = false; }
+  automaticAuthenticationBlocked = false;
+  const lease = owner.capture(false);
+  mfaIntent = null;
+  store.update((state) => ({ ...state, status: 'loading', error: null }));
+  return lease;
+}
+
 export const auth = {
   subscribe: store.subscribe,
 
@@ -545,19 +565,10 @@ export const auth = {
   },
 
   async login(email: string, password: string): Promise<MfaChallengeResponse | null> {
-    const owner = coordination();
-    automaticAuthenticationBlocked = true;
-    recoveryGeneration++;
-    localRevocation = true;
-    try { await owner.beginLogin(); }
-    finally { localRevocation = false; }
-    automaticAuthenticationBlocked = false;
-    const lease = owner.capture(false);
-    mfaIntent = null;
-    store.update((state) => ({ ...state, status: 'loading', error: null }));
+    const lease = await beginExplicitLogin();
 
     try {
-      return await owner.run('session', lease, async () => {
+      return await coordination().run('session', lease, async () => {
       const response = await fetchWithTimeout(apiUrl('/api/auth/login'), {
         method: 'POST',
         credentials: 'include',
@@ -585,6 +596,29 @@ export const auth = {
     } catch (error) {
       if (error instanceof StaleDocumentError || lease.signal.aborted) throw error;
       const message = toErrorMessage(error, 'Unable to log in.');
+      await setAnonymous(message, 'expired', true, lease);
+      throw new Error(message);
+    }
+  },
+
+  /**
+   * Finish a single sign-on. The provider's redirect already created the server session; this makes it the
+   * profile's explicit login, as a completed password form does, so it also follows an earlier sign-out.
+   * Call it only on the login page the server returned to, and only when `bootstrap()` found no session.
+   */
+  async completeSso(): Promise<void> {
+    const lease = await beginExplicitLogin();
+
+    try {
+      await coordination().run('session', lease, async () => {
+        const user = await fetchMe(lease);
+        await lease.validate();
+        if (!user) throw new Error(SSO_INCOMPLETE);
+        await setAuthenticated(user, null, lease);
+      });
+    } catch (error) {
+      if (error instanceof StaleDocumentError || lease.signal.aborted) throw error;
+      const message = toErrorMessage(error, SSO_INCOMPLETE);
       await setAnonymous(message, 'expired', true, lease);
       throw new Error(message);
     }
