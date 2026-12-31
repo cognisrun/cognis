@@ -271,8 +271,8 @@ instance can be accepted, declined and blocked. Documents and live apps can be s
 with people on other instances
 ([guide](content-and-sharing.md#share-with-people-on-other-cognis-instances)), and you
 can let them send messages to an
-[agent](creating-agents.md#people-on-other-cognis-instances). Projects cannot be shared
-with them yet.
+[agent](creating-agents.md#people-on-other-cognis-instances). The owner of a project can
+add them as viewers or members ([guide](projects.md#people-on-other-cognis-instances)).
 
 ### Set it up
 
